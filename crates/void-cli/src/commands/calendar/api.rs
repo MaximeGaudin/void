@@ -22,13 +22,14 @@ pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
         }
     };
 
+    let attendees = crate::output::join_list(&args.attendees);
     let params = void_calendar::connector::CreateEventParams {
         title: &args.title,
         description: args.description.as_deref(),
         start: &start,
         end: &end,
         meet: args.meet,
-        attendees: args.attendees.as_deref(),
+        attendees: attendees.as_deref(),
         visibility: args.visibility.as_deref(),
         transparency: args.transparency.as_deref(),
     };
@@ -151,7 +152,7 @@ pub(super) async fn run_availability(args: &AvailabilityArgs) -> anyhow::Result<
 
     let emails: Vec<String> = args
         .attendees
-        .split(',')
+        .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();

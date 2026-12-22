@@ -14,7 +14,7 @@ pub struct MessagesArgs {
     #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
     pub until: Option<String>,
     /// Maximum number of results to return
-    #[arg(short = 'n', long, default_value = "100")]
+    #[arg(short = 'n', long = "limit", alias = "size", default_value = "100")]
     pub size: i64,
     /// Page number (1-based)
     #[arg(long, default_value = "1")]

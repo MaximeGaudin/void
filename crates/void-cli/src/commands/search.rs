@@ -13,7 +13,7 @@ pub struct SearchArgs {
     #[arg(long, help = crate::output::CONNECTOR_FILTER_HELP, value_parser = crate::output::connector_arg)]
     pub connector: Option<String>,
     /// Maximum number of results to return
-    #[arg(short = 'n', long, default_value = "50")]
+    #[arg(short = 'n', long = "limit", alias = "size", default_value = "50")]
     pub size: i64,
     /// Page number (1-based)
     #[arg(long, default_value = "1")]

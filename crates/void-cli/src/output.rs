@@ -37,6 +37,17 @@ pub fn emit_envelope(envelope: &serde_json::Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A list flag (repeatable and comma-separated) as the comma-separated
+/// string the service layer takes; `None` when empty.
+pub fn join_list(values: &[String]) -> Option<String> {
+    let items: Vec<&str> = values
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    (!items.is_empty()).then(|| items.join(","))
+}
+
 /// `data` of a message that was sent, scheduled or forwarded:
 /// `{"id", "status": "sent"|"scheduled", "scheduled_at": RFC 3339 | null}`.
 pub fn outbound_data(id: &str, scheduled_at: Option<i64>) -> serde_json::Value {

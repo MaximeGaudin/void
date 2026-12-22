@@ -20,12 +20,12 @@ pub struct ForwardArgs {
     /// Send-as alias whose signature to use (requires --signature; gmail only).
     #[arg(long, requires = "signature")]
     pub signature_from: Option<String>,
-    /// Cc recipient(s), comma-separated (gmail only)
-    #[arg(long)]
-    pub cc: Option<String>,
-    /// Bcc recipient(s), comma-separated (gmail only)
-    #[arg(long)]
-    pub bcc: Option<String>,
+    /// Cc recipient(s), repeat or comma-separate (gmail only)
+    #[arg(long, value_delimiter = ',')]
+    pub cc: Vec<String>,
+    /// Bcc recipient(s), repeat or comma-separate (gmail only)
+    #[arg(long, value_delimiter = ',')]
+    pub bcc: Vec<String>,
 }
 
 /// The connector-specific spellings (`void slack|telegram|gmail forward`,
@@ -40,7 +40,11 @@ pub(crate) async fn run_for(
     crate::service::guard::check_outbound_lists(
         crate::context::void_config(),
         "forward",
-        &[Some(&args.to), args.cc.as_deref(), args.bcc.as_deref()],
+        &[
+            Some(&args.to),
+            crate::output::join_list(&args.cc).as_deref(),
+            crate::output::join_list(&args.bcc).as_deref(),
+        ],
     )?;
     let db = crate::context::open_db()?;
     let msg = super::download::message_for(&db, &args.message_id, connector)?;
@@ -60,14 +64,16 @@ pub async fn run(args: &ForwardArgs) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
     let store_path = crate::context::store_path();
 
+    let cc = crate::output::join_list(&args.cc);
+    let bcc = crate::output::join_list(&args.bcc);
     let params = ForwardParams {
         message_id: &args.message_id,
         to: &args.to,
         comment: args.comment.as_deref(),
         signature: args.signature,
         signature_from: args.signature_from.as_deref(),
-        cc: args.cc.as_deref(),
-        bcc: args.bcc.as_deref(),
+        cc: cc.as_deref(),
+        bcc: bcc.as_deref(),
     };
 
     let fwd_id = writes::forward(&db, cfg, &store_path, params).await?;

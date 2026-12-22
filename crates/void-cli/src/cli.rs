@@ -1001,6 +1001,168 @@ mod tests {
         parse(&["void", "hn", "keywords", "add", "rust", "ai,llm"]);
     }
 
+    /// `old` and `new` parse to the same command.
+    fn assert_same_command(old: &[&str], new: &[&str]) {
+        assert_eq!(
+            format!("{:?}", parse(old).command),
+            format!("{:?}", parse(new).command),
+            "{old:?} vs {new:?}"
+        );
+    }
+
+    #[test]
+    fn one_flag_name_per_concept_with_the_old_names_as_aliases() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (
+                &["void", "inbox", "--size", "5"],
+                &["void", "inbox", "--limit", "5"],
+            ),
+            (
+                &["void", "inbox", "-n", "5"],
+                &["void", "inbox", "--limit", "5"],
+            ),
+            (
+                &["void", "messages", "c", "--size", "5"],
+                &["void", "messages", "c", "--limit", "5"],
+            ),
+            (
+                &["void", "search", "q", "--size", "5"],
+                &["void", "search", "q", "--limit", "5"],
+            ),
+            (
+                &["void", "contacts", "--size", "5"],
+                &["void", "contacts", "--limit", "5"],
+            ),
+            (
+                &["void", "channels", "--size", "5"],
+                &["void", "channels", "--limit", "5"],
+            ),
+            (
+                &["void", "slack", "saved", "--size", "5"],
+                &["void", "slack", "saved", "--limit", "5"],
+            ),
+            (
+                &["void", "gmail", "search", "q", "--max", "3"],
+                &["void", "gmail", "search", "q", "--limit", "3"],
+            ),
+            (
+                &["void", "gmail", "drafts", "--max", "3"],
+                &["void", "gmail", "drafts", "-n", "3"],
+            ),
+            (
+                &[
+                    "void",
+                    "gmail",
+                    "draft",
+                    "create",
+                    "--to",
+                    "a@b.c",
+                    "--subject",
+                    "s",
+                    "--body",
+                    "b",
+                ],
+                &[
+                    "void",
+                    "gmail",
+                    "draft",
+                    "create",
+                    "--to",
+                    "a@b.c",
+                    "--subject",
+                    "s",
+                    "--message",
+                    "b",
+                ],
+            ),
+            (
+                &[
+                    "void",
+                    "send",
+                    "--via",
+                    "gmail",
+                    "--to",
+                    "a@b.c",
+                    "--message",
+                    "m",
+                    "--cc",
+                    "x@y.z,u@v.w",
+                ],
+                &[
+                    "void",
+                    "send",
+                    "--connector",
+                    "gm",
+                    "--to",
+                    "a@b.c",
+                    "--message",
+                    "m",
+                    "--cc",
+                    "x@y.z",
+                    "--cc",
+                    "u@v.w",
+                ],
+            ),
+            (
+                &["void", "slack", "open", "--users", "U1,U2"],
+                &["void", "slack", "open", "--to", "U1", "--to", "U2"],
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--channel",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow",
+                ],
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--to",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow",
+                ],
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "availability",
+                    "--attendees",
+                    "a@b.c,d@e.f",
+                    "--from",
+                    "today",
+                    "--to",
+                    "tomorrow",
+                ],
+                &[
+                    "void",
+                    "calendar",
+                    "availability",
+                    "--attendees",
+                    "a@b.c",
+                    "--attendees",
+                    "d@e.f",
+                    "--from",
+                    "today",
+                    "--to",
+                    "tomorrow",
+                ],
+            ),
+        ];
+        for (old, new) in pairs {
+            assert_same_command(old, new);
+        }
+    }
+
     // --- Invalid input is rejected by the parser (exit code 2) ---
 
     #[test]

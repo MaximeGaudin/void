@@ -9,7 +9,7 @@ pub struct SavedArgs {
     #[arg(long)]
     pub connection: Option<String>,
     /// Maximum number of results to return
-    #[arg(short = 'n', long, default_value = "50")]
+    #[arg(short = 'n', long = "limit", alias = "size", default_value = "50")]
     pub size: i64,
     /// Page number (1-based)
     #[arg(long, default_value = "1")]

@@ -155,7 +155,12 @@ async fn run_open(args: &OpenArgs) -> anyhow::Result<()> {
     let cfg = load_config();
     let connector = build_slack_connector(args.connection.as_deref(), cfg)?;
 
-    let user_ids: Vec<&str> = args.users.split(',').map(|s| s.trim()).collect();
+    let user_ids: Vec<&str> = args
+        .users
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if user_ids.is_empty() {
         anyhow::bail!("Provide at least one user ID with --users");
     }

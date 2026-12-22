@@ -53,7 +53,7 @@ pub struct EditArgs {
 #[derive(Debug, Args)]
 pub struct ScheduleArgs {
     /// Channel name or ID to send to
-    #[arg(long)]
+    #[arg(long = "to", alias = "channel")]
     pub channel: String,
     /// Message text
     #[arg(long)]
@@ -86,9 +86,9 @@ pub struct ForwardArgs {
 
 #[derive(Debug, Args)]
 pub struct OpenArgs {
-    /// Comma-separated list of Slack user IDs to open a conversation with
-    #[arg(long)]
-    pub users: String,
+    /// Slack user IDs to open a conversation with (repeat or comma-separate)
+    #[arg(long = "to", alias = "users", required = true, value_delimiter = ',')]
+    pub users: Vec<String>,
     /// Slack connection to use
     #[arg(long)]
     pub connection: Option<String>,

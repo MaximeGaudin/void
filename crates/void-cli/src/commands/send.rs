@@ -7,8 +7,8 @@ use crate::service::writes::{self, SendParams};
 pub struct SendArgs {
     #[command(flatten)]
     pub recipient: SendRecipientArgs,
-    /// Connector to send via: whatsapp, slack, gmail
-    #[arg(long)]
+    /// Connector to send with
+    #[arg(long, alias = "connector", value_parser = crate::output::connector_arg)]
     pub via: String,
     /// Connection to use (for multi-connection connectors)
     #[arg(long)]
@@ -26,12 +26,12 @@ pub struct SendArgs {
     /// Send-as alias whose signature to use (requires --signature; gmail only).
     #[arg(long, requires = "signature")]
     pub signature_from: Option<String>,
-    /// Cc recipient(s), comma-separated (gmail only)
-    #[arg(long)]
-    pub cc: Option<String>,
-    /// Bcc recipient(s), comma-separated (gmail only)
-    #[arg(long)]
-    pub bcc: Option<String>,
+    /// Cc recipient(s), repeat or comma-separate (gmail only)
+    #[arg(long, value_delimiter = ',')]
+    pub cc: Vec<String>,
+    /// Bcc recipient(s), repeat or comma-separate (gmail only)
+    #[arg(long, value_delimiter = ',')]
+    pub bcc: Vec<String>,
     /// File to attach
     #[arg(long)]
     pub file: Option<String>,
@@ -62,6 +62,8 @@ pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
     let store_path = crate::context::store_path();
 
+    let cc = crate::output::join_list(&args.cc);
+    let bcc = crate::output::join_list(&args.bcc);
     let params = SendParams {
         to: args.recipient.to.as_deref(),
         conversation: args.recipient.conversation.as_deref(),
@@ -71,8 +73,8 @@ pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
         subject: args.subject.as_deref(),
         signature: args.signature,
         signature_from: args.signature_from.as_deref(),
-        cc: args.cc.as_deref(),
-        bcc: args.bcc.as_deref(),
+        cc: cc.as_deref(),
+        bcc: bcc.as_deref(),
         file: args.file.as_deref(),
         at: args.at.as_deref(),
     };

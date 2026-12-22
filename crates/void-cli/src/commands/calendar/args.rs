@@ -64,9 +64,9 @@ pub struct CreateEventArgs {
     /// Auto-attach Google Meet link
     #[arg(long)]
     pub meet: bool,
-    /// Comma-separated attendee emails
-    #[arg(long)]
-    pub attendees: Option<String>,
+    /// Attendee emails (repeat or comma-separate)
+    #[arg(long, value_delimiter = ',')]
+    pub attendees: Vec<String>,
     /// Event visibility (omit to use the calendar default)
     #[arg(long, value_parser = VISIBILITY_VALUES)]
     pub visibility: Option<String>,
@@ -140,9 +140,9 @@ pub struct RespondEventArgs {
 
 #[derive(Debug, Args)]
 pub struct AvailabilityArgs {
-    /// Comma-separated email addresses to check
-    #[arg(long)]
-    pub attendees: String,
+    /// Email addresses to check (repeat or comma-separate)
+    #[arg(long, required = true, value_delimiter = ',')]
+    pub attendees: Vec<String>,
     /// Start of time window (local date or time, or RFC 3339)
     #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub from: String,

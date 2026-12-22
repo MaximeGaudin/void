@@ -37,7 +37,7 @@ Most read commands accept:
 |------|-------------|
 | `--connector <type>` | Filter by connector: `slack`, `gmail`, `whatsapp`, `telegram`, `calendar`, `linkedin` (alias: `li`), `hackernews` (alias: `hn`), `googlenews` (alias: `gn`), `reddit` (alias: `rd`), `circleback` (alias: `cb`) |
 | `--connection <id>` | Filter by connection ID (when you have several accounts of one type). A connection ID matches that connection only; any other value matches connection IDs that contain it |
-| `-n`, `--size <N>` | Limit number of results (default: 50) |
+| `-n`, `--limit <N>` | Limit number of results (default: 50; `--size` still works) |
 | `--page <N>` | Page through results |
 | `--include-muted` | Include muted conversations |
 
@@ -65,6 +65,8 @@ A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:
 Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
 
 Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
+
+One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
 
 ## Reading
 
@@ -105,7 +107,7 @@ Times use the [common date/time formats](#dates-and-times): `2026-03-31T17:00:00
 | `void calendar respond <id> --status <accepted\|declined\|tentative>` | Respond to an invite. `--comment`, `--email` |
 | `void calendar update <id>` | Update an event: `--title`, `--description`, `--start`, `--end`, `--visibility`, `--transparency` |
 | `void calendar delete <id>` | Delete an event |
-| `void calendar availability --attendees <emails> --from <t> --to <t>` | Check attendee availability (FreeBusy) |
+| `void calendar availability --attendees <email>... --from <t> --to <t>` | Check attendee availability (FreeBusy) |
 | `void calendar calendars` | List available calendars |
 
 ## Gmail
@@ -116,15 +118,15 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 
 | Command | Description |
 |---------|-------------|
-| `void gmail search <query>` | Search with Gmail query syntax (`from:`, `newer_than:7d`, …). `--max <N>`. Reads the local INBOX store when a usable body is already synced; `--live` forces the Gmail API. `date` / `timestamp` are RFC 3339 UTC (from Gmail `internalDate`) |
+| `void gmail search <query>` | Search with Gmail query syntax (`from:`, `newer_than:7d`, …). `-n`/`--limit <N>` (`--max` still works). Reads the local INBOX store when a usable body is already synced; `--live` forces the Gmail API. `date` / `timestamp` are RFC 3339 UTC (from Gmail `internalDate`) |
 | `void gmail thread <id>` | View a full email thread. Serves the local INBOX mirror when it holds every message of the thread (checked with one cheap Gmail call, which also supplies the real labels) and each has a usable stored body; otherwise, or with `--live`, fetches from Gmail |
 | `void gmail url <id>` | Generate the Gmail web URL for a thread |
 | `void gmail labels` | List labels |
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
 | `void gmail batch-modify <ids...> --add <labels> --remove <labels>` | Batch-modify labels on multiple messages |
-| `void gmail drafts` | List drafts. `--max <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
-| `void gmail draft create --subject <s> --body <b>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
-| `void gmail draft update <id> --to <t> --subject <s> --body <b>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
+| `void gmail drafts` | List drafts. `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
+| `void gmail draft create --subject <s> --message <text>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
+| `void gmail draft update <id> --to <t> --subject <s> --message <text>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
 | `void gmail draft delete <id>` | Delete a draft |
 | `void send --via gmail --to <email> --message <text>` | Send a new email. `--subject`, `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
@@ -139,8 +141,8 @@ All Slack subcommands accept `--connection <id>`.
 |---------|-------------|
 | `void slack react <id> --emoji <name>` | Add an emoji reaction |
 | `void slack edit <id> --message <text>` | Edit a message you sent |
-| `void slack schedule --channel <c> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
-| `void slack open --users <u1,u2,...>` | Open a DM or group DM with one or more users |
+| `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
+| `void slack open --to <user>...` | Open a DM or group DM with one or more users |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |
 
 ## WhatsApp, Telegram, LinkedIn

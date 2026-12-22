@@ -36,8 +36,8 @@ pub enum GmailCommand {
 pub struct SearchArgs {
     /// Gmail search query (e.g. "newer_than:7d", "from:alice@example.com")
     pub query: String,
-    /// Max results to return
-    #[arg(long, default_value = "20")]
+    /// Maximum number of results to return
+    #[arg(short = 'n', long = "limit", alias = "max", default_value = "20")]
     pub max: u32,
     /// Skip the local store and hit the Gmail API for every message.
     ///
@@ -107,8 +107,8 @@ pub struct BatchModifyArgs {
 
 #[derive(Debug, Args)]
 pub struct DraftsArgs {
-    /// Max results (paginates past Gmail's 500-per-page limit)
-    #[arg(long, default_value = "20")]
+    /// Maximum number of results (paginates past Gmail's 500-per-page limit)
+    #[arg(short = 'n', long = "limit", alias = "max", default_value = "20")]
     pub max: u32,
     /// Only drafts matching this Gmail query (e.g. "to:alice", "subject:invoice")
     #[arg(long, short = 'q')]
@@ -153,7 +153,7 @@ pub struct DraftCreateArgs {
     #[arg(long)]
     pub subject: String,
     /// Email body
-    #[arg(long)]
+    #[arg(long = "message", alias = "body")]
     pub body: String,
     /// File to attach. Repeat to attach several files (`--file a.pdf --file b.png`).
     #[arg(long)]
@@ -190,7 +190,7 @@ pub struct DraftUpdateArgs {
     #[arg(long)]
     pub subject: String,
     /// Email body
-    #[arg(long)]
+    #[arg(long = "message", alias = "body")]
     pub body: String,
     /// File to attach. Repeat to attach several files. Replaces the draft's existing
     /// attachments; without it they are kept.

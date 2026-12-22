@@ -325,8 +325,9 @@ async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
         comment: args.comment.clone(),
         signature: args.signature,
         signature_from: args.signature_from.clone(),
-        cc: args.cc.clone(),
-        bcc: args.bcc.clone(),
+        cc: args.cc.iter().cloned().collect(),
+        bcc: args.bcc.iter().cloned().collect(),
+        ..Default::default()
     };
     crate::commands::forward::run_for("gmail", args.connection.as_deref(), &generic).await
 }
