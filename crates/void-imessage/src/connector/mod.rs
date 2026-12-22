@@ -157,11 +157,11 @@ impl Connector for ImessageConnector {
     ) -> anyhow::Result<String> {
         #[cfg(target_os = "macos")]
         {
-            // Parse recipient from reply_id: either "conv_id:msg_id" or raw external_id
-            let to = if let Ok((conv_ext, _)) = void_core::models::parse_reply_id(message_id) {
-                conv_ext
-            } else {
-                message_id.to_string()
+            // The reply id names a message, not a recipient: look up its chat
+            // (or sender) in the Messages store.
+            let to = {
+                let conn = store::open_read_only(&self.db_path)?;
+                send::resolve_reply_recipient(&conn, &self.config_id, message_id)?
             };
             send::send_and_confirm(
                 &self.db_path,

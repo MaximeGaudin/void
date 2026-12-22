@@ -144,6 +144,63 @@ pub fn build_applescript(to: &str, content: &MessageContent) -> Result<String> {
     }
 }
 
+/// The message GUID a reply id refers to.
+///
+/// Sync stores iMessage rows with `external_id = imessage_<connection>_<guid>`
+/// and `void reply` passes that id (or `<conversation>:<id>`). Returns the
+/// bare GUID and the conversation part when one was given.
+pub fn split_reply_id<'a>(connection_id: &str, reply_id: &'a str) -> (Option<&'a str>, &'a str) {
+    let prefix = format!("imessage_{connection_id}_");
+    if let Some(pos) = reply_id.rfind(&prefix) {
+        let conv = reply_id[..pos]
+            .strip_suffix(':')
+            .filter(|c| !c.is_empty());
+        return (conv, &reply_id[pos + prefix.len()..]);
+    }
+    match reply_id.rsplit_once(':') {
+        Some((conv, guid)) if !conv.is_empty() => (Some(conv), guid),
+        _ => (None, reply_id),
+    }
+}
+
+/// Who to answer for the message `guid`: its chat (GUID) when it has one,
+/// else its sender handle. `None` when the message is not in the store.
+pub fn find_reply_target(conn: &rusqlite::Connection, guid: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.guid, h.id
+         FROM message m
+         LEFT JOIN handle h ON m.handle_id = h.ROWID
+         LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+         LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+         WHERE m.guid = ?1
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query([guid])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let chat: Option<String> = row.get(0)?;
+    let handle: Option<String> = row.get(1)?;
+    Ok(chat
+        .filter(|c| !c.is_empty())
+        .or(handle.filter(|h| !h.is_empty())))
+}
+
+/// Resolve the recipient of a reply to `reply_id` from the Messages store.
+pub fn resolve_reply_recipient(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    reply_id: &str,
+) -> Result<String> {
+    let (conv, guid) = split_reply_id(connection_id, reply_id);
+    if let Some(target) = find_reply_target(conn, guid)? {
+        return Ok(target);
+    }
+    conv.map(str::to_string).ok_or_else(|| {
+        anyhow!("message {guid} is not in the Messages store, cannot tell who to reply to")
+    })
+}
+
 /// Executes an AppleScript script via `osascript`.
 pub async fn execute_applescript(script: &str) -> Result<()> {
     let output = tokio::process::Command::new("osascript")

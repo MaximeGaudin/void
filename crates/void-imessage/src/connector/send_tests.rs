@@ -344,3 +344,78 @@ fn parse_target_forms() {
     // An empty identifier is not a GUID.
     assert!(matches!(parse_target("iMessage;-;"), SendTarget::Buddy { .. }));
 }
+
+/// `void reply` passes the stored external id `imessage_<conn>_<guid>`. The
+/// recipient must come from the message's chat, not from the id itself.
+#[test]
+fn reply_resolves_the_chat_of_the_message() {
+    use super::send::resolve_reply_recipient;
+    use super::test_fixtures::{add_chat, add_handle, join_chat};
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "+15551234567");
+    let chat = add_chat(&conn, "iMessage;-;+15551234567", 45, "+15551234567", None);
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, handle_id, date)
+         VALUES (1, 'A1B2C3D4-0000-1111-2222-333344445555', 'hi', ?1, 0)",
+        [h],
+    )
+    .unwrap();
+    join_chat(&conn, chat, 1);
+
+    let to = resolve_reply_recipient(
+        &conn,
+        "imessage",
+        "imessage_imessage_A1B2C3D4-0000-1111-2222-333344445555",
+    )
+    .unwrap();
+    assert_eq!(to, "iMessage;-;+15551234567");
+    let script = build_applescript(&to, &text("ok")).unwrap();
+    assert!(script.contains(r#"buddy "+15551234567""#), "{script}");
+
+    // Conversation-prefixed form resolves the same way.
+    let to = resolve_reply_recipient(
+        &conn,
+        "imessage",
+        "iMessage;-;+15551234567:imessage_imessage_A1B2C3D4-0000-1111-2222-333344445555",
+    )
+    .unwrap();
+    assert_eq!(to, "iMessage;-;+15551234567");
+}
+
+#[test]
+fn reply_falls_back_to_the_sender_handle_without_a_chat() {
+    use super::send::resolve_reply_recipient;
+    use super::test_fixtures::add_handle;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "bob@example.com");
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, handle_id, date) VALUES (1, 'G', 'x', ?1, 0)",
+        [h],
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_reply_recipient(&conn, "c", "imessage_c_G").unwrap(),
+        "bob@example.com"
+    );
+}
+
+#[test]
+fn reply_to_an_unknown_message_is_an_error_not_a_bogus_buddy() {
+    use super::send::resolve_reply_recipient;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let err = resolve_reply_recipient(&conn, "c", "imessage_c_NOPE").unwrap_err();
+    assert!(err.to_string().contains("NOPE"), "{err}");
+}
+
+#[test]
+fn split_reply_id_handles_all_forms() {
+    use super::send::split_reply_id;
+    assert_eq!(split_reply_id("c", "imessage_c_G"), (None, "G"));
+    assert_eq!(split_reply_id("c", "conv:imessage_c_G"), (Some("conv"), "G"));
+    // A connection id containing ':' does not break the split.
+    assert_eq!(split_reply_id("a:b", "imessage_a:b_G"), (None, "G"));
+    assert_eq!(split_reply_id("c", "G"), (None, "G"));
+}
