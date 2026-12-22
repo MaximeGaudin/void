@@ -130,6 +130,10 @@ pub(crate) fn filter_proxy_args(args: &[String]) -> Vec<String> {
             "--store" | "--config" => {
                 i += 2;
             }
+            // clap also accepts `--store=<path>` / `--config=<path>`.
+            arg if arg.starts_with("--store=") || arg.starts_with("--config=") => {
+                i += 1;
+            }
             "-v" | "--verbose" | "--no-context" => {
                 i += 1;
             }
@@ -232,6 +236,8 @@ mod tests {
             "/cache".into(),
             "-v".into(),
             "--no-context".into(),
+            "--store=/other-cache".into(),
+            "--config=/Users/me/alt.toml".into(),
             "gmail".into(),
             "attachment".into(),
             "m1".into(),

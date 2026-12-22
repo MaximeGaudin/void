@@ -69,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Config** — `<connector>_poll_interval_secs = 0` no longer panics the connector task (it died silently while the daemon kept running). Intervals below 10 seconds are raised to 10 seconds with a warning.
 - **Config** — the default `config.toml` that void creates on first run is now owner-only (`0600`, directory `0700`) like every later save; it was world-readable until the first command rewrote it.
 - **Remote store** — proxied commands handle more argument forms: `--file=<path>` and `--prompt-file=<path>` are uploaded like the spaced form (the laptop path used to reach the server), `void slack download --out <path>` pulls the file back instead of saving it on the server, and the command's stdin is forwarded (`--prompt-file -`). Output now streams live instead of arriving at the end, and is no longer held in memory.
+- **Remote store** — `--config=<path>` and `--store=<path>` (the `=` form) are no longer forwarded to the server, where the duplicated flag made the proxied command fail with a clap usage error.
 
 ## [0.16.0] - 2026-11-15
 
