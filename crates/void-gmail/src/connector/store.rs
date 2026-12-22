@@ -59,12 +59,24 @@ pub(super) fn stored_body_is_complete(msg: &Message) -> bool {
     has_html || body.chars().count() >= MIN_STORED_BODY_CHARS
 }
 
-pub(super) fn load_stored_message(db: &Database, message_id: &str) -> Option<GmailMessage> {
+/// Whether a row synced under `connection_id` belongs to the account being
+/// read. Gmail ids are unique per mailbox only, so with two accounts a lookup
+/// by id alone could return the other account's message. An empty `accounts`
+/// means "not known": any row is accepted.
+fn belongs_to(connection_id: &str, accounts: &[String]) -> bool {
+    accounts.is_empty() || accounts.iter().any(|a| a == connection_id)
+}
+
+pub(super) fn load_stored_message(
+    db: &Database,
+    message_id: &str,
+    accounts: &[String],
+) -> Option<GmailMessage> {
     let msg = db
         .find_message_by_connector_external_id(CONNECTOR_ID, message_id)
         .ok()
         .flatten()?;
-    if !stored_is_usable(&msg) {
+    if !belongs_to(&msg.connection_id, accounts) || !stored_is_usable(&msg) {
         return None;
     }
     let thread_id = db
@@ -76,11 +88,16 @@ pub(super) fn load_stored_message(db: &Database, message_id: &str) -> Option<Gma
     Some(gmail_message_from_store(&msg, &thread_id))
 }
 
-pub(super) fn load_stored_thread(db: &Database, thread_id: &str) -> Option<GmailThread> {
+pub(super) fn load_stored_thread(
+    db: &Database,
+    thread_id: &str,
+    accounts: &[String],
+) -> Option<GmailThread> {
     let conv = db
         .find_conversation_by_connector_external_id(CONNECTOR_ID, thread_id)
         .ok()
-        .flatten()?;
+        .flatten()
+        .filter(|c| belongs_to(&c.connection_id, accounts))?;
     let stored = db
         .list_messages(&conv.id, MAX_THREAD_MESSAGES, None, None)
         .ok()?;
@@ -292,7 +309,7 @@ mod tests {
         complete.conversation_id = "c1".into();
         complete.external_id = "m1".into();
         db.upsert_message(&complete).unwrap();
-        let thread = load_stored_thread(&db, "t1").expect("complete thread");
+        let thread = load_stored_thread(&db, "t1", &[]).expect("complete thread");
         assert_eq!(thread.messages.as_ref().map(|m| m.len()), Some(1));
 
         let mut stub = seed("tiny", false);
@@ -300,7 +317,7 @@ mod tests {
         stub.conversation_id = "c1".into();
         stub.external_id = "m2".into();
         db.upsert_message(&stub).unwrap();
-        assert!(load_stored_thread(&db, "t1").is_none());
+        assert!(load_stored_thread(&db, "t1", &[]).is_none());
     }
 
     #[test]

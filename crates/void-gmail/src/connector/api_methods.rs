@@ -65,6 +65,16 @@ impl GmailConnector {
         self.config_id.clone()
     }
 
+    /// Connection ids this account's rows can be stored under: its address
+    /// (what sync uses once the profile is known) and the connection name.
+    async fn account_ids(&self, api: &GmailApiClient) -> Vec<String> {
+        let mut ids = vec![self.account_email(api).await];
+        if !ids.contains(&self.config_id) {
+            ids.push(self.config_id.clone());
+        }
+        ids
+    }
+
     /// Forget the in-memory access token (after a 401), so the next
     /// [`Self::get_client`] reloads or refreshes it.
     pub(crate) fn invalidate_token(&self) {
@@ -83,7 +93,12 @@ impl GmailConnector {
         } else {
             super::store::open_store(&self.store_path)?
         };
-        search_with_api(&api, db.as_ref(), query, max_results).await
+        let accounts = if db.is_some() {
+            self.account_ids(&api).await
+        } else {
+            Vec::new()
+        };
+        search_with_api(&api, db.as_ref(), &accounts, query, max_results).await
     }
 
     pub async fn get_thread(
@@ -94,7 +109,8 @@ impl GmailConnector {
         let api = self.get_client().await?;
         if !live {
             if let Some(db) = super::store::open_store(&self.store_path)? {
-                if let Some(thread) = super::store::load_stored_thread(&db, thread_id) {
+                let accounts = self.account_ids(&api).await;
+                if let Some(thread) = super::store::load_stored_thread(&db, thread_id, &accounts) {
                     if let Some(thread) = complete_stored_thread(&api, thread_id, thread).await {
                         return Ok(thread);
                     }
@@ -690,6 +706,7 @@ pub(super) fn build_reply_all_recipients(
 pub(super) async fn search_with_api(
     api: &GmailApiClient,
     db: Option<&Database>,
+    accounts: &[String],
     query: &str,
     max_results: u32,
 ) -> anyhow::Result<Vec<crate::api::GmailMessage>> {
@@ -700,7 +717,7 @@ pub(super) async fn search_with_api(
     if let Some(refs) = resp.messages {
         for r in &refs {
             if let Some(db) = db {
-                if let Some(stored) = super::store::load_stored_message(db, &r.id) {
+                if let Some(stored) = super::store::load_stored_message(db, &r.id, accounts) {
                     debug!(message_id = %r.id, "gmail: serving message from local store");
                     messages.push(stored);
                     continue;

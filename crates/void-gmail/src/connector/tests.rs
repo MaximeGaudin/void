@@ -1758,7 +1758,7 @@ async fn search_serves_complete_store_body_without_get_message() {
     let body = "x".repeat(200);
     seed_gmail_store(&db, &body);
 
-    let msgs = search_with_api(&api, Some(&db), "in:inbox", 10)
+    let msgs = search_with_api(&api, Some(&db), &[], "in:inbox", 10)
         .await
         .unwrap();
     assert_eq!(msgs.len(), 1);
@@ -1786,7 +1786,7 @@ async fn search_fetches_when_store_body_is_snippet() {
     let db = Database::open_in_memory().unwrap();
     seed_gmail_store(&db, "tiny snippet");
 
-    let msgs = search_with_api(&api, Some(&db), "in:inbox", 10)
+    let msgs = search_with_api(&api, Some(&db), &[], "in:inbox", 10)
         .await
         .unwrap();
     assert_eq!(msgs.len(), 1);
@@ -1812,7 +1812,7 @@ async fn search_live_skips_store() {
     let db = Database::open_in_memory().unwrap();
     seed_gmail_store(&db, &"x".repeat(200));
 
-    let msgs = search_with_api(&api, None, "in:inbox", 10).await.unwrap();
+    let msgs = search_with_api(&api, None, &[], "in:inbox", 10).await.unwrap();
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].get_header("Subject").as_deref(), Some("Live"));
 }
@@ -2041,7 +2041,7 @@ async fn search_fetches_when_store_row_predates_recipients() {
         .remove("to");
     db.upsert_message(&row).unwrap();
 
-    let msgs = search_with_api(&api, Some(&db), "in:inbox", 10)
+    let msgs = search_with_api(&api, Some(&db), &[], "in:inbox", 10)
         .await
         .unwrap();
     assert_eq!(msgs.len(), 1);

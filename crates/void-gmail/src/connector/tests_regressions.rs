@@ -813,3 +813,23 @@ async fn forward_carries_the_original_attachments() {
     assert!(raw.contains("filename=\"invoice.pdf\""), "{raw}");
     assert!(raw.contains("Subject: Fwd: Invoice\r\n"));
 }
+
+// GML-22: a stored row of another Gmail account is not served for this one.
+#[test]
+fn stored_rows_of_another_account_are_not_served() {
+    let db = Database::open_in_memory().unwrap();
+    let other = GmailConnector::new("other", None, no_store(), 30);
+    let msg: crate::api::GmailMessage = serde_json::from_value(msg_json(
+        "m1",
+        &["INBOX"],
+        "Ann <ann@x.example>",
+        serde_json::json!([]),
+    ))
+    .unwrap();
+    other.store_message(&db, &msg).unwrap();
+    let mine = ["me@example.com".to_string(), "gmail".to_string()];
+    assert!(super::store::load_stored_message(&db, "m1", &mine).is_none());
+    assert!(super::store::load_stored_thread(&db, "t1", &mine).is_none());
+    let theirs = ["other".to_string()];
+    assert!(super::store::load_stored_message(&db, "m1", &theirs).is_some());
+}
