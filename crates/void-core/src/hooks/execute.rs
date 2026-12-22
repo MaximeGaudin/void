@@ -1,3 +1,8 @@
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
 /// Environment variable set on every agent process a hook spawns, holding the
 /// hook's name. `void send` / `reply` / `forward` read it to refuse sending
 /// from hook agents unless `[hooks] allow_send = true` (prompt-injection guard).
@@ -24,28 +29,54 @@ pub struct HookExecOptions {
     /// Hook name exported to the agent as [`HOOK_ENV_VAR`]. Empty falls back
     /// to `"1"` so the marker is always present.
     pub hook_name: String,
+    /// Wall-clock limit for the agent process. `None` waits forever. On
+    /// expiry the agent (and every process it started) is killed and the run
+    /// is reported as failed.
+    pub timeout: Option<Duration>,
 }
 
+/// How long to wait for the agent's output pipes to close after it exited
+/// or was killed (a grandchild may still hold them open).
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// Run a hook's agent synchronously (for `void hook test`).
+///
+/// Must be called from inside a multi-threaded tokio runtime or from a plain
+/// thread; it never times out unless `opts.timeout` is set.
 pub fn execute_hook_public(
     agent: &str,
     prompt: &str,
     max_turns: usize,
     opts: &HookExecOptions,
 ) -> anyhow::Result<HookExecResult> {
-    execute_hook_blocking(agent, prompt, max_turns, opts)
+    let cancel = CancellationToken::new();
+    let fut = execute_hook(agent, prompt, max_turns, opts, &cancel);
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(fut),
+    }
 }
 
-pub(crate) fn execute_hook_blocking(
+/// Spawn the agent, wait for it with `opts.timeout` and `cancel`, and parse
+/// its stream-json output.
+///
+/// The agent runs in its own process group (Unix) so a timeout or a
+/// cancellation kills the agent together with the tools it started.
+pub(crate) async fn execute_hook(
     agent: &str,
     prompt: &str,
     max_turns: usize,
     opts: &HookExecOptions,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<HookExecResult> {
     // Hook files can be edited by hand: re-check the agent before spawning it.
     super::model::validate_agent(agent)
         .map_err(|e| anyhow::anyhow!("refusing to run hook: {e}"))?;
 
-    let mut cmd = std::process::Command::new(agent);
+    let mut cmd = tokio::process::Command::new(agent);
     cmd.args(["-p", prompt]);
     cmd.args(["--verbose"]);
     cmd.args(["--output-format", "stream-json"]);
@@ -62,15 +93,56 @@ pub(crate) fn execute_hook_blocking(
     };
     cmd.env(HOOK_ENV_VAR, marker);
 
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    let output = cmd.output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let mut child = cmd.spawn()?;
+    let stdout_reader = spawn_reader(child.stdout.take());
+    let stderr_reader = spawn_reader(child.stderr.take());
 
-    if !output.status.success() {
+    let timeout = async {
+        match opts.timeout {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    let ended = tokio::select! {
+        status = child.wait() => Ended::Exited(status?),
+        _ = timeout => Ended::TimedOut,
+        _ = cancel.cancelled() => Ended::Cancelled,
+    };
+    if !matches!(ended, Ended::Exited(_)) {
+        kill_process_tree(&mut child).await;
+    }
+
+    let stdout = drain(stdout_reader).await;
+    let stderr = drain(stderr_reader).await;
+
+    let status = match ended {
+        Ended::Exited(status) => status,
+        Ended::TimedOut | Ended::Cancelled => {
+            let reason = match ended {
+                Ended::TimedOut => format!(
+                    "{agent} timed out after {}s and was killed",
+                    opts.timeout.unwrap_or_default().as_secs()
+                ),
+                _ => format!("{agent} was killed: the sync daemon is shutting down"),
+            };
+            return Ok(HookExecResult {
+                input_prompt: prompt.to_string(),
+                raw_output: if stdout.is_empty() { stderr } else { stdout },
+                result_summary: String::new(),
+                success: false,
+                error: Some(reason),
+            });
+        }
+    };
+
+    if !status.success() {
         // Most agents (including claude) report the actual failure on stdout
         // inside a stream-json `result` record and leave stderr empty. Prefer
         // that over the raw stderr so operators see "HTTP 429: rate limited"
@@ -81,7 +153,7 @@ pub(crate) fn execute_hook_blocking(
                 (!s.is_empty()).then(|| s.to_string())
             })
             .unwrap_or_else(|| "no output".to_string());
-        let error_msg = format!("{} exited with {}: {}", agent, output.status, detail);
+        let error_msg = format!("{} exited with {}: {}", agent, status, detail);
         return Ok(HookExecResult {
             input_prompt: prompt.to_string(),
             raw_output: if stdout.is_empty() {
@@ -104,6 +176,48 @@ pub(crate) fn execute_hook_blocking(
         success: true,
         error: None,
     })
+}
+
+enum Ended {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+fn spawn_reader<R>(pipe: Option<R>) -> tokio::task::JoinHandle<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            use tokio::io::AsyncReadExt;
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    })
+}
+
+/// Collect what a reader task got, without waiting forever for a pipe that a
+/// surviving grandchild keeps open.
+async fn drain(reader: tokio::task::JoinHandle<Vec<u8>>) -> String {
+    match tokio::time::timeout(PIPE_DRAIN_GRACE, reader).await {
+        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Kill the agent and, on Unix, every process in its process group.
+async fn kill_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // The agent leads its own group (`process_group(0)`), so its pid is
+        // the group id. SAFETY: killpg only sends a signal.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
 }
 
 /// Pull a human-readable error message out of a stream-json stdout stream.

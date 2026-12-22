@@ -94,6 +94,7 @@ pub(crate) fn cmd_create(
     prompt: Option<&str>,
     prompt_file: Option<&str>,
     max_turns: usize,
+    timeout_secs: u64,
     agent: &str,
     active_days: Option<&str>,
     active_start: Option<&str>,
@@ -168,6 +169,7 @@ pub(crate) fn cmd_create(
         name: name.to_string(),
         enabled: true,
         max_turns,
+        timeout_secs,
         agent: agent.to_string(),
         extra_args: Vec::new(),
         active_window,
@@ -255,6 +257,7 @@ pub(crate) fn cmd_test(
     let exec_opts = hooks::HookExecOptions {
         extra_args: hook.extra_args.clone(),
         hook_name: hook.name.clone(),
+        timeout: hook.timeout(),
     };
     let exec = hooks::execute_hook_public(&hook.agent, &prompt, hook.max_turns, &exec_opts)?;
     if exec.success {

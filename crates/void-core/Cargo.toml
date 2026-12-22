@@ -26,6 +26,9 @@ croner = { workspace = true }
 dirs = { workspace = true }
 sysinfo = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = { workspace = true }

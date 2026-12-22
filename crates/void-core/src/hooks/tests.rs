@@ -31,6 +31,7 @@ fn hook_roundtrip() {
         name: "Test Hook".into(),
         enabled: true,
         max_turns: 5,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -57,6 +58,7 @@ fn schedule_hook_roundtrip() {
         name: "Daily Digest".into(),
         enabled: true,
         max_turns: 10,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -78,6 +80,7 @@ fn hook_extra_args_roundtrip() {
         name: "WithArgs".into(),
         enabled: true,
         max_turns: 3,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: vec![
             "--model".into(),
@@ -148,6 +151,7 @@ fn hook_extra_args_omitted_when_empty() {
         name: "Default".into(),
         enabled: true,
         max_turns: 1,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -279,6 +283,7 @@ fn save_and_load_hook() {
         name: "My Test Hook".into(),
         enabled: true,
         max_turns: 3,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -301,6 +306,7 @@ fn delete_hook_works() {
         name: "To Delete".into(),
         enabled: true,
         max_turns: 3,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -323,6 +329,7 @@ fn find_hook_works() {
         name: "Find Me".into(),
         enabled: true,
         max_turns: 2,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -344,6 +351,7 @@ fn active_window_roundtrip() {
         name: "Windowed Hook".into(),
         enabled: true,
         max_turns: 3,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: Some(ActiveWindow {
@@ -386,6 +394,7 @@ fn active_window_omitted_when_none() {
         name: "NoWindow".into(),
         enabled: true,
         max_turns: 1,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -444,6 +453,7 @@ fn update_hook_enabled_toggles() {
         name: "Toggle Test".into(),
         enabled: true,
         max_turns: 1,
+        timeout_secs: 600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -579,7 +589,7 @@ fn cron_invalid_expression_is_error_not_panic() {
 
 #[cfg(unix)]
 mod stub_agent {
-    use crate::hooks::execute::{execute_hook_blocking, HookExecOptions};
+    use crate::hooks::execute::{execute_hook_public as execute_hook_blocking, HookExecOptions};
     use crate::hooks::model::validate_agent;
 
     use std::io::Write;
@@ -739,6 +749,121 @@ mod stub_agent {
                 .unwrap();
         assert_eq!(out.result_summary, "1");
         assert_eq!(crate::hooks::HOOK_ENV_VAR, "VOID_HOOK");
+    }
+
+    fn pid_alive(path: &std::path::Path) -> bool {
+        let pid: i32 = std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A stub that records its pid and a background child's pid, then hangs.
+    fn hanging_stub(dir: &std::path::Path) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\necho $$ > {d}/agent.pid\nsleep 60 &\necho $! > {d}/child.pid\nwait\n",
+            d = dir.display()
+        );
+        write_stub(dir, "agent-hang.sh", &script)
+    }
+
+    async fn wait_for_file(path: &std::path::Path) {
+        for _ in 0..200 {
+            if std::fs::read_to_string(path).is_ok_and(|s| !s.trim().is_empty()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{} never written", path.display());
+    }
+
+    #[tokio::test]
+    async fn hung_agent_is_killed_at_timeout_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = hanging_stub(dir.path());
+        let opts = HookExecOptions {
+            timeout: Some(std::time::Duration::from_secs(1)),
+            ..Default::default()
+        };
+
+        let started = std::time::Instant::now();
+        let out = crate::hooks::execute::execute_hook(
+            stub.to_str().unwrap(),
+            "p",
+            1,
+            &opts,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(!out.success);
+        assert!(out.error.unwrap().contains("timed out after 1s"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!pid_alive(&dir.path().join("agent.pid")), "agent killed");
+        assert!(
+            !pid_alive(&dir.path().join("child.pid")),
+            "agent's child killed"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_kills_running_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = hanging_stub(dir.path());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = {
+            let cancel = cancel.clone();
+            let stub = stub.clone();
+            tokio::spawn(async move {
+                crate::hooks::execute::execute_hook(
+                    stub.to_str().unwrap(),
+                    "p",
+                    1,
+                    &HookExecOptions::default(),
+                    &cancel,
+                )
+                .await
+            })
+        };
+        wait_for_file(&dir.path().join("child.pid")).await;
+        cancel.cancel();
+
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("execution ends promptly on cancel")
+            .unwrap()
+            .unwrap();
+        assert!(!out.success);
+        assert!(out.error.unwrap().contains("shutting down"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!pid_alive(&dir.path().join("agent.pid")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runner_shutdown_kills_agents_and_logs_them() {
+        use crate::hooks::model::{Hook, Trigger};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = hanging_stub(dir.path());
+        let mut hook = Hook::new("hang", Trigger::NewMessage { connector: None }, "p");
+        hook.agent = stub.to_str().unwrap().to_string();
+        let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+        let runner = crate::hooks::HookRunner::new(vec![hook]).with_db(Arc::clone(&db));
+
+        runner.on_new_message(&super::placeholder_test_message("hi"));
+        wait_for_file(&dir.path().join("child.pid")).await;
+
+        assert!(runner.shutdown(std::time::Duration::from_secs(10)).await);
+        let logs = db.list_hook_logs(10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(!logs[0].success);
+        assert!(!pid_alive(&dir.path().join("agent.pid")));
     }
 
     #[test]

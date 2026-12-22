@@ -5,7 +5,9 @@ use tracing::{error, info, warn};
 
 use crate::db::Database;
 
-use super::super::execute::{execute_hook_blocking, HookExecOptions, HookExecResult};
+use tokio_util::sync::CancellationToken;
+
+use super::super::execute::{execute_hook, HookExecOptions, HookExecResult};
 use super::super::model::{Hook, HookLogInsert};
 
 /// What fired the hook, as stored in `hook_logs.trigger_type`.
@@ -40,6 +42,7 @@ pub(crate) async fn run_and_log(
     trigger: TriggerKind,
     message_id: Option<&str>,
     db: Option<&Database>,
+    cancel: &CancellationToken,
 ) {
     let hook_name = hook.name.as_str();
     match message_id {
@@ -50,20 +53,15 @@ pub(crate) async fn run_and_log(
 
     let started_at = chrono::Utc::now().timestamp();
     let start = std::time::Instant::now();
-    let agent = hook.agent.clone();
-    let max_turns = hook.max_turns;
     let exec_opts = HookExecOptions {
         extra_args: hook.extra_args.clone(),
         hook_name: hook.name.clone(),
+        timeout: hook.timeout(),
     };
-    let outcome = match tokio::task::spawn_blocking(move || {
-        execute_hook_blocking(&agent, &prompt, max_turns, &exec_opts)
-    })
-    .await
+    let outcome = match execute_hook(&hook.agent, &prompt, hook.max_turns, &exec_opts, cancel).await
     {
-        Ok(Ok(exec)) => Outcome::Ran(exec),
-        Ok(Err(e)) => Outcome::Crashed(format!("crashed — {e}")),
-        Err(e) => Outcome::Crashed(format!("panicked — {e}")),
+        Ok(exec) => Outcome::Ran(exec),
+        Err(e) => Outcome::Crashed(format!("crashed — {e}")),
     };
     let duration_ms = start.elapsed().as_millis() as i64;
     report(hook_name, duration_ms, &outcome);
@@ -126,6 +124,7 @@ mod tests {
             name: "triage".into(),
             enabled: true,
             max_turns: 1,
+            timeout_secs: 0,
             agent: agent.into(),
             extra_args: Vec::new(),
             active_window: None,
@@ -143,6 +142,7 @@ mod tests {
             TriggerKind::NewMessage,
             Some("m1"),
             Some(&db),
+            &CancellationToken::new(),
         )
         .await;
 

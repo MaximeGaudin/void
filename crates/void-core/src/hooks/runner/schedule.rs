@@ -7,7 +7,7 @@ use tracing::{error, info};
 use super::super::model::Trigger;
 use super::super::placeholders::expand_placeholders;
 use super::run::{run_and_log, TriggerKind};
-use super::HookRunner;
+use super::{HookRunner, InFlight};
 
 impl HookRunner {
     /// Spawn scheduler tasks for all cron-based hooks.
@@ -24,6 +24,8 @@ impl HookRunner {
             let sem = Arc::clone(&self.semaphore);
             let hook_name = hook.name.clone();
             let db = self.db.clone();
+            let runner_cancel = self.cancel.clone();
+            let in_flight = Arc::clone(&self.in_flight);
 
             let cron_expr = match &hook.trigger {
                 Trigger::Schedule { cron } => cron.clone(),
@@ -62,9 +64,10 @@ impl HookRunner {
                             info!(hook = %hook_name, "scheduler cancelled");
                             break;
                         }
+                        _ = runner_cancel.cancelled() => break,
                     }
 
-                    if cancel.is_cancelled() {
+                    if cancel.is_cancelled() || runner_cancel.is_cancelled() {
                         break;
                     }
 
@@ -75,11 +78,22 @@ impl HookRunner {
                         }
                     }
 
-                    let Ok(_permit) = sem.acquire().await else {
-                        break;
+                    let _running = InFlight::enter(&in_flight);
+                    let permit = tokio::select! {
+                        permit = sem.acquire() => permit,
+                        _ = runner_cancel.cancelled() => break,
                     };
+                    let Ok(_permit) = permit else { break };
                     let prompt = expand_placeholders(&hook.prompt.text, None);
-                    run_and_log(&hook, prompt, TriggerKind::Schedule, None, db.as_deref()).await;
+                    run_and_log(
+                        &hook,
+                        prompt,
+                        TriggerKind::Schedule,
+                        None,
+                        db.as_deref(),
+                        &runner_cancel,
+                    )
+                    .await;
                 }
             });
         }

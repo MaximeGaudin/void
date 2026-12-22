@@ -15,6 +15,9 @@ use super::lock::FileLock;
 const MAX_CONSECUTIVE_FAILURES: u32 = 10;
 const STABLE_THRESHOLD: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// How long shutdown waits for killed hook agents to be logged. Shorter
+/// than the 30 s forced exit after a signal.
+const HOOK_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
 pub struct SyncEngine {
     connectors: Vec<Arc<dyn Connector>>,
@@ -151,6 +154,14 @@ impl SyncEngine {
             handle.await.ok();
         }
         wake_loop.abort();
+
+        // Kill running hook agents and wait for their log rows, so a stopped
+        // daemon leaves no orphan agent behind.
+        if let Some(ref runner) = self.hook_runner {
+            if !runner.shutdown(HOOK_SHUTDOWN_GRACE).await {
+                warn!("hook tasks still running after {HOOK_SHUTDOWN_GRACE:?}, exiting anyway");
+            }
+        }
 
         drop(shutdown_done_tx);
 

@@ -22,6 +22,8 @@ The sync daemon evaluates triggers. When one fires, void expands the placeholder
 
 That's the Claude Code headless contract (`claude -p`), so any agent CLI implementing the same flags works. Results and errors are recorded in the hook log.
 
+At most two agents run at the same time. Each run is limited to `timeout_secs` (default 600 s): when it expires, void kills the agent together with every process it started and logs the run as failed ("timed out after N s"). Stopping the sync daemon kills running agents the same way and records them before exiting.
+
 ## Creating hooks
 
 A hook that summarizes important emails as they arrive:
@@ -68,6 +70,7 @@ Key flags for `void hook create`:
 | `--prompt <text>` / `--prompt-file <path>` | The prompt (one required) |
 | `--agent <cli>` | Agent to run (default: `claude`). See [Choosing the agent](#choosing-the-agent) |
 | `--max-turns <N>` | Max agent turns (default: 3) |
+| `--timeout-secs <N>` | Kill the agent when one run lasts longer (default: 600, `0` = no limit) |
 | `--active-days`, `--active-start`, `--active-end`, `--active-utc-offset` | Restrict when the hook may fire |
 
 ## Triggers
@@ -183,6 +186,7 @@ Hooks are plain TOML files in `<config dir>/hooks/` (e.g. `~/.config/void/hooks/
 name = "email-triage"
 enabled = true
 max_turns = 3
+timeout_secs = 600
 agent = "claude"
 
 [trigger]

@@ -38,6 +38,10 @@ pub enum HookCommand {
         /// Max agent turns
         #[arg(long, default_value = "3")]
         max_turns: usize,
+        /// Kill the agent if one run takes longer than this many seconds
+        /// (0 = no limit)
+        #[arg(long, default_value_t = void_core::hooks::DEFAULT_TIMEOUT_SECS)]
+        timeout_secs: u64,
         /// Agent to run: claude, cursor-agent, codex, gemini, opencode, or an
         /// absolute path to an executable
         #[arg(long, default_value = "claude")]
@@ -122,6 +126,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             prompt,
             prompt_file,
             max_turns,
+            timeout_secs,
             agent,
             active_days,
             active_start,
@@ -136,6 +141,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             prompt.as_deref(),
             prompt_file.as_deref(),
             *max_turns,
+            *timeout_secs,
             agent,
             active_days.as_deref(),
             active_start.as_deref(),

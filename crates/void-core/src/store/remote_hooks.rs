@@ -128,20 +128,13 @@ mod tests {
 
     #[test]
     fn parses_hook_list_output() {
-        let hook = Hook {
-            name: "slack-triage".into(),
-            enabled: true,
-            max_turns: 3,
-            agent: "claude".into(),
-            extra_args: Vec::new(),
-            active_window: None,
-            trigger: crate::hooks::Trigger::NewMessage {
+        let hook = Hook::new(
+            "slack-triage",
+            crate::hooks::Trigger::NewMessage {
                 connector: Some("slack".into()),
             },
-            prompt: crate::hooks::PromptConfig {
-                text: "triage".into(),
-            },
-        };
+            "triage",
+        );
         let out = serde_json::to_vec(&serde_json::json!({ "data": [hook] })).unwrap();
         let hooks = parse_hook_list(&out).unwrap();
         assert_eq!(hooks.len(), 1);

@@ -162,6 +162,11 @@ pub struct Hook {
     pub enabled: bool,
     #[serde(default = "default_max_turns")]
     pub max_turns: usize,
+    /// Wall-clock limit for one run of the agent, in seconds. When it
+    /// expires the agent and the processes it started are killed and the run
+    /// is logged as failed. `0` disables the limit.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
     #[serde(default = "default_agent")]
     pub agent: String,
     /// Extra CLI arguments forwarded verbatim to the agent process. Each
@@ -207,6 +212,37 @@ pub(crate) fn default_true() -> bool {
 
 pub(crate) fn default_max_turns() -> usize {
     3
+}
+
+pub(crate) fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+/// Default [`Hook::timeout_secs`]: 10 minutes.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
+
+impl Hook {
+    /// A hook with every optional setting at its default.
+    pub fn new(name: impl Into<String>, trigger: Trigger, prompt: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            enabled: true,
+            max_turns: default_max_turns(),
+            timeout_secs: default_timeout_secs(),
+            agent: default_agent(),
+            extra_args: Vec::new(),
+            active_window: None,
+            trigger,
+            prompt: PromptConfig {
+                text: prompt.into(),
+            },
+        }
+    }
+
+    /// The run time limit, `None` when disabled (`timeout_secs = 0`).
+    pub fn timeout(&self) -> Option<std::time::Duration> {
+        (self.timeout_secs > 0).then(|| std::time::Duration::from_secs(self.timeout_secs))
+    }
 }
 
 pub(crate) fn default_agent() -> String {

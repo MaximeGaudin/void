@@ -14,7 +14,7 @@ pub use hook_fs::{
 };
 pub use model::{
     validate_agent, ActiveWindow, Hook, HookLog, HookLogInsert, HookRunSummary, PromptConfig,
-    Trigger, Weekday, SUPPORTED_AGENTS,
+    Trigger, Weekday, DEFAULT_TIMEOUT_SECS, SUPPORTED_AGENTS,
 };
 pub use placeholders::expand_placeholders_public;
 pub use runner::HookRunner;

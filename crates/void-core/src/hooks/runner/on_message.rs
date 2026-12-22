@@ -27,17 +27,21 @@ impl HookRunner {
             let log_id = msg.id.clone();
             let sem = Arc::clone(&self.semaphore);
             let db = self.db.clone();
+            let cancel = self.cancel.clone();
 
-            tokio::spawn(async move {
-                let Ok(_permit) = sem.acquire().await else {
-                    return;
+            self.spawn_tracked(async move {
+                let permit = tokio::select! {
+                    permit = sem.acquire() => permit,
+                    _ = cancel.cancelled() => return,
                 };
+                let Ok(_permit) = permit else { return };
                 run_and_log(
                     &hook,
                     prompt,
                     TriggerKind::NewMessage,
                     Some(&log_id),
                     db.as_deref(),
+                    &cancel,
                 )
                 .await;
             });

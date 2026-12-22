@@ -207,6 +207,7 @@ mod tests {
             name: "slack-triage".into(),
             enabled: true,
             max_turns: 3,
+            timeout_secs: 600,
             agent: "claude".into(),
             extra_args: Vec::new(),
             active_window: None,
