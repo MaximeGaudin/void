@@ -26,6 +26,9 @@ use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 
 use crate::CONNECTOR_ID;
 
+/// Days of history the first sync imports unless configured otherwise.
+pub const DEFAULT_BACKFILL_DAYS: u64 = 15;
+
 /// Off macOS the two store fields are carried but never read: every code path
 /// that touches them is `#[cfg(target_os = "macos")]`, so `-D warnings` turns
 /// the resulting dead-code lint into a build error on Linux and Windows. The
@@ -37,6 +40,7 @@ pub struct ImessageConnector {
     config_id: String,
     db_path: PathBuf,
     poll_interval_secs: u64,
+    backfill_days: u64,
 }
 
 impl ImessageConnector {
@@ -45,7 +49,15 @@ impl ImessageConnector {
             config_id: connection_id.to_string(),
             db_path,
             poll_interval_secs,
+            backfill_days: DEFAULT_BACKFILL_DAYS,
         }
+    }
+
+    /// How much history the first sync imports, in days (default
+    /// [`DEFAULT_BACKFILL_DAYS`]). Later syncs continue from the cursor.
+    pub fn with_backfill_days(mut self, days: u64) -> Self {
+        self.backfill_days = days;
+        self
     }
 }
 
@@ -86,6 +98,7 @@ impl Connector for ImessageConnector {
                 &self.config_id,
                 &self.db_path,
                 self.poll_interval_secs,
+                self.backfill_days,
                 _cancel,
             )
             .await

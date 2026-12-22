@@ -178,6 +178,7 @@ Per-type fields:
 | `github` | `token`, `username` | — |
 | `circleback` | `api_key` | `backfill_days` (default: 365), `include_transcript` (default: `true`) |
 | `withings` | `client_id`, `client_secret` | `streams` (default: all of `measures`, `activity`, `sleep`, `workouts`, `heart`, `devices`), `backfill_days` (default: 365) |
+| `imessage` | — (macOS only) | `db_path` (default: `~/Library/Messages/chat.db`), `backfill_days` (history imported by the first sync, default: 15) |
 
 You can declare multiple connections of the same type (two Slack workspaces, several Gmail accounts, …) — give each a distinct `id`.
 

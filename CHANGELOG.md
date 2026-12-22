@@ -135,6 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WhatsApp** — a WhatsApp connection opened outside the daemon (`void send` / `void reply` without `void sync`, `void whatsapp download`, pairing in `void setup`) now stores the messages WhatsApp delivers to it. wa-rs acknowledges every incoming message, so those connections used to make queued messages disappear for good. All connections share one event handler; a send outside the daemon refuses to connect when the void store cannot be opened.
 - **iMessage** — `void send --conversation` now works: the stored chat GUID was passed to AppleScript as a buddy name. A 1:1 chat GUID addresses its handle on the chat's service (iMessage or SMS); a group chat is addressed with `chat id`, so group chats can be written to. Group chats are classified as groups (from `chat.style`) instead of as direct messages.
 - **iMessage** — `void reply` answers the message's chat (or its sender when it has no chat) looked up in the Messages store. It used to address a buddy named after the message id, which does not exist.
+- **iMessage** — the first sync imports only the last `backfill_days` days of Messages history (connection setting, default 15) instead of the whole store in one uninterruptible pass. Each batch of 500 rows runs off the async runtime and `void sync --stop` / Ctrl+C is honoured between batches.
 
 ## [0.16.0] - 2026-11-15
 

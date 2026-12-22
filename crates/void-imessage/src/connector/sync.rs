@@ -18,8 +18,8 @@ use crate::CONNECTOR_ID;
 /// Same hibernation threshold the other polling connectors use.
 const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 
-/// Rows per pass. Bounded so a first sync over a large store cannot hold the
-/// runtime for minutes: the cursor advances and the next tick continues.
+/// Rows per batch. Each batch is read, stored and checkpointed on its own, so
+/// a long catch-up can be cancelled between two batches.
 const BATCH_SIZE: usize = 500;
 
 pub(super) async fn run_sync(
@@ -27,6 +27,7 @@ pub(super) async fn run_sync(
     connection_id: &str,
     db_path: &std::path::Path,
     poll_interval_secs: u64,
+    backfill_days: u64,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     // Fail loudly and immediately on a permission problem rather than looping
@@ -37,7 +38,7 @@ pub(super) async fn run_sync(
     }
 
     info!(connection_id, "running initial iMessage sync");
-    if let Err(e) = poll_once(db, connection_id, db_path).await {
+    if let Err(e) = poll_once(db, connection_id, db_path, backfill_days, &cancel).await {
         error!(connection_id, error = %e, "initial iMessage sync failed");
     }
 
@@ -64,7 +65,7 @@ pub(super) async fn run_sync(
                         elapsed.as_secs(),
                     );
                 }
-                if let Err(e) = poll_once(db, connection_id, db_path).await {
+                if let Err(e) = poll_once(db, connection_id, db_path, backfill_days, &cancel).await {
                     error!(connection_id, error = %e, "iMessage poll error");
                 }
                 last_poll = SystemTime::now();
@@ -74,35 +75,83 @@ pub(super) async fn run_sync(
     Ok(())
 }
 
-/// One pass: read everything past the cursor and store it.
+/// One pass: read everything past the cursor and store it, one batch at a
+/// time. Each batch runs on the blocking pool (SQLite calls must not hold an
+/// async worker), and cancellation is checked between batches, so a first
+/// sync over a large store can be interrupted. Returns the rows read.
 async fn poll_once(
     db: &Arc<Database>,
     connection_id: &str,
     db_path: &std::path::Path,
-) -> anyhow::Result<()> {
-    let conn = store::open_read_only(db_path)?;
-    let mut cursor = load_cursor(db, connection_id)?;
-
-    loop {
-        let rows = store::fetch_since(&conn, cursor, BATCH_SIZE)?;
-        if rows.is_empty() {
+    backfill_days: u64,
+    cancel: &CancellationToken,
+) -> anyhow::Result<usize> {
+    let mut total = 0;
+    while !cancel.is_cancelled() {
+        let (db, id, path) = (
+            Arc::clone(db),
+            connection_id.to_string(),
+            db_path.to_path_buf(),
+        );
+        let now = chrono::Utc::now().timestamp();
+        let read = tokio::task::spawn_blocking(move || {
+            poll_batch(&db, &id, &path, backfill_days, now)
+        })
+        .await??;
+        if read == 0 {
             break;
         }
-        let highest = rows.iter().map(|r| r.rowid).max().unwrap_or(cursor);
-        for row in &rows {
-            if let Err(e) = ingest_row(db, connection_id, row) {
-                error!(rowid = row.rowid, error = %e, "could not ingest iMessage row");
-            }
-        }
-        cursor = highest;
-        save_cursor(db, connection_id, cursor)?;
-        info!(connection_id, cursor, "ingested a batch of iMessage rows");
+        total += read;
     }
-    Ok(())
+    Ok(total)
+}
+
+/// Read and store one batch past the cursor. Returns the number of rows read.
+fn poll_batch(
+    db: &Database,
+    connection_id: &str,
+    db_path: &std::path::Path,
+    backfill_days: u64,
+    now_unix: i64,
+) -> anyhow::Result<usize> {
+    let conn = store::open_read_only(db_path)?;
+    let cursor = match load_cursor(db, connection_id)? {
+        Some(cursor) => cursor,
+        None => {
+            // First sync: start at the backfill window instead of importing
+            // the whole Messages history (years of rows, most of which the
+            // retention job would delete again).
+            let cursor = store::initial_cursor(&conn, now_unix, backfill_days)?;
+            info!(
+                connection_id,
+                cursor, backfill_days, "first iMessage sync, starting at the backfill window"
+            );
+            save_cursor(db, connection_id, cursor)?;
+            cursor
+        }
+    };
+
+    let rows = store::fetch_since(&conn, cursor, BATCH_SIZE)?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let highest = rows.iter().map(|r| r.rowid).max().unwrap_or(cursor);
+    for row in &rows {
+        if let Err(e) = ingest_row(db, connection_id, row) {
+            error!(rowid = row.rowid, error = %e, "could not ingest iMessage row");
+        }
+    }
+    save_cursor(db, connection_id, highest)?;
+    info!(
+        connection_id,
+        cursor = highest,
+        "ingested a batch of iMessage rows"
+    );
+    Ok(rows.len())
 }
 
 /// Store one row as a Void message, creating its conversation if needed.
-fn ingest_row(db: &Arc<Database>, connection_id: &str, row: &ImessageRow) -> anyhow::Result<()> {
+fn ingest_row(db: &Database, connection_id: &str, row: &ImessageRow) -> anyhow::Result<()> {
     // A message with neither a chat nor a handle cannot be addressed or
     // displayed; Messages keeps such rows for internal bookkeeping.
     let Some(conv_external) = row
@@ -177,14 +226,17 @@ fn cursor_key() -> &'static str {
     "imessage_cursor"
 }
 
-fn load_cursor(db: &Arc<Database>, connection_id: &str) -> anyhow::Result<i64> {
+fn load_cursor(db: &Database, connection_id: &str) -> anyhow::Result<Option<i64>> {
     Ok(db
         .get_sync_state(connection_id, cursor_key())?
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0))
+        .and_then(|v| v.parse::<i64>().ok()))
 }
 
-fn save_cursor(db: &Arc<Database>, connection_id: &str, cursor: i64) -> anyhow::Result<()> {
+fn save_cursor(db: &Database, connection_id: &str, cursor: i64) -> anyhow::Result<()> {
     db.set_sync_state(connection_id, cursor_key(), &cursor.to_string())?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "sync_tests.rs"]
+mod tests;

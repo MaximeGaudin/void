@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use void_core::config::{settings_string, ConnectionConfig, SyncConfig};
+use void_core::config::{settings_string, settings_u32, ConnectionConfig, SyncConfig};
 use void_core::connector::Connector;
 
 use super::{ConnectorPlugin, ReplyIdStyle, SetupCtx};
@@ -54,11 +54,12 @@ fn build(
 
     let poll_secs =
         sync.poll_interval_secs(void_imessage::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS);
-    Ok(Arc::new(void_imessage::connector::ImessageConnector::new(
-        &connection.id,
-        db_path,
-        poll_secs,
-    )))
+    let connector =
+        void_imessage::connector::ImessageConnector::new(&connection.id, db_path, poll_secs);
+    Ok(Arc::new(match settings_u32(&connection.settings, "backfill_days") {
+        Some(days) => connector.with_backfill_days(u64::from(days)),
+        None => connector,
+    }))
 }
 
 /// Expand a leading `~` so a config written by hand still resolves.

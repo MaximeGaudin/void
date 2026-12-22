@@ -178,6 +178,40 @@ pub fn is_group_chat(style: Option<i64>, chat_guid: &str) -> bool {
     }
 }
 
+/// Cursor for a first sync: just before the first message of the last
+/// `backfill_days`, or the end of the store when nothing is that recent.
+///
+/// Picks the first recent row rather than the last old one: Messages in
+/// iCloud can insert old messages with high ROWIDs, and starting after them
+/// would skip recent rows. Rows written in the legacy seconds encoding are
+/// old by construction and compare below any nanosecond cutoff.
+pub fn initial_cursor(
+    conn: &rusqlite::Connection,
+    now_unix: i64,
+    backfill_days: u64,
+) -> Result<i64> {
+    let window = i64::try_from(backfill_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+    let cutoff_apple_ns = now_unix
+        .saturating_sub(window)
+        .saturating_sub(APPLE_EPOCH_OFFSET)
+        .saturating_mul(1_000_000_000);
+    let first_recent: Option<i64> = conn
+        .query_row(
+            "SELECT MIN(ROWID) FROM message WHERE date >= ?1",
+            [cutoff_apple_ns],
+            |row| row.get(0),
+        )
+        .context("finding the first message of the backfill window")?;
+    match first_recent {
+        Some(rowid) => Ok(rowid - 1),
+        None => conn
+            .query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |row| {
+                row.get(0)
+            })
+            .context("finding the end of the Messages store"),
+    }
+}
+
 /// Fetch messages with `ROWID` greater than `after_rowid`, oldest first.
 pub fn fetch_since(
     conn: &rusqlite::Connection,
