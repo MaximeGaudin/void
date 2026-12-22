@@ -131,3 +131,82 @@ fn migrate_db_mutes_to_config_skips_already_ignored() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+mod resolve_targets {
+    use super::super::resolve::{resolve_targets, resolve_targets_with};
+    use super::test_db;
+    use void_core::models::ConversationKind;
+    use void_core::test_fixtures::make_conversation_named;
+
+    fn seed(db: &void_core::db::Database) {
+        for (id, name, kind) in [
+            ("c1", "general", ConversationKind::Channel),
+            ("c2", "general-incidents", ConversationKind::Channel),
+            ("c3", "team-generalists", ConversationKind::Channel),
+            ("c4", "Eugene Ralston", ConversationKind::Dm),
+        ] {
+            let conv = make_conversation_named(id, &id.to_uppercase(), name, kind);
+            db.upsert_conversation(&conv).unwrap();
+        }
+    }
+
+    fn ids(v: Vec<void_core::models::Conversation>) -> Vec<String> {
+        v.into_iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn exact_name_wins_over_substrings() {
+        let db = test_db();
+        seed(&db);
+        assert_eq!(
+            ids(resolve_targets(&db, "General", None, None).unwrap()),
+            ["c1"]
+        );
+    }
+
+    #[test]
+    fn unique_substring_resolves_and_ambiguous_one_errors() {
+        let db = test_db();
+        seed(&db);
+        assert_eq!(
+            ids(resolve_targets(&db, "ralston", None, None).unwrap()),
+            ["c4"]
+        );
+        let err = resolve_targets(&db, "gen", None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matches 4 conversations"), "{err}");
+        assert!(err.contains("--all-matches"), "{err}");
+        let all = resolve_targets_with(&db, "gen", None, None, true).unwrap();
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn unknown_name_is_empty_and_ids_resolve_exactly() {
+        let db = test_db();
+        seed(&db);
+        assert!(resolve_targets(&db, "definitely-not-there", None, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(ids(resolve_targets(&db, "c2", None, None).unwrap()), ["c2"]);
+    }
+
+    #[test]
+    fn names_beyond_the_500_most_recent_are_found() {
+        let db = test_db();
+        for i in 0..520 {
+            let mut conv = make_conversation_named(
+                &format!("d{i}"),
+                &format!("D{i}"),
+                &format!("person {i:04}"),
+                ConversationKind::Dm,
+            );
+            conv.last_message_at = Some(1_700_000_000 + i);
+            db.upsert_conversation(&conv).unwrap();
+        }
+        assert_eq!(
+            ids(resolve_targets(&db, "person 0000", None, None).unwrap()),
+            ["d0"]
+        );
+    }
+}

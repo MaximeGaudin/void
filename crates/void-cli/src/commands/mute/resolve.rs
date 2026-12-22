@@ -1,13 +1,19 @@
-use std::collections::HashSet;
-
 use void_core::db::Database;
 use void_core::models::Conversation;
 
-pub(crate) fn resolve_targets(
+/// Conversations named by `target`, in this order:
+/// 1. a conversation id;
+/// 2. conversations whose name is `target` (case-insensitive);
+/// 3. the conversation whose name contains `target`, when it is the only one.
+///
+/// Several matches at step 2 or 3 are an error listing them, unless
+/// `all_matches` is set. No match is an empty list.
+pub(crate) fn resolve_targets_with(
     db: &Database,
     target: &str,
     connection_filter: Option<&str>,
     connector_filter: Option<&str>,
+    all_matches: bool,
 ) -> anyhow::Result<Vec<Conversation>> {
     if let Some(conv) = db.get_conversation(target)? {
         if connection_filter.is_some_and(|filter| !conv.connection_id.contains(filter)) {
@@ -19,30 +25,56 @@ pub(crate) fn resolve_targets(
         return Ok(vec![conv]);
     }
 
-    let matches = db.list_channels(connection_filter, connector_filter, Some(target), 100, true)?;
-    let dm_matches = find_conversations_by_name(db, target, connection_filter, connector_filter)?;
-    let mut seen = HashSet::new();
-    Ok(matches
-        .into_iter()
-        .chain(dm_matches)
-        .filter(|conv| seen.insert(conv.id.clone()))
-        .collect())
+    let lower = target.to_lowercase();
+    let contains: Vec<Conversation> =
+        find_conversations_by_name(db, &lower, connection_filter, connector_filter)?;
+    let exact: Vec<Conversation> = contains
+        .iter()
+        .filter(|c| c.name.as_deref().is_some_and(|n| n.to_lowercase() == lower))
+        .cloned()
+        .collect();
+    let matches = if exact.is_empty() { contains } else { exact };
+    if matches.len() > 1 && !all_matches {
+        let list: Vec<String> = matches
+            .iter()
+            .take(10)
+            .map(|c| format!("{} ({})", c.name.as_deref().unwrap_or("?"), c.id))
+            .collect();
+        anyhow::bail!(
+            "\"{target}\" matches {} conversations: {}{}. Use a conversation id or the exact name, or pass --all-matches",
+            matches.len(),
+            list.join(", "),
+            if matches.len() > 10 { ", ..." } else { "" }
+        );
+    }
+    Ok(matches)
 }
 
-pub(super) fn find_conversations_by_name(
+/// [`resolve_targets_with`] refusing ambiguous names (MCP and scripts).
+pub(crate) fn resolve_targets(
     db: &Database,
-    search: &str,
+    target: &str,
     connection_filter: Option<&str>,
     connector_filter: Option<&str>,
 ) -> anyhow::Result<Vec<Conversation>> {
-    let all = db.list_conversations(connection_filter, connector_filter, 500, true)?;
-    let lower = search.to_lowercase();
+    resolve_targets_with(db, target, connection_filter, connector_filter, false)
+}
+
+/// Every conversation (channels, groups and DMs, muted or not) whose name
+/// contains `lower` (already lower-case).
+fn find_conversations_by_name(
+    db: &Database,
+    lower: &str,
+    connection_filter: Option<&str>,
+    connector_filter: Option<&str>,
+) -> anyhow::Result<Vec<Conversation>> {
+    let all = db.list_conversations(connection_filter, connector_filter, i64::MAX, true)?;
     Ok(all
         .into_iter()
         .filter(|c| {
             c.name
                 .as_ref()
-                .is_some_and(|n| n.to_lowercase().contains(&lower))
+                .is_some_and(|n| n.to_lowercase().contains(lower))
         })
         .collect())
 }

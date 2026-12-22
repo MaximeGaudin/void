@@ -18,8 +18,13 @@ pub(crate) use migrate::run_one_time_legacy_mute_migration;
 
 #[derive(Debug, Args)]
 pub struct MuteArgs {
-    /// Channel/conversation names or IDs to mute (supports partial match)
+    /// Conversation IDs or names to mute: an exact name (case-insensitive)
+    /// wins, otherwise a part of the name that matches one conversation only
     pub targets: Vec<String>,
+    /// Mute every conversation a name matches instead of refusing an
+    /// ambiguous name
+    #[arg(long)]
+    pub all_matches: bool,
     /// Unmute instead of mute
     #[arg(long)]
     pub unmute: bool,
@@ -57,14 +62,42 @@ pub fn run(args: &MuteArgs) -> anyhow::Result<()> {
         );
     }
 
+    // Resolve every target before changing anything: an unknown or
+    // ambiguous name fails the whole command.
+    let mut ids = Vec::new();
+    let mut missing = Vec::new();
+    for target in &args.targets {
+        let matches = resolve::resolve_targets_with(
+            &db,
+            target,
+            args.connection.as_deref(),
+            connector.as_deref(),
+            args.all_matches,
+        )?;
+        if matches.is_empty() {
+            missing.push(target.as_str());
+        }
+        ids.extend(matches.into_iter().map(|c| c.id));
+    }
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "no conversation matching {}: nothing was changed",
+            missing
+                .iter()
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
     let params = MuteParams {
-        targets: &args.targets,
+        targets: &ids,
         unmute: args.unmute,
         connection: args.connection.as_deref(),
         connector: args.connector.as_deref(),
     };
 
     let value = writes::mute(&db, &mut cfg, &config_path, params)?;
-    println!("{value}");
+    println!("{}", crate::service::render(&value)?);
     Ok(())
 }
