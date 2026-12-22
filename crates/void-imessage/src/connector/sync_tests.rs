@@ -516,3 +516,41 @@ async fn chat_display_name_wins_and_follows_renames() {
     poll(&db, &f.path, 15).await;
     assert_eq!(db.get_conversation(&id).unwrap().unwrap().name.as_deref(), Some("Famille"));
 }
+
+// -- resilience (IMSG-10) --
+
+/// `tokio::time::interval(0)` panics; a zero interval must not take the
+/// connector down.
+#[tokio::test]
+async fn zero_poll_interval_does_not_panic() {
+    let f = fixture();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let cancel = CancellationToken::new();
+    let task = {
+        let (db, path, cancel) = (Arc::clone(&db), f.path.clone(), cancel.clone());
+        tokio::spawn(async move { run_sync(&db, CONN, &path, 0, 15, cancel).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.cancel();
+    task.await.expect("no panic").unwrap();
+}
+
+/// A store that keeps failing ends the sync with an error, so the
+/// supervisor reports it, instead of looping on errors forever.
+#[tokio::test]
+async fn repeated_poll_failures_end_the_sync_with_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    std::fs::write(&path, b"this is not a sqlite database, not even close....").unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_sync_with(&db, CONN, &path, 1, 15, CancellationToken::new(), 2),
+    )
+    .await
+    .expect("sync must give up, not loop forever");
+
+    let err = result.unwrap_err();
+    assert!(format!("{err:#}").contains("2 times in a row"), "{err:#}");
+}

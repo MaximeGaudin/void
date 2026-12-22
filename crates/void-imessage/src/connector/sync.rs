@@ -24,6 +24,12 @@ const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 /// a long catch-up can be cancelled between two batches.
 const BATCH_SIZE: usize = 500;
 
+/// Consecutive failed passes after which the sync gives up and returns an
+/// error, so the supervisor reports it and restarts with backoff instead of
+/// the connector looking alive while it ingests nothing (Full Disk Access
+/// revoked, store moved, schema change after a macOS update).
+const MAX_CONSECUTIVE_FAILURES: u32 = 10;
+
 pub(super) async fn run_sync(
     db: &Arc<Database>,
     connection_id: &str,
@@ -32,6 +38,45 @@ pub(super) async fn run_sync(
     backfill_days: u64,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
+    run_sync_with(
+        db,
+        connection_id,
+        db_path,
+        poll_interval_secs,
+        backfill_days,
+        cancel,
+        MAX_CONSECUTIVE_FAILURES,
+    )
+    .await
+}
+
+async fn run_sync_with(
+    db: &Arc<Database>,
+    connection_id: &str,
+    db_path: &std::path::Path,
+    poll_interval_secs: u64,
+    backfill_days: u64,
+    cancel: CancellationToken,
+    max_failures: u32,
+) -> anyhow::Result<()> {
+    // `tokio::time::interval` panics on a zero period.
+    let poll_interval_secs = poll_interval_secs.max(1);
+    let mut failures = 0u32;
+    let mut record = |result: anyhow::Result<usize>| -> anyhow::Result<()> {
+        match result {
+            Ok(_) => failures = 0,
+            Err(e) => {
+                failures += 1;
+                error!(connection_id, error = %e, failures, "iMessage poll error");
+                if failures >= max_failures {
+                    return Err(e.context(format!(
+                        "iMessage sync failed {failures} times in a row"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
     // Fail loudly and immediately on a permission problem rather than looping
     // silently forever: a connector that never ingests anything looks healthy
     // from the outside.
@@ -40,9 +85,7 @@ pub(super) async fn run_sync(
     }
 
     info!(connection_id, "running initial iMessage sync");
-    if let Err(e) = poll_once(db, connection_id, db_path, backfill_days, &cancel).await {
-        error!(connection_id, error = %e, "initial iMessage sync failed");
-    }
+    record(poll_once(db, connection_id, db_path, backfill_days, &cancel).await)?;
 
     // Messages appends every new message to chat.db-wal: wake on that
     // instead of waiting for the next poll. The interval stays as a
@@ -83,8 +126,10 @@ pub(super) async fn run_sync(
                 }
             }
             _ = interval.tick() => {
+                // The threshold includes the interval itself, or every tick
+                // of an interval above it would warn.
                 let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD {
+                if elapsed > IDLE_THRESHOLD + Duration::from_secs(poll_interval_secs) {
                     warn!(
                         connection_id,
                         idle_secs = elapsed.as_secs(),
@@ -101,9 +146,7 @@ pub(super) async fn run_sync(
         // costs one empty query. The signature is taken before the pass: a
         // write during it shows up as a change next time.
         last_signature = store_signature(db_path);
-        if let Err(e) = poll_once(db, connection_id, db_path, backfill_days, &cancel).await {
-            error!(connection_id, error = %e, "iMessage poll error");
-        }
+        record(poll_once(db, connection_id, db_path, backfill_days, &cancel).await)?;
         last_poll = SystemTime::now();
     }
     Ok(())

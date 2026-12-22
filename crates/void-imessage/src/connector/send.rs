@@ -203,13 +203,27 @@ pub fn resolve_reply_recipient(
     })
 }
 
+/// Longest `osascript` may run. Messages being unresponsive, or macOS
+/// showing the Automation consent prompt, would otherwise block the send for
+/// AppleScript's own two-minute Apple-event timeout, or longer.
+const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Executes an AppleScript script via `osascript`.
 pub async fn execute_applescript(script: &str) -> Result<()> {
-    let output = tokio::process::Command::new("osascript")
+    let child = tokio::process::Command::new("osascript")
         .arg("-e")
         .arg(script)
-        .output()
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(OSASCRIPT_TIMEOUT, child)
         .await
+        .map_err(|_| {
+            anyhow!(
+                "osascript did not finish within {}s (is Messages responding, or waiting \
+                 for an Automation permission prompt?); the message may not have been sent",
+                OSASCRIPT_TIMEOUT.as_secs()
+            )
+        })?
         .context("spawning osascript to execute AppleScript")?;
 
     if !output.status.success() {
@@ -330,10 +344,12 @@ pub async fn send_and_confirm(
     let target = parse_target(to);
     let expected = expected_rows(content);
 
-    let baseline = {
-        let conn = store::open_read_only(db_path)?;
-        max_rowid(&conn)?
-    };
+    let path = db_path.to_path_buf();
+    let baseline = tokio::task::spawn_blocking(move || -> Result<i64> {
+        let conn = store::open_read_only(&path)?;
+        max_rowid(&conn)
+    })
+    .await??;
 
     execute_applescript(&script).await?;
 
@@ -343,10 +359,13 @@ pub async fn send_and_confirm(
     while Instant::now() < deadline {
         tokio::time::sleep(poll_interval).await;
 
-        let Ok(conn) = store::open_read_only(db_path) else {
-            continue;
-        };
-        match find_sent_message(&conn, &target, baseline, expected) {
+        let (path, check_target) = (db_path.to_path_buf(), target.clone());
+        let check = tokio::task::spawn_blocking(move || -> Result<SentCheck> {
+            let conn = store::open_read_only(&path)?;
+            find_sent_message(&conn, &check_target, baseline, expected)
+        })
+        .await;
+        match check.unwrap_or_else(|e| Err(anyhow!(e))) {
             Ok(SentCheck::Sent(guid)) => return Ok(format!("imessage_{connection_id}_{guid}")),
             Ok(SentCheck::Failed(code)) => anyhow::bail!(
                 "Messages.app reported the send to {to} as failed (error {code}); \

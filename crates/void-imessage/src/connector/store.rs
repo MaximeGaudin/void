@@ -37,6 +37,15 @@ pub enum StoreError {
          existence check is not enough to tell the two cases apart."
     )]
     AccessDenied(PathBuf),
+    #[error("the Messages database path {0} is a directory, not a database file")]
+    NotAFile(PathBuf),
+    /// Unix permissions (not macOS privacy protection) refuse the read.
+    #[error(
+        "the Messages database at {0} is not readable by this user (file permissions refuse it).\n\
+         Check its owner and mode; if they look right, grant Full Disk Access as well:\n\
+         System Settings > Privacy & Security > Full Disk Access."
+    )]
+    Unreadable(PathBuf),
     #[error("could not open the Messages database at {path}: {source}")]
     Open {
         path: PathBuf,
@@ -95,21 +104,16 @@ pub fn open_read_only(path: &Path) -> Result<rusqlite::Connection, StoreError> {
     if !path.exists() {
         return Err(StoreError::Missing(path.to_path_buf()));
     }
+    if path.is_dir() {
+        return Err(StoreError::NotAFile(path.to_path_buf()));
+    }
 
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
         | rusqlite::OpenFlags::SQLITE_OPEN_URI
         | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-    let conn = rusqlite::Connection::open_with_flags(path, flags).map_err(|source| {
-        if is_access_denied(&source) {
-            StoreError::AccessDenied(path.to_path_buf())
-        } else {
-            StoreError::Open {
-                path: path.to_path_buf(),
-                source,
-            }
-        }
-    })?;
+    let conn = rusqlite::Connection::open_with_flags(path, flags)
+        .map_err(|source| classify_open_error(path, source))?;
 
     // Opening can succeed lazily; the first real read is what actually trips
     // the sandbox. Force it here so health_check reports the truth.
@@ -117,11 +121,29 @@ pub fn open_read_only(path: &Path) -> Result<rusqlite::Connection, StoreError> {
         Ok(()) => Ok(conn),
         // An empty table is a perfectly healthy store.
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(conn),
-        Err(err) if is_access_denied(&err) => Err(StoreError::AccessDenied(path.to_path_buf())),
-        Err(source) => Err(StoreError::Open {
+        Err(source) => Err(classify_open_error(path, source)),
+    }
+}
+
+/// Map an open/read failure to "grant Full Disk Access" only when that is
+/// the actual cause.
+///
+/// `SQLITE_CANTOPEN` on an existing path is also what a directory or a file
+/// closed by ordinary Unix permissions gives. Opening the file directly tells
+/// them apart: macOS privacy protection refuses with `EPERM`, Unix
+/// permissions with `EACCES`. (A directory is refused before opening.)
+fn classify_open_error(path: &Path, source: rusqlite::Error) -> StoreError {
+    if !is_access_denied(&source) {
+        return StoreError::Open {
             path: path.to_path_buf(),
             source,
-        }),
+        };
+    }
+    match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error() == Some(13) => {
+            StoreError::Unreadable(path.to_path_buf())
+        }
+        _ => StoreError::AccessDenied(path.to_path_buf()),
     }
 }
 

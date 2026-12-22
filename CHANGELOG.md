@@ -148,6 +148,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **iMessage** — new messages are synced as soon as Messages writes them: the connector watches `~/Library/Messages` (FSEvents) and runs a pass on each change of `chat.db` or its WAL. `imessage_poll_interval_secs` (default 60 s) remains as a fallback for missed events and when the folder cannot be watched.
 - **iMessage** — conversation names are stable: a chat takes its Messages display name (or, for an unnamed group, its participants' handles) and keeps it, instead of being renamed after whoever wrote last (or emptied by your own messages in a group). The unread count and mute state are no longer reset on every message.
 - **iMessage** — messages of 32 768 to 65 535 bytes keep their text: the `attributedBody` decoder read their length as a negative number and stored them without a body.
+- **iMessage** — `imessage_poll_interval_secs = 0` no longer panics the connector; after 10 failed passes in a row the sync stops with an error so the daemon reports and restarts it, instead of logging errors forever while looking alive; a `db_path` that is a directory or a file closed by Unix permissions is no longer reported as "grant Full Disk Access"; `osascript` is killed after 30 s; the "sync was idle" warning no longer fires on every tick of a long interval.
 
 ## [0.16.0] - 2026-11-15
 

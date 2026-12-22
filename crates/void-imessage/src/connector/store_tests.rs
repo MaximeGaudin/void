@@ -221,3 +221,26 @@ fn fetch_since_reads_chat_style_and_display_name() {
     assert_eq!(rows[0].chat_style, Some(43));
     assert_eq!(rows[0].chat_display_name.as_deref(), Some("Family"));
 }
+
+/// A directory is not "grant Full Disk Access": the advice would be wrong.
+#[test]
+fn directory_path_is_not_reported_as_access_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = open_read_only(dir.path()).unwrap_err();
+    assert!(matches!(err, StoreError::NotAFile(_)), "got: {err}");
+}
+
+#[test]
+fn unix_permission_denial_is_not_reported_as_full_disk_access() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    drop(make_chat_db(&path));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads anything: nothing to check there.
+    if std::fs::File::open(&path).is_ok() {
+        return;
+    }
+    let err = open_read_only(&path).unwrap_err();
+    assert!(matches!(err, StoreError::Unreadable(_)), "got: {err}");
+}
