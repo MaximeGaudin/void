@@ -6,7 +6,7 @@ use tracing::{debug, info};
 use void_core::db::Database;
 
 use super::rate_limit::StoreRateLimiter;
-use super::retry::{RetryPolicy, SendRetrying};
+use super::retry::{RetryPolicy, SendRetrying, SendRetryingNonIdempotent};
 
 use super::types::{
     AttachmentResponse, DraftListResponse, GmailDraft, GmailMessage, GmailProfile, GmailThread,
@@ -33,6 +33,8 @@ pub struct GmailApiClient {
     base_url: String,
     retry: RetryPolicy,
     limiter: Option<StoreRateLimiter>,
+    /// Timeout of a non-idempotent upload before its size is added.
+    upload_timeout_base: Duration,
 }
 
 impl GmailApiClient {
@@ -43,6 +45,7 @@ impl GmailApiClient {
             base_url: DEFAULT_BASE_URL.to_string(),
             retry: RetryPolicy::default(),
             limiter: None,
+            upload_timeout_base: HTTP_TIMEOUT,
         }
     }
 
@@ -54,7 +57,15 @@ impl GmailApiClient {
             base_url: base_url.to_string(),
             retry: RetryPolicy::fast(),
             limiter: None,
+            upload_timeout_base: HTTP_TIMEOUT,
         }
+    }
+
+    /// Test-only: shorten the base timeout of sends.
+    #[cfg(test)]
+    pub(crate) fn with_upload_timeout_base(mut self, base: Duration) -> Self {
+        self.upload_timeout_base = base;
+        self
     }
 
     /// Share a SQLite token bucket with other processes using the same store.
@@ -110,6 +121,36 @@ impl GmailApiClient {
             .send_retrying(&self.retry, self.limiter.as_ref())
             .await?;
         ensure_success(resp).await
+    }
+
+    /// [`Self::send_json`] for requests Gmail cannot de-duplicate
+    /// (`messages.send`, `drafts.create`): retried only when the failure
+    /// proves Google did not process them, never on a timeout or a 5xx.
+    ///
+    /// The timeout grows with the upload: a flat 30 s cut off large
+    /// attachments on a slow uplink mid-way, which is exactly the case where
+    /// the outcome is unknown.
+    async fn send_json_once<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+        upload_bytes: usize,
+    ) -> Result<T, GmailError> {
+        let resp = req
+            .bearer_auth(&self.access_token)
+            .timeout(upload_timeout(self.upload_timeout_base, upload_bytes))
+            .send_retrying_non_idempotent(&self.retry, self.limiter.as_ref())
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    GmailError::Other(format!(
+                        "Gmail did not answer in time; the outcome is unknown. \
+                         Check the Sent folder (or drafts) before retrying: {e}"
+                    ))
+                } else {
+                    GmailError::Http(e)
+                }
+            })?;
+        Ok(ensure_success(resp).await?.json().await?)
     }
 
     fn url(&self, path: &str) -> String {
@@ -276,7 +317,10 @@ impl GmailApiClient {
             body["threadId"] = serde_json::Value::String(tid.to_string());
         }
         let resp: GmailMessage = self
-            .send_json(self.http.post(self.url("messages/send")).json(&body))
+            .send_json_once(
+                self.http.post(self.url("messages/send")).json(&body),
+                raw.len(),
+            )
             .await?;
         debug!(message_id = ?resp.id, "gmail: sent message");
         Ok(resp)
@@ -453,7 +497,7 @@ impl GmailApiClient {
         }
         let body = serde_json::json!({ "message": message });
         let resp: GmailDraft = self
-            .send_json(self.http.post(self.url("drafts")).json(&body))
+            .send_json_once(self.http.post(self.url("drafts")).json(&body), raw.len())
             .await?;
         debug!(draft_id = ?resp.id, "gmail: create_draft ok");
         Ok(resp)
@@ -555,6 +599,13 @@ impl GmailApiClient {
 
         Ok(alias.and_then(|a| a.signature.clone()).unwrap_or_default())
     }
+}
+
+/// Request timeout for an upload of `bytes`: the normal 30 s plus one second
+/// per 64 KiB (an uplink of about 0.5 Mbit/s), capped at 15 minutes.
+fn upload_timeout(base: Duration, bytes: usize) -> Duration {
+    let extra = Duration::from_secs((bytes / (64 * 1024)) as u64);
+    (base + extra).min(Duration::from_secs(15 * 60))
 }
 
 /// Turn a non-2xx response into [`GmailError::Status`] carrying Google's reason.

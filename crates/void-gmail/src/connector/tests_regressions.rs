@@ -130,3 +130,65 @@ fn decode_raw(body: &[u8]) -> String {
     )
     .unwrap()
 }
+
+// GML-02: a send is not repeated on a 5xx (Google may have accepted it).
+#[tokio::test]
+async fn send_is_not_retried_on_503() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("backend error"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/drafts"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("backend error"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = GmailApiClient::with_base_url("t", &server.uri());
+    let err = api.send_message("AAAA").await.expect_err("503");
+    assert_eq!(err.status(), Some(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+    assert!(api.create_draft("AAAA", None).await.is_err());
+}
+
+// GML-02: a send that times out is not repeated, and says the outcome is unknown.
+#[tokio::test]
+async fn send_timeout_is_not_retried_and_reports_unknown_outcome() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": "late"}))
+                .set_delay(std::time::Duration::from_secs(2)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = GmailApiClient::with_base_url("t", &server.uri())
+        .with_upload_timeout_base(std::time::Duration::from_millis(200));
+    let err = api.send_message("AAAA").await.expect_err("timeout");
+    assert!(err.to_string().contains("outcome is unknown"), "{err}");
+}
+
+// GML-02: a 429 ("not processed") is still retried for a send.
+#[tokio::test]
+async fn send_is_retried_on_429() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "s1"})))
+        .mount(&server)
+        .await;
+    let api = GmailApiClient::with_base_url("t", &server.uri());
+    let sent = api.send_message("AAAA").await.unwrap();
+    assert_eq!(sent.id.as_deref(), Some("s1"));
+}

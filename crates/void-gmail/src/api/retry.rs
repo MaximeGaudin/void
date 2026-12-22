@@ -7,6 +7,11 @@
 //!
 //! Without this, a 429 surfaces as a fatal `GmailError::Http` and the caller loses
 //! a read that would have succeeded a second later.
+//!
+//! Sends are different: `messages.send` and `drafts.create` are not idempotent,
+//! so they only retry failures that prove Google did not act on them (see
+//! [`Idempotency`]). Repeating a send after a timeout or a 5xx can deliver the
+//! same mail twice.
 
 use std::time::Duration;
 
@@ -135,9 +140,40 @@ async fn buffer_body(
     Ok((reqwest::Response::from(rebuilt), text))
 }
 
+/// Whether repeating a request can do harm.
+///
+/// Reads, label changes and draft updates converge to the same state however
+/// often they are sent. `messages.send` and `drafts.create` do not: Gmail has
+/// no idempotency key, so a request that reached Google and lost its answer
+/// sends the mail (or creates the draft) a second time when repeated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Idempotency {
+    /// Safe to repeat: every transient failure is retried.
+    Idempotent,
+    /// Repeat only when the failure proves Google did not act on the request:
+    /// a failed connection, a 429, or a quota 403 ("not processed"). A
+    /// timeout or a 5xx may come after Google accepted it, so they are not
+    /// retried.
+    NonIdempotent,
+}
+
 /// Whether a transport error is worth retrying (timeouts and connection failures).
-fn is_retryable_transport(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect()
+fn is_retryable_transport(err: &reqwest::Error, idempotency: Idempotency) -> bool {
+    match idempotency {
+        Idempotency::Idempotent => err.is_timeout() || err.is_connect(),
+        // A connect error happens before a byte of the request is sent.
+        Idempotency::NonIdempotent => err.is_connect() && !err.is_timeout(),
+    }
+}
+
+/// Whether a status alone allows a retry for this kind of request.
+fn is_retryable_for(status: reqwest::StatusCode, idempotency: Idempotency) -> bool {
+    match idempotency {
+        Idempotency::Idempotent => is_retryable(status),
+        // 429 means "rejected, not processed"; a 5xx may follow a send that
+        // Google already accepted.
+        Idempotency::NonIdempotent => status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+    }
 }
 
 /// `Retry-After`, when the server sent one. Seconds, or an HTTP date.
@@ -181,6 +217,16 @@ pub async fn send_with_retry(
     policy: &RetryPolicy,
     limiter: Option<&super::rate_limit::StoreRateLimiter>,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    send_with_retry_as(req, policy, limiter, Idempotency::Idempotent).await
+}
+
+/// [`send_with_retry`] with an explicit [`Idempotency`] class.
+pub async fn send_with_retry_as(
+    req: reqwest::RequestBuilder,
+    policy: &RetryPolicy,
+    limiter: Option<&super::rate_limit::StoreRateLimiter>,
+    idempotency: Idempotency,
+) -> Result<reqwest::Response, reqwest::Error> {
     let mut attempt = 1u32;
     loop {
         if let Some(limiter) = limiter {
@@ -196,7 +242,7 @@ pub async fn send_with_retry(
         };
 
         match this.send().await {
-            Ok(resp) if is_retryable(resp.status()) => {
+            Ok(resp) if is_retryable_for(resp.status(), idempotency) => {
                 let status = resp.status();
                 let wait = retry_after(&resp)
                     .unwrap_or_else(|| policy.delay_for(attempt))
@@ -213,7 +259,11 @@ pub async fn send_with_retry(
             Ok(resp) if needs_body_to_decide(resp.status()) => {
                 let status = resp.status();
                 let (resp, body) = buffer_body(resp).await?;
-                if !crate::error::is_retryable_quota_body(&body) {
+                let retryable = match idempotency {
+                    Idempotency::Idempotent => crate::error::is_retryable_quota_body(&body),
+                    Idempotency::NonIdempotent => crate::error::is_unprocessed_quota_body(&body),
+                };
+                if !retryable {
                     // A real 403: missing scope, denied permission, domain policy.
                     // Retrying burns quota and hides the problem.
                     return Ok(resp);
@@ -229,7 +279,7 @@ pub async fn send_with_retry(
                 tokio::time::sleep(wait).await;
             }
             Ok(resp) => return Ok(resp),
-            Err(e) if is_retryable_transport(&e) => {
+            Err(e) if is_retryable_transport(&e, idempotency) => {
                 let wait = policy.delay_for(attempt);
                 warn!(
                     attempt,
@@ -254,6 +304,26 @@ pub trait SendRetrying {
         policy: &RetryPolicy,
         limiter: Option<&super::rate_limit::StoreRateLimiter>,
     ) -> impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>;
+}
+
+/// Opt-in for requests that must not be repeated blindly (see [`Idempotency`]).
+pub trait SendRetryingNonIdempotent {
+    /// Send, retrying only failures that prove the request was not processed.
+    fn send_retrying_non_idempotent(
+        self,
+        policy: &RetryPolicy,
+        limiter: Option<&super::rate_limit::StoreRateLimiter>,
+    ) -> impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>;
+}
+
+impl SendRetryingNonIdempotent for reqwest::RequestBuilder {
+    async fn send_retrying_non_idempotent(
+        self,
+        policy: &RetryPolicy,
+        limiter: Option<&super::rate_limit::StoreRateLimiter>,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        send_with_retry_as(self, policy, limiter, Idempotency::NonIdempotent).await
+    }
 }
 
 impl SendRetrying for reqwest::RequestBuilder {
@@ -284,6 +354,19 @@ mod tests {
         assert!(!is_retryable(reqwest::StatusCode::UNAUTHORIZED));
         assert!(!is_retryable(reqwest::StatusCode::NOT_FOUND));
         assert!(!is_retryable(reqwest::StatusCode::OK));
+    }
+
+    #[test]
+    fn non_idempotent_requests_retry_only_rejections() {
+        use reqwest::StatusCode;
+        let n = Idempotency::NonIdempotent;
+        assert!(is_retryable_for(StatusCode::TOO_MANY_REQUESTS, n));
+        assert!(!is_retryable_for(StatusCode::SERVICE_UNAVAILABLE, n));
+        assert!(!is_retryable_for(StatusCode::INTERNAL_SERVER_ERROR, n));
+        assert!(is_retryable_for(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Idempotency::Idempotent
+        ));
     }
 
     #[test]

@@ -115,6 +115,24 @@ const RETRYABLE_REASONS: [&str; 4] = [
     "backenderror",
 ];
 
+/// Whether a quota error body proves the request was rejected before Google
+/// acted on it (rate or quota limits). Unlike [`is_retryable_quota_body`] this
+/// excludes `backendError`, which can follow a request that was processed.
+pub fn is_unprocessed_quota_body(body: &str) -> bool {
+    if is_insufficient_scope_body(body) {
+        return false;
+    }
+    let unprocessed = &RETRYABLE_REASONS[..3];
+    if google_error_reasons(body)
+        .iter()
+        .any(|r| unprocessed.contains(&r.as_str()))
+    {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    unprocessed.iter().any(|r| lower.contains(r))
+}
+
 /// Whether a Gmail API error body indicates missing OAuth scopes (vs other 403s).
 ///
 /// Matches Google's `ACCESS_TOKEN_SCOPE_INSUFFICIENT` reason and the common
