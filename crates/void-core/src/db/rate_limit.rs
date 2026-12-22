@@ -26,16 +26,6 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub(super) fn take_token(
-    conn: &mut Connection,
-    connection_id: &str,
-    key: &str,
-    capacity: f64,
-    refill_per_sec: f64,
-) -> Result<Duration, DbError> {
-    take_tokens(conn, connection_id, key, 1.0, capacity, refill_per_sec)
-}
-
 /// Take `cost` tokens at once (a weighted bucket, e.g. API quota units).
 /// A cost above `capacity` is capped to it, so it can always be served.
 pub(super) fn take_tokens(

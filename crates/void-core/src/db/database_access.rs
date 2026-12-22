@@ -560,6 +560,8 @@ impl Database {
 
     // -- Channels --
 
+    /// Test shorthand; production code uses the paginated variant.
+    #[cfg(test)]
     pub fn list_channels(
         &self,
         connection_filter: Option<&str>,
@@ -667,8 +669,7 @@ impl Database {
         capacity: f64,
         refill_per_sec: f64,
     ) -> Result<Duration, DbError> {
-        let mut conn = self.conn()?;
-        rate_limit::take_token(&mut conn, connection_id, key, capacity, refill_per_sec)
+        self.take_rate_tokens(connection_id, key, 1.0, capacity, refill_per_sec)
     }
 
     /// [`Self::take_rate_token`] for a call that costs `cost` tokens (a bucket
