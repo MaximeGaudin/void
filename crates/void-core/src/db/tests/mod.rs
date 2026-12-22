@@ -11,3 +11,4 @@ mod prune;
 mod rate_limit;
 mod saved;
 mod search;
+mod snooze;

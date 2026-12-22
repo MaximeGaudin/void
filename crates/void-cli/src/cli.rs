@@ -59,6 +59,10 @@ pub(crate) enum Command {
     Forward(commands::forward::ForwardArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
+    /// Hide messages from the inbox until a given time (the sync daemon brings them back)
+    Snooze(commands::snooze::SnoozeArgs),
+    /// Put snoozed messages back in the inbox now
+    Unsnooze(commands::snooze::UnsnoozeArgs),
     /// Mute or unmute conversations/channels (hides from inbox)
     Mute(commands::mute::MuteArgs),
     /// Gmail-specific operations (search, threads, drafts, labels, attachments, forward)
@@ -195,6 +199,17 @@ pub fn run() -> anyhow::Result<()> {
                         action,
                     )?;
                 }
+                // `--until` is local time: resolve it on the client, whose
+                // time zone the remote host may not share.
+                if let Command::Snooze(commands::snooze::SnoozeArgs {
+                    until: Some(until), ..
+                }) = cmd
+                {
+                    let until_ts = commands::snooze::parse_until(until)?;
+                    context::proxy_current_command_with(|args| {
+                        commands::snooze::resolve_until_arg(args, until_ts)
+                    })?;
+                }
                 context::proxy_current_command()?;
             }
         }
@@ -229,6 +244,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Reply(args)) => commands::reply::run(args).await,
         Some(Command::Forward(args)) => commands::forward::run(args).await,
         Some(Command::Archive(args)) => commands::archive::run(args).await,
+        Some(Command::Snooze(args)) => commands::snooze::run(args).await,
+        Some(Command::Unsnooze(args)) => commands::snooze::run_unsnooze(args).await,
         Some(Command::Mute(args)) => commands::mute::run(args),
         Some(Command::Gmail(args)) => commands::gmail::run(args).await,
         Some(Command::Hn(args)) => Ok(commands::hackernews::run(args)?),
@@ -263,6 +280,27 @@ mod tests {
 
     fn parse_err(args: &[&str]) -> clap::Error {
         Cli::try_parse_from(args).expect_err("should fail to parse")
+    }
+
+    #[test]
+    fn snooze_commands_parse_and_use_remote_proxy() {
+        for args in [
+            &["void", "snooze", "m1", "m2", "--until", "tomorrow"][..],
+            &["void", "snooze", "--list"][..],
+            &["void", "unsnooze", "m1"][..],
+        ] {
+            let cli = parse(args);
+            let cmd = cli.command.as_ref().expect("command");
+            assert!(!context::runs_with_local_cache(cmd), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn snooze_requires_until_and_ids_unless_listing() {
+        parse_err(&["void", "snooze", "m1"]);
+        parse_err(&["void", "snooze", "--until", "3h"]);
+        parse_err(&["void", "snooze", "--list", "m1"]);
+        parse_err(&["void", "unsnooze"]);
     }
 
     #[test]
