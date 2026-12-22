@@ -62,6 +62,17 @@ impl SyncEngine {
         self.run_inner(cancel, Some(lock)).await
     }
 
+    /// Like [`run_supervised_with_lock`], for a caller that keeps the lock
+    /// across several runs (the CLI daemon restarts its connectors in-process
+    /// when `config.toml` changes, without letting another instance in).
+    pub async fn run_supervised_holding(
+        &self,
+        cancel: CancellationToken,
+        _lock: &FileLock,
+    ) -> anyhow::Result<()> {
+        self.run_body(cancel).await
+    }
+
     async fn run_inner(
         &self,
         cancel: CancellationToken,
@@ -71,6 +82,10 @@ impl SyncEngine {
             Some(lock) => lock,
             None => self.acquire_lock()?,
         };
+        self.run_body(cancel).await
+    }
+
+    async fn run_body(&self, cancel: CancellationToken) -> anyhow::Result<()> {
 
         if self.connectors.is_empty() {
             warn!("no connectors configured, nothing to sync");
@@ -111,7 +126,7 @@ impl SyncEngine {
         let (shutdown_done_tx, shutdown_done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let cancel_on_signal = cancel.clone();
-        tokio::spawn(async move {
+        let signal_task = tokio::spawn(async move {
             let signal = wait_for_shutdown_signal().await;
             eprintln!("\nShutting down gracefully... (press Ctrl+C again to force quit)");
             info!(signal, "received shutdown signal, shutting down...");
@@ -144,6 +159,9 @@ impl SyncEngine {
         }
 
         drop(shutdown_done_tx);
+        // A run ended by its caller (not by a signal) must not leave a
+        // handler behind that would react to the next run's signal.
+        signal_task.abort();
 
         info!("all syncs stopped");
         Ok(())

@@ -22,6 +22,8 @@
 
 Override with the global `--config <path>` flag. Void keeps backward compatibility with existing Unix-style paths when those directories already exist, and automatically migrates legacy `[[accounts]]` sections to `[[connections]]` on load.
 
+The sync daemon follows `config.toml` while it runs (it looks at the file every 2 seconds): mute lists (`ignore_conversations`) apply in place, `retention_days` at the next daily prune, and a change to `[[connections]]` or `[sync]` (a connection added or removed by `void setup`, `void hn keywords add`, a new poll interval) restarts the connectors in-process within a few seconds. There is no need to run `void sync --restart` after editing the file. An edit that does not parse is reported in the daemon log and ignored; the daemon keeps the last good configuration.
+
 Commands that change the config (`void mute`, `void hn/gn/reddit …`, `void setup`, the sync daemon when Slack rotates its token) edit only the keys they change: your comments, key order, commented-out examples and sections void does not know are kept. Writers take an advisory lock on `config.toml.lock` next to the file, and each one applies its own change to the file as it is on disk, so two writers do not undo each other. A config file that no longer parses is never overwritten; the command fails instead. The file is written owner-only (`0600`).
 
 ## Full example

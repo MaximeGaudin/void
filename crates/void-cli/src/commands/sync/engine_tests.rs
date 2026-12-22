@@ -1,0 +1,239 @@
+//! Daemon engine driven with mock connectors (no network): start-up checks,
+//! `--connectors` filtering, and reacting to `config.toml` edits.
+
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant, SystemTime};
+
+use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+
+use super::*;
+
+type Events = Arc<StdMutex<Vec<String>>>;
+
+/// Records `start:<id>` / `stop:<id>` and blocks until cancelled.
+struct MockConnector {
+    id: String,
+    events: Events,
+}
+
+#[async_trait::async_trait]
+impl Connector for MockConnector {
+    fn connector_type(&self) -> ConnectorType {
+        ConnectorType::from_static("hackernews")
+    }
+    fn connection_id(&self) -> &str {
+        &self.id
+    }
+    async fn authenticate(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn start_sync(&self, _db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
+        self.events.lock().unwrap().push(format!("start:{}", self.id));
+        cancel.cancelled().await;
+        self.events.lock().unwrap().push(format!("stop:{}", self.id));
+        Ok(())
+    }
+    async fn health_check(&self) -> anyhow::Result<HealthStatus> {
+        anyhow::bail!("not used")
+    }
+    async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
+        anyhow::bail!("not used")
+    }
+    async fn reply(
+        &self,
+        _message_id: &str,
+        _content: MessageContent,
+        _in_thread: bool,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("not used")
+    }
+}
+
+/// Connections whose id starts with `broken` fail their health check.
+struct MockFactory {
+    events: Events,
+}
+
+impl ConnectorFactory for MockFactory {
+    fn build<'a>(
+        &'a self,
+        connection: &'a ConnectionConfig,
+        _cfg: &'a VoidConfig,
+        _store: &'a Path,
+    ) -> BuildFuture<'a> {
+        Box::pin(async move {
+            if connection.id.starts_with("broken") {
+                return Built::Broken(format!("Connection '{}' is broken", connection.id));
+            }
+            Built::Ready(Arc::new(MockConnector {
+                id: connection.id.clone(),
+                events: Arc::clone(&self.events),
+            }))
+        })
+    }
+}
+
+fn config_text(ids: &[(&str, &str)], ignore: &str) -> String {
+    ids.iter()
+        .map(|(id, ty)| {
+            format!("[[connections]]\nid = \"{id}\"\ntype = \"{ty}\"\nignore_conversations = [{ignore}]\n\n")
+        })
+        .collect()
+}
+
+fn write_config(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    // Distinct modification time even on file systems with coarse mtimes.
+    static BUMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let bump = BUMP.fetch_add(1, Ordering::SeqCst);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(bump * 10))
+        .unwrap();
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    config: PathBuf,
+    events: Events,
+    db: Arc<Database>,
+    shutdown: CancellationToken,
+    ready: Arc<AtomicBool>,
+}
+
+impl Harness {
+    fn new(text: &str) -> (Self, DaemonParams) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        write_config(&config, text);
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let events: Events = Arc::default();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let shutdown = CancellationToken::new();
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let params = DaemonParams {
+            initial: VoidConfig::load(&config).unwrap(),
+            config_path: config.clone(),
+            store_path: store.clone(),
+            connector_filter: None,
+            allow_broken: false,
+            db: Arc::clone(&db),
+            lock: FileLock::acquire(&store.join("LOCK")).unwrap(),
+            hook_runner: None,
+            factory: Arc::new(MockFactory {
+                events: Arc::clone(&events),
+            }),
+            shutdown: shutdown.clone(),
+            on_ready: Box::new(move || ready_flag.store(true, Ordering::SeqCst)),
+        };
+        (
+            Self {
+                _dir: dir,
+                config,
+                events,
+                db,
+                shutdown,
+                ready,
+            },
+            params,
+        )
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+
+    async fn wait_for(&self, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !self.events().iter().any(|e| e == what) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}",
+                self.events()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// SURF-16: a connection added to config.toml starts without a manual
+/// restart; a mute-only edit applies in place without restarting anything.
+#[tokio::test]
+async fn config_edits_apply_while_running() {
+    let (h, params) = Harness::new(&config_text(&[("hn", "hackernews")], ""));
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:hn").await;
+
+    // Mute-only change: the conversation is muted, connectors keep running.
+    h.db.upsert_conversation(&void_core::models::Conversation {
+        id: "c1".into(),
+        connection_id: "hn".into(),
+        connector: "hackernews".into(),
+        external_id: "feed".into(),
+        name: Some("noise".into()),
+        kind: void_core::models::ConversationKind::Channel,
+        last_message_at: None,
+        unread_count: 0,
+        is_muted: false,
+        metadata: None,
+    })
+    .unwrap();
+    write_config(&h.config, &config_text(&[("hn", "hackernews")], "\"noise\""));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !h.db.get_conversation("c1").unwrap().unwrap().is_muted {
+        assert!(Instant::now() < deadline, "mute not applied");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(h.events(), ["start:hn"], "no restart for a mute change");
+
+    // A new connection: connectors restart with it.
+    write_config(
+        &h.config,
+        &config_text(&[("hn", "hackernews"), ("gh", "github")], "\"noise\""),
+    );
+    h.wait_for("start:gh").await;
+    let events = h.events();
+    assert!(events.contains(&"stop:hn".to_string()), "{events:?}");
+    assert_eq!(events.iter().filter(|e| *e == "start:hn").count(), 2);
+
+    // A broken edit keeps the running set.
+    write_config(&h.config, "[[connections]\nbroken");
+    tokio::time::sleep(super::super::reload::CONFIG_CHECK_INTERVAL * 2).await;
+    assert!(!h.events().iter().any(|e| e == "stop:gh"));
+
+    h.shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+}
+
+#[test]
+fn fingerprint_ignores_mute_patterns_only() {
+    let a = VoidConfig::parse(&config_text(&[("hn", "hackernews")], "")).unwrap();
+    let b = VoidConfig::parse(&config_text(&[("hn", "hackernews")], "\"x\"")).unwrap();
+    assert_eq!(sync_fingerprint(&a), sync_fingerprint(&b));
+    let c = VoidConfig::parse(&format!(
+        "{}[sync]\nhackernews_poll_interval_secs = 600\n",
+        config_text(&[("hn", "hackernews")], "")
+    ))
+    .unwrap();
+    assert_ne!(sync_fingerprint(&a), sync_fingerprint(&c));
+
+    // Slack's own token rotation must not restart the connectors.
+    let slack = |refresh: &str| {
+        VoidConfig::parse(&format!(
+            "[[connections]]\nid = \"s\"\ntype = \"slack\"\napp_token = \"xapp\"\nuser_token = \"xoxp\"\n{refresh}"
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        sync_fingerprint(&slack("")),
+        sync_fingerprint(&slack("config_refresh_token = \"xoxe-2\"\n"))
+    );
+    assert_ne!(
+        sync_fingerprint(&slack("")),
+        sync_fingerprint(&VoidConfig::parse("[[connections]]\nid = \"s\"\ntype = \"slack\"\napp_token = \"xapp\"\nuser_token = \"other\"\n").unwrap())
+    );
+}
