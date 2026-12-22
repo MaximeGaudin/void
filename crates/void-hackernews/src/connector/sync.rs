@@ -8,6 +8,9 @@ use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
+/// sync_state key: time of the last complete poll (absent until the first).
+const LAST_SYNC_KEY: &str = "hn_last_sync";
+
 use crate::api::{HnClient, HnItem};
 
 const HN_BASE: &str = "https://news.ycombinator.com/item?id=";
@@ -65,7 +68,30 @@ fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::
     Ok(())
 }
 
+/// One Hacker News poll: store the top stories that match the filters.
+///
+/// The first poll of a connection stores what is already there (history,
+/// not news): it runs inside `without_hooks` so no `new_message` hook fires
+/// for it (CORE-04).
 pub(super) async fn poll_stories(
+    client: &HnClient,
+    db: &Arc<Database>,
+    feed: &Feed<'_>,
+    cancel: &CancellationToken,
+    show_progress: bool,
+) -> anyhow::Result<()> {
+    let first_run = db
+        .get_sync_state(feed.connection_id, LAST_SYNC_KEY)?
+        .is_none();
+    let poll = poll_stories_stored(client, db, feed, cancel, show_progress);
+    if first_run {
+        void_core::hooks::without_hooks(poll).await
+    } else {
+        poll.await
+    }
+}
+
+async fn poll_stories_stored(
     client: &HnClient,
     db: &Arc<Database>,
     feed: &Feed<'_>,
@@ -146,7 +172,7 @@ pub(super) async fn poll_stories(
     if !cancel.is_cancelled() {
         db.set_sync_state(
             connection_id,
-            "hn_last_sync",
+            LAST_SYNC_KEY,
             &chrono::Utc::now().timestamp().to_string(),
         )?;
     }
@@ -278,6 +304,36 @@ mod loop_tests {
         result.unwrap();
         assert!(db.message_exists("hn", "hackernews_hn_1").unwrap());
         assert!(health.status().last_success.is_some());
+    }
+
+    /// CORE-04: the first poll stores the current front page without firing
+    /// hooks; a story that appears later fires one.
+    #[tokio::test]
+    async fn the_first_poll_is_stored_without_hooks() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let cancel = CancellationToken::new();
+
+        let server = hn_server(&[(1, "Old")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("hn", "hackernews_hn_1").unwrap());
+        assert!(runs.settled_runs().await.is_empty());
+
+        let server = hn_server(&[(1, "Old"), (2, "New")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["hn-2".to_string()]);
     }
 
     /// POLL-01: the retention prune deletes the empty feed conversation; the

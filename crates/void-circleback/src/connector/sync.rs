@@ -63,7 +63,30 @@ pub(super) struct SyncStats {
 
 /// Walk `/meetings` newest-first until the backfill / re-check horizon and
 /// import every meeting whose `updatedAt` differs from what we stored.
+/// One Circleback poll (the first one walks `backfill_days` of meetings).
+///
+/// The first poll of a connection stores what is already there (history,
+/// not news): it runs inside `without_hooks` so no `new_message` hook fires
+/// for it (CORE-04).
 pub(super) async fn sync_once(
+    client: &CirclebackClient,
+    db: &Arc<Database>,
+    import: &Import<'_>,
+    cancel: &CancellationToken,
+    show_progress: bool,
+) -> anyhow::Result<SyncStats> {
+    let first_run = db
+        .get_sync_state(import.connection_id, STATE_LAST_POLL)?
+        .is_none();
+    let poll = sync_once_stored(client, db, import, cancel, show_progress);
+    if first_run {
+        void_core::hooks::without_hooks(poll).await
+    } else {
+        poll.await
+    }
+}
+
+async fn sync_once_stored(
     client: &CirclebackClient,
     db: &Arc<Database>,
     import: &Import<'_>,
@@ -518,6 +541,30 @@ pub(crate) mod poll_tests {
         backfill_days: 30,
         include_transcript: true,
     };
+
+    /// CORE-04: the first sync walks `backfill_days` of meetings without
+    /// firing any hook.
+    #[tokio::test]
+    async fn the_backfill_is_stored_without_hooks() {
+        let server = MockServer::start().await;
+        let created = chrono::Utc::now().to_rfc3339();
+        mount_meetings(&server, vec![meeting_json("m1", &created, "v1")]).await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = counting_hook_runner();
+        db.set_hook_runner(runner);
+
+        sync_once(
+            &client(&server),
+            &db,
+            &IMPORT,
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(db.message_exists("cb", "circleback_cb_m1_notes").unwrap());
+        assert!(runs.settled_runs().await.is_empty());
+    }
 
     /// POLL-05: a meeting with a three-turn transcript fires one hook (the
     /// notes), a re-import after an `updatedAt` change fires none, and the

@@ -9,6 +9,9 @@ use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
+/// sync_state key: time of the last complete poll (absent until the first).
+const LAST_SYNC_KEY: &str = "reddit_last_sync";
+
 use crate::api::{sanitize_subreddit, RedditClient, RedditComment, RedditPost};
 
 const REDDIT_BASE: &str = "https://www.reddit.com";
@@ -75,7 +78,30 @@ fn ensure_subreddit_conversation(
     Ok(())
 }
 
+/// One Reddit poll: store the matching hot posts (and comments) of every subreddit.
+///
+/// The first poll of a connection stores what is already there (history,
+/// not news): it runs inside `without_hooks` so no `new_message` hook fires
+/// for it (CORE-04).
 pub(super) async fn poll_subreddits(
+    client: &RedditClient,
+    db: &Arc<Database>,
+    subs: &Subscriptions<'_>,
+    cancel: &CancellationToken,
+    show_progress: bool,
+) -> anyhow::Result<()> {
+    let first_run = db
+        .get_sync_state(subs.connection_id, LAST_SYNC_KEY)?
+        .is_none();
+    let poll = poll_subreddits_stored(client, db, subs, cancel, show_progress);
+    if first_run {
+        void_core::hooks::without_hooks(poll).await
+    } else {
+        poll.await
+    }
+}
+
+async fn poll_subreddits_stored(
     client: &RedditClient,
     db: &Arc<Database>,
     subs: &Subscriptions<'_>,
@@ -191,7 +217,7 @@ pub(super) async fn poll_subreddits(
     if !cancel.is_cancelled() {
         db.set_sync_state(
             connection_id,
-            "reddit_last_sync",
+            LAST_SYNC_KEY,
             &chrono::Utc::now().timestamp().to_string(),
         )?;
     }
@@ -529,6 +555,34 @@ mod poll_tests {
             min_score: 0,
             comment_sync_enabled: false,
         }
+    }
+
+    /// CORE-04: the first poll stores the current hot posts without firing
+    /// hooks; a post that appears later fires one.
+    #[tokio::test]
+    async fn the_first_poll_is_stored_without_hooks() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let subreddits = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+        let now = chrono::Utc::now().timestamp();
+
+        let server = reddit_server(vec![post_json("p1", "Old", now)]).await;
+        poll_subreddits(&client(&server), &db, &subs(&subreddits), &cancel, false)
+            .await
+            .unwrap();
+        assert!(runs.settled_runs().await.is_empty());
+
+        let server = reddit_server(vec![
+            post_json("p1", "Old", now),
+            post_json("p2", "New", now),
+        ])
+        .await;
+        poll_subreddits(&client(&server), &db, &subs(&subreddits), &cancel, false)
+            .await
+            .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["rd-p2".to_string()]);
     }
 
     /// POLL-02: a hot post older than the retention window, and its

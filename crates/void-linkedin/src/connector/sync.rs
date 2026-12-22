@@ -92,7 +92,8 @@ async fn poll_once(
             after = %backfill_cutoff_iso(backfill_days),
             "starting LinkedIn backfill via Unipile"
         );
-        backfill_all(
+        // History, not news: no `new_message` hook fires for it (CORE-04).
+        void_core::hooks::without_hooks(backfill_all(
             client,
             account_id,
             db,
@@ -100,7 +101,7 @@ async fn poll_once(
             backfill_days,
             profile_cache,
             cancel,
-        )
+        ))
         .await?;
         if !cancel.is_cancelled() {
             db.set_sync_state(connection_id, "backfill_done", "1")?;
@@ -640,6 +641,49 @@ pub(crate) mod poll_tests {
             })
             .collect();
         ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": items}))
+    }
+
+    /// CORE-04: the first backfill is stored without firing hooks; a message
+    /// seen by a later poll fires one.
+    #[tokio::test]
+    async fn the_backfill_is_stored_without_hooks() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[("a1", &iso_ago(3_600))]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages(
+                "A",
+                &[("a1", &iso_ago(3_600)), ("a2", &iso_ago(5))],
+            ))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let mut cache = ProfileCache::default();
+        let ctx = |catching_up| PollContext {
+            catching_up,
+            last_success: None,
+            cancel: CancellationToken::new(),
+        };
+        let c = client(&server);
+
+        poll_once(&c, "acc", &db, "li", 15, &mut cache, &ctx(true))
+            .await
+            .unwrap();
+        assert!(db.message_exists("li", "linkedin_li_a1").unwrap());
+        assert!(runs.settled_runs().await.is_empty());
+
+        poll_once(&c, "acc", &db, "li", 15, &mut cache, &ctx(false))
+            .await
+            .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["li-a2".to_string()]);
     }
 
     /// POLL-04: chat B fails after chat A stored a newer message. The next

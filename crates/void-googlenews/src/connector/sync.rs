@@ -9,6 +9,9 @@ use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
+/// sync_state key: time of the last complete poll (absent until the first).
+const LAST_SYNC_KEY: &str = "gn_last_sync";
+
 use crate::api::{sanitize_id, strip_html, GoogleNewsClient, RssItem};
 
 /// What one Google News connection searches for.
@@ -82,7 +85,30 @@ fn save_seen(db: &Database, connection_id: &str, seen: &HashSet<String>) -> anyh
     Ok(())
 }
 
+/// One Google News poll: store the new articles of every keyword.
+///
+/// The first poll of a connection stores what is already there (history,
+/// not news): it runs inside `without_hooks` so no `new_message` hook fires
+/// for it (CORE-04).
 pub(super) async fn poll_keywords(
+    client: &GoogleNewsClient,
+    db: &Arc<Database>,
+    searches: &Searches<'_>,
+    cancel: &CancellationToken,
+    show_progress: bool,
+) -> anyhow::Result<()> {
+    let first_run = db
+        .get_sync_state(searches.connection_id, LAST_SYNC_KEY)?
+        .is_none();
+    let poll = poll_keywords_stored(client, db, searches, cancel, show_progress);
+    if first_run {
+        void_core::hooks::without_hooks(poll).await
+    } else {
+        poll.await
+    }
+}
+
+async fn poll_keywords_stored(
     client: &GoogleNewsClient,
     db: &Arc<Database>,
     searches: &Searches<'_>,
@@ -194,7 +220,7 @@ pub(super) async fn poll_keywords(
         save_seen(db, connection_id, &seen)?;
         db.set_sync_state(
             connection_id,
-            "gn_last_sync",
+            LAST_SYNC_KEY,
             &chrono::Utc::now().timestamp().to_string(),
         )?;
     }
@@ -314,6 +340,29 @@ mod poll_tests {
             language: "en",
             country: "US",
         }
+    }
+
+    /// CORE-04: the first poll stores the current results without firing
+    /// hooks; an article that appears later fires one.
+    #[tokio::test]
+    async fn the_first_poll_is_stored_without_hooks() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let keywords = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+
+        let server = gn_server(&[("AAA", "Old")]).await;
+        poll_keywords(&client(&server), &db, &searches(&keywords), &cancel, false)
+            .await
+            .unwrap();
+        assert!(runs.settled_runs().await.is_empty());
+
+        let server = gn_server(&[("AAA", "Old"), ("BBB", "New")]).await;
+        poll_keywords(&client(&server), &db, &searches(&keywords), &cancel, false)
+            .await
+            .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["gn-BBB".to_string()]);
     }
 
     /// POLL-02: an article still returned by the search is not inserted (and

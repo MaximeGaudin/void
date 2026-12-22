@@ -52,12 +52,35 @@ pub(super) async fn poll_github(
         return Ok(());
     }
 
-    sync_review_requests(client, db, connection_id).await?;
+    // The first sync stores what is already pending (history, not news):
+    // no `new_message` hook fires for it (CORE-04).
+    let first_reviews = db.get_sync_state(connection_id, REVIEW_SEEN_KEY)?.is_none();
+    quiet_if(
+        first_reviews,
+        sync_review_requests(client, db, connection_id),
+    )
+    .await?;
     if cancel.is_cancelled() {
         return Ok(());
     }
-    sync_notifications(client, db, connection_id).await?;
+    let first_notifications = db
+        .get_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY)?
+        .is_none();
+    quiet_if(
+        first_notifications,
+        sync_notifications(client, db, connection_id),
+    )
+    .await?;
     Ok(())
+}
+
+/// Run `fut` inside `without_hooks` when `quiet`.
+async fn quiet_if<F: std::future::Future>(quiet: bool, fut: F) -> F::Output {
+    if quiet {
+        void_core::hooks::without_hooks(fut).await
+    } else {
+        fut.await
+    }
 }
 
 /// sync_state key: external ids of the review requests returned by the last
@@ -380,6 +403,28 @@ mod review_tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// CORE-04: the first sync stores pending review requests without firing
+    /// hooks.
+    #[tokio::test]
+    async fn the_first_sync_is_stored_without_hooks() {
+        let server = review_server("2024-01-01T00:00:00Z").await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+
+        poll_github(&client, &db, "gh", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(db.message_exists("gh", "github_gh_review_o/r_42").unwrap());
+        assert!(runs.settled_runs().await.is_empty());
     }
 
     /// POLL-02: a review request on a PR untouched for 40 days is stored

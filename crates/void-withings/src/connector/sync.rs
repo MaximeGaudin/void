@@ -63,7 +63,38 @@ pub(super) struct SyncStats {
     pub imported: u64,
 }
 
+/// One Withings poll (the first one walks `backfill_days` of every stream).
+///
+/// The first poll of a connection stores what is already there (history,
+/// not news): it runs inside `without_hooks` so no `new_message` hook fires
+/// for it (CORE-04).
 pub(super) async fn sync_once(
+    client: &WithingsClient,
+    db: &Arc<Database>,
+    connection_id: &str,
+    streams: &[Stream],
+    backfill_days: u32,
+    cancel: &CancellationToken,
+    show_progress: bool,
+) -> anyhow::Result<SyncStats> {
+    let first_run = db.get_sync_state(connection_id, STATE_LAST_POLL)?.is_none();
+    let poll = sync_once_stored(
+        client,
+        db,
+        connection_id,
+        streams,
+        backfill_days,
+        cancel,
+        show_progress,
+    );
+    if first_run {
+        void_core::hooks::without_hooks(poll).await
+    } else {
+        poll.await
+    }
+}
+
+async fn sync_once_stored(
     client: &WithingsClient,
     db: &Arc<Database>,
     connection_id: &str,
@@ -898,6 +929,41 @@ mod poll_tests {
             {{"grpid":{grpid},"attrib":0,"date":{},"measures":[{{"value":705,"type":1,"unit":-1}}]}}]}}}}"#,
             chrono::Utc::now().timestamp()
         )
+    }
+
+    /// CORE-04: the first sync (the backfill) is stored without firing
+    /// hooks; a weigh-in seen by a later poll fires one.
+    #[tokio::test]
+    async fn the_backfill_is_stored_without_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let cancel = CancellationToken::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/measure"))
+            .and(body_string_contains("startdate"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(1, 100)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/measure"))
+            .and(body_string_contains("lastupdate=100"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(2, 200)))
+            .mount(&server)
+            .await;
+
+        let c = client(&server, &token);
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert!(runs.settled_runs().await.is_empty());
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["w-meas-2".to_string()]);
     }
 
     /// POLL-01: the retention prune deletes the "Body measurements"
