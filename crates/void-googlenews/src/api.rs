@@ -79,19 +79,87 @@ pub fn sanitize_id(raw: &str) -> String {
         .collect()
 }
 
-/// Strip HTML tags from an RSS description snippet.
+/// Key of an article in DB ids: [`sanitize_id`] of its stable id, plus a
+/// hash of the original when sanitizing changed it. Two guids differing only
+/// in `-` versus `_` (both in Google's base64url alphabet) used to share one
+/// key, and the second article was dropped as "already stored".
+pub fn article_key(raw: &str) -> String {
+    let clean = sanitize_id(raw);
+    if clean == raw {
+        return clean;
+    }
+    // FNV-1a: stable across Rust releases, unlike `DefaultHasher`.
+    let hash = raw.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{clean}_{hash:016x}")
+}
+
+/// Strip HTML tags from an RSS description snippet and decode the common
+/// entities. A `<` not followed by a letter, `/` or `!` is text ("a < b"),
+/// not a tag: it used to swallow the rest of the snippet.
 pub fn strip_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_tag = false;
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
+            '<' if !in_tag
+                && chars
+                    .peek()
+                    .is_some_and(|n| n.is_ascii_alphabetic() || *n == '/' || *n == '!') =>
+            {
+                in_tag = true
+            }
+            '>' if in_tag => in_tag = false,
             _ if !in_tag => out.push(c),
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    decode_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Decode the HTML entities RSS snippets carry (`&nbsp;`, `&amp;`, numeric).
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let decoded = after.find(';').filter(|&end| end <= 10).and_then(|end| {
+            let name = &after[1..end];
+            let ch = match name {
+                "nbsp" => Some(' '),
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => name
+                    .strip_prefix("#x")
+                    .or_else(|| name.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| name.strip_prefix('#').and_then(|d| d.parse().ok()))
+                    .and_then(char::from_u32),
+            };
+            ch.map(|c| (c, end))
+        });
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub struct GoogleNewsClient {
@@ -191,6 +259,30 @@ mod tests {
     fn strip_html_removes_tags_and_collapses_whitespace() {
         let s = strip_html("<a href=\"x\">Hello</a>   <b>world</b>");
         assert_eq!(s, "Hello world");
+    }
+
+    #[test]
+    fn strip_html_decodes_entities_and_keeps_a_lone_less_than() {
+        assert_eq!(
+            strip_html(
+                "<a href=\"x\">Title</a>&nbsp;&nbsp;<font color=\"#6f6f6f\">Le Monde</font>"
+            ),
+            "Title Le Monde"
+        );
+        assert_eq!(
+            strip_html("a < b and c &amp; d &#233;"),
+            "a < b and c & d é"
+        );
+        assert_eq!(strip_html("AT&T rocks"), "AT&T rocks");
+    }
+
+    #[test]
+    fn article_keys_do_not_collide() {
+        assert_eq!(article_key("CBMiabc"), "CBMiabc");
+        let dash = article_key("CBMi-ab");
+        let under = article_key("CBMi_ab");
+        assert_ne!(dash, under);
+        assert!(dash.starts_with("CBMi_ab_"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use void_core::progress::BackfillProgress;
 /// sync_state key: time of the last complete poll (absent until the first).
 const LAST_SYNC_KEY: &str = "gn_last_sync";
 
-use crate::api::{sanitize_id, strip_html, GoogleNewsClient, RssItem};
+use crate::api::{article_key, sanitize_id, strip_html, GoogleNewsClient, RssItem};
 
 /// What one Google News connection searches for.
 pub(super) struct Searches<'a> {
@@ -165,8 +165,11 @@ async fn poll_keywords_stored(
             let Some(stable) = item.stable_id() else {
                 continue;
             };
-            let gid = sanitize_id(stable);
+            let gid = article_key(stable);
             let external_id = format!("googlenews_{connection_id}_{gid}");
+            // Rows stored before keys were made collision-free.
+            let legacy = sanitize_id(stable);
+            let legacy_external_id = format!("googlenews_{connection_id}_{legacy}");
 
             if let Some(ref mut p) = progress {
                 p.inc(1);
@@ -175,8 +178,13 @@ async fn poll_keywords_stored(
             // Seen in the previous results: already stored once, even if
             // retention has deleted the row since (an article older than
             // `retention_days` would otherwise come back every day).
-            let first_sight = seen.insert(gid.clone()) && !previously_seen.contains(&gid);
-            if !first_sight || db.message_exists(connection_id, &external_id)? {
+            let first_sight = seen.insert(gid.clone())
+                && !previously_seen.contains(&gid)
+                && !previously_seen.contains(&legacy);
+            if !first_sight
+                || db.message_exists(connection_id, &external_id)?
+                || (legacy != gid && db.message_exists(connection_id, &legacy_external_id)?)
+            {
                 continue;
             }
 
@@ -228,6 +236,19 @@ async fn poll_keywords_stored(
     Ok(())
 }
 
+/// Whether `snippet` holds nothing beyond the article title and source.
+fn repeats_title_and_source(snippet: &str, title: &str, source: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let known: std::collections::HashSet<String> =
+        words(title).into_iter().chain(words(source)).collect();
+    words(snippet).iter().all(|w| known.contains(w))
+}
+
 fn build_message(
     item: &RssItem,
     connection_id: &str,
@@ -238,11 +259,14 @@ fn build_message(
     let title = item.title.as_deref().unwrap_or("(untitled)");
     let source = item.source_name().unwrap_or("Google News");
     let link = item.link.as_deref().unwrap_or("").to_string();
+    // Google's description is usually just `<a>Title</a>&nbsp;<font>Source</font>`:
+    // keep it only when it says something the title and source do not.
     let snippet = item
         .description
         .as_deref()
         .map(strip_html)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .filter(|s| !repeats_title_and_source(s, title, source));
 
     let timestamp = item
         .pub_date
@@ -410,6 +434,20 @@ mod poll_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snippet_that_repeats_title_and_source_is_dropped() {
+        assert!(repeats_title_and_source(
+            "Big AI breakthrough Le Monde",
+            "Big AI breakthrough - Le Monde",
+            "Le Monde"
+        ));
+        assert!(!repeats_title_and_source(
+            "Researchers trained a model on 10x less data",
+            "Big AI breakthrough - Le Monde",
+            "Le Monde"
+        ));
+    }
     use crate::api::{Guid, Source};
 
     fn make_item(id: &str, title: &str) -> RssItem {
