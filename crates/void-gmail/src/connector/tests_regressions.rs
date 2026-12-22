@@ -1059,7 +1059,9 @@ async fn initial_sync_failure_is_retried_inside_the_loop() {
         .await;
     Mock::given(method("GET"))
         .and(path("/gmail/v1/users/me/history"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId": "7"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId": "7"})),
+        )
         .mount(&server)
         .await;
     let db = std::sync::Arc::new(Database::open_in_memory().unwrap());
@@ -1070,16 +1072,23 @@ async fn initial_sync_failure_is_retried_inside_the_loop() {
     tokio::spawn(async move {
         for _ in 0..50 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if watcher_db.get_sync_state("gmail", "history_id").unwrap().is_some() {
+            if watcher_db
+                .get_sync_state("gmail", "history_id")
+                .unwrap()
+                .is_some()
+            {
                 break;
             }
         }
         stopper.cancel();
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), c.start_sync(db.clone(), cancel))
-        .await
-        .expect("loop stops on cancel")
-        .expect("start_sync must not fail on a failed first sync");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        c.start_sync(db.clone(), cancel),
+    )
+    .await
+    .expect("loop stops on cancel")
+    .expect("start_sync must not fail on a failed first sync");
     assert_eq!(
         db.get_sync_state("gmail", "history_id").unwrap().as_deref(),
         Some("7")
@@ -1127,7 +1136,12 @@ async fn remote_read_state_is_mirrored_locally() {
     ))
     .unwrap();
     c.store_message(&db, &msg).unwrap();
-    let unread = |db: &Database| db.get_conversation("gmail-t1").unwrap().unwrap().unread_count;
+    let unread = |db: &Database| {
+        db.get_conversation("gmail-t1")
+            .unwrap()
+            .unwrap()
+            .unread_count
+    };
     assert_eq!(unread(&db), 1);
 
     // Read on the phone: history reports UNREAD removed.
@@ -1142,6 +1156,31 @@ async fn remote_read_state_is_mirrored_locally() {
         .await;
     c.incremental_sync(&db).await.unwrap();
     assert_eq!(unread(&db), 0);
-    let flag = db.get_message("gmail-m1").unwrap().unwrap().metadata.unwrap()["unread"].clone();
+    let flag = db
+        .get_message("gmail-m1")
+        .unwrap()
+        .unwrap()
+        .metadata
+        .unwrap()["unread"]
+        .clone();
     assert_eq!(flag, serde_json::json!(false));
+}
+
+// GML-18: one account identity: a profile without an address stops the
+// first sync instead of storing rows under the connection name.
+#[tokio::test]
+async fn initial_sync_needs_the_account_address() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId": "1"})))
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    let err = connector(&server, no_store())
+        .initial_sync(&db)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no email address"), "{err}");
+    assert_eq!(db.get_sync_state("gmail", "history_id").unwrap(), None);
 }

@@ -50,13 +50,13 @@ impl GmailConnector {
     /// The account's email address: known after a sync, else read once from
     /// the profile. Falls back to the connection id when Gmail cannot say.
     pub(crate) async fn account_email(&self, api: &GmailApiClient) -> String {
-        if let Some(email) = self.my_email.lock().expect("mutex").clone() {
+        if let Some(email) = self.account.lock().expect("mutex").clone() {
             return email;
         }
         match api.get_profile().await {
             Ok(profile) => {
                 if let Some(email) = profile.email_address {
-                    *self.my_email.lock().expect("mutex") = Some(email.clone());
+                    self.set_account_email(email.clone());
                     return email;
                 }
             }
@@ -218,7 +218,19 @@ impl GmailConnector {
         query: Option<&str>,
     ) -> anyhow::Result<Vec<crate::api::DraftRef>> {
         let api = self.get_client().await?;
-        list_draft_refs_with_api(&api, max_results, query).await
+        let mut refs = Vec::new();
+        let mut page: Option<String> = None;
+        while (refs.len() as u32) < max_results {
+            let want = (max_results - refs.len() as u32).min(500);
+            let resp = api.list_drafts(want, page.as_deref(), query).await?;
+            refs.extend(resp.drafts.unwrap_or_default());
+            match resp.next_page_token {
+                Some(t) if !t.is_empty() => page = Some(t),
+                _ => break,
+            }
+        }
+        refs.truncate(max_results as usize);
+        Ok(refs)
     }
 
     /// Drafts with To / Subject / snippet. Details are fetched with
@@ -231,8 +243,24 @@ impl GmailConnector {
         max_results: u32,
         query: Option<&str>,
     ) -> anyhow::Result<Vec<crate::api::GmailDraft>> {
-        let api = self.get_client().await?;
-        list_drafts_with_api(&api, max_results, query).await
+        use futures_util::stream::{self, StreamExt};
+
+        let refs = self.list_draft_refs(max_results, query).await?;
+        let api = &self.get_client().await?;
+        let drafts = stream::iter(refs)
+            .map(|r| async move {
+                match api.get_draft_metadata(&r.id).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!(draft_id = %r.id, "failed to fetch draft: {e}");
+                        crate::api::GmailDraft::from_ref(r)
+                    }
+                }
+            })
+            .buffered(DRAFT_FETCH_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        Ok(drafts)
     }
 
     /// Create a draft, optionally as a reply.
@@ -430,50 +458,6 @@ impl ReplyContext {
 /// Parallel detail fetches for `list_drafts`. The client's retry/rate limiter
 /// still applies to each request.
 pub const DRAFT_FETCH_CONCURRENCY: usize = 8;
-
-pub(super) async fn list_draft_refs_with_api(
-    api: &GmailApiClient,
-    max_results: u32,
-    query: Option<&str>,
-) -> anyhow::Result<Vec<crate::api::DraftRef>> {
-    let mut refs = Vec::new();
-    let mut page: Option<String> = None;
-    while (refs.len() as u32) < max_results {
-        let want = (max_results - refs.len() as u32).min(500);
-        let resp = api.list_drafts(want, page.as_deref(), query).await?;
-        refs.extend(resp.drafts.unwrap_or_default());
-        match resp.next_page_token {
-            Some(t) if !t.is_empty() => page = Some(t),
-            _ => break,
-        }
-    }
-    refs.truncate(max_results as usize);
-    Ok(refs)
-}
-
-pub(super) async fn list_drafts_with_api(
-    api: &GmailApiClient,
-    max_results: u32,
-    query: Option<&str>,
-) -> anyhow::Result<Vec<crate::api::GmailDraft>> {
-    use futures_util::stream::{self, StreamExt};
-
-    let refs = list_draft_refs_with_api(api, max_results, query).await?;
-    let drafts = stream::iter(refs)
-        .map(|r| async move {
-            match api.get_draft_metadata(&r.id).await {
-                Ok(d) => d,
-                Err(e) => {
-                    warn!(draft_id = %r.id, "failed to fetch draft: {e}");
-                    crate::api::GmailDraft::from_ref(r)
-                }
-            }
-        })
-        .buffered(DRAFT_FETCH_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-    Ok(drafts)
-}
 
 pub(super) async fn create_draft_with_api(
     api: &GmailApiClient,

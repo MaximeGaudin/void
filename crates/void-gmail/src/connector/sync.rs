@@ -25,15 +25,23 @@ impl GmailConnector {
         let api = self.get_client().await?;
 
         let profile = api.get_profile().await?;
-        if let Some(email) = &profile.email_address {
-            *self.my_email.lock().expect("mutex") = Some(email.clone());
-        }
+        // Every row is stored under the account address. Without it, rows
+        // would land under the connection name and the next sync would
+        // re-download the whole inbox under a second identity.
+        let email = profile
+            .email_address
+            .clone()
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Gmail profile has no email address; cannot sync this account")
+            })?;
+        self.set_account_email(email);
 
         let had_history = db.get_sync_state(&self.config_id, "history_id")?.is_some();
 
         if had_history {
             debug!(config_id = %self.config_id, "history_id exists, refreshing inbox state");
-            self.refresh_inbox_with_api(db, &api).await?;
+            self.refresh_inbox(db).await?;
             return Ok(());
         }
 
@@ -43,7 +51,7 @@ impl GmailConnector {
 
         info!(config_id = %self.config_id, "starting Gmail initial sync");
 
-        self.refresh_inbox_with_api(db, &api).await?;
+        self.refresh_inbox(db).await?;
 
         info!(config_id = %self.config_id, "Gmail initial sync complete");
         Ok(())
@@ -58,22 +66,14 @@ impl GmailConnector {
     /// Archive state is reconciled per thread, like Gmail itself: a thread is
     /// in the inbox while any of its messages carries `INBOX`, and every
     /// stored message of that thread is then unarchived.
-    pub(crate) async fn refresh_inbox(&self, db: &Database) -> anyhow::Result<()> {
-        let api = self.get_client().await?;
-        self.refresh_inbox_with_api(db, &api).await
-    }
-
     ///
     /// A full listing stores history (the first backfill, the hourly
     /// reconciliation, the catch-up after sleep or an expired cursor), so
     /// `new_message` hooks are suppressed for it: only mail delivered through
     /// the history feed is "just arrived" (CORE-04).
-    pub(crate) async fn refresh_inbox_with_api(
-        &self,
-        db: &Database,
-        api: &GmailApiClient,
-    ) -> anyhow::Result<()> {
-        void_core::hooks::without_hooks(self.refresh_inbox_listing(db, api)).await
+    pub(crate) async fn refresh_inbox(&self, db: &Database) -> anyhow::Result<()> {
+        let api = self.get_client().await?;
+        void_core::hooks::without_hooks(self.refresh_inbox_listing(db, &api)).await
     }
 
     async fn refresh_inbox_listing(
@@ -81,7 +81,7 @@ impl GmailConnector {
         db: &Database,
         api: &GmailApiClient,
     ) -> anyhow::Result<()> {
-        let connection_id = self.display_connection_id();
+        let connection_id = self.account_id();
 
         let mut inbox_ids: HashSet<String> = HashSet::new();
         let mut inbox_conversations: HashSet<String> = HashSet::new();
@@ -194,22 +194,14 @@ impl GmailConnector {
     /// Apply the history since the stored cursor. Returns how many new
     /// messages were stored (the poll loop speeds up while mail arrives).
     pub(crate) async fn incremental_sync(&self, db: &Database) -> anyhow::Result<usize> {
-        let api = self.get_client().await?;
-        self.incremental_sync_with_api(db, &api).await
-    }
-
-    pub(crate) async fn incremental_sync_with_api(
-        &self,
-        db: &Database,
-        api: &GmailApiClient,
-    ) -> anyhow::Result<usize> {
         let Some(history_id) = db.get_sync_state(&self.config_id, "history_id")? else {
             debug!("no history_id, skipping incremental sync");
             return Ok(0);
         };
+        let api = &self.get_client().await?;
         let mut arrived = 0usize;
 
-        let connection_id = self.display_connection_id();
+        let connection_id = self.account_id();
         let resp = match api.list_history(&history_id, Some("INBOX")).await {
             Ok(resp) => resp,
             Err(e @ (GmailError::HistoryExpired | GmailError::HistoryTruncated)) => {
@@ -225,7 +217,7 @@ impl GmailConnector {
                 // does: a change landing during the refresh is then replayed
                 // by the next poll instead of being skipped.
                 let profile = api.get_profile().await?;
-                self.refresh_inbox_with_api(db, api).await?;
+                self.refresh_inbox(db).await?;
                 if let Some(new_id) = profile.history_id {
                     db.set_sync_state(&self.config_id, "history_id", &new_id)?;
                 }
@@ -273,7 +265,7 @@ impl GmailConnector {
                                 let direction = if is_sent { "sent" } else { "new" };
                                 void_core::status!(
                                     "[gmail:{}] {} ({direction}) {subject} — {sender}",
-                                    self.display_connection_id(),
+                                    self.account_id(),
                                     time,
                                 );
                                 self.store_fetched(db, api, &msg).await?;
@@ -289,7 +281,10 @@ impl GmailConnector {
 
                 // UNREAD added/removed (read on the phone, in Gmail, or by
                 // `void` itself through mark_read) → mirror it locally.
-                for (changes, unread) in [(&record.labels_added, true), (&record.labels_removed, false)] {
+                for (changes, unread) in [
+                    (&record.labels_added, true),
+                    (&record.labels_removed, false),
+                ] {
                     for item in changes.iter().flatten() {
                         if item.label_ids.iter().any(|l| l == "UNREAD") {
                             self.set_unread(db, &connection_id, &item.message.id, unread)?;
@@ -424,7 +419,7 @@ impl GmailConnector {
         };
         let thread_id = msg.thread_id.as_deref().unwrap_or(msg_id);
         let from = msg.get_header("From").unwrap_or_default();
-        let connection_id = self.display_connection_id();
+        let connection_id = self.account_id();
         debug!(message_id = %msg_id, thread_id = %thread_id, from = %from, "storing message");
 
         let conv_id = format!("{}-{}", connection_id, thread_id);
@@ -549,7 +544,10 @@ impl GmailConnector {
         let Some(msg) = db.get_message_exact(&format!("{connection_id}-{message_id}"))? else {
             return Ok(());
         };
-        let mut metadata = msg.metadata.clone().unwrap_or_else(|| serde_json::json!({}));
+        let mut metadata = msg
+            .metadata
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
         if let Some(map) = metadata.as_object_mut() {
             map.insert("unread".into(), serde_json::json!(unread));
         }

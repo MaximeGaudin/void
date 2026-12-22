@@ -1,7 +1,4 @@
-use super::api_methods::{
-    build_reply_all_recipients, create_draft_with_api, list_draft_refs_with_api,
-    list_drafts_with_api, search_with_api,
-};
+use super::api_methods::{build_reply_all_recipients, create_draft_with_api, search_with_api};
 use super::*;
 use crate::api::{GmailApiClient, GmailMessage};
 use base64::Engine;
@@ -350,15 +347,14 @@ async fn refresh_inbox_reconciles_complete_inbox_without_date_filter() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let db = Database::open_in_memory().unwrap();
     // Simulated drift: `old1` is still in Gmail INBOX but locally archived
     // (the old 7d-window reconcile did this); `gone1` lost its INBOX label.
     seed_gmail_message_in(&db, "old1", "t1", true);
     seed_gmail_message_in(&db, "gone1", "t9", false);
 
-    let connector = test_connector();
-    connector.refresh_inbox_with_api(&db, &api).await.unwrap();
+    let connector = test_connector().with_api_base_url(&server.uri());
+    connector.refresh_inbox(&db).await.unwrap();
 
     let old1 = db.get_message("test-gmail-old1").unwrap().unwrap();
     assert!(!old1.is_archived, "INBOX message must be un-archived");
@@ -406,18 +402,14 @@ async fn incremental_sync_history_expired_falls_back_to_inbox_refresh() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let db = Database::open_in_memory().unwrap();
     db.set_sync_state("test-gmail", "history_id", "12345")
         .unwrap();
     seed_gmail_message_in(&db, "gone1", "t9", false);
     seed_gmail_message_in(&db, "still1", "t1", true);
 
-    let connector = test_connector();
-    connector
-        .incremental_sync_with_api(&db, &api)
-        .await
-        .unwrap();
+    let connector = test_connector().with_api_base_url(&server.uri());
+    connector.incremental_sync(&db).await.unwrap();
 
     let gone1 = db.get_message("test-gmail-gone1").unwrap().unwrap();
     assert!(gone1.is_archived, "archive state reconciled with Gmail");
@@ -443,9 +435,10 @@ fn archived(db: &Database, id: &str) -> bool {
 async fn run_incremental(server: &MockServer, db: &Database) {
     db.set_sync_state("test-gmail", "history_id", "100")
         .unwrap();
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
+
     test_connector()
-        .incremental_sync_with_api(db, &api)
+        .with_api_base_url(&server.uri())
+        .incremental_sync(db)
         .await
         .unwrap();
 }
@@ -468,9 +461,9 @@ async fn refresh_inbox_unarchives_whole_thread() {
     seed_gmail_message_in(&db, "first", "t1", true);
     seed_gmail_message_in(&db, "reply", "t1", true);
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
     test_connector()
-        .refresh_inbox_with_api(&db, &api)
+        .with_api_base_url(&server.uri())
+        .refresh_inbox(&db)
         .await
         .unwrap();
 
@@ -1711,8 +1704,10 @@ async fn list_draft_refs_paginates_without_fetching_drafts() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
-    let refs = list_draft_refs_with_api(&api, 100, None).await.unwrap();
+    let refs = wired_connector(&server)
+        .list_draft_refs(100, None)
+        .await
+        .unwrap();
     let ids: Vec<_> = refs
         .iter()
         .map(|r| {
@@ -1743,8 +1738,8 @@ async fn list_draft_refs_stops_at_max_and_passes_query() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
-    let refs = list_draft_refs_with_api(&api, 2, Some("to:alice"))
+    let refs = wired_connector(&server)
+        .list_draft_refs(2, Some("to:alice"))
         .await
         .unwrap();
     assert_eq!(refs.len(), 2);
@@ -1780,8 +1775,10 @@ async fn list_drafts_fetches_metadata_in_list_order_and_keeps_failed_ones() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
-    let drafts = list_drafts_with_api(&api, 100, None).await.unwrap();
+    let drafts = wired_connector(&server)
+        .list_drafts(100, None)
+        .await
+        .unwrap();
 
     let ids: Vec<_> = drafts.iter().map(|d| d.id.as_deref().unwrap()).collect();
     assert_eq!(ids, vec!["d1", "d2", "d3"]);

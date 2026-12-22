@@ -28,7 +28,10 @@ pub struct GmailConnector {
     credentials_file: Option<String>,
     store_path: std::path::PathBuf,
     poll_interval_secs: u64,
-    my_email: std::sync::Mutex<Option<String>>,
+    /// The account's address, learnt from the profile. It is the identity
+    /// of every stored row (`messages.connection_id`); `config_id` names the
+    /// connection in the config, `sync_state`, the token file and the limiter.
+    account: std::sync::Mutex<Option<String>>,
     /// One HTTP client for the connector's lifetime: keep-alive instead of a
     /// new TCP + TLS handshake on every poll.
     http: reqwest::Client,
@@ -55,7 +58,7 @@ impl GmailConnector {
             credentials_file: credentials_file.map(|s| s.to_string()),
             store_path: store_path.to_path_buf(),
             poll_interval_secs,
-            my_email: std::sync::Mutex::new(None),
+            account: std::sync::Mutex::new(None),
             http: crate::api::build_http_client(),
             limiter_store: std::sync::OnceLock::new(),
             token: std::sync::Mutex::new(None),
@@ -74,12 +77,18 @@ impl GmailConnector {
         auth::token_cache_path(&self.store_path, &self.config_id)
     }
 
-    fn display_connection_id(&self) -> String {
-        self.my_email
+    /// The connection id rows are stored under: the account address, or the
+    /// connection name until the profile was read (tests, offline CLI reads).
+    fn account_id(&self) -> String {
+        self.account
             .lock()
             .expect("mutex")
             .clone()
             .unwrap_or_else(|| self.config_id.clone())
+    }
+
+    fn set_account_email(&self, email: String) {
+        *self.account.lock().expect("mutex") = Some(email);
     }
 
     pub fn gmail_url(thread_id: &str) -> String {
