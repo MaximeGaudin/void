@@ -72,31 +72,13 @@ pub fn reconcile_inbox_conversations(
     connector: &str,
     inbox_conversation_ids: &HashSet<String>,
 ) -> Result<(usize, usize), DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, conversation_id, is_archived FROM messages WHERE connection_id = ?1 AND connector = ?2",
+    let (unarchived, archived) = super::reconcile_flag(
+        conn,
+        connection_id,
+        connector,
+        super::ReconcileFlag::Archived,
+        inbox_conversation_ids,
     )?;
-    let rows: Vec<(String, String, bool)> = stmt
-        .query_map(params![connection_id, connector], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get::<_, i32>(2)? != 0))
-        })?
-        .collect::<Result<_, _>>()?;
-
-    let mut unarchived = 0usize;
-    let mut archived = 0usize;
-    let mut mark_stmt = conn.prepare("UPDATE messages SET is_archived = ?2 WHERE id = ?1")?;
-
-    for (id, conv_id, was_archived) in &rows {
-        let should_archive = !inbox_conversation_ids.contains(conv_id);
-        if should_archive != *was_archived {
-            mark_stmt.execute(params![id, should_archive as i32])?;
-            if should_archive {
-                archived += 1;
-            } else {
-                unarchived += 1;
-            }
-        }
-    }
-
     Ok((unarchived, archived))
 }
 

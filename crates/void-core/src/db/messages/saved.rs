@@ -1,7 +1,7 @@
 use super::super::row::MESSAGE_COLUMNS;
 use std::collections::HashSet;
 
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 
 use super::super::filter::Filter;
 use super::super::row;
@@ -10,41 +10,20 @@ use crate::models::Message;
 
 /// Reconcile `is_saved` for a connection: messages whose external_id is in
 /// `saved_external_ids` get `is_saved = 1`, all others get `is_saved = 0`.
+/// Returns `(newly_saved, newly_unsaved)`.
 pub fn reconcile_saved(
     conn: &Connection,
     connection_id: &str,
     connector: &str,
     saved_external_ids: &HashSet<String>,
 ) -> Result<(usize, usize), DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT external_id, is_saved FROM messages WHERE connection_id = ?1 AND connector = ?2",
-    )?;
-    let rows: Vec<(String, bool)> = stmt
-        .query_map(params![connection_id, connector], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? != 0))
-        })?
-        .collect::<Result<_, _>>()?;
-
-    let mut newly_saved = 0usize;
-    let mut newly_unsaved = 0usize;
-
-    let mut mark_stmt = conn.prepare(
-        "UPDATE messages SET is_saved = ?3 WHERE connection_id = ?1 AND external_id = ?2",
-    )?;
-
-    for (ext_id, was_saved) in &rows {
-        let should_save = saved_external_ids.contains(ext_id);
-        if should_save != *was_saved {
-            mark_stmt.execute(params![connection_id, ext_id, should_save as i32])?;
-            if should_save {
-                newly_saved += 1;
-            } else {
-                newly_unsaved += 1;
-            }
-        }
-    }
-
-    Ok((newly_saved, newly_unsaved))
+    super::reconcile_flag(
+        conn,
+        connection_id,
+        connector,
+        super::ReconcileFlag::Saved,
+        saved_external_ids,
+    )
 }
 
 fn saved_filter(

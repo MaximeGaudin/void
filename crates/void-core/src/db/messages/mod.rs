@@ -24,6 +24,69 @@ const DEDUP_CONTEXT_CLAUSE_UNARCHIVED: &str =
 pub(super) const DEDUP_CONTEXT_CLAUSE_ALIASED: &str =
     " AND (m.context_id IS NULL OR m.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = m.context_id ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))";
 
+/// A boolean message column kept in step with a set of keys reported by the
+/// server (Gmail inbox threads, Slack saved items).
+#[derive(Clone, Copy)]
+pub(super) enum ReconcileFlag {
+    /// `is_archived = 0` for messages of the listed conversations, 1 otherwise.
+    Archived,
+    /// `is_saved = 1` for the listed external ids, 0 otherwise.
+    Saved,
+}
+
+impl ReconcileFlag {
+    /// (flag column, key column, value for keys in the set, value otherwise)
+    fn spec(self) -> (&'static str, &'static str, i32, i32) {
+        match self {
+            Self::Archived => ("is_archived", "conversation_id", 0, 1),
+            Self::Saved => ("is_saved", "external_id", 1, 0),
+        }
+    }
+}
+
+/// Set `flag` on every message of `connection_id`/`connector` from membership
+/// of its key in `keys`, with two set-based `UPDATE`s instead of loading every
+/// row. Returns `(rows set to the in-set value, rows set to the other value)`.
+/// Callers run it inside a transaction.
+pub(super) fn reconcile_flag(
+    conn: &rusqlite::Connection,
+    connection_id: &str,
+    connector: &str,
+    flag: ReconcileFlag,
+    keys: &std::collections::HashSet<String>,
+) -> Result<(usize, usize), crate::error::DbError> {
+    use rusqlite::params;
+    let (column, key_column, in_value, out_value) = flag.spec();
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS reconcile_keys (k TEXT PRIMARY KEY);
+         DELETE FROM temp.reconcile_keys;",
+    )?;
+    {
+        let mut insert =
+            conn.prepare("INSERT OR IGNORE INTO temp.reconcile_keys (k) VALUES (?1)")?;
+        for key in keys {
+            insert.execute(params![key])?;
+        }
+    }
+    let scope = "connection_id = ?1 AND connector = ?2";
+    let set_in = conn.execute(
+        &format!(
+            "UPDATE messages SET {column} = ?3 WHERE {scope} AND {column} != ?3
+               AND {key_column} IN (SELECT k FROM temp.reconcile_keys)"
+        ),
+        params![connection_id, connector, in_value],
+    )?;
+    let set_out = conn.execute(
+        &format!(
+            "UPDATE messages SET {column} = ?3 WHERE {scope} AND {column} != ?3
+               AND {key_column} NOT IN (SELECT k FROM temp.reconcile_keys)"
+        ),
+        params![connection_id, connector, out_value],
+    )?;
+    conn.execute_batch("DROP TABLE temp.reconcile_keys")?;
+    Ok((set_in, set_out))
+}
+
 pub use archive::{bulk_archive_before, mark_archived_with_context, update_metadata};
 pub use inbox::{
     backfill_avatar_urls, enrich_with_context, messages_pending_file_download,
