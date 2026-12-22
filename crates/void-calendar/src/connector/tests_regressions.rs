@@ -351,3 +351,60 @@ async fn incremental_sync_follows_next_page_token() {
         Some("tok2")
     );
 }
+
+// CAL-06: a calendar added after the first sync is backfilled.
+#[tokio::test]
+async fn calendar_added_later_is_backfilled() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+    let server = MockServer::start().await;
+    let team = "/calendar/v3/calendars/team/events";
+    let soon = (chrono::Utc::now() + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    Mock::given(method("GET"))
+        .and(path(team))
+        .and(query_param("singleEvents", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [timed_event("t1", "Team offsite", &soon)]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(team))
+        .and(query_param_is_missing("singleEvents"))
+        .and(query_param_is_missing("syncToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [], "nextSyncToken": "team-tok"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(team))
+        .and(query_param("syncToken", "team-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [], "nextSyncToken": "team-tok"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [], "nextSyncToken": "tok"
+        })))
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap(); // primary synced earlier
+    let c = conn(&server, &["primary", "team"]);
+    c.initial_sync(&db).await.unwrap();
+    assert_eq!(stored_titles(&db), ["Team offsite"]);
+    assert_eq!(
+        db.get_sync_state("cal", "sync_token:team").unwrap().as_deref(),
+        Some("team-tok")
+    );
+    // Restart with every token present: no network at all.
+    let before = server.received_requests().await.unwrap().len();
+    c.initial_sync(&db).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
+}

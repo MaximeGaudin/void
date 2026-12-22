@@ -112,38 +112,55 @@ impl CalendarConnector {
         Ok(())
     }
 
+    /// Backfill every calendar that has no sync token yet.
+    ///
+    /// Decided per calendar: a calendar added to `calendar_ids` later, or one
+    /// whose first sync failed after another calendar succeeded, is still
+    /// backfilled. No network call is made when every calendar has a token.
     pub(crate) async fn initial_sync(&self, db: &Database) -> anyhow::Result<()> {
-        let has_sync_tokens = self
-            .calendar_ids
-            .iter()
-            .any(|cal_id| self.sync_token(db, cal_id).ok().flatten().is_some());
-
-        if has_sync_tokens {
-            debug!(connection_id = %self.connection_id, "skipping initial sync — sync tokens exist, incremental will catch up");
+        let mut pending = Vec::new();
+        for cal_id in &self.calendar_ids {
+            if self.sync_token(db, cal_id)?.is_none() {
+                pending.push(cal_id.as_str());
+            }
+        }
+        if pending.is_empty() {
+            debug!(connection_id = %self.connection_id, "skipping initial sync — every calendar has a sync token");
             return Ok(());
         }
 
         let api = self.get_client().await?;
-        info!(connection_id = %self.connection_id, "starting Calendar initial sync");
+        info!(connection_id = %self.connection_id, calendars = pending.len(), "starting Calendar initial sync");
 
         let mut progress = void_core::progress::BackfillProgress::new(
             &format!("calendar:{}", self.connection_id),
             "events",
         );
-        progress.set_pages(self.calendar_ids.len() as u64);
+        progress.set_pages(pending.len() as u64);
 
-        for cal_id in &self.calendar_ids {
-            let stored = self.backfill_calendar(&api, db, cal_id).await?;
+        for cal_id in pending {
+            let stored = self.bootstrap_calendar(&api, db, cal_id).await?;
             progress.inc(stored);
-            // timeMin/timeMax/singleEvents backfill does not yield a sync token; paginate
-            // without filters to obtain one for incremental sync (Google Calendar API guide).
-            self.acquire_sync_token(&api, db, cal_id).await?;
             progress.inc_page();
         }
 
         progress.finish();
         info!(connection_id = %self.connection_id, events = progress.items, "Calendar initial sync complete");
         Ok(())
+    }
+
+    /// First sync of one calendar: store its window, then get a sync token.
+    async fn bootstrap_calendar(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+    ) -> anyhow::Result<u64> {
+        let stored = self.backfill_calendar(api, db, cal_id).await?;
+        // timeMin/timeMax/singleEvents backfill does not yield a sync token; paginate
+        // without filters to obtain one for incremental sync (Google Calendar API guide).
+        self.acquire_sync_token(api, db, cal_id).await?;
+        Ok(stored)
     }
 
     /// List the backfill window of `cal_id` with recurring events expanded
@@ -431,7 +448,7 @@ impl CalendarConnector {
         for cal_id in &self.calendar_ids {
             if self.sync_token(db, cal_id)?.is_none() {
                 debug!(calendar = %cal_id, "no sync_token, bootstrapping");
-                self.acquire_sync_token(&api, db, cal_id).await?;
+                self.bootstrap_calendar(&api, db, cal_id).await?;
             }
             let Some(sync_token) = self.sync_token(db, cal_id)? else {
                 continue;

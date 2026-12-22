@@ -83,6 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Calendar** — the synced window (30 days back, 90 days ahead) now rolls forward. It was fetched once per store, so about three months after setup unchanged recurring meetings (and events planned far ahead) disappeared from `void calendar`. The window is extended when less than 60 days are left; existing stores catch up on the next poll.
 - **Calendar** — editing, moving or deleting a whole recurring series is now reflected locally. When the change feed delivers the series itself rather than its occurrences, the stored occurrences are replaced by a fresh listing of the series (or removed when it is deleted) instead of the series being stored as one event at its first date and old occurrences lingering as phantom meetings.
 - **Calendar** — a change set larger than one page (after a long offline period or a bulk import) is now applied in full. Only the first page was read, so the sync token never advanced and every poll re-applied the same page.
+- **Calendar** — a calendar added to `calendar_ids` after the first sync is now backfilled. The backfill was skipped for every calendar as soon as one had been synced, so only later changes of the new calendar were stored. The same applied when the first sync failed part-way.
 
 ## [0.16.0] - 2026-11-15
 
