@@ -73,22 +73,12 @@ impl std::fmt::Debug for InstalledCredentials {
 
 impl TokenCache {
     pub fn load(path: &Path) -> Result<Self, GmailError> {
-        debug!(path = %path.display(), "loading token cache");
-        let content = std::fs::read_to_string(path).map_err(|e| {
-            GmailError::Auth(format!(
-                "failed to read token cache at {}: {e}",
-                path.display()
-            ))
-        })?;
-        serde_json::from_str(&content).map_err(|e| GmailError::Parse(e.to_string()))
+        void_core::oauth::load_json(path, "Google token").map_err(oauth_error)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), GmailError> {
-        debug!(path = %path.display(), "saving token cache");
-        let content = serde_json::to_string_pretty(self).map_err(GmailError::from)?;
-        // Holds OAuth access/refresh tokens — keep it owner-only.
-        void_core::config::write_secure(path, content)?;
-        Ok(())
+        // Holds OAuth access/refresh tokens — owner-only, written atomically.
+        void_core::oauth::save_json(path, self).map_err(oauth_error)
     }
 
     /// Whether the access token expires within `margin_secs` (or has no
@@ -104,6 +94,15 @@ impl TokenCache {
         if self.refresh_token.is_none() {
             self.refresh_token = prior;
         }
+    }
+}
+
+/// Map a shared OAuth error into this crate's error type.
+pub(crate) fn oauth_error(e: void_core::oauth::OAuthError) -> GmailError {
+    match e {
+        void_core::oauth::OAuthError::Decode(msg) => GmailError::Parse(msg),
+        void_core::oauth::OAuthError::Io(e) => GmailError::Io(e),
+        void_core::oauth::OAuthError::Auth(msg) => GmailError::Auth(msg),
     }
 }
 
@@ -421,10 +420,7 @@ mod tests {
         let err = TokenCache::load(&path).unwrap_err();
         match err {
             GmailError::Auth(msg) => {
-                assert!(
-                    msg.contains("failed to read token cache"),
-                    "unexpected message: {msg}"
-                );
+                assert!(msg.contains("void setup"), "unexpected message: {msg}");
             }
             other => panic!("expected Auth error, got {other:?}"),
         }

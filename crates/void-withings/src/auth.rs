@@ -8,13 +8,11 @@
 //!   so the token file — not the config — is the source of truth and is
 //!   rewritten on each refresh.
 
-use std::io::{BufRead, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::envelope::unwrap_body;
 use crate::error::WithingsError;
@@ -65,26 +63,12 @@ impl std::fmt::Debug for TokenCache {
 
 impl TokenCache {
     pub fn load(path: &Path) -> Result<Self, WithingsError> {
-        debug!(path = %path.display(), "loading Withings token cache");
-        let content = std::fs::read_to_string(path).map_err(|e| {
-            WithingsError::Auth(format!(
-                "no Withings token at {} ({e}) — run `void setup` to authorize",
-                path.display()
-            ))
-        })?;
-        serde_json::from_str(&content).map_err(|e| WithingsError::Decode(e.to_string()))
+        void_core::oauth::load_json(path, "Withings token").map_err(oauth_error)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), WithingsError> {
-        debug!(path = %path.display(), "saving Withings token cache");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let content =
-            serde_json::to_string_pretty(self).map_err(|e| WithingsError::Decode(e.to_string()))?;
-        // Holds OAuth access/refresh tokens — keep it owner-only.
-        void_core::config::write_secure(path, content)?;
-        Ok(())
+        // Holds OAuth access/refresh tokens — owner-only, written atomically.
+        void_core::oauth::save_json(path, self).map_err(oauth_error)
     }
 
     /// True when the access token is expired or close enough that a call would
@@ -126,141 +110,46 @@ pub async fn authorize_interactive(
         ))
     })?;
 
-    let state = format!(
-        "{:x}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    );
+    let state = void_core::oauth::random_state();
     let auth_url = authorize_url(client_id, &state, OAUTH_REDIRECT_URI);
 
     eprintln!("\nOpening browser for Withings authorization...");
     eprintln!("If it doesn't open, visit this URL manually:\n{auth_url}\n");
     open::that(&auth_url).ok();
 
-    let code = wait_for_auth_code(&listener, &state)?;
+    // The wait blocks on the socket: keep it off the async workers.
+    let code = tokio::task::spawn_blocking(move || wait_for_auth_code(&listener, &state))
+        .await
+        .map_err(|e| WithingsError::Auth(format!("redirect listener failed: {e}")))??;
     info!("Withings authorization code received");
 
     // Withings invalidates the code after ~30s: exchange right now.
     exchange_code(http, client_id, client_secret, &code, api_base).await
 }
 
-/// How long to keep the loopback server up waiting for the redirect.
-const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
-
-/// Serve the loopback port until the redirect arrives, then extract `code`.
-///
-/// Browsers open more than one connection to a page: a speculative preconnect,
-/// a `/favicon.ico` fetch, sometimes an HTTPS probe. Answering only the first
-/// connection loses the real redirect, so every request is read and anything
-/// that is not the callback gets a 404 while the wait continues.
+/// Serve the loopback port until the redirect arrives, then extract `code`
+/// (shared implementation: browser noise skipped, `state` checked, 180 s
+/// deadline).
 fn wait_for_auth_code(
     listener: &TcpListener,
     expected_state: &str,
 ) -> Result<String, WithingsError> {
-    listener.set_nonblocking(false).ok();
-    let deadline = Instant::now() + CALLBACK_TIMEOUT;
-
-    loop {
-        if Instant::now() >= deadline {
-            return Err(WithingsError::Auth(
-                "timed out waiting for the Withings redirect — re-run `void setup` to try again"
-                    .into(),
-            ));
-        }
-
-        let (mut stream, _) = listener
-            .accept()
-            .map_err(|e| WithingsError::Auth(format!("failed to accept the redirect: {e}")))?;
-        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-
-        let mut reader = std::io::BufReader::new(&stream);
-        let mut request_line = String::new();
-        // A preconnect socket carries no bytes: drop it and keep waiting.
-        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-            debug!("ignoring an empty connection on the callback port");
-            continue;
-        }
-
-        let path = match request_line.split_whitespace().nth(1) {
-            Some(path) => path.to_string(),
-            None => {
-                debug!(request = %request_line.trim(), "ignoring a malformed request");
-                continue;
-            }
-        };
-
-        if !is_callback_request(&path) {
-            debug!(path = %path, "ignoring a request that is not the redirect");
-            respond(&mut stream, "HTTP/1.1 404 Not Found", NOT_FOUND_HTML);
-            continue;
-        }
-
-        let outcome = parse_callback_path(&path, expected_state);
-        match &outcome {
-            Ok(_) => respond(&mut stream, "HTTP/1.1 200 OK", SUCCESS_HTML),
-            Err(_) => respond(&mut stream, "HTTP/1.1 400 Bad Request", FAILURE_HTML),
-        }
-        return outcome;
-    }
+    void_core::oauth::wait_for_redirect(
+        listener,
+        void_core::oauth::RedirectWait {
+            provider: "Withings",
+            expected_state,
+            timeout: void_core::oauth::DEFAULT_REDIRECT_TIMEOUT,
+        },
+    )
+    .map_err(oauth_error)
 }
 
-const SUCCESS_HTML: &str = "<!DOCTYPE html><html><body><h2>Withings authorization complete</h2>\
-    <p>You can close this tab and return to your terminal.</p></body></html>";
-const FAILURE_HTML: &str = "<!DOCTYPE html><html><body><h2>Withings authorization failed</h2>\
-    <p>Return to your terminal for next steps.</p></body></html>";
-const NOT_FOUND_HTML: &str =
-    "<!DOCTYPE html><html><body><p>Waiting for the Withings redirect.</p></body></html>";
-
-/// Only the OAuth redirect carries `code` or `error`; everything else the
-/// browser asks for on this port is noise.
-fn is_callback_request(path: &str) -> bool {
-    let query = match path.split_once('?') {
-        Some((_, query)) => query,
-        None => return false,
-    };
-    query
-        .split('&')
-        .filter_map(|pair| pair.split('=').next())
-        .any(|key| key == "code" || key == "error")
-}
-
-fn respond(stream: &mut std::net::TcpStream, status_line: &str, body: &str) {
-    let response = format!(
-        "{status_line}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes()).ok();
-}
-
-/// Validate the redirect query and return the authorization code.
-pub fn parse_callback_path(path: &str, expected_state: &str) -> Result<String, WithingsError> {
-    let url = url::Url::parse(&format!("http://localhost{path}"))
-        .map_err(|e| WithingsError::Auth(format!("unparseable redirect URL: {e}")))?;
-
-    let mut code = None;
-    let mut state = None;
-    let mut error = None;
-    for (key, value) in url.query_pairs() {
-        match key.as_ref() {
-            "code" => code = Some(value.to_string()),
-            "state" => state = Some(value.to_string()),
-            "error" => error = Some(value.to_string()),
-            _ => {}
-        }
+fn oauth_error(e: void_core::oauth::OAuthError) -> WithingsError {
+    match e {
+        void_core::oauth::OAuthError::Decode(msg) => WithingsError::Decode(msg),
+        other => WithingsError::Auth(other.to_string()),
     }
-
-    if let Some(error) = error {
-        return Err(WithingsError::Auth(format!(
-            "Withings authorization error: {error}"
-        )));
-    }
-    match state {
-        Some(state) if state == expected_state => {}
-        Some(_) => return Err(WithingsError::Auth("OAuth state mismatch".into())),
-        None => return Err(WithingsError::Auth("redirect is missing state".into())),
-    }
-    code.ok_or_else(|| {
-        WithingsError::Auth("no authorization code in redirect (did you deny access?)".into())
-    })
 }
 
 /// Exchange an authorization code for the first token pair.
@@ -461,19 +350,6 @@ mod tests {
     }
 
     #[test]
-    fn only_requests_carrying_code_or_error_count_as_the_redirect() {
-        assert!(is_callback_request("/callback?code=abc&state=st"));
-        assert!(is_callback_request(
-            "/callback?error=access_denied&state=st"
-        ));
-        assert!(!is_callback_request("/favicon.ico"));
-        assert!(!is_callback_request("/"));
-        assert!(!is_callback_request("/callback"));
-        // A query that merely mentions the word is not a code parameter.
-        assert!(!is_callback_request("/callback?decoded=1"));
-    }
-
-    #[test]
     fn browser_noise_before_the_redirect_is_skipped() {
         use std::io::{Read, Write};
         use std::net::TcpStream;
@@ -537,24 +413,6 @@ mod tests {
         let err = wait_for_auth_code(&listener, "expected").unwrap_err();
         assert!(err.to_string().contains("state mismatch"));
         assert!(browser.join().unwrap().contains("400 Bad Request"));
-    }
-
-    #[test]
-    fn callback_path_yields_the_code() {
-        let code = parse_callback_path("/callback?code=abc&state=st", "st").unwrap();
-        assert_eq!(code, "abc");
-    }
-
-    #[test]
-    fn callback_path_rejects_a_state_mismatch() {
-        let err = parse_callback_path("/callback?code=abc&state=other", "st").unwrap_err();
-        assert!(err.to_string().contains("state mismatch"));
-    }
-
-    #[test]
-    fn callback_path_surfaces_a_denial() {
-        let err = parse_callback_path("/callback?error=access_denied&state=st", "st").unwrap_err();
-        assert!(err.to_string().contains("access_denied"));
     }
 
     #[test]
