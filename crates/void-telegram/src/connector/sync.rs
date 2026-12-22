@@ -12,7 +12,6 @@ use tracing::{debug, info, warn};
 
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
-use void_core::progress::BackfillProgress;
 
 use super::extract;
 use super::ids;
@@ -34,8 +33,16 @@ pub(super) async fn run_sync(
     info!(connection_id, "telegram live update stream started");
 
     let backfill_task = async {
-        if let Err(e) = backfill_dialogs(client, db, connection_id).await {
-            warn!(connection_id, error = %e, "telegram backfill failed");
+        let mut source = super::backfill::ClientHistory { client };
+        match super::backfill::backfill_dialogs(&mut source, db, connection_id).await {
+            Ok(0) => {}
+            Ok(failed) => {
+                warn!(
+                    connection_id,
+                    failed, "telegram backfill incomplete, will retry on next start"
+                )
+            }
+            Err(e) => warn!(connection_id, error = %e, "telegram backfill failed"),
         }
         void_core::status!("[telegram:{connection_id}] listening for new messages");
     };
@@ -59,80 +66,6 @@ pub(super) async fn run_sync(
             result = &mut updates_task => return result,
         }
     }
-}
-
-async fn backfill_dialogs(
-    client: &Client,
-    db: &Arc<Database>,
-    connection_id: &str,
-) -> anyhow::Result<()> {
-    info!(connection_id, "starting telegram dialog backfill");
-    let mut progress = BackfillProgress::new("telegram", "dialogs");
-
-    let mut dialogs = client.iter_dialogs();
-
-    while let Some(dialog) = dialogs.next().await? {
-        let peer = dialog.peer();
-        let chat_id = peer.id().to_string();
-        let conv_external_id = ids::conversation_external_id(connection_id, &chat_id);
-
-        let kind = conversation_kind(peer);
-
-        let conv = Conversation {
-            id: ids::conversation_row_id(connection_id, &chat_id),
-            connection_id: connection_id.to_string(),
-            connector: "telegram".to_string(),
-            external_id: conv_external_id.clone(),
-            name: peer.name().map(|n| n.to_string()),
-            kind,
-            last_message_at: None,
-            unread_count: 0,
-            is_muted: false,
-            metadata: None,
-        };
-        db.upsert_conversation(&conv)?;
-
-        backfill_messages(client, db, connection_id, peer, &chat_id, &conv.id).await?;
-
-        progress.inc(1);
-    }
-
-    progress.finish();
-    info!(
-        connection_id,
-        dialogs = progress.items,
-        "telegram backfill complete"
-    );
-    Ok(())
-}
-
-async fn backfill_messages(
-    client: &Client,
-    db: &Arc<Database>,
-    connection_id: &str,
-    peer: &Peer,
-    chat_id: &str,
-    conv_id: &str,
-) -> anyhow::Result<()> {
-    let peer_ref = peer
-        .to_ref()
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .ok_or_else(|| anyhow::anyhow!("could not resolve peer ref for backfill"))?;
-    let mut messages = client.iter_messages(peer_ref).limit(100);
-
-    while let Some(msg) = messages.next().await? {
-        let external_id = ids::message_external_id(connection_id, chat_id, msg.id());
-
-        if db.message_exists(connection_id, &external_id)? {
-            break;
-        }
-
-        let void_msg = tg_message_to_void(&msg, connection_id, chat_id, conv_id);
-        db.upsert_message(&void_msg)?;
-    }
-
-    Ok(())
 }
 
 async fn handle_update(
@@ -217,7 +150,7 @@ async fn handle_new_message(
 
 /// Telegram communities group several chats under one umbrella; they hold
 /// conversations like a group does, so they are stored as groups.
-fn conversation_kind(peer: &Peer) -> ConversationKind {
+pub(crate) fn conversation_kind(peer: &Peer) -> ConversationKind {
     match peer {
         Peer::User(_) => ConversationKind::Dm,
         Peer::Group(_) | Peer::Community(_) => ConversationKind::Group,

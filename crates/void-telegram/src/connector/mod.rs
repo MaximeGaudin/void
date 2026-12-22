@@ -1,3 +1,4 @@
+mod backfill;
 mod connector_trait;
 mod extract;
 mod ids;
