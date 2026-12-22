@@ -79,17 +79,15 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
         anyhow::bail!("No downloadable media in metadata.");
     }
 
-    let connector = build_telegram_connector(args.connection.as_deref(), cfg)?;
+    let conv = db
+        .get_conversation(&msg.conversation_id)?
+        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
+    let (raw_msg_id, raw_chat_id) =
+        download_ids(&msg.external_id, &conv.external_id, &msg.connection_id)?;
 
-    let raw_msg_id_str = msg.external_id.rsplit('_').next().unwrap_or("0");
-    let raw_msg_id: i32 = raw_msg_id_str.parse().unwrap_or(0);
-
-    let raw_chat_id: i64 = msg
-        .external_id
-        .split('_')
-        .nth(2)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let conn_id =
+        super::resolve::resolve_forward_connection(args.connection.as_deref(), &msg.connection_id);
+    let connector = build_telegram_connector(Some(conn_id), cfg)?;
 
     eprintln!("Downloading media from Telegram...");
 
@@ -98,6 +96,36 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
     crate::commands::write_download(&args.out, &data)?;
     eprintln!("Saved to {} ({} bytes).", args.out, data.len());
     Ok(())
+}
+
+/// Telegram `(message id, chat id)` of a stored message.
+///
+/// The message external id is `telegram_<connection>_…_<message id>`; the
+/// chat id is only in the conversation external id,
+/// `telegram_<connection>_<chat id>`. The connection id may contain `_`,
+/// and a channel's chat id is negative (`-100…`).
+fn download_ids(
+    message_external_id: &str,
+    conversation_external_id: &str,
+    connection_id: &str,
+) -> anyhow::Result<(i32, i64)> {
+    let message_id = message_external_id
+        .rsplit('_')
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Cannot read a Telegram message id from \"{message_external_id}\"")
+        })?;
+    let prefix = format!("telegram_{connection_id}_");
+    let chat_id = conversation_external_id
+        .strip_prefix(&prefix)
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Cannot read a Telegram chat id from conversation \"{conversation_external_id}\""
+            )
+        })?;
+    Ok((message_id, chat_id))
 }
 
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
@@ -129,4 +157,36 @@ async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
 
     eprintln!("Message forwarded (id: {fwd_id})");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::download_ids;
+
+    #[test]
+    fn chat_id_comes_from_the_conversation_not_the_message() {
+        assert_eq!(
+            download_ids(
+                "telegram_telegram_4242",
+                "telegram_telegram_-1001234567890",
+                "telegram"
+            )
+            .unwrap(),
+            (4242, -1_001_234_567_890)
+        );
+    }
+
+    #[test]
+    fn connection_ids_with_underscores_are_handled() {
+        assert_eq!(
+            download_ids("telegram_my_tg_99", "telegram_my_tg_777000", "my_tg").unwrap(),
+            (99, 777_000)
+        );
+    }
+
+    #[test]
+    fn unparseable_ids_are_errors_not_zero() {
+        assert!(download_ids("telegram_tg_x", "telegram_tg_1", "tg").is_err());
+        assert!(download_ids("telegram_tg_1", "telegram_other_1", "tg").is_err());
+    }
 }
