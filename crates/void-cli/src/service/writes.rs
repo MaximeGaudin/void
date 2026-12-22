@@ -185,7 +185,7 @@ pub async fn send(
     let msg_id = if plugin.uses_daemon_rpc && is_daemon_running(store_path) {
         void_whatsapp::rpc::send_message(store_path, &connection.id, &to, content).await?
     } else {
-        let conn = connector_factory::build_connector(connection, store_path)?;
+        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
         conn.send_message(&to, content).await?
     };
     Ok(OutboundResult::immediate(msg_id))
@@ -280,7 +280,7 @@ pub async fn reply(
         )
         .await?
     } else {
-        let conn = connector_factory::build_connector(connection, store_path)?;
+        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
         conn.reply(&reply_id, content, params.in_thread).await?
     };
     Ok(OutboundResult::immediate(sent_id))
