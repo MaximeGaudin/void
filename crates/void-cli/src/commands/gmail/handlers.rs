@@ -3,7 +3,7 @@ use void_core::connector::Connector;
 use crate::commands::connector_factory::build_gmail_connector;
 
 use super::{
-    strip_void_id_prefix, AttachmentArgs, BatchModifyArgs, DraftAction, DraftCommand, DraftsArgs,
+    to_gmail_id, AttachmentArgs, BatchModifyArgs, DraftAction, DraftCommand, DraftsArgs,
     ForwardArgs, GmailArgs, GmailCommand, LabelModifyArgs, LabelsArgs, SearchArgs, ThreadArgs,
     UrlArgs,
 };
@@ -62,7 +62,8 @@ async fn run_search(args: &SearchArgs) -> anyhow::Result<()> {
 
 async fn run_thread(args: &ThreadArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
-    let thread = connector.get_thread(&args.thread_id, args.live).await?;
+    let thread_id = to_gmail_id(&args.thread_id, connector.connection_id());
+    let thread = connector.get_thread(thread_id, args.live).await?;
 
     let msgs: Vec<serde_json::Value> = thread
         .messages
@@ -107,7 +108,7 @@ async fn run_thread(args: &ThreadArgs) -> anyhow::Result<()> {
 }
 
 fn run_url(args: &UrlArgs) -> anyhow::Result<()> {
-    let url = void_gmail::connector::GmailConnector::gmail_url(&args.thread_id);
+    let url = void_gmail::connector::GmailConnector::gmail_url(to_gmail_id(&args.thread_id, ""));
     println!("{url}");
     Ok(())
 }
@@ -153,8 +154,9 @@ async fn run_label_modify(args: &LabelModifyArgs) -> anyhow::Result<()> {
         anyhow::bail!("Specify at least --add or --remove labels.");
     }
 
+    let thread_id = to_gmail_id(&args.thread_id, connector.connection_id());
     connector
-        .modify_thread_labels(&args.thread_id, &add_labels, &remove_labels)
+        .modify_thread_labels(thread_id, &add_labels, &remove_labels)
         .await?;
 
     eprintln!(
@@ -182,7 +184,11 @@ async fn run_batch_modify(args: &BatchModifyArgs) -> anyhow::Result<()> {
         anyhow::bail!("Specify at least --add or --remove labels.");
     }
 
-    let ids: Vec<&str> = args.message_ids.iter().map(|s| s.as_str()).collect();
+    let ids: Vec<&str> = args
+        .message_ids
+        .iter()
+        .map(|s| to_gmail_id(s, connector.connection_id()))
+        .collect();
     connector
         .batch_modify(&ids, &add_labels, &remove_labels)
         .await?;
@@ -257,7 +263,10 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
         DraftAction::Create(a) => {
             let connector = build_gmail_connector(a.connection.as_deref())?;
             let files: Vec<&std::path::Path> = a.file.iter().map(std::path::Path::new).collect();
-            let reply_to = a.reply_to.as_deref().map(strip_void_id_prefix);
+            let reply_to = a
+                .reply_to
+                .as_deref()
+                .map(|id| to_gmail_id(id, connector.connection_id()));
             let draft = connector
                 .create_draft(
                     void_gmail::connector::DraftRecipients {
@@ -288,7 +297,10 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
         DraftAction::Update(a) => {
             let connector = build_gmail_connector(a.connection.as_deref())?;
             let files: Vec<&std::path::Path> = a.file.iter().map(std::path::Path::new).collect();
-            let reply_to = a.reply_to.as_deref().map(strip_void_id_prefix);
+            let reply_to = a
+                .reply_to
+                .as_deref()
+                .map(|id| to_gmail_id(id, connector.connection_id()));
             let draft = connector
                 .update_draft(
                     &a.draft_id,
@@ -376,7 +388,10 @@ async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
 async fn run_attachment(args: &AttachmentArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
     let data = connector
-        .get_attachment_data(&args.message_id, &args.attachment_id)
+        .get_attachment_data(
+            to_gmail_id(&args.message_id, connector.connection_id()),
+            &args.attachment_id,
+        )
         .await?;
 
     crate::commands::write_download(&args.out, &data)?;

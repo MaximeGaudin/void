@@ -9,54 +9,74 @@ pub async fn run(args: &GmailArgs) -> anyhow::Result<()> {
     handlers::dispatch(args).await
 }
 
-/// Strip the void internal ID prefix from a Gmail message or thread ID.
+/// Turn an id printed by void (`{connection}-{gmail_id}`, where the prefix is
+/// the connection id or the account's e-mail address) into the bare Gmail id
+/// the API expects. A bare Gmail id is returned unchanged.
 ///
-/// Void stores IDs as `{connection_id}-{external_id}`, e.g.
-/// `owner@example.com-19c9ae5982d4b217`. Gmail IDs are pure hex and
-/// never contain `@`, so the presence of `@` is an unambiguous indicator
-/// that the void prefix must be stripped before passing the ID to the API.
-pub(super) fn strip_void_id_prefix(id: &str) -> &str {
-    if let Some(at_pos) = id.find('@') {
-        if let Some(dash_offset) = id[at_pos..].find('-') {
-            return &id[at_pos + dash_offset + 1..];
+/// The known connection id is stripped first. Otherwise the part after the
+/// last `-` is used when it is hexadecimal: Gmail message and thread ids are
+/// hex and never contain `-`, while the prefix may (`gmail-...`,
+/// `me@my-company.com-...`).
+pub(super) fn to_gmail_id<'a>(id: &'a str, connection_id: &str) -> &'a str {
+    if !connection_id.is_empty() {
+        if let Some(rest) = id
+            .strip_prefix(connection_id)
+            .and_then(|r| r.strip_prefix('-'))
+        {
+            if !rest.is_empty() {
+                return rest;
+            }
         }
     }
-    id
+    match id.rsplit_once('-') {
+        Some((_, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_hexdigit()) => {
+            tail
+        }
+        _ => id,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::strip_void_id_prefix;
+    use super::to_gmail_id;
 
     #[test]
-    fn strip_void_prefix_removes_connection_prefix() {
+    fn strips_email_prefix() {
         assert_eq!(
-            strip_void_id_prefix("owner@example.com-19c9ae5982d4b217"),
+            to_gmail_id("owner@example.com-19c9ae5982d4b217", "work"),
             "19c9ae5982d4b217"
         );
-    }
-
-    #[test]
-    fn strip_void_prefix_handles_personal_email() {
         assert_eq!(
-            strip_void_id_prefix("me@maxime.ly-abcdef1234567890"),
+            to_gmail_id("me@maxime.ly-abcdef1234567890", ""),
             "abcdef1234567890"
         );
     }
 
     #[test]
-    fn strip_void_prefix_passthrough_raw_gmail_id() {
-        assert_eq!(strip_void_id_prefix("19c9ae5982d4b217"), "19c9ae5982d4b217");
+    fn strips_hyphenated_domain_prefix() {
+        assert_eq!(
+            to_gmail_id("me@my-company.com-19c9ae5982d4b217", "work"),
+            "19c9ae5982d4b217"
+        );
     }
 
     #[test]
-    fn strip_void_prefix_passthrough_when_no_dash_after_at() {
-        // Malformed input with @ but no dash — return as-is rather than panic.
-        assert_eq!(strip_void_id_prefix("weird@nodash"), "weird@nodash");
+    fn strips_non_email_connection_id() {
+        assert_eq!(
+            to_gmail_id("gmail-19c9ae5982d4b217", "gmail"),
+            "19c9ae5982d4b217"
+        );
+        assert_eq!(
+            to_gmail_id("my-work-19c9ae5982d4b217", "my-work"),
+            "19c9ae5982d4b217"
+        );
     }
 
     #[test]
-    fn strip_void_prefix_empty_string() {
-        assert_eq!(strip_void_id_prefix(""), "");
+    fn bare_and_malformed_ids_pass_through() {
+        assert_eq!(to_gmail_id("19c9ae5982d4b217", "gmail"), "19c9ae5982d4b217");
+        assert_eq!(to_gmail_id("weird@nodash", "gmail"), "weird@nodash");
+        assert_eq!(to_gmail_id("not-a-hex-id", ""), "not-a-hex-id");
+        assert_eq!(to_gmail_id("", "gmail"), "");
     }
 }
