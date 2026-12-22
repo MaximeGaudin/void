@@ -324,14 +324,8 @@ pub fn health_status(
         (Some(err), n) if n > 0 => (false, format!("last poll failed ({n} in a row): {err}")),
         _ => (true, ok_message.to_string()),
     };
-    crate::models::HealthStatus {
-        connection_id: connection_id.to_string(),
-        connector_type,
-        ok,
-        message,
-        last_sync: status.last_success.map(|t| t.timestamp()),
-        message_count: None,
-    }
+    crate::models::HealthStatus::new(connection_id, connector_type, ok, message)
+        .with_last_sync(status.last_success.map(|t| t.timestamp()))
 }
 
 /// Sleep `delay`, or less if the wall clock says it has elapsed (the machine

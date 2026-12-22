@@ -259,3 +259,32 @@ fn message_content_text_returns_caption_for_file() {
     };
     assert_eq!(no_caption.text(), "");
 }
+
+#[test]
+fn message_new_sets_identity_and_empty_defaults() {
+    let before = chrono::Utc::now().timestamp();
+    let msg = Message::new("hackernews", "hn", "hn-feed", "hn-42", "hackernews_hn_42");
+    assert_eq!(msg.connector, "hackernews");
+    assert_eq!(msg.connection_id, "hn");
+    assert_eq!(msg.conversation_id, "hn-feed");
+    assert_eq!(msg.id, "hn-42");
+    assert_eq!(msg.external_id, "hackernews_hn_42");
+    assert!(msg.sender.is_empty() && msg.body.is_none() && msg.metadata.is_none());
+    assert!(!msg.is_archived && !msg.is_saved);
+    assert!(msg.timestamp >= before);
+    assert_eq!(msg.synced_at, Some(msg.timestamp));
+}
+
+#[test]
+fn health_status_builders() {
+    let ty = ConnectorType::from_static("github");
+    let ok = HealthStatus::healthy("gh", ty, "fine").with_last_sync(Some(7));
+    assert!(ok.ok);
+    assert_eq!(ok.message, "fine");
+    assert_eq!(ok.last_sync, Some(7));
+    assert_eq!(ok.message_count, None);
+    let bad = HealthStatus::unhealthy("gh", ty, "token revoked").with_message_count(Some(3));
+    assert!(!bad.ok);
+    assert_eq!(bad.connection_id, "gh");
+    assert_eq!(bad.message_count, Some(3));
+}

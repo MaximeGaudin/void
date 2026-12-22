@@ -46,3 +46,48 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<Vec<Message>>,
 }
+
+impl Message {
+    /// A message with its identity set and every other field empty: no
+    /// sender, no body, not archived or saved, `timestamp` and `synced_at`
+    /// = now. Connectors fill in the rest with struct-update syntax:
+    ///
+    /// ```
+    /// # use void_core::models::Message;
+    /// let msg = Message {
+    ///     sender: "alice".into(),
+    ///     body: Some("hello".into()),
+    ///     ..Message::new("hackernews", "hn", "hn-feed", "hn-42", "hackernews_hn_42")
+    /// };
+    /// assert!(!msg.is_archived);
+    /// ```
+    pub fn new(
+        connector: impl Into<String>,
+        connection_id: impl Into<String>,
+        conversation_id: impl Into<String>,
+        id: impl Into<String>,
+        external_id: impl Into<String>,
+    ) -> Self {
+        let now = chrono::Utc::now().timestamp();
+        Self {
+            id: id.into(),
+            conversation_id: conversation_id.into(),
+            connection_id: connection_id.into(),
+            connector: connector.into(),
+            external_id: external_id.into(),
+            sender: String::new(),
+            sender_name: None,
+            sender_avatar_url: None,
+            body: None,
+            timestamp: now,
+            synced_at: Some(now),
+            is_archived: false,
+            is_saved: false,
+            reply_to_id: None,
+            media_type: None,
+            metadata: None,
+            context_id: None,
+            context: None,
+        }
+    }
+}

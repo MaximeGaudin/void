@@ -498,21 +498,11 @@ fn comment_to_void(input: CommentVoidInput<'_>) -> Message {
     });
 
     Message {
-        id: format!("{connection_id}-comment-{}", comment.id),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "linkedin".to_string(),
-        external_id: format!("linkedin_{connection_id}_comment_{}", comment.id),
         sender: author_id,
         sender_name: Some(display_name.to_string()),
         sender_avatar_url: avatar_url.clone(),
         body,
         timestamp: comment_timestamp(comment),
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(serde_json::json!({
             "source": "linkedin_post_comment",
             "comment_id": comment.id,
@@ -523,7 +513,13 @@ fn comment_to_void(input: CommentVoidInput<'_>) -> Message {
             "reply_counter": comment.reply_counter,
         })),
         context_id: Some(conv_external_id.to_string()),
-        context: None,
+        ..Message::new(
+            "linkedin",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-comment-{}", comment.id),
+            format!("linkedin_{connection_id}_comment_{}", comment.id),
+        )
     }
 }
 

@@ -284,28 +284,20 @@ fn attendees_json(meeting: &Meeting) -> serde_json::Value {
 }
 
 fn base_message(meeting: &Meeting, connection_id: &str, conv_id: &str, suffix: &str) -> Message {
-    let now = chrono::Utc::now().timestamp();
     Message {
-        id: format!("{connection_id}-{}-{suffix}", meeting.id),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: CONNECTOR_ID.to_string(),
-        external_id: format!("{CONNECTOR_ID}_{connection_id}_{}_{suffix}", meeting.id),
         sender: "circleback".to_string(),
         sender_name: Some("Circleback".to_string()),
-        sender_avatar_url: None,
-        body: None,
         timestamp: meeting_end(meeting),
-        synced_at: Some(now),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
-        metadata: None,
         // Every message of a meeting shares one context: the inbox shows one
         // row per meeting, `void messages` shows notes + transcript together.
         context_id: Some(meeting.id.clone()),
-        context: None,
+        ..Message::new(
+            CONNECTOR_ID,
+            connection_id,
+            conv_id,
+            format!("{connection_id}-{}-{suffix}", meeting.id),
+            format!("{CONNECTOR_ID}_{connection_id}_{}_{suffix}", meeting.id),
+        )
     }
 }
 

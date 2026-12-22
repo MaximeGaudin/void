@@ -77,37 +77,28 @@ impl Connector for CalendarConnector {
             Ok(api) => match api.list_calendars().await {
                 Ok(cals) => {
                     let count = cals.items.as_ref().map(|i| i.len()).unwrap_or(0);
-                    Ok(HealthStatus {
-                        connection_id: self.connection_id.clone(),
-                        connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                        ok: true,
-                        message: format!("{count} calendar(s) accessible"),
-                        last_sync: None,
-                        message_count: None,
-                    })
+                    Ok(HealthStatus::healthy(
+                        &self.connection_id,
+                        ConnectorType::from_static(CONNECTOR_ID),
+                        format!("{count} calendar(s) accessible"),
+                    ))
                 }
                 Err(e) => {
                     warn!(connection_id = %self.connection_id, error = %e, "Calendar health check API error");
-                    Ok(HealthStatus {
-                        connection_id: self.connection_id.clone(),
-                        connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                        ok: false,
-                        message: format!("API error: {e}"),
-                        last_sync: None,
-                        message_count: None,
-                    })
+                    Ok(HealthStatus::unhealthy(
+                        &self.connection_id,
+                        ConnectorType::from_static(CONNECTOR_ID),
+                        format!("API error: {e}"),
+                    ))
                 }
             },
             Err(e) => {
                 warn!(connection_id = %self.connection_id, error = %e, "Calendar health check auth error");
-                Ok(HealthStatus {
-                    connection_id: self.connection_id.clone(),
-                    connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                    ok: false,
-                    message: format!("Auth error: {e}"),
-                    last_sync: None,
-                    message_count: None,
-                })
+                Ok(HealthStatus::unhealthy(
+                    &self.connection_id,
+                    ConnectorType::from_static(CONNECTOR_ID),
+                    format!("Auth error: {e}"),
+                ))
             }
         }
     }

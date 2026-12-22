@@ -402,29 +402,23 @@ pub(crate) fn build_post_body_message(
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
     Message {
-        id: conv_id.to_string(),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "reddit".to_string(),
-        external_id: format!("reddit_{connection_id}_postbody_{post_id}"),
         sender: author.to_string(),
         sender_name: Some(author.to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp,
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(serde_json::json!({
             "reddit_id": post_id,
             "subreddit": subreddit,
             "permalink": reddit_url,
             "source": "reddit_post_body",
         })),
-        context_id: None,
-        context: None,
+        ..Message::new(
+            "reddit",
+            connection_id,
+            conv_id,
+            conv_id,
+            format!("reddit_{connection_id}_postbody_{post_id}"),
+        )
     }
 }
 
@@ -444,21 +438,10 @@ pub(crate) fn build_comment_message(
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
     Message {
-        id: format!("{connection_id}-comment-{}", comment.id),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "reddit".to_string(),
-        external_id: format!("reddit_{connection_id}_comment_{}", comment.id),
         sender: author.to_string(),
         sender_name: Some(author.to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp,
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(serde_json::json!({
             "reddit_id": comment.id,
             "post_id": post_id,
@@ -468,8 +451,13 @@ pub(crate) fn build_comment_message(
             "depth": comment.depth,
             "source": "reddit_comment",
         })),
-        context_id: None,
-        context: None,
+        ..Message::new(
+            "reddit",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-comment-{}", comment.id),
+            format!("reddit_{connection_id}_comment_{}", comment.id),
+        )
     }
 }
 
@@ -529,24 +517,18 @@ pub(crate) fn build_message(
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
     Message {
-        id: format!("{connection_id}-{post_id}"),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "reddit".to_string(),
-        external_id: format!("reddit_{connection_id}_{post_id}"),
         sender: author.to_string(),
         sender_name: Some(author.to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp,
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(metadata),
-        context_id: None,
-        context: None,
+        ..Message::new(
+            "reddit",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-{post_id}"),
+            format!("reddit_{connection_id}_{post_id}"),
+        )
     }
 }
 

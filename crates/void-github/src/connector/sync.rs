@@ -189,25 +189,10 @@ async fn sync_review_requests(
         let timestamp = Utc::now().timestamp();
 
         let msg = Message {
-            id: if external_id == request_id {
-                format!("{connection_id}-review-{}", pr.id)
-            } else {
-                format!("{connection_id}-review-{}-{timestamp}", pr.id)
-            },
-            conversation_id: conv_id,
-            connection_id: connection_id.to_string(),
-            connector: "github".to_string(),
-            external_id: external_id.clone(),
             sender: pr.user.login.clone(),
             sender_name: Some(pr.user.login.clone()),
-            sender_avatar_url: None,
             body: Some(body.clone()),
             timestamp,
-            synced_at: Some(Utc::now().timestamp()),
-            is_archived: false,
-            is_saved: false,
-            reply_to_id: None,
-            media_type: None,
             metadata: Some(serde_json::json!({
                 "kind": "review_request",
                 "pr_number": pr.number,
@@ -216,7 +201,17 @@ async fn sync_review_requests(
                 "pr_updated_at": pr.updated_at,
             })),
             context_id: Some(conv_external_id),
-            context: None,
+            ..Message::new(
+                "github",
+                connection_id,
+                conv_id,
+                if external_id == request_id {
+                    format!("{connection_id}-review-{}", pr.id)
+                } else {
+                    format!("{connection_id}-review-{}-{timestamp}", pr.id)
+                },
+                &external_id,
+            )
         };
         db.upsert_message(&msg)?;
         log_new_message(
@@ -305,25 +300,10 @@ async fn sync_notifications(
             .unwrap_or_else(|| "github".to_string());
 
         let msg = Message {
-            id: format!(
-                "{connection_id}-notification-{}-{}",
-                notification.id,
-                parse_github_timestamp(&notification.updated_at)
-            ),
-            conversation_id: conv_id,
-            connection_id: connection_id.to_string(),
-            connector: "github".to_string(),
-            external_id: external_id.clone(),
             sender: sender.clone(),
             sender_name: Some(sender.clone()),
-            sender_avatar_url: None,
             body: Some(body.clone()),
             timestamp,
-            synced_at: Some(Utc::now().timestamp()),
-            is_archived: false,
-            is_saved: false,
-            reply_to_id: None,
-            media_type: None,
             metadata: Some(serde_json::json!({
                 "kind": notification.reason,
                 "subject_type": notification.subject.subject_type,
@@ -331,7 +311,17 @@ async fn sync_notifications(
                 "subject_url": notification.subject.url,
             })),
             context_id: Some(conv_external_id),
-            context: None,
+            ..Message::new(
+                "github",
+                connection_id,
+                conv_id,
+                format!(
+                    "{connection_id}-notification-{}-{}",
+                    notification.id,
+                    parse_github_timestamp(&notification.updated_at)
+                ),
+                &external_id,
+            )
         };
         db.upsert_message(&msg)?;
         log_new_message(

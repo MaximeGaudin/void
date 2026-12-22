@@ -506,24 +506,12 @@ fn base_message(
     metadata: serde_json::Value,
 ) -> Message {
     Message {
-        id,
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: CONNECTOR_ID.to_string(),
-        external_id,
         sender: "withings".to_string(),
         sender_name: Some("Withings".to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp,
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(metadata),
-        context_id: None,
-        context: None,
+        ..Message::new(CONNECTOR_ID, connection_id, conv_id, id, external_id)
     }
 }
 

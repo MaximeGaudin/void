@@ -290,24 +290,18 @@ fn build_message(item: &HnItem, connection_id: &str, conv_id: &str) -> Message {
     });
 
     Message {
-        id: format!("{connection_id}-{id}"),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "hackernews".to_string(),
-        external_id: format!("hackernews_{connection_id}_{id}"),
         sender: author.to_string(),
         sender_name: Some(author.to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp: item.time.unwrap_or_else(|| chrono::Utc::now().timestamp()),
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(metadata),
-        context_id: None,
-        context: None,
+        ..Message::new(
+            "hackernews",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-{id}"),
+            format!("hackernews_{connection_id}_{id}"),
+        )
     }
 }
 

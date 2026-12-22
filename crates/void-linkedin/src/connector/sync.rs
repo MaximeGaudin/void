@@ -546,24 +546,21 @@ pub(super) fn message_to_void(
         .unwrap_or_else(|| "unknown".to_string());
 
     Message {
-        id: format!("{connection_id}-{}", msg.id),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "linkedin".to_string(),
-        external_id: format!("linkedin_{connection_id}_{}", msg.id),
         sender: sender_id,
         sender_name: Some(profile.display_name.clone()),
         sender_avatar_url: profile.avatar_url.clone(),
         body: extract::extract_text(msg),
         timestamp: extract::parse_timestamp(msg.timestamp.as_deref()),
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
         media_type: extract::extract_media_type(msg),
         metadata: build_message_metadata(msg, profile),
         context_id: Some(conv_external_id.to_string()),
-        context: None,
+        ..Message::new(
+            "linkedin",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-{}", msg.id),
+            format!("linkedin_{connection_id}_{}", msg.id),
+        )
     }
 }
 

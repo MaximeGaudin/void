@@ -133,14 +133,11 @@ impl Connector for ImessageConnector {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Ok(HealthStatus {
-                connection_id: self.config_id.clone(),
-                connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                ok: false,
-                message: "iMessage is only available on macOS".to_string(),
-                last_sync: None,
-                message_count: None,
-            })
+            Ok(HealthStatus::unhealthy(
+                &self.config_id,
+                ConnectorType::from_static(CONNECTOR_ID),
+                "iMessage is only available on macOS".to_string(),
+            ))
         }
     }
 
