@@ -44,65 +44,141 @@ pub fn slugify(name: &str) -> String {
         .join("-")
 }
 
-pub fn load_hooks(dir: &Path) -> Vec<Hook> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-
-    let mut hooks = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
+/// Every valid hook in `dir` with the file it was loaded from, sorted by
+/// path. Invalid files are skipped with a warning; two files whose hooks
+/// share a name (after [`slugify`]) are both returned, with a warning.
+pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
+    let mut loaded: Vec<(PathBuf, Hook)> = Vec::new();
+    for path in hook_files(dir) {
         match std::fs::read_to_string(&path) {
             Ok(content) => match toml::from_str::<Hook>(&content) {
                 Ok(hook) => {
                     if let Err(e) = super::model::validate_agent(&hook.agent) {
                         warn!(path = %path.display(), "hook will not run: {e}");
                     }
-                    hooks.push(hook);
+                    let slug = slugify(&hook.name);
+                    if let Some((other, _)) = loaded.iter().find(|(_, h)| slugify(&h.name) == slug)
+                    {
+                        warn!(
+                            path = %path.display(),
+                            other = %other.display(),
+                            "two hook files define the hook '{}'", hook.name
+                        );
+                    }
+                    loaded.push((path, hook));
                 }
                 Err(e) => warn!(path = %path.display(), "invalid hook file: {e}"),
             },
             Err(e) => warn!(path = %path.display(), "cannot read hook file: {e}"),
         }
     }
-    hooks
+    loaded
 }
 
+/// Every valid hook in `dir`, sorted by file name.
+pub fn load_hooks(dir: &Path) -> Vec<Hook> {
+    load_hook_files(dir).into_iter().map(|(_, h)| h).collect()
+}
+
+/// Write `hook` to `<dir>/<slug(name)>.toml`, replacing that file.
+///
+/// Prefer [`create_hook`] for new hooks and [`update_hook_enabled`] for
+/// existing ones: both write to the file a hook actually lives in.
 pub fn save_hook(dir: &Path, hook: &Hook) -> Result<(), HookError> {
-    std::fs::create_dir_all(dir)?;
-    let filename = format!("{}.toml", slugify(&hook.name));
-    let path = dir.join(filename);
+    let slug = slugify(&hook.name);
+    if slug.is_empty() {
+        return Err(empty_slug(&hook.name));
+    }
+    write_hook(&dir.join(format!("{slug}.toml")), hook)
+}
+
+/// Create a new hook file for `hook` and return its path.
+///
+/// Fails when the name has no letter or digit, or when a hook with the same
+/// name (after [`slugify`]) or the target file already exists, unless
+/// `force` is set; with `force` the existing hook's file is replaced.
+pub fn create_hook(dir: &Path, hook: &Hook, force: bool) -> Result<PathBuf, HookError> {
+    let slug = slugify(&hook.name);
+    if slug.is_empty() {
+        return Err(empty_slug(&hook.name));
+    }
+    let existing = match find_hook_file(dir, &hook.name) {
+        Ok(found) => Some(found),
+        Err(HookError::NotFound(_)) => None,
+        Err(e) => return Err(e),
+    };
+    let path = match existing {
+        Some((path, _)) if force => path,
+        Some((path, found)) => {
+            return Err(HookError::Other(format!(
+                "a hook named '{}' already exists in {} (use --force to replace it)",
+                found.name,
+                path.display()
+            )))
+        }
+        None => {
+            let path = dir.join(format!("{slug}.toml"));
+            if path.exists() && !force {
+                return Err(HookError::Other(format!(
+                    "{} already exists (use --force to replace it)",
+                    path.display()
+                )));
+            }
+            path
+        }
+    };
+    write_hook(&path, hook)?;
+    Ok(path)
+}
+
+fn empty_slug(name: &str) -> HookError {
+    HookError::Other(format!(
+        "invalid hook name '{name}': it needs at least one letter or digit"
+    ))
+}
+
+fn write_hook(path: &Path, hook: &Hook) -> Result<(), HookError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let content = toml::to_string_pretty(hook).map_err(|e| HookError::Other(e.to_string()))?;
-    std::fs::write(&path, content)?;
+    crate::config::write_secure(path, content)?;
     Ok(())
 }
 
+/// Delete the file that defines the hook `name`. Returns `false` when no
+/// hook has that name.
 pub fn delete_hook(dir: &Path, name: &str) -> Result<bool, HookError> {
-    let filename = format!("{}.toml", slugify(name));
-    let path = dir.join(&filename);
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-        Ok(true)
-    } else {
-        Ok(false)
+    match find_hook_file(dir, name) {
+        Ok((path, _)) => {
+            std::fs::remove_file(&path)?;
+            Ok(true)
+        }
+        Err(HookError::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
-pub fn find_hook(dir: &Path, name: &str) -> Result<Hook, HookError> {
-    load_hooks(dir)
+/// The hook named `name` (compared after [`slugify`]) and its file.
+pub fn find_hook_file(dir: &Path, name: &str) -> Result<(PathBuf, Hook), HookError> {
+    let slug = slugify(name);
+    load_hook_files(dir)
         .into_iter()
-        .find(|h| slugify(&h.name) == slugify(name))
+        .find(|(_, h)| slugify(&h.name) == slug)
         .ok_or_else(|| HookError::NotFound(name.to_string()))
 }
 
+pub fn find_hook(dir: &Path, name: &str) -> Result<Hook, HookError> {
+    find_hook_file(dir, name).map(|(_, h)| h)
+}
+
+/// Set `enabled` on the hook `name`, in the file it was loaded from.
+/// Returns `false` when no hook has that name.
 pub fn update_hook_enabled(dir: &Path, name: &str, enabled: bool) -> Result<bool, HookError> {
-    match find_hook(dir, name) {
-        Ok(mut hook) => {
+    match find_hook_file(dir, name) {
+        Ok((path, mut hook)) => {
             hook.enabled = enabled;
-            save_hook(dir, &hook)?;
+            write_hook(&path, &hook)?;
             Ok(true)
         }
         Err(HookError::NotFound(_)) => Ok(false),

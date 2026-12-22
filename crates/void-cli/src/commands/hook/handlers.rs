@@ -55,24 +55,21 @@ pub(crate) fn cmd_push(dir: &std::path::Path, names: &[String]) -> anyhow::Resul
     Ok(())
 }
 
-/// Hook files to push: every `*.toml` in `dir`, or those matching `names` by slug.
+/// Hook files to push: every `*.toml` in `dir`, or the files defining the
+/// hooks named in `names`.
 fn select_hook_files(
     dir: &std::path::Path,
     names: &[String],
 ) -> anyhow::Result<Vec<std::path::PathBuf>> {
-    let files = hooks::hook_files(dir);
     if names.is_empty() {
-        return Ok(files);
+        return Ok(hooks::hook_files(dir));
     }
     names
         .iter()
         .map(|name| {
-            let slug = hooks::slugify(name);
-            files
-                .iter()
-                .find(|f| f.file_stem().and_then(|s| s.to_str()) == Some(slug.as_str()))
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Hook '{name}' not found in {}", dir.display()))
+            hooks::find_hook_file(dir, name)
+                .map(|(path, _)| path)
+                .map_err(|_| anyhow::anyhow!("Hook '{name}' not found in {}", dir.display()))
         })
         .collect()
 }
@@ -100,6 +97,7 @@ pub(crate) fn cmd_create(
     active_start: Option<&str>,
     active_end: Option<&str>,
     active_utc_offset: Option<i32>,
+    force: bool,
 ) -> anyhow::Result<()> {
     hooks::validate_agent(agent).map_err(|e| anyhow::anyhow!(e))?;
 
@@ -178,9 +176,8 @@ pub(crate) fn cmd_create(
         prompt: PromptConfig { text: prompt_text },
     };
 
-    hooks::save_hook(dir, &hook)?;
-    let slug = hooks::slugify(name);
-    eprintln!("Hook '{}' created: {}/{}.toml", name, dir.display(), slug);
+    let path = hooks::create_hook(dir, &hook, force)?;
+    eprintln!("Hook '{}' created: {}", name, path.display());
     Ok(())
 }
 
@@ -321,8 +318,13 @@ mod tests {
     #[test]
     fn select_hook_files_all_or_by_name() {
         let dir = temp_hooks_dir();
-        std::fs::write(dir.join("slack-triage.toml"), "").unwrap();
-        std::fs::write(dir.join("digest.toml"), "").unwrap();
+        let write = |file: &str, name: &str| {
+            let hook = Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+            std::fs::write(dir.join(file), toml::to_string(&hook).unwrap()).unwrap();
+        };
+        write("slack-triage.toml", "slack-triage");
+        // Hand-named file: found by the name inside it.
+        write("my-digest.toml", "Morning digest");
         std::fs::write(dir.join("slack-triage.md"), "").unwrap();
 
         let all = select_hook_files(&dir, &[]).unwrap();
@@ -330,6 +332,8 @@ mod tests {
 
         let one = select_hook_files(&dir, &["Slack Triage".into()]).unwrap();
         assert_eq!(one, vec![dir.join("slack-triage.toml")]);
+        let digest = select_hook_files(&dir, &["morning digest".into()]).unwrap();
+        assert_eq!(digest, vec![dir.join("my-digest.toml")]);
 
         assert!(select_hook_files(&dir, &["missing".into()]).is_err());
         let _ = std::fs::remove_dir_all(&dir);

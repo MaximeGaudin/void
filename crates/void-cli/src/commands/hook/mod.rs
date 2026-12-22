@@ -58,6 +58,9 @@ pub enum HookCommand {
         /// Active window: UTC offset in hours (e.g. 2 for UTC+2, -5 for UTC-5). Defaults to local time.
         #[arg(long)]
         active_utc_offset: Option<i32>,
+        /// Replace an existing hook with the same name
+        #[arg(long)]
+        force: bool,
     },
     /// Show a hook's full configuration
     Show {
@@ -132,6 +135,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             active_start,
             active_end,
             active_utc_offset,
+            force,
         } => cmd_create(
             &dir,
             name,
@@ -147,6 +151,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             active_start.as_deref(),
             active_end.as_deref(),
             *active_utc_offset,
+            *force,
         ),
         HookCommand::Show { name } => cmd_show(&dir, name),
         HookCommand::Delete { name } => cmd_delete(&dir, name),

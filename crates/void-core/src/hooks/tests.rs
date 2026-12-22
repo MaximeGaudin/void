@@ -892,3 +892,72 @@ fn validate_agent_rejects_relative_and_unknown() {
         assert!(err.contains("unsupported hook agent"), "{agent}: {err}");
     }
 }
+
+// ---- Hooks are addressed by the file they live in (CORE-10) ----
+
+fn write_hook_file(dir: &std::path::Path, file: &str, name: &str, enabled: bool) {
+    let mut hook = Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+    hook.enabled = enabled;
+    std::fs::write(dir.join(file), toml::to_string(&hook).unwrap()).unwrap();
+}
+
+#[test]
+fn disable_and_delete_act_on_a_hand_named_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write_hook_file(dir.path(), "custom.toml", "Email triage bot", true);
+
+    assert!(update_hook_enabled(dir.path(), "Email triage bot", false).unwrap());
+    let files = crate::hooks::hook_files(dir.path());
+    assert_eq!(
+        files,
+        vec![dir.path().join("custom.toml")],
+        "no second file"
+    );
+    assert!(!find_hook(dir.path(), "email-triage-bot").unwrap().enabled);
+
+    assert!(delete_hook(dir.path(), "Email triage bot").unwrap());
+    assert!(crate::hooks::hook_files(dir.path()).is_empty());
+    assert!(!delete_hook(dir.path(), "Email triage bot").unwrap());
+}
+
+#[test]
+fn create_refuses_duplicates_and_empty_names() {
+    use crate::hooks::create_hook;
+    let dir = tempfile::tempdir().unwrap();
+    let hook = |name: &str| Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+
+    let path = create_hook(dir.path(), &hook("Slack triage"), false).unwrap();
+    assert_eq!(path, dir.path().join("slack-triage.toml"));
+    let err = create_hook(dir.path(), &hook("slack-triage"), false).unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(create_hook(dir.path(), &hook("!!!"), false).is_err());
+
+    // --force replaces the existing hook in its own file.
+    write_hook_file(dir.path(), "other.toml", "Digest", true);
+    let mut replaced = hook("digest");
+    replaced.max_turns = 9;
+    let path = create_hook(dir.path(), &replaced, true).unwrap();
+    assert_eq!(path, dir.path().join("other.toml"));
+    assert_eq!(find_hook(dir.path(), "digest").unwrap().max_turns, 9);
+    assert_eq!(crate::hooks::hook_files(dir.path()).len(), 2);
+}
+
+#[test]
+fn load_hooks_is_sorted_by_file_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write_hook_file(dir.path(), "b.toml", "second", true);
+    write_hook_file(dir.path(), "a.toml", "first", true);
+    let names: Vec<_> = load_hooks(dir.path()).into_iter().map(|h| h.name).collect();
+    assert_eq!(names, ["first", "second"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_files_are_written_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let hook = Hook::new("private", Trigger::NewMessage { connector: None }, "p");
+    let path = crate::hooks::create_hook(dir.path(), &hook, false).unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "mode {mode:o}");
+}

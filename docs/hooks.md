@@ -63,7 +63,7 @@ Key flags for `void hook create`:
 
 | Flag | Description |
 |------|-------------|
-| `--name <name>` | Unique hook name |
+| `--name <name>` | Unique hook name (needs a letter or digit). Creating a hook whose name is already used fails unless you pass `--force`, which replaces it |
 | `--trigger <new_message\|schedule>` | What fires the hook |
 | `--connector <type>` | For `new_message`: only fire for this connector |
 | `--cron <expr>` | For `schedule`: cron expression |
@@ -189,7 +189,7 @@ Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void
 
 ## Hook files
 
-Hooks are plain TOML files in `<config dir>/hooks/` (e.g. `~/.config/void/hooks/email-triage.toml`) — version them, edit them by hand, or copy them between machines:
+Hooks are plain TOML files in `<config dir>/hooks/` (e.g. `~/.config/void/hooks/email-triage.toml`) — version them, edit them by hand, or copy them between machines. The file name does not matter: `void hook` commands find a hook by the `name` inside it, and `enable`, `disable` and `delete` change or remove that file. Files are written owner-only (`0600`):
 
 ```toml
 name = "email-triage"
