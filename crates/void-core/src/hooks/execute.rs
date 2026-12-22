@@ -181,6 +181,18 @@ pub(crate) async fn execute_hook(
         });
     }
 
+    // Exit status 0 is not enough: the agent reports a failed run (turn
+    // limit, API error) in its `result` record.
+    if let Some(error) = extract_error_from_stream(&stdout) {
+        return Ok(HookExecResult {
+            input_prompt: prompt.to_string(),
+            result_summary: extract_result_from_stream(&stdout),
+            raw_output: stdout,
+            success: false,
+            error: Some(format!("{agent} reported an error: {error}")),
+        });
+    }
+
     let result_summary = extract_result_from_stream(&stdout);
 
     Ok(HookExecResult {
@@ -317,35 +329,36 @@ pub(crate) fn extract_error_from_stream(stream: &str) -> Option<String> {
     None
 }
 
-fn extract_result_from_stream(stream: &str) -> String {
-    let mut result = String::new();
-    for line in stream.lines().rev() {
-        let line = line.trim();
-        if line.is_empty() {
+/// The run's summary: the text of the last `result` record, else the last
+/// non-empty text an assistant message produced.
+pub(crate) fn extract_result_from_stream(stream: &str) -> String {
+    let mut result: Option<String> = None;
+    let mut last_text: Option<String> = None;
+    for line in stream.lines() {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
-        }
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(line) {
-            if json.get("type").and_then(|t| t.as_str()) == Some("result") {
+        };
+        match json.get("type").and_then(|t| t.as_str()) {
+            Some("result") => {
                 if let Some(r) = json.get("result").and_then(|v| v.as_str()) {
-                    return r.to_string();
+                    result = Some(r.to_string());
                 }
             }
-            if json.get("type").and_then(|t| t.as_str()) == Some("assistant") {
-                if let Some(content) = json.pointer("/message/content") {
-                    if let Some(arr) = content.as_array() {
-                        for block in arr {
-                            if block.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                                    if !text.is_empty() {
-                                        result = text.to_string();
-                                    }
-                                }
-                            }
-                        }
-                    }
+            Some("assistant") => {
+                let texts = json
+                    .pointer("/message/content")
+                    .and_then(|c| c.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                    .filter(|t| !t.is_empty());
+                if let Some(text) = texts.last() {
+                    last_text = Some(text.to_string());
                 }
             }
+            _ => {}
         }
     }
-    result
+    result.or(last_text).unwrap_or_default()
 }

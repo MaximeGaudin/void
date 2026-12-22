@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use crate::hooks::execute::extract_error_from_stream;
+use crate::hooks::execute::{extract_error_from_stream, extract_result_from_stream};
 use crate::hooks::hook_fs::{
     delete_hook, find_hook, load_hooks, save_hook, slugify, update_hook_enabled,
 };
@@ -1098,4 +1098,55 @@ fn hook_files_are_written_owner_only() {
     let path = crate::hooks::create_hook(dir.path(), &hook, false).unwrap();
     let mode = std::fs::metadata(path).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "mode {mode:o}");
+}
+
+// ---- Result parsing (CORE-18) ----
+
+#[test]
+fn summary_falls_back_to_the_last_assistant_text() {
+    let stream = [
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me look at the inbox first."}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"FINAL: archived 3 newsletters."}]}}"#,
+        r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#,
+    ]
+    .join("\n");
+    assert_eq!(
+        extract_result_from_stream(&stream),
+        "FINAL: archived 3 newsletters."
+    );
+}
+
+#[test]
+fn summary_prefers_the_result_record() {
+    let stream = [
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"thinking"}]}}"#,
+        r#"{"type":"result","result":"done","is_error":false}"#,
+    ]
+    .join("\n");
+    assert_eq!(extract_result_from_stream(&stream), "done");
+}
+
+#[cfg(unix)]
+#[test]
+fn is_error_result_with_exit_zero_is_a_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("agent.sh");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"API overloaded\",\"is_error\":true}'\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = crate::hooks::execute_hook_public(
+        stub.to_str().unwrap(),
+        "p",
+        1,
+        &crate::hooks::HookExecOptions::default(),
+    )
+    .unwrap();
+    assert!(!out.success);
+    assert!(out.error.unwrap().contains("API overloaded"));
 }
