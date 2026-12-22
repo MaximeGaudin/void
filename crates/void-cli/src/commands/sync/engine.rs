@@ -44,6 +44,7 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     }
 
     connectors::validate_all_connections(cfg)?;
+    connectors::log_config_diagnostics(&crate::context::client_config_path());
 
     let connector_filter = resolve_connector_list(args.connectors.as_deref())?;
 

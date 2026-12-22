@@ -106,3 +106,39 @@ fn doctor_non_interactive_exits_with_defined_code() {
         "doctor should print its health report header, stderr:\n{stderr}"
     );
 }
+
+/// X-02: typos and wrong types parse but are reported by `void doctor`.
+#[test]
+fn doctor_reports_unknown_and_mistyped_config_keys() {
+    let dir: TempDir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).expect("create store dir");
+    let store_str = store.to_string_lossy().replace('\\', "\\\\");
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[store]\nmode = \"local\"\npath = \"{store_str}\"\n\n[sync]\ngmail_poll_intervall_secs = 5\nretention_days = \"x\"\n\n[hooks]\nalow_send = true\n"
+        ),
+    )
+    .expect("write config");
+
+    let output = void()
+        .arg("--store")
+        .arg(&store)
+        .arg("--config")
+        .arg(&config)
+        .args(["doctor", "--non-interactive"])
+        .output()
+        .expect("run doctor");
+    assert_no_panic(&output);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for key in [
+        "sync.gmail_poll_intervall_secs",
+        "sync.retention_days",
+        "hooks.alow_send",
+    ] {
+        assert!(stderr.contains(&format!("[!!] Config: {key}")), "{key}:\n{stderr}");
+    }
+}

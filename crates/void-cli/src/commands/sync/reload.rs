@@ -89,6 +89,7 @@ impl ConfigWatch {
         match VoidConfig::load(&self.path) {
             Ok(cfg) => {
                 info!(path = %self.path.display(), "config.toml changed, reloaded");
+                crate::connectors::log_config_diagnostics(&self.path);
                 Some(cfg)
             }
             Err(e) => {

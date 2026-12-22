@@ -74,6 +74,29 @@ pub fn connector_type_from_alias(s: &str) -> Option<ConnectorType> {
     by_alias_or_id(s).map(|p| ConnectorType::from_static(p.id))
 }
 
+/// Unknown sections and keys, typos, wrong types and out-of-range values in
+/// the config file at `path` (the file parses; void falls back to defaults
+/// for these). Connector ids come from this registry.
+pub fn config_diagnostics(
+    path: &std::path::Path,
+) -> Result<Vec<void_core::config::ConfigDiagnostic>, void_core::error::ConfigError> {
+    let ids: Vec<&str> = inventory::iter::<ConnectorPlugin>().map(|p| p.id).collect();
+    void_core::config::check_config_file(path, &ids)
+}
+
+/// Write [`config_diagnostics`] to the log (sync daemon start and reload).
+pub fn log_config_diagnostics(path: &std::path::Path) {
+    match config_diagnostics(path) {
+        Ok(diagnostics) => {
+            for d in diagnostics {
+                tracing::warn!(path = %path.display(), "config: {d}");
+                void_core::status!("[config] {d}");
+            }
+        }
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "cannot check config.toml"),
+    }
+}
+
 pub fn known_ids_csv() -> String {
     let mut ids: Vec<&str> = inventory::iter::<ConnectorPlugin>().map(|p| p.id).collect();
     ids.sort();

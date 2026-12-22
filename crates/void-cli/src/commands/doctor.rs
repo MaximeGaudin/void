@@ -38,6 +38,13 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     let cfg = match VoidConfig::load(&config_path) {
         Ok(c) => {
             eprintln!("[OK] Config file parses correctly");
+            // Typos and wrong types parse, then silently fall back to defaults.
+            if let Ok(diagnostics) = connectors::config_diagnostics(&config_path) {
+                for d in diagnostics {
+                    eprintln!("[!!] Config: {d}");
+                    issues += 1;
+                }
+            }
             c
         }
         Err(e) => {
