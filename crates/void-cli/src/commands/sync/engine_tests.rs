@@ -160,6 +160,46 @@ impl Harness {
     }
 }
 
+#[tokio::test]
+async fn broken_connection_fails_start_unless_allowed() {
+    let text = config_text(&[("hn", "hackernews"), ("broken-gh", "github")], "");
+    let (h, params) = Harness::new(&text);
+    let err = run_daemon(params).await.unwrap_err().to_string();
+    assert!(err.contains("1 connector(s) failed health checks"), "{err}");
+    assert!(!h.ready.load(Ordering::SeqCst), "no readiness on failure");
+    assert!(h.events().is_empty());
+
+    let (h, mut params) = Harness::new(&text);
+    params.allow_broken = true;
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:hn").await;
+    assert!(h.ready.load(Ordering::SeqCst));
+    h.shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+    assert!(h.events().contains(&"stop:hn".to_string()));
+}
+
+#[tokio::test]
+async fn connector_filter_selects_by_type() {
+    let text = config_text(&[("hn", "hackernews"), ("gh", "github")], "");
+    let (h, mut params) = Harness::new(&text);
+    params.connector_filter = Some(vec!["github".into()]);
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:gh").await;
+    h.shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+    assert!(!h.events().iter().any(|e| e == "start:hn"), "{:?}", h.events());
+}
+
+#[tokio::test]
+async fn no_connector_after_filter_is_an_error() {
+    let text = config_text(&[("hn", "hackernews")], "");
+    let (_h, mut params) = Harness::new(&text);
+    params.connector_filter = Some(vec!["slack".into()]);
+    let err = run_daemon(params).await.unwrap_err().to_string();
+    assert!(err.contains("No connectors to sync"), "{err}");
+}
+
 /// SURF-16: a connection added to config.toml starts without a manual
 /// restart; a mute-only edit applies in place without restarting anything.
 #[tokio::test]
@@ -207,6 +247,24 @@ async fn config_edits_apply_while_running() {
 
     h.shutdown.cancel();
     daemon.await.unwrap().unwrap();
+}
+
+#[test]
+fn selected_connections_match_type_substrings() {
+    let cfg = VoidConfig::parse(&config_text(
+        &[("hn", "hackernews"), ("gn", "googlenews"), ("gh", "github")],
+        "",
+    ))
+    .unwrap();
+    let ids = |f: Option<&[String]>| {
+        selected_connections(&cfg, f)
+            .into_iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(None), ["hn", "gn", "gh"]);
+    assert_eq!(ids(Some(&["news".to_string()])), ["hn", "gn"]);
+    assert!(ids(Some(&["slack".to_string()])).is_empty());
 }
 
 #[test]

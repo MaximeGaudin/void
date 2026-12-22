@@ -109,3 +109,32 @@ fn build_connection_status(
     }
     connections
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_status_carries_sync_state_and_last_message() {
+        let cfg = VoidConfig::parse(
+            "[[connections]]\nid = \"hn\"\ntype = \"hackernews\"\n\n[[connections]]\nid = \"gh\"\ntype = \"github\"\n",
+        )
+        .unwrap();
+        let db = void_core::db::Database::open_in_memory().unwrap();
+        db.set_sync_state("hn", "supervisor_status", "running since 2026-01-01")
+            .unwrap();
+
+        let rows = build_connection_status(&cfg, Some(&db));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "hn");
+        assert_eq!(rows[0]["connector"], "hackernews");
+        assert_eq!(
+            rows[0]["sync_state"]["supervisor_status"],
+            "running since 2026-01-01"
+        );
+        assert!(rows[1].get("sync_state").is_none());
+
+        // Without a database the configured connections are still listed.
+        assert_eq!(build_connection_status(&cfg, None).len(), 2);
+    }
+}
