@@ -55,7 +55,7 @@ pub(crate) async fn download(
     out: &str,
     connection: Option<&str>,
 ) -> anyhow::Result<()> {
-    let cfg = crate::context::void_config();
+    let cfg = crate::context::config();
     let meta = msg
         .metadata
         .as_ref()

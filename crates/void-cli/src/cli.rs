@@ -291,7 +291,7 @@ pub fn run() -> anyhow::Result<()> {
                 // send guardrails here, before proxying.
                 if let Some(action) = outbound_action(cmd) {
                     crate::service::guard::check_before_proxy(
-                        context::void_config(),
+                        context::config(),
                         &crate::service::guard::AgentContext::detect(),
                         action,
                     )?;

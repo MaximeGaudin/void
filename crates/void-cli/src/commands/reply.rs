@@ -36,7 +36,7 @@ pub struct ReplyArgs {
 
 pub async fn run(args: &ReplyArgs) -> anyhow::Result<()> {
     info!(message_id = %args.message_id, "reply");
-    let cfg = crate::context::void_config();
+    let cfg = crate::context::config();
     let db = crate::context::open_db()?;
     let store_path = crate::context::store_path();
 

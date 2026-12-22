@@ -467,7 +467,7 @@ impl ConfigArgs {
 pub fn run_request(req: &Request) -> anyhow::Result<()> {
     match (&req.edit, &req.key) {
         (None, key) => print(get(
-            crate::context::void_config(),
+            crate::context::config(),
             &req.connection,
             key.as_deref(),
         )?),

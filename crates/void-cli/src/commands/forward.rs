@@ -39,7 +39,7 @@ pub struct ForwardArgs {
 pub(crate) async fn run_for(connector: &str, args: &ForwardArgs) -> anyhow::Result<()> {
     // Guard first, as `void forward` does: no lookup for a refused agent.
     crate::service::guard::check_outbound_lists(
-        crate::context::void_config(),
+        crate::context::config(),
         "forward",
         &[
             Some(&args.to),
@@ -65,7 +65,7 @@ fn check_comment_supported(connector: &str) -> anyhow::Result<()> {
 
 pub async fn run(args: &ForwardArgs) -> anyhow::Result<()> {
     info!(message_id = %args.message_id, to = %args.to, "forward");
-    let cfg = crate::context::void_config();
+    let cfg = crate::context::config();
     let db = crate::context::open_db()?;
     let store_path = crate::context::store_path();
     if args.comment.is_some() || args.connection.is_some() {

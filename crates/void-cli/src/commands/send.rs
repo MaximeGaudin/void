@@ -58,7 +58,7 @@ pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
         conversation = ?args.recipient.conversation,
         "send"
     );
-    let cfg = crate::context::void_config();
+    let cfg = crate::context::config();
     let db = crate::context::open_db()?;
     let store_path = crate::context::store_path();
 

@@ -215,7 +215,7 @@ impl ForwardArgs {
 }
 
 fn load_config() -> &'static VoidConfig {
-    crate::context::void_config()
+    crate::context::config()
 }
 
 #[cfg(test)]

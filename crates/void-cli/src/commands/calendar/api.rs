@@ -12,7 +12,7 @@ pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
     // an outbound message, guarded like `void send`.
     if !args.attendees.is_empty() {
         crate::service::guard::check_outbound_lists(
-            crate::context::void_config(),
+            crate::context::config(),
             "calendar create",
             &[crate::output::join_list(&args.attendees).as_deref()],
         )?;
@@ -90,10 +90,7 @@ pub(super) async fn run_calendars() -> anyhow::Result<()> {
 pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
     // The update notifies every existing guest (`sendUpdates=all`), whose
     // addresses are not known here: no recipient can pass an allow-list.
-    crate::service::guard::check_unknown_recipients(
-        crate::context::void_config(),
-        "calendar update",
-    )?;
+    crate::service::guard::check_unknown_recipients(crate::context::config(), "calendar update")?;
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
@@ -128,7 +125,7 @@ pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
     // Google mails the response, with its comment, to every guest.
     if args.comment.is_some() {
         crate::service::guard::check_unknown_recipients(
-            crate::context::void_config(),
+            crate::context::config(),
             "calendar respond",
         )?;
     }

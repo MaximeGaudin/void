@@ -37,10 +37,6 @@ pub fn get() -> &'static ResolvedContext {
 }
 
 /// Effective config: remote connections and store paths when `store.mode = remote`.
-pub fn void_config() -> &'static VoidConfig {
-    config()
-}
-
 pub fn config() -> &'static VoidConfig {
     get().config()
 }
