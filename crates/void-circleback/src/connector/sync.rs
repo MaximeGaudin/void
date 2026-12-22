@@ -118,6 +118,10 @@ async fn sync_once_stored(
 
     let mut stats = SyncStats::default();
     let mut cursor: Option<String> = None;
+    // Set when the walk reached the horizon or the last page. A cancelled
+    // walk must not record `last_poll_at`: the next one would only look back
+    // 14 days and never import the rest of the history.
+    let mut complete = false;
     'pages: loop {
         if cancel.is_cancelled() {
             break;
@@ -132,6 +136,7 @@ async fn sync_once_stored(
             }
             let created = parse_ts(&meeting.created_at).unwrap_or(now);
             if horizon.is_some_and(|h| created < h) {
+                complete = true;
                 break 'pages;
             }
             stats.seen += 1;
@@ -154,14 +159,19 @@ async fn sync_once_stored(
         }
         match page.next_cursor {
             Some(next) if !page.meetings.is_empty() => cursor = Some(next),
-            _ => break,
+            _ => {
+                complete = !cancel.is_cancelled();
+                break;
+            }
         }
     }
 
     if let Some(p) = progress {
         p.finish();
     }
-    db.set_sync_state(connection_id, STATE_LAST_POLL, &now.to_string())?;
+    if complete {
+        db.set_sync_state(connection_id, STATE_LAST_POLL, &now.to_string())?;
+    }
     info!(
         connection_id,
         seen = stats.seen,
@@ -564,6 +574,62 @@ pub(crate) mod poll_tests {
         .unwrap();
         assert!(db.message_exists("cb", "circleback_cb_m1_notes").unwrap());
         assert!(runs.settled_runs().await.is_empty());
+    }
+
+    /// POLL-13: a first sync cancelled after the first page does not record
+    /// `last_poll_at`; the next sync walks the rest of the history.
+    #[tokio::test]
+    async fn a_cancelled_first_sync_resumes_the_history() {
+        let server = MockServer::start().await;
+        let recent = chrono::Utc::now().to_rfc3339();
+        let older = (chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339();
+        Mock::given(method("GET"))
+            .and(path("/meetings"))
+            .and(wiremock::matchers::query_param_is_missing("cursor"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(vec![meeting_json("m1", &recent, "v1")])
+                    .insert_header("link", "</api/meetings?cursor=p2>; rel=\"next\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/meetings"))
+            .and(wiremock::matchers::query_param("cursor", "p2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![meeting_json("m2", &older, "v1")]),
+            )
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let import = Import {
+            include_transcript: false,
+            ..IMPORT
+        };
+
+        let cancel = CancellationToken::new();
+        let stop = async {
+            while !db.message_exists("cb", "circleback_cb_m1_notes").unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            cancel.cancel();
+        };
+        let c = client(&server);
+        let (first, ()) = tokio::join!(sync_once(&c, &db, &import, &cancel, false), stop);
+        first.unwrap();
+        assert!(!db.message_exists("cb", "circleback_cb_m2_notes").unwrap());
+        assert!(db.get_sync_state("cb", STATE_LAST_POLL).unwrap().is_none());
+
+        sync_once(
+            &client(&server),
+            &db,
+            &import,
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(db.message_exists("cb", "circleback_cb_m2_notes").unwrap());
     }
 
     /// POLL-05: a meeting with a three-turn transcript fires one hook (the
