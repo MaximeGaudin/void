@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,31 +60,68 @@ pub(super) async fn poll_github(
     Ok(())
 }
 
+/// sync_state key: external ids of the review requests returned by the last
+/// successful search. A request still listed is never inserted again, even
+/// after the retention job deleted its row (which used to bring it back as
+/// "new" every day while the PR stayed untouched).
+const REVIEW_SEEN_KEY: &str = "github_review_requests_seen";
+
+/// Ids stored under `key`, `None` when the key was never written.
+fn load_seen(
+    db: &Database,
+    connection_id: &str,
+    key: &str,
+) -> anyhow::Result<Option<HashSet<String>>> {
+    Ok(db
+        .get_sync_state(connection_id, key)?
+        .map(|raw| serde_json::from_str(&raw).unwrap_or_default()))
+}
+
+fn save_seen(
+    db: &Database,
+    connection_id: &str,
+    key: &str,
+    seen: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let mut ids: Vec<&String> = seen.iter().collect();
+    ids.sort();
+    db.set_sync_state(connection_id, key, &serde_json::to_string(&ids)?)?;
+    Ok(())
+}
+
 async fn sync_review_requests(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
 ) -> anyhow::Result<()> {
     let prs = client.review_requested_prs().await?;
+    let previously_seen = load_seen(db, connection_id, REVIEW_SEEN_KEY)?.unwrap_or_default();
+    let mut seen = HashSet::new();
     for pr in prs {
         let repo_full_name = repo_full_name_from_url(&pr.repository_url)
             .unwrap_or_else(|| "unknown/unknown".to_string());
-        let (conv_id, conv_external_id) =
-            upsert_repo_conversation(db, connection_id, &repo_full_name)?;
 
         let external_id = format!(
             "github_{connection_id}_review_{repo_full_name}_{}",
             pr.number
         );
-        if db.message_exists(connection_id, &external_id)? {
+        seen.insert(external_id.clone());
+        if previously_seen.contains(&external_id)
+            || db.message_exists(connection_id, &external_id)?
+        {
             continue;
         }
+        let (conv_id, conv_external_id) =
+            upsert_repo_conversation(db, connection_id, &repo_full_name)?;
 
         let body = format!(
             "Review requested: {}\n{}\nAuthor: @{}",
             pr.title, pr.html_url, pr.user.login
         );
-        let timestamp = parse_github_timestamp(&pr.updated_at);
+        // The request is the event: date it when it was first seen, not by
+        // the PR's last update (which can be weeks old and would make the
+        // row expire at once under retention).
+        let timestamp = Utc::now().timestamp();
 
         let msg = Message {
             id: format!("{connection_id}-review-{}", pr.id),
@@ -106,6 +144,7 @@ async fn sync_review_requests(
                 "pr_number": pr.number,
                 "repo": repo_full_name,
                 "html_url": pr.html_url,
+                "pr_updated_at": pr.updated_at,
             })),
             context_id: Some(conv_external_id),
             context: None,
@@ -119,6 +158,7 @@ async fn sync_review_requests(
             &pr.title,
         );
     }
+    save_seen(db, connection_id, REVIEW_SEEN_KEY, &seen)?;
 
     Ok(())
 }
@@ -315,6 +355,53 @@ mod loop_tests {
         .unwrap_err();
         assert!(err.to_string().contains("invalid or expired"), "{err}");
         assert_eq!(health.status().consecutive_failures, 1);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) async fn review_server(updated_at: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{
+                    "id": 9, "number": 42, "title": "Fix bug",
+                    "html_url": "https://github.com/o/r/pull/42",
+                    "repository_url": "https://api.github.com/repos/o/r",
+                    "user": { "login": "alice" },
+                    "updated_at": updated_at
+                }]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// POLL-02: a review request on a PR untouched for 40 days is stored
+    /// once; after the retention prune deleted it, it is not inserted (and
+    /// notified) again while the request is still listed.
+    #[tokio::test]
+    async fn a_pruned_review_request_is_not_inserted_again() {
+        let server = review_server("2020-01-01T00:00:00Z").await;
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let id = "github_gh_review_o/r_42";
+
+        sync_review_requests(&client, &db, "gh").await.unwrap();
+        let stored = db.find_message_by_external_id("gh", id).unwrap().unwrap();
+        assert!(
+            stored.timestamp > Utc::now().timestamp() - 60,
+            "dated when first seen, not by the PR's last update"
+        );
+
+        db.prune_messages_before(i64::MAX).unwrap();
+        sync_review_requests(&client, &db, "gh").await.unwrap();
+        assert!(!db.message_exists("gh", id).unwrap());
     }
 }
 

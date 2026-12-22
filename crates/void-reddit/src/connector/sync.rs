@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -119,6 +120,9 @@ pub(super) async fn poll_subreddits(
             }
         };
 
+        let seen_key = format!("{SEEN_KEY_PREFIX}{sub}");
+        let previously_seen = load_ids(db, connection_id, &seen_key)?;
+        let mut seen = HashSet::new();
         for post in posts {
             if cancel.is_cancelled() {
                 break;
@@ -129,7 +133,10 @@ pub(super) async fn poll_subreddits(
             }
 
             let external_id = format!("reddit_{connection_id}_{}", post.id);
-            let already_exists = db.message_exists(connection_id, &external_id)?;
+            // Stored by an earlier poll, even if retention deleted the row
+            // since: a long-lived "hot" post must not come back as new daily.
+            let already_exists = previously_seen.contains(&post.id)
+                || db.message_exists(connection_id, &external_id)?;
 
             if !already_exists {
                 if !matches_filters(&post, keywords, min_score) {
@@ -154,6 +161,8 @@ pub(super) async fn poll_subreddits(
                 }
             }
 
+            seen.insert(post.id.clone());
+
             if comment_sync_enabled
                 && (already_exists || matches_filters(&post, keywords, min_score))
             {
@@ -162,6 +171,9 @@ pub(super) async fn poll_subreddits(
                 }
                 tokio::time::sleep(COMMENT_FETCH_DELAY).await;
             }
+        }
+        if !cancel.is_cancelled() {
+            save_ids(db, connection_id, &seen_key, &seen)?;
         }
     }
 
@@ -196,14 +208,28 @@ async fn sync_post_comments(
 ) -> anyhow::Result<()> {
     let (thread_conv, post_body_msg) =
         build_post_thread_conversation(post, connection_id, subreddit);
+    let thread_key = format!("{THREAD_KEY_PREFIX}{}", post.id);
+    let thread_state = db.get_sync_state(connection_id, &thread_key)?;
+    let previously_seen: HashSet<String> = thread_state
+        .as_deref()
+        .map(|raw| serde_json::from_str(raw).unwrap_or_default())
+        .unwrap_or_default();
     db.upsert_conversation(&thread_conv)?;
-    db.upsert_message(&post_body_msg)?;
+    // The post body is stored once per thread: after retention deleted it,
+    // it must not come back as a new message.
+    if thread_state.is_none() {
+        db.upsert_message(&post_body_msg)?;
+    }
 
     let (_, comments) = client.get_post_comments(&post.id, "new", 200, 3).await?;
 
+    let mut seen = HashSet::new();
     for comment in comments {
+        seen.insert(comment.id.clone());
         let external_id = format!("reddit_{connection_id}_comment_{}", comment.id);
-        if db.message_exists(connection_id, &external_id)? {
+        if previously_seen.contains(&comment.id)
+            || db.message_exists(connection_id, &external_id)?
+        {
             continue;
         }
         let msg = build_comment_message(
@@ -215,7 +241,32 @@ async fn sync_post_comments(
         );
         db.upsert_message(&msg)?;
     }
+    save_ids(db, connection_id, &thread_key, &seen)?;
 
+    Ok(())
+}
+
+/// sync_state key prefix: post ids of a subreddit stored by the last poll.
+const SEEN_KEY_PREFIX: &str = "reddit_seen_";
+/// sync_state key prefix: comment ids of a post thread already stored.
+const THREAD_KEY_PREFIX: &str = "reddit_thread_";
+
+fn load_ids(db: &Database, connection_id: &str, key: &str) -> anyhow::Result<HashSet<String>> {
+    Ok(db
+        .get_sync_state(connection_id, key)?
+        .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+        .unwrap_or_default())
+}
+
+fn save_ids(
+    db: &Database,
+    connection_id: &str,
+    key: &str,
+    ids: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let mut ids: Vec<&String> = ids.iter().collect();
+    ids.sort();
+    db.set_sync_state(connection_id, key, &serde_json::to_string(&ids)?)?;
     Ok(())
 }
 
@@ -478,6 +529,44 @@ mod poll_tests {
             min_score: 0,
             comment_sync_enabled: false,
         }
+    }
+
+    /// POLL-02: a hot post older than the retention window, and its
+    /// comments, are not inserted (and notified) again after the prune.
+    #[tokio::test]
+    async fn a_pruned_hot_post_and_its_comments_are_not_inserted_again() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let subreddits = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+        let old = chrono::Utc::now().timestamp() - 40 * 86_400;
+        let server = reddit_server(vec![post_json("p1", "Pinned", old)]).await;
+        Mock::given(method("GET"))
+            .and(path("/comments/p1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"data": {"children": [post_json("p1", "Pinned", old)]}},
+                {"data": {"children": [{"kind": "t1", "data": {
+                    "id": "c1", "author": "bob", "body": "hi", "created_utc": old as f64
+                }}]}}
+            ])))
+            .mount(&server)
+            .await;
+        let mut with_comments = subs(&subreddits);
+        with_comments.comment_sync_enabled = true;
+
+        poll_subreddits(&client(&server), &db, &with_comments, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("rd", "reddit_rd_p1").unwrap());
+        assert!(db.message_exists("rd", "reddit_rd_comment_c1").unwrap());
+        assert!(db.message_exists("rd", "reddit_rd_postbody_p1").unwrap());
+
+        db.prune_messages_before(i64::MAX).unwrap();
+        poll_subreddits(&client(&server), &db, &with_comments, &cancel, false)
+            .await
+            .unwrap();
+        assert!(!db.message_exists("rd", "reddit_rd_p1").unwrap());
+        assert!(!db.message_exists("rd", "reddit_rd_comment_c1").unwrap());
+        assert!(!db.message_exists("rd", "reddit_rd_postbody_p1").unwrap());
     }
 
     /// POLL-01: the retention prune deletes the empty subreddit conversation;

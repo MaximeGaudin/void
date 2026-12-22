@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,6 +65,23 @@ fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::
     Ok(())
 }
 
+/// sync_state key: article ids returned by the last poll.
+const SEEN_KEY: &str = "gn_seen";
+
+fn load_seen(db: &Database, connection_id: &str) -> anyhow::Result<HashSet<String>> {
+    Ok(db
+        .get_sync_state(connection_id, SEEN_KEY)?
+        .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+        .unwrap_or_default())
+}
+
+fn save_seen(db: &Database, connection_id: &str, seen: &HashSet<String>) -> anyhow::Result<()> {
+    let mut ids: Vec<&String> = seen.iter().collect();
+    ids.sort();
+    db.set_sync_state(connection_id, SEEN_KEY, &serde_json::to_string(&ids)?)?;
+    Ok(())
+}
+
 pub(super) async fn poll_keywords(
     client: &GoogleNewsClient,
     db: &Arc<Database>,
@@ -92,6 +110,8 @@ pub(super) async fn poll_keywords(
             .with_secondary("ingested")
     });
 
+    let previously_seen = load_seen(db, connection_id)?;
+    let mut seen: HashSet<String> = HashSet::new();
     let mut searched = 0usize;
     let mut failed = 0usize;
     let mut last_error: Option<anyhow::Error> = None;
@@ -126,7 +146,11 @@ pub(super) async fn poll_keywords(
                 p.inc(1);
             }
 
-            if db.message_exists(connection_id, &external_id)? {
+            // Seen in the previous results: already stored once, even if
+            // retention has deleted the row since (an article older than
+            // `retention_days` would otherwise come back every day).
+            let first_sight = seen.insert(gid.clone()) && !previously_seen.contains(&gid);
+            if !first_sight || db.message_exists(connection_id, &external_id)? {
                 continue;
             }
 
@@ -162,6 +186,12 @@ pub(super) async fn poll_keywords(
     }
 
     if !cancel.is_cancelled() {
+        // A failed keyword returned nothing: keep what it had, so its
+        // articles are not taken for new ones next time.
+        if failed > 0 {
+            seen.extend(previously_seen);
+        }
+        save_seen(db, connection_id, &seen)?;
         db.set_sync_state(
             connection_id,
             "gn_last_sync",
@@ -284,6 +314,25 @@ mod poll_tests {
             language: "en",
             country: "US",
         }
+    }
+
+    /// POLL-02: an article still returned by the search is not inserted (and
+    /// notified) again after the retention prune deleted its row.
+    #[tokio::test]
+    async fn a_pruned_article_still_in_the_results_is_not_inserted_again() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let keywords = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+        let server = gn_server(&[("OLD", "Old news")]).await;
+
+        poll_keywords(&client(&server), &db, &searches(&keywords), &cancel, false)
+            .await
+            .unwrap();
+        db.prune_messages_before(i64::MAX).unwrap();
+        poll_keywords(&client(&server), &db, &searches(&keywords), &cancel, false)
+            .await
+            .unwrap();
+        assert!(!db.message_exists("gn", "googlenews_gn_OLD").unwrap());
     }
 
     /// POLL-01: the retention prune deletes the empty feed conversation; the

@@ -1,5 +1,6 @@
 //! Sync comments on the connected account's LinkedIn posts (Unipile Posts API).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -12,6 +13,61 @@ use crate::api::{AccountOwnerProfile, UnipileClient, UnipileComment, UnipilePost
 use super::extract;
 use super::profiles::ProfileCache;
 use super::sync::backfill_cutoff_iso;
+
+/// sync_state key prefix: ids of the comments of one post already stored.
+/// Kept after retention deletes the rows, so a comment older than
+/// `retention_days` (possible when `linkedin_backfill_days` is larger) is
+/// not re-inserted and re-notified on every poll.
+const POST_COMMENTS_KEY_PREFIX: &str = "linkedin_post_comments_";
+
+/// Comment ids recorded for one post, and the ones met during this walk.
+struct CommentIds {
+    previous: HashSet<String>,
+    current: HashSet<String>,
+}
+
+impl CommentIds {
+    fn load(db: &Database, connection_id: &str, post_id: &str) -> anyhow::Result<Self> {
+        let previous = db
+            .get_sync_state(
+                connection_id,
+                &format!("{POST_COMMENTS_KEY_PREFIX}{post_id}"),
+            )?
+            .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+            .unwrap_or_default();
+        Ok(Self {
+            previous,
+            current: HashSet::new(),
+        })
+    }
+
+    /// Record `id`; `true` when it was already stored by an earlier walk.
+    fn known(&mut self, id: &str) -> bool {
+        self.current.insert(id.to_string());
+        self.previous.contains(id)
+    }
+
+    /// Persist. An interrupted walk keeps the previous ids too.
+    fn save(
+        mut self,
+        db: &Database,
+        connection_id: &str,
+        post_id: &str,
+        complete: bool,
+    ) -> anyhow::Result<()> {
+        if !complete {
+            self.current.extend(self.previous);
+        }
+        let mut ids: Vec<&String> = self.current.iter().collect();
+        ids.sort();
+        db.set_sync_state(
+            connection_id,
+            &format!("{POST_COMMENTS_KEY_PREFIX}{post_id}"),
+            &serde_json::to_string(&ids)?,
+        )?;
+        Ok(())
+    }
+}
 
 const POST_PAGE_LIMIT: u32 = 50;
 const COMMENT_PAGE_LIMIT: u32 = 50;
@@ -168,6 +224,7 @@ async fn sync_post_comments(ctx: &mut PostsSyncCtx<'_>, post: &UnipilePost) -> a
     let (conv_id, conv_external_id) = post_conversation_ids(ctx.connection_id, post);
     let conv = post_to_conversation(ctx.connection_id, post, &conv_id, &conv_external_id);
     ctx.db.upsert_conversation(&conv)?;
+    let mut ids = CommentIds::load(ctx.db, ctx.connection_id, &post.id)?;
 
     let mut cursor: Option<String> = None;
     loop {
@@ -198,10 +255,13 @@ async fn sync_post_comments(ctx: &mut PostsSyncCtx<'_>, post: &UnipilePost) -> a
             if ts < ctx.cutoff_ts {
                 continue;
             }
-            ingest_comment(ctx, post, &conv_id, &conv_external_id, comment).await?;
+            if !ids.known(&comment.id) {
+                ingest_comment(ctx, post, &conv_id, &conv_external_id, comment).await?;
+            }
 
             if comment.reply_counter.unwrap_or(0) > 0 {
-                sync_comment_replies(ctx, post, &conv_id, &conv_external_id, comment).await?;
+                sync_comment_replies(ctx, post, &conv_id, &conv_external_id, comment, &mut ids)
+                    .await?;
             }
         }
 
@@ -211,6 +271,12 @@ async fn sync_post_comments(ctx: &mut PostsSyncCtx<'_>, post: &UnipilePost) -> a
         }
     }
 
+    ids.save(
+        ctx.db,
+        ctx.connection_id,
+        &post.id,
+        !ctx.cancel.is_cancelled(),
+    )?;
     Ok(())
 }
 
@@ -220,6 +286,7 @@ async fn sync_comment_replies(
     conv_id: &str,
     conv_external_id: &str,
     parent: &UnipileComment,
+    ids: &mut CommentIds,
 ) -> anyhow::Result<()> {
     let mut cursor: Option<String> = None;
     loop {
@@ -247,7 +314,9 @@ async fn sync_comment_replies(
             if ts < ctx.cutoff_ts {
                 continue;
             }
-            ingest_comment(ctx, post, conv_id, conv_external_id, comment).await?;
+            if !ids.known(&comment.id) {
+                ingest_comment(ctx, post, conv_id, conv_external_id, comment).await?;
+            }
         }
 
         cursor = page.cursor;
@@ -431,6 +500,69 @@ fn post_timestamp(post: &UnipilePost) -> i64 {
 
 fn comment_timestamp(comment: &UnipileComment) -> i64 {
     extract::parse_timestamp(comment.date.as_deref())
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(crate) async fn posts_server(comment_date: &str, comment_counter: i64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/me"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"provider_id": "me1"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/me1/posts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{"id": "p1", "social_id": "s1", "comment_counter": comment_counter,
+                           "parsed_datetime": comment_date}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/posts/s1/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{"id": "c1", "text": "Nice", "date": comment_date, "author": "Jane",
+                           "author_details": {"id": "ACo1"}}]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    pub(crate) fn client(server: &MockServer) -> UnipileClient {
+        UnipileClient::with_api_base(&format!("{}/api/v1", server.uri()), "k")
+    }
+
+    /// POLL-02: with `linkedin_backfill_days` above `retention_days`, a
+    /// comment older than the retention window is not inserted (and
+    /// notified) again after the prune deleted it.
+    #[tokio::test]
+    async fn a_pruned_comment_is_not_inserted_again() {
+        let date = (chrono::Utc::now() - chrono::Duration::days(40))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let server = posts_server(&date, 1).await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        let mut cache = ProfileCache::default();
+        let id = "linkedin_li_comment_c1";
+
+        sync_posts_incremental(&client(&server), "acc", &db, "li", 60, &mut cache, &cancel)
+            .await
+            .unwrap();
+        assert!(db.message_exists("li", id).unwrap());
+        db.prune_messages_before(i64::MAX).unwrap();
+        sync_posts_incremental(&client(&server), "acc", &db, "li", 60, &mut cache, &cancel)
+            .await
+            .unwrap();
+        assert!(!db.message_exists("li", id).unwrap());
+    }
 }
 
 #[cfg(test)]
