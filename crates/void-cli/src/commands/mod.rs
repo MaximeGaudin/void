@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod calendar;
 pub mod channels;
+pub mod config;
 pub mod connector_factory;
 pub mod contacts;
 pub mod doctor;

@@ -13,7 +13,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 - [WhatsApp](#whatsapp)
 - [Telegram](#telegram)
 - [LinkedIn](#linkedin)
-- [Hacker News](#hacker-news)
+- [Connection settings](#connection-settings)
 - [Hooks](#hooks)
 - [System](#system)
 - [MCP](#mcp)
@@ -158,37 +158,33 @@ All Slack subcommands accept `--connection <id>`.
 |---------|-------------|
 | `void linkedin download <id> --out <path>` | Download message media (via Unipile) |
 
-## Hacker News
+## Connection settings
 
-Tune the watched-keywords feed without editing `config.toml`. See [Connector setup](connectors.md#hacker-news).
+Change a connection's settings without editing `config.toml` (comments and layout are kept). `<connection>` is a connection id, or a connector name when you have a single connection of that type (`hn`, `googlenews`, `reddit`, ...). See [Connector setup](connectors.md).
 
 | Command | Description |
 |---------|-------------|
-| `void hn config` | Show current keywords and minimum score |
-| `void hn keywords list` | List watched keywords |
-| `void hn keywords add <kw>...` | Add one or more keywords (several arguments or comma-separated) |
-| `void hn keywords remove <kw>...` | Remove one or more keywords |
-| `void hn keywords set <kw>...` | Replace all keywords |
-| `void hn keywords clear` | Remove every keyword |
-| `void hn min-score <N>` | Set the minimum score threshold for stories |
+| `void config get <connection> [key]` | Show the settings (credentials redacted), or one of them |
+| `void config set <connection> <key> <value>...` | Set a value, or replace a list |
+| `void config add <connection> <key> <value>...` | Add to a list (several arguments and/or comma-separated; case-insensitive duplicates skipped) |
+| `void config remove <connection> <key> <value>...` | Remove from a list (case-insensitive) |
+| `void config clear <connection> <key>` | Empty a list, or reset a value to its default |
+
+| Connector | Settings |
+|-----------|----------|
+| `hackernews` | `keywords` (list), `min_score` (default 100) |
+| `googlenews` | `keywords` (list), `when` (`24h`, `7d`, ...: a number and `h`/`d`/`m`/`y`; empty = no limit), `language`, `country` |
+| `reddit` | `subreddits` (list, at least one), `keywords` (list), `min_score` |
+| `github` | `username` |
+| `circleback` | `backfill_days` |
+| `withings` | `streams` (list), `backfill_days` |
+| `calendar` | `calendar_ids` (list) |
+
+Examples: `void config add hn keywords rust llm`, `void config set reddit min_score 50`, `void config clear googlenews when`.
+
+The former per-connector commands still work as hidden aliases, now with `--connection <id>` for a second connection of the same type: `void hn config|keywords list|add|remove|set|clear|min-score`, `void gn config|keywords …|when|language|country`, `void reddit` (`rd`) `config|subreddits …|keywords …|min-score`.
 
 ## Reddit
-
-Tune watched subreddits, keywords, and score threshold without editing `config.toml`. See [Connector setup](connectors.md#reddit).
-
-| Command | Description |
-|---------|-------------|
-| `void reddit config` | Show current subreddits, keywords, and minimum score (credentials redacted) |
-| `void reddit subreddits list` | List watched subreddits |
-| `void reddit subreddits add <sub>...` | Add one or more subreddits (several arguments or comma-separated) |
-| `void reddit subreddits remove <sub>...` | Remove one or more subreddits |
-| `void reddit subreddits set <sub>...` | Replace all subreddits |
-| `void reddit keywords list` | List watched keywords |
-| `void reddit keywords add <kw>...` | Add one or more keywords |
-| `void reddit keywords remove <kw>...` | Remove one or more keywords |
-| `void reddit keywords set <kw>...` | Replace all keywords |
-| `void reddit keywords clear` | Remove every keyword |
-| `void reddit min-score <N>` | Set the minimum score threshold for posts |
 
 Reply to synced Reddit comments (requires OAuth commenting enabled during setup):
 
@@ -197,7 +193,6 @@ Reply to synced Reddit comments (requires OAuth commenting enabled during setup)
 | `void reply <message-id> --message "..."` | Reply to a post or comment in a Reddit thread |
 | `void send --via reddit --to <post-id> --message "..."` | Post a top-level comment on a Reddit post |
 
-Alias: `void rd …`
 
 ## Hooks
 

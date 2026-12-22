@@ -80,6 +80,12 @@ pub(crate) fn json_wrap_paginated<T: serde::Serialize>(
     serde_json::json!({ "data": data, "pagination": pagination, "error": null })
 }
 
+/// Print `data` on stdout in the standard envelope `{"data": …, "error": null}`.
+pub fn emit<T: serde::Serialize>(data: T) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(&json_wrap(data))?);
+    Ok(())
+}
+
 pub fn parse_connector_type(s: &str) -> Option<ConnectorType> {
     connectors::connector_type_from_alias(s)
 }

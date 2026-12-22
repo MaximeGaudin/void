@@ -67,12 +67,16 @@ pub(crate) enum Command {
     Mute(commands::mute::MuteArgs),
     /// Gmail-specific operations (search, threads, drafts, labels, attachments, forward)
     Gmail(commands::gmail::GmailArgs),
-    /// Hacker News configuration (keywords, min-score)
+    /// Read and change a connection's settings (keywords, min_score, ...)
+    Config(commands::config::ConfigArgs),
+    /// Hacker News configuration (hidden alias of `void config`)
+    #[command(hide = true, alias = "hackernews")]
     Hn(commands::hackernews::HackerNewsArgs),
-    /// Google News configuration (keywords, recency, language, country)
+    /// Google News configuration (hidden alias of `void config`)
+    #[command(hide = true, alias = "googlenews")]
     Gn(commands::googlenews::GoogleNewsArgs),
-    /// Reddit configuration (subreddits, keywords, min-score)
-    #[command(name = "reddit", alias = "rd")]
+    /// Reddit configuration (hidden alias of `void config`)
+    #[command(name = "reddit", alias = "rd", hide = true)]
     Reddit(commands::reddit::RedditArgs),
     /// Slack-specific operations (react, edit, schedule, open, forward)
     Slack(commands::slack::SlackArgs),
@@ -318,6 +322,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Unsnooze(args)) => commands::snooze::run_unsnooze(args).await,
         Some(Command::Mute(args)) => commands::mute::run(args),
         Some(Command::Gmail(args)) => commands::gmail::run(args).await,
+        Some(Command::Config(args)) => commands::config::run(args),
         Some(Command::Hn(args)) => Ok(commands::hackernews::run(args)?),
         Some(Command::Gn(args)) => Ok(commands::googlenews::run(args)?),
         Some(Command::Reddit(args)) => Ok(commands::reddit::run(args)?),
@@ -457,6 +462,48 @@ mod tests {
         let cli = parse(&["void", "slack", "saved"]);
         let cmd = cli.command.as_ref().expect("command");
         assert!(context::runs_with_local_cache(cmd));
+    }
+
+    #[test]
+    fn config_get_reads_local_cache_and_edits_are_proxied() {
+        for args in [
+            &["void", "config", "get", "hn"][..],
+            &["void", "gn", "config"][..],
+            &["void", "gn", "keywords", "list"][..],
+        ] {
+            assert!(
+                context::runs_with_local_cache(parse(args).command.as_ref().unwrap()),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["void", "config", "set", "hn", "min_score", "5"][..],
+            &["void", "config", "clear", "news", "when"][..],
+            &["void", "gn", "when", "7d"][..],
+        ] {
+            assert!(
+                !context::runs_with_local_cache(parse(args).command.as_ref().unwrap()),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_settings_commands_parse_with_connection_and_long_names() {
+        for args in [
+            &["void", "hackernews", "config"][..],
+            &["void", "googlenews", "keywords", "list"][..],
+            &["void", "rd", "subreddits", "add", "rust"][..],
+            &["void", "hn", "--connection", "hn2", "keywords", "add", "go"][..],
+            &["void", "hn", "keywords", "add", "go", "--connection", "hn2"][..],
+        ] {
+            parse(args);
+        }
+        let help = Cli::try_parse_from(["void", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("config"), "{help}");
+        assert!(!help.contains("\n  hn "), "{help}");
     }
 
     #[test]

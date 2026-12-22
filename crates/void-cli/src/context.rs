@@ -162,8 +162,10 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Mcp(_)
         | Command::Update(_) => true,
         Command::Calendar(args) => calendar_reads_local_cache(args),
-        Command::Hn(args) => hackernews_reads_local_cache(args),
-        Command::Reddit(args) => reddit_reads_local_cache(args),
+        Command::Config(args) => crate::commands::config::is_read_only(args),
+        Command::Hn(args) => crate::commands::hackernews::is_read_only(args),
+        Command::Gn(args) => crate::commands::googlenews::is_read_only(args),
+        Command::Reddit(args) => crate::commands::reddit::is_read_only(args),
         Command::Slack(args) => slack_reads_local_cache(args),
         Command::Hook(args) => hook_runs_locally(args),
         Command::Sync(args) => args.status,
@@ -191,27 +193,6 @@ fn slack_reads_local_cache(args: &crate::commands::slack::SlackArgs) -> bool {
     use crate::commands::slack::SlackCommand;
 
     matches!(args.command, SlackCommand::Saved(_))
-}
-
-fn hackernews_reads_local_cache(args: &crate::commands::hackernews::HackerNewsArgs) -> bool {
-    use crate::commands::hackernews::{HnCommand, KeywordsAction};
-
-    match &args.command {
-        HnCommand::Config => true,
-        HnCommand::Keywords(kw) => matches!(kw.action, KeywordsAction::List),
-        HnCommand::MinScore(_) => false,
-    }
-}
-
-fn reddit_reads_local_cache(args: &crate::commands::reddit::RedditArgs) -> bool {
-    use crate::commands::reddit::{KeywordsAction, RedditCommand, SubredditsAction};
-
-    match &args.command {
-        RedditCommand::Config => true,
-        RedditCommand::Keywords(kw) => matches!(kw.action, KeywordsAction::List),
-        RedditCommand::Subreddits(sr) => matches!(sr.action, SubredditsAction::List),
-        RedditCommand::MinScore(_) => false,
-    }
 }
 
 pub fn mode_label() -> &'static str {
