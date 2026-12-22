@@ -129,17 +129,11 @@ pub async fn send(
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
 
-    if let Some(at_str) = params.at {
+    if params.at.is_some() {
         if !plugin.supports_scheduling {
             anyhow::bail!("Scheduled sending (--at) is only supported for Slack.");
         }
-        let to = params
-            .to
-            .ok_or_else(|| anyhow::anyhow!("--to is required for scheduled Slack sends"))?;
-        guard::check_recipients(cfg, &agent, "send", &[Recipient::new([to])])?;
-        let (id, scheduled_at) =
-            run_slack_scheduled_send(connection, to, params.message, at_str).await?;
-        return Ok(OutboundResult::scheduled(id, scheduled_at));
+        reject_unschedulable(params.file, params.subject, params.cc, params.bcc)?;
     }
 
     // Gmail accepts `a@x.com,b@y.com`: check each address on its own.
@@ -155,6 +149,12 @@ pub async fn send(
     recipients.extend(guard::recipients_from_list(params.cc));
     recipients.extend(guard::recipients_from_list(params.bcc));
     guard::check_recipients(cfg, &agent, "send", &recipients)?;
+
+    if let Some(at_str) = params.at {
+        let (id, scheduled_at) =
+            schedule_slack(cfg, connection, store_path, &to, None, params.message, at_str).await?;
+        return Ok(OutboundResult::scheduled(id, scheduled_at));
+    }
 
     let content = if let Some(path) = params.file {
         MessageContent::File {
@@ -216,10 +216,13 @@ pub async fn reply(
         if !plugin.supports_scheduling {
             anyhow::bail!("Scheduled sending (--at) is only supported for Slack.");
         }
-        let (id, scheduled_at) = run_slack_scheduled_reply(
+        reject_unschedulable(params.file, None, params.cc, params.bcc)?;
+        let (id, scheduled_at) = schedule_slack(
+            cfg,
             connection,
+            store_path,
             &conv.external_id,
-            slack_thread_root_ts(&msg),
+            scheduled_thread_ts(&msg, params.in_thread),
             params.message,
             at_str,
         )
@@ -957,73 +960,52 @@ async fn sync_remote_archive(
     Ok(synced)
 }
 
-async fn run_slack_scheduled_send(
-    connection: &void_core::config::ConnectionConfig,
-    channel: &str,
-    message: &str,
-    at_str: &str,
-) -> anyhow::Result<(String, i64)> {
-    use crate::commands::slack::parse_schedule_time;
-
-    let post_at = parse_schedule_time(at_str)?;
-    let now = chrono::Utc::now().timestamp();
-    if post_at <= now {
-        anyhow::bail!("Scheduled time must be in the future.");
+/// `--at` schedules a plain Slack text message: refuse the options it would
+/// otherwise drop silently.
+fn reject_unschedulable(
+    file: Option<&str>,
+    subject: Option<&str>,
+    cc: Option<&str>,
+    bcc: Option<&str>,
+) -> anyhow::Result<()> {
+    for (flag, value) in [
+        ("--file", file),
+        ("--subject", subject),
+        ("--cc", cc),
+        ("--bcc", bcc),
+    ] {
+        if value.is_some() {
+            anyhow::bail!("{flag} cannot be combined with --at (Slack schedules text only)");
+        }
     }
-
-    let user_token = void_core::config::settings_string(&connection.settings, "user_token")
-        .ok_or_else(|| anyhow::anyhow!("missing user_token"))?;
-    let app_token = void_core::config::settings_string(&connection.settings, "app_token")
-        .ok_or_else(|| anyhow::anyhow!("missing app_token"))?;
-
-    let connector = void_slack::connector::SlackConnector::new(
-        &connection.id,
-        &user_token,
-        &app_token,
-        None,
-        None,
-        std::env::temp_dir().as_path(),
-        None,
-    )?;
-
-    let id = connector
-        .schedule_message(channel, message, post_at, None)
-        .await?;
-    Ok((id, post_at))
+    Ok(())
 }
 
-async fn run_slack_scheduled_reply(
+/// Thread a scheduled reply lands in: the thread root with `--in-thread`, the
+/// channel otherwise (as an immediate reply does).
+fn scheduled_thread_ts(msg: &void_core::models::Message, in_thread: bool) -> Option<&str> {
+    in_thread.then(|| slack_thread_root_ts(msg))
+}
+
+/// Schedule a Slack message with the connection's own client.
+async fn schedule_slack(
+    cfg: &VoidConfig,
     connection: &void_core::config::ConnectionConfig,
-    channel_id: &str,
-    thread_ts: &str,
+    store_path: &Path,
+    channel: &str,
+    thread_ts: Option<&str>,
     message: &str,
     at_str: &str,
 ) -> anyhow::Result<(String, i64)> {
     use crate::commands::slack::parse_schedule_time;
 
     let post_at = parse_schedule_time(at_str)?;
-    let now = chrono::Utc::now().timestamp();
-    if post_at <= now {
+    if post_at <= chrono::Utc::now().timestamp() {
         anyhow::bail!("Scheduled time must be in the future.");
     }
-
-    let user_token = void_core::config::settings_string(&connection.settings, "user_token")
-        .ok_or_else(|| anyhow::anyhow!("missing user_token"))?;
-    let app_token = void_core::config::settings_string(&connection.settings, "app_token")
-        .ok_or_else(|| anyhow::anyhow!("missing app_token"))?;
-
-    let connector = void_slack::connector::SlackConnector::new(
-        &connection.id,
-        &user_token,
-        &app_token,
-        None,
-        None,
-        std::env::temp_dir().as_path(),
-        None,
-    )?;
-
+    let connector = connectors::build_slack(connection, store_path, &cfg.sync)?;
     let id = connector
-        .schedule_message(channel_id, message, post_at, Some(thread_ts))
+        .schedule_message(channel, message, post_at, thread_ts)
         .await?;
     Ok((id, post_at))
 }
@@ -1402,6 +1384,48 @@ type = "slack"
         let target = resolve_send(&db, &cfg, "slack", None, Some("#general"), None).unwrap();
         assert_eq!(target.connection.id, "slack-a");
         assert_eq!(target.to, "ext-a-general");
+    }
+
+    #[test]
+    fn scheduled_send_refuses_options_it_would_drop() {
+        let db = test_db();
+        let cfg = VoidConfig::parse(
+            "[[connections]]\nid = \"slack-a\"\ntype = \"slack\"\nuser_token = \"xoxp-1\"\napp_token = \"xapp-1\"\n",
+        )
+        .unwrap();
+        let params = |file, cc| SendParams {
+            to: Some("C123"),
+            conversation: None,
+            via: "slack",
+            connection: None,
+            message: "report",
+            subject: None,
+            signature: false,
+            signature_from: None,
+            cc,
+            bcc: None,
+            file,
+            at: Some("2999-01-01 09:00"),
+        };
+        let store = std::env::temp_dir();
+        let err = run(send(&db, &cfg, &store, params(Some("q3.pdf"), None)))
+            .err()
+            .expect("--file with --at is refused")
+            .to_string();
+        assert!(err.contains("--file cannot be combined with --at"), "{err}");
+        let err = run(send(&db, &cfg, &store, params(None, Some("x@y.z"))))
+            .err()
+            .expect("--cc with --at is refused")
+            .to_string();
+        assert!(err.contains("--cc"), "{err}");
+    }
+
+    #[test]
+    fn scheduled_reply_threads_only_with_in_thread() {
+        let mut msg = stub_message("test-slack-1700000005.000200", "c1", "1700000005.000200");
+        msg.reply_to_id = Some("test-slack-1700000000.000100".into());
+        assert_eq!(scheduled_thread_ts(&msg, false), None);
+        assert_eq!(scheduled_thread_ts(&msg, true), Some("1700000000.000100"));
     }
 
     #[test]
