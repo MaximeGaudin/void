@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use tracing::debug;
 
-use crate::api::{UnipileChatAttendee, UnipileClient, UnipileMessage, UnipileUserProfile};
+use crate::api::{
+    AccountOwnerProfile, UnipileChatAttendee, UnipileClient, UnipileMessage, UnipileUserProfile,
+};
+use crate::error::LinkedInError;
 
 /// Resolved sender display info stored on messages.
 #[derive(Debug, Clone)]
@@ -25,12 +28,33 @@ impl SenderProfile {
 }
 
 /// In-memory cache for Unipile user/attendee lookups (avoids repeated profile API calls).
+///
+/// Only successful lookups are cached: a transient failure (429, timeout)
+/// used to pin the opaque provider id as the person's name until restart.
 #[derive(Default)]
 pub struct ProfileCache {
     by_provider_id: HashMap<String, SenderProfile>,
+    owner: Option<AccountOwnerProfile>,
 }
 
 impl ProfileCache {
+    /// The connected account's own profile (`users/me`), fetched once per
+    /// daemon run instead of on every poll.
+    pub async fn owner(
+        &mut self,
+        client: &UnipileClient,
+        account_id: &str,
+    ) -> Result<AccountOwnerProfile, LinkedInError> {
+        if let Some(owner) = &self.owner {
+            return Ok(owner.clone());
+        }
+        let owner = client.get_account_owner_profile(account_id).await?;
+        if !owner.provider_id.is_empty() {
+            self.owner = Some(owner.clone());
+        }
+        Ok(owner)
+    }
+
     pub async fn resolve(
         &mut self,
         client: &UnipileClient,
@@ -46,9 +70,9 @@ impl ProfileCache {
             return profile.clone();
         }
 
-        let profile = if let Some(ref attendee_id) = msg.sender_attendee_id {
+        let found = if let Some(ref attendee_id) = msg.sender_attendee_id {
             match client.get_chat_attendee(attendee_id).await {
-                Ok(attendee) => profile_from_attendee(&attendee),
+                Ok(attendee) => Some(profile_from_attendee(&attendee)),
                 Err(e) => {
                     debug!(
                         attendee_id,
@@ -62,9 +86,19 @@ impl ProfileCache {
             fetch_user_profile(client, account_id, provider_id).await
         };
 
-        self.by_provider_id
-            .insert(provider_id.to_string(), profile.clone());
-        profile
+        self.remember(provider_id, found)
+    }
+
+    /// Cache a successful lookup; a failed one falls back to the id, uncached.
+    fn remember(&mut self, provider_id: &str, found: Option<SenderProfile>) -> SenderProfile {
+        match found {
+            Some(profile) => {
+                self.by_provider_id
+                    .insert(provider_id.to_string(), profile.clone());
+                profile
+            }
+            None => SenderProfile::unknown(provider_id),
+        }
     }
 
     pub async fn resolve_provider(
@@ -78,18 +112,16 @@ impl ProfileCache {
             return profile.clone();
         }
 
-        let profile = if let Some(attendee_id) = attendee_id {
+        let found = if let Some(attendee_id) = attendee_id {
             match client.get_chat_attendee(attendee_id).await {
-                Ok(attendee) => profile_from_attendee(&attendee),
+                Ok(attendee) => Some(profile_from_attendee(&attendee)),
                 Err(_) => fetch_user_profile(client, account_id, provider_id).await,
             }
         } else {
             fetch_user_profile(client, account_id, provider_id).await
         };
 
-        self.by_provider_id
-            .insert(provider_id.to_string(), profile.clone());
-        profile
+        self.remember(provider_id, found)
     }
 }
 
@@ -97,12 +129,12 @@ async fn fetch_user_profile(
     client: &UnipileClient,
     account_id: &str,
     provider_id: &str,
-) -> SenderProfile {
+) -> Option<SenderProfile> {
     match client.get_user_profile(account_id, provider_id).await {
-        Ok(user) => profile_from_user(&user),
+        Ok(user) => Some(profile_from_user(&user)),
         Err(e) => {
             debug!(provider_id, error = %e, "users profile lookup failed");
-            SenderProfile::unknown(provider_id)
+            None
         }
     }
 }
@@ -200,6 +232,35 @@ mod tests {
             p.profile_url.as_deref(),
             Some("https://www.linkedin.com/in/matthieulambda")
         );
+    }
+
+    /// POLL-17: a failed lookup is not cached; the next one yields the name.
+    #[tokio::test]
+    async fn a_failed_lookup_is_retried_next_time() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/ACo1"))
+            .respond_with(ResponseTemplate::new(400))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/ACo1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "provider_id": "ACo1", "first_name": "Jane", "last_name": "Doe"
+            })))
+            .mount(&server)
+            .await;
+        let client = UnipileClient::with_api_base(&format!("{}/api/v1", server.uri()), "k");
+        let mut cache = ProfileCache::default();
+
+        let first = cache.resolve_provider(&client, "acc", "ACo1", None).await;
+        assert_eq!(first.display_name, "ACo1");
+        let second = cache.resolve_provider(&client, "acc", "ACo1", None).await;
+        assert_eq!(second.display_name, "Jane Doe");
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -1,6 +1,6 @@
 //! Sync comments on the connected account's LinkedIn posts (Unipile Posts API).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -20,24 +20,47 @@ use super::sync::backfill_cutoff_iso;
 /// not re-inserted and re-notified on every poll.
 const POST_COMMENTS_KEY_PREFIX: &str = "linkedin_post_comments_";
 
+/// What is stored per post: the comment ids already ingested and, for each
+/// comment, the reply count when its replies were last walked.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PostState {
+    ids: HashSet<String>,
+    #[serde(default)]
+    replies: HashMap<String, i64>,
+}
+
 /// Comment ids recorded for one post, and the ones met during this walk.
 struct CommentIds {
     previous: HashSet<String>,
     current: HashSet<String>,
+    previous_replies: HashMap<String, i64>,
+    replies: HashMap<String, i64>,
 }
 
 impl CommentIds {
     fn load(db: &Database, connection_id: &str, post_id: &str) -> anyhow::Result<Self> {
-        let previous = db
+        let state = db
             .get_sync_state(
                 connection_id,
                 &format!("{POST_COMMENTS_KEY_PREFIX}{post_id}"),
             )?
-            .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+            .map(|raw| {
+                serde_json::from_str::<PostState>(&raw)
+                    // Written before reply counts were kept: ids only.
+                    .or_else(|_| {
+                        serde_json::from_str::<HashSet<String>>(&raw).map(|ids| PostState {
+                            ids,
+                            ..PostState::default()
+                        })
+                    })
+                    .unwrap_or_default()
+            })
             .unwrap_or_default();
         Ok(Self {
-            previous,
+            previous: state.ids,
             current: HashSet::new(),
+            previous_replies: state.replies,
+            replies: HashMap::new(),
         })
     }
 
@@ -47,7 +70,17 @@ impl CommentIds {
         self.previous.contains(id)
     }
 
-    /// Persist. An interrupted walk keeps the previous ids too.
+    /// Whether the replies of `comment` must be walked: its reply count
+    /// changed since the last walk. Walking every reply thread on every poll
+    /// was most of the ~50 requests a poll made.
+    fn replies_changed(&mut self, comment: &UnipileComment) -> bool {
+        let count = comment.reply_counter.unwrap_or(0);
+        self.replies.insert(comment.id.clone(), count);
+        count > 0 && self.previous_replies.get(&comment.id) != Some(&count)
+    }
+
+    /// Persist. An interrupted walk keeps the previous ids too, and forgets
+    /// the reply counts it recorded (those threads are walked again).
     fn save(
         mut self,
         db: &Database,
@@ -57,13 +90,16 @@ impl CommentIds {
     ) -> anyhow::Result<()> {
         if !complete {
             self.current.extend(self.previous);
+            self.replies = self.previous_replies;
         }
-        let mut ids: Vec<&String> = self.current.iter().collect();
-        ids.sort();
+        let state = PostState {
+            ids: self.current,
+            replies: self.replies,
+        };
         db.set_sync_state(
             connection_id,
             &format!("{POST_COMMENTS_KEY_PREFIX}{post_id}"),
-            &serde_json::to_string(&ids)?,
+            &serde_json::to_string(&state)?,
         )?;
         Ok(())
     }
@@ -97,10 +133,7 @@ pub(super) async fn sync_posts_backfill(
         .map(|dt| dt.timestamp())
         .unwrap_or(0);
 
-    let owner = client
-        .get_account_owner_profile(account_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let owner = profile_cache.owner(client, account_id).await?;
     if owner.provider_id.is_empty() {
         warn!(
             connection_id,
@@ -136,7 +169,7 @@ pub(super) async fn sync_posts_incremental(
         .map(|dt| dt.timestamp())
         .unwrap_or(0);
 
-    let owner = match client.get_account_owner_profile(account_id).await {
+    let owner = match profile_cache.owner(client, account_id).await {
         Ok(o) => o,
         Err(e) => {
             warn!(connection_id, error = %e, "LinkedIn posts incremental: users/me failed");
@@ -259,7 +292,7 @@ async fn sync_post_comments(ctx: &mut PostsSyncCtx<'_>, post: &UnipilePost) -> a
                 ingest_comment(ctx, post, &conv_id, &conv_external_id, comment).await?;
             }
 
-            if comment.reply_counter.unwrap_or(0) > 0 {
+            if ids.replies_changed(comment) {
                 sync_comment_replies(ctx, post, &conv_id, &conv_external_id, comment, &mut ids)
                     .await?;
             }
@@ -538,6 +571,59 @@ mod poll_tests {
 
     pub(crate) fn client(server: &MockServer) -> UnipileClient {
         UnipileClient::with_api_base(&format!("{}/api/v1", server.uri()), "k")
+    }
+
+    /// POLL-17: the replies of a comment are walked again only when its
+    /// reply count changed, and `users/me` is asked once.
+    #[tokio::test]
+    async fn unchanged_reply_threads_are_not_walked_again() {
+        let date = (chrono::Utc::now() - chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/me"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"provider_id": "me1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/me1/posts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{"id": "p1", "social_id": "s1", "comment_counter": 2,
+                           "parsed_datetime": date}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/posts/s1/comments"))
+            .and(wiremock::matchers::query_param("comment_id", "c1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{"id": "r1", "text": "Reply", "date": date, "author": "Bob"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/posts/s1/comments"))
+            .and(wiremock::matchers::query_param_is_missing("comment_id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{"id": "c1", "text": "Nice", "date": date, "author": "Jane",
+                           "reply_counter": 1}]
+            })))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        let mut cache = ProfileCache::default();
+
+        for _ in 0..2 {
+            sync_posts_incremental(&client(&server), "acc", &db, "li", 15, &mut cache, &cancel)
+                .await
+                .unwrap();
+        }
+        assert!(db.message_exists("li", "linkedin_li_comment_r1").unwrap());
     }
 
     /// POLL-02: with `linkedin_backfill_days` above `retention_days`, a

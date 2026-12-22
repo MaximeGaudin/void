@@ -510,18 +510,18 @@ async fn ingest_message(
 ) -> anyhow::Result<()> {
     let msg_external_id = format!("linkedin_{}_{}", ctx.connection_id, msg.id);
 
-    if ctx.db.message_exists(ctx.connection_id, &msg_external_id)? {
-        if let Ok(Some(existing)) = ctx
-            .db
-            .find_message_by_external_id(ctx.connection_id, &msg_external_id)
-        {
-            if existing.sender_name.is_some() {
-                return Ok(());
-            }
-        } else {
+    // A stored message is rewritten only when its sender is still shown as
+    // the raw provider id (the profile lookup failed when it was stored).
+    let repair = match ctx
+        .db
+        .find_message_by_external_id(ctx.connection_id, &msg_external_id)?
+    {
+        Some(existing) if existing.sender_name.as_deref() != Some(existing.sender.as_str()) => {
             return Ok(());
         }
-    }
+        Some(_) => true,
+        None => false,
+    };
 
     let profile = ctx
         .profile_cache
@@ -529,6 +529,9 @@ async fn ingest_message(
         .await;
     let void_msg = message_to_void(msg, ctx.connection_id, conv_id, conv_external_id, &profile);
     ctx.db.upsert_message(&void_msg)?;
+    if repair {
+        return Ok(());
+    }
 
     let conv_name = chat
         .name
