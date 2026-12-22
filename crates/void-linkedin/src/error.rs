@@ -10,6 +10,4 @@ pub enum LinkedInError {
     Media(String),
     #[error("decode error: {0}")]
     Decode(String),
-    #[error("{0}")]
-    Other(String),
 }

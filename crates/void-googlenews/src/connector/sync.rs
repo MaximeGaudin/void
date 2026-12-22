@@ -123,11 +123,7 @@ async fn poll_keywords_stored(
         country,
     } = *searches;
     // No keywords configured: nothing to search for.
-    let searches: Vec<&str> = if keywords.is_empty() {
-        Vec::new()
-    } else {
-        keywords.iter().map(String::as_str).collect()
-    };
+    let searches = keywords.iter().map(String::as_str);
 
     let conv_id = format!("{connection_id}-feed");
 

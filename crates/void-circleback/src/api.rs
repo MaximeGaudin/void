@@ -2,7 +2,6 @@
 //!
 //! Endpoints used:
 //! - `GET /meetings?cursor=…` — newest first, 20 per page, RFC 8288 `Link: <…>; rel="next"`
-//! - `GET /meeting/{id}` — one meeting (notes, attendees, action items)
 //! - `GET /meeting/{id}/transcript` — `[{speaker, text, timestamp}]`
 //!
 //! Rate limits are per account (free plan: 3 req/s, 20 req/min); the client
@@ -237,20 +236,6 @@ impl CirclebackClient {
             meetings,
             next_cursor,
         })
-    }
-
-    /// A single meeting, `None` when it does not exist (or is not visible).
-    pub async fn get_meeting(&self, id: &str) -> anyhow::Result<Option<Meeting>> {
-        let resp = self
-            .get(&format!("meeting/{}", urlencoding::encode(id)))
-            .await?;
-        if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            anyhow::bail!("GET /meeting/{id} failed: {}", resp.status());
-        }
-        Ok(Some(resp.json().await?))
     }
 
     /// Speaker turns of a meeting; empty when no transcript exists.
@@ -494,18 +479,5 @@ mod tests {
         let client = CirclebackClient::with_base_url("bad", server.uri()).with_retry_policy(fast());
         let err = client.list_meetings(None).await.unwrap_err();
         assert!(err.to_string().contains("401"));
-    }
-
-    #[tokio::test]
-    async fn get_meeting_returns_none_on_404() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/meeting/nope"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-        let client =
-            CirclebackClient::with_base_url("cb_test", server.uri()).with_retry_policy(fast());
-        assert!(client.get_meeting("nope").await.unwrap().is_none());
     }
 }

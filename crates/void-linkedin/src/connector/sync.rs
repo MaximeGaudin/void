@@ -257,12 +257,6 @@ async fn catch_up_all(
         warn!(connection_id, error = %e, "LinkedIn post comments catch-up failed");
     }
 
-    db.set_sync_state(
-        connection_id,
-        "linkedin_last_poll",
-        &chrono::Utc::now().timestamp().to_string(),
-    )?;
-
     Ok(())
 }
 
@@ -393,12 +387,6 @@ async fn sync_incremental(
     {
         warn!(connection_id, error = %e, "LinkedIn post comments incremental sync failed");
     }
-
-    db.set_sync_state(
-        connection_id,
-        "linkedin_last_poll",
-        &chrono::Utc::now().timestamp().to_string(),
-    )?;
 
     Ok(())
 }

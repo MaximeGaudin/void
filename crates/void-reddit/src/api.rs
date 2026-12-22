@@ -38,11 +38,7 @@ pub enum RedditListingItem {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct MoreStub {
-    #[serde(default)]
-    #[allow(dead_code)]
-    count: u32,
-}
+pub struct MoreStub {}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RedditPost {
@@ -265,10 +261,6 @@ impl RedditClient {
 
     pub fn has_user_token(&self) -> bool {
         self.refresh_token.is_some()
-    }
-
-    pub fn user_agent(&self) -> &'static str {
-        USER_AGENT
     }
 
     pub fn authorize_url(&self, state: &str, redirect_uri: &str) -> String {
@@ -496,23 +488,6 @@ impl RedditClient {
             access_token: token.to_string(),
             expires_at: now_secs() - 1,
         });
-    }
-
-    #[cfg(test)]
-    fn with_bases_for_test(
-        client_id: &str,
-        client_secret: &str,
-        refresh_token: Option<String>,
-        oauth_base: &str,
-        api_base: &str,
-    ) -> Self {
-        Self::with_bases(
-            client_id,
-            client_secret,
-            refresh_token,
-            oauth_base,
-            api_base,
-        )
     }
 }
 
@@ -755,13 +730,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RedditClient::with_bases_for_test(
-            "client",
-            "app-secret",
-            None,
-            &server.uri(),
-            &server.uri(),
-        );
+        let client =
+            RedditClient::with_bases("client", "app-secret", None, &server.uri(), &server.uri());
         let token = client.access_token().await.unwrap();
         assert_eq!(token, "tok123");
     }
@@ -782,7 +752,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RedditClient::with_bases_for_test(
+        let client = RedditClient::with_bases(
             "client",
             "secret",
             Some("refresh-abc".into()),
@@ -817,13 +787,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RedditClient::with_bases_for_test(
-            "client",
-            "secret",
-            None,
-            &server.uri(),
-            &server.uri(),
-        );
+        let client =
+            RedditClient::with_bases("client", "secret", None, &server.uri(), &server.uri());
         let posts = client.subreddit_hot("rust", 100).await.unwrap();
         assert!(posts.is_empty());
     }
@@ -858,7 +823,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RedditClient::with_bases_for_test(
+        let client = RedditClient::with_bases(
             "client",
             "secret",
             Some("refresh".into()),
@@ -961,13 +926,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RedditClient::with_bases_for_test(
-            "client",
-            "secret",
-            None,
-            &server.uri(),
-            &server.uri(),
-        );
+        let client =
+            RedditClient::with_bases("client", "secret", None, &server.uri(), &server.uri());
         client.expired_token_for_test("stale-token");
         let posts = client.subreddit_hot("rust", 100).await.unwrap();
         assert!(posts.is_empty());
@@ -1045,7 +1005,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RedditClient::with_bases_for_test(
+        let client = RedditClient::with_bases(
             "client",
             "secret",
             Some("refresh".into()),
@@ -1091,7 +1051,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = RedditClient::with_bases_for_test(
+        let client = RedditClient::with_bases(
             "client",
             "secret",
             Some("refresh".into()),
