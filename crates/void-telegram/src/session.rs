@@ -613,6 +613,31 @@ mod tests {
         assert_eq!(s2.home_dc_id().unwrap(), 4);
         let _ = std::fs::remove_file(&path);
     }
+    /// TG-11: a user peer keeps its access hash and flags across reloads,
+    /// and a basic group round-trips too.
+    #[tokio::test]
+    async fn user_and_chat_peers_survive_cache_and_reload() {
+        use grammers_session::types::{PeerAuth, PeerInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telegram-x.json");
+        let user = PeerInfo::User {
+            id: 4242,
+            auth: Some(PeerAuth::from_hash(-987_654_321_012)),
+            bot: Some(false),
+            is_self: Some(true),
+        };
+        let chat = PeerInfo::Chat { id: 77 };
+        {
+            let s = JsonFileSession::load_or_create(&path).unwrap();
+            s.cache_peer(user.clone()).await.unwrap();
+            s.cache_peer(chat.clone()).await.unwrap();
+        }
+        let s2 = JsonFileSession::load_or_create(&path).unwrap();
+        assert_eq!(s2.peer(user.id()).await.unwrap(), Some(user));
+        assert_eq!(s2.peer(chat.id()).await.unwrap(), Some(chat));
+    }
+
     #[tokio::test]
     async fn every_channel_kind_survives_cache_and_reload() {
         use grammers_session::types::{ChannelKind, PeerInfo};
