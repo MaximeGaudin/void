@@ -53,12 +53,10 @@ pub(super) fn list(
         sql.push_str(" AND is_muted = 0");
     }
     if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
+        let (clause, value) =
+            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
+        sql.push_str(&clause);
+        param_values.push(Box::new(value));
     }
     if let Some(conn_type) = connector_filter {
         sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
@@ -93,12 +91,10 @@ pub(super) fn count(
         sql.push_str(" AND is_muted = 0");
     }
     if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
+        let (clause, value) =
+            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
+        sql.push_str(&clause);
+        param_values.push(Box::new(value));
     }
     if let Some(conn_type) = connector_filter {
         sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));

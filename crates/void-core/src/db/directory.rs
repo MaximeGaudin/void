@@ -21,12 +21,10 @@ pub(super) fn list_contacts(
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
     if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
+        let (clause, value) =
+            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
+        sql.push_str(&clause);
+        param_values.push(Box::new(value));
     }
     if let Some(conn_type) = connector_filter {
         sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
@@ -34,9 +32,9 @@ pub(super) fn list_contacts(
     }
 
     if let Some(q) = search {
-        let pattern = format!("%{q}%");
+        let pattern = format!("%{}%", super::search::like_escape(q));
         sql.push_str(&format!(
-            " AND (sender LIKE ?{} OR sender_name LIKE ?{})",
+            " AND (sender LIKE ?{} ESCAPE '\\' OR sender_name LIKE ?{} ESCAPE '\\')",
             param_values.len() + 1,
             param_values.len() + 1
         ));
@@ -84,21 +82,19 @@ pub(super) fn count_contacts(
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
     if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
+        let (clause, value) =
+            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
+        sql.push_str(&clause);
+        param_values.push(Box::new(value));
     }
     if let Some(conn_type) = connector_filter {
         sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
         param_values.push(Box::new(conn_type.to_string()));
     }
     if let Some(q) = search {
-        let pattern = format!("%{q}%");
+        let pattern = format!("%{}%", super::search::like_escape(q));
         sql.push_str(&format!(
-            " AND (sender LIKE ?{} OR sender_name LIKE ?{})",
+            " AND (sender LIKE ?{} ESCAPE '\\' OR sender_name LIKE ?{} ESCAPE '\\')",
             param_values.len() + 1,
             param_values.len() + 1
         ));
@@ -133,12 +129,10 @@ pub(super) fn list_channels(
         sql.push_str(" AND is_muted = 0");
     }
     if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
+        let (clause, value) =
+            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
+        sql.push_str(&clause);
+        param_values.push(Box::new(value));
     }
     if let Some(conn_type) = connector_filter {
         sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
@@ -146,8 +140,11 @@ pub(super) fn list_channels(
     }
 
     if let Some(q) = search {
-        let pattern = format!("%{q}%");
-        sql.push_str(&format!(" AND name LIKE ?{}", param_values.len() + 1));
+        let pattern = format!("%{}%", super::search::like_escape(q));
+        sql.push_str(&format!(
+            " AND name LIKE ?{} ESCAPE '\\'",
+            param_values.len() + 1
+        ));
         param_values.push(Box::new(pattern));
     }
 
@@ -181,20 +178,21 @@ pub(super) fn count_channels(
         sql.push_str(" AND is_muted = 0");
     }
     if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
+        let (clause, value) =
+            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
+        sql.push_str(&clause);
+        param_values.push(Box::new(value));
     }
     if let Some(conn_type) = connector_filter {
         sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
         param_values.push(Box::new(conn_type.to_string()));
     }
     if let Some(q) = search {
-        let pattern = format!("%{q}%");
-        sql.push_str(&format!(" AND name LIKE ?{}", param_values.len() + 1));
+        let pattern = format!("%{}%", super::search::like_escape(q));
+        sql.push_str(&format!(
+            " AND name LIKE ?{} ESCAPE '\\'",
+            param_values.len() + 1
+        ));
         param_values.push(Box::new(pattern));
     }
 

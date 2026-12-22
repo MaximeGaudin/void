@@ -97,6 +97,7 @@ impl Database {
         include_muted: bool,
         dedup_context: bool,
     ) -> Result<(Vec<Message>, i64), crate::error::DbError> {
+        let conn = self.conn()?;
         let terms: Vec<&str> = query.split_whitespace().collect();
         let escaped = fts5_escape(query);
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(escaped)];
@@ -120,12 +121,14 @@ impl Database {
             where_sql.push_str(DEDUP_CONTEXT_CLAUSE_ALIASED);
         }
         if let Some(acct) = connection_filter {
-            let pattern = format!("%{acct}%");
-            where_sql.push_str(&format!(
-                " AND m.connection_id LIKE ?{}",
-                param_values.len() + 1
-            ));
-            param_values.push(Box::new(pattern));
+            let (clause, value) = super::filter::connection_clause(
+                &conn,
+                "m.connection_id",
+                acct,
+                param_values.len() + 1,
+            )?;
+            where_sql.push_str(&clause);
+            param_values.push(Box::new(value));
         }
         if let Some(conn_type) = connector_filter {
             where_sql.push_str(&format!(" AND m.connector = ?{}", param_values.len() + 1));
@@ -146,7 +149,6 @@ impl Database {
             param_values.len() + 2
         );
 
-        let conn = self.conn()?;
         let count_params_ref: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(|p| p.as_ref()).collect();
         let total: i64 = conn

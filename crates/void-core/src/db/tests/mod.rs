@@ -1,6 +1,7 @@
 use super::*;
 
 mod archive;
+mod connection_filter;
 mod contacts;
 mod context;
 mod crud;

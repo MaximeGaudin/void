@@ -7,6 +7,7 @@ mod conversations;
 mod database_access;
 mod directory;
 mod events;
+mod filter;
 mod hook_logs;
 mod messages;
 mod mute_sync;
