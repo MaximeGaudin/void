@@ -345,7 +345,7 @@ pub(crate) fn extract_result_from_stream(stream: &str) -> String {
                 }
             }
             Some("assistant") => {
-                let texts = json
+                let mut texts = json
                     .pointer("/message/content")
                     .and_then(|c| c.as_array())
                     .into_iter()
@@ -353,7 +353,7 @@ pub(crate) fn extract_result_from_stream(stream: &str) -> String {
                     .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
                     .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
                     .filter(|t| !t.is_empty());
-                if let Some(text) = texts.last() {
+                if let Some(text) = texts.next_back() {
                     last_text = Some(text.to_string());
                 }
             }
