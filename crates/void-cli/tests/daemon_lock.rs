@@ -50,7 +50,8 @@ fn void(env: &Env, args: &[&str]) -> (String, String) {
 
 fn sync_status(env: &Env) -> serde_json::Value {
     let (stdout, _) = void(env, &["sync", "--status"]);
-    serde_json::from_str::<serde_json::Value>(&stdout).expect("status json")["daemon"].clone()
+    serde_json::from_str::<serde_json::Value>(&stdout).expect("status json")["data"]["daemon"]
+        .clone()
 }
 
 #[test]

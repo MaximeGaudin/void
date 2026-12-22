@@ -258,4 +258,5 @@ fn read_tools_answer_with_an_envelope() {
 
     let envelope = mcp.call("run", json!({ "args": ["hook", "list"] }));
     assert_eq!(envelope["error"], Value::Null, "{envelope}");
+    assert!(envelope["data"].is_array(), "{envelope}");
 }

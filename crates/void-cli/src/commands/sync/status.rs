@@ -1,6 +1,7 @@
 use void_core::config::VoidConfig;
 
-/// Output sync daemon status and per-connector sync info as JSON to stdout.
+/// Output sync daemon status and per-connector sync info as JSON to stdout,
+/// in the standard envelope (`{"data": {"daemon", "connections", ...}}`).
 pub fn show_status() -> anyhow::Result<()> {
     let cfg = crate::context::config();
 
@@ -30,8 +31,7 @@ fn show_remote_status(cfg: &VoidConfig) -> anyhow::Result<()> {
         "remote": remote,
         "store_mode": "remote",
     });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    crate::output::emit(output)
 }
 
 fn show_local_status(cfg: &VoidConfig) -> anyhow::Result<()> {
@@ -62,8 +62,7 @@ fn show_local_status(cfg: &VoidConfig) -> anyhow::Result<()> {
         }
     }
 
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    crate::output::emit(output)
 }
 
 fn build_connection_status(

@@ -75,10 +75,7 @@ fn select_hook_files(
 }
 
 pub(crate) fn cmd_list(dir: &std::path::Path) -> anyhow::Result<()> {
-    let hooks = hooks::load_hooks(dir);
-    let output = serde_json::json!({ "data": hooks });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    crate::output::emit(hooks::load_hooks(dir))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,9 +183,7 @@ pub(crate) fn cmd_create(
 }
 
 pub(crate) fn cmd_show(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
-    let hook = hooks::find_hook(dir, name)?;
-    println!("{}", serde_json::to_string_pretty(&hook)?);
-    Ok(())
+    crate::output::emit(hooks::find_hook(dir, name)?)
 }
 
 pub(crate) fn cmd_delete(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
@@ -273,15 +268,11 @@ pub(crate) fn cmd_log(
         };
     }
 
-    let logs = db.list_hook_logs_for(limit, hook_filter)?;
-    let output = serde_json::json!({ "data": logs });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    crate::output::emit(db.list_hook_logs_for(limit, hook_filter)?)
 }
 
 fn print_log_detail(log: &hooks::HookLog) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(log)?);
-    Ok(())
+    crate::output::emit(log)
 }
 
 #[cfg(test)]
