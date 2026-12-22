@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::error::ConfigError;
 
-use super::ssh::{format_remote_scp_path, SshTarget};
+use super::ssh::{shell_quote_remote_path, SshTarget};
 use super::REMOTE_PATH_PREFIX;
 
 /// Exit code of the remote script when no SQLite tool is available.
@@ -83,7 +83,7 @@ fn fetch_into(
 /// the SQLite backup API into the store's `staging/`, stream it to stdout,
 /// delete it. Only the store path comes from configuration; it is quoted.
 pub(crate) fn remote_snapshot_script(remote_store_path: &str, id: &str) -> String {
-    let store = format_remote_scp_path(remote_store_path);
+    let store = shell_quote_remote_path(remote_store_path);
     // `id` is a UUID: no quoting needed inside the script.
     let snap = format!("staging/.snapshot-{id}.db");
     let python = "import sqlite3,sys;\
@@ -114,19 +114,18 @@ fn fetch_raw_files(
     let scratch = cache_dir.join(format!(".incoming-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&scratch)?;
     let result = (|| {
-        ssh.scp_from(
+        ssh.download(
             &format!("{remote_store_path}/void.db"),
             &scratch.join("void.db"),
+            false,
         )?;
         for sidecar in ["void.db-wal", "void.db-shm"] {
-            let local = scratch.join(sidecar);
-            if ssh
-                .scp_from(&format!("{remote_store_path}/{sidecar}"), &local)
-                .is_err()
-            {
-                // WAL sidecars may not exist on a quiet database.
-                let _ = std::fs::remove_file(&local);
-            }
+            // WAL sidecars may not exist on a quiet database.
+            let _ = ssh.download(
+                &format!("{remote_store_path}/{sidecar}"),
+                &scratch.join(sidecar),
+                false,
+            );
         }
         // Opening read-write replays the WAL into the main file.
         let conn = Connection::open(scratch.join("void.db")).map_err(sqlite_err)?;

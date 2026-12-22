@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::config::expand_tilde;
 use crate::error::ConfigError;
 
-use super::remote::{fetch_remote_file, SshTarget};
+use super::remote::{shell_quote, SshTarget, REMOTE_PATH_PREFIX};
 
 /// Upload local paths referenced by `--file` / `--prompt-file` before SSH proxy; pull `--out` / `--output`
 /// downloads back to the local machine after a successful proxied command.
@@ -144,121 +144,107 @@ pub fn is_stdout_path(path: &str) -> bool {
     path == "-" || path == STDOUT_PATH
 }
 
-/// Rewrite staged `~` paths to absolute remote paths for the proxied `void` command.
-pub fn resolve_staged_paths_for_remote(
-    ssh: &SshTarget,
-    plan: &mut ProxyFileTransferPlan,
-) -> Result<(), ConfigError> {
-    for upload in &plan.uploads {
-        let resolved = resolve_remote_path(ssh, &upload.remote_path)?;
-        for flag in UPLOAD_FLAGS {
-            replace_flag_value(&mut plan.args, flag, &upload.remote_path, &resolved);
+/// Upload every staged file (one SSH session each). If one fails, the
+/// directories already created are removed before the error is returned.
+pub fn upload_all(ssh: &SshTarget, uploads: &[StagedUpload]) -> Result<(), ConfigError> {
+    for (i, upload) in uploads.iter().enumerate() {
+        if let Err(e) = ssh.upload(&upload.local_path, &upload.remote_path) {
+            let dirs: Vec<String> = uploads[..=i]
+                .iter()
+                .map(|u| u.remote_dir().to_string())
+                .collect();
+            cleanup_remote_staging(ssh, &dirs);
+            return Err(e);
         }
     }
+    Ok(())
+}
+
+/// The single shell line that runs a proxied command on the server.
+///
+/// It runs `void` from the remote `PATH` against the remote config and
+/// store, creates the staging directory a download needs, and removes the
+/// staged uploads when the command ends (even when it is interrupted) and a
+/// failed download's file. The command's own exit code is the script's.
+pub fn proxied_command_script(
+    remote_config_path: &str,
+    remote_store_path: &str,
+    plan: &ProxyFileTransferPlan,
+) -> String {
+    let mut words = vec![
+        "void".to_string(),
+        "--config".to_string(),
+        remote_config_path.to_string(),
+        "--local-store".to_string(),
+        "--store".to_string(),
+        remote_store_path.to_string(),
+    ];
+    words.extend(plan.args.iter().cloned());
+    let command = words
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut script = format!("{REMOTE_PATH_PREFIX}; ");
+    if !plan.uploads.is_empty() {
+        let dirs = plan
+            .uploads
+            .iter()
+            .map(|u| shell_quote(u.remote_dir()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        script.push_str(&format!(
+            "trap 'rm -rf {}' EXIT HUP INT TERM; ",
+            dirs.replace('\'', "'\\''")
+        ));
+    }
     if let Some(download) = &plan.download {
-        let resolved = resolve_remote_path(ssh, &download.remote_path)?;
-        replace_flag_value(&mut plan.args, "--out", &download.remote_path, &resolved);
+        script.push_str(&format!(
+            "(umask 077; mkdir -p {}) || exit 1; ",
+            shell_quote(parent_dir(&download.remote_path))
+        ));
     }
-    Ok(())
-}
-
-pub fn execute_proxy_uploads(ssh: &SshTarget, uploads: &[StagedUpload]) -> Result<(), ConfigError> {
-    for upload in uploads {
-        ensure_remote_dir(ssh, parent_dir(&upload.remote_path))?;
-        ssh.scp_to(&upload.local_path, &upload.remote_path)?;
+    script.push_str(&format!("{command}; rc=$?; "));
+    if let Some(download) = &plan.download {
+        script.push_str(&format!(
+            "[ $rc -eq 0 ] || rm -rf {}; ",
+            shell_quote(&download.remote_path)
+        ));
     }
-    Ok(())
+    script.push_str("exit $rc");
+    script
 }
 
-/// Create the remote staging directory ahead of a staged download.
-/// Uploads create it themselves in [`execute_proxy_uploads`]; download-only
-/// commands need it to exist before the proxied `void` writes its `--out` file.
-pub fn ensure_remote_staging(ssh: &SshTarget, remote_store_path: &str) -> Result<(), ConfigError> {
-    ensure_remote_dir(ssh, &format!("{remote_store_path}/staging"))
-}
-
+/// Pull a staged download back to its local `--out` path and delete it on
+/// the server (one SSH session).
 pub fn execute_proxy_download(
     ssh: &SshTarget,
     download: &StagedDownload,
 ) -> Result<(), ConfigError> {
-    if let Some(parent) = download.local_out.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    fetch_remote_file(ssh, &download.remote_path, &download.local_out)?;
-    Ok(())
+    ssh.download(&download.remote_path, &download.local_out, true)
 }
 
-/// Remove staged files, then the per-upload directories that held them.
+/// Remove staged paths on the server in one SSH session (best effort).
 ///
 /// Every path is one void generated under `<store>/staging/<uuid>…`, so a
-/// recursive remove is safe; it also clears a directory written by a
-/// multi-file download.
-pub fn cleanup_remote_staging(ssh: &SshTarget, paths: &[String], dirs: &[String]) {
-    for path in paths {
-        let resolved = match resolve_remote_path(ssh, path) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let escaped = shell_escape_path(&resolved);
-        let _ = ssh.run_remote(&format!("rm -rf {escaped}"));
+/// recursive remove is safe.
+pub fn cleanup_remote_staging(ssh: &SshTarget, paths: &[String]) {
+    if paths.is_empty() {
+        return;
     }
-    for dir in dirs {
-        let resolved = match resolve_remote_path(ssh, dir) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let escaped = shell_escape_path(&resolved);
-        let _ = ssh.run_remote(&format!("rmdir {escaped}"));
-    }
+    let quoted = paths
+        .iter()
+        .map(|p| shell_quote(p))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = ssh.run_remote(&format!("rm -rf {quoted}"));
 }
 
 impl StagedUpload {
     /// The per-upload directory created under `staging/` for this file.
     pub fn remote_dir(&self) -> &str {
         parent_dir(&self.remote_path)
-    }
-}
-
-fn ensure_remote_dir(ssh: &SshTarget, dir: &str) -> Result<(), ConfigError> {
-    let resolved = if dir.starts_with('~') {
-        ssh.resolve_path_on_host(dir)?
-    } else {
-        dir.to_string()
-    };
-    let escaped = shell_escape_path(&resolved);
-    let output = ssh.run_remote(&format!("mkdir -p {escaped}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(ConfigError::Remote(format!(
-            "failed to create remote staging directory ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )))
-    }
-}
-
-fn resolve_remote_path(ssh: &SshTarget, path: &str) -> Result<String, ConfigError> {
-    if path.starts_with('~') {
-        ssh.resolve_path_on_host(path)
-    } else {
-        Ok(path.to_string())
-    }
-}
-
-fn replace_flag_value(args: &mut [String], flag: &str, old: &str, new: &str) {
-    let joined = format!("{flag}={old}");
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == flag && args.get(i + 1).is_some_and(|v| v == old) {
-            args[i + 1] = new.to_string();
-            return;
-        }
-        if args[i] == joined {
-            args[i] = format!("{flag}={new}");
-            return;
-        }
-        i += 1;
     }
 }
 
@@ -333,17 +319,6 @@ fn proxy_command_verb(args: &[String]) -> Option<(&str, &str)> {
     let first = args.first().map(|s| s.as_str())?;
     let second = args.get(1).map(|s| s.as_str())?;
     Some((first, second))
-}
-
-fn shell_escape_path(path: &str) -> String {
-    if path
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
-    {
-        path.to_string()
-    } else {
-        format!("'{}'", path.replace('\'', "'\\''"))
-    }
 }
 
 #[cfg(test)]
@@ -731,13 +706,5 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w[0] == "--connection" && w[1] == "work@gmail"));
-    }
-
-    #[test]
-    fn shell_escape_path_quotes_spaces() {
-        assert_eq!(
-            shell_escape_path("/path/with spaces/file"),
-            "'/path/with spaces/file'"
-        );
     }
 }

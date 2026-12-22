@@ -1,6 +1,6 @@
 use super::{
-    cache_is_fresh, format_remote_scp_path, invalidate_database_snapshot, now_secs, CacheMeta,
-    SshTarget,
+    cache_is_fresh, failed_recently, invalidate_database_snapshot, now_secs,
+    shell_quote_remote_path, CacheMeta, SshTarget,
 };
 
 #[test]
@@ -10,6 +10,8 @@ fn invalidate_snapshot_marks_database_stale_but_keeps_config() {
     CacheMeta {
         config_fetched_at: now,
         database_fetched_at: now,
+        database_failed_at: now,
+        ..Default::default()
     }
     .save(dir.path())
     .unwrap();
@@ -19,6 +21,7 @@ fn invalidate_snapshot_marks_database_stale_but_keeps_config() {
 
     let meta = CacheMeta::load(dir.path()).unwrap();
     assert_eq!(meta.database_fetched_at, 0);
+    assert_eq!(meta.database_failed_at, 0, "a write proves the host is up");
     assert_eq!(meta.config_fetched_at, now);
     assert!(!cache_is_fresh(meta.database_fetched_at, 60));
 }
@@ -31,33 +34,42 @@ fn invalidate_snapshot_without_meta_is_noop() {
 }
 
 #[test]
-fn scp_path_keeps_tilde_unquoted() {
-    assert_eq!(
-        format_remote_scp_path("~/.config/void/config.toml"),
-        "~/.config/void/config.toml"
-    );
+fn old_meta_files_still_load() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".meta.json"),
+        r#"{"config_fetched_at": 5, "database_fetched_at": 6}"#,
+    )
+    .unwrap();
+    let meta = CacheMeta::load(dir.path()).unwrap();
+    assert_eq!(meta.database_fetched_at, 6);
+    assert!(meta.targets.is_none());
 }
 
 #[test]
-fn scp_path_quotes_spaces() {
+fn failed_recently_is_a_short_window() {
+    assert!(!failed_recently(0));
+    assert!(failed_recently(now_secs()));
+    assert!(!failed_recently(now_secs() - 3600));
+}
+
+#[test]
+fn remote_path_keeps_tilde_unquoted() {
     assert_eq!(
-        format_remote_scp_path("/path/with spaces/file"),
+        shell_quote_remote_path("~/.config/void/config.toml"),
+        "~/.config/void/config.toml"
+    );
+    assert_eq!(shell_quote_remote_path("~/my store/x"), "~/'my store/x'");
+    assert_eq!(
+        shell_quote_remote_path("/path/with spaces/file"),
         "'/path/with spaces/file'"
     );
 }
 
-#[test]
-fn scp_path_keeps_tilde_for_upload_destination() {
-    assert_eq!(
-        format_remote_scp_path("~/.local/share/void/staging/uuid-file.pdf"),
-        "~/.local/share/void/staging/uuid-file.pdf"
-    );
-}
-
-// Fake ssh/scp integration tests. `run_remote`, `scp_to` and `scp_from` shell
-// out to PATH-resolved `ssh`/`scp`, so we can drop fake scripts into a tempdir,
-// prepend it to PATH, and observe argv + error surfacing. PATH is process-global,
-// so these tests serialize on a shared mutex.
+// Fake ssh integration tests. Every remote operation shells out to the
+// PATH-resolved `ssh`, so we drop fake scripts into a tempdir, prepend it to
+// PATH, and observe argv, side effects and error surfacing. PATH is
+// process-global, so these tests serialize on a shared mutex.
 #[cfg(unix)]
 #[cfg(test)]
 mod fake_ssh_tests {
@@ -104,11 +116,19 @@ mod fake_ssh_tests {
             user: Some("bob".into()),
             port,
             identity_file: None,
+            control_dir: None,
         }
     }
 
+    /// Number of ssh invocations recorded by a fake that logs one line each.
+    fn ssh_calls(dir: &std::path::Path) -> usize {
+        std::fs::read_to_string(dir.join("ssh.log"))
+            .map(|l| l.lines().count())
+            .unwrap_or(0)
+    }
+
     #[test]
-    fn run_remote_argv_includes_destination_and_command() {
+    fn run_remote_argv_has_timeouts_keepalive_and_connection_sharing() {
         let dir = tempfile::tempdir().unwrap();
         let argv_log = dir.path().join("ssh-argv.txt");
         // Fake ssh records its argv (one per line) and prints fixed stdout.
@@ -120,23 +140,42 @@ mod fake_ssh_tests {
                 argv_log.display()
             ),
         );
+        let control = std::path::PathBuf::from(format!("/tmp/void-cm-{}", std::process::id()));
+        let mut t = target(2222);
+        t.control_dir = Some(control.clone());
 
-        let out = with_path_prefix(dir.path(), || target(2222).run_remote("echo hi").unwrap());
+        let out = with_path_prefix(dir.path(), || t.run_remote("echo hi").unwrap());
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "REMOTE_OK");
 
         let logged = std::fs::read_to_string(&argv_log).unwrap();
         let args: Vec<&str> = logged.lines().collect();
-        // base_ssh_args: -o BatchMode=yes -o StrictHostKeyChecking=accept-new -p <port>
-        assert!(args.contains(&"BatchMode=yes"), "argv: {args:?}");
-        assert!(
-            args.contains(&"StrictHostKeyChecking=accept-new"),
-            "argv: {args:?}"
-        );
+        for option in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=accept-new",
+            "ConnectTimeout=10",
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=2",
+            "ControlMaster=auto",
+            "ControlPersist=60",
+        ] {
+            assert!(args.contains(&option), "{option} missing: {args:?}");
+        }
+        let control_path = format!("ControlPath={}/cm-%C", control.display());
+        assert!(args.contains(&control_path.as_str()), "argv: {args:?}");
         let port_idx = args.iter().position(|a| *a == "-p").unwrap();
         assert_eq!(args[port_idx + 1], "2222", "port forwarded as -p value");
         assert!(args.contains(&"bob@fakehost"), "destination present");
-        assert!(args.contains(&"echo hi"), "remote command is last arg");
+        assert_eq!(args.last(), Some(&"echo hi"), "remote command is last arg");
+        let _ = std::fs::remove_dir_all(control);
+    }
+
+    #[test]
+    fn long_control_dir_disables_connection_sharing() {
+        let mut t = target(22);
+        t.control_dir = Some(std::path::PathBuf::from(format!("/tmp/{}", "x".repeat(80))));
+        assert!(!t.ssh_args().iter().any(|a| a.starts_with("ControlPath")));
+        assert!(t.ssh_args().iter().any(|a| a == "ConnectTimeout=10"));
     }
 
     #[test]
@@ -154,68 +193,27 @@ mod fake_ssh_tests {
     }
 
     #[test]
-    fn scp_to_argv_orders_local_then_remote_and_uses_capital_p_port() {
+    fn upload_creates_the_directory_and_keeps_awkward_names() {
         let dir = tempfile::tempdir().unwrap();
-        let argv_log = dir.path().join("scp-argv.txt");
-        write_script(
-            dir.path(),
-            "scp",
-            &format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\nexit 0\n",
-                argv_log.display()
-            ),
-        );
-
-        let local = dir.path().join("payload.bin");
-        std::fs::write(&local, b"data").unwrap();
-
-        with_path_prefix(dir.path(), || {
-            target(2200)
-                .scp_to(&local, "/remote/dir/payload.bin")
-                .unwrap()
-        });
-
-        let logged = std::fs::read_to_string(&argv_log).unwrap();
-        let args: Vec<&str> = logged.lines().collect();
-        // scp uses -P (capital) for port, unlike ssh's -p.
-        let p_idx = args.iter().position(|a| *a == "-P").unwrap();
-        assert_eq!(args[p_idx + 1], "2200");
-        // Last two positionals: local source, then remote dest.
-        let last = args.last().unwrap();
-        let second_last = &args[args.len() - 2];
-        assert_eq!(*second_last, local.to_string_lossy());
-        assert_eq!(*last, "bob@fakehost:/remote/dir/payload.bin");
-    }
-
-    #[test]
-    fn scp_to_uploads_names_with_spaces_and_accents_via_ssh() {
-        let dir = tempfile::tempdir().unwrap();
-        // Fake ssh runs the remote command locally (stdin passes through).
-        write_script(
-            dir.path(),
-            "ssh",
-            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
-        );
-        // SFTP-mode scp would keep shell quotes literally; it must not be used.
-        write_script(dir.path(), "scp", "#!/bin/sh\nexit 1\n");
-
-        let remote_dir = dir.path().join("staging");
-        std::fs::create_dir_all(&remote_dir).unwrap();
+        local_ssh(dir.path());
+        let remote_dir = dir.path().join("staging").join("u 1");
         for name in ["my file.pdf", "devis_signé.pdf", "it's.pdf"] {
             let local = dir.path().join(format!("local-{name}"));
             std::fs::write(&local, name.as_bytes()).unwrap();
             let remote = remote_dir.join(name);
 
             with_path_prefix(dir.path(), || {
-                target(22).scp_to(&local, remote.to_str().unwrap()).unwrap()
+                target(22).upload(&local, remote.to_str().unwrap()).unwrap()
             });
 
             assert_eq!(std::fs::read(&remote).unwrap(), name.as_bytes(), "{name}");
+            let mode = std::fs::metadata(&remote).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "staged file is owner-only: {mode:o}");
         }
     }
 
     #[test]
-    fn scp_to_ssh_upload_surfaces_remote_error() {
+    fn upload_surfaces_remote_error() {
         let dir = tempfile::tempdir().unwrap();
         write_script(
             dir.path(),
@@ -227,7 +225,7 @@ mod fake_ssh_tests {
 
         let err = with_path_prefix(dir.path(), || {
             target(22)
-                .scp_to(&local, "/remote/my file.pdf")
+                .upload(&local, "/remote/my file.pdf")
                 .unwrap_err()
         });
         let msg = err.to_string();
@@ -236,54 +234,71 @@ mod fake_ssh_tests {
     }
 
     #[test]
-    fn cleanup_remote_staging_removes_file_then_its_dir() {
+    fn download_is_atomic_and_can_remove_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        local_ssh(dir.path());
+        let remote = dir.path().join("remote file.bin");
+        std::fs::write(&remote, [0u8, 1, 2, 255]).unwrap();
+        let local = dir.path().join("out").join("copy.bin");
+
+        with_path_prefix(dir.path(), || {
+            target(22)
+                .download(remote.to_str().unwrap(), &local, true)
+                .unwrap()
+        });
+        assert_eq!(std::fs::read(&local).unwrap(), [0u8, 1, 2, 255]);
+        assert!(!remote.exists(), "source removed after a complete read");
+
+        // A failed download leaves the previous local file and no partial file.
+        let err = with_path_prefix(dir.path(), || {
+            target(22)
+                .download("/no/such/file", &local, false)
+                .unwrap_err()
+        });
+        assert!(err.to_string().contains("download of /no/such/file failed"));
+        assert_eq!(std::fs::read(&local).unwrap(), [0u8, 1, 2, 255]);
+        let names: Vec<_> = std::fs::read_dir(local.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["copy.bin"]);
+    }
+
+    #[test]
+    fn cleanup_remote_staging_removes_everything_in_one_session() {
         use crate::store::proxy_files::cleanup_remote_staging;
 
         let dir = tempfile::tempdir().unwrap();
         write_script(
             dir.path(),
             "ssh",
-            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+            &format!(
+                "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' \"$last\" >> '{}'\nexec sh -c \"$last\"\n",
+                dir.path().join("ssh.log").display()
+            ),
         );
         let staging = dir.path().join("staging");
-        let upload_dir = staging.join("u1");
-        let other_dir = staging.join("u2");
-        std::fs::create_dir_all(&upload_dir).unwrap();
-        std::fs::create_dir_all(&other_dir).unwrap();
-        let file = upload_dir.join("my file.pdf");
-        std::fs::write(&file, b"x").unwrap();
-        std::fs::write(other_dir.join("b.pdf"), b"y").unwrap();
+        let a = staging.join("u1");
+        let b = staging.join("u 2");
+        let other = staging.join("u3");
+        for d in [&a, &b, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f.pdf"), b"x").unwrap();
+        }
 
         with_path_prefix(dir.path(), || {
             cleanup_remote_staging(
                 &target(22),
-                &[file.to_string_lossy().into_owned()],
-                &[upload_dir.to_string_lossy().into_owned()],
+                &[
+                    a.to_string_lossy().into_owned(),
+                    b.to_string_lossy().into_owned(),
+                ],
             )
         });
 
-        assert!(!upload_dir.exists(), "own upload dir removed");
-        assert!(other_dir.join("b.pdf").exists(), "sibling upload untouched");
-        assert!(staging.exists(), "staging root kept");
-    }
-
-    #[test]
-    fn scp_to_surfaces_error_when_fake_exits_nonzero() {
-        let dir = tempfile::tempdir().unwrap();
-        write_script(
-            dir.path(),
-            "scp",
-            "#!/bin/sh\necho 'permission denied' 1>&2\nexit 1\n",
-        );
-        let local = dir.path().join("f.bin");
-        std::fs::write(&local, b"x").unwrap();
-
-        let err = with_path_prefix(dir.path(), || {
-            target(22).scp_to(&local, "/remote/f.bin").unwrap_err()
-        });
-        let msg = err.to_string();
-        assert!(msg.contains("scp failed"), "msg: {msg}");
-        assert!(msg.contains("permission denied"), "stderr surfaced: {msg}");
+        assert!(!a.exists() && !b.exists(), "own upload dirs removed");
+        assert!(other.join("f.pdf").exists(), "sibling upload untouched");
+        assert_eq!(ssh_calls(dir.path()), 1);
     }
 
     /// Fake ssh that runs the remote command locally.
@@ -438,12 +453,6 @@ mod fake_ssh_tests {
             "ssh",
             "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in *.backup*) exit 3;; esac\nexec sh -c \"$last\"\n",
         );
-        // Fake scp copies `host:path` to the local destination.
-        write_script(
-            dir.path(),
-            "scp",
-            "#!/bin/sh\nn=$#; i=0\nfor a; do i=$((i+1)); [ $i -eq $((n-1)) ] && src=\"$a\"; dst=\"$a\"; done\ncp \"${src#*:}\" \"$dst\"\n",
-        );
         let store = dir.path().join("store");
         let server = server_db(&store);
         insert(&server);
@@ -506,19 +515,21 @@ mod fake_ssh_tests {
         crate::store::ResolvedContext::load(Some(&config), None, refresh, false).unwrap()
     }
 
-    /// Fake ssh for proxied commands: answers the target lookup, records each
-    /// remote command line in `ssh.log`, copies its stdin to `stdin.bin`,
-    /// prints binary bytes and exits 7.
-    fn proxy_ssh(dir: &std::path::Path) {
+    /// Fake ssh for proxied commands: logs each remote command line in
+    /// `ssh.log`, answers the target lookup, runs uploads and staging shell
+    /// commands locally, and for the `void` command copies its stdin to
+    /// `stdin.bin`, prints binary bytes and exits `code`.
+    fn proxy_ssh(dir: &std::path::Path, code: i32) {
         write_script(
             dir,
             "ssh",
             &format!(
-                "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' \"$last\" >> '{log}'\n\
+                "#!/bin/sh\nfor last; do :; done\n\
+                 printf '%s' \"$last\" | tr '\\n' ' ' >> '{log}'; echo >> '{log}'\n\
                  case \"$last\" in\n\
                  *'command -v void'*) printf '/home/bob\\n/home/bob/bin/void\\nvoid {ver}\\n'; exit 0;;\n\
-                 *'printf %s \"$HOME\"'*) printf /home/bob; exit 0;;\n\
-                 *) cat > '{stdin}'; printf '\\377\\330\\377\\340'; echo remote-err >&2; exit 7;;\n\
+                 *'void --config'*) cat > '{stdin}'; printf '\\377\\330\\377\\340'; echo remote-err >&2; exit {code};;\n\
+                 *) exec sh -c \"$last\";;\n\
                  esac\n",
                 log = dir.join("ssh.log").display(),
                 stdin = dir.join("stdin.bin").display(),
@@ -527,17 +538,30 @@ mod fake_ssh_tests {
         );
     }
 
+    fn null_io() -> crate::store::ProxyStdio {
+        crate::store::ProxyStdio {
+            stdin: std::process::Stdio::null(),
+            stdout: std::process::Stdio::null(),
+            stderr: std::process::Stdio::null(),
+        }
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
     fn proxy_command_streams_io_relays_exit_code_and_invalidates_snapshot() {
         use crate::store::{CacheMeta, ProxyStdio, RefreshPolicy};
 
         let dir = tempfile::tempdir().unwrap();
-        proxy_ssh(dir.path());
+        proxy_ssh(dir.path(), 7);
         let ctx = remote_context(dir.path(), RefreshPolicy::ProxyOnly);
         let cache = dir.path().join("cache");
         CacheMeta {
             config_fetched_at: 1,
             database_fetched_at: crate::store::now_secs(),
+            ..Default::default()
         }
         .save(&cache)
         .unwrap();
@@ -552,10 +576,7 @@ mod fake_ssh_tests {
             stdout: std::fs::File::create(&out_path).unwrap().into(),
             stderr: std::fs::File::create(&err_path).unwrap().into(),
         };
-        let args: Vec<String> = ["hook", "create", "--name", "it's", "--prompt-file", "-"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let args = strings(&["hook", "create", "--name", "it's", "--prompt-file", "-"]);
         let code = with_path_prefix(dir.path(), || ctx.proxy_command_with(&args, io).unwrap());
 
         assert_eq!(code, 7, "remote exit code relayed");
@@ -569,8 +590,8 @@ mod fake_ssh_tests {
         let log = std::fs::read_to_string(dir.path().join("ssh.log")).unwrap();
         let main = log.lines().last().unwrap();
         assert!(
-            main.ends_with(
-                "/home/bob/bin/void --config /home/bob/.config/void/config.toml \
+            main.contains(
+                "void --config /home/bob/.config/void/config.toml \
                  --local-store --store /srv/void hook create --name 'it'\\''s' --prompt-file -"
             ),
             "{main}"
@@ -579,48 +600,120 @@ mod fake_ssh_tests {
     }
 
     #[test]
-    fn execute_proxy_uploads_runs_mkdir_then_scp_in_order() {
-        use crate::store::proxy_files::{execute_proxy_uploads, StagedUpload};
+    fn proxied_archive_costs_one_ssh_session_once_targets_are_cached() {
+        use crate::store::RefreshPolicy;
 
         let dir = tempfile::tempdir().unwrap();
-        let order_log = dir.path().join("order.txt");
-        // ssh handles the mkdir -p staging step; record that it ran.
+        proxy_ssh(dir.path(), 0);
+        let ctx = remote_context(dir.path(), RefreshPolicy::ProxyOnly);
+        let args = strings(&["archive", "m1"]);
+
+        let first = with_path_prefix(dir.path(), || ctx.proxy_command_with(&args, null_io()));
+        assert_eq!(first.unwrap(), 0);
+        assert_eq!(ssh_calls(dir.path()), 2, "targets lookup + command");
+
+        let second = with_path_prefix(dir.path(), || ctx.proxy_command_with(&args, null_io()));
+        assert_eq!(second.unwrap(), 0);
+        assert_eq!(ssh_calls(dir.path()), 3, "cached targets: command only");
+    }
+
+    #[test]
+    fn proxied_send_with_file_uploads_runs_and_cleans_up_in_three_sessions() {
+        use crate::store::RefreshPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        proxy_ssh(dir.path(), 0);
+        let store = dir.path().join("srv");
+        let ctx = {
+            let config = dir.path().join("client.toml");
+            std::fs::write(
+                &config,
+                format!(
+                    "[store]\nmode = \"remote\"\n[store.remote]\nhost = \"h\"\n\
+                     remote_store_path = \"{}\"\n[store.remote.cache]\npath = \"{}\"\n",
+                    store.display(),
+                    dir.path().join("cache").display()
+                ),
+            )
+            .unwrap();
+            crate::store::ResolvedContext::load(
+                Some(&config),
+                None,
+                RefreshPolicy::ProxyOnly,
+                false,
+            )
+            .unwrap()
+        };
+        let attachment = dir.path().join("report.pdf");
+        std::fs::write(&attachment, b"%PDF").unwrap();
+        let args = strings(&[
+            "send",
+            "--to",
+            "a@b.c",
+            &format!("--file={}", attachment.display()),
+        ]);
+
+        let code = with_path_prefix(dir.path(), || ctx.proxy_command_with(&args, null_io()));
+        assert_eq!(code.unwrap(), 0);
+        assert_eq!(ssh_calls(dir.path()), 3, "targets + upload + command");
+        let log = std::fs::read_to_string(dir.path().join("ssh.log")).unwrap();
+        assert!(log.contains("--file="), "{log}");
+        // The fake `void` does not run the trap; check the script asks for it.
+        assert!(log.contains("trap 'rm -rf "), "{log}");
+        let staged: Vec<_> = std::fs::read_dir(store.join("staging")).unwrap().collect();
+        assert_eq!(staged.len(), 1, "one per-upload directory was created");
+    }
+
+    #[test]
+    fn missing_remote_void_is_a_clear_error() {
+        use crate::store::RefreshPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        proxy_ssh(dir.path(), 127);
+        let ctx = remote_context(dir.path(), RefreshPolicy::ProxyOnly);
+        let err = with_path_prefix(dir.path(), || {
+            ctx.proxy_command_with(&strings(&["archive", "m1"]), null_io())
+                .unwrap_err()
+        });
+        assert!(err.to_string().contains("void not found"), "{err}");
+        let meta = crate::store::CacheMeta::load(&dir.path().join("cache")).unwrap();
+        assert!(meta.targets.is_none(), "cached targets dropped");
+    }
+
+    #[test]
+    fn failed_refresh_uses_the_stale_copy_without_retrying_at_once() {
+        use crate::store::{CacheMeta, RefreshPolicy};
+
+        let dir = tempfile::tempdir().unwrap();
+        // An unreachable host: every ssh fails like a connect timeout.
         write_script(
             dir.path(),
             "ssh",
             &format!(
-                "#!/bin/sh\nprintf 'ssh\\n' >> '{}'\nexit 0\n",
-                order_log.display()
+                "#!/bin/sh\nprintf 'x\\n' >> '{}'\necho 'Connection timed out' >&2\nexit 255\n",
+                dir.path().join("ssh.log").display()
             ),
         );
-        write_script(
-            dir.path(),
-            "scp",
-            &format!(
-                "#!/bin/sh\nprintf 'scp\\n' >> '{}'\nexit 0\n",
-                order_log.display()
-            ),
-        );
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("config.toml"), "").unwrap();
+        drop(crate::db::Database::open(&cache.join("void.db")).unwrap());
+        CacheMeta::default().save(&cache).unwrap();
 
-        let local = dir.path().join("attach.pdf");
-        std::fs::write(&local, b"pdf").unwrap();
-        let uploads = vec![StagedUpload {
-            local_path: local,
-            remote_path: "/store/staging/x/attach.pdf".into(),
-        }];
+        let first = with_path_prefix(dir.path(), || {
+            remote_context(dir.path(), RefreshPolicy::UseCache)
+        });
+        assert!(first.is_remote());
+        assert_eq!(ssh_calls(dir.path()), 2, "config + database attempted once");
 
         with_path_prefix(dir.path(), || {
-            execute_proxy_uploads(&target(22), &uploads).unwrap();
+            remote_context(dir.path(), RefreshPolicy::UseCache)
         });
-
-        let order = std::fs::read_to_string(&order_log).unwrap();
-        let steps: Vec<&str> = order.lines().collect();
-        // ensure_remote_dir (ssh mkdir) must precede the scp upload.
-        assert_eq!(steps.first(), Some(&"ssh"), "mkdir before scp: {steps:?}");
-        assert!(steps.contains(&"scp"), "scp upload ran: {steps:?}");
-        let ssh_pos = steps.iter().position(|s| *s == "ssh").unwrap();
-        let scp_pos = steps.iter().position(|s| *s == "scp").unwrap();
-        assert!(ssh_pos < scp_pos, "staging mkdir precedes scp: {steps:?}");
+        assert_eq!(
+            ssh_calls(dir.path()),
+            2,
+            "stale copies used, no new attempt"
+        );
     }
 }
 
@@ -635,6 +728,7 @@ mod ssh_tests {
             user: Some("alice".into()),
             port: 22,
             identity_file: None,
+            control_dir: None,
         };
         assert_eq!(target.destination(), "alice@homeserver");
     }

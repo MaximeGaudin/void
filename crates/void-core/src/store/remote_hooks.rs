@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use crate::error::ConfigError;
 use crate::hooks::Hook;
 
-use super::remote::REMOTE_PATH_PREFIX;
-use super::{shell_escape, ResolvedContext};
+use super::remote::{expand_remote_home, shell_quote, REMOTE_PATH_PREFIX};
+use super::ResolvedContext;
 
 /// `hooks/` directory next to a remote config file path.
 pub(crate) fn remote_hooks_dir(remote_config_path: &str) -> String {
@@ -39,9 +39,9 @@ impl ResolvedContext {
             ConfigError::Remote("remote hooks require store.mode = \"remote\"".into())
         })?;
         let targets = remote.cached_proxy_targets()?;
-        let store_path = remote.ssh.resolve_path_on_host(&remote.remote_store_path)?;
+        let store_path = expand_remote_home(&remote.remote_store_path, &targets.home);
         let parts = [
-            targets.void_bin.as_str(),
+            "void",
             "--config",
             targets.config_path.as_str(),
             "--local-store",
@@ -52,12 +52,12 @@ impl ResolvedContext {
         ];
         let escaped = parts
             .iter()
-            .map(|part| shell_escape(part))
+            .map(|part| shell_quote(part))
             .collect::<Vec<_>>()
             .join(" ");
         let output = remote
             .ssh
-            .run_remote(&format!("{REMOTE_PATH_PREFIX} {escaped}"))?;
+            .run_remote(&format!("{REMOTE_PATH_PREFIX}; {escaped}"))?;
         if !output.status.success() {
             return Err(ConfigError::Remote(format!(
                 "remote `void hook list` failed ({}): {}",
@@ -82,20 +82,12 @@ impl ResolvedContext {
             ));
         }
         let dir = self.remote_hooks_dir()?;
-        let output = remote
-            .ssh
-            .run_remote(&format!("mkdir -p {}", shell_escape(&dir)))?;
-        if !output.status.success() {
-            return Err(ConfigError::Remote(format!(
-                "failed to create remote hooks directory {dir}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
         for file in files {
             let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
                 ConfigError::Remote(format!("invalid hook file name: {}", file.display()))
             })?;
-            remote.ssh.scp_to(file, &format!("{dir}/{name}"))?;
+            // `upload` creates the directory in the same SSH session.
+            remote.ssh.upload(file, &format!("{dir}/{name}"))?;
         }
         Ok(dir)
     }

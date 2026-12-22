@@ -3,7 +3,6 @@ mod remote;
 mod remote_hooks;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use tracing::{debug, info, warn};
 
@@ -13,10 +12,13 @@ use crate::error::ConfigError;
 
 pub use proxy_files::{is_stdout_path, plan_proxy_file_transfer};
 pub use remote::{
-    cache_is_fresh, default_cache_dir, fetch_remote_file, fetch_remote_files_if_present,
-    invalidate_database_snapshot, now_secs, refresh_database_snapshot, CacheMeta,
-    RemoteProxyTargets, SshTarget, REMOTE_PATH_PREFIX,
+    cache_is_fresh, default_cache_dir, expand_remote_home, failed_recently,
+    invalidate_database_snapshot, now_secs, refresh_database_snapshot, CacheMeta, CachedTargets,
+    RemoteProxyTargets, SshTarget, COMMAND_NOT_FOUND, FAILED_REFRESH_RETRY_SECS,
+    REMOTE_PATH_PREFIX, SSH_CONNECT_TIMEOUT_SECS, TARGETS_TTL_SECS,
 };
+
+use remote::{shell_quote_remote_path, void_not_found};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedContext {
@@ -36,7 +38,6 @@ struct RemoteHandle {
     proxy_writes: bool,
     /// Effective remote store directory (from remote config or override).
     remote_store_path: String,
-    proxy_targets: Arc<Mutex<Option<RemoteProxyTargets>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,30 +106,29 @@ impl ResolvedContext {
             }
             StoreMode::Remote => {
                 let remote_settings = client_profile.remote()?;
-                let ssh = build_ssh_target(remote_settings);
                 let cache_dir = remote_settings
                     .cache
                     .path
                     .as_ref()
                     .map(|p| expand_tilde(p))
                     .unwrap_or_else(|| default_cache_dir(&remote_settings.host));
+                let ssh = build_ssh_target(remote_settings, &cache_dir);
 
                 let proxy_only = refresh == RefreshPolicy::ProxyOnly;
                 let force = refresh == RefreshPolicy::Force;
-                let meta = CacheMeta::load(&cache_dir).unwrap_or(CacheMeta {
-                    config_fetched_at: 0,
-                    database_fetched_at: 0,
-                });
+                let mut meta = CacheMeta::load(&cache_dir).unwrap_or_default();
 
                 let cached_config_path = cache_dir.join("config.toml");
-                let mut meta = meta;
-                if !proxy_only
-                    && (force
-                        || !cache_is_fresh(
-                            meta.config_fetched_at,
-                            remote_settings.cache.config_ttl_secs,
-                        ))
-                {
+                let config_due = force
+                    || !cache_is_fresh(
+                        meta.config_fetched_at,
+                        remote_settings.cache.config_ttl_secs,
+                    );
+                // After a failed attempt, use the stale copy for a while
+                // instead of paying the connect timeout on every command.
+                let config_backoff =
+                    !force && cached_config_path.exists() && failed_recently(meta.config_failed_at);
+                if !proxy_only && config_due && !config_backoff {
                     match refresh_remote_config(
                         &ssh,
                         &remote_settings.remote_config_path,
@@ -136,10 +136,13 @@ impl ResolvedContext {
                     ) {
                         Ok(()) => {
                             meta.config_fetched_at = now_secs();
+                            meta.config_failed_at = 0;
                             meta.save(&cache_dir)?;
                             info!(cache = %cache_dir.display(), "refreshed remote config cache");
                         }
                         Err(e) if cached_config_path.exists() => {
+                            meta.config_failed_at = now_secs();
+                            let _ = meta.save(&cache_dir);
                             warn!(
                                 cache = %cache_dir.display(),
                                 error = %e,
@@ -178,23 +181,28 @@ impl ResolvedContext {
                 config.store.mode = StoreMode::Local;
                 config.store.remote = None;
 
-                if !proxy_only
-                    && (force
-                        || !cache_is_fresh(
-                            meta.database_fetched_at,
-                            remote_settings.cache.database_ttl_secs,
-                        ))
-                {
+                let snapshot_exists = cache_dir.join("void.db").exists();
+                let database_due = force
+                    || !cache_is_fresh(
+                        meta.database_fetched_at,
+                        remote_settings.cache.database_ttl_secs,
+                    );
+                let database_backoff =
+                    !force && snapshot_exists && failed_recently(meta.database_failed_at);
+                if !proxy_only && database_due && !database_backoff {
                     match refresh_remote_database(&ssh, &remote_store_path, &cache_dir) {
                         Ok(()) => {
                             meta.database_fetched_at = now_secs();
+                            meta.database_failed_at = 0;
                             meta.save(&cache_dir)?;
                             debug!(
                                 cache = %cache_dir.display(),
                                 "refreshed remote database snapshot"
                             );
                         }
-                        Err(e) if cache_dir.join("void.db").exists() => {
+                        Err(e) if snapshot_exists => {
+                            meta.database_failed_at = now_secs();
+                            let _ = meta.save(&cache_dir);
                             warn!(
                                 cache = %cache_dir.display(),
                                 error = %e,
@@ -212,7 +220,6 @@ impl ResolvedContext {
                     meta,
                     proxy_writes: remote_settings.proxy_writes,
                     remote_store_path,
-                    proxy_targets: Arc::new(Mutex::new(None)),
                 };
 
                 Ok(Self {
@@ -337,27 +344,19 @@ impl ResolvedContext {
                 "remote write proxy is disabled (store.remote.proxy_writes = false)".into(),
             ));
         }
-
-        let targets = remote
-            .ssh
-            .resolve_proxy_targets(&remote.remote_config_path)?;
-        let parts = [
-            targets.void_bin.clone(),
-            "update".to_string(),
-            "--yes".to_string(),
-        ];
-        let escaped = parts
-            .iter()
-            .map(|part| shell_escape(part))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let remote_command = format!("{REMOTE_PATH_PREFIX} {escaped}");
         let io = ProxyStdio::inherit();
-        let status =
-            remote
-                .ssh
-                .run_remote_with_stdio(&remote_command, io.stdin, io.stdout, io.stderr)?;
-        Ok(status.code().unwrap_or(1))
+        let status = remote.ssh.run_remote_with_stdio(
+            &format!("{REMOTE_PATH_PREFIX}; void update --yes"),
+            io.stdin,
+            io.stdout,
+            io.stderr,
+        )?;
+        // The binary may have moved or changed version.
+        remote.forget_targets();
+        match status.code() {
+            Some(COMMAND_NOT_FOUND) => Err(void_not_found()),
+            code => Ok(code.unwrap_or(1)),
+        }
     }
 
     /// Run `void <args>` on the remote host and return its exit code.
@@ -367,6 +366,11 @@ impl ResolvedContext {
     /// [`plan_proxy_file_transfer`]). The command's stdin, stdout and stderr
     /// are the caller's own, streamed live and binary-safe, so `--out -`
     /// downloads and `--prompt-file -` work and long commands show progress.
+    ///
+    /// SSH sessions: one for the command (staging setup and cleanup run in
+    /// the same shell line), plus one per uploaded file and one to pull a
+    /// download back. The remote `$HOME` and `void` version are resolved once
+    /// and cached in the cache directory.
     pub fn proxy_command(&self, args: &[String]) -> Result<i32, ConfigError> {
         self.proxy_command_with(args, ProxyStdio::inherit())
     }
@@ -381,40 +385,22 @@ impl ResolvedContext {
             ));
         }
 
-        let mut transfer = proxy_files::plan_proxy_file_transfer(&remote.remote_store_path, args)?;
-        proxy_files::resolve_staged_paths_for_remote(&remote.ssh, &mut transfer)?;
-        proxy_files::execute_proxy_uploads(&remote.ssh, &transfer.uploads)?;
-        if transfer.uploads.is_empty() && transfer.download.is_some() {
-            proxy_files::ensure_remote_staging(&remote.ssh, &remote.remote_store_path)?;
-        }
-
         let targets = remote.cached_proxy_targets()?;
-
         if let Some(warning) =
             version_skew_message(targets.void_version.as_deref(), env!("CARGO_PKG_VERSION"))
         {
             eprintln!("{warning}");
         }
+        let store_path = expand_remote_home(&remote.remote_store_path, &targets.home);
 
-        let store_path = remote.ssh.resolve_path_on_host(&remote.remote_store_path)?;
+        let transfer = proxy_files::plan_proxy_file_transfer(&store_path, args)?;
+        proxy_files::upload_all(&remote.ssh, &transfer.uploads)?;
 
-        let mut parts = vec![targets.void_bin.clone(), "--config".to_string()];
-        parts.push(targets.config_path.clone());
-        parts.push("--local-store".to_string());
-        parts.push("--store".to_string());
-        parts.push(store_path);
-        parts.extend(transfer.args.iter().cloned());
-
-        let escaped = parts
-            .iter()
-            .map(|part| shell_escape(part))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let remote_command = format!("{REMOTE_PATH_PREFIX} {escaped}");
-        let status =
-            remote
-                .ssh
-                .run_remote_with_stdio(&remote_command, io.stdin, io.stdout, io.stderr)?;
+        let script =
+            proxy_files::proxied_command_script(&targets.config_path, &store_path, &transfer);
+        let status = remote
+            .ssh
+            .run_remote_with_stdio(&script, io.stdin, io.stdout, io.stderr)?;
         // The remote run may have written to the store, even on a non-zero
         // exit (partial batch). Drop the snapshot's freshness so the next
         // local read (`inbox`, `messages`…) sees the write.
@@ -426,38 +412,28 @@ impl ResolvedContext {
             );
         }
         let exit_code = status.code().unwrap_or(1);
-
-        let mut cleanup_paths: Vec<String> = transfer
-            .uploads
-            .iter()
-            .map(|upload| upload.remote_path.clone())
-            .collect();
-        if let Some(download) = &transfer.download {
-            cleanup_paths.push(download.remote_path.clone());
+        if exit_code == COMMAND_NOT_FOUND {
+            remote.forget_targets();
+            return Err(void_not_found());
         }
 
-        let result = if exit_code == 0 {
-            if let Some(download) = &transfer.download {
+        match &transfer.download {
+            Some(download) if exit_code == 0 => {
                 proxy_files::execute_proxy_download(&remote.ssh, download)
                     .map(|()| exit_code)
-                    .map_err(|e| match proxy_files::download_failure_hint(args) {
-                        Some(hint) => ConfigError::Remote(format!("{e} ({hint})")),
-                        None => e,
+                    .map_err(|e| {
+                        proxy_files::cleanup_remote_staging(
+                            &remote.ssh,
+                            std::slice::from_ref(&download.remote_path),
+                        );
+                        match proxy_files::download_failure_hint(args) {
+                            Some(hint) => ConfigError::Remote(format!("{e} ({hint})")),
+                            None => e,
+                        }
                     })
-            } else {
-                Ok(exit_code)
             }
-        } else {
-            Ok(exit_code)
-        };
-
-        let cleanup_dirs: Vec<String> = transfer
-            .uploads
-            .iter()
-            .map(|upload| upload.remote_dir().to_string())
-            .collect();
-        proxy_files::cleanup_remote_staging(&remote.ssh, &cleanup_paths, &cleanup_dirs);
-        result
+            _ => Ok(exit_code),
+        }
     }
 
     pub fn ensure_local_sync_allowed(&self) -> Result<(), ConfigError> {
@@ -486,27 +462,36 @@ impl ResolvedContext {
 }
 
 impl RemoteHandle {
-    /// Resolve (once per process) the remote config path and `void` binary.
+    /// Remote `$HOME`, config path and `void` version: from the cache
+    /// directory when resolved recently, else one SSH round trip (saved).
     fn cached_proxy_targets(&self) -> Result<RemoteProxyTargets, ConfigError> {
-        let mut cache = self
-            .proxy_targets
-            .lock()
-            .map_err(|e| ConfigError::Remote(format!("proxy cache lock poisoned: {e}")))?;
-        if let Some(targets) = cache.as_ref() {
-            return Ok(targets.clone());
+        let cached = CacheMeta::load(&self.cache_dir)
+            .and_then(|m| m.targets)
+            .and_then(|t| t.fresh_for(&self.remote_config_path));
+        if let Some(targets) = cached {
+            return Ok(targets);
         }
         let targets = self.ssh.resolve_proxy_targets(&self.remote_config_path)?;
-        *cache = Some(targets.clone());
+        let entry = CachedTargets::new(&self.remote_config_path, &targets);
+        if let Err(e) = CacheMeta::update(&self.cache_dir, |m| m.targets = Some(entry)) {
+            warn!(error = %e, "could not cache remote proxy targets");
+        }
         Ok(targets)
+    }
+
+    /// Drop the cached targets (the remote binary moved or was updated).
+    fn forget_targets(&self) {
+        let _ = CacheMeta::update(&self.cache_dir, |m| m.targets = None);
     }
 }
 
-fn build_ssh_target(remote: &crate::config::RemoteStoreConfig) -> SshTarget {
+fn build_ssh_target(remote: &crate::config::RemoteStoreConfig, cache_dir: &Path) -> SshTarget {
     SshTarget {
         host: remote.host.clone(),
         user: remote.user.clone(),
         port: remote.ssh.port,
         identity_file: remote.ssh.identity_file.as_ref().map(|p| expand_tilde(p)),
+        control_dir: Some(cache_dir.to_path_buf()),
     }
 }
 
@@ -516,9 +501,7 @@ fn refresh_remote_config(
     cache_dir: &Path,
 ) -> Result<(), ConfigError> {
     std::fs::create_dir_all(cache_dir)?;
-    let local_path = cache_dir.join("config.toml");
-    fetch_remote_file(ssh, remote_config_path, &local_path)?;
-    Ok(())
+    ssh.download(remote_config_path, &cache_dir.join("config.toml"), false)
 }
 
 fn refresh_remote_database(
@@ -531,7 +514,7 @@ fn refresh_remote_database(
 
 fn remote_daemon_running(ssh: &SshTarget, remote_store_path: &str) -> bool {
     let lock_path = format!("{remote_store_path}/LOCK");
-    let quoted = shell_escape_remote_path(&lock_path);
+    let quoted = shell_quote_remote_path(&lock_path);
     let cmd = format!("test -f {quoted} && echo running || echo stopped");
     ssh.run_remote(&cmd)
         .ok()
@@ -577,32 +560,6 @@ fn version_skew_message(remote_version: Option<&str>, local_version: &str) -> Op
     ))
 }
 
-fn shell_escape(arg: &str) -> String {
-    if arg.is_empty() {
-        return "''".to_string();
-    }
-    if arg
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
-    {
-        return arg.to_string();
-    }
-    format!("'{}'", arg.replace('\'', "'\\''"))
-}
-
-/// Quote a remote path for the login shell while preserving a leading `~/` so
-/// the remote `$HOME` still expands. The remainder is escaped, closing the
-/// injection gap where a config-sourced tilde path was passed unquoted.
-fn shell_escape_remote_path(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        format!("~/{}", shell_escape(rest))
-    } else if path == "~" {
-        "~".to_string()
-    } else {
-        shell_escape(path)
-    }
-}
-
 /// Standard streams of a proxied command (the caller's own, or files in tests).
 struct ProxyStdio {
     stdin: std::process::Stdio,
@@ -622,6 +579,7 @@ impl ProxyStdio {
 
 #[cfg(test)]
 mod tests {
+    use super::remote::shell_quote;
     use super::*;
 
     #[cfg(unix)]
@@ -649,17 +607,17 @@ mod tests {
     }
 
     #[test]
-    fn shell_escape_safe_strings() {
-        assert_eq!(shell_escape("hello"), "hello");
-        assert_eq!(shell_escape("hello world"), "'hello world'");
+    fn shell_quote_safe_strings() {
+        assert_eq!(shell_quote("hello"), "hello");
+        assert_eq!(shell_quote("hello world"), "'hello world'");
     }
 
     #[test]
-    fn shell_escape_absolute_paths() {
+    fn shell_quote_absolute_paths() {
         let path = "/Users/me/.config/void/config.toml";
-        assert_eq!(shell_escape(path), path);
+        assert_eq!(shell_quote(path), path);
         let bin = "/Users/me/bin/void";
-        assert_eq!(shell_escape(bin), bin);
+        assert_eq!(shell_quote(bin), bin);
     }
 
     #[test]

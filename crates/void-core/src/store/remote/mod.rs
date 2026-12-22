@@ -1,5 +1,4 @@
 mod cache;
-mod fetch;
 mod snapshot;
 mod ssh;
 
@@ -7,14 +6,15 @@ mod ssh;
 mod tests;
 
 pub use cache::{
-    cache_is_fresh, default_cache_dir, invalidate_database_snapshot, now_secs, CacheMeta,
+    cache_is_fresh, default_cache_dir, failed_recently, invalidate_database_snapshot, now_secs,
+    CacheMeta, CachedTargets, FAILED_REFRESH_RETRY_SECS, TARGETS_TTL_SECS,
 };
-pub use fetch::{fetch_remote_file, fetch_remote_files_if_present};
 pub use snapshot::refresh_database_snapshot;
-pub use ssh::{RemoteProxyTargets, SshTarget};
+pub use ssh::{
+    expand_remote_home, RemoteProxyTargets, SshTarget, COMMAND_NOT_FOUND, SSH_CONNECT_TIMEOUT_SECS,
+};
+
+pub(crate) use ssh::{shell_quote, shell_quote_remote_path, void_not_found};
 
 /// Prepended to remote SSH commands so `void` and user tools are discoverable.
 pub const REMOTE_PATH_PREFIX: &str = "PATH=\"$HOME/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"";
-
-#[cfg(test)]
-pub(crate) use ssh::format_remote_scp_path;
