@@ -4,7 +4,7 @@ use void_core::config::{empty_settings, settings_set_string, ConnectionConfig, V
 use void_core::models::ConnectorType;
 
 use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{prompt, prompt_default};
+use super::prompt::{prompt, prompt_default, prompt_secret};
 
 pub(crate) async fn setup_linkedin(
     cfg: &mut VoidConfig,
@@ -25,7 +25,7 @@ pub(crate) async fn setup_linkedin(
     };
 
     eprintln!();
-    let api_key = prompt("Unipile API key: ")?;
+    let api_key = prompt_secret("Unipile API key: ")?;
     if api_key.trim().is_empty() {
         eprintln!("  Skipped (no API key provided).");
         return Ok(());

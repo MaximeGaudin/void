@@ -109,7 +109,7 @@ pub(crate) async fn reauthenticate_specific_connection(
 
     if plugin.is_some_and(|p| p.prompt_token_reauth) {
         eprintln!("  You need to provide your Slack tokens again.");
-        eprintln!("  (Press Enter to keep the existing value)");
+        eprintln!("  (Press Enter to keep the existing value; tokens are not echoed)");
 
         let current_app_token =
             settings_string(&connection.settings, "app_token").unwrap_or_default();
@@ -120,12 +120,12 @@ pub(crate) async fn reauthenticate_specific_connection(
             settings_string(&connection.settings, "config_refresh_token").unwrap_or_default();
 
         let user_token =
-            super::prompt::prompt_default("User OAuth Token (xoxp-...)", &current_user_token)?;
+            super::prompt::prompt_secret_keep("User OAuth Token (xoxp-...)", &current_user_token)?;
         let app_token =
-            super::prompt::prompt_default("App-Level Token  (xapp-...)", &current_app_token)?;
+            super::prompt::prompt_secret_keep("App-Level Token  (xapp-...)", &current_app_token)?;
         let app_id =
             super::prompt::prompt_default("App ID (optional, e.g. A012ABCD0A0)", &current_app_id)?;
-        let refresh_token = super::prompt::prompt_default(
+        let refresh_token = super::prompt::prompt_secret_keep(
             "Config Refresh Token (optional, xoxe-...)",
             &current_refresh_token,
         )?;

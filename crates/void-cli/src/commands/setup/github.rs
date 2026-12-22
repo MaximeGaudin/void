@@ -2,7 +2,7 @@ use void_core::config::{empty_settings, settings_set_string, ConnectionConfig, V
 use void_core::models::ConnectorType;
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{prompt, prompt_default};
+use super::prompt::{prompt_default, prompt_secret};
 
 pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
     eprintln!("🐙  GITHUB");
@@ -22,7 +22,7 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     };
 
     eprintln!();
-    let token = prompt("GitHub Personal Access Token: ")?;
+    let token = prompt_secret("GitHub Personal Access Token: ")?;
     if token.trim().is_empty() {
         eprintln!("  Skipped (no token provided).");
         return Ok(());

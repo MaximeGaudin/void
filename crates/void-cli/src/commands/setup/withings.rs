@@ -10,7 +10,7 @@ use void_withings::auth::{token_cache_path, OAUTH_REDIRECT_URI};
 use void_withings::{parse_streams, Stream, ALL_STREAMS, DEFAULT_BACKFILL_DAYS};
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{prompt, prompt_default};
+use super::prompt::{prompt, prompt_default, prompt_secret};
 
 pub(crate) async fn setup_withings(
     cfg: &mut VoidConfig,
@@ -51,7 +51,7 @@ pub(crate) async fn setup_withings(
     }
 
     eprintln!();
-    let client_secret = prompt("Withings client secret: ")?;
+    let client_secret = prompt_secret("Withings client secret: ")?;
     if client_secret.trim().is_empty() {
         eprintln!("  Skipped (no client secret provided).");
         return Ok(());

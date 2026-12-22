@@ -52,6 +52,98 @@ pub(crate) fn prompt(label: &str) -> anyhow::Result<String> {
     Ok(read_line()?.trim().to_string())
 }
 
+/// Read a secret (token, API key, client secret) without echoing it, so it
+/// does not land in terminal scrollback, screen shares or session logs.
+/// Echo is only disabled when stdin is a terminal (Unix); piped input is read
+/// as is.
+pub(crate) fn prompt_secret(label: &str) -> anyhow::Result<String> {
+    eprint!("{label}");
+    io::stderr().flush().ok();
+    let line = {
+        let _echo_off = EchoOff::new();
+        read_line()
+    };
+    if std::io::IsTerminal::is_terminal(&io::stdin()) {
+        eprintln!();
+    }
+    Ok(line?.trim().to_string())
+}
+
+/// Like [`prompt_secret`], for re-entering a secret that already has a
+/// value: shows a masked hint, and Enter keeps `current`.
+pub(crate) fn prompt_secret_keep(label: &str, current: &str) -> anyhow::Result<String> {
+    let hint = if current.is_empty() {
+        String::new()
+    } else {
+        format!(" [Enter keeps {}]", mask_secret(current))
+    };
+    let answer = prompt_secret(&format!("{label}{hint}: "))?;
+    Ok(if answer.is_empty() {
+        current.to_string()
+    } else {
+        answer
+    })
+}
+
+/// `xoxp-…ab12`: enough to recognise which token is stored, not to use it.
+pub(crate) fn mask_secret(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 12 {
+        return "****".to_string();
+    }
+    let head: String = chars[..5].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Turns terminal echo off for its lifetime (Unix, terminal stdin only).
+struct EchoOff {
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+}
+
+impl EchoOff {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            let mut saved = None;
+            if std::io::IsTerminal::is_terminal(&io::stdin()) {
+                // SAFETY: tcgetattr/tcsetattr on fd 0 with a zeroed, then
+                // filled, termios struct; failure leaves echo unchanged.
+                unsafe {
+                    let mut term: libc::termios = std::mem::zeroed();
+                    if libc::tcgetattr(libc::STDIN_FILENO, &mut term) == 0 {
+                        let mut quiet = term;
+                        quiet.c_lflag &= !libc::ECHO;
+                        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) == 0 {
+                            saved = Some(term);
+                        }
+                    }
+                }
+            }
+            Self { saved }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(term) = self.saved {
+                // SAFETY: restores the attributes read in `new`.
+                unsafe {
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn prompt_default(label: &str, default: &str) -> anyhow::Result<String> {
     let answer = prompt(&format!("{label} [{default}]: "))?;
     Ok(if answer.is_empty() {
@@ -138,6 +230,17 @@ mod tests {
         assert_eq!(prompt_default("Name", "gmail").unwrap(), "gmail");
         assert_eq!(prompt_default("Name", "gmail").unwrap(), "custom");
         assert!(prompt_default("Name", "gmail").is_err());
+    }
+
+    #[test]
+    fn secrets_are_masked_and_kept_on_enter() {
+        assert_eq!(mask_secret("xoxp-1234567890-abcd"), "xoxp-…abcd");
+        assert_eq!(mask_secret("short"), "****");
+        script_input(&["", "new-token"]);
+        assert_eq!(prompt_secret_keep("Token", "xoxp-old-token-1234").unwrap(), "xoxp-old-token-1234");
+        assert_eq!(prompt_secret_keep("Token", "xoxp-old-token-1234").unwrap(), "new-token");
+        script_input(&[]);
+        assert!(prompt_secret("Token: ").is_err());
     }
 
     #[test]

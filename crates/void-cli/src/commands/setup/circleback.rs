@@ -4,7 +4,7 @@ use void_core::config::{
 use void_core::models::ConnectorType;
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{confirm_default_yes, prompt, prompt_default};
+use super::prompt::{confirm_default_yes, prompt_default, prompt_secret};
 use void_circleback::DEFAULT_BACKFILL_DAYS;
 
 pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -24,7 +24,7 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
     };
 
     eprintln!();
-    let api_key = prompt("Circleback API key: ")?;
+    let api_key = prompt_secret("Circleback API key: ")?;
     let api_key = api_key.trim().to_string();
     if api_key.is_empty() {
         eprintln!("  Skipped (no API key provided).");

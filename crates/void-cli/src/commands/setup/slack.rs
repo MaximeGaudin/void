@@ -6,7 +6,7 @@ use void_core::config::{
 use void_core::models::ConnectorType;
 
 use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{confirm_default_yes, confirm_typed, prompt, separator};
+use super::prompt::{confirm_default_yes, confirm_typed, prompt, prompt_secret, separator};
 
 pub(crate) async fn setup_slack(
     cfg: &mut VoidConfig,
@@ -142,13 +142,13 @@ pub(crate) async fn setup_slack(
     eprintln!("                                      > \"App-Level Tokens\"");
     eprintln!();
 
-    let user_token = prompt("User OAuth Token (xoxp-...): ")?;
+    let user_token = prompt_secret("User OAuth Token (xoxp-...): ")?;
     if user_token.is_empty() {
         eprintln!("  Skipped (no token provided).");
         return Ok(());
     }
 
-    let app_token = prompt("App-Level Token  (xapp-...): ")?;
+    let app_token = prompt_secret("App-Level Token  (xapp-...): ")?;
     if app_token.is_empty() {
         eprintln!("  Skipped (no token provided).");
         return Ok(());
@@ -199,7 +199,7 @@ pub(crate) async fn setup_slack(
     if confirm_default_yes("Set up auto-repair?")? {
         let input_app_id = prompt("App ID (e.g. A012ABCD0A0): ")?;
         if !input_app_id.is_empty() {
-            let refresh_token = prompt("Config Refresh Token (xoxe-...): ")?;
+            let refresh_token = prompt_secret("Config Refresh Token (xoxe-...): ")?;
             if !refresh_token.is_empty() {
                 settings_set_opt_string(&mut connection.settings, "app_id", Some(input_app_id));
                 settings_set_opt_string(
