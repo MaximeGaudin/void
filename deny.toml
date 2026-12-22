@@ -11,7 +11,16 @@ db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 # bincode 2.x is pulled transitively via wa-rs and marked unmaintained.
 # No in-tree fix; tracked upstream.
-ignore = ["RUSTSEC-2025-0141"]
+ignore = [
+    "RUSTSEC-2025-0141",
+    # chrono is flagged unmaintained with no safe upgrade; used widely
+    # (directly and transitively). Revisit when a successor is chosen.
+    "RUSTSEC-2026-0543",
+    # curve25519-dalek AVX-512 backend bug. We never enable that backend
+    # (no curve25519_dalek_backend cfg, no target-cpu/avx512 flags), so the
+    # serial/AVX2 code paths we ship are unaffected.
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 confidence-threshold = 0.8
