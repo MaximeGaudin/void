@@ -80,7 +80,11 @@ async fn health_check_fails_on_401() {
     let c = conn(&server, &["primary"]);
     let health = c.health_check().await.unwrap();
     assert!(!health.ok);
-    assert!(health.message.contains("Invalid Credentials"), "{}", health.message);
+    assert!(
+        health.message.contains("Invalid Credentials"),
+        "{}",
+        health.message
+    );
 }
 
 fn timed_event(id: &str, title: &str, day: &str) -> serde_json::Value {
@@ -138,7 +142,8 @@ async fn expired_sync_token_resyncs_the_calendar() {
         .await;
 
     let db = Database::open_in_memory().unwrap();
-    db.set_sync_state("cal", "sync_token:primary", "stale").unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "stale")
+        .unwrap();
     // An event deleted remotely while the token was dead must not survive.
     let ghost: crate::api::GoogleCalendarEvent =
         serde_json::from_value(timed_event("ghost", "Deleted remotely", &today)).unwrap();
@@ -148,7 +153,9 @@ async fn expired_sync_token_resyncs_the_calendar() {
     let c = conn(&server, &["primary"]);
     c.incremental_sync(&db).await.unwrap();
     assert_eq!(
-        db.get_sync_state("cal", "sync_token:primary").unwrap().as_deref(),
+        db.get_sync_state("cal", "sync_token:primary")
+            .unwrap()
+            .as_deref(),
         Some("fresh")
     );
     assert_eq!(stored_titles(&db), ["Resynced"]);
@@ -175,7 +182,8 @@ async fn server_error_with_410_in_the_url_is_an_error() {
         .mount(&server)
         .await;
     let db = Database::open_in_memory().unwrap();
-    db.set_sync_state("cal", "sync_token:primary", "CPj410abc").unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "CPj410abc")
+        .unwrap();
     let c = conn(&server, &["primary"]);
     assert!(c.incremental_sync(&db).await.is_err());
 }
@@ -212,7 +220,8 @@ async fn window_is_rolled_forward_when_it_runs_out() {
         .await;
 
     let db = Database::open_in_memory().unwrap();
-    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "tok")
+        .unwrap();
     let ten_days = (chrono::Utc::now() + chrono::Duration::days(10)).timestamp();
     db.set_sync_state("cal", "window_end:primary", &ten_days.to_string())
         .unwrap();
@@ -260,7 +269,8 @@ async fn recurring_master_replaces_and_deletes_its_occurrences() {
     store_instance(&db, "abc_20261221T090000Z", "Weekly sync", "2026-12-21");
     store_instance(&db, "abc_20261228T090000Z", "Weekly sync", "2026-12-28");
     store_instance(&db, "other", "Unrelated", "2026-12-22");
-    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "tok")
+        .unwrap();
     let far = (chrono::Utc::now() + chrono::Duration::days(85)).timestamp();
     db.set_sync_state("cal", "window_end:primary", &far.to_string())
         .unwrap();
@@ -339,7 +349,8 @@ async fn incremental_sync_follows_next_page_token() {
         .mount(&server)
         .await;
     let db = Database::open_in_memory().unwrap();
-    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "tok")
+        .unwrap();
     let far = (chrono::Utc::now() + chrono::Duration::days(85)).timestamp();
     db.set_sync_state("cal", "window_end:primary", &far.to_string())
         .unwrap();
@@ -347,7 +358,9 @@ async fn incremental_sync_follows_next_page_token() {
     c.incremental_sync(&db).await.unwrap();
     assert_eq!(stored_titles(&db), ["page1", "page2"]);
     assert_eq!(
-        db.get_sync_state("cal", "sync_token:primary").unwrap().as_deref(),
+        db.get_sync_state("cal", "sync_token:primary")
+            .unwrap()
+            .as_deref(),
         Some("tok2")
     );
 }
@@ -395,16 +408,64 @@ async fn calendar_added_later_is_backfilled() {
         .await;
 
     let db = Database::open_in_memory().unwrap();
-    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap(); // primary synced earlier
+    db.set_sync_state("cal", "sync_token:primary", "tok")
+        .unwrap(); // primary synced earlier
     let c = conn(&server, &["primary", "team"]);
     c.initial_sync(&db).await.unwrap();
     assert_eq!(stored_titles(&db), ["Team offsite"]);
     assert_eq!(
-        db.get_sync_state("cal", "sync_token:team").unwrap().as_deref(),
+        db.get_sync_state("cal", "sync_token:team")
+            .unwrap()
+            .as_deref(),
         Some("team-tok")
     );
     // Restart with every token present: no network at all.
     let before = server.received_requests().await.unwrap().len();
     c.initial_sync(&db).await.unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), before);
+}
+
+// CAL-07: an all-day event shows on its own day only, in every time zone.
+#[test]
+fn all_day_event_shows_on_one_local_day_in_every_time_zone() {
+    let ev: crate::api::GoogleCalendarEvent = serde_json::from_value(serde_json::json!({
+        "id": "bday", "summary": "Birthday",
+        "start": {"date": "2026-06-11"}, "end": {"date": "2026-06-12"}
+    }))
+    .unwrap();
+    for offset in ["+02:00", "-04:00", "+00:00"] {
+        let tz: chrono::FixedOffset = offset.parse().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let stored = super::mapping::map_event_in(&ev, "cal", "primary", &tz).unwrap();
+        assert!(stored.all_day);
+        db.upsert_event(&stored).unwrap();
+        // The same bounds `void calendar --day` uses: local midnight to the next.
+        let day = |d: &str| {
+            let from =
+                chrono::DateTime::parse_from_rfc3339(&format!("{d}T00:00:00{offset}")).unwrap();
+            let to = from + chrono::Duration::days(1);
+            db.list_events(Some(from.timestamp()), Some(to.timestamp()), None, None, 10)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(
+            (day("2026-06-10"), day("2026-06-11"), day("2026-06-12")),
+            (0, 1, 0),
+            "time zone {offset}"
+        );
+    }
+}
+
+// CAL-07: a multi-day all-day event covers each of its days and no other.
+#[test]
+fn multi_day_all_day_event_covers_its_days() {
+    let tz: chrono::FixedOffset = "+01:00".parse().unwrap();
+    let (start, end) = super::mapping::all_day_bounds("2026-01-05", Some("2026-01-08"), &tz);
+    let midnight = |d: &str| {
+        chrono::DateTime::parse_from_rfc3339(&format!("{d}T00:00:00+01:00"))
+            .unwrap()
+            .timestamp()
+    };
+    assert_eq!(start, midnight("2026-01-05") + 1);
+    assert_eq!(end, midnight("2026-01-08") - 1);
 }
