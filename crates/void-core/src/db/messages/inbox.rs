@@ -119,7 +119,9 @@ pub fn set_conversation_archived(
     Ok(updated)
 }
 
-/// Find messages that have files with `url_private` but no `local_path` yet.
+/// Find messages with at least one file that has `url_private` but neither a
+/// `local_path` nor `download_skipped` yet (checked per file, so a message whose
+/// second file failed to download is retried).
 pub fn messages_pending_file_download(
     conn: &Connection,
     connection_id: &str,
@@ -131,8 +133,15 @@ pub fn messages_pending_file_download(
          FROM messages
          WHERE connection_id = ?1 AND connector = ?2
            AND metadata LIKE '%url_private%'
-           AND metadata NOT LIKE '%local_path%'
-           AND metadata NOT LIKE '%download_skipped%'
+           AND EXISTS (
+               SELECT 1 FROM json_each(
+                   CASE WHEN json_valid(messages.metadata) THEN messages.metadata ELSE '{}' END,
+                   '$.files'
+               ) f
+               WHERE json_extract(f.value, '$.url_private') IS NOT NULL
+                 AND json_extract(f.value, '$.local_path') IS NULL
+                 AND json_extract(f.value, '$.download_skipped') IS NULL
+           )
          ORDER BY timestamp DESC
          LIMIT ?3",
     )?;

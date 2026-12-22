@@ -72,6 +72,9 @@ impl Database {
     fn configure_connection(conn: &Connection) -> Result<(), DbError> {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         Self::enable_wal(conn)?;
+        // Safe with WAL: a power loss can drop the last commits, never corrupt.
+        // Saves one fsync per commit.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(())
     }
@@ -123,6 +126,25 @@ impl Database {
         schema::run_migrations(&conn)?;
         Ok(())
     }
+}
+
+/// Run `f` inside a `BEGIN IMMEDIATE` transaction, or directly when `conn` is
+/// already inside one.
+///
+/// IMMEDIATE takes the write lock up front (waiting up to `busy_timeout`), so
+/// a read-then-write cannot fail with `SQLITE_BUSY` on lock upgrade, and no
+/// other process commits between the read and the write.
+pub(crate) fn in_immediate_tx<R>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<R, DbError>,
+) -> Result<R, DbError> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
 }
 
 /// The database holds every synced message: keep it owner-only, like config

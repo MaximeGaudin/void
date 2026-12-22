@@ -395,6 +395,16 @@ fn migrate_v16(conn: &Connection) -> Result<(), DbError> {
         CREATE INDEX IF NOT EXISTS idx_messages_context_ts
             ON messages(context_id, timestamp);
 
+        -- Re-index FTS only when indexed columns change, not on every archive,
+        -- save or metadata flip.
+        DROP TRIGGER IF EXISTS messages_au;
+        CREATE TRIGGER messages_au AFTER UPDATE OF body, sender_name ON messages BEGIN
+            INSERT INTO messages_fts(messages_fts, rowid, body, sender_name)
+            VALUES ('delete', old.rowid, old.body, old.sender_name);
+            INSERT INTO messages_fts(rowid, body, sender_name)
+            VALUES (new.rowid, new.body, new.sender_name);
+        END;
+
         INSERT INTO schema_version (version) VALUES (16);
     ",
     )?;

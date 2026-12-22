@@ -120,6 +120,28 @@ impl Database {
         Ok(is_new)
     }
 
+    /// Insert or update many messages in one `BEGIN IMMEDIATE` transaction (one
+    /// commit instead of one per message). Returns, per message, whether it was
+    /// newly inserted. Hooks fire for new messages after the commit.
+    pub fn upsert_messages(&self, msgs: &[Message]) -> Result<Vec<bool>, DbError> {
+        let flags = {
+            let conn = self.conn()?;
+            super::in_immediate_tx(&conn, |conn| {
+                msgs.iter()
+                    .map(|m| messages::upsert_row(conn, m))
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+        };
+        if let Ok(guard) = self.hook_runner.read() {
+            if let Some(ref runner) = *guard {
+                for (msg, _) in msgs.iter().zip(&flags).filter(|(_, new)| **new) {
+                    runner.on_new_message(msg);
+                }
+            }
+        }
+        Ok(flags)
+    }
+
     pub fn list_messages(
         &self,
         conversation_id: &str,
@@ -267,12 +289,14 @@ impl Database {
         connector: &str,
         inbox_conversation_ids: &std::collections::HashSet<String>,
     ) -> Result<(usize, usize), DbError> {
-        messages::reconcile_inbox_conversations(
-            &*self.conn()?,
-            connection_id,
-            connector,
-            inbox_conversation_ids,
-        )
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            messages::reconcile_inbox_conversations(
+                conn,
+                connection_id,
+                connector,
+                inbox_conversation_ids,
+            )
+        })
     }
 
     /// Set `is_archived` on every message of a conversation. Returns the
@@ -293,7 +317,9 @@ impl Database {
         connector: &str,
         saved_external_ids: &std::collections::HashSet<String>,
     ) -> Result<(usize, usize), DbError> {
-        messages::reconcile_saved(&*self.conn()?, connection_id, connector, saved_external_ids)
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            messages::reconcile_saved(conn, connection_id, connector, saved_external_ids)
+        })
     }
 
     pub fn list_saved_messages(
@@ -424,7 +450,9 @@ impl Database {
         &self,
         connector_type: &str,
     ) -> Result<(usize, usize, usize, usize), DbError> {
-        events::clear_connector_data(&*self.conn()?, connector_type)
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            events::clear_connector_data(conn, connector_type)
+        })
     }
 
     pub fn list_events(
@@ -553,7 +581,9 @@ impl Database {
         connection_id: &str,
         patterns: &[String],
     ) -> Result<(usize, usize), DbError> {
-        mute_sync::sync_ignore_conversations(&*self.conn()?, connection_id, patterns)
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            mute_sync::sync_ignore_conversations(conn, connection_id, patterns)
+        })
     }
 
     pub fn list_muted_conversations(&self) -> Result<Vec<crate::models::Conversation>, DbError> {

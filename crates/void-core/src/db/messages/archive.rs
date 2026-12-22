@@ -13,6 +13,18 @@ pub fn bulk_archive_before(
     before_ts: i64,
     connector_filter: Option<&str>,
 ) -> Result<Vec<Message>, DbError> {
+    // One IMMEDIATE transaction: rows inserted by another process between the
+    // SELECT and the UPDATE would be archived without being returned.
+    super::super::in_immediate_tx(conn, |conn| {
+        bulk_archive_before_in_tx(conn, before_ts, connector_filter)
+    })
+}
+
+fn bulk_archive_before_in_tx(
+    conn: &Connection,
+    before_ts: i64,
+    connector_filter: Option<&str>,
+) -> Result<Vec<Message>, DbError> {
     let mut sql = String::from(
         "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
          FROM messages WHERE is_archived = 0 AND timestamp < ?1 AND synced_at < ?1",
@@ -62,6 +74,10 @@ pub fn bulk_archive_before(
 /// an empty vector. Select and update run in one transaction so a concurrent
 /// insert into the same context cannot be archived without being reported.
 pub fn mark_archived_with_context(conn: &Connection, id: &str) -> Result<Vec<Message>, DbError> {
+    super::super::in_immediate_tx(conn, |conn| archive_with_context_in_tx(conn, id))
+}
+
+fn archive_with_context_in_tx(conn: &Connection, id: &str) -> Result<Vec<Message>, DbError> {
     let Some(msg) = super::read::get_exact(conn, id)? else {
         return Ok(Vec::new());
     };
@@ -73,9 +89,7 @@ pub fn mark_archived_with_context(conn: &Connection, id: &str) -> Result<Vec<Mes
         None => ("id = ?1", msg.id.as_str()),
     };
 
-    let tx = conn.unchecked_transaction()?;
-
-    let mut stmt = tx.prepare(&format!(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
          FROM messages WHERE {where_clause} AND is_archived = 0"
     ))?;
@@ -88,11 +102,10 @@ pub fn mark_archived_with_context(conn: &Connection, id: &str) -> Result<Vec<Mes
         return Ok(Vec::new());
     }
 
-    tx.execute(
+    conn.execute(
         &format!("UPDATE messages SET is_archived = 1 WHERE {where_clause} AND is_archived = 0"),
         params![param],
     )?;
-    tx.commit()?;
 
     match msg.context_id.as_deref() {
         Some(ctx) => debug!(

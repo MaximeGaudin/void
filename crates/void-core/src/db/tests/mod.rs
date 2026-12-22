@@ -19,4 +19,5 @@ mod rename;
 mod saved;
 mod search;
 mod snooze;
+mod transactions;
 mod upsert;

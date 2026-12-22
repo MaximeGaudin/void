@@ -141,7 +141,7 @@ pub fn list_to_wake(conn: &Connection, now: i64) -> Result<Vec<(Snooze, WakeReas
 /// Unarchive the group and mark the snooze as resurfaced at `now`.
 /// Returns the number of messages put back in the inbox.
 pub fn resurface(conn: &Connection, snooze: &Snooze, now: i64) -> Result<usize, DbError> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let unarchived = tx.execute(
         &format!("UPDATE messages SET is_archived = 0 WHERE {GROUP_CLAUSE} AND is_archived = 1"),
         params![snooze.context_id, snooze.message_id],
@@ -157,7 +157,7 @@ pub fn resurface(conn: &Connection, snooze: &Snooze, now: i64) -> Result<usize, 
 
 /// Unarchive the group and drop its snooze row (`void unsnooze`).
 pub fn cancel(conn: &Connection, snooze: &Snooze) -> Result<usize, DbError> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let unarchived = tx.execute(
         &format!("UPDATE messages SET is_archived = 0 WHERE {GROUP_CLAUSE} AND is_archived = 1"),
         params![snooze.context_id, snooze.message_id],
