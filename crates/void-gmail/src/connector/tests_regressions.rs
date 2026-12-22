@@ -1085,3 +1085,30 @@ async fn initial_sync_failure_is_retried_inside_the_loop() {
         Some("7")
     );
 }
+
+// CORE-04 follow-up: mail the account sent carries the own-message flag the
+// hook guard skips.
+#[test]
+fn own_sent_mail_is_flagged_for_the_hook_guard() {
+    let c = GmailConnector::new("gmail", None, no_store(), 30);
+    let db = Database::open_in_memory().unwrap();
+    for (id, labels) in [("own", &["SENT", "INBOX"][..]), ("theirs", &["INBOX"][..])] {
+        let msg: crate::api::GmailMessage = serde_json::from_value(msg_json(
+            id,
+            labels,
+            "Me <me@example.com>",
+            serde_json::json!([]),
+        ))
+        .unwrap();
+        c.store_message(&db, &msg).unwrap();
+    }
+    let flag = |id: &str| {
+        db.get_message(&format!("gmail-{id}"))
+            .unwrap()
+            .unwrap()
+            .metadata
+            .and_then(|m| m.get("is_from_me").cloned())
+    };
+    assert_eq!(flag("own"), Some(serde_json::json!(true)));
+    assert_eq!(flag("theirs"), None);
+}

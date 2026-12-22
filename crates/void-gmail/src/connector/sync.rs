@@ -63,7 +63,20 @@ impl GmailConnector {
         self.refresh_inbox_with_api(db, &api).await
     }
 
+    ///
+    /// A full listing stores history (the first backfill, the hourly
+    /// reconciliation, the catch-up after sleep or an expired cursor), so
+    /// `new_message` hooks are suppressed for it: only mail delivered through
+    /// the history feed is "just arrived" (CORE-04).
     pub(crate) async fn refresh_inbox_with_api(
+        &self,
+        db: &Database,
+        api: &GmailApiClient,
+    ) -> anyhow::Result<()> {
+        void_core::hooks::without_hooks(self.refresh_inbox_listing(db, api)).await
+    }
+
+    async fn refresh_inbox_listing(
         &self,
         db: &Database,
         api: &GmailApiClient,
@@ -435,6 +448,15 @@ impl GmailConnector {
         let attachments = msg.file_attachments();
         let mut metadata = serde_json::Map::new();
         metadata.insert("subject".into(), serde_json::json!(subject));
+        // Mail the account sent itself (a reply in an inbox thread, a note
+        // to self): the core hook guard skips messages flagged this way.
+        let is_sent = msg
+            .label_ids
+            .as_ref()
+            .is_some_and(|labels| labels.iter().any(|l| l == "SENT"));
+        if is_sent {
+            metadata.insert("is_from_me".into(), serde_json::json!(true));
+        }
         // Recipients, so reads served from the store keep To/Cc (#119). `to` is
         // always written (empty when absent): its presence marks a row synced
         // with recipients, see `store::stored_has_recipients`.
