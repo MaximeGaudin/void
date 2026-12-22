@@ -492,7 +492,7 @@ fn schema_snapshot_matches_expected() {
         "idx_messages_archived_ts",
         "idx_messages_connection_ts",
         "idx_messages_connector_ext",
-        "idx_messages_context_id",
+        "idx_messages_context_ts",
         "idx_messages_conv_ts",
         "idx_messages_is_saved",
         "idx_snoozes_due",

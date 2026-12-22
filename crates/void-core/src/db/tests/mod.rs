@@ -2,6 +2,7 @@ use super::*;
 
 mod archive;
 mod contacts;
+mod context;
 mod crud;
 mod dedup;
 mod fixtures;

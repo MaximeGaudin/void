@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Database** — schema migrations run in one transaction. A crash, or the daemon and a command starting together on an old database, could leave a migration half-applied and the database unopenable (`duplicate column name`) until repaired by hand. Opening a database written by a newer version of void now fails with a clear message instead of writing to a schema it does not know.
 - **Messages** — a message or conversation id given to `void reply`, `archive`, `snooze`, `messages` and the other commands that take one now resolves to the exact id first. Before, `tg-100` could pick `perso-tg-100` of another account, and `%` or `_` in an id acted as wildcards. A short id (`100`) still works when it matches one message; when it matches several, the command fails with an "ambiguous" error listing two candidates instead of picking one at random.
 - **Retention** — the `retention_days` prune also deletes hook logs older than the cutoff and snoozes left without messages. Hook logs keep the triggering message and the agent's full output, so they kept message content past retention and grew without bound.
+- **Inbox** — the `context` attached to an inbox, search or message row holds the 50 most recent messages of its thread, oldest first. It held the 50 oldest, so in a long Slack or Gmail thread or a Telegram chat it missed the message being shown and everything recent.
 
 ## [0.16.0] - 2026-11-15
 

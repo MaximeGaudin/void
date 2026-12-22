@@ -382,7 +382,7 @@ fn migrate_v15(conn: &Connection) -> Result<(), DbError> {
 }
 
 fn migrate_v16(conn: &Connection) -> Result<(), DbError> {
-    debug!("running migration v16: index messages by conversation, inbox and connection");
+    debug!("running migration v16: index messages by conversation, inbox, connection and context");
     conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_messages_conv_ts
@@ -391,6 +391,9 @@ fn migrate_v16(conn: &Connection) -> Result<(), DbError> {
             ON messages(is_archived, timestamp DESC);
         CREATE INDEX IF NOT EXISTS idx_messages_connection_ts
             ON messages(connection_id, connector, timestamp);
+        DROP INDEX IF EXISTS idx_messages_context_id;
+        CREATE INDEX IF NOT EXISTS idx_messages_context_ts
+            ON messages(context_id, timestamp);
 
         INSERT INTO schema_version (version) VALUES (16);
     ",

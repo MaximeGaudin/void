@@ -7,6 +7,15 @@ use super::super::row;
 use crate::error::DbError;
 use crate::models::Message;
 
+/// Most messages attached as `context` to one inbox row.
+pub const CONTEXT_LIMIT: i64 = 50;
+
+const COLUMNS: &str = "id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved";
+
+/// Attach to each message the newest [`CONTEXT_LIMIT`] messages of its context
+/// group (oldest first), when the group has more than one message.
+///
+/// All groups are fetched with one statement.
 pub fn enrich_with_context(conn: &Connection, messages: &mut [Message]) -> Result<(), DbError> {
     let context_ids: HashSet<&str> = messages
         .iter()
@@ -17,17 +26,26 @@ pub fn enrich_with_context(conn: &Connection, messages: &mut [Message]) -> Resul
         return Ok(());
     }
 
+    let ids_json = serde_json::to_string(&context_ids.iter().collect::<Vec<_>>())
+        .map_err(|e| DbError::Other(e.to_string()))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM (
+             SELECT {COLUMNS}, ROW_NUMBER() OVER (
+                 PARTITION BY context_id ORDER BY timestamp DESC, id DESC
+             ) AS rn
+             FROM messages
+             WHERE context_id IN (SELECT value FROM json_each(?1))
+         )
+         WHERE rn <= ?2
+         ORDER BY context_id, timestamp ASC, id ASC"
+    ))?;
     let mut context_map: HashMap<String, Vec<Message>> = HashMap::new();
-
-    let mut stmt = conn.prepare(
-        "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
-         FROM messages WHERE context_id = ?1 ORDER BY timestamp ASC LIMIT 50",
-    )?;
-
-    for ctx_id in &context_ids {
-        let rows = stmt.query_map(params![ctx_id], row::row_to_message)?;
-        let ctx_messages: Vec<Message> = rows.collect::<Result<_, _>>()?;
-        context_map.insert(ctx_id.to_string(), ctx_messages);
+    let rows = stmt.query_map(params![ids_json, CONTEXT_LIMIT], row::row_to_message)?;
+    for row in rows {
+        let msg = row?;
+        if let Some(ctx) = msg.context_id.clone() {
+            context_map.entry(ctx).or_default().push(msg);
+        }
     }
 
     for msg in messages.iter_mut() {
