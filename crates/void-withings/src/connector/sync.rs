@@ -306,7 +306,9 @@ async fn sync_activity(
     now: i64,
     progress: &mut Option<BackfillProgress>,
 ) -> anyhow::Result<SyncStats> {
-    let activities = client.activities(&to_ymd(start), &to_ymd(now)).await?;
+    let activities = client
+        .activities(&to_ymd(start), &window_end_ymd(now))
+        .await?;
     let conv_id = conversation_id(connection_id, Stream::Activity);
     let mut stats = SyncStats::default();
 
@@ -337,7 +339,9 @@ async fn sync_sleep(
     now: i64,
     progress: &mut Option<BackfillProgress>,
 ) -> anyhow::Result<SyncStats> {
-    let series = client.sleep_summaries(&to_ymd(start), &to_ymd(now)).await?;
+    let series = client
+        .sleep_summaries(&to_ymd(start), &window_end_ymd(now))
+        .await?;
     let conv_id = conversation_id(connection_id, Stream::Sleep);
     let mut stats = SyncStats::default();
 
@@ -364,7 +368,9 @@ async fn sync_workouts(
     now: i64,
     progress: &mut Option<BackfillProgress>,
 ) -> anyhow::Result<SyncStats> {
-    let workouts = client.workouts(&to_ymd(start), &to_ymd(now)).await?;
+    let workouts = client
+        .workouts(&to_ymd(start), &window_end_ymd(now))
+        .await?;
     let conv_id = conversation_id(connection_id, Stream::Workouts);
     let mut stats = SyncStats::default();
 
@@ -916,10 +922,24 @@ fn day_start_timestamp(date: &str) -> i64 {
         .unwrap_or_else(|| chrono::Utc::now().timestamp())
 }
 
+/// A moment as local wall-clock time with its UTC offset
+/// (`2026-09-10 08:13 +02:00`). It was UTC without saying so: an 08:13
+/// weigh-in in Paris read `06:13`, to the user and to hook agents.
 fn format_timestamp(timestamp: i64) -> String {
     chrono::DateTime::from_timestamp(timestamp, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M %:z")
+                .to_string()
+        })
         .unwrap_or_else(|| timestamp.to_string())
+}
+
+/// Last day (`YYYY-MM-DD`, inclusive) of a day-based window ending `now`:
+/// tomorrow in UTC, so the user's local "today" is always included even
+/// east of UTC, where it starts before the UTC date changes.
+fn window_end_ymd(now: i64) -> String {
+    to_ymd(now + 86_400)
 }
 
 /// Two decimals at most, and no trailing zeros: `78.4`, not `78.40`.
@@ -1162,6 +1182,25 @@ mod tests {
             deviceid: Some("dev".into()),
             measures,
         }
+    }
+
+    #[test]
+    fn times_are_local_with_their_offset() {
+        let ts = 1_757_900_000;
+        let local = chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        let shown = format_timestamp(ts);
+        assert_eq!(shown, local.format("%Y-%m-%d %H:%M %:z").to_string());
+        assert!(shown.ends_with(&local.format("%:z").to_string()));
+    }
+
+    #[test]
+    fn day_windows_end_tomorrow_utc() {
+        // 2026-09-10 23:30 UTC is already the 11th in UTC+2.
+        let now = 1_789_083_000;
+        assert_eq!(to_ymd(now), "2026-09-10");
+        assert_eq!(window_end_ymd(now), "2026-09-11");
     }
 
     #[test]
