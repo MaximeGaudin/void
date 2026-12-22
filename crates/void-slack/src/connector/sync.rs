@@ -13,6 +13,28 @@ use crate::connector::mapping::{
 };
 use crate::connector::SlackConnector;
 
+/// `sync_state` key holding the newest fully ingested `ts` of a conversation.
+pub(crate) fn history_cursor_key(channel_id: &str) -> String {
+    format!("hist:{channel_id}")
+}
+
+/// Start of the 7-day backfill window, in Unix seconds.
+fn backfill_window_start() -> i64 {
+    chrono::Utc::now()
+        .checked_sub_signed(chrono::Duration::days(7))
+        .unwrap_or_else(chrono::Utc::now)
+        .timestamp()
+}
+
+/// Order Slack `ts` strings (`"<secs>.<micros>"`) numerically without
+/// parsing them as floats.
+pub(crate) fn ts_sort_key(ts: &str) -> (i64, i64) {
+    let mut parts = ts.splitn(2, '.');
+    let secs = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let frac = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (secs, frac)
+}
+
 impl SlackConnector {
     pub(crate) async fn prefetch_users(&self) -> anyhow::Result<HashMap<String, CachedUser>> {
         info!(connection_id = %self.connection_id, "prefetching Slack users");
@@ -64,24 +86,32 @@ impl SlackConnector {
         Ok(all)
     }
 
-    pub(crate) async fn backfill(&self, db: &Database) -> anyhow::Result<()> {
-        let oldest_ts = chrono::Utc::now()
-            .checked_sub_signed(chrono::Duration::days(7))
-            .unwrap_or_else(chrono::Utc::now)
-            .timestamp()
-            .to_string();
+    /// First sync: fetch the last 7 days of every conversation.
+    ///
+    /// Returns the number of conversations whose history could not be fetched
+    /// completely; the caller only records `backfill_done` when it is zero.
+    pub(crate) async fn backfill(&self, db: &Database) -> anyhow::Result<usize> {
+        let oldest_ts = backfill_window_start().to_string();
 
         info!(connection_id = %self.connection_id, since = %oldest_ts, "starting Slack backfill (last 7 days)");
         self.fetch_history(db, &oldest_ts, "backfill").await
     }
 
-    pub(crate) async fn catch_up(&self, db: &Database) -> anyhow::Result<()> {
+    /// Fetch what was missed since the last sync.
+    ///
+    /// Each conversation resumes from its own cursor (`hist:<channel_id>` in
+    /// `sync_state`), so a conversation that failed or was interrupted keeps
+    /// its gap until a later run fetches it. Conversations without a cursor
+    /// (first catch-up after an upgrade, or a conversation whose backfill
+    /// failed) start from the older of the newest stored message and the
+    /// 7-day backfill window.
+    pub(crate) async fn catch_up(&self, db: &Database) -> anyhow::Result<usize> {
         let latest = db.latest_message_timestamp(&self.connection_id, "slack")?;
         let oldest_ts = match latest {
-            Some(ts) => ts.to_string(),
+            Some(ts) => ts.min(backfill_window_start()).to_string(),
             None => {
                 info!(connection_id = %self.connection_id, "no previous messages found, skipping catch-up");
-                return Ok(());
+                return Ok(0);
             }
         };
 
@@ -89,19 +119,22 @@ impl SlackConnector {
         self.fetch_history(db, &oldest_ts, "catch-up").await
     }
 
+    /// Fetch history for every conversation, each from its own cursor (or
+    /// `default_oldest` when it has none). Returns the number of
+    /// conversations that failed; their cursor is left untouched.
     async fn fetch_history(
         &self,
         db: &Database,
-        oldest_ts: &str,
+        default_oldest: &str,
         label: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
         let user_cache = self.prefetch_users().await?;
 
         self.backfill_avatars(db, &user_cache).await;
 
         let conversations = self.list_all_conversations().await?;
 
-        let oldest_secs: u64 = oldest_ts.parse().unwrap_or(0);
+        let oldest_secs: u64 = default_oldest.parse().unwrap_or(0);
 
         let active: Vec<_> = conversations
             .iter()
@@ -114,7 +147,7 @@ impl SlackConnector {
             label,
             active.len(),
             conversations.len(),
-            oldest_ts
+            default_oldest
         );
 
         let mut progress = void_core::progress::BackfillProgress::new(
@@ -124,44 +157,55 @@ impl SlackConnector {
         .with_secondary("messages");
         progress.set_items_total(active.len() as u64);
 
+        let mut failed = 0usize;
         for conv in &active {
             let conversation = map_conversation(conv, &self.connection_id, &user_cache);
             db.upsert_conversation(&conversation)?;
             progress.inc(1);
 
+            let cursor_key = history_cursor_key(&conv.id);
+            let stored_cursor = db.get_sync_state(&self.connection_id, &cursor_key)?;
+            let oldest = stored_cursor.clone().unwrap_or_else(|| default_oldest.to_string());
+
+            let mut complete = true;
             let mut all_messages = Vec::new();
             let mut cursor: Option<String> = None;
-            let max_pages = 10;
-            let mut page = 0;
 
             loop {
                 match self
                     .api
-                    .conversations_history(&conv.id, 200, Some(oldest_ts), cursor.as_deref())
+                    .conversations_history(&conv.id, 200, Some(&oldest), cursor.as_deref())
                     .await
                 {
                     Ok(history) => {
                         all_messages.extend(history.messages);
-                        page += 1;
 
                         cursor = history
                             .response_metadata
                             .and_then(|m| m.next_cursor)
                             .filter(|c| !c.is_empty());
 
-                        if cursor.is_none()
-                            || !history.has_more.unwrap_or(false)
-                            || page >= max_pages
-                        {
+                        if cursor.is_none() || !history.has_more.unwrap_or(false) {
                             break;
                         }
                     }
                     Err(e) => {
                         warn!(channel_id = %conv.id, "{label}: failed to fetch history: {e}");
+                        complete = false;
                         break;
                     }
                 }
             }
+
+            // Newest top-level message of this conversation: the next run
+            // resumes from it. Computed before replies are appended, because
+            // replies of an old thread can be newer than the channel's last
+            // top-level message.
+            let newest_ts = all_messages
+                .iter()
+                .map(|m| m.ts.as_str())
+                .max_by_key(|ts| ts_sort_key(ts))
+                .map(str::to_string);
 
             if !all_messages.is_empty() {
                 // For every thread parent with replies, pull the replies too.
@@ -175,8 +219,6 @@ impl SlackConnector {
                     .collect();
                 for thread_ts in &thread_parents {
                     let mut reply_cursor: Option<String> = None;
-                    let mut reply_page = 0;
-                    let reply_max_pages = 10;
                     loop {
                         match self
                             .api
@@ -194,20 +236,17 @@ impl SlackConnector {
                                 {
                                     all_messages.push(msg);
                                 }
-                                reply_page += 1;
                                 reply_cursor = resp
                                     .response_metadata
                                     .and_then(|m| m.next_cursor)
                                     .filter(|c| !c.is_empty());
-                                if reply_cursor.is_none()
-                                    || !resp.has_more.unwrap_or(false)
-                                    || reply_page >= reply_max_pages
-                                {
+                                if reply_cursor.is_none() || !resp.has_more.unwrap_or(false) {
                                     break;
                                 }
                             }
                             Err(e) => {
                                 warn!(channel_id = %conv.id, thread_ts, "{label}: failed to fetch replies: {e}");
+                                complete = false;
                                 break;
                             }
                         }
@@ -239,6 +278,22 @@ impl SlackConnector {
                     db.upsert_conversation(&conv_update)?;
                 }
             }
+
+            if !complete {
+                // Keep the old cursor: the next run fetches this gap again.
+                failed += 1;
+                continue;
+            }
+            let next_cursor = match (newest_ts, stored_cursor) {
+                (Some(newest), _) => Some(newest),
+                // Nothing new: pin the cursor at the start of the window we
+                // just covered, so later runs never start after it.
+                (None, None) => Some(oldest.clone()),
+                (None, Some(_)) => None,
+            };
+            if let Some(next) = next_cursor {
+                db.set_sync_state(&self.connection_id, &cursor_key, &next)?;
+            }
         }
 
         progress.finish();
@@ -246,12 +301,19 @@ impl SlackConnector {
             connection_id = %self.connection_id,
             conversations = progress.items,
             messages = progress.secondary,
+            failed,
             "{label} complete"
         );
+        if failed > 0 {
+            void_core::status!(
+                "[slack:{}] {label}: {failed} conversation(s) failed, will retry on the next sync",
+                self.connection_id
+            );
+        }
 
         self.download_pending_files(db).await;
 
-        Ok(())
+        Ok(failed)
     }
 
     pub(crate) async fn sync_saved(&self, db: &Database) -> anyhow::Result<()> {

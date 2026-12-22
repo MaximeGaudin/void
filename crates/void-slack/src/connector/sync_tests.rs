@@ -1,0 +1,236 @@
+//! Tests for history sync: per-conversation cursors, pagination, failures.
+
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use void_core::db::Database;
+use void_core::models::{Conversation, ConversationKind, Message};
+
+use super::sync::history_cursor_key;
+use super::SlackConnector;
+
+pub(crate) fn test_connector(server_uri: &str) -> SlackConnector {
+    SlackConnector::new(
+        "test-slack",
+        "test-token",
+        "xapp-test",
+        None,
+        None,
+        &std::env::temp_dir(),
+        None,
+    )
+    .unwrap()
+    .with_api_base_url(server_uri)
+}
+
+pub(crate) fn channel_json(id: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "name": name,
+        "is_channel": true,
+        "is_group": false,
+        "is_im": false,
+        "is_mpim": false,
+        "is_private": false
+    })
+}
+
+pub(crate) async fn mount_users_and_channels(server: &MockServer, channels: Vec<serde_json::Value>) {
+    Mock::given(method("GET"))
+        .and(path("/users.list"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "members": []})),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "channels": channels})),
+        )
+        .mount(server)
+        .await;
+}
+
+fn history(messages: Vec<(&str, &str)>) -> serde_json::Value {
+    let msgs: Vec<serde_json::Value> = messages
+        .into_iter()
+        .map(|(ts, text)| serde_json::json!({"ts": ts, "user": "U1", "text": text}))
+        .collect();
+    serde_json::json!({"ok": true, "messages": msgs})
+}
+
+/// Seed one stored message so `catch_up` has a watermark.
+pub(crate) fn seed_message(db: &Database, channel: &str, ts: &str) {
+    db.upsert_conversation(&Conversation {
+        id: format!("test-slack-{channel}"),
+        connection_id: "test-slack".into(),
+        connector: "slack".into(),
+        external_id: channel.into(),
+        name: Some(channel.into()),
+        kind: ConversationKind::Channel,
+        last_message_at: None,
+        unread_count: 0,
+        is_muted: false,
+        metadata: None,
+    })
+    .unwrap();
+    db.upsert_message(&Message {
+        id: format!("test-slack-{ts}"),
+        conversation_id: format!("test-slack-{channel}"),
+        connection_id: "test-slack".into(),
+        connector: "slack".into(),
+        external_id: ts.into(),
+        sender: "U1".into(),
+        sender_name: None,
+        sender_avatar_url: None,
+        body: Some("seed".into()),
+        timestamp: super::parse_ts(ts).unwrap(),
+        synced_at: None,
+        is_archived: false,
+        is_saved: false,
+        reply_to_id: None,
+        media_type: None,
+        metadata: None,
+        context_id: None,
+        context: None,
+    })
+    .unwrap();
+}
+
+/// SLK-01: a conversation that fails during catch-up keeps its own cursor,
+/// so the next catch-up asks for its gap again instead of starting after the
+/// newest message of another conversation.
+#[tokio::test]
+async fn failed_conversation_keeps_its_gap_for_next_catch_up() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(
+        &server,
+        vec![channel_json("C1", "one"), channel_json("C2", "two")],
+    )
+    .await;
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), "1741700000.000100")
+        .unwrap();
+    db.set_sync_state("test-slack", &history_cursor_key("C2"), "1741700000.000100")
+        .unwrap();
+
+    // Run 1: C1 fails (non-retryable error), C2 returns a newer message.
+    let c1_fail = Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "not_in_channel"})),
+        )
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(history(vec![("1741709999.000100", "c2")])),
+        )
+        .mount(&server)
+        .await;
+
+    let connector = test_connector(&server.uri());
+    let failed = connector.catch_up(&db).await.unwrap();
+    assert_eq!(failed, 1);
+    assert_eq!(
+        db.get_sync_state("test-slack", &history_cursor_key("C1"))
+            .unwrap()
+            .as_deref(),
+        Some("1741700000.000100"),
+        "the failed conversation's cursor must not move"
+    );
+    assert_eq!(
+        db.get_sync_state("test-slack", &history_cursor_key("C2"))
+            .unwrap()
+            .as_deref(),
+        Some("1741709999.000100")
+    );
+    drop(c1_fail);
+
+    // Run 2: C1 is healthy again and is asked from its own cursor.
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C1"))
+        .and(query_param("oldest", "1741700000.000100"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(history(vec![("1741705000.000100", "gap")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let failed = connector.catch_up(&db).await.unwrap();
+    assert_eq!(failed, 0);
+    let gap = db.get_message("test-slack-1741705000.000100").unwrap();
+    assert_eq!(gap.unwrap().body.as_deref(), Some("gap"));
+}
+
+/// SLK-01: history is paginated to the end; there is no 10-page cap that
+/// silently drops the oldest part of a large gap.
+#[tokio::test]
+async fn history_pagination_has_no_page_cap() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+
+    const PAGES: usize = 12;
+    for page in 0..PAGES {
+        let ts = format!("17417{:05}.000100", page);
+        let mut body = history(vec![(ts.as_str(), "m")]);
+        if page + 1 < PAGES {
+            body["has_more"] = serde_json::json!(true);
+            body["response_metadata"] = serde_json::json!({"next_cursor": format!("p{}", page + 1)});
+        }
+        let mock = Mock::given(method("GET"))
+            .and(path("/conversations.history"))
+            .and(query_param("channel", "C1"));
+        let mock = if page == 0 {
+            mock.and(query_param_is_missing("cursor"))
+        } else {
+            mock.and(query_param("cursor", format!("p{page}")))
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let db = Database::open_in_memory().unwrap();
+    let failed = test_connector(&server.uri()).backfill(&db).await.unwrap();
+    assert_eq!(failed, 0);
+    for page in 0..PAGES {
+        let id = format!("test-slack-17417{:05}.000100", page);
+        assert!(db.get_message(&id).unwrap().is_some(), "page {page} missing");
+    }
+}
+
+/// SLK-01: a backfill with a failed conversation is reported as incomplete,
+/// so `backfill_done` is not recorded.
+#[tokio::test]
+async fn backfill_with_failed_conversation_is_not_done() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "not_in_channel"})),
+        )
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    let failed = test_connector(&server.uri()).backfill(&db).await.unwrap();
+    assert_eq!(failed, 1);
+    assert!(db
+        .get_sync_state("test-slack", &history_cursor_key("C1"))
+        .unwrap()
+        .is_none());
+}

@@ -21,7 +21,7 @@ const DEFAULT_BASE_URL: &str = "https://slack.com/api";
 /// Low-level Slack Web API client using user token.
 pub struct SlackApiClient {
     http: reqwest::Client,
-    user_token: String,
+    pub(crate) user_token: String,
     base_url: String,
 }
 

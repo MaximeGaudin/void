@@ -60,9 +60,16 @@ impl Connector for SlackConnector {
         let backfill_task = async {
             if needs_backfill {
                 match self.backfill(&db).await {
-                    Ok(()) => {
+                    Ok(0) => {
                         db.set_sync_state(&self.connection_id, "backfill_done", "1")
                             .ok();
+                    }
+                    Ok(failed) => {
+                        warn!(
+                            connection_id = %self.connection_id,
+                            failed,
+                            "Slack backfill incomplete, will retry on next start"
+                        )
                     }
                     Err(e) => {
                         warn!(connection_id = %self.connection_id, error = %e, "Slack backfill failed")

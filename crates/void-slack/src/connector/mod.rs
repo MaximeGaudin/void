@@ -18,6 +18,8 @@ mod socket_mode;
 mod sync;
 
 #[cfg(test)]
+mod sync_tests;
+#[cfg(test)]
 mod tests;
 
 #[allow(unused_imports)] // used by tests
@@ -77,6 +79,13 @@ impl SlackConnector {
             config_path: config_path.map(Path::to_path_buf),
             store_path: store_path.to_path_buf(),
         })
+    }
+
+    /// Point the Web API client at a mock server.
+    #[cfg(test)]
+    pub(crate) fn with_api_base_url(mut self, base_url: &str) -> Self {
+        self.api = SlackApiClient::with_base_url(&self.api.user_token, base_url).unwrap();
+        self
     }
 
     pub(crate) async fn run_event_subscription_check(&self) -> anyhow::Result<()> {
