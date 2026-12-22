@@ -301,15 +301,55 @@ impl SlackConnector {
         }
 
         let subtype = event.get("subtype").and_then(|v| v.as_str());
-        if !is_ingestable_subtype(subtype) {
-            debug!(subtype = ?subtype, "ignoring message subtype");
-            return;
-        }
-
         let Some(channel_id) = event.get("channel").and_then(|v| v.as_str()) else {
             return;
         };
-        self.store_live_message(event, channel_id, db).await;
+        match subtype {
+            // An edit: the new version is in `event.message` (same `ts`).
+            // Upserting it updates body and metadata; the row is not new,
+            // so no hook fires again.
+            Some("message_changed") => {
+                if let Some(inner) = event.get("message") {
+                    let inner_subtype = inner.get("subtype").and_then(|v| v.as_str());
+                    if is_ingestable_subtype(inner_subtype) {
+                        self.store_live_message(inner, channel_id, db).await;
+                    }
+                }
+            }
+            Some("message_deleted") => {
+                if let Some(ts) = event.get("deleted_ts").and_then(|v| v.as_str()) {
+                    self.delete_live_message(db, channel_id, ts);
+                }
+            }
+            st if is_ingestable_subtype(st) => {
+                self.store_live_message(event, channel_id, db).await;
+            }
+            st => debug!(subtype = ?st, "ignoring message subtype"),
+        }
+    }
+
+    /// Remove a message deleted in Slack (only if it belongs to `channel_id`).
+    fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str) {
+        let conv_id = format!("{}-{}", self.connection_id, channel_id);
+        match db.find_message_by_external_id(&self.connection_id, ts) {
+            Ok(Some(msg)) if msg.conversation_id == conv_id => {
+                match db.delete_message_by_external_id(&self.connection_id, ts) {
+                    Ok(_) => void_core::status!(
+                        "[slack:{}] message {} deleted in {}",
+                        self.connection_id,
+                        ts,
+                        channel_id
+                    ),
+                    Err(e) => {
+                        warn!(connection_id = %self.connection_id, ts, error = %e, "failed to delete Slack message")
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(connection_id = %self.connection_id, ts, error = %e, "failed to look up deleted Slack message")
+            }
+        }
     }
 
     /// Map a live `message` event through the same code as history, so a

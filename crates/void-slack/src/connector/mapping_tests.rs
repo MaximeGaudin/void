@@ -137,3 +137,48 @@ async fn live_messages_join_the_previous_group() {
     assert_eq!(ctx("1741700000.000100"), ctx("1741700600.000100"));
     assert_ne!(ctx("1741700600.000100"), ctx("1741709000.000100"));
 }
+
+/// SLK-05: an edit updates the stored text (and is not a new message); a
+/// deletion removes the row.
+#[tokio::test]
+async fn edits_and_deletions_are_applied() {
+    let connector = test_connector("http://127.0.0.1:9");
+    let db = Database::open_in_memory().unwrap();
+    let conv = private_channel();
+    db.upsert_conversation(&map_conversation(&conv, "test-slack", &Default::default()))
+        .unwrap();
+    let id = "test-slack-1741700000.000100";
+    let original = serde_json::json!({"event": {"type": "message", "channel": "G1",
+        "ts": "1741700000.000100", "user": "", "text": "deploy at 5pm"}});
+    connector.handle_socket_event(&original, &db).await;
+    assert_eq!(
+        db.get_message(id).unwrap().unwrap().body.as_deref(),
+        Some("deploy at 5pm")
+    );
+
+    let edit = serde_json::json!({"event": {"type": "message", "subtype": "message_changed",
+        "channel": "G1", "ts": "1741700100.000200",
+        "message": {"type": "message", "ts": "1741700000.000100", "user": "", "text": "deploy cancelled"},
+        "previous_message": {"ts": "1741700000.000100", "text": "deploy at 5pm"}}});
+    connector.handle_socket_event(&edit, &db).await;
+    let edited = db.get_message(id).unwrap().unwrap();
+    assert_eq!(edited.body.as_deref(), Some("deploy cancelled"));
+    // The edit event's own ts is not stored as a message.
+    assert!(db
+        .get_message("test-slack-1741700100.000200")
+        .unwrap()
+        .is_none());
+    // Re-upserting the same row is not "new" (no second hook).
+    assert!(!db.upsert_message(&edited).unwrap());
+
+    // A deletion in another channel with the same ts is ignored.
+    let other = serde_json::json!({"event": {"type": "message", "subtype": "message_deleted",
+        "channel": "C999", "deleted_ts": "1741700000.000100", "ts": "1741700200.000300"}});
+    connector.handle_socket_event(&other, &db).await;
+    assert!(db.get_message(id).unwrap().is_some());
+
+    let delete = serde_json::json!({"event": {"type": "message", "subtype": "message_deleted",
+        "channel": "G1", "deleted_ts": "1741700000.000100", "ts": "1741700200.000300"}});
+    connector.handle_socket_event(&delete, &db).await;
+    assert!(db.get_message(id).unwrap().is_none());
+}
