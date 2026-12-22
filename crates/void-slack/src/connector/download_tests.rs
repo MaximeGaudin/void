@@ -30,6 +30,7 @@ fn file_event(ts: &str, size: u64) -> serde_json::Value {
     serde_json::json!({"event": {
         "type": "message", "subtype": "file_share", "channel": "C1", "ts": ts, "user": "", "text": "",
         "files": [{"id": "F1", "name": "big.bin", "mimetype": "application/octet-stream", "size": size,
+                   "url_private": "https://files.slack.com/files-pri/T-F1/big.bin",
                    "url_private_download": "https://files.slack.com/files-pri/T-F1/big.bin"}]
     }})
 }
