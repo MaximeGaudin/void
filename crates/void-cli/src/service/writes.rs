@@ -95,6 +95,16 @@ impl OutboundResult {
             scheduled_at: Some(at),
         }
     }
+
+    /// The JSON envelope of a send or reply, shared by the MCP tools and the
+    /// CLI: `{"data": {"message_id": …[, "scheduled_at": …]}, "error": null}`.
+    pub fn envelope(&self) -> Value {
+        let mut data = json!({ "message_id": self.id });
+        if let Some(at) = self.scheduled_at {
+            data["scheduled_at"] = json!(at);
+        }
+        json!({ "data": data, "error": null })
+    }
 }
 
 pub fn format_scheduled_at(post_at: i64) -> String {
@@ -1556,6 +1566,18 @@ type = "slack"
         ))
         .unwrap_err();
         assert!(err.to_string().contains("recipient"));
+    }
+
+    #[test]
+    fn outbound_envelope_shape() {
+        assert_eq!(
+            OutboundResult::immediate("m1".into()).envelope(),
+            json!({ "data": { "message_id": "m1" }, "error": null })
+        );
+        assert_eq!(
+            OutboundResult::scheduled("Q1".into(), 1_900_000_000).envelope(),
+            json!({ "data": { "message_id": "Q1", "scheduled_at": 1_900_000_000 }, "error": null })
+        );
     }
 
     #[test]

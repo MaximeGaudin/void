@@ -645,13 +645,7 @@ impl VoidMcpServer {
         )
         .await
         {
-            Ok(result) => {
-                let mut payload = serde_json::json!({ "message_id": result.id });
-                if let Some(at) = result.scheduled_at {
-                    payload["scheduled_at"] = serde_json::json!(at);
-                }
-                Ok(tool_ok(payload))
-            }
+            Ok(result) => Ok(json_result(result.envelope())),
             Err(e) => Ok(tool_err(e)),
         }
     }
@@ -697,13 +691,7 @@ impl VoidMcpServer {
         )
         .await
         {
-            Ok(result) => {
-                let mut payload = serde_json::json!({ "message_id": result.id });
-                if let Some(at) = result.scheduled_at {
-                    payload["scheduled_at"] = serde_json::json!(at);
-                }
-                Ok(tool_ok(payload))
-            }
+            Ok(result) => Ok(json_result(result.envelope())),
             Err(e) => Ok(tool_err(e)),
         }
     }
