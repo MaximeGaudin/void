@@ -121,6 +121,8 @@ struct RunToolParams {
     args: Vec<String>,
     #[serde(default)]
     no_context: bool,
+    /// Kill the command after this many seconds (default 120, at most 600)
+    timeout_secs: Option<u64>,
 }
 
 fn require_local_store_for_writes() -> Option<CallToolResult> {
@@ -548,7 +550,7 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Run any void CLI subcommand with full parity (e.g. args=[\"slack\",\"saved\"], [\"gmail\",\"search\",\"from:alice\"], [\"hook\",\"list\"]). Blocks interactive setup, sync --daemon, and hook subcommands other than list/show/log.",
+        description = "Run any void CLI subcommand with full parity (e.g. args=[\"slack\",\"saved\"], [\"gmail\",\"search\",\"from:alice\"], [\"hook\",\"list\"]). Blocks setup, mcp, update, remote update, every sync form except --status, and hook subcommands other than list/show/log. The command is killed after timeout_secs (default 120).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -571,7 +573,14 @@ impl VoidMcpServer {
             store: store.as_deref(),
             config: Some(config.as_path()),
             no_context: p.no_context,
-        }) {
+            timeout: p
+                .timeout_secs
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(exec::DEFAULT_RUN_TIMEOUT)
+                .min(exec::MAX_RUN_TIMEOUT),
+        })
+        .await
+        {
             Ok(result) => Ok(exec_to_tool_result(result)),
             Err(e) => Ok(tool_err(e)),
         }

@@ -1,5 +1,7 @@
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
+
+use tokio::process::Command;
 
 use serde::Serialize;
 
@@ -15,12 +17,18 @@ pub struct ExecParams<'a> {
     pub store: Option<&'a Path>,
     pub config: Option<&'a Path>,
     pub no_context: bool,
+    /// Wall-clock limit; the child is killed when it is reached.
+    pub timeout: Duration,
 }
+
+/// Default and maximum wall-clock limit of a `run` child.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(120);
+pub const MAX_RUN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Run a void CLI subcommand in a child process (same binary) and capture output.
 ///
 /// This keeps MCP in full parity with the CLI without duplicating every subcommand as a tool.
-pub fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResult> {
+pub async fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResult> {
     validate_run_args(params.args)?;
     // The child checks again before writing; this also covers remote mode,
     // where the client copies the proxied download to `--out` itself.
@@ -44,12 +52,20 @@ pub fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResult> {
     cmd.args(params.args);
     // The child applies the same `[mcp]` send guardrails as the MCP tools.
     cmd.env(crate::service::guard::MCP_ENV_VAR, "1");
+    run_with_timeout(cmd, params.timeout).await
+}
 
-    // Stdio MCP is sequential; wrap in `spawn_blocking` only if a concurrent
-    // transport (e.g. SSE) is added later.
-    let output = cmd
-        .output()
-        .map_err(|e| anyhow::anyhow!("failed to execute void subprocess: {e}"))?;
+/// Run `cmd` without blocking a runtime thread (MCP tool calls run
+/// concurrently) and kill it when `timeout` passes or the call is cancelled.
+async fn run_with_timeout(mut cmd: Command, timeout: Duration) -> anyhow::Result<ExecResult> {
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let output = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(output) => output.map_err(|e| anyhow::anyhow!("failed to execute void subprocess: {e}"))?,
+        Err(_) => anyhow::bail!(
+            "void subprocess killed after {}s without finishing",
+            timeout.as_secs()
+        ),
+    };
 
     Ok(ExecResult {
         exit_code: output.status.code().unwrap_or(-1),
@@ -123,30 +139,86 @@ pub fn validate_run_args(args: &[String]) -> anyhow::Result<()> {
     check_run_command(&command)
 }
 
+/// Which commands an agent may run through MCP. The match is exhaustive on
+/// purpose: a new top-level command does not compile until someone decides
+/// whether agents may run it.
 fn check_run_command(command: &crate::Command) -> anyhow::Result<()> {
     use crate::commands::hook::HookCommand;
+    use crate::commands::remote::RemoteCommand;
     use crate::Command;
 
     match command {
         Command::Mcp(_) => anyhow::bail!("cannot invoke `void mcp` via the run tool"),
         Command::Setup => anyhow::bail!("`void setup` is interactive — run it in a terminal"),
-        Command::Sync(a) if a.to_args().daemon || a.to_args().daemon_inner => {
-            anyhow::bail!("`void sync --daemon` must be started from a terminal")
+        Command::Update(_) => {
+            anyhow::bail!("`void update` replaces the binary — run it in a terminal")
+        }
+        Command::Remote(r) => match r.command {
+            RemoteCommand::Status | RemoteCommand::Refresh => Ok(()),
+            RemoteCommand::Update => anyhow::bail!(
+                "`void remote update` replaces the remote binary — run it in a terminal"
+            ),
+        },
+        // A foreground sync never returns, and --stop / --clear /
+        // --clear-connector / --daemon act on the user's daemon and data.
+        Command::Sync(a) => {
+            // Both spellings: `sync status` and the legacy `--status`.
+            let a = a.to_args();
+            let only_status = a.status
+                && !(a.daemon
+                    || a.daemon_inner
+                    || a.stop
+                    || a.restart
+                    || a.clear
+                    || a.allow_broken
+                    || a.clear_connector.is_some()
+                    || a.connectors.is_some());
+            if only_status {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "only `void sync status` is allowed via the run tool — start, stop or clear \
+                     the sync daemon from a terminal"
+                )
+            }
         }
         // A hook spawns an agent process on future messages: only the
         // read-only subcommands may run through MCP.
-        Command::Hook(h)
-            if !matches!(
-                h.command,
-                HookCommand::List | HookCommand::Show { .. } | HookCommand::Log { .. }
-            ) =>
-        {
-            anyhow::bail!(
+        Command::Hook(h) => match h.command {
+            HookCommand::List | HookCommand::Show { .. } | HookCommand::Log { .. } => Ok(()),
+            _ => anyhow::bail!(
                 "only `void hook list`, `void hook show` and `void hook log` are allowed via the run \
                  tool — hooks must be created, changed, tested or pushed from a terminal"
-            )
-        }
-        _ => Ok(()),
+            ),
+        },
+        Command::Doctor(_)
+        | Command::Inbox(_)
+        | Command::Conversations(_)
+        | Command::Messages(_)
+        | Command::Contacts(_)
+        | Command::Channels(_)
+        | Command::Search(_)
+        | Command::Send(_)
+        | Command::Reply(_)
+        | Command::Forward(_)
+        | Command::Archive(_)
+        | Command::Snooze(_)
+        | Command::Unsnooze(_)
+        | Command::Mute(_)
+        | Command::Unmute(_)
+        // Downloads: `--out` is confined for agents (check_download_target).
+        | Command::Download(_)
+        // Feed settings (keywords, scores): credentials cannot be set here.
+        | Command::Config(_)
+        | Command::Gmail(_)
+        | Command::Hn(_)
+        | Command::Gn(_)
+        | Command::Reddit(_)
+        | Command::Slack(_)
+        | Command::Whatsapp(_)
+        | Command::Telegram(_)
+        | Command::Linkedin(_)
+        | Command::Calendar(_) => Ok(()),
     }
 }
 
@@ -280,6 +352,48 @@ mod tests {
         let a = args(&["gmail", "attachment", "m", "a", "--out", "/x", "--out=/y"]);
         assert_eq!(out_targets(&a), vec!["/x", "/y"]);
         assert!(out_targets(&args(&["inbox"])).is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_daemon_control_and_self_update() {
+        for a in [
+            &["sync"][..],
+            &["sync", "--clear"][..],
+            &["sync", "--stop"][..],
+            &["sync", "--restart"][..],
+            &["sync", "--clear-connector", "gmail"][..],
+            &["sync", "--status", "--stop"][..],
+            &["update"][..],
+            &["update", "-y"][..],
+            &["remote", "update"][..],
+        ] {
+            assert!(validate_run_args(&args(a)).is_err(), "{a:?}");
+        }
+        assert!(validate_run_args(&args(&["remote", "status"])).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_child_is_killed_at_the_timeout() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let started = std::time::Instant::now();
+        let err = run_with_timeout(cmd, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("killed after"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_output_is_captured() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let r = run_with_timeout(cmd, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(r.exit_code, 3);
+        assert_eq!(r.stdout.trim(), "out");
+        assert_eq!(r.stderr.trim(), "err");
     }
 
     #[test]
