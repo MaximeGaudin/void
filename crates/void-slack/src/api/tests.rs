@@ -448,7 +448,7 @@ async fn search_messages_saved_parses_response() {
         .await;
 
     let api = SlackApiClient::with_base_url("xoxp-test", &server.uri()).unwrap();
-    let resp = api.search_messages_saved(None, 20).await.unwrap();
+    let resp = api.search_messages_saved(None, None, 20).await.unwrap();
     assert_eq!(resp.messages.matches.len(), 1);
     assert_eq!(resp.messages.matches[0].ts, "1700000000.000100");
     assert_eq!(resp.messages.matches[0].channel.id, "C1");

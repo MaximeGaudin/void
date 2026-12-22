@@ -334,15 +334,30 @@ impl SlackConnector {
 
         let mut saved_external_ids = HashSet::new();
         let mut cursor: Option<String> = None;
+        let mut page: Option<u32> = None;
         let page_size = 100u32;
         let mut slack_matches = 0usize;
         let mut ingested = 0usize;
+        // Only a complete crawl may mark items as no longer saved.
+        let mut complete = true;
 
         loop {
-            let resp = self
+            let resp = match self
                 .api
-                .search_messages_saved(cursor.as_deref(), page_size)
-                .await?;
+                .search_messages_saved(cursor.as_deref(), page, page_size)
+                .await
+            {
+                Ok(r) => r,
+                // Nothing read yet: report the error as before.
+                Err(e) if slack_matches == 0 && cursor.is_none() && page.is_none() => {
+                    return Err(e.into())
+                }
+                Err(e) => {
+                    warn!(connection_id = %self.connection_id, error = %e, "saved items page failed, keeping existing saved flags");
+                    complete = false;
+                    break;
+                }
+            };
 
             for m in &resp.messages.matches {
                 slack_matches += 1;
@@ -359,6 +374,7 @@ impl SlackConnector {
                             saved_external_ids.insert(m.ts.clone());
                         }
                         Ok(false) => {
+                            complete = false;
                             warn!(
                                 connection_id = %self.connection_id,
                                 channel_id = %m.channel.id,
@@ -367,6 +383,7 @@ impl SlackConnector {
                             );
                         }
                         Err(e) => {
+                            complete = false;
                             warn!(
                                 connection_id = %self.connection_id,
                                 channel_id = %m.channel.id,
@@ -377,6 +394,7 @@ impl SlackConnector {
                         }
                     },
                     Err(e) => {
+                        complete = false;
                         warn!(
                             connection_id = %self.connection_id,
                             ts = %m.ts,
@@ -387,7 +405,7 @@ impl SlackConnector {
                 }
             }
 
-            let next = resp
+            let next_cursor = resp
                 .response_metadata
                 .as_ref()
                 .and_then(|m| m.next_cursor.as_ref())
@@ -399,11 +417,34 @@ impl SlackConnector {
                 })
                 .filter(|c| !c.is_empty())
                 .cloned();
+            let next_page = resp.messages.paging.as_ref().and_then(|p| {
+                let current = p.page.unwrap_or(1);
+                (current < p.pages.unwrap_or(1)).then_some(current + 1)
+            });
 
-            if next.is_none() {
+            if let Some(next) = next_cursor {
+                if cursor.as_deref() == Some(next.as_str()) {
+                    break;
+                }
+                cursor = Some(next);
+                page = None;
+            } else if let Some(next) = next_page {
+                if page.is_some_and(|p| p >= next) {
+                    break;
+                }
+                page = Some(next);
+                cursor = None;
+            } else {
                 break;
             }
-            cursor = next;
+        }
+
+        if !complete {
+            // Keep every currently saved message saved: an item missing from
+            // an incomplete crawl may still be saved in Slack.
+            let (already, _) =
+                db.list_saved_messages(Some(&self.connection_id), Some("slack"), i64::MAX, 0)?;
+            saved_external_ids.extend(already.into_iter().map(|m| m.external_id));
         }
 
         let (newly_saved, newly_unsaved) =

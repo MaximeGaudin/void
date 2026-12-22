@@ -269,6 +269,15 @@ pub struct SearchMessagesResponse {
 pub struct SearchMessagesMatches {
     pub matches: Vec<SearchMatch>,
     pub pagination: Option<SearchPagination>,
+    /// Page-mode pagination (`page` of `pages`).
+    #[serde(default)]
+    pub paging: Option<SearchPaging>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchPaging {
+    pub page: Option<u32>,
+    pub pages: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

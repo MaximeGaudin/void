@@ -221,9 +221,14 @@ impl SlackApiClient {
     }
 
     /// Search for messages saved for later (`is:saved` modifier).
+    ///
+    /// The first request sends `cursor=*` to opt into cursor pagination
+    /// (`next_cursor` in the response). If Slack answers in page mode
+    /// instead (`messages.paging`), later pages are requested with `page`.
     pub async fn search_messages_saved(
         &self,
         cursor: Option<&str>,
+        page: Option<u32>,
         count: u32,
     ) -> Result<SearchMessagesResponse, SlackError> {
         let mut params: Vec<(&str, String)> = vec![
@@ -232,8 +237,9 @@ impl SlackApiClient {
             ("sort_dir", "desc".into()),
             ("count", count.to_string()),
         ];
-        if let Some(c) = cursor {
-            params.push(("cursor", c.to_string()));
+        match page {
+            Some(p) => params.push(("page", p.to_string())),
+            None => params.push(("cursor", cursor.unwrap_or("*").to_string())),
         }
         self.get_with_retry(
             &format!("{}/search.messages", self.base_url),
