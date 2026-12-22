@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
@@ -12,6 +12,8 @@ use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, 
 use crate::api::{repo_full_name_from_url, GhNotification, GitHubClient, InvalidToken};
 
 const NOTIFICATIONS_CURSOR_KEY: &str = "github_notifications_since";
+/// `Last-Modified` of the last notifications answer (conditional requests).
+const NOTIFICATIONS_LAST_MODIFIED_KEY: &str = "github_notifications_last_modified";
 
 /// Poll GitHub every `poll_interval_secs` on the shared loop
 /// (`void_core::poll`). A rejected token ends the loop with an error so the
@@ -34,44 +36,57 @@ pub(super) async fn run_sync(
             catching_up = ctx.catching_up,
             "polling GitHub"
         );
-        poll_github(client, db, connection_id, &ctx.cancel)
+        let asked = poll_github(client, db, connection_id, &ctx.cancel)
             .await
             .map_err(|e| if e.is::<InvalidToken>() { fatal(e) } else { e })?;
-        Ok(PollOutcome::Continue)
+        // Never poll more often than GitHub's `X-Poll-Interval` asks.
+        Ok(match asked {
+            Some(secs) if secs > poll_interval_secs => {
+                PollOutcome::NextIn(Duration::from_secs(secs))
+            }
+            _ => PollOutcome::Continue,
+        })
     })
     .await
 }
 
+/// One GitHub poll: review requests, then notifications. The two are
+/// independent: a failing search (rate limit, 422) no longer prevents the
+/// notification sync. Returns GitHub's `X-Poll-Interval`, when given.
 pub(super) async fn poll_github(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
     cancel: &CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<u64>> {
     if cancel.is_cancelled() {
-        return Ok(());
+        return Ok(None);
     }
 
     // The first sync stores what is already pending (history, not news):
     // no `new_message` hook fires for it (CORE-04).
     let first_reviews = db.get_sync_state(connection_id, REVIEW_SEEN_KEY)?.is_none();
-    quiet_if(
+    let reviews = quiet_if(
         first_reviews,
         sync_review_requests(client, db, connection_id),
     )
-    .await?;
+    .await;
+    if let Err(e) = &reviews {
+        warn!(connection_id, "GitHub review-request sync failed: {e:#}");
+    }
     if cancel.is_cancelled() {
-        return Ok(());
+        return Ok(None);
     }
     let first_notifications = db
         .get_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY)?
         .is_none();
-    quiet_if(
+    let poll_interval = quiet_if(
         first_notifications,
         sync_notifications(client, db, connection_id),
     )
     .await?;
-    Ok(())
+    reviews?;
+    Ok(poll_interval)
 }
 
 /// Run `fut` inside `without_hooks` when `quiet`.
@@ -220,12 +235,19 @@ async fn sync_notifications(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<u64>> {
     let since = db
         .get_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY)?
         .filter(|value| !value.is_empty());
+    let last_modified = db.get_sync_state(connection_id, NOTIFICATIONS_LAST_MODIFIED_KEY)?;
 
-    let notifications = client.notifications(since.as_deref()).await?;
+    let page = client
+        .notifications_since(since.as_deref(), last_modified.as_deref())
+        .await?;
+    if page.not_modified {
+        return Ok(page.poll_interval_secs);
+    }
+    let notifications = page.items;
     let mut latest_updated: Option<String> = since;
 
     for notification in notifications {
@@ -323,8 +345,11 @@ async fn sync_notifications(
     if let Some(latest) = latest_updated {
         db.set_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY, &latest)?;
     }
+    if let Some(value) = &page.last_modified {
+        db.set_sync_state(connection_id, NOTIFICATIONS_LAST_MODIFIED_KEY, value)?;
+    }
 
-    Ok(())
+    Ok(page.poll_interval_secs)
 }
 
 /// Rows written before thread updates were keyed by `updated_at` used the
@@ -458,6 +483,78 @@ mod review_tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// POLL-16: the notification request is conditional; a `304` stores
+    /// nothing and keeps the cursor.
+    #[tokio::test]
+    async fn an_unchanged_notification_list_is_a_free_304() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .and(wiremock::matchers::header_regex(
+                "if-modified-since",
+                "^Mon",
+            ))
+            .respond_with(ResponseTemplate::new(304).insert_header("x-poll-interval", "60"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.set_sync_state(
+            "gh",
+            NOTIFICATIONS_LAST_MODIFIED_KEY,
+            "Mon, 01 Jan 2026 00:00:00 GMT",
+        )
+        .unwrap();
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let asked = sync_notifications(&client, &db, "gh").await.unwrap();
+        assert_eq!(asked, Some(60));
+        assert!(db
+            .get_sync_state("gh", NOTIFICATIONS_CURSOR_KEY)
+            .unwrap()
+            .is_none());
+    }
+
+    /// POLL-16: a failing search does not prevent the notification sync, and
+    /// the poll still reports the failure.
+    #[tokio::test]
+    async fn a_failing_search_does_not_block_notifications() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("x-ratelimit-reset", "1767225600"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", "Tue, 02 Jan 2026 00:00:00 GMT")
+                    .set_body_json(serde_json::json!([])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let err = poll_github(&client, &db, "gh", &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("rate limit exhausted"),
+            "{err:#}"
+        );
+        assert_eq!(
+            db.get_sync_state("gh", NOTIFICATIONS_LAST_MODIFIED_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("Tue, 02 Jan 2026 00:00:00 GMT")
+        );
     }
 
     /// POLL-08: a review requested again after it left the list is a new

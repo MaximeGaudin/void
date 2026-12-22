@@ -105,15 +105,34 @@ impl GitHubClient {
     /// Send a GET, retrying transient failures; `401` becomes [`InvalidToken`]
     /// and any other non-2xx an error with a truncated body.
     async fn get(&self, url: &str, what: &str) -> anyhow::Result<Response> {
-        let req = self.auth_request(reqwest::Method::GET, url);
-        let resp = http::send_with_retry(req, &self.retry, &self.cancel).await?;
+        let resp = self.get_raw(url, None).await?;
+        Self::checked(resp, what).await
+    }
+
+    /// Send a GET (optionally conditional) and return the raw response.
+    async fn get_raw(
+        &self,
+        url: &str,
+        if_modified_since: Option<&str>,
+    ) -> anyhow::Result<Response> {
+        let mut req = self.auth_request(reqwest::Method::GET, url);
+        if let Some(value) = if_modified_since {
+            req = req.header(reqwest::header::IF_MODIFIED_SINCE, value);
+        }
+        Ok(http::send_with_retry(req, &self.retry, &self.cancel).await?)
+    }
+
+    async fn checked(resp: Response, what: &str) -> anyhow::Result<Response> {
+        let rate_limit = rate_limit_note(&resp);
         match http::ensure_success(resp).await {
             Ok(resp) => Ok(resp),
             Err(HttpError::Status {
                 status: StatusCode::UNAUTHORIZED,
                 ..
             }) => Err(InvalidToken.into()),
-            Err(e) => Err(anyhow::Error::new(e).context(format!("GitHub {what} failed"))),
+            Err(e) => {
+                Err(anyhow::Error::new(e).context(format!("GitHub {what} failed{rate_limit}")))
+            }
         }
     }
 
@@ -141,6 +160,10 @@ impl GitHubClient {
             if count < 100 {
                 break;
             }
+            // The search API serves at most 1,000 results (page 11 is a 422).
+            if page >= MAX_SEARCH_PAGES {
+                break;
+            }
             page += 1;
         }
 
@@ -148,8 +171,22 @@ impl GitHubClient {
     }
 
     pub async fn notifications(&self, since: Option<&str>) -> anyhow::Result<Vec<GhNotification>> {
+        Ok(self.notifications_since(since, None).await?.items)
+    }
+
+    /// Unread participating notifications updated after `since`.
+    ///
+    /// With `if_modified_since` (the `Last-Modified` of the previous answer)
+    /// the first request is conditional: GitHub answers `304 Not Modified`
+    /// when nothing changed, which costs no rate limit. A server that ignores
+    /// the header simply answers `200`.
+    pub async fn notifications_since(
+        &self,
+        since: Option<&str>,
+        if_modified_since: Option<&str>,
+    ) -> anyhow::Result<NotificationsPage> {
         let mut page = 1;
-        let mut all = Vec::new();
+        let mut out = NotificationsPage::default();
 
         loop {
             let mut url = format!(
@@ -161,21 +198,64 @@ impl GitHubClient {
                 url.push_str(since);
             }
 
-            let resp = self.get(&url, "notifications").await?;
+            let conditional = if page == 1 { if_modified_since } else { None };
+            let resp = self.get_raw(&url, conditional).await?;
+            if page == 1 {
+                out.poll_interval_secs =
+                    header_str(&resp, "x-poll-interval").and_then(|v| v.parse().ok());
+                out.last_modified = header_str(&resp, "last-modified").map(String::from);
+                if resp.status() == StatusCode::NOT_MODIFIED {
+                    out.not_modified = true;
+                    return Ok(out);
+                }
+            }
+            let resp = Self::checked(resp, "notifications").await?;
             let body: Vec<GhNotification> = resp.json().await?;
             if body.is_empty() {
                 break;
             }
             let count = body.len();
-            all.extend(body);
+            out.items.extend(body);
             if count < 100 {
                 break;
             }
             page += 1;
         }
 
-        Ok(all)
+        Ok(out)
     }
+}
+
+/// Pages of 100 the search API serves at most.
+const MAX_SEARCH_PAGES: u32 = 10;
+
+/// One answer of [`GitHubClient::notifications_since`].
+#[derive(Debug, Default)]
+pub struct NotificationsPage {
+    pub items: Vec<GhNotification>,
+    /// `true` on `304 Not Modified`: nothing changed since `If-Modified-Since`.
+    pub not_modified: bool,
+    /// `Last-Modified` of the first page, for the next conditional request.
+    pub last_modified: Option<String>,
+    /// `X-Poll-Interval`: the shortest poll interval GitHub asks for.
+    pub poll_interval_secs: Option<u64>,
+}
+
+fn header_str<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
+    resp.headers().get(name)?.to_str().ok()
+}
+
+/// " (rate limit exhausted, resets at …)" when the response says so.
+fn rate_limit_note(resp: &Response) -> String {
+    if header_str(resp, "x-ratelimit-remaining") != Some("0") {
+        return String::new();
+    }
+    let reset = header_str(resp, "x-ratelimit-reset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_else(|| "an unknown time".into());
+    format!(" (rate limit exhausted, resets at {reset})")
 }
 
 pub fn repo_full_name_from_url(repository_url: &str) -> Option<String> {
