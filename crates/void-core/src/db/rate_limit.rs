@@ -33,7 +33,20 @@ pub(super) fn take_token(
     capacity: f64,
     refill_per_sec: f64,
 ) -> Result<Duration, DbError> {
-    if capacity <= 0.0 || refill_per_sec <= 0.0 {
+    take_tokens(conn, connection_id, key, 1.0, capacity, refill_per_sec)
+}
+
+/// Take `cost` tokens at once (a weighted bucket, e.g. API quota units).
+/// A cost above `capacity` is capped to it, so it can always be served.
+pub(super) fn take_tokens(
+    conn: &mut Connection,
+    connection_id: &str,
+    key: &str,
+    cost: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+) -> Result<Duration, DbError> {
+    if capacity <= 0.0 || refill_per_sec <= 0.0 || cost <= 0.0 {
         return Ok(Duration::ZERO);
     }
 
@@ -59,11 +72,12 @@ pub(super) fn take_token(
     bucket.tokens = (bucket.tokens + elapsed * refill_per_sec).min(capacity);
     bucket.updated = now;
 
-    let wait = if bucket.tokens >= 1.0 {
-        bucket.tokens -= 1.0;
+    let cost = cost.min(capacity);
+    let wait = if bucket.tokens >= cost {
+        bucket.tokens -= cost;
         Duration::ZERO
     } else {
-        let needed = 1.0 - bucket.tokens;
+        let needed = cost - bucket.tokens;
         Duration::from_secs_f64((needed / refill_per_sec).clamp(0.0, 3600.0))
     };
 

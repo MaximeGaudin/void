@@ -665,6 +665,27 @@ impl Database {
         rate_limit::take_token(&mut conn, connection_id, key, capacity, refill_per_sec)
     }
 
+    /// [`Self::take_rate_token`] for a call that costs `cost` tokens (a bucket
+    /// counted in API quota units rather than requests).
+    pub fn take_rate_tokens(
+        &self,
+        connection_id: &str,
+        key: &str,
+        cost: f64,
+        capacity: f64,
+        refill_per_sec: f64,
+    ) -> Result<Duration, DbError> {
+        let mut conn = self.conn()?;
+        rate_limit::take_tokens(
+            &mut conn,
+            connection_id,
+            key,
+            cost,
+            capacity,
+            refill_per_sec,
+        )
+    }
+
     pub fn rename_connection(&self, old_id: &str, new_id: &str) -> Result<(), DbError> {
         mute_sync::rename_connection(&*self.conn()?, old_id, new_id)
     }

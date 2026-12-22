@@ -1,5 +1,6 @@
 mod client;
 mod message;
+pub mod quota;
 mod rate_limit;
 pub mod retry;
 mod types;

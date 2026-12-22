@@ -6,11 +6,13 @@ use std::time::Duration;
 use tracing::{debug, warn};
 use void_core::db::Database;
 
-/// Gmail per-user quota: ~250 quota units / minute, where reads cost ~5 units
-/// and list calls ~2. ~90 requests/min is a safe operational ceiling that leaves
-/// headroom for spikes. See https://developers.google.com/gmail/api/reference/quota
-const CAPACITY: f64 = 90.0;
-const REFILL_PER_SEC: f64 = 90.0 / 60.0;
+/// The bucket counts Gmail quota units, not requests: a `threads.get` in full
+/// format costs 120 units while `history.list` costs 2 (see [`super::quota`]).
+/// Google allows 6,000 units per user per minute for one OAuth project; the
+/// CLI and the daemon share this bucket (same store), and other clients of
+/// the same project may draw on the user's quota too, so 80 % of it is used.
+const CAPACITY: f64 = super::quota::PER_USER_UNITS_PER_MINUTE as f64 * 0.8;
+const REFILL_PER_SEC: f64 = CAPACITY / 60.0;
 const KEY: &str = "gmail_rate_limit";
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
@@ -18,21 +20,41 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 pub struct StoreRateLimiter {
     db: Arc<Database>,
     connection_id: String,
+    /// Quota units charged per [`Self::acquire`].
+    units: u32,
 }
 
 impl StoreRateLimiter {
     /// `db` is shared: a connector opens the store once, not once per call.
+    /// Charges one unit per call until [`Self::charging`] says otherwise.
     pub fn new(db: Arc<Database>, connection_id: String) -> Self {
-        Self { db, connection_id }
+        Self {
+            db,
+            connection_id,
+            units: 1,
+        }
     }
 
-    /// Wait until a token is available. Errors (and a missing store) fail open.
+    /// The same bucket, charging `units` per call.
+    pub fn charging(&self, units: u32) -> Self {
+        Self {
+            db: self.db.clone(),
+            connection_id: self.connection_id.clone(),
+            units,
+        }
+    }
+
+    /// Wait until the call's units are available. Errors (and a missing
+    /// store) fail open.
     pub async fn acquire(&self) {
         loop {
-            match self
-                .db
-                .take_rate_token(&self.connection_id, KEY, CAPACITY, REFILL_PER_SEC)
-            {
+            match self.db.take_rate_tokens(
+                &self.connection_id,
+                KEY,
+                self.units as f64,
+                CAPACITY,
+                REFILL_PER_SEC,
+            ) {
                 Ok(wait) if wait.is_zero() => return,
                 Ok(wait) => {
                     let sleep = wait.min(MAX_WAIT);
@@ -69,5 +91,23 @@ mod tests {
         // same connection draws from it too.
         let other = StoreRateLimiter::new(db, "g".into());
         other.acquire().await;
+    }
+
+    #[test]
+    fn the_bucket_counts_quota_units() {
+        let db = Database::open_in_memory().unwrap();
+        // A fresh bucket serves 40 full thread reads (40 x 120 = 4,800
+        // units, 80 % of the per-minute quota), then asks the 41st to wait.
+        for _ in 0..40 {
+            let wait = db
+                .take_rate_tokens("g", KEY, 120.0, CAPACITY, REFILL_PER_SEC)
+                .unwrap();
+            assert!(wait.is_zero());
+        }
+        let wait = db
+            .take_rate_tokens("g", KEY, 120.0, CAPACITY, REFILL_PER_SEC)
+            .unwrap();
+        assert!(wait > Duration::from_secs(1), "{wait:?}");
+        assert_eq!(CAPACITY, 4_800.0);
     }
 }

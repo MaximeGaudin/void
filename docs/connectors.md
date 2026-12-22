@@ -63,7 +63,7 @@ Calendar keeps a window of events from 30 days ago to 90 days ahead, with recurr
 
 Gmail is polled every `gmail_poll_interval_secs` (default 30 s). For five minutes after new mail arrives the daemon polls every 15 s (never slower than the configured period), so a back-and-forth conversation shows up quickly. Gmail offers no push channel a local daemon can use without a public endpoint or a Google Cloud Pub/Sub project.
 
-Gmail API calls from the CLI and the sync daemon share a per-account token bucket in the local store (~90 requests / minute) so they do not stampede after a quota error.
+Gmail API calls from the CLI and the sync daemon share a per-account token bucket in the local store, counted in Gmail quota units (4,800 per minute, 80 % of Google's 6,000 per user; a full message read costs 60, a history poll 2) so they do not stampede after a quota error.
 
 ## LinkedIn (Unipile)
 

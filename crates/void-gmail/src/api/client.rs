@@ -5,6 +5,7 @@ use crate::error::GmailError;
 use tracing::{debug, info};
 use void_core::db::Database;
 
+use super::quota;
 use super::rate_limit::StoreRateLimiter;
 use super::retry::{RetryPolicy, SendRetrying, SendRetryingNonIdempotent};
 
@@ -105,17 +106,26 @@ impl GmailApiClient {
     /// check turns `{"error":…}` into an empty, "successful" value.
     async fn send_json<T: serde::de::DeserializeOwned>(
         &self,
+        units: u32,
         req: reqwest::RequestBuilder,
     ) -> Result<T, GmailError> {
-        let resp = self.send_ok(req).await?;
+        let resp = self.send_ok(units, req).await?;
         Ok(resp.json().await?)
     }
 
     /// Like [`Self::send_json`] for calls whose body is not needed.
-    async fn send_ok(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, GmailError> {
+    ///
+    /// `units` is the call's cost in Gmail quota units (see [`super::quota`]),
+    /// charged to the shared limiter before each attempt.
+    async fn send_ok(
+        &self,
+        units: u32,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, GmailError> {
+        let limiter = self.charged(units);
         let resp = req
             .bearer_auth(&self.access_token)
-            .send_retrying(&self.retry, self.limiter.as_ref())
+            .send_retrying(&self.retry, limiter.as_ref())
             .await?;
         ensure_success(resp).await
     }
@@ -129,13 +139,15 @@ impl GmailApiClient {
     /// the outcome is unknown.
     async fn send_json_once<T: serde::de::DeserializeOwned>(
         &self,
+        units: u32,
         req: reqwest::RequestBuilder,
         upload_bytes: usize,
     ) -> Result<T, GmailError> {
+        let limiter = self.charged(units);
         let resp = req
             .bearer_auth(&self.access_token)
             .timeout(upload_timeout(self.upload_timeout_base, upload_bytes))
-            .send_retrying_non_idempotent(&self.retry, self.limiter.as_ref())
+            .send_retrying_non_idempotent(&self.retry, limiter.as_ref())
             .await
             .map_err(|e| {
                 if e.is_timeout() {
@@ -150,13 +162,20 @@ impl GmailApiClient {
         Ok(ensure_success(resp).await?.json().await?)
     }
 
+    /// The shared limiter, charging `units` per attempt.
+    fn charged(&self, units: u32) -> Option<StoreRateLimiter> {
+        self.limiter.as_ref().map(|l| l.charging(units))
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/gmail/v1/users/me/{path}", self.base_url)
     }
 
     pub async fn get_profile(&self) -> Result<GmailProfile, GmailError> {
         debug!("gmail: get_profile");
-        let resp: GmailProfile = self.send_json(self.http.get(self.url("profile"))).await?;
+        let resp: GmailProfile = self
+            .send_json(quota::GET_PROFILE, self.http.get(self.url("profile")))
+            .await?;
         debug!(email = ?resp.email_address, "gmail: got profile");
         Ok(resp)
     }
@@ -187,7 +206,10 @@ impl GmailApiClient {
             params.push(("q", q.to_string()));
         }
         let resp: MessageListResponse = self
-            .send_json(self.http.get(self.url("messages")).query(&params))
+            .send_json(
+                quota::MESSAGES_LIST,
+                self.http.get(self.url("messages")).query(&params),
+            )
             .await?;
         let count = resp.messages.as_ref().map(|m| m.len()).unwrap_or(0);
         debug!(
@@ -201,6 +223,7 @@ impl GmailApiClient {
     pub async fn get_message(&self, message_id: &str) -> Result<GmailMessage, GmailError> {
         debug!(message_id, "gmail: get_message");
         self.send_json(
+            quota::MESSAGES_GET_FULL,
             self.http
                 .get(self.url(&format!("messages/{}", seg(message_id))))
                 .query(&[("format", "full")]),
@@ -234,7 +257,7 @@ impl GmailApiClient {
                 .get(self.url("history"))
                 .bearer_auth(&self.access_token)
                 .query(&params)
-                .send_retrying(&self.retry, self.limiter.as_ref())
+                .send_retrying(&self.retry, self.charged(quota::HISTORY_LIST).as_ref())
                 .await?;
             // Gmail returns 404 once the startHistoryId is too old (history is
             // only kept for a limited window). Surface that distinctly so the
@@ -295,6 +318,7 @@ impl GmailApiClient {
         });
         let resp: GmailMessage = self
             .send_json(
+                quota::MESSAGES_MODIFY,
                 self.http
                     .post(self.url(&format!("messages/{}/modify", seg(message_id))))
                     .json(&body),
@@ -323,6 +347,7 @@ impl GmailApiClient {
         }
         let resp: GmailMessage = self
             .send_json_once(
+                quota::MESSAGES_SEND,
                 self.http.post(self.url("messages/send")).json(&body),
                 raw.len(),
             )
@@ -346,8 +371,14 @@ impl GmailApiClient {
         format: &str,
     ) -> Result<GmailThread, GmailError> {
         debug!(thread_id, format, "gmail: get_thread");
+        let thread_cost = if format == "full" {
+            quota::THREADS_GET_FULL
+        } else {
+            quota::THREADS_GET_MINIMAL
+        };
         let resp: GmailThread = self
             .send_json(
+                thread_cost,
                 self.http
                     .get(self.url(&format!("threads/{}", seg(thread_id))))
                     .query(&[("format", format)]),
@@ -365,11 +396,14 @@ impl GmailApiClient {
     ) -> Result<AttachmentResponse, GmailError> {
         debug!(message_id, attachment_id, "gmail: get_attachment");
         let resp: AttachmentResponse = self
-            .send_json(self.http.get(self.url(&format!(
-                "messages/{}/attachments/{}",
-                seg(message_id),
-                seg(attachment_id)
-            ))))
+            .send_json(
+                quota::ATTACHMENTS_GET,
+                self.http.get(self.url(&format!(
+                    "messages/{}/attachments/{}",
+                    seg(message_id),
+                    seg(attachment_id)
+                ))),
+            )
             .await?;
         debug!(message_id, attachment_id, "gmail: get_attachment ok");
         Ok(resp)
@@ -377,7 +411,9 @@ impl GmailApiClient {
 
     pub async fn list_labels(&self) -> Result<LabelListResponse, GmailError> {
         debug!("gmail: list_labels");
-        let resp: LabelListResponse = self.send_json(self.http.get(self.url("labels"))).await?;
+        let resp: LabelListResponse = self
+            .send_json(quota::LABELS_LIST, self.http.get(self.url("labels")))
+            .await?;
         let count = resp.labels.as_ref().map(|l| l.len()).unwrap_or(0);
         debug!(count, "gmail: list_labels ok");
         Ok(resp)
@@ -401,6 +437,7 @@ impl GmailApiClient {
         });
         let resp: GmailThread = self
             .send_json(
+                quota::THREADS_MODIFY,
                 self.http
                     .post(self.url(&format!("threads/{}/modify", seg(thread_id))))
                     .json(&body),
@@ -427,8 +464,11 @@ impl GmailApiClient {
             "addLabelIds": add_labels,
             "removeLabelIds": remove_labels,
         });
-        self.send_ok(self.http.post(self.url("messages/batchModify")).json(&body))
-            .await?;
+        self.send_ok(
+            quota::BATCH_MODIFY,
+            self.http.post(self.url("messages/batchModify")).json(&body),
+        )
+        .await?;
         debug!("gmail: batch_modify ok");
         Ok(())
     }
@@ -451,7 +491,10 @@ impl GmailApiClient {
             params.push(("q", q.to_string()));
         }
         let resp: DraftListResponse = self
-            .send_json(self.http.get(self.url("drafts")).query(&params))
+            .send_json(
+                quota::DRAFTS_LIST,
+                self.http.get(self.url("drafts")).query(&params),
+            )
             .await?;
         let count = resp.drafts.as_ref().map(|d| d.len()).unwrap_or(0);
         debug!(count, "gmail: list_drafts ok");
@@ -464,6 +507,7 @@ impl GmailApiClient {
         debug!(draft_id, "gmail: get_draft_metadata");
         let resp: GmailDraft = self
             .send_json(
+                quota::DRAFTS_GET_METADATA,
                 self.http
                     .get(self.url(&format!("drafts/{}", seg(draft_id))))
                     .query(&[
@@ -483,6 +527,7 @@ impl GmailApiClient {
         debug!(draft_id, "gmail: get_draft");
         let resp: GmailDraft = self
             .send_json(
+                quota::DRAFTS_GET_FULL,
                 self.http
                     .get(self.url(&format!("drafts/{}", seg(draft_id))))
                     .query(&[("format", "full")]),
@@ -504,7 +549,11 @@ impl GmailApiClient {
         }
         let body = serde_json::json!({ "message": message });
         let resp: GmailDraft = self
-            .send_json_once(self.http.post(self.url("drafts")).json(&body), raw.len())
+            .send_json_once(
+                quota::DRAFTS_CREATE,
+                self.http.post(self.url("drafts")).json(&body),
+                raw.len(),
+            )
             .await?;
         debug!(draft_id = ?resp.id, "gmail: create_draft ok");
         Ok(resp)
@@ -527,6 +576,7 @@ impl GmailApiClient {
         let body = serde_json::json!({ "message": message });
         let resp: GmailDraft = self
             .send_json(
+                quota::DRAFTS_UPDATE,
                 self.http
                     .put(self.url(&format!("drafts/{}", seg(draft_id))))
                     .json(&body),
@@ -539,6 +589,7 @@ impl GmailApiClient {
     pub async fn delete_draft(&self, draft_id: &str) -> Result<(), GmailError> {
         debug!(draft_id, "gmail: delete_draft");
         self.send_ok(
+            quota::DRAFTS_DELETE,
             self.http
                 .delete(self.url(&format!("drafts/{}", seg(draft_id)))),
         )
@@ -578,7 +629,7 @@ impl GmailApiClient {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<T, GmailError> {
-        match self.send_json(req).await {
+        match self.send_json(quota::SETTINGS, req).await {
             Err(GmailError::Status { status, message })
                 if status == reqwest::StatusCode::FORBIDDEN
                     && crate::error::is_insufficient_scope_body(&message) =>
