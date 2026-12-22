@@ -466,13 +466,11 @@ mod tests {
             mute(&["void", "mute", "--list", "--connection", "acme"])
         );
         assert!(mute(&["void", "mute", "general"]).contains("unmute: false"));
-        assert!(matches!(
-            match parse(&["void", "mute", "--migrate-legacy"]).command {
-                Some(Command::Mute(m)) => matches!(m.action(), MuteAction::MigrateLegacy),
-                _ => false,
-            },
-            true
-        ));
+        let migrates = match parse(&["void", "mute", "--migrate-legacy"]).command {
+            Some(Command::Mute(m)) => matches!(m.action(), MuteAction::MigrateLegacy),
+            _ => false,
+        };
+        assert!(migrates);
         parse_err(&["void", "mute", "--list", "--unmute", "foo"]);
         parse_err(&["void", "mute", "list", "foo"]);
         for args in [
@@ -1519,7 +1517,8 @@ mod tests {
     fn every_proxied_time_flag_is_forwarded_as_an_absolute_value() {
         let unix = |s: &str| s.parse::<i64>().is_ok();
         let rfc3339 = |s: &str| chrono::DateTime::parse_from_rfc3339(s).is_ok();
-        let cases: &[(&[&str], &str, &dyn Fn(&str) -> bool)] = &[
+        type Check<'a> = &'a dyn Fn(&str) -> bool;
+        let cases: &[(&[&str], &str, Check)] = &[
             (
                 &[
                     "void",
