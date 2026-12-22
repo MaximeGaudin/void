@@ -53,6 +53,10 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         eprintln!("[!!] Connection settings invalid: {e}");
         issues += 1;
     }
+    for problem in crate::commands::setup::connection_ops::connection_id_problems(&cfg) {
+        eprintln!("[!!] {problem}");
+        issues += 1;
+    }
 
     let db_path = cfg.db_path();
     let db = match Database::open(&db_path) {

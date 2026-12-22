@@ -5,8 +5,8 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, begin_setup, finish_setup};
-use super::prompt::{confirm, confirm_default_yes, prompt, prompt_default};
+use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
+use super::prompt::{confirm, confirm_default_yes, prompt};
 
 pub(crate) async fn setup_gmail(
     cfg: &mut VoidConfig,
@@ -46,7 +46,7 @@ pub(crate) async fn setup_gmail(
         Some(path)
     };
 
-    let connection_id = prompt_default("Connection name", "gmail")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "Connection name", "gmail")?;
 
     let mut settings = empty_settings();
     settings_set_opt_string(&mut settings, "credentials_file", custom_creds);

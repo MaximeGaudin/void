@@ -59,6 +59,26 @@ pub(crate) fn check_id_syntax(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Problems with the ids of an existing (possibly hand-edited) config:
+/// duplicates (whatever the connector type) and ids unsafe in file names.
+pub(crate) fn connection_id_problems(cfg: &VoidConfig) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for conn in &cfg.connections {
+        if let Err(e) = check_id_syntax(&conn.id) {
+            problems.push(e.to_string());
+        }
+        if !seen.insert(conn.id.as_str()) {
+            problems.push(format!(
+                "connection id '{}' is used more than once; each connection needs its own id \
+                 (they share token files and sync state otherwise)",
+                conn.id
+            ));
+        }
+    }
+    problems
+}
+
 /// Session/token files of a connection, paired old -> new, including SQLite
 /// side files. Destinations come from the plugin's own naming, never from a
 /// string replace on the old file name.
@@ -205,6 +225,18 @@ mod tests {
         assert!(err.to_string().contains("already exists"), "{err}");
         // Renaming a connection to its own id is not a duplicate.
         assert!(validate_connection_id(&cfg, "work", Some(0)).is_ok());
+    }
+
+    #[test]
+    fn id_problems_report_duplicates_and_bad_ids() {
+        let cfg = cfg_with(vec![
+            conn("work", void_gmail::CONNECTOR_ID),
+            conn("work", void_calendar::CONNECTOR_ID),
+            conn("../x", void_slack::CONNECTOR_ID),
+        ]);
+        let problems = connection_id_problems(&cfg);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("more than once")));
     }
 
     #[test]

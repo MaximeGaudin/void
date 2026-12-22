@@ -3,8 +3,8 @@ use std::path::Path;
 use void_core::config::{empty_settings, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, begin_setup, finish_setup};
-use super::prompt::{confirm_default_yes, prompt_default};
+use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
+use super::prompt::confirm_default_yes;
 
 pub(crate) async fn setup_telegram(
     cfg: &mut VoidConfig,
@@ -21,7 +21,7 @@ pub(crate) async fn setup_telegram(
         return Ok(());
     };
 
-    let connection_id = prompt_default("\nAccount name", "telegram")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "telegram")?;
 
     let connection = ConnectionConfig {
         id: connection_id.clone(),

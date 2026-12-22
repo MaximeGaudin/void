@@ -6,7 +6,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, begin_setup, finish_setup};
+use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{confirm, confirm_default_yes, prompt, prompt_default};
 
 pub(crate) async fn setup_calendar(
@@ -65,7 +65,7 @@ pub(crate) async fn setup_calendar(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let connection_id = prompt_default("Connection name", "calendar")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "Connection name", "calendar")?;
 
     let mut settings = empty_settings();
     settings_set_opt_string(&mut settings, "credentials_file", custom_creds);

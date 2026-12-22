@@ -3,7 +3,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{begin_setup, finish_setup};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{confirm_default_yes, prompt, prompt_default};
 use void_circleback::DEFAULT_BACKFILL_DAYS;
 
@@ -47,7 +47,7 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
     let include_transcript =
         confirm_default_yes("Import full transcripts (one message per speaker turn)?")?;
 
-    let connection_id = prompt_default("\nAccount name", "circleback")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "circleback")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "api_key", &api_key);

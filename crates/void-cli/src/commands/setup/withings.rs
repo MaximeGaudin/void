@@ -9,7 +9,7 @@ use void_core::models::ConnectorType;
 use void_withings::auth::{token_cache_path, OAUTH_REDIRECT_URI};
 use void_withings::{parse_streams, Stream, ALL_STREAMS, DEFAULT_BACKFILL_DAYS};
 
-use super::auth::{begin_setup, finish_setup};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{prompt, prompt_default};
 
 pub(crate) async fn setup_withings(
@@ -79,7 +79,7 @@ pub(crate) async fn setup_withings(
 
     // The token file is keyed by connection id, so the name comes before the
     // browser flow.
-    let connection_id = prompt_default("\nAccount name", "withings")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "withings")?;
 
     eprintln!();
     eprintln!("Withings only gives 30 seconds to redeem the authorization code,");

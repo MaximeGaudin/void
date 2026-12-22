@@ -1,7 +1,7 @@
 use void_core::config::{empty_settings, settings_set_string, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{begin_setup, finish_setup};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{prompt, prompt_default};
 
 pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -34,7 +34,7 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
 
     let username = prompt_default("GitHub username", &user.login)?;
 
-    let connection_id = prompt_default("\nAccount name", "github")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "github")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "token", token.trim());

@@ -1,7 +1,7 @@
 use void_core::config::{empty_settings, settings_set_string, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{begin_setup, finish_setup};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::prompt_default;
 
 pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -42,7 +42,7 @@ pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Re
         Err(e) => eprintln!("\n⚠️  Could not stat {db_path}: {e}"),
     }
 
-    let connection_id = prompt_default("\nAccount name", "imessage")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "imessage")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "db_path", &db_path);

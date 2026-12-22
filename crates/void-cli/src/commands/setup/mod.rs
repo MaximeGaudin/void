@@ -5,7 +5,7 @@ pub(crate) mod calendar;
 pub(crate) mod circleback;
 mod config_ui;
 pub(crate) mod connection_menu;
-mod connection_ops;
+pub(crate) mod connection_ops;
 pub(crate) mod github;
 pub(crate) mod gmail;
 pub(crate) mod googlenews;

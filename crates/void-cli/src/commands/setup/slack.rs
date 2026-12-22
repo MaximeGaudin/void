@@ -5,8 +5,8 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, begin_setup, finish_setup};
-use super::prompt::{confirm_default_yes, confirm_typed, prompt, prompt_default, separator};
+use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
+use super::prompt::{confirm_default_yes, confirm_typed, prompt, separator};
 
 pub(crate) async fn setup_slack(
     cfg: &mut VoidConfig,
@@ -154,7 +154,7 @@ pub(crate) async fn setup_slack(
         return Ok(());
     }
 
-    let connection_id = prompt_default("Connection name", "slack")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "Connection name", "slack")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "app_token", &app_token);

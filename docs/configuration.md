@@ -154,7 +154,7 @@ Each connection is one account on one service. Every connection has:
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `id` | yes | Unique name you choose — used by `--connection <id>` |
+| `id` | yes | Unique name you choose — used by `--connection <id>`. Letters, digits and `. _ @ + -` only, unique across all connections whatever their type (a Gmail and a Calendar connection with the same id would share one token file). `void doctor` reports duplicates |
 | `type` | yes | One of `whatsapp`, `telegram`, `slack`, `gmail`, `calendar`, `hackernews`, `googlenews`, `linkedin`, `reddit`, `github`, `circleback`, `withings` |
 | `ignore_conversations` | no | List of conversations to auto-mute (see below) |
 

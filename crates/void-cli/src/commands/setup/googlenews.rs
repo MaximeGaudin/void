@@ -3,7 +3,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{begin_setup, finish_setup};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{prompt, prompt_default};
 
 pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -39,7 +39,7 @@ pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
     let language = prompt_default("Language", "fr")?.trim().to_lowercase();
     let country = prompt_default("Country", "FR")?.trim().to_uppercase();
 
-    let connection_id = prompt_default("\nAccount name", "googlenews")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "googlenews")?;
 
     let mut settings = empty_settings();
     settings_set_string_list(&mut settings, "keywords", &keywords);

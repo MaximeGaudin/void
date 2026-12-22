@@ -6,7 +6,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{begin_setup, finish_setup};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{confirm_default_yes, prompt, prompt_default};
 
 pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -89,7 +89,7 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
         None
     };
 
-    let connection_id = prompt_default("\nAccount name", "reddit")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "reddit")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "client_id", client_id.trim());

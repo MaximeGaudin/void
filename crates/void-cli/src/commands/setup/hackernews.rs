@@ -3,7 +3,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{begin_setup, finish_setup};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{prompt, prompt_default};
 
 pub(crate) fn setup_hackernews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -33,7 +33,7 @@ pub(crate) fn setup_hackernews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
     let min_score_input = prompt_default("Minimum score", "100")?;
     let min_score: u32 = min_score_input.parse().unwrap_or(100);
 
-    let connection_id = prompt_default("\nAccount name", "hackernews")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "hackernews")?;
 
     let mut settings = empty_settings();
     settings_set_string_list(&mut settings, "keywords", &keywords);

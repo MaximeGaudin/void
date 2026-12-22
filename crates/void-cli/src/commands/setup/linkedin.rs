@@ -3,7 +3,7 @@ use std::path::Path;
 use void_core::config::{empty_settings, settings_set_string, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, begin_setup, finish_setup};
+use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{prompt, prompt_default};
 
 pub(crate) async fn setup_linkedin(
@@ -44,7 +44,7 @@ pub(crate) async fn setup_linkedin(
         return Ok(());
     }
 
-    let connection_id = prompt_default("\nConnection name", "linkedin")?;
+    let connection_id = prompt_connection_id(cfg, &slot, "\nConnection name", "linkedin")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "api_key", api_key.trim());
