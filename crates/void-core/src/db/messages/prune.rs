@@ -5,6 +5,12 @@ use crate::error::DbError;
 
 const DELETE_BATCH: usize = 1000;
 
+/// Delete the conversations emptied by this prune. Uses
+/// `idx_messages_conv_ts` for the `NOT EXISTS` probe.
+pub(crate) const CONVERSATION_DELETE_SQL: &str = "DELETE FROM conversations
+     WHERE id IN (SELECT id FROM temp.pruned_conversations)
+       AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.conversation_id = conversations.id)";
+
 /// Rows removed by [`prune_before`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneResult {
@@ -16,10 +22,21 @@ pub struct PruneResult {
 
 /// Delete messages with `timestamp < before_ts`. Saved messages stay.
 ///
-/// Conversations left with no messages are deleted too. Full-text rows follow
-/// the existing delete triggers.
+/// A conversation that lost messages in this prune and has none left is deleted
+/// too. Conversations that never had a message (Slack stores every channel
+/// before its history) are kept. Full-text rows follow the delete triggers.
 pub fn prune_before(conn: &Connection, before_ts: i64) -> Result<PruneResult, DbError> {
     let file_paths = local_paths_before(conn, before_ts)?;
+
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS pruned_conversations (id TEXT PRIMARY KEY);
+         DELETE FROM temp.pruned_conversations;",
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.pruned_conversations (id)
+         SELECT DISTINCT conversation_id FROM messages WHERE timestamp < ?1 AND is_saved = 0",
+        params![before_ts],
+    )?;
 
     let mut messages_deleted = 0usize;
     loop {
@@ -35,12 +52,8 @@ pub fn prune_before(conn: &Connection, before_ts: i64) -> Result<PruneResult, Db
         messages_deleted += n;
     }
 
-    let conversations_deleted = conn.execute(
-        "DELETE FROM conversations WHERE NOT EXISTS (
-            SELECT 1 FROM messages WHERE messages.conversation_id = conversations.id
-        )",
-        [],
-    )?;
+    let conversations_deleted = conn.execute(CONVERSATION_DELETE_SQL, [])?;
+    conn.execute_batch("DROP TABLE temp.pruned_conversations")?;
 
     Ok(PruneResult {
         messages_deleted,

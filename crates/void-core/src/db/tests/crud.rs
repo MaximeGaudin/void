@@ -481,7 +481,7 @@ fn schema_snapshot_matches_expected() {
 
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
 
-    // Expected object names at SCHEMA_VERSION = 15. Includes FTS5 shadow tables
+    // Expected object names at SCHEMA_VERSION = 16. Includes FTS5 shadow tables
     // (messages_fts_*) created automatically by the virtual table.
     let expected = [
         "conversations",
@@ -489,8 +489,11 @@ fn schema_snapshot_matches_expected() {
         "hook_logs",
         "idx_conversations_connector_ext",
         "idx_hook_logs_started",
+        "idx_messages_archived_ts",
+        "idx_messages_connection_ts",
         "idx_messages_connector_ext",
         "idx_messages_context_id",
+        "idx_messages_conv_ts",
         "idx_messages_is_saved",
         "idx_snoozes_due",
         "messages",

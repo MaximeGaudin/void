@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 15;
+pub const SCHEMA_VERSION: i32 = 16;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -32,6 +32,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v13,
     migrate_v14,
     migrate_v15,
+    migrate_v16,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -375,6 +376,23 @@ fn migrate_v15(conn: &Connection) -> Result<(), DbError> {
             ON snoozes(resurfaced_at, snoozed_until);
 
         INSERT OR REPLACE INTO schema_version (version) VALUES (15);
+    ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v16(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v16: index messages by conversation, inbox and connection");
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_messages_conv_ts
+            ON messages(conversation_id, timestamp);
+        CREATE INDEX IF NOT EXISTS idx_messages_archived_ts
+            ON messages(is_archived, timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_messages_connection_ts
+            ON messages(connection_id, connector, timestamp);
+
+        INSERT INTO schema_version (version) VALUES (16);
     ",
     )?;
     Ok(())

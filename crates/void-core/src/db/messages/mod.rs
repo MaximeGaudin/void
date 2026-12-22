@@ -35,6 +35,8 @@ pub use lookup::{
     find_by_connector_external_id, find_by_external_id, find_by_slack_link,
     find_slack_conversation_by_external_id, last_in_conversation,
 };
+#[cfg(test)]
+pub(crate) use prune::CONVERSATION_DELETE_SQL;
 pub use prune::{prune_before, PruneResult};
 pub use read::{
     count_for_conversation, count_recent, get, latest_timestamp, list_for_conversation, list_recent,

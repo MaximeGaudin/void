@@ -58,3 +58,64 @@ fn prune_messages_before_drops_old_rows_and_keeps_saved() {
     assert!(db.get_message("fresh").unwrap().is_some());
     assert!(db.get_conversation("live").unwrap().is_some());
 }
+
+#[test]
+fn prune_keeps_conversations_that_never_had_messages() {
+    let db = test_db();
+    // Slack stores every channel before fetching its history.
+    db.upsert_conversation(&make_conversation("empty", "test-slack", "EMPTY"))
+        .unwrap();
+    db.upsert_conversation(&make_conversation("emptied", "test-slack", "GONE"))
+        .unwrap();
+    db.upsert_message(&make_message("m", "emptied", "test-slack", "old", 10))
+        .unwrap();
+
+    let pruned = db.prune_messages_before(100).unwrap();
+
+    assert_eq!(pruned.messages_deleted, 1);
+    assert_eq!(pruned.conversations_deleted, 1);
+    assert!(db.get_conversation("emptied").unwrap().is_none());
+    assert!(db.get_conversation("empty").unwrap().is_some());
+}
+
+#[test]
+fn prune_conversation_delete_uses_the_conversation_index() {
+    let db = test_db();
+    let conn = db.conn().unwrap();
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS pruned_conversations (id TEXT PRIMARY KEY)",
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::db::messages::CONVERSATION_DELETE_SQL
+        ))
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let plan = plan.join("\n");
+    assert!(!plan.contains("SCAN messages"), "{plan}");
+    assert!(plan.contains("idx_messages_conv_ts"), "{plan}");
+}
+
+#[test]
+fn last_message_lookup_uses_the_conversation_index() {
+    let db = test_db();
+    let conn = db.conn().unwrap();
+    let plan: String = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE conversation_id = ?1
+             ORDER BY timestamp DESC LIMIT 1",
+        )
+        .unwrap()
+        .query_map(["c"], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(plan.contains("idx_messages_conv_ts"), "{plan}");
+}
