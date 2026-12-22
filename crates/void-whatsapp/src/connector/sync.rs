@@ -41,6 +41,19 @@ pub(super) fn store_conversation(
     own_identity: &OwnIdentity,
     conv: &WaConversation,
 ) -> anyhow::Result<u64> {
+    // History is backfill, not news: it must not spawn a hook agent per old
+    // message (CORE-04).
+    void_core::hooks::without_hooks_sync(|| {
+        store_conversation_quiet(db, connection_id, own_identity, conv)
+    })
+}
+
+fn store_conversation_quiet(
+    db: &Database,
+    connection_id: &str,
+    own_identity: &OwnIdentity,
+    conv: &WaConversation,
+) -> anyhow::Result<u64> {
     let mut total_stored = 0u64;
     if conv.id.is_empty() {
         return Ok(0);
@@ -423,6 +436,22 @@ fn conversation_kind(is_group: bool, is_self: bool) -> ConversationKind {
 /// An existing conversation keeps its name and kind; a new one is created
 /// with the chat JID as name until sync renames it.
 pub(super) fn store_sent_message(
+    db: &Database,
+    connection_id: &str,
+    own_identity: &OwnIdentity,
+    chat_jid: &str,
+    msg_id: &str,
+    msg: &WaMessage,
+    timestamp: i64,
+) -> anyhow::Result<()> {
+    // A message void itself sent is not an event for the hooks: storing it
+    // must not trigger the agent that sent it (CORE-04).
+    void_core::hooks::without_hooks_sync(|| {
+        store_sent_message_quiet(db, connection_id, own_identity, chat_jid, msg_id, msg, timestamp)
+    })
+}
+
+fn store_sent_message_quiet(
     db: &Database,
     connection_id: &str,
     own_identity: &OwnIdentity,

@@ -611,3 +611,60 @@ async fn row_without_chat_or_handle_is_skipped() {
     assert!(!stored(&db, 1));
     assert_eq!(load_cursor(&db, CONN).unwrap(), Some(1));
 }
+
+// -- hooks: first-sync backfill is not an event (CORE-04 / IMSG-03) --
+
+#[derive(Default)]
+struct CountingExecutor(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl void_core::hooks::HookExecutor for CountingExecutor {
+    async fn execute(
+        &self,
+        _hook: &void_core::hooks::Hook,
+        prompt: &str,
+        _cancel: &CancellationToken,
+    ) -> anyhow::Result<void_core::hooks::HookExecResult> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(void_core::hooks::HookExecResult {
+            input_prompt: prompt.into(),
+            raw_output: String::new(),
+            result_summary: "ok".into(),
+            success: true,
+            error: None,
+        })
+    }
+}
+
+async fn hook_runs_after_settling(exec: &CountingExecutor) -> usize {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    exec.0.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn first_sync_backfill_fires_no_hook_but_later_messages_do() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 600, "already there");
+    f.add_message(2, now - 500, "already there too");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let exec = Arc::new(CountingExecutor::default());
+    let mut hook = void_core::hooks::Hook::new(
+        "count",
+        void_core::hooks::Trigger::NewMessage { connector: None },
+        "{message_id}",
+    );
+    hook.max_message_age_secs = 0;
+    db.set_hook_runner(Arc::new(
+        void_core::hooks::HookRunner::new(vec![hook])
+            .with_executor(Arc::clone(&exec) as Arc<dyn void_core::hooks::HookExecutor>),
+    ));
+
+    poll(&db, &f.path, 15).await;
+    assert!(stored(&db, 1) && stored(&db, 2));
+    assert_eq!(hook_runs_after_settling(&exec).await, 0);
+
+    f.add_message(3, now, "new");
+    poll(&db, &f.path, 15).await;
+    assert_eq!(hook_runs_after_settling(&exec).await, 1);
+}

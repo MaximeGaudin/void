@@ -2171,3 +2171,82 @@ fn media_message_document_keeps_its_file_name_and_caption_goes_on_images() {
     assert_eq!(img.caption.as_deref(), Some("cap"));
     assert_eq!(img.context_info.unwrap().stanza_id.as_deref(), Some("Q"));
 }
+
+// -- hooks: backfill and own sends are not events (CORE-04 / WA-03) --
+
+#[derive(Default)]
+struct CountingExecutor(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl void_core::hooks::HookExecutor for CountingExecutor {
+    async fn execute(
+        &self,
+        _hook: &void_core::hooks::Hook,
+        prompt: &str,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<void_core::hooks::HookExecResult> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(void_core::hooks::HookExecResult {
+            input_prompt: prompt.into(),
+            raw_output: String::new(),
+            result_summary: "ok".into(),
+            success: true,
+            error: None,
+        })
+    }
+}
+
+/// A database whose `new_message` hook (any connector, any age) counts runs.
+fn db_with_counting_hook() -> (Arc<void_core::db::Database>, Arc<CountingExecutor>) {
+    let db = Arc::new(void_core::db::Database::open_in_memory().unwrap());
+    let exec = Arc::new(CountingExecutor::default());
+    let mut hook = void_core::hooks::Hook::new(
+        "count",
+        void_core::hooks::Trigger::NewMessage { connector: None },
+        "{message_id}",
+    );
+    hook.max_message_age_secs = 0;
+    let runner = void_core::hooks::HookRunner::new(vec![hook])
+        .with_executor(Arc::clone(&exec) as Arc<dyn void_core::hooks::HookExecutor>);
+    db.set_hook_runner(Arc::new(runner));
+    (db, exec)
+}
+
+async fn hook_runs_after_settling(exec: &CountingExecutor) -> usize {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    exec.0.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn history_and_own_sends_fire_no_hook_but_a_live_message_does() {
+    let (db, exec) = db_with_counting_hook();
+    let now = chrono::Utc::now().timestamp();
+    let chat = "33622222222@s.whatsapp.net";
+
+    let conv = wa_rs_proto::whatsapp::Conversation {
+        id: chat.into(),
+        messages: vec![wa_rs_proto::whatsapp::HistorySyncMsg {
+            message: Some(wa_rs_proto::whatsapp::WebMessageInfo {
+                key: wa_rs_proto::whatsapp::MessageKey {
+                    id: Some("HIST".into()),
+                    from_me: Some(false),
+                    ..Default::default()
+                },
+                message: Some(text_msg("old news")),
+                message_timestamp: Some(now as u64),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    sync::store_conversation(&db, "c", &OwnIdentity::default(), &conv).unwrap();
+    sync::store_sent_message(&db, "c", &OwnIdentity::default(), chat, "SENT", &text_msg("mine"), now)
+        .unwrap();
+    assert_eq!(hook_runs_after_settling(&exec).await, 0);
+
+    // Control: a live inbound message is an event.
+    let info = live_info("LIVE", chat, chat, false, "Alice");
+    sync::handle_message(&db, "c", &text_msg("news"), &info, &OwnIdentity::default()).unwrap();
+    assert_eq!(hook_runs_after_settling(&exec).await, 1);
+}

@@ -297,10 +297,18 @@ fn poll_batch_with(
                 connection_id,
                 cursor, backfill_days, "first iMessage sync, starting at the backfill window"
             );
+            // Everything already in the store when the first sync starts is
+            // backfill: stored without firing hooks (CORE-04).
+            let backfill_end = super::send::max_rowid(&conn)?;
+            db.set_sync_state(connection_id, backfill_end_key(), &backfill_end.to_string())?;
             save_cursor(db, connection_id, cursor)?;
             cursor
         }
     };
+    let backfill_end = db
+        .get_sync_state(connection_id, backfill_end_key())?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
 
     let rows = store::fetch_since(&conn, cursor, BATCH_SIZE)?;
     // The cursor only moves past rows that were stored: a row that fails (a
@@ -313,7 +321,12 @@ fn poll_batch_with(
         if row.chat_guid.is_none() && now_unix - row.date_unix < CHAT_JOIN_GRACE_SECS {
             break;
         }
-        if let Err(e) = ingest(db, connection_id, row) {
+        let result = if row.rowid <= backfill_end {
+            void_core::hooks::without_hooks_sync(|| ingest(db, connection_id, row))
+        } else {
+            ingest(db, connection_id, row)
+        };
+        if let Err(e) = result {
             error!(rowid = row.rowid, error = %e, "could not ingest iMessage row, will retry");
             failure = Some(e);
             break;
@@ -665,6 +678,12 @@ fn refresh_changed(
         db.set_sync_state(connection_id, edit_watermark_key(), &newest.to_string())?;
     }
     Ok(refreshed)
+}
+
+/// Highest ROWID of the store when the first sync started: rows up to it
+/// are history, not new messages.
+fn backfill_end_key() -> &'static str {
+    "imessage_backfill_end"
 }
 
 fn cursor_key() -> &'static str {
