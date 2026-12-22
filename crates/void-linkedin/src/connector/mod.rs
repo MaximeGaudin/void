@@ -168,11 +168,12 @@ impl Connector for LinkedInConnector {
         let (conv_ext_id, msg_ext_id) = void_core::models::parse_reply_id(message_id)?;
         let text = content.text();
         let file = send::file_path_for_message_content(&content);
-        if file.is_some() {
-            anyhow::bail!("LinkedIn post comment replies do not support file attachments yet");
-        }
 
         if send::is_post_conversation(&conv_ext_id) {
+            // Only post comments lack attachments; a chat reply sends the file.
+            if file.is_some() {
+                anyhow::bail!("LinkedIn post comment replies do not support file attachments yet");
+            }
             let post_id = send::post_id_from_conv_external(&self.config_id, &conv_ext_id)?;
             let comment_id = send::comment_id_from_msg_external(&self.config_id, &msg_ext_id)?;
             let post = self
