@@ -109,24 +109,12 @@ pub(crate) enum Command {
     Update(commands::update::UpdateArgs),
 }
 
+/// How the remote snapshot is treated for this command. Only remote store
+/// mode looks at it (`ResolvedContext::load` ignores it for a local
+/// store), so the config file need not be read here: a proxied command never
+/// refreshes the snapshot, the others use it within its TTL.
 fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
-    use void_core::config::{resolve_config_path, StoreMode, VoidConfig};
     use void_core::store::RefreshPolicy;
-
-    let config_path = cli
-        .config
-        .as_deref()
-        .map(|s| resolve_config_path(Some(std::path::Path::new(s))))
-        .unwrap_or_else(void_core::config::default_config_path);
-
-    let is_remote = std::fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|content| VoidConfig::parse(&content).ok())
-        .is_some_and(|cfg| cfg.store.mode == StoreMode::Remote);
-
-    if !is_remote {
-        return RefreshPolicy::UseCache;
-    }
 
     match &cli.command {
         Some(cmd) if !context::runs_with_local_cache(cmd) => RefreshPolicy::ProxyOnly,
@@ -377,6 +365,19 @@ mod tests {
 
     fn parse_err(args: &[&str]) -> clap::Error {
         Cli::try_parse_from(args).expect_err("should fail to parse")
+    }
+
+    #[test]
+    fn refresh_policy_depends_on_the_command_only() {
+        use void_core::store::RefreshPolicy;
+        assert_eq!(
+            refresh_policy_for_cli(&parse(&["void", "inbox"])),
+            RefreshPolicy::UseCache
+        );
+        assert_eq!(
+            refresh_policy_for_cli(&parse(&["void", "archive", "m1"])),
+            RefreshPolicy::ProxyOnly
+        );
     }
 
     #[test]
