@@ -16,6 +16,11 @@ const DEFAULT_RETRY_SECS: u64 = 5;
 /// sync task for hours.
 pub(crate) const MAX_RETRY_WAIT_SECS: u64 = 120;
 
+/// Retries after a transport failure (1 + 2 + 4 s): enough for a dropped
+/// connection, short enough that a CLI command on a dead network fails
+/// fast.
+const MAX_TRANSPORT_RETRIES: u32 = 3;
+
 /// A transport failure (connection refused/reset, timeout, broken request)
 /// that is worth retrying for an idempotent call.
 fn is_retryable_transport(err: &reqwest::Error) -> bool {
@@ -75,7 +80,11 @@ impl SlackApiClient {
         for attempt in 0..=MAX_RETRIES {
             let resp = match send().await {
                 Ok(resp) => resp,
-                Err(e) if idempotent && attempt < MAX_RETRIES && is_retryable_transport(&e) => {
+                Err(e)
+                    if idempotent
+                        && attempt < MAX_TRANSPORT_RETRIES
+                        && is_retryable_transport(&e) =>
+                {
                     let wait = transport_backoff(attempt);
                     warn!(error = %e, attempt, label, wait_secs = wait.as_secs(), "slack: transport error, retrying");
                     tokio::time::sleep(wait).await;
