@@ -20,6 +20,8 @@ mod sync;
 mod users;
 
 #[cfg(test)]
+mod download_tests;
+#[cfg(test)]
 mod mapping_tests;
 #[cfg(test)]
 mod saved_tests;
@@ -57,6 +59,12 @@ pub struct SlackConnector {
     /// Workspace users, shared by every sync path.
     pub(crate) users: users::UserDirectory,
     pub(crate) socket_timing: socket_mode::SocketTiming,
+    /// Wakes the background file downloader.
+    pub(crate) downloads_wanted: tokio::sync::Notify,
+    /// One download pass at a time (catch-up and the live downloader).
+    pub(crate) download_lock: tokio::sync::Mutex<()>,
+    /// Replaces `https://files.slack.com` in tests.
+    pub(crate) files_host_override: Option<String>,
 }
 
 fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
@@ -65,6 +73,12 @@ fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
         .err()
         .is_some_and(|e| e.to_string().contains("invalid_refresh_token"))
 }
+
+/// Largest file the daemon caches locally (Slack's own per-file cap).
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Failed downloads of one file before it is marked `failed` and skipped.
+pub(crate) const MAX_DOWNLOAD_ATTEMPTS: u64 = 5;
 
 /// Slack's documented per-file upload cap is 1 GB.
 /// <https://slack.com/help/articles/201330736-Add-files-to-Slack>
@@ -107,6 +121,9 @@ impl SlackConnector {
             config_token_error: Mutex::new(None),
             users: users::UserDirectory::default(),
             socket_timing: socket_mode::SocketTiming::default(),
+            downloads_wanted: tokio::sync::Notify::new(),
+            download_lock: tokio::sync::Mutex::new(()),
+            files_host_override: None,
         })
     }
 
@@ -314,6 +331,11 @@ impl SlackConnector {
 
     /// Download all Slack files referenced in `metadata.files` for each message
     /// and add a `local_path` field pointing to the cached copy on disk.
+    ///
+    /// Files are streamed to disk. A file larger than [`MAX_DOWNLOAD_BYTES`]
+    /// is marked `too_large` without a request, and a file that failed
+    /// [`MAX_DOWNLOAD_ATTEMPTS`] times is marked `failed`, so neither is
+    /// retried after every catch-up.
     pub(crate) async fn download_message_files(&self, messages: &mut [void_core::models::Message]) {
         let dir = self.files_dir();
         for msg in messages.iter_mut() {
@@ -327,7 +349,11 @@ impl SlackConnector {
                 None => continue,
             };
             for file in files.iter_mut() {
-                let file_id = file.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+                let file_id = file
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
 
                 if let Some(reason) = files::skip_download_reason(file) {
                     tracing::debug!(
@@ -340,31 +366,37 @@ impl SlackConnector {
                 }
 
                 let url = match files::resolve_download_url(file) {
-                    Some(u) => u.to_string(),
+                    Some(u) => self.file_url(u),
                     None => continue,
                 };
                 let file_name = file.get("name").and_then(|v| v.as_str()).unwrap_or("file");
-                let Some(dest) = files::cache_destination(&dir, file_id, file_name) else {
+                let Some(dest) = files::cache_destination(&dir, &file_id, file_name) else {
                     files::mark_download_skipped(file, "unsafe_name");
                     continue;
                 };
 
-                if dest.exists() {
+                if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
                     file["local_path"] =
                         serde_json::Value::String(dest.to_string_lossy().into_owned());
                     continue;
                 }
 
-                match self.api.download_file(&url).await {
-                    Ok(data) => {
-                        if let Err(e) = std::fs::create_dir_all(&dir) {
-                            tracing::warn!(error = %e, "failed to create files cache dir");
-                            continue;
-                        }
-                        if let Err(e) = std::fs::write(&dest, &data) {
-                            tracing::warn!(file_id, error = %e, "failed to write cached file");
-                            continue;
-                        }
+                let size = file.get("size").and_then(|v| v.as_u64());
+                if size.is_some_and(|s| s > MAX_DOWNLOAD_BYTES) {
+                    files::mark_download_skipped(file, "too_large");
+                    continue;
+                }
+
+                if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                    tracing::warn!(error = %e, "failed to create files cache dir");
+                    continue;
+                }
+                match self
+                    .api
+                    .download_file_to(&url, &dest, size, MAX_DOWNLOAD_BYTES)
+                    .await
+                {
+                    Ok(_) => {
                         file["local_path"] =
                             serde_json::Value::String(dest.to_string_lossy().into_owned());
                     }
@@ -377,12 +409,32 @@ impl SlackConnector {
                                 "Slack file no longer available for download"
                             );
                             files::mark_download_skipped(file, "not_found");
+                        } else if err_str.contains("file larger than") {
+                            files::mark_download_skipped(file, "too_large");
                         } else {
-                            tracing::warn!(file_id, error = %e, "failed to download Slack file");
+                            let attempts = file
+                                .get("download_attempts")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                + 1;
+                            file["download_attempts"] = serde_json::Value::from(attempts);
+                            if attempts >= MAX_DOWNLOAD_ATTEMPTS {
+                                files::mark_download_skipped(file, "failed");
+                            }
+                            tracing::warn!(file_id, attempts, error = %e, "failed to download Slack file");
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// The URL actually requested for a Slack-hosted file (tests point the
+    /// Slack file host at a mock server).
+    fn file_url(&self, url: &str) -> String {
+        match &self.files_host_override {
+            Some(base) => url.replacen("https://files.slack.com", base, 1),
+            None => url.to_string(),
         }
     }
 

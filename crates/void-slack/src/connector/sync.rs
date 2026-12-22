@@ -274,7 +274,6 @@ impl SlackConnector {
                     .collect();
                 mapped.sort_by_key(|m| m.timestamp);
                 self.assign_group_context(db, &conversation.id, &conv.id, &mut mapped);
-                self.download_message_files(&mut mapped).await;
                 for message in &mapped {
                     db.upsert_message(message)?;
                     progress.inc_secondary(1);
@@ -510,8 +509,8 @@ impl SlackConnector {
 
         let mut batch = [message];
         self.assign_group_context(db, &conv_id, channel_id, &mut batch);
-        self.download_message_files(&mut batch).await;
         db.upsert_message(&batch[0])?;
+        self.downloads_wanted.notify_one();
         Ok(true)
     }
 
@@ -598,7 +597,8 @@ impl SlackConnector {
     }
 
     /// Download files for previously synced messages that are missing a local copy.
-    async fn download_pending_files(&self, db: &Database) {
+    pub(crate) async fn download_pending_files(&self, db: &Database) {
+        let _one_pass = self.download_lock.lock().await;
         let mut pending = match db.messages_pending_file_download(&self.connection_id, "slack", 500)
         {
             Ok(msgs) => msgs,

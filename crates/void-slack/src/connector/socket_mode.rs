@@ -107,7 +107,8 @@ impl SlackConnector {
             result
         };
         let worker = self.reconnect_worker(db, &stop, &work);
-        let (result, ()) = tokio::join!(socket, worker);
+        let downloader = self.download_worker(db, &stop);
+        let (result, (), ()) = tokio::join!(socket, worker, downloader);
         result
     }
 
@@ -147,6 +148,21 @@ impl SlackConnector {
             tokio::select! {
                 _ = stop.cancelled() => return,
                 _ = job => {}
+            }
+        }
+    }
+
+    /// Background file downloader: fetches attachments of stored messages
+    /// whenever a live message with files was stored.
+    async fn download_worker(&self, db: &Database, stop: &CancellationToken) {
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = self.downloads_wanted.notified() => {}
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = self.download_pending_files(db) => {}
             }
         }
     }
@@ -497,13 +513,19 @@ impl SlackConnector {
         };
         let mut batch = [message];
         self.assign_group_context(db, &conv.id, channel_id, &mut batch);
-        let [mut message] = batch;
+        let [message] = batch;
 
-        self.download_message_files(std::slice::from_mut(&mut message))
-            .await;
-
+        // Store first; files are fetched by the background downloader, so
+        // a large attachment never stalls the socket read loop.
         match db.upsert_message(&message) {
             Ok(_) => {
+                if message
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.get("files").is_some())
+                {
+                    self.downloads_wanted.notify_one();
+                }
                 let conv_name = conv.name.clone().unwrap_or_else(|| channel_id.to_string());
                 let time = chrono::DateTime::from_timestamp(message.timestamp, 0)
                     .map(|utc| utc.with_timezone(&chrono::Local))

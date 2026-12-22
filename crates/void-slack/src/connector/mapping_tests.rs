@@ -75,7 +75,6 @@ async fn socket_and_history_paths_store_identical_rows() {
                 .expect("history path keeps it"),
         ];
         connector.assign_group_context(&history_db, &local.id, "G1", &mut batch);
-        connector.download_message_files(&mut batch).await;
         history_db.upsert_message(&batch[0]).unwrap();
         let from_history = history_db.get_message(&batch[0].id).unwrap().unwrap();
 
