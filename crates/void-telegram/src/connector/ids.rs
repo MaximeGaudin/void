@@ -61,7 +61,10 @@ pub(crate) fn parse_message_external_id(raw: &str, connection_id: &str) -> Optio
 /// their chat id. Runs once per connection; returns the number of rows
 /// rewritten. Rows whose new identity is already taken (the message was
 /// stored again under the new format) are dropped as duplicates.
-pub(crate) fn migrate_message_identity(db: &Database, connection_id: &str) -> anyhow::Result<usize> {
+pub(crate) fn migrate_message_identity(
+    db: &Database,
+    connection_id: &str,
+) -> anyhow::Result<usize> {
     if db
         .get_sync_state(connection_id, IDENTITY_MIGRATED_KEY)?
         .is_some()

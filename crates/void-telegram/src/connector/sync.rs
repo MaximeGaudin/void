@@ -45,6 +45,7 @@ pub(super) async fn run_sync(
         |update: Arc<Update>| async move { handle_update(client, db, connection_id, &update).await },
         cancel,
         super::update_loop::Backoff::default(),
+        super::update_loop::STATE_FLUSH_INTERVAL,
     );
 
     // The backfill runs alongside the live stream; a fatal stream error ends

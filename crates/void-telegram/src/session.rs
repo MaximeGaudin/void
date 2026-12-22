@@ -19,6 +19,9 @@ type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 pub struct JsonFileSession {
     path: PathBuf,
     data: RwLock<Data>,
+    /// Serialises asynchronous writes so an older snapshot never lands
+    /// after a newer one.
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,21 +257,44 @@ impl JsonFileSession {
         Self {
             path,
             data: RwLock::new(data),
+            write_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn serialize(&self) -> Option<String> {
+        let data = self.data.read().expect("session lock poisoned");
+        match serde_json::to_string(&*data) {
+            Ok(json) => Some(json),
+            Err(e) => {
+                warn!(error = %e, "failed to serialize session");
+                None
+            }
         }
     }
 
     fn save(&self) {
-        let data = self.data.read().expect("session lock poisoned");
-        match serde_json::to_string(&*data) {
-            Ok(json) => {
-                // Holds Telegram auth keys — keep it owner-only.
-                if let Err(e) = void_core::config::write_secure(&self.path, json) {
-                    warn!(error = %e, "failed to persist session");
-                }
+        if let Some(json) = self.serialize() {
+            // Holds Telegram auth keys — keep it owner-only.
+            if let Err(e) = void_core::config::write_secure(&self.path, json) {
+                warn!(error = %e, "failed to persist session");
             }
-            Err(e) => {
-                warn!(error = %e, "failed to serialize session");
-            }
+        }
+    }
+
+    /// Like [`Self::save`], but the file write (with its fsync) runs on the
+    /// blocking pool instead of the async task reading updates.
+    async fn save_off_runtime(&self) {
+        let Some(json) = self.serialize() else {
+            return;
+        };
+        let _guard = self.write_lock.lock().await;
+        let path = self.path.clone();
+        match tokio::task::spawn_blocking(move || void_core::config::write_secure(&path, json))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "failed to persist session"),
+            Err(e) => warn!(error = %e, "session write task failed"),
         }
     }
 }
@@ -366,42 +392,43 @@ impl Session for JsonFileSession {
 
     fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let mut data = self.data.write().expect("session lock poisoned");
-            match update {
-                UpdateState::All(state) => {
-                    data.updates = UpdatesData {
-                        pts: state.pts,
-                        qts: state.qts,
-                        date: state.date,
-                        seq: state.seq,
-                        channels: state
-                            .channels
-                            .iter()
-                            .map(|c| ChannelData {
-                                id: c.id,
-                                pts: c.pts,
-                            })
-                            .collect(),
-                    };
-                }
-                UpdateState::Primary { pts, date, seq } => {
-                    data.updates.pts = pts;
-                    data.updates.date = date;
-                    data.updates.seq = seq;
-                }
-                UpdateState::Secondary { qts } => {
-                    data.updates.qts = qts;
-                }
-                UpdateState::Channel { id, pts } => {
-                    if let Some(ch) = data.updates.channels.iter_mut().find(|c| c.id == id) {
-                        ch.pts = pts;
-                    } else {
-                        data.updates.channels.push(ChannelData { id, pts });
+            {
+                let mut data = self.data.write().expect("session lock poisoned");
+                match update {
+                    UpdateState::All(state) => {
+                        data.updates = UpdatesData {
+                            pts: state.pts,
+                            qts: state.qts,
+                            date: state.date,
+                            seq: state.seq,
+                            channels: state
+                                .channels
+                                .iter()
+                                .map(|c| ChannelData {
+                                    id: c.id,
+                                    pts: c.pts,
+                                })
+                                .collect(),
+                        };
+                    }
+                    UpdateState::Primary { pts, date, seq } => {
+                        data.updates.pts = pts;
+                        data.updates.date = date;
+                        data.updates.seq = seq;
+                    }
+                    UpdateState::Secondary { qts } => {
+                        data.updates.qts = qts;
+                    }
+                    UpdateState::Channel { id, pts } => {
+                        if let Some(ch) = data.updates.channels.iter_mut().find(|c| c.id == id) {
+                            ch.pts = pts;
+                        } else {
+                            data.updates.channels.push(ChannelData { id, pts });
+                        }
                     }
                 }
             }
-            drop(data);
-            self.save();
+            self.save_off_runtime().await;
             Ok(())
         })
     }
@@ -450,6 +477,46 @@ mod tests {
         std::fs::write(&path, "not valid json {{{").unwrap();
         let s = JsonFileSession::load_or_create(&path);
         assert_eq!(s.home_dc_id().unwrap(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn update_state_round_trips_through_the_file() {
+        use grammers_session::types::{ChannelState, UpdateState, UpdatesState};
+
+        let path = unique_session_path();
+        let _ = std::fs::remove_file(&path);
+        {
+            let s = JsonFileSession::load_or_create(&path);
+            s.set_update_state(UpdateState::All(UpdatesState {
+                pts: 10,
+                qts: 20,
+                date: 30,
+                seq: 40,
+                channels: vec![ChannelState { id: 7, pts: 70 }],
+            }))
+            .await
+            .unwrap();
+            s.set_update_state(UpdateState::Channel { id: 8, pts: 80 })
+                .await
+                .unwrap();
+            s.set_update_state(UpdateState::Primary {
+                pts: 11,
+                date: 31,
+                seq: 41,
+            })
+            .await
+            .unwrap();
+            s.set_update_state(UpdateState::Secondary { qts: 21 })
+                .await
+                .unwrap();
+        }
+        let s2 = JsonFileSession::load_or_create(&path);
+        let st = s2.updates_state().await.unwrap();
+        assert_eq!((st.pts, st.qts, st.date, st.seq), (11, 21, 31, 41));
+        let mut channels: Vec<(i64, i32)> = st.channels.iter().map(|c| (c.id, c.pts)).collect();
+        channels.sort();
+        assert_eq!(channels, vec![(7, 70), (8, 80)]);
         let _ = std::fs::remove_file(&path);
     }
 

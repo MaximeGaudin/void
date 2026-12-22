@@ -14,7 +14,8 @@ use tracing::warn;
 pub(crate) trait UpdateSource {
     type Update;
 
-    fn next_update(&mut self) -> impl Future<Output = Result<Self::Update, InvocationError>> + Send;
+    fn next_update(&mut self)
+        -> impl Future<Output = Result<Self::Update, InvocationError>> + Send;
 
     /// Persist the update state (pts/qts/seq...) so a restart resumes here.
     fn persist_state(&mut self) -> impl Future<Output = ()> + Send;
@@ -23,7 +24,9 @@ pub(crate) trait UpdateSource {
 impl UpdateSource for grammers_client::client::UpdateStream {
     type Update = grammers_client::update::Update;
 
-    fn next_update(&mut self) -> impl Future<Output = Result<Self::Update, InvocationError>> + Send {
+    fn next_update(
+        &mut self,
+    ) -> impl Future<Output = Result<Self::Update, InvocationError>> + Send {
         self.next()
     }
 
@@ -33,6 +36,9 @@ impl UpdateSource for grammers_client::client::UpdateStream {
         }
     }
 }
+
+/// How often the update state is written while updates keep arriving.
+pub(crate) const STATE_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Extra attempts to store an update before giving up on the stream.
 const HANDLE_RETRIES: u32 = 3;
@@ -92,6 +98,7 @@ pub(crate) async fn run_update_loop<S, H, Fut>(
     mut handle: H,
     cancel: &CancellationToken,
     backoff: Backoff,
+    flush_every: Duration,
 ) -> anyhow::Result<()>
 where
     S: UpdateSource,
@@ -99,11 +106,22 @@ where
     Fut: Future<Output = anyhow::Result<()>>,
 {
     let mut failures = 0u32;
+    // The state is written at most once per `flush_every` (it rewrites and
+    // fsyncs the whole session file), and on the way out.
+    let mut dirty = false;
+    let mut flush_at = tokio::time::Instant::now() + flush_every;
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => {
-                source.persist_state().await;
+                if dirty {
+                    source.persist_state().await;
+                }
                 return Ok(());
+            }
+            _ = tokio::time::sleep_until(flush_at), if dirty => {
+                source.persist_state().await;
+                dirty = false;
+                continue;
             }
             next = source.next_update() => next,
         };
@@ -135,10 +153,17 @@ where
                         }
                     }
                 }
-                source.persist_state().await;
+                if !dirty {
+                    dirty = true;
+                    flush_at = tokio::time::Instant::now() + flush_every;
+                }
             }
             Err(e) => match classify(&e) {
                 StreamError::Fatal => {
+                    // Updates handled so far were stored: keep their state.
+                    if dirty {
+                        source.persist_state().await;
+                    }
                     return Err(anyhow::anyhow!(
                         "telegram update stream stopped: {e}. If the session was terminated \
                          from another device, run `void setup` to log in again."
@@ -221,7 +246,10 @@ pub(crate) mod tests {
 
     #[test]
     fn classify_revoked_session_and_dead_runner_as_fatal() {
-        assert_eq!(classify(&rpc(401, "AUTH_KEY_UNREGISTERED")), StreamError::Fatal);
+        assert_eq!(
+            classify(&rpc(401, "AUTH_KEY_UNREGISTERED")),
+            StreamError::Fatal
+        );
         assert_eq!(
             classify(&InvocationError::Dropped("updates channel was closed")),
             StreamError::Fatal
@@ -257,12 +285,41 @@ pub(crate) mod tests {
             },
             &cancel,
             fast(),
+            Duration::from_secs(3600),
         )
         .await;
         let err = result.unwrap_err().to_string();
         assert!(err.contains("void setup"), "{err}");
         assert_eq!(seen, vec![1]);
         assert_eq!(src.next_calls, 2);
+        assert_eq!(src.persisted, 1);
+    }
+
+    /// TG-06: a burst of updates writes the session state once per flush
+    /// interval, plus a final flush on shutdown, not once per update.
+    #[tokio::test]
+    async fn state_writes_are_debounced() {
+        let mut src = FakeSource::new((0..50).map(Ok).collect());
+        let cancel = CancellationToken::new();
+        let mut handled = 0;
+        let run = run_update_loop(
+            &mut src,
+            |_: Arc<u32>| {
+                handled += 1;
+                async { Ok(()) }
+            },
+            &cancel,
+            fast(),
+            Duration::from_millis(50),
+        );
+        let stopper = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(run, stopper);
+        result.unwrap();
+        assert_eq!(handled, 50);
+        // one timed flush after the burst; nothing dirty left on cancel
         assert_eq!(src.persisted, 1);
     }
 
@@ -286,6 +343,7 @@ pub(crate) mod tests {
             },
             &cancel,
             fast(),
+            Duration::from_secs(3600),
         );
         let stopper = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -294,8 +352,8 @@ pub(crate) mod tests {
         let (result, ()) = tokio::join!(run, stopper);
         result.unwrap();
         assert_eq!(calls, 2);
-        // once after the stored update, once on cancel
-        assert_eq!(src.persisted, 2);
+        // once, on cancel (debounced)
+        assert_eq!(src.persisted, 1);
     }
 
     /// TG-05: an update that can never be stored ends the loop without
@@ -309,6 +367,7 @@ pub(crate) mod tests {
             |_: Arc<u32>| async { anyhow::bail!("disk full") },
             &cancel,
             fast(),
+            Duration::from_secs(3600),
         )
         .await;
         assert!(result.unwrap_err().to_string().contains("disk full"));
@@ -320,11 +379,15 @@ pub(crate) mod tests {
     async fn dropped_stream_ends_the_loop() {
         let mut src = FakeSource::new(vec![Err(InvocationError::Dropped("closed"))]);
         let cancel = CancellationToken::new();
-        assert!(
-            run_update_loop(&mut src, |_: Arc<u32>| async { Ok(()) }, &cancel, fast())
-                .await
-                .is_err()
-        );
+        assert!(run_update_loop(
+            &mut src,
+            |_: Arc<u32>| async { Ok(()) },
+            &cancel,
+            fast(),
+            Duration::from_secs(3600)
+        )
+        .await
+        .is_err());
         assert_eq!(src.next_calls, 1);
     }
 
@@ -350,6 +413,7 @@ pub(crate) mod tests {
                 base: Duration::from_millis(20),
                 max: Duration::from_millis(40),
             },
+            Duration::from_secs(3600),
         );
         // The fake waits forever after its script: stop it once drained.
         let stopper = async {
@@ -360,7 +424,7 @@ pub(crate) mod tests {
         result.unwrap();
         assert_eq!(seen, vec![7]);
         assert!(started.elapsed() >= Duration::from_millis(60));
-        // persisted once for the update and once on cancel, never after errors
-        assert_eq!(src.persisted, 2);
+        // persisted once on cancel, never after the errors
+        assert_eq!(src.persisted, 1);
     }
 }
