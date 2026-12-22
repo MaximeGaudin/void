@@ -40,6 +40,8 @@ linkedin_backfill_days = 15
 retention_days = 15
 github_poll_interval_secs = 120
 circleback_poll_interval_secs = 900
+googlenews_poll_interval_secs = 3600
+withings_poll_interval_secs = 3600
 
 [hooks]
 allow_send = false
@@ -130,8 +132,15 @@ An interval below 10 seconds (including `0`) is raised to 10 seconds, with a war
 | `linkedin_poll_interval_secs` | 1800 |
 | `linkedin_backfill_days` | 15 |
 | `retention_days` | 15 |
-| `github_poll_interval_secs` | 120 |
+| `github_poll_interval_secs` | 120 (GitHub's `X-Poll-Interval` wins when it is longer) |
 | `circleback_poll_interval_secs` | 900 |
+| `googlenews_poll_interval_secs` | 3600 |
+| `withings_poll_interval_secs` | 3600 |
+
+The poll-based connectors (LinkedIn, Reddit, GitHub, Circleback, Hacker News, Google News,
+Withings) have no push channel a local daemon can use without a public endpoint, so they poll.
+A failed poll is retried with a growing delay (up to 30 minutes, never shorter than the interval),
+and `void doctor` shows each connection's last successful poll and last error.
 
 ## `[hooks]`
 
