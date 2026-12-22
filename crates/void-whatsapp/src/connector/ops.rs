@@ -15,7 +15,7 @@ use super::media::{download_media_with_client, upload_and_build_media_message};
 use super::self_chat::send_self_chat_message;
 use super::send::{build_wa_message, normalize_recipient};
 use super::{SentTo, WhatsAppConnector};
-use crate::rpc::rpc_to_message_content;
+use crate::rpc::{check_rpc_content, rpc_to_message_content};
 use crate::rpc::{RpcMethod, RpcResult};
 use void_core::models::parse_reply_id;
 
@@ -36,6 +36,7 @@ impl WhatsAppConnector {
     pub async fn dispatch_rpc(&self, method: RpcMethod) -> anyhow::Result<RpcResult> {
         match method {
             RpcMethod::Send { to, content } => {
+                check_rpc_content(&content)?;
                 let message_id = self
                     .send_via_sync(&to, rpc_to_message_content(content))
                     .await?;
@@ -46,6 +47,7 @@ impl WhatsAppConnector {
                 content,
                 in_thread,
             } => {
+                check_rpc_content(&content)?;
                 let sent_id = self
                     .reply_via_sync(&message_id, rpc_to_message_content(content), in_thread)
                     .await?;

@@ -120,11 +120,30 @@ pub fn message_content_to_rpc(content: &MessageContent) -> RpcContent {
             mime_type,
             ..
         } => RpcContent::File {
-            path: path.to_string_lossy().into_owned(),
+            // The daemon runs in the store directory: a relative path must be
+            // resolved here, against the caller's working directory.
+            path: std::path::absolute(path)
+                .unwrap_or_else(|_| path.clone())
+                .to_string_lossy()
+                .into_owned(),
             caption: caption.clone(),
             mime_type: mime_type.clone(),
         },
     }
+}
+
+/// Refuse a file path the daemon would resolve against its own working
+/// directory (the store directory) instead of the caller's.
+pub fn check_rpc_content(content: &RpcContent) -> anyhow::Result<()> {
+    if let RpcContent::File { path, .. } = content {
+        if !std::path::Path::new(path).is_absolute() {
+            anyhow::bail!(
+                "file path '{path}' is relative; the daemon needs an absolute path \
+                 (it would be resolved against the store directory)"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn rpc_to_message_content(content: RpcContent) -> MessageContent {
@@ -296,5 +315,42 @@ mod tests {
             }
             other => panic!("expected file, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn relative_file_path_is_made_absolute_on_the_caller_side() {
+        let content = MessageContent::File {
+            path: "photo.jpg".into(),
+            caption: None,
+            mime_type: None,
+            subject: None,
+            append_signature: false,
+            signature_from: None,
+            cc: None,
+            bcc: None,
+        };
+        let RpcContent::File { path, .. } = message_content_to_rpc(&content) else {
+            panic!("file content expected");
+        };
+        let expected = std::env::current_dir().unwrap().join("photo.jpg");
+        assert_eq!(std::path::PathBuf::from(&path), expected);
+        assert!(check_rpc_content(&RpcContent::File {
+            path,
+            caption: None,
+            mime_type: None
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn daemon_side_check_refuses_relative_paths() {
+        let content = RpcContent::File {
+            path: "void.db".into(),
+            caption: None,
+            mime_type: None,
+        };
+        let err = check_rpc_content(&content).unwrap_err();
+        assert!(err.to_string().contains("relative"), "{err}");
+        assert!(check_rpc_content(&RpcContent::Text { text: "x".into() }).is_ok());
     }
 }

@@ -139,6 +139,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WhatsApp** — a live message no longer overwrites the conversation it belongs to: groups keep their name instead of being renamed to their JID, a 1:1 chat is no longer renamed after you when you write from your phone, and the unread count stored by history sync is kept. A 1:1 chat is renamed only by an inbound message carrying the contact's name.
 - **WhatsApp** — recipients are normalised before sending: `+33 6 12 34 56 78` and `+33612345678` are sent to `33612345678@s.whatsapp.net` instead of a JID with a literal `+` and spaces. An unresolved `#name` fails with "no WhatsApp conversation named …" instead of being sent to `#name@s.whatsapp.net`, and empty or unknown JIDs are refused.
 - **WhatsApp** — a contact addressed sometimes by phone number and sometimes by LID no longer ends up in two conversations: the phone/LID pairs WhatsApp reports are remembered and a 1:1 message is filed under the form that already has a conversation, so the answer to a `void send --to <phone>` lands next to the sent message. Existing duplicates are not merged.
+- **WhatsApp** — `void send --file ./photo.jpg` with the daemon running resolves the path against your working directory. The daemon resolved it against the store directory, so the file was not found, or a file of the same name in the store (such as `void.db`) was sent instead. The daemon now refuses relative paths.
 
 ## [0.16.0] - 2026-11-15
 
