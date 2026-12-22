@@ -57,6 +57,8 @@ pub(crate) enum Command {
     Reply(commands::reply::ReplyArgs),
     /// Forward a message to another recipient
     Forward(commands::forward::ForwardArgs),
+    /// Save a message's media or attachments to a file
+    Download(commands::download::DownloadArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
     /// Hide messages from the inbox until a given time (the sync daemon brings them back)
@@ -65,7 +67,7 @@ pub(crate) enum Command {
     Unsnooze(commands::snooze::UnsnoozeArgs),
     /// Mute or unmute conversations/channels (hides from inbox)
     Mute(commands::mute::MuteArgs),
-    /// Gmail-specific operations (search, threads, drafts, labels, attachments, forward)
+    /// Gmail-specific operations (search, threads, drafts, labels)
     Gmail(commands::gmail::GmailArgs),
     /// Read and change a connection's settings (keywords, min_score, ...)
     Config(commands::config::ConfigArgs),
@@ -78,13 +80,16 @@ pub(crate) enum Command {
     /// Reddit configuration (hidden alias of `void config`)
     #[command(name = "reddit", alias = "rd", hide = true)]
     Reddit(commands::reddit::RedditArgs),
-    /// Slack-specific operations (react, edit, schedule, open, forward)
+    /// Slack-specific operations (react, edit, schedule, open, saved)
     Slack(commands::slack::SlackArgs),
-    /// WhatsApp-specific operations (media download)
+    /// WhatsApp media download (hidden alias of `void download`)
+    #[command(hide = true)]
     Whatsapp(commands::whatsapp::WhatsAppArgs),
-    /// Telegram-specific operations (media download, forward)
+    /// Telegram download/forward (hidden aliases of `void download` / `void forward`)
+    #[command(hide = true)]
     Telegram(commands::telegram::TelegramArgs),
-    /// LinkedIn-specific operations (media download via Unipile)
+    /// LinkedIn media download (hidden alias of `void download`)
+    #[command(hide = true)]
     Linkedin(commands::linkedin::LinkedInArgs),
     /// Calendar events
     Calendar(commands::calendar::CalendarArgs),
@@ -318,6 +323,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Send(args)) => commands::send::run(args).await,
         Some(Command::Reply(args)) => commands::reply::run(args).await,
         Some(Command::Forward(args)) => commands::forward::run(args).await,
+        Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Archive(args)) => commands::archive::run(args).await,
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
         Some(Command::Unsnooze(args)) => commands::snooze::run_unsnooze(args).await,
@@ -1284,32 +1290,56 @@ mod tests {
     }
 
     #[test]
-    fn help_gmail_lists_forward_subcommand() {
-        let err = Cli::try_parse_from(["void", "gmail", "help"]).unwrap_err();
-        let help = err.to_string();
-        assert!(
-            help.contains("forward"),
-            "Gmail help should list 'forward': {help}"
-        );
-    }
-
-    #[test]
-    fn help_slack_lists_forward_subcommand() {
-        let err = Cli::try_parse_from(["void", "slack", "help"]).unwrap_err();
-        let help = err.to_string();
-        assert!(
-            help.contains("forward"),
-            "Slack help should list 'forward': {help}"
-        );
-    }
-
-    #[test]
-    fn help_telegram_lists_forward_subcommand() {
-        let err = Cli::try_parse_from(["void", "telegram", "help"]).unwrap_err();
-        let help = err.to_string();
-        assert!(
-            help.contains("forward"),
-            "Telegram help should list 'forward': {help}"
-        );
+    fn connector_specific_forwards_and_downloads_are_hidden_aliases() {
+        for (cmd, hidden) in [
+            ("gmail", "forward"),
+            ("gmail", "attachment"),
+            ("slack", "forward"),
+            ("slack", "download"),
+            ("telegram", "forward"),
+        ] {
+            let help = Cli::try_parse_from(["void", cmd, "help"])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !help.contains(&format!("  {hidden} ")),
+                "{cmd} help should not list {hidden}: {help}"
+            );
+        }
+        let top = Cli::try_parse_from(["void", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(top.contains("download"), "{top}");
+        for alias in ["whatsapp", "telegram", "linkedin"] {
+            assert!(!top.contains(&format!("  {alias} ")), "{alias}: {top}");
+        }
+        for args in [
+            &["void", "download", "m1", "--out", "/tmp/x", "--index", "1"][..],
+            &[
+                "void",
+                "download",
+                "m1",
+                "--out",
+                "/tmp/x",
+                "--file-index",
+                "1",
+            ][..],
+            &[
+                "void",
+                "slack",
+                "download",
+                "m1",
+                "--out",
+                "/tmp/x",
+                "--file-index",
+                "1",
+            ][..],
+            &["void", "whatsapp", "download", "m1", "--out", "/tmp/x"][..],
+            &["void", "telegram", "download", "m1", "--out", "/tmp/x"][..],
+            &["void", "linkedin", "download", "m1", "--out", "/tmp/x"][..],
+            &["void", "gmail", "attachment", "m1", "a1", "--out", "/tmp/x"][..],
+        ] {
+            parse(args);
+        }
     }
 }

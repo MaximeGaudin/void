@@ -1,5 +1,4 @@
 use clap::{Args, Subcommand};
-use void_core::connector::Connector;
 
 use crate::commands::connector_factory::build_telegram_connector;
 
@@ -11,9 +10,11 @@ pub struct TelegramArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum TelegramCommand {
-    /// Download media from a Telegram message
+    /// Download media (hidden alias of `void download`)
+    #[command(hide = true)]
     Download(DownloadArgs),
-    /// Forward a message to another chat
+    /// Forward a message (hidden alias of `void forward`)
+    #[command(hide = true)]
     Forward(ForwardArgs),
 }
 
@@ -51,21 +52,21 @@ pub async fn run(args: &TelegramArgs) -> anyhow::Result<()> {
     }
 }
 
+/// `void telegram download`: hidden alias of `void download`.
 async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
-    let cfg = crate::context::void_config();
-
     let db = crate::context::open_db()?;
+    let msg = super::download::message_for(&db, &args.message_id, "telegram")?;
+    download(&db, &msg, &args.out, args.connection.as_deref()).await
+}
 
-    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-
-    if msg.connector != "telegram" {
-        anyhow::bail!(
-            "Message {} is from connector '{}', not telegram.",
-            args.message_id,
-            msg.connector
-        );
-    }
-
+/// Download the media of a Telegram message.
+pub(crate) async fn download(
+    db: &void_core::db::Database,
+    msg: &void_core::models::Message,
+    out: &str,
+    connection: Option<&str>,
+) -> anyhow::Result<()> {
+    let cfg = crate::context::void_config();
     let meta = msg
         .metadata
         .as_ref()
@@ -85,16 +86,15 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
     let (raw_msg_id, raw_chat_id) =
         download_ids(&msg.external_id, &conv.external_id, &msg.connection_id)?;
 
-    let conn_id =
-        super::resolve::resolve_forward_connection(args.connection.as_deref(), &msg.connection_id);
-    let connector = build_telegram_connector(Some(conn_id), cfg)?;
+    let connection = super::resolve::resolve_forward_connection(connection, &msg.connection_id);
+    let connector = build_telegram_connector(Some(connection), cfg)?;
 
     eprintln!("Downloading media from Telegram...");
 
     let data = connector.download_media(raw_msg_id, raw_chat_id).await?;
 
-    crate::commands::write_download(&args.out, &data)?;
-    crate::output::emit_download(&args.out, data.len())
+    crate::commands::write_download(out, &data)?;
+    crate::output::emit_download(out, data.len())
 }
 
 /// Telegram `(message id, chat id)` of a stored message.
@@ -127,35 +127,15 @@ fn download_ids(
     Ok((message_id, chat_id))
 }
 
+/// `void telegram forward`: hidden alias of `void forward`.
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
-    let cfg = crate::context::void_config();
-    crate::service::guard::check_outbound_lists(cfg, "telegram forward", &[Some(&args.to)])?;
-
-    let db = crate::context::open_db()?;
-
-    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-
-    super::resolve::check_forward_connector(&args.message_id, &msg.connector, "telegram")?;
-
-    let conv = db
-        .get_conversation(&msg.conversation_id)?
-        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
-
-    let conn_id =
-        super::resolve::resolve_forward_connection(args.connection.as_deref(), &msg.connection_id);
-    let connector = build_telegram_connector(Some(conn_id), cfg)?;
-
-    let fwd_id = connector
-        .forward(
-            &msg.external_id,
-            &conv.external_id,
-            &args.to,
-            void_core::connector::ForwardOptions::with_comment(args.comment.as_deref()),
-        )
-        .await?;
-
-    eprintln!("Message forwarded (id: {fwd_id})");
-    crate::output::emit(crate::output::outbound_data(&fwd_id, None))
+    let generic = crate::commands::forward::ForwardArgs {
+        message_id: args.message_id.clone(),
+        to: args.to.clone(),
+        comment: args.comment.clone(),
+        ..Default::default()
+    };
+    crate::commands::forward::run_for("telegram", args.connection.as_deref(), &generic).await
 }
 
 #[cfg(test)]

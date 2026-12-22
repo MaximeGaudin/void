@@ -24,9 +24,11 @@ pub enum GmailCommand {
     Drafts(DraftsArgs),
     /// Draft management (create, update, delete)
     Draft(DraftCommand),
-    /// Download an attachment
+    /// Download an attachment by id (hidden: use `void download <id> --index N`)
+    #[command(hide = true)]
     Attachment(AttachmentArgs),
-    /// Forward a message to another recipient
+    /// Forward a message (hidden alias of `void forward`)
+    #[command(hide = true)]
     Forward(ForwardArgs),
 }
 

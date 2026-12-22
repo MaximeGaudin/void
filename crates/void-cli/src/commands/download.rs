@@ -1,0 +1,172 @@
+//! `void download <message-id>`: save a message's media or attachments,
+//! whatever connector the message comes from.
+
+use clap::Args;
+use void_core::db::Database;
+use void_core::models::Message;
+
+#[derive(Debug, Args)]
+pub struct DownloadArgs {
+    /// Message ID (void ID, external ID, or Slack link)
+    pub message_id: String,
+    /// Output file (`-` for stdout); a directory when the message has
+    /// several files and no --index is given
+    #[arg(long)]
+    pub out: String,
+    /// Download only the file at this index (0-based), for messages with
+    /// several files (Slack, Gmail)
+    #[arg(long, alias = "file-index")]
+    pub index: Option<usize>,
+    /// Connection to use (default: the message's own connection)
+    #[arg(long)]
+    pub connection: Option<String>,
+}
+
+/// The message `id`, checked to come from `connector`.
+pub(crate) fn message_for(db: &Database, id: &str, connector: &str) -> anyhow::Result<Message> {
+    let msg = super::resolve::resolve_message(db, id)?;
+    super::resolve::check_forward_connector(id, &msg.connector, connector)?;
+    Ok(msg)
+}
+
+pub async fn run(args: &DownloadArgs) -> anyhow::Result<()> {
+    let db = crate::context::open_db()?;
+    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
+    let out = args.out.as_str();
+    let connection = args.connection.as_deref();
+    let single = |what: &str| -> anyhow::Result<()> {
+        if args.index.is_some_and(|i| i > 0) {
+            anyhow::bail!("{what} messages carry a single media file: --index must be 0");
+        }
+        Ok(())
+    };
+    match msg.connector.as_str() {
+        "slack" => super::slack::download(&msg, out, args.index, connection).await,
+        "gmail" => download_gmail(&msg, out, args.index, connection).await,
+        "whatsapp" => {
+            single("WhatsApp")?;
+            super::whatsapp::download(&msg, out, connection).await
+        }
+        "telegram" => {
+            single("Telegram")?;
+            super::telegram::download(&db, &msg, out, connection).await
+        }
+        "linkedin" => {
+            single("LinkedIn")?;
+            super::linkedin::download(&msg, out, connection).await
+        }
+        other => anyhow::bail!("Messages from {other} have no downloadable media"),
+    }
+}
+
+/// Write each `(name, bytes)` as `<dir>/<i>_<safe name>`; report every file.
+pub(crate) fn save_numbered(
+    dir: &str,
+    files: Vec<(String, anyhow::Result<Vec<u8>>)>,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut saved = Vec::new();
+    for (i, (name, data)) in files.into_iter().enumerate() {
+        match data {
+            Ok(data) => {
+                let dest = super::numbered_download_path(dir, i, &name)?;
+                super::write_download(dest.to_string_lossy().as_ref(), &data)?;
+                eprintln!("Saved to {} ({} bytes).", dest.display(), data.len());
+                saved.push(serde_json::json!({ "path": dest, "bytes": data.len() }));
+            }
+            Err(e) => {
+                eprintln!("Skipping file {i} ({name}): {e}");
+                saved.push(serde_json::json!({ "index": i, "name": name, "error": e.to_string() }));
+            }
+        }
+    }
+    crate::output::emit(saved)
+}
+
+/// Gmail attachments listed in the message metadata (`filename`,
+/// `attachment_id`).
+async fn download_gmail(
+    msg: &Message,
+    out: &str,
+    index: Option<usize>,
+    connection: Option<&str>,
+) -> anyhow::Result<()> {
+    let attachments: Vec<(String, String)> = msg
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("attachments"))
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|att| {
+                    let id = att.get("attachment_id")?.as_str()?;
+                    let name = att
+                        .get("filename")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("attachment");
+                    Some((name.to_string(), id.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if attachments.is_empty() {
+        anyhow::bail!("Message has no attachments.");
+    }
+    let connector = super::connector_factory::build_gmail_connector(Some(
+        super::resolve::resolve_forward_connection(connection, &msg.connection_id),
+    ))?;
+    let fetch = |id: String| {
+        let connector = &connector;
+        async move {
+            connector
+                .get_attachment_data(&msg.external_id, &id)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    };
+    let chosen = match index {
+        Some(i) => Some(attachments.get(i).cloned().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No attachment at index {i} (message has {}).",
+                attachments.len()
+            )
+        })?),
+        None if attachments.len() == 1 => attachments.first().cloned(),
+        None => None,
+    };
+    if let Some((_, id)) = chosen {
+        let data = fetch(id).await?;
+        super::write_download(out, &data)?;
+        return crate::output::emit_download(out, data.len());
+    }
+    let mut files = Vec::new();
+    for (name, id) in attachments {
+        files.push((name, fetch(id).await));
+    }
+    save_numbered(out, files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::message_for;
+    use void_core::db::Database;
+    use void_core::test_fixtures::{make_conversation_named, make_message};
+
+    #[test]
+    fn message_for_checks_the_connector() {
+        let db = Database::open_in_memory().unwrap();
+        let conv = make_conversation_named(
+            "c1",
+            "C1",
+            "general",
+            void_core::models::ConversationKind::Channel,
+        );
+        db.upsert_conversation(&conv).unwrap();
+        let mut msg = make_message("m1", "c1", "test-slack", "hi", 1_700_000_000);
+        msg.connector = "slack".into();
+        db.upsert_message(&msg).unwrap();
+        assert_eq!(message_for(&db, "m1", "slack").unwrap().id, "m1");
+        let err = message_for(&db, "m1", "telegram").unwrap_err().to_string();
+        assert!(err.contains("not telegram"), "{err}");
+    }
+}

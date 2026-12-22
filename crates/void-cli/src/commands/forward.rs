@@ -3,7 +3,7 @@ use tracing::info;
 
 use crate::service::writes::{self, ForwardParams};
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub struct ForwardArgs {
     /// Message ID to forward
     pub message_id: String,
@@ -26,6 +26,32 @@ pub struct ForwardArgs {
     /// Bcc recipient(s), comma-separated (gmail only)
     #[arg(long)]
     pub bcc: Option<String>,
+}
+
+/// The connector-specific spellings (`void slack|telegram|gmail forward`,
+/// hidden aliases): the generic forward, for a message of `connector`.
+/// `--connection` may only name the message's own connection.
+pub(crate) async fn run_for(
+    connector: &str,
+    connection: Option<&str>,
+    args: &ForwardArgs,
+) -> anyhow::Result<()> {
+    // Guard first, as `void forward` does: no lookup for a refused agent.
+    crate::service::guard::check_outbound_lists(
+        crate::context::void_config(),
+        "forward",
+        &[Some(&args.to), args.cc.as_deref(), args.bcc.as_deref()],
+    )?;
+    let db = crate::context::open_db()?;
+    let msg = super::download::message_for(&db, &args.message_id, connector)?;
+    if let Some(c) = connection.filter(|c| *c != msg.connection_id) {
+        anyhow::bail!(
+            "Message {} belongs to connection '{}', not '{c}': a message is forwarded from its own account.",
+            args.message_id,
+            msg.connection_id
+        );
+    }
+    run(args).await
 }
 
 pub async fn run(args: &ForwardArgs) -> anyhow::Result<()> {

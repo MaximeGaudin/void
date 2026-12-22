@@ -11,9 +11,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 - [Calendar](#calendar)
 - [Gmail](#gmail)
 - [Slack](#slack)
-- [WhatsApp](#whatsapp)
-- [Telegram](#telegram)
-- [LinkedIn](#linkedin)
+- [WhatsApp, Telegram, LinkedIn](#whatsapp-telegram-linkedin)
 - [Connection settings](#connection-settings)
 - [Hooks](#hooks)
 - [System](#system)
@@ -86,6 +84,7 @@ Write commands return what they did: `send`, `reply`, `forward`, `slack schedule
 | `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach, `--at <time>` to schedule delivery (Slack only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
 | `void reply <id> --message <text>` | Reply to a message. `--in-thread` for threaded replies, `--file` to attach, `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note, `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
+| `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. Uses the message's own connection unless `--connection` is given |
 | `void archive <ids...>` | Archive one or more messages (mark as processed). Archiving an id dismisses its whole context group — Slack thread, Slack 1-hour channel group, Gmail thread — and reports `archived_count`. `--before <date>` and `--connector <type>` for bulk archiving |
 | `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `--list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
@@ -127,11 +126,10 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void gmail draft create --subject <s> --body <b>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
 | `void gmail draft update <id> --to <t> --subject <s> --body <b>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
 | `void gmail draft delete <id>` | Delete a draft |
-| `void gmail attachment <id> <attachment-id> --out <path>` | Download an attachment |
-| `void gmail forward <id> --to <recipient>` | Forward a message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
 | `void send --via gmail --to <email> --message <text>` | Send a new email. `--subject`, `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
-| `void forward <id> --to <email>` | Forward a Gmail message (same flags as `void gmail forward`) |
+| `void forward <id> --to <email>` | Forward a Gmail message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
+| `void download <id> --out <path>` | Save the attachments (`--index <N>` for one) |
 
 ## Slack
 
@@ -143,27 +141,13 @@ All Slack subcommands accept `--connection <id>`.
 | `void slack edit <id> --message <text>` | Edit a message you sent |
 | `void slack schedule --channel <c> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
 | `void slack open --users <u1,u2,...>` | Open a DM or group DM with one or more users |
-| `void slack forward <id> --to <channel-or-user>` | Forward a message. `--comment` |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |
 
-## WhatsApp
+## WhatsApp, Telegram, LinkedIn
 
-| Command | Description |
-|---------|-------------|
-| `void whatsapp download <id> --out <path>` | Download media from a message |
+Media and attachments are saved with `void download <id> --out <path>` and messages forwarded with `void forward <id> --to <recipient>`, for every connector.
 
-## Telegram
-
-| Command | Description |
-|---------|-------------|
-| `void telegram download <id> --out <path>` | Download media from a message |
-| `void telegram forward <id> --to <chat>` | Forward a message. `--comment` |
-
-## LinkedIn
-
-| Command | Description |
-|---------|-------------|
-| `void linkedin download <id> --out <path>` | Download message media (via Unipile) |
+The former connector-specific spellings still work as hidden aliases: `void gmail forward`, `void slack forward`, `void telegram forward` (same as `void forward`; `--connection` may only name the message's own connection), and `void slack download [--file-index N]`, `void whatsapp download`, `void telegram download`, `void linkedin download` (same as `void download`), `void gmail attachment <id> <attachment-id> --out <path>`.
 
 ## Connection settings
 

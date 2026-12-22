@@ -317,44 +317,18 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
     }
 }
 
+/// `void gmail forward`: hidden alias of `void forward`.
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
-    crate::service::guard::check_outbound_lists(
-        crate::context::void_config(),
-        "gmail forward",
-        &[Some(&args.to), args.cc.as_deref(), args.bcc.as_deref()],
-    )?;
-    let db = crate::context::open_db()?;
-
-    let msg = crate::commands::resolve::resolve_message(&db, &args.message_id)?;
-    crate::commands::resolve::check_forward_connector(&args.message_id, &msg.connector, "gmail")?;
-
-    let conv = db
-        .get_conversation(&msg.conversation_id)?
-        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
-
-    let conn_id = crate::commands::resolve::resolve_forward_connection(
-        args.connection.as_deref(),
-        &msg.connection_id,
-    );
-    let connector = build_gmail_connector(Some(conn_id))?;
-
-    let fwd_id = connector
-        .forward(
-            &msg.external_id,
-            &conv.external_id,
-            &args.to,
-            void_core::connector::ForwardOptions {
-                comment: args.comment.as_deref(),
-                append_signature: args.signature,
-                signature_from: args.signature_from.as_deref(),
-                cc: args.cc.as_deref(),
-                bcc: args.bcc.as_deref(),
-            },
-        )
-        .await?;
-
-    eprintln!("Message forwarded (id: {fwd_id})");
-    Ok(())
+    let generic = crate::commands::forward::ForwardArgs {
+        message_id: args.message_id.clone(),
+        to: args.to.clone(),
+        comment: args.comment.clone(),
+        signature: args.signature,
+        signature_from: args.signature_from.clone(),
+        cc: args.cc.clone(),
+        bcc: args.bcc.clone(),
+    };
+    crate::commands::forward::run_for("gmail", args.connection.as_deref(), &generic).await
 }
 
 async fn run_attachment(args: &AttachmentArgs) -> anyhow::Result<()> {

@@ -11,7 +11,8 @@ pub struct WhatsAppArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum WhatsAppCommand {
-    /// Download media from a WhatsApp message (requires active sync connection)
+    /// Download media (hidden alias of `void download`)
+    #[command(hide = true)]
     Download(DownloadArgs),
 }
 
@@ -33,21 +34,21 @@ pub async fn run(args: &WhatsAppArgs) -> anyhow::Result<()> {
     }
 }
 
+/// `void whatsapp download`: hidden alias of `void download`.
 async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
-    let cfg = crate::context::void_config();
-
     let db = crate::context::open_db()?;
+    let msg = super::download::message_for(&db, &args.message_id, "whatsapp")?;
+    download(&msg, &args.out, args.connection.as_deref()).await
+}
 
-    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-
-    if msg.connector != "whatsapp" {
-        anyhow::bail!(
-            "Message {} is from connector '{}', not whatsapp.",
-            args.message_id,
-            msg.connector
-        );
-    }
-
+/// Download the media of a WhatsApp message, through the daemon when it
+/// runs (it holds the session), directly otherwise.
+pub(crate) async fn download(
+    msg: &void_core::models::Message,
+    out: &str,
+    connection: Option<&str>,
+) -> anyhow::Result<()> {
+    let cfg = crate::context::void_config();
     let meta = msg
         .metadata
         .as_ref()
@@ -70,7 +71,8 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("No media_type in metadata."))?;
 
-    let connector = build_whatsapp_connector_for_cli(args.connection.as_deref(), cfg)?;
+    let connection = super::resolve::resolve_forward_connection(connection, &msg.connection_id);
+    let connector = build_whatsapp_connector_for_cli(Some(connection), cfg)?;
     let store_path = crate::context::store_path();
     let connection_id = connector.connection_id();
 
@@ -108,6 +110,6 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?
     };
 
-    crate::commands::write_download(&args.out, &data)?;
-    crate::output::emit_download(&args.out, data.len())
+    crate::commands::write_download(out, &data)?;
+    crate::output::emit_download(out, data.len())
 }

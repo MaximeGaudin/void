@@ -297,6 +297,7 @@ fn is_download_proxy_command(args: &[String]) -> bool {
             | Some(("telegram", "download"))
             | Some(("linkedin", "download"))
             | Some(("slack", "download"))
+            | Some(("download", _))
     )
 }
 
@@ -305,13 +306,18 @@ fn is_download_proxy_command(args: &[String]) -> bool {
 /// `slack download` without `--file-index` writes a *directory* when the
 /// message has several files; only single files are pulled back.
 pub fn download_failure_hint(args: &[String]) -> Option<&'static str> {
-    let slack = matches!(proxy_command_verb(args), Some(("slack", "download")));
-    let indexed = args
-        .iter()
-        .any(|a| a == "--file-index" || a.starts_with("--file-index="));
+    let slack = matches!(
+        proxy_command_verb(args),
+        Some(("slack", "download")) | Some(("download", _))
+    );
+    let indexed = args.iter().any(|a| {
+        ["--file-index", "--index"]
+            .iter()
+            .any(|f| a == f || a.starts_with(&format!("{f}=")))
+    });
     (slack && !indexed).then_some(
-        "in remote store mode a Slack message with several files is downloaded one file \
-         at a time: pass --file-index N",
+        "in remote store mode a message with several files is downloaded one file \
+         at a time: pass --index N",
     )
 }
 
@@ -324,6 +330,18 @@ fn proxy_command_verb(args: &[String]) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_download_out_is_staged_and_pulled_back() {
+        let args: Vec<String> = ["download", "m1", "--index", "0", "--out", "/tmp/x.pdf"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let plan = plan_proxy_file_transfer("/store", &args).unwrap();
+        assert!(plan.download.is_some());
+        assert!(download_failure_hint(&["download".into(), "m1".into()]).is_some());
+        assert!(download_failure_hint(&args).is_none());
+    }
 
     /// Regression (issue #155): `--out /dev/stdout` / `--out -` must not be
     /// staged into a file on the remote host; the bytes are streamed back on

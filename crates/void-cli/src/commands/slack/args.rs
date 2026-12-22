@@ -16,11 +16,13 @@ pub enum SlackCommand {
     Schedule(ScheduleArgs),
     /// Open (or get) a direct message or group conversation with one or more users
     Open(OpenArgs),
-    /// Forward a message to another channel or user
+    /// Forward a message (hidden alias of `void forward`)
+    #[command(hide = true)]
     Forward(ForwardArgs),
     /// Show messages saved for later (Slack Later view)
     Saved(super::saved::SavedArgs),
-    /// Download file attachment(s) from a message
+    /// Download file attachment(s) (hidden alias of `void download`)
+    #[command(hide = true)]
     Download(DownloadArgs),
 }
 

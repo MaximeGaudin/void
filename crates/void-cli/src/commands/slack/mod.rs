@@ -7,7 +7,6 @@ pub use args::*;
 
 use chrono::Local;
 use void_core::config::VoidConfig;
-use void_core::connector::Connector;
 
 use crate::commands::connector_factory::build_slack_connector;
 
@@ -23,20 +22,21 @@ pub async fn run(args: &SlackArgs) -> anyhow::Result<()> {
     }
 }
 
+/// `void slack download`: hidden alias of `void download`.
 async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
-    let cfg = load_config();
     let db = crate::context::open_db()?;
+    let msg = super::download::message_for(&db, &args.message_id, "slack")?;
+    download(&msg, &args.out, args.file_index, args.connection.as_deref()).await
+}
 
-    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-
-    if msg.connector != "slack" {
-        anyhow::bail!(
-            "Message {} is from connector '{}', not slack.",
-            args.message_id,
-            msg.connector
-        );
-    }
-
+/// Download the file(s) of a Slack message: the one at `index`, the only
+/// one, or all of them into the directory `out`.
+pub(crate) async fn download(
+    msg: &void_core::models::Message,
+    out: &str,
+    index: Option<usize>,
+    connection: Option<&str>,
+) -> anyhow::Result<()> {
     let files: Vec<serde_json::Value> = msg
         .metadata
         .as_ref()
@@ -49,44 +49,31 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
         anyhow::bail!("Message has no file attachments.");
     }
 
-    let connector = build_slack_connector(args.connection.as_deref(), cfg)?;
+    let connection = super::resolve::resolve_forward_connection(connection, &msg.connection_id);
+    let connector = build_slack_connector(Some(connection), load_config())?;
 
-    if let Some(index) = args.file_index {
-        let file = files.get(index).ok_or_else(|| {
+    let chosen = match index {
+        Some(index) => Some(files.get(index).ok_or_else(|| {
             anyhow::anyhow!(
                 "No file at index {index} (message has {} file(s)).",
                 files.len()
             )
-        })?;
+        })?),
+        None if files.len() == 1 => files.first(),
+        None => None,
+    };
+    if let Some(file) = chosen {
         let data = connector.download_file(file).await?;
-        crate::commands::write_download(&args.out, &data)?;
-        return crate::output::emit_download(&args.out, data.len());
+        crate::commands::write_download(out, &data)?;
+        return crate::output::emit_download(out, data.len());
     }
 
-    if files.len() == 1 {
-        let data = connector.download_file(&files[0]).await?;
-        crate::commands::write_download(&args.out, &data)?;
-        return crate::output::emit_download(&args.out, data.len());
-    }
-
-    std::fs::create_dir_all(&args.out)?;
-    let mut saved = Vec::new();
-    for (i, file) in files.iter().enumerate() {
+    let mut downloaded = Vec::new();
+    for file in &files {
         let name = file.get("name").and_then(|v| v.as_str()).unwrap_or("file");
-        let dest = crate::commands::numbered_download_path(&args.out, i, name)?;
-        match connector.download_file(file).await {
-            Ok(data) => {
-                crate::commands::write_download(dest.to_string_lossy().as_ref(), &data)?;
-                eprintln!("Saved to {} ({} bytes).", dest.display(), data.len());
-                saved.push(serde_json::json!({ "path": dest, "bytes": data.len() }));
-            }
-            Err(e) => {
-                eprintln!("Skipping file {i} ({name}): {e}");
-                saved.push(serde_json::json!({ "index": i, "name": name, "error": e.to_string() }));
-            }
-        }
+        downloaded.push((name.to_string(), connector.download_file(file).await));
     }
-    crate::output::emit(saved)
+    super::download::save_numbered(out, downloaded)
 }
 
 async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
@@ -194,34 +181,15 @@ pub fn parse_schedule_time(input: &str) -> anyhow::Result<i64> {
     )
 }
 
+/// `void slack forward`: hidden alias of `void forward`.
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
-    let cfg = load_config();
-    crate::service::guard::check_outbound_lists(cfg, "slack forward", &[Some(&args.to)])?;
-    let db = crate::context::open_db()?;
-
-    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-
-    super::resolve::check_forward_connector(&args.message_id, &msg.connector, "slack")?;
-
-    let conv = db
-        .get_conversation(&msg.conversation_id)?
-        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
-
-    let conn_id =
-        super::resolve::resolve_forward_connection(args.connection.as_deref(), &msg.connection_id);
-    let connector = build_slack_connector(Some(conn_id), cfg)?;
-
-    let fwd_id = connector
-        .forward(
-            &msg.external_id,
-            &conv.external_id,
-            &args.to,
-            void_core::connector::ForwardOptions::with_comment(args.comment.as_deref()),
-        )
-        .await?;
-
-    eprintln!("Message forwarded (id: {fwd_id})");
-    crate::output::emit(crate::output::outbound_data(&fwd_id, None))
+    let generic = crate::commands::forward::ForwardArgs {
+        message_id: args.message_id.clone(),
+        to: args.to.clone(),
+        comment: args.comment.clone(),
+        ..Default::default()
+    };
+    crate::commands::forward::run_for("slack", args.connection.as_deref(), &generic).await
 }
 
 fn load_config() -> &'static VoidConfig {

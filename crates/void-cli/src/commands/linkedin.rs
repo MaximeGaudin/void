@@ -1,7 +1,5 @@
 use clap::{Args, Subcommand};
 use tracing::debug;
-use void_core::config::settings_string;
-use void_core::models::ConnectorType;
 
 #[derive(Debug, Args)]
 pub struct LinkedInArgs {
@@ -11,7 +9,8 @@ pub struct LinkedInArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum LinkedInCommand {
-    /// Download media from a LinkedIn message
+    /// Download media (hidden alias of `void download`)
+    #[command(hide = true)]
     Download(DownloadArgs),
 }
 
@@ -33,21 +32,20 @@ pub async fn run(args: &LinkedInArgs) -> anyhow::Result<()> {
     }
 }
 
+/// `void linkedin download`: hidden alias of `void download`.
 async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
-    let cfg = crate::context::void_config();
-
     let db = crate::context::open_db()?;
+    let msg = super::download::message_for(&db, &args.message_id, "linkedin")?;
+    download(&msg, &args.out, args.connection.as_deref()).await
+}
 
-    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-
-    if msg.connector != "linkedin" {
-        anyhow::bail!(
-            "Message {} is from connector '{}', not linkedin.",
-            args.message_id,
-            msg.connector
-        );
-    }
-
+/// Download the attachment of a LinkedIn message (via Unipile).
+pub(crate) async fn download(
+    msg: &void_core::models::Message,
+    out: &str,
+    connection: Option<&str>,
+) -> anyhow::Result<()> {
+    let cfg = crate::context::void_config();
     let meta = msg
         .metadata
         .as_ref()
@@ -60,37 +58,14 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("Missing attachment_id in metadata."))?;
 
-    let connection = if let Some(ref id) = args.connection {
-        cfg.find_connection(id)
-            .ok_or_else(|| anyhow::anyhow!("Connection '{id}' not found."))?
-    } else {
-        cfg.find_connection_by_connector("linkedin")
-            .ok_or_else(|| anyhow::anyhow!("No LinkedIn connection configured."))?
-    };
-
-    if connection.connector_type != ConnectorType::from_static(void_linkedin::CONNECTOR_ID) {
-        anyhow::bail!(
-            "Connection '{}' is not a LinkedIn connection.",
-            connection.id
-        );
+    let id = super::resolve::resolve_forward_connection(connection, &msg.connection_id);
+    let connection = cfg
+        .find_connection(id)
+        .ok_or_else(|| anyhow::anyhow!("Connection '{id}' not found."))?;
+    if connection.connector_type.as_str() != void_linkedin::CONNECTOR_ID {
+        anyhow::bail!("Connection '{id}' is not a LinkedIn connection.");
     }
-
-    let api_key = settings_string(&connection.settings, "api_key")
-        .ok_or_else(|| anyhow::anyhow!("missing api_key"))?;
-    let dsn = settings_string(&connection.settings, "dsn")
-        .ok_or_else(|| anyhow::anyhow!("missing dsn"))?;
-    let account_id = settings_string(&connection.settings, "account_id")
-        .ok_or_else(|| anyhow::anyhow!("missing account_id"))?;
-
-    let connector = void_linkedin::connector::LinkedInConnector::new(
-        &connection.id,
-        &api_key,
-        &dsn,
-        &account_id,
-        cfg.sync
-            .poll_interval_secs(void_linkedin::CONNECTOR_ID, 30 * 60),
-        cfg.sync.linkedin_backfill_days(),
-    );
+    let connector = crate::connectors::linkedin::build_linkedin(connection, &cfg.sync)?;
 
     debug!(
         message_id = %unipile_message_id,
@@ -103,6 +78,6 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    crate::commands::write_download(&args.out, &bytes)?;
-    crate::output::emit_download(&args.out, bytes.len())
+    crate::commands::write_download(out, &bytes)?;
+    crate::output::emit_download(out, bytes.len())
 }

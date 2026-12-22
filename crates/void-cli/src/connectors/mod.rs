@@ -7,7 +7,7 @@ mod gmail;
 mod googlenews;
 mod hackernews;
 mod imessage;
-mod linkedin;
+pub(crate) mod linkedin;
 mod reddit;
 mod slack;
 mod telegram;

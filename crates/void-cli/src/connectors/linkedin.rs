@@ -39,6 +39,14 @@ fn build(
     _store_path: &Path,
     sync: &SyncConfig,
 ) -> anyhow::Result<Arc<dyn Connector>> {
+    Ok(Arc::new(build_linkedin(connection, sync)?))
+}
+
+/// The concrete LinkedIn connector (for `void download`).
+pub(crate) fn build_linkedin(
+    connection: &ConnectionConfig,
+    sync: &SyncConfig,
+) -> anyhow::Result<void_linkedin::connector::LinkedInConnector> {
     let api_key = settings_string(&connection.settings, "api_key").ok_or_else(|| {
         anyhow::anyhow!(
             "missing api_key for LinkedIn connection '{}'",
@@ -54,14 +62,14 @@ fn build(
             connection.id
         )
     })?;
-    Ok(Arc::new(void_linkedin::connector::LinkedInConnector::new(
+    Ok(void_linkedin::connector::LinkedInConnector::new(
         &connection.id,
         &api_key,
         &dsn,
         &account_id,
         sync.poll_interval_secs(void_linkedin::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS),
         sync.linkedin_backfill_days(),
-    )))
+    ))
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {
