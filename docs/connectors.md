@@ -59,6 +59,8 @@ Built-in OAuth2 credentials are included — **no Google Cloud setup required**:
 
 Gmail and Calendar share the same OAuth credentials, so adding the second one after the first is instant. By default Calendar syncs your primary calendar; list more with `calendar_ids`.
 
+Calendar keeps a window of events from 30 days ago to 90 days ahead, with recurring meetings expanded into one event per occurrence. Changes are picked up with `syncToken` polling, and the window rolls forward automatically when less than 60 days are left, so unchanged recurring meetings keep appearing.
+
 Gmail API calls from the CLI and the sync daemon share a per-account token bucket in the local store (~90 requests / minute) so they do not stampede after a quota error.
 
 ## LinkedIn (Unipile)

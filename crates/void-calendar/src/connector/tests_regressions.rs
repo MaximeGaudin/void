@@ -179,3 +179,60 @@ async fn server_error_with_410_in_the_url_is_an_error() {
     let c = conn(&server, &["primary"]);
     assert!(c.incremental_sync(&db).await.is_err());
 }
+
+fn windowed_requests(reqs: &[wiremock::Request]) -> usize {
+    reqs.iter()
+        .filter(|r| r.url.query().unwrap_or("").contains("timeMin"))
+        .count()
+}
+
+// CAL-02: an old window is extended, and its instances are stored.
+#[tokio::test]
+async fn window_is_rolled_forward_when_it_runs_out() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let in_70_days = (chrono::Utc::now() + chrono::Duration::days(70))
+        .format("%Y-%m-%d")
+        .to_string();
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("syncToken", "tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [], "nextSyncToken": "tok"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("singleEvents", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [timed_event("weekly_20270301T100000Z", "Team sync", &in_70_days)]
+        })))
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap();
+    let ten_days = (chrono::Utc::now() + chrono::Duration::days(10)).timestamp();
+    db.set_sync_state("cal", "window_end:primary", &ten_days.to_string())
+        .unwrap();
+
+    let c = conn(&server, &["primary"]);
+    c.initial_sync(&db).await.unwrap(); // restart with a token
+    c.incremental_sync(&db).await.unwrap();
+    assert_eq!(stored_titles(&db), ["Team sync"]);
+    let end: i64 = db
+        .get_sync_state("cal", "window_end:primary")
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(end > (chrono::Utc::now() + chrono::Duration::days(80)).timestamp());
+
+    // Window now far ahead: the next poll makes no windowed request.
+    let before = windowed_requests(&server.received_requests().await.unwrap());
+    c.incremental_sync(&db).await.unwrap();
+    let after = windowed_requests(&server.received_requests().await.unwrap());
+    assert_eq!(before, 1);
+    assert_eq!(after, 1);
+}

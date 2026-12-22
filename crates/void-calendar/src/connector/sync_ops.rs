@@ -11,6 +11,13 @@ use crate::error::CalendarError;
 const BACKFILL_PAST_DAYS: i64 = 30;
 /// Days ahead materialised by a backfill.
 const BACKFILL_FUTURE_DAYS: i64 = 90;
+/// Extend the materialised window once less than this many days are left.
+///
+/// Recurring events are only expanded into instances by windowed listings
+/// (`singleEvents=true`); the sync-token feed returns changes only. Without a
+/// rolling window, an unchanged weekly meeting disappears once the first
+/// backfill's horizon has passed.
+const WINDOW_MIN_AHEAD_DAYS: i64 = 60;
 
 impl CalendarConnector {
     pub(crate) async fn get_client(&self) -> anyhow::Result<CalendarApiClient> {
@@ -53,6 +60,51 @@ impl CalendarConnector {
         Ok(db
             .get_sync_state(&self.connection_id, &Self::sync_token_key(cal_id))?
             .filter(|t| !t.is_empty()))
+    }
+
+    fn window_end_key(cal_id: &str) -> String {
+        format!("window_end:{cal_id}")
+    }
+
+    /// End (Unix seconds) of the window already materialised for `cal_id`.
+    fn window_end(&self, db: &Database, cal_id: &str) -> anyhow::Result<Option<i64>> {
+        Ok(db
+            .get_sync_state(&self.connection_id, &Self::window_end_key(cal_id))?
+            .and_then(|v| v.parse().ok()))
+    }
+
+    fn set_window_end(&self, db: &Database, cal_id: &str, end: i64) -> anyhow::Result<()> {
+        db.set_sync_state(
+            &self.connection_id,
+            &Self::window_end_key(cal_id),
+            &end.to_string(),
+        )?;
+        Ok(())
+    }
+
+    /// Materialise `[window_end, now + 90 days]` when the stored window ends
+    /// within 60 days. Stores from before the window was tracked have no end:
+    /// they get `[now, now + 90 days]` once.
+    async fn extend_window(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+    ) -> anyhow::Result<()> {
+        let now = chrono::Utc::now();
+        let stored_end = self.window_end(db, cal_id)?;
+        let threshold = (now + chrono::Duration::days(WINDOW_MIN_AHEAD_DAYS)).timestamp();
+        if stored_end.is_some_and(|end| end >= threshold) {
+            return Ok(());
+        }
+        let from = stored_end
+            .and_then(|end| chrono::DateTime::from_timestamp(end, 0))
+            .unwrap_or(now);
+        let to = now + chrono::Duration::days(BACKFILL_FUTURE_DAYS);
+        let stored = self.backfill_range(api, db, cal_id, from, to).await?;
+        self.set_window_end(db, cal_id, to.timestamp())?;
+        info!(connection_id = %self.connection_id, calendar = %cal_id, stored, "Calendar window extended");
+        Ok(())
     }
 
     fn clear_sync_token(&self, db: &Database, cal_id: &str) -> anyhow::Result<()> {
@@ -103,8 +155,25 @@ impl CalendarConnector {
         cal_id: &str,
     ) -> anyhow::Result<u64> {
         let now = chrono::Utc::now();
-        let time_min = (now - chrono::Duration::days(BACKFILL_PAST_DAYS)).to_rfc3339();
-        let time_max = (now + chrono::Duration::days(BACKFILL_FUTURE_DAYS)).to_rfc3339();
+        let from = now - chrono::Duration::days(BACKFILL_PAST_DAYS);
+        let to = now + chrono::Duration::days(BACKFILL_FUTURE_DAYS);
+        let stored = self.backfill_range(api, db, cal_id, from, to).await?;
+        self.set_window_end(db, cal_id, to.timestamp())?;
+        Ok(stored)
+    }
+
+    /// List `[from, to]` of `cal_id` with recurring events expanded into
+    /// instances and store every event. Returns how many were stored.
+    async fn backfill_range(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+        from: chrono::DateTime<chrono::Utc>,
+        to: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<u64> {
+        let time_min = from.to_rfc3339();
+        let time_max = to.to_rfc3339();
 
         let mut stored = 0u64;
         let mut page_token: Option<String> = None;
@@ -257,6 +326,7 @@ impl CalendarConnector {
                 }
                 Err(e) => return Err(e.into()),
             }
+            self.extend_window(&api, db, cal_id).await?;
         }
         Ok(())
     }
