@@ -85,6 +85,39 @@ pub struct SyncArgs {
     pub daemon_inner: bool,
 }
 
+/// What a `void sync` invocation does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Print the daemon and connector status.
+    Status,
+    /// Stop the running daemon.
+    Stop,
+    /// Start a detached daemon (`start --daemon`, `restart --daemon`, ...).
+    Daemon,
+    /// The detached child itself (internal).
+    DaemonInner,
+    /// Sync in the foreground until Ctrl+C.
+    Foreground,
+}
+
+impl SyncArgs {
+    /// The one thing these options ask for. clap already rejects
+    /// contradictory combinations (`--status --stop`, `--daemon --stop`).
+    pub fn mode(&self) -> SyncMode {
+        if self.status {
+            SyncMode::Status
+        } else if self.stop {
+            SyncMode::Stop
+        } else if self.daemon {
+            SyncMode::Daemon
+        } else if self.daemon_inner {
+            SyncMode::DaemonInner
+        } else {
+            SyncMode::Foreground
+        }
+    }
+}
+
 /// clap `value_parser` for a comma-separated connector list: canonical ids,
 /// comma-joined; any unknown name is an error.
 fn connector_list_arg(s: &str) -> Result<String, String> {

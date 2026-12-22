@@ -246,22 +246,24 @@ pub fn run() -> anyhow::Result<()> {
     )?;
 
     if let Some(Command::Sync(ref sync)) = cli.command {
+        use commands::sync::SyncMode;
         let args = &sync.to_args();
-        if args.status {
-            return commands::sync::show_status();
-        }
-        if args.stop {
-            if context::is_remote() {
-                context::ensure_local_sync_allowed()?;
+        match args.mode() {
+            SyncMode::Status => return commands::sync::show_status(),
+            SyncMode::Stop => {
+                if context::is_remote() {
+                    context::ensure_local_sync_allowed()?;
+                }
+                return commands::sync::stop_daemon();
             }
-            return commands::sync::stop_daemon();
-        }
-        if args.daemon {
-            context::ensure_local_sync_allowed()?;
-            return commands::sync::daemonize(args, cli.verbose);
-        }
-        if args.daemon_inner {
-            return commands::sync::run_daemon_inner(args, cli.verbose);
+            SyncMode::Daemon => {
+                context::ensure_local_sync_allowed()?;
+                return commands::sync::daemonize(args, cli.verbose);
+            }
+            // Spawned by `Daemon` above, which already checked the store mode.
+            SyncMode::DaemonInner => return commands::sync::run_daemon_inner(args, cli.verbose),
+            // Runs below, after the remote-mode check.
+            SyncMode::Foreground => {}
         }
     }
 
@@ -365,6 +367,33 @@ mod tests {
 
     fn parse_err(args: &[&str]) -> clap::Error {
         Cli::try_parse_from(args).expect_err("should fail to parse")
+    }
+
+    #[test]
+    fn sync_spellings_map_to_one_mode() {
+        use commands::sync::SyncMode;
+        let mode = |args: &[&str]| match parse(args).command {
+            Some(Command::Sync(s)) => s.to_args().mode(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(mode(&["void", "sync"]), SyncMode::Foreground);
+        assert_eq!(mode(&["void", "sync", "start"]), SyncMode::Foreground);
+        assert_eq!(
+            mode(&["void", "sync", "start", "--daemon"]),
+            SyncMode::Daemon
+        );
+        assert_eq!(mode(&["void", "sync", "--daemon"]), SyncMode::Daemon);
+        assert_eq!(
+            mode(&["void", "sync", "restart", "--daemon"]),
+            SyncMode::Daemon
+        );
+        assert_eq!(mode(&["void", "sync", "status"]), SyncMode::Status);
+        assert_eq!(mode(&["void", "sync", "--status"]), SyncMode::Status);
+        assert_eq!(mode(&["void", "sync", "stop"]), SyncMode::Stop);
+        assert_eq!(
+            mode(&["void", "sync", "--daemon-inner"]),
+            SyncMode::DaemonInner
+        );
     }
 
     #[test]
