@@ -17,9 +17,9 @@ pub(crate) fn pick_connector_action(
     name: &str,
     existing_indices: &[usize],
     cfg: &VoidConfig,
-) -> ConnectorAction {
-    if existing_indices.is_empty() {
-        if confirm_default_yes(&format!("Set up {name}?")) {
+) -> anyhow::Result<ConnectorAction> {
+    Ok(if existing_indices.is_empty() {
+        if confirm_default_yes(&format!("Set up {name}?"))? {
             ConnectorAction::Add
         } else {
             ConnectorAction::Skip
@@ -37,7 +37,7 @@ pub(crate) fn pick_connector_action(
                 "Add another connection",
                 "Skip",
             ],
-        );
+        )?;
         match choice {
             0 => ConnectorAction::Keep,
             1 => ConnectorAction::Replace(idx),
@@ -63,13 +63,13 @@ pub(crate) fn pick_connector_action(
                 "Add another connection",
                 "Skip",
             ],
-        );
+        )?;
         match choice {
             0 => ConnectorAction::Keep,
             1 => ConnectorAction::Add,
             _ => ConnectorAction::Skip,
         }
-    }
+    })
 }
 
 pub(crate) async fn authenticate_connection(

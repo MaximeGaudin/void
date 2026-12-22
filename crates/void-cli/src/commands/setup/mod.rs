@@ -72,7 +72,7 @@ pub async fn run() -> anyhow::Result<()> {
             eprintln!();
         }
 
-        let choice = select("What would you like to do?", &options);
+        let choice = select("What would you like to do?", &options)?;
 
         let action_idx = if cfg.connections.is_empty() {
             match choice {

@@ -29,7 +29,7 @@ pub(crate) async fn obtain_refresh_token(
             eprintln!();
             let pasted = crate::commands::setup::prompt::prompt(
                 "Paste the authorization code or full redirect URL here: ",
-            );
+            )?;
             extract_code_from_input(&pasted, &state)?
         }
     };

@@ -48,7 +48,7 @@ pub(crate) async fn setup_withings(
             .map(|(i, _)| i)
             .collect();
 
-        match pick_connector_action("Withings", &existing, cfg) {
+        match pick_connector_action("Withings", &existing, cfg)? {
             ConnectorAction::Skip | ConnectorAction::Keep => return Ok(()),
             ConnectorAction::Replace(idx) => {
                 cfg.connections.remove(idx);
@@ -58,13 +58,13 @@ pub(crate) async fn setup_withings(
     }
 
     eprintln!();
-    let client_id = prompt("Withings client ID: ");
+    let client_id = prompt("Withings client ID: ")?;
     if client_id.trim().is_empty() {
         anyhow::bail!("Withings client ID is required");
     }
 
     eprintln!();
-    let client_secret = prompt("Withings client secret: ");
+    let client_secret = prompt("Withings client secret: ")?;
     if client_secret.trim().is_empty() {
         anyhow::bail!("Withings client secret is required");
     }
@@ -76,7 +76,7 @@ pub(crate) async fn setup_withings(
     let stream_input = prompt_default(
         "Streams",
         "measures, activity, sleep, workouts, heart, devices",
-    );
+    )?;
     let stream_values: Vec<String> = stream_input
         .split(',')
         .map(|s| s.trim().to_string())
@@ -86,12 +86,12 @@ pub(crate) async fn setup_withings(
 
     eprintln!();
     eprintln!("How far back should the first sync reach?");
-    let backfill_input = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string());
+    let backfill_input = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string())?;
     let backfill_days: u32 = backfill_input.parse().unwrap_or(DEFAULT_BACKFILL_DAYS);
 
     // The token file is keyed by connection id, so the name comes before the
     // browser flow.
-    let connection_id = prompt_default("\nAccount name", "withings");
+    let connection_id = prompt_default("\nAccount name", "withings")?;
 
     eprintln!();
     eprintln!("Withings only gives 30 seconds to redeem the authorization code,");

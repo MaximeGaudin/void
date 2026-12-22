@@ -131,13 +131,18 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         if !failed_connections.is_empty() {
             eprintln!("\n[!!] Some connections failed health checks.");
             issues += failed_connections.len();
-            if !args.non_interactive {
+            let interactive =
+                !args.non_interactive && std::io::IsTerminal::is_terminal(&std::io::stdin());
+            if !interactive && !args.non_interactive {
+                eprintln!("     stdin is not a terminal; re-authenticate with `void setup`.");
+            }
+            if interactive {
                 let mut cfg_mut = cfg.clone();
                 for conn_config in failed_connections {
                     if confirm_default_yes(&format!(
                         "Would you like to re-authenticate connection '{}'?",
                         conn_config.id
-                    )) {
+                    ))? {
                         eprintln!("Re-authenticating {}...", conn_config.id);
                         if let Some(idx) = cfg_mut
                             .connections

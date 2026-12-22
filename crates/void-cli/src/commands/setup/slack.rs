@@ -28,7 +28,7 @@ pub(crate) async fn setup_slack(
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("Slack", &existing, cfg);
+        let action = pick_connector_action("Slack", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -59,7 +59,7 @@ pub(crate) async fn setup_slack(
     eprintln!("└─────────────────────────────────────────────────────────┘");
     eprintln!();
 
-    if !confirm_typed("Please confirm you understand the above.", "user not bot") {
+    if !confirm_typed("Please confirm you understand the above.", "user not bot")? {
         eprintln!("  Slack setup skipped.");
         return Ok(());
     }
@@ -72,7 +72,7 @@ pub(crate) async fn setup_slack(
     eprintln!("  2. Click \"Create New App\" > \"From scratch\"");
     eprintln!("  3. Pick a name (e.g. \"Void\") and select your workspace");
     eprintln!();
-    if !confirm_default_yes("Done? Continue to next step") {
+    if !confirm_default_yes("Done? Continue to next step")? {
         eprintln!("  Slack setup skipped.");
         return Ok(());
     }
@@ -100,7 +100,7 @@ pub(crate) async fn setup_slack(
     eprintln!("    search:read         — Search workspace content (Saved for Later)");
     eprintln!("    users:read          — View people in the workspace");
     eprintln!();
-    if !confirm_default_yes("Done? Continue to next step") {
+    if !confirm_default_yes("Done? Continue to next step")? {
         eprintln!("  Slack setup skipped.");
         return Ok(());
     }
@@ -117,7 +117,7 @@ pub(crate) async fn setup_slack(
     eprintln!("    • Click \"Generate\"");
     eprintln!("  Save this token — it starts with xapp-");
     eprintln!();
-    if !confirm_default_yes("Done? Continue to next step") {
+    if !confirm_default_yes("Done? Continue to next step")? {
         eprintln!("  Slack setup skipped.");
         return Ok(());
     }
@@ -139,7 +139,7 @@ pub(crate) async fn setup_slack(
     eprintln!();
     eprintln!("  Click \"Save Changes\" at the bottom.");
     eprintln!();
-    if !confirm_default_yes("Done? Continue to next step") {
+    if !confirm_default_yes("Done? Continue to next step")? {
         eprintln!("  Slack setup skipped.");
         return Ok(());
     }
@@ -158,19 +158,19 @@ pub(crate) async fn setup_slack(
     eprintln!("                                      > \"App-Level Tokens\"");
     eprintln!();
 
-    let user_token = prompt("User OAuth Token (xoxp-...): ");
+    let user_token = prompt("User OAuth Token (xoxp-...): ")?;
     if user_token.is_empty() {
         eprintln!("  Skipped (no token provided).");
         return Ok(());
     }
 
-    let app_token = prompt("App-Level Token  (xapp-...): ");
+    let app_token = prompt("App-Level Token  (xapp-...): ")?;
     if app_token.is_empty() {
         eprintln!("  Skipped (no token provided).");
         return Ok(());
     }
 
-    let connection_id = prompt_default("Connection name", "slack");
+    let connection_id = prompt_default("Connection name", "slack")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "app_token", &app_token);
@@ -183,7 +183,7 @@ pub(crate) async fn setup_slack(
         settings,
     };
 
-    if confirm_default_yes("Verify tokens now?") {
+    if confirm_default_yes("Verify tokens now?")? {
         match authenticate_connection(&connection, store_path).await {
             Ok(()) => eprintln!("  ✓ Slack tokens verified successfully."),
             Err(e) => {
@@ -212,10 +212,10 @@ pub(crate) async fn setup_slack(
     eprintln!("     Copy the Refresh Token (starts with xoxe-).");
     eprintln!();
 
-    if confirm_default_yes("Set up auto-repair?") {
-        let input_app_id = prompt("App ID (e.g. A012ABCD0A0): ");
+    if confirm_default_yes("Set up auto-repair?")? {
+        let input_app_id = prompt("App ID (e.g. A012ABCD0A0): ")?;
         if !input_app_id.is_empty() {
-            let refresh_token = prompt("Config Refresh Token (xoxe-...): ");
+            let refresh_token = prompt("Config Refresh Token (xoxe-...): ")?;
             if !refresh_token.is_empty() {
                 settings_set_opt_string(&mut connection.settings, "app_id", Some(input_app_id));
                 settings_set_opt_string(

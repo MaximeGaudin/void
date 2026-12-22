@@ -28,7 +28,7 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("Circleback", &existing, cfg);
+        let action = pick_connector_action("Circleback", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -40,7 +40,7 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
     }
 
     eprintln!();
-    let api_key = prompt("Circleback API key: ");
+    let api_key = prompt("Circleback API key: ")?;
     let api_key = api_key.trim().to_string();
     if api_key.is_empty() {
         anyhow::bail!("Circleback API key is required");
@@ -55,14 +55,14 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
 
     eprintln!();
     eprintln!("How far back to import on the first sync (0 = everything).");
-    let backfill_days: u32 = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string())
+    let backfill_days: u32 = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string())?
         .trim()
         .parse()
         .unwrap_or(DEFAULT_BACKFILL_DAYS);
     let include_transcript =
-        confirm_default_yes("Import full transcripts (one message per speaker turn)?");
+        confirm_default_yes("Import full transcripts (one message per speaker turn)?")?;
 
-    let connection_id = prompt_default("\nAccount name", "circleback");
+    let connection_id = prompt_default("\nAccount name", "circleback")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "api_key", &api_key);

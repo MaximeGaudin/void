@@ -30,7 +30,7 @@ pub(crate) async fn setup_calendar(
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("Google Calendar", &existing, cfg);
+        let action = pick_connector_action("Google Calendar", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -54,12 +54,12 @@ pub(crate) async fn setup_calendar(
     let custom_creds = if let Some(ref existing_path) = existing_custom_creds {
         eprintln!("You have a custom credentials file configured: {existing_path}");
         eprintln!();
-        if confirm_default_yes("Reuse this credentials file?") {
+        if confirm_default_yes("Reuse this credentials file?")? {
             Some(existing_path.clone())
-        } else if confirm("Use built-in credentials instead?") {
+        } else if confirm("Use built-in credentials instead?")? {
             None
         } else {
-            let path = prompt("Path to Google Cloud credentials JSON: ");
+            let path = prompt("Path to Google Cloud credentials JSON: ")?;
             if path.is_empty() {
                 None
             } else {
@@ -74,14 +74,14 @@ pub(crate) async fn setup_calendar(
     eprintln!("Which calendars should Void sync?");
     eprintln!("Enter calendar IDs separated by commas.");
     eprintln!("Use \"primary\" for your main calendar.");
-    let cal_input = prompt_default("Calendar IDs", "primary");
+    let cal_input = prompt_default("Calendar IDs", "primary")?;
     let calendar_ids: Vec<String> = cal_input
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
 
-    let connection_id = prompt_default("Connection name", "calendar");
+    let connection_id = prompt_default("Connection name", "calendar")?;
 
     let mut settings = empty_settings();
     settings_set_opt_string(&mut settings, "credentials_file", custom_creds);
@@ -94,7 +94,7 @@ pub(crate) async fn setup_calendar(
         settings,
     };
 
-    if confirm_default_yes("Authenticate now? (opens browser for Google sign-in)") {
+    if confirm_default_yes("Authenticate now? (opens browser for Google sign-in)")? {
         match authenticate_connection(&connection, store_path).await {
             Ok(()) => eprintln!("  ✓ Calendar authenticated successfully."),
             Err(e) => {

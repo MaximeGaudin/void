@@ -29,7 +29,7 @@ pub(crate) async fn setup_linkedin(
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("LinkedIn", &existing, cfg);
+        let action = pick_connector_action("LinkedIn", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -41,7 +41,7 @@ pub(crate) async fn setup_linkedin(
     }
 
     eprintln!();
-    let api_key = prompt("Unipile API key: ");
+    let api_key = prompt("Unipile API key: ")?;
     if api_key.trim().is_empty() {
         anyhow::bail!("API key is required.");
     }
@@ -49,16 +49,16 @@ pub(crate) async fn setup_linkedin(
     eprintln!();
     eprintln!("DSN is your Unipile API host (from the dashboard).");
     eprintln!("  Examples: api45.unipile.com:17560  or  https://api1.unipile.com:13111");
-    let dsn = prompt_default("Unipile DSN", "api1.unipile.com:13111");
+    let dsn = prompt_default("Unipile DSN", "api1.unipile.com:13111")?;
 
     eprintln!();
     eprintln!("Account ID is the Unipile id of your connected LinkedIn account.");
-    let account_id = prompt("Unipile account ID: ");
+    let account_id = prompt("Unipile account ID: ")?;
     if account_id.trim().is_empty() {
         anyhow::bail!("Account ID is required.");
     }
 
-    let connection_id = prompt_default("\nConnection name", "linkedin");
+    let connection_id = prompt_default("\nConnection name", "linkedin")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "api_key", api_key.trim());

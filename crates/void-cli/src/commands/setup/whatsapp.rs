@@ -26,7 +26,7 @@ pub(crate) async fn setup_whatsapp(
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("WhatsApp", &existing, cfg);
+        let action = pick_connector_action("WhatsApp", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -37,7 +37,7 @@ pub(crate) async fn setup_whatsapp(
         }
     }
 
-    let connection_id = prompt_default("\nAccount name", "whatsapp");
+    let connection_id = prompt_default("\nAccount name", "whatsapp")?;
 
     let connection = ConnectionConfig {
         id: connection_id.clone(),
@@ -53,7 +53,7 @@ pub(crate) async fn setup_whatsapp(
     eprintln!("then scan the code.");
     eprintln!();
 
-    if confirm_default_yes("Pair now?") {
+    if confirm_default_yes("Pair now?")? {
         match authenticate_connection(&connection, store_path).await {
             Ok(()) => eprintln!("  ✓ WhatsApp paired successfully."),
             Err(e) => {

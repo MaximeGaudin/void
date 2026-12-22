@@ -22,7 +22,7 @@ pub(crate) fn setup_hackernews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("Hacker News", &existing, cfg);
+        let action = pick_connector_action("Hacker News", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -37,7 +37,7 @@ pub(crate) fn setup_hackernews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
     eprintln!("Enter keywords to watch (comma-separated).");
     eprintln!("Stories whose title contains any of these keywords will land in your inbox.");
     eprintln!("Leave empty to get all stories above the minimum score.");
-    let kw_input = prompt("Keywords: ");
+    let kw_input = prompt("Keywords: ")?;
     let keywords: Vec<String> = kw_input
         .split(',')
         .map(|s| s.trim().to_lowercase())
@@ -46,10 +46,10 @@ pub(crate) fn setup_hackernews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
 
     eprintln!();
     eprintln!("Minimum score for a story to appear in your inbox.");
-    let min_score_input = prompt_default("Minimum score", "100");
+    let min_score_input = prompt_default("Minimum score", "100")?;
     let min_score: u32 = min_score_input.parse().unwrap_or(100);
 
-    let connection_id = prompt_default("\nAccount name", "hackernews");
+    let connection_id = prompt_default("\nAccount name", "hackernews")?;
 
     let mut settings = empty_settings();
     settings_set_string_list(&mut settings, "keywords", &keywords);

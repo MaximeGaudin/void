@@ -48,7 +48,7 @@ pub(crate) async fn exit_setup(cfg: &VoidConfig) -> anyhow::Result<()> {
             eprintln!("  • {} ({})", acc.id, acc.connector_type);
         }
         eprintln!();
-        if confirm_default_yes("Start syncing now? (`void sync --daemon`)") {
+        if confirm_default_yes("Start syncing now? (`void sync --daemon`)")? {
             eprintln!();
             let args = sync::SyncArgs {
                 connectors: None,

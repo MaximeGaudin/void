@@ -26,7 +26,7 @@ pub(crate) async fn setup_telegram(
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("Telegram", &existing, cfg);
+        let action = pick_connector_action("Telegram", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -37,7 +37,7 @@ pub(crate) async fn setup_telegram(
         }
     }
 
-    let connection_id = prompt_default("\nAccount name", "telegram");
+    let connection_id = prompt_default("\nAccount name", "telegram")?;
 
     let connection = ConnectionConfig {
         id: connection_id.clone(),
@@ -53,7 +53,7 @@ pub(crate) async fn setup_telegram(
     eprintln!("then scan the code.");
     eprintln!();
 
-    if confirm_default_yes("Pair now?") {
+    if confirm_default_yes("Pair now?")? {
         match authenticate_connection(&connection, store_path).await {
             Ok(()) => eprintln!("  ✓ Telegram paired successfully."),
             Err(e) => {

@@ -32,7 +32,7 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("Reddit", &existing, cfg);
+        let action = pick_connector_action("Reddit", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -44,13 +44,13 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     }
 
     eprintln!();
-    let client_id = prompt("Reddit client ID: ");
+    let client_id = prompt("Reddit client ID: ")?;
     if client_id.trim().is_empty() {
         anyhow::bail!("Reddit client ID is required");
     }
 
     eprintln!();
-    let client_secret = prompt("Reddit client secret: ");
+    let client_secret = prompt("Reddit client secret: ")?;
     if client_secret.trim().is_empty() {
         anyhow::bail!("Reddit client secret is required");
     }
@@ -58,7 +58,7 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     eprintln!();
     eprintln!("Enter subreddits to watch (comma-separated, without r/ prefix).");
     eprintln!("Example: rust, programming, startups");
-    let sub_input = prompt("Subreddits: ");
+    let sub_input = prompt("Subreddits: ")?;
     let subreddits: Vec<String> = sub_input
         .split(',')
         .map(|s| s.trim().trim_start_matches("r/").to_lowercase())
@@ -72,7 +72,7 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     eprintln!("Enter keywords to watch (comma-separated).");
     eprintln!("Posts whose title contains any of these keywords will land in your inbox.");
     eprintln!("Leave empty to get all posts above the minimum score.");
-    let kw_input = prompt("Keywords: ");
+    let kw_input = prompt("Keywords: ")?;
     let keywords: Vec<String> = kw_input
         .split(',')
         .map(|s| s.trim().to_lowercase())
@@ -81,12 +81,12 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
 
     eprintln!();
     eprintln!("Minimum score (upvotes) for a post to appear in your inbox.");
-    let min_score_input = prompt_default("Minimum score", "50");
+    let min_score_input = prompt_default("Minimum score", "50")?;
     let min_score: u32 = min_score_input.parse().unwrap_or(50);
 
     let refresh_token = if confirm_default_yes(
         "Enable commenting? (opens browser for Reddit authorization; stores refresh token)",
-    ) {
+    )? {
         match oauth::obtain_refresh_token(&client_id, &client_secret).await {
             Ok(token) => {
                 eprintln!("  ✓ Reddit commenting authorized.");
@@ -102,7 +102,7 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
         None
     };
 
-    let connection_id = prompt_default("\nAccount name", "reddit");
+    let connection_id = prompt_default("\nAccount name", "reddit")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "client_id", client_id.trim());

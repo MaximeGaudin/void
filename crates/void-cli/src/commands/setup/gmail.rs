@@ -28,7 +28,7 @@ pub(crate) async fn setup_gmail(
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("Gmail", &existing, cfg);
+        let action = pick_connector_action("Gmail", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -44,10 +44,10 @@ pub(crate) async fn setup_gmail(
     eprintln!("You can use your own credentials file, or use the built-in ones.");
     eprintln!();
 
-    let custom_creds = if confirm_default_yes("Use built-in credentials? (recommended)") {
+    let custom_creds = if confirm_default_yes("Use built-in credentials? (recommended)")? {
         None
     } else {
-        let path = prompt("Path to Google Cloud credentials JSON: ");
+        let path = prompt("Path to Google Cloud credentials JSON: ")?;
         if path.is_empty() {
             eprintln!("  Skipped (no path provided).");
             return Ok(());
@@ -55,14 +55,14 @@ pub(crate) async fn setup_gmail(
         let expanded = config::expand_tilde(&path);
         if !expanded.exists() {
             eprintln!("  Warning: file not found at {}", expanded.display());
-            if !confirm("  Continue anyway?") {
+            if !confirm("  Continue anyway?")? {
                 return Ok(());
             }
         }
         Some(path)
     };
 
-    let connection_id = prompt_default("Connection name", "gmail");
+    let connection_id = prompt_default("Connection name", "gmail")?;
 
     let mut settings = empty_settings();
     settings_set_opt_string(&mut settings, "credentials_file", custom_creds);
@@ -74,7 +74,7 @@ pub(crate) async fn setup_gmail(
         settings,
     };
 
-    if confirm_default_yes("Authenticate now? (opens browser for Google sign-in)") {
+    if confirm_default_yes("Authenticate now? (opens browser for Google sign-in)")? {
         match authenticate_connection(&connection, store_path).await {
             Ok(()) => eprintln!("  ✓ Gmail authenticated successfully."),
             Err(e) => {

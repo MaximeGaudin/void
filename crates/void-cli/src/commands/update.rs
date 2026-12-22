@@ -500,7 +500,12 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if !args.yes && !confirm_default_yes(&format!("Update void {current} -> {latest}?")) {
+    if !args.yes && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        anyhow::bail!(
+            "stdin is not a terminal, so the update cannot be confirmed; re-run with `void update -y`"
+        );
+    }
+    if !args.yes && !confirm_default_yes(&format!("Update void {current} -> {latest}?"))? {
         eprintln!("Update cancelled.");
         return Ok(());
     }

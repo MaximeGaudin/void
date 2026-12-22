@@ -27,7 +27,7 @@ pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Re
             .map(|(i, _)| i)
             .collect();
 
-        match pick_connector_action("iMessage", &existing, cfg) {
+        match pick_connector_action("iMessage", &existing, cfg)? {
             ConnectorAction::Skip | ConnectorAction::Keep => return Ok(()),
             ConnectorAction::Replace(idx) => {
                 cfg.connections.remove(idx);
@@ -47,7 +47,7 @@ pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Re
     let default_path = void_imessage::connector_default_db_path()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "~/Library/Messages/chat.db".to_string());
-    let db_path = prompt_default("\nMessages database path", &default_path);
+    let db_path = prompt_default("\nMessages database path", &default_path)?;
 
     // Report the permission state now rather than letting the first sync fail
     // in the background where nobody is watching.
@@ -56,7 +56,7 @@ pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Re
         Err(e) => eprintln!("\n⚠️  Could not stat {db_path}: {e}"),
     }
 
-    let connection_id = prompt_default("\nAccount name", "imessage");
+    let connection_id = prompt_default("\nAccount name", "imessage")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "db_path", &db_path);

@@ -69,7 +69,7 @@ pub(crate) fn edit_config_file(
                 let choice = super::prompt::select(
                     "What would you like to do?",
                     &["Edit again", "Discard my changes"],
-                );
+                )?;
                 if choice == 1 {
                     eprintln!("  Edit discarded.");
                     break Ok(previous.clone());

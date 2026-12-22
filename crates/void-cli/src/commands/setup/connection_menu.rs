@@ -12,7 +12,7 @@ use super::prompt::{prompt, select, separator};
 pub(crate) async fn add_connection(cfg: &mut VoidConfig, store_path: &Path) -> anyhow::Result<()> {
     let plugins = connectors::all();
     let labels: Vec<&str> = plugins.iter().map(|p| p.menu_label).collect();
-    let choice = select("Which connector type?", &labels);
+    let choice = select("Which connector type?", &labels)?;
 
     separator();
     let plugin = plugins[choice];
@@ -38,7 +38,7 @@ pub(crate) fn remove_connection(cfg: &mut VoidConfig) -> anyhow::Result<()> {
         .collect();
     let options_refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
 
-    let choice = select("Which connection would you like to remove?", &options_refs);
+    let choice = select("Which connection would you like to remove?", &options_refs)?;
     cfg.connections.remove(choice);
     Ok(())
 }
@@ -59,8 +59,8 @@ pub(crate) fn rename_connection(
         .collect();
     let options_refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
 
-    let choice = select("Which connection would you like to rename?", &options_refs);
-    let new_name = prompt("New connection name: ");
+    let choice = select("Which connection would you like to rename?", &options_refs)?;
+    let new_name = prompt("New connection name: ")?;
     if new_name.is_empty() {
         return Ok(false);
     }
@@ -93,7 +93,7 @@ pub(crate) async fn reauthenticate_connection(
     let choice = select(
         "Which connection would you like to re-authenticate?",
         &options_refs,
-    );
+    )?;
 
     reauthenticate_specific_connection(cfg, config_path, store_path, choice).await
 }
@@ -120,15 +120,15 @@ pub(crate) async fn reauthenticate_specific_connection(
             settings_string(&connection.settings, "config_refresh_token").unwrap_or_default();
 
         let user_token =
-            super::prompt::prompt_default("User OAuth Token (xoxp-...)", &current_user_token);
+            super::prompt::prompt_default("User OAuth Token (xoxp-...)", &current_user_token)?;
         let app_token =
-            super::prompt::prompt_default("App-Level Token  (xapp-...)", &current_app_token);
+            super::prompt::prompt_default("App-Level Token  (xapp-...)", &current_app_token)?;
         let app_id =
-            super::prompt::prompt_default("App ID (optional, e.g. A012ABCD0A0)", &current_app_id);
+            super::prompt::prompt_default("App ID (optional, e.g. A012ABCD0A0)", &current_app_id)?;
         let refresh_token = super::prompt::prompt_default(
             "Config Refresh Token (optional, xoxe-...)",
             &current_refresh_token,
-        );
+        )?;
 
         if !app_token.trim().is_empty() {
             settings_set_string(

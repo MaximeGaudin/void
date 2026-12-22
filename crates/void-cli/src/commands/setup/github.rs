@@ -26,7 +26,7 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
             .map(|(i, _)| i)
             .collect();
 
-        let action = pick_connector_action("GitHub", &existing, cfg);
+        let action = pick_connector_action("GitHub", &existing, cfg)?;
         match action {
             ConnectorAction::Skip => return Ok(()),
             ConnectorAction::Keep => return Ok(()),
@@ -38,7 +38,7 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     }
 
     eprintln!();
-    let token = prompt("GitHub Personal Access Token: ");
+    let token = prompt("GitHub Personal Access Token: ")?;
     if token.trim().is_empty() {
         anyhow::bail!("GitHub token is required");
     }
@@ -47,9 +47,9 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     let user = client.current_user().await?;
     eprintln!("  ✓ Token valid for @{}", user.login);
 
-    let username = prompt_default("GitHub username", &user.login);
+    let username = prompt_default("GitHub username", &user.login)?;
 
-    let connection_id = prompt_default("\nAccount name", "github");
+    let connection_id = prompt_default("\nAccount name", "github")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "token", token.trim());
