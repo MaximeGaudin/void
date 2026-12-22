@@ -40,8 +40,7 @@ pub async fn run(args: &SnoozeArgs) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
     if args.list {
         let value = writes::list_snoozes(&db)?;
-        println!("{}", crate::service::render(&value)?);
-        return Ok(());
+        return crate::output::emit_envelope(&value);
     }
 
     let until = args
@@ -54,8 +53,7 @@ pub async fn run(args: &SnoozeArgs) -> anyhow::Result<()> {
     let cfg = crate::context::config();
     let store_path = crate::context::store_path();
     let value = writes::snooze(&db, cfg, &store_path, &args.message_ids, until_ts).await?;
-    println!("{}", crate::service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }
 
 pub async fn run_unsnooze(args: &UnsnoozeArgs) -> anyhow::Result<()> {
@@ -64,8 +62,7 @@ pub async fn run_unsnooze(args: &UnsnoozeArgs) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
     let store_path = crate::context::store_path();
     let value = writes::unsnooze(&db, cfg, &store_path, &args.message_ids).await?;
-    println!("{}", crate::service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }
 
 /// Parse `--until` in the local time zone. The result is in the future.

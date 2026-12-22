@@ -1,7 +1,6 @@
 use clap::Args;
 use tracing::debug;
 
-use crate::service;
 use crate::service::reads::{self, ConversationsQuery, InboxQuery};
 
 #[derive(Debug, Args)]
@@ -37,8 +36,7 @@ pub fn run(args: &InboxArgs, enrich_context: bool) -> anyhow::Result<()> {
         include_muted: args.include_muted,
     };
     let value = reads::inbox(&db, &query, enrich_context)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }
 
 pub fn run_conversations(args: &InboxArgs) -> anyhow::Result<()> {
@@ -52,6 +50,5 @@ pub fn run_conversations(args: &InboxArgs) -> anyhow::Result<()> {
         include_muted: args.include_muted,
     };
     let value = reads::conversations(&db, &query)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

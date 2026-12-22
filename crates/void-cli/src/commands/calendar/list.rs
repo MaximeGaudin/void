@@ -1,5 +1,4 @@
 use super::args::CalendarArgs;
-use crate::service;
 use crate::service::reads::{self, CalendarQuery};
 
 pub(super) fn run_list(args: &CalendarArgs) -> anyhow::Result<()> {
@@ -12,13 +11,11 @@ pub(super) fn run_list(args: &CalendarArgs) -> anyhow::Result<()> {
         connector: args.connector.as_deref(),
     };
     let value = reads::calendar_list(&db, &query)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }
 
 pub(super) fn run_week() -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
     let value = reads::calendar_week(&db)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

@@ -60,18 +60,17 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
         })?;
         let data = connector.download_file(file).await?;
         crate::commands::write_download(&args.out, &data)?;
-        eprintln!("Saved to {} ({} bytes).", args.out, data.len());
-        return Ok(());
+        return crate::output::emit_download(&args.out, data.len());
     }
 
     if files.len() == 1 {
         let data = connector.download_file(&files[0]).await?;
         crate::commands::write_download(&args.out, &data)?;
-        eprintln!("Saved to {} ({} bytes).", args.out, data.len());
-        return Ok(());
+        return crate::output::emit_download(&args.out, data.len());
     }
 
     std::fs::create_dir_all(&args.out)?;
+    let mut saved = Vec::new();
     for (i, file) in files.iter().enumerate() {
         let name = file.get("name").and_then(|v| v.as_str()).unwrap_or("file");
         let dest = std::path::Path::new(&args.out).join(format!("{i}_{name}"));
@@ -79,13 +78,15 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
             Ok(data) => {
                 crate::commands::write_download(dest.to_string_lossy().as_ref(), &data)?;
                 eprintln!("Saved to {} ({} bytes).", dest.display(), data.len());
+                saved.push(serde_json::json!({ "path": dest, "bytes": data.len() }));
             }
             Err(e) => {
                 eprintln!("Skipping file {i} ({name}): {e}");
+                saved.push(serde_json::json!({ "index": i, "name": name, "error": e.to_string() }));
             }
         }
     }
-    Ok(())
+    crate::output::emit(saved)
 }
 
 async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
@@ -112,7 +113,7 @@ async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
         .await?;
 
     eprintln!("Reacted with :{}: to message.", args.emoji);
-    Ok(())
+    crate::output::emit(serde_json::json!({ "message_id": msg.id, "emoji": args.emoji }))
 }
 
 async fn run_edit(args: &EditArgs) -> anyhow::Result<()> {
@@ -131,7 +132,7 @@ async fn run_edit(args: &EditArgs) -> anyhow::Result<()> {
     .await?;
 
     eprintln!("Message updated (ts: {ts}).");
-    Ok(())
+    crate::output::emit(serde_json::json!({ "message_id": args.message_id, "ts": ts }))
 }
 
 async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
@@ -160,7 +161,7 @@ async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| post_at.to_string());
 
     eprintln!("Message scheduled for {dt} (id: {scheduled_id})");
-    Ok(())
+    crate::output::emit(crate::output::outbound_data(&scheduled_id, Some(post_at)))
 }
 
 async fn run_open(args: &OpenArgs) -> anyhow::Result<()> {
@@ -179,8 +180,7 @@ async fn run_open(args: &OpenArgs) -> anyhow::Result<()> {
     } else {
         eprintln!("Group conversation opened: {channel_id}");
     }
-    println!("{channel_id}");
-    Ok(())
+    crate::output::emit(serde_json::json!({ "channel_id": channel_id }))
 }
 
 /// Parse `--at` (scheduled send) in local time into a Unix timestamp in the
@@ -221,7 +221,7 @@ async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
         .await?;
 
     eprintln!("Message forwarded (id: {fwd_id})");
-    Ok(())
+    crate::output::emit(crate::output::outbound_data(&fwd_id, None))
 }
 
 fn load_config() -> &'static VoidConfig {

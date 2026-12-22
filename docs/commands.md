@@ -5,6 +5,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 - [Global flags](#global-flags)
 - [Common read flags](#common-read-flags)
 - [Dates and times](#dates-and-times)
+- [Output](#output)
 - [Reading](#reading)
 - [Acting](#acting)
 - [Calendar](#calendar)
@@ -60,6 +61,12 @@ Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `sl
 | `1767225600` | Unix timestamp in seconds (a 13-digit millisecond value is refused) |
 
 A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:00 for calendar times. A local time that happens twice (daylight-saving change) is the first one; one that does not exist is an error. `--until` and `--at` must be in the future and at most five years ahead.
+
+## Output
+
+Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
+
+Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
 
 ## Reading
 

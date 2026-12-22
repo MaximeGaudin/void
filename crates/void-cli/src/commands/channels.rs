@@ -1,7 +1,6 @@
 use clap::Args;
 use tracing::debug;
 
-use crate::service;
 use crate::service::reads::{self, ChannelsQuery};
 
 #[derive(Debug, Args)]
@@ -37,6 +36,5 @@ pub fn run(args: &ChannelsArgs) -> anyhow::Result<()> {
         include_muted: args.include_muted,
     };
     let value = reads::channels(&db, &query)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

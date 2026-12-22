@@ -98,6 +98,5 @@ pub fn run(args: &MuteArgs) -> anyhow::Result<()> {
     };
 
     let value = writes::mute(&db, &mut cfg, &config_path, params)?;
-    println!("{}", crate::service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

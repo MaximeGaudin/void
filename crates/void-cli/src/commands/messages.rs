@@ -1,7 +1,6 @@
 use clap::Args;
 use tracing::debug;
 
-use crate::service;
 use crate::service::reads::{self, MessagesQuery};
 
 #[derive(Debug, Args)]
@@ -33,6 +32,5 @@ pub fn run(args: &MessagesArgs, enrich_context: bool) -> anyhow::Result<()> {
         page: args.page,
     };
     let value = reads::messages(&db, &query, enrich_context)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

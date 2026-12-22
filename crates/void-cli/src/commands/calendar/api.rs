@@ -5,7 +5,7 @@ use super::args::{
 use super::parsing::normalize_datetime;
 use crate::commands::connector_factory::build_calendar_connector;
 use crate::commands::time_args;
-use crate::output::OutputFormatter;
+use crate::output::emit;
 
 pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
@@ -34,8 +34,7 @@ pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
     };
     let event = connector.create_event(&params, &db).await?;
 
-    let formatter = OutputFormatter::new();
-    formatter.print_events(&[event])
+    emit([event])
 }
 
 pub(super) async fn run_search(args: &SearchEventArgs) -> anyhow::Result<()> {
@@ -58,8 +57,7 @@ pub(super) async fn run_search(args: &SearchEventArgs) -> anyhow::Result<()> {
         .search_events(&args.query, time_min.as_deref(), time_max.as_deref(), &db)
         .await?;
 
-    let formatter = OutputFormatter::new();
-    formatter.print_events(&events)
+    emit(events)
 }
 
 pub(super) async fn run_calendars() -> anyhow::Result<()> {
@@ -76,11 +74,7 @@ pub(super) async fn run_calendars() -> anyhow::Result<()> {
             })
         })
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": items, "error": null }))?
-    );
-    Ok(())
+    emit(items)
 }
 
 pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
@@ -111,8 +105,7 @@ pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
     let event = connector.update_event(&params, &db).await?;
 
     eprintln!("Event updated.");
-    let formatter = OutputFormatter::new();
-    formatter.print_events(&[event])
+    emit([event])
 }
 
 pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
@@ -141,8 +134,7 @@ pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
         "Responded \"{}\" to event \"{}\".",
         args.status, event.title
     );
-    let formatter = OutputFormatter::new();
-    formatter.print_events(&[event])
+    emit([event])
 }
 
 pub(super) async fn run_delete(args: &DeleteEventArgs) -> anyhow::Result<()> {
@@ -151,7 +143,7 @@ pub(super) async fn run_delete(args: &DeleteEventArgs) -> anyhow::Result<()> {
     connector.delete_event(&args.event_id, Some("all")).await?;
 
     eprintln!("Event {} deleted.", args.event_id);
-    Ok(())
+    emit(serde_json::json!({ "id": args.event_id, "deleted": true }))
 }
 
 pub(super) async fn run_availability(args: &AvailabilityArgs) -> anyhow::Result<()> {
@@ -191,9 +183,5 @@ pub(super) async fn run_availability(args: &AvailabilityArgs) -> anyhow::Result<
             data.insert(email.clone(), serde_json::json!({ "busy": cal.busy }));
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": data, "error": null }))?
-    );
-    Ok(())
+    emit(data)
 }

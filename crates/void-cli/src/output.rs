@@ -1,10 +1,6 @@
-use void_core::models::{
-    CalendarEvent, ConnectorType, Contact, Conversation, HealthStatus, Message,
-};
+use void_core::models::ConnectorType;
 
 use crate::connectors;
-
-pub struct OutputFormatter;
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct PaginationMeta {
@@ -15,58 +11,6 @@ pub struct PaginationMeta {
     /// `true` when pages after `current_page` still hold results, so callers
     /// looping "fetch → process → fetch" know to ask for `--page N+1`.
     pub has_more: bool,
-}
-
-impl Default for OutputFormatter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl OutputFormatter {
-    pub fn new() -> Self {
-        Self
-    }
-
-    pub fn print_conversations(&self, conversations: &[Conversation]) -> anyhow::Result<()> {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json_wrap(conversations))?
-        );
-        Ok(())
-    }
-
-    pub fn print_messages(&self, messages: &[Message]) -> anyhow::Result<()> {
-        println!("{}", serde_json::to_string_pretty(&json_wrap(messages))?);
-        Ok(())
-    }
-
-    pub fn print_events(&self, events: &[CalendarEvent]) -> anyhow::Result<()> {
-        println!("{}", serde_json::to_string_pretty(&json_wrap(events))?);
-        Ok(())
-    }
-
-    pub fn print_contacts(&self, contacts: &[Contact]) -> anyhow::Result<()> {
-        println!("{}", serde_json::to_string_pretty(&json_wrap(contacts))?);
-        Ok(())
-    }
-
-    pub fn print_health(&self, statuses: &[HealthStatus]) -> anyhow::Result<()> {
-        println!("{}", serde_json::to_string_pretty(&json_wrap(statuses))?);
-        Ok(())
-    }
-
-    pub fn print_paginated<T: serde::Serialize>(
-        &self,
-        data: T,
-        pagination: PaginationMeta,
-    ) -> anyhow::Result<()> {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json_wrap_paginated(data, pagination))?
-        );
-        Ok(())
-    }
 }
 
 pub(crate) fn json_wrap<T: serde::Serialize>(data: T) -> serde_json::Value {
@@ -80,10 +24,40 @@ pub(crate) fn json_wrap_paginated<T: serde::Serialize>(
     serde_json::json!({ "data": data, "pagination": pagination, "error": null })
 }
 
-/// Print `data` on stdout in the standard envelope `{"data": …, "error": null}`.
+/// Print `data` on stdout in the standard envelope `{"data": …, "error": null}`
+/// (pretty-printed, like every command). Errors go to stderr with a
+/// non-zero exit code, so `error` is always `null` on stdout.
 pub fn emit<T: serde::Serialize>(data: T) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(&json_wrap(data))?);
+    emit_envelope(&json_wrap(data))
+}
+
+/// Print an envelope already built by the service layer.
+pub fn emit_envelope(envelope: &serde_json::Value) -> anyhow::Result<()> {
+    println!("{}", crate::service::render(envelope)?);
     Ok(())
+}
+
+/// `data` of a message that was sent, scheduled or forwarded:
+/// `{"id", "status": "sent"|"scheduled", "scheduled_at": RFC 3339 | null}`.
+pub fn outbound_data(id: &str, scheduled_at: Option<i64>) -> serde_json::Value {
+    let at = scheduled_at
+        .and_then(|ts| chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0))
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    serde_json::json!({
+        "id": id,
+        "status": if scheduled_at.is_some() { "scheduled" } else { "sent" },
+        "scheduled_at": at,
+    })
+}
+
+/// Report a download: `{"path", "bytes"}` on stdout, unless the bytes
+/// themselves went to stdout (`--out -`).
+pub fn emit_download(path: &str, bytes: usize) -> anyhow::Result<()> {
+    if void_core::store::is_stdout_path(path) {
+        return Ok(());
+    }
+    eprintln!("Saved to {path} ({bytes} bytes).");
+    emit(serde_json::json!({ "path": path, "bytes": bytes }))
 }
 
 pub fn parse_connector_type(s: &str) -> Option<ConnectorType> {
@@ -315,6 +289,24 @@ mod tests {
         assert_eq!(
             parse_connector_type("hn"),
             Some(ConnectorType::from_static("hackernews"))
+        );
+    }
+
+    #[test]
+    fn envelope_is_data_plus_null_error() {
+        let v = json_wrap(serde_json::json!({"id": "x"}));
+        assert_eq!(v, serde_json::json!({"data": {"id": "x"}, "error": null}));
+    }
+
+    #[test]
+    fn outbound_data_reports_status_and_rfc3339_time() {
+        assert_eq!(
+            outbound_data("m1", None),
+            serde_json::json!({"id": "m1", "status": "sent", "scheduled_at": null})
+        );
+        assert_eq!(
+            outbound_data("q1", Some(1_798_000_000)),
+            serde_json::json!({"id": "q1", "status": "scheduled", "scheduled_at": "2026-12-23T04:26:40Z"})
         );
     }
 

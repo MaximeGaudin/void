@@ -1,7 +1,6 @@
 use clap::Args;
 use tracing::debug;
 
-use crate::service;
 use crate::service::reads::{self, SearchQuery};
 
 #[derive(Debug, Args)]
@@ -36,6 +35,5 @@ pub fn run(args: &SearchArgs, enrich_context: bool) -> anyhow::Result<()> {
         include_muted: args.include_muted,
     };
     let value = reads::search(&db, &query, enrich_context)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

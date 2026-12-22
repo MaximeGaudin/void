@@ -1,7 +1,6 @@
 use clap::Args;
 use tracing::debug;
 
-use crate::service;
 use crate::service::reads::{self, SlackSavedQuery};
 
 #[derive(Debug, Args)]
@@ -31,6 +30,5 @@ pub fn run(args: &SavedArgs) -> anyhow::Result<()> {
         page: args.page,
     };
     let value = reads::slack_saved(&db, &query)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

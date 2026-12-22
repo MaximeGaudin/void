@@ -1,7 +1,6 @@
 use clap::Args;
 use tracing::debug;
 
-use crate::service;
 use crate::service::reads::{self, ContactsQuery};
 
 #[derive(Debug, Args)]
@@ -33,6 +32,5 @@ pub fn run(args: &ContactsArgs) -> anyhow::Result<()> {
         page: args.page,
     };
     let value = reads::contacts(&db, &query)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

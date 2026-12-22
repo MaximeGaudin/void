@@ -85,7 +85,10 @@ pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
     } else {
         eprintln!("Message sent (id: {})", result.id);
     }
-    Ok(())
+    crate::output::emit(crate::output::outbound_data(
+        &result.id,
+        result.scheduled_at,
+    ))
 }
 
 #[cfg(test)]

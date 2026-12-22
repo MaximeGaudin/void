@@ -40,8 +40,7 @@ pub(super) fn migrate_legacy_mutes(
         eprintln!("Saved {}", config_path.display());
     }
 
-    println!("{}", serde_json::json!({ "data": migrated, "error": null }));
-    Ok(())
+    crate::output::emit(migrated)
 }
 
 pub(crate) fn run_one_time_legacy_mute_migration(

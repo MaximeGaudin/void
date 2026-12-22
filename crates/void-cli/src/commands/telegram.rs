@@ -94,8 +94,7 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
     let data = connector.download_media(raw_msg_id, raw_chat_id).await?;
 
     crate::commands::write_download(&args.out, &data)?;
-    eprintln!("Saved to {} ({} bytes).", args.out, data.len());
-    Ok(())
+    crate::output::emit_download(&args.out, data.len())
 }
 
 /// Telegram `(message id, chat id)` of a stored message.
@@ -156,7 +155,7 @@ async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
         .await?;
 
     eprintln!("Message forwarded (id: {fwd_id})");
-    Ok(())
+    crate::output::emit(crate::output::outbound_data(&fwd_id, None))
 }
 
 #[cfg(test)]

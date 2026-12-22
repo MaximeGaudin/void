@@ -40,6 +40,5 @@ pub async fn run(args: &ArchiveArgs) -> anyhow::Result<()> {
     };
 
     let value = writes::archive(&db, cfg, &store_path, params).await?;
-    println!("{}", crate::service::render(&value)?);
-    Ok(())
+    crate::output::emit_envelope(&value)
 }

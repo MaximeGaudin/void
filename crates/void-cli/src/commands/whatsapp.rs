@@ -109,6 +109,5 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
     };
 
     crate::commands::write_download(&args.out, &data)?;
-    eprintln!("Saved to {} ({} bytes).", args.out, data.len());
-    Ok(())
+    crate::output::emit_download(&args.out, data.len())
 }

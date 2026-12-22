@@ -46,5 +46,5 @@ pub async fn run(args: &ForwardArgs) -> anyhow::Result<()> {
 
     let fwd_id = writes::forward(&db, cfg, &store_path, params).await?;
     eprintln!("Message forwarded (id: {fwd_id})");
-    Ok(())
+    crate::output::emit(crate::output::outbound_data(&fwd_id, None))
 }
