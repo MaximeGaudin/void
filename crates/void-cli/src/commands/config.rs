@@ -402,11 +402,10 @@ pub(crate) fn print(value: Value) -> anyhow::Result<()> {
     crate::output::emit(value)
 }
 
-/// Print the new value of a changed setting.
+/// Print the new value of a changed setting. A running sync daemon picks
+/// the change up by itself (it follows config.toml), so no restart hint.
 pub(crate) fn print_changed(value: Value) -> anyhow::Result<()> {
-    print(value)?;
-    eprintln!("Restart `void sync` for changes to take effect.");
-    Ok(())
+    print(value)
 }
 
 /// `void config get`, reading the effective config (the remote snapshot in
