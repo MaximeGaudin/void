@@ -44,7 +44,7 @@ impl TelegramConnector {
     }
 
     fn connect(&self) -> anyhow::Result<(Client, SenderPool)> {
-        let session = Arc::new(JsonFileSession::load_or_create(&self.session_path));
+        let session = Arc::new(JsonFileSession::load_or_create(&self.session_path)?);
         let pool = SenderPool::new(Arc::clone(&session), self.api_id);
         let client = Client::new(pool.handle.clone());
 

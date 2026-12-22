@@ -24,7 +24,11 @@ pub struct JsonFileSession {
     write_lock: tokio::sync::Mutex<()>,
 }
 
+/// Every field falls back to its default, so a file written by another
+/// version (a field added or removed) still loads instead of being treated
+/// as corrupt.
 #[derive(Serialize, Deserialize)]
+#[serde(default)]
 struct Data {
     home_dc: i32,
     dc_options: HashMap<i32, DcData>,
@@ -224,24 +228,42 @@ impl From<&PeerData> for PeerInfo {
 }
 
 impl JsonFileSession {
-    pub fn load_or_create(path: impl AsRef<Path>) -> Self {
+    /// Load the session file, or start an empty session when there is none.
+    ///
+    /// A file that exists but cannot be read is an error: it may hold the
+    /// only copy of the auth key, so it must not be replaced by a blank
+    /// session. A file that cannot be parsed is moved aside
+    /// (`<file>.corrupt-<unix time>`) before starting fresh, so the login
+    /// can still be recovered from it.
+    pub fn load_or_create(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut data: Data = if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(json) => match serde_json::from_str(&json) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        warn!(path = %path.display(), error = %e, "corrupt session file, starting fresh");
-                        Data::default()
-                    }
-                },
+        let mut data: Data = match std::fs::read_to_string(&path) {
+            Ok(json) => match serde_json::from_str(&json) {
+                Ok(d) => d,
                 Err(e) => {
-                    warn!(path = %path.display(), error = %e, "could not read session file");
+                    let aside = corrupt_backup_path(&path);
+                    std::fs::rename(&path, &aside).map_err(|re| {
+                        anyhow::anyhow!(
+                            "Telegram session file {} is corrupt ({e}) and could not be moved aside: {re}",
+                            path.display()
+                        )
+                    })?;
+                    warn!(path = %path.display(), backup = %aside.display(), error = %e, "corrupt session file moved aside, starting fresh");
+                    void_core::status!(
+                        "[telegram] session file {} could not be parsed ({e}); kept as {} — run `void setup` to log in again",
+                        path.display(),
+                        aside.display()
+                    );
                     Data::default()
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "could not read Telegram session file {}: {e}",
+                    path.display()
+                ));
             }
-        } else {
-            Data::default()
         };
 
         if data.home_dc == 0 || data.dc_options.is_empty() {
@@ -254,11 +276,11 @@ impl JsonFileSession {
             }
         }
 
-        Self {
+        Ok(Self {
             path,
             data: RwLock::new(data),
             write_lock: tokio::sync::Mutex::new(()),
-        }
+        })
     }
 
     fn serialize(&self) -> Option<String> {
@@ -297,6 +319,16 @@ impl JsonFileSession {
             Err(e) => warn!(error = %e, "session write task failed"),
         }
     }
+}
+
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".corrupt-{stamp}"));
+    path.with_file_name(name)
 }
 
 impl Session for JsonFileSession {
@@ -465,19 +497,68 @@ mod tests {
     fn load_or_create_missing_file_has_default_home_dc() {
         let path = unique_session_path();
         let _ = std::fs::remove_file(&path);
-        let s = JsonFileSession::load_or_create(&path);
+        let s = JsonFileSession::load_or_create(&path).unwrap();
         assert_eq!(s.home_dc_id().unwrap(), 2);
         assert!(s.dc_option(1).unwrap().is_some());
         let _ = std::fs::remove_file(&path);
     }
 
+    /// TG-07: a corrupt file is kept (moved aside) instead of being
+    /// overwritten by the blank session saved on drop.
     #[test]
-    fn load_or_create_corrupt_json_falls_back_to_defaults() {
-        let path = unique_session_path();
+    fn load_or_create_corrupt_json_moves_file_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telegram-x.json");
         std::fs::write(&path, "not valid json {{{").unwrap();
-        let s = JsonFileSession::load_or_create(&path);
-        assert_eq!(s.home_dc_id().unwrap(), 2);
-        let _ = std::fs::remove_file(&path);
+        {
+            let s = JsonFileSession::load_or_create(&path).unwrap();
+            assert_eq!(s.home_dc_id().unwrap(), 2);
+        }
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "not valid json {{{"
+        );
+    }
+
+    /// TG-07: a file that exists but cannot be read is an error, not an
+    /// empty session.
+    #[test]
+    fn load_or_create_unreadable_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory at the session path cannot be read as a file.
+        let path = dir.path().join("telegram-x.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(JsonFileSession::load_or_create(&path).is_err());
+        assert!(path.is_dir());
+    }
+
+    /// TG-07: the auth key and unknown extra fields survive a round trip.
+    #[tokio::test]
+    async fn auth_key_survives_save_and_load_with_extra_fields() {
+        use grammers_session::types::DcOption;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telegram-x.json");
+        {
+            let s = JsonFileSession::load_or_create(&path).unwrap();
+            let mut dc: DcOption = s.dc_option(2).unwrap().unwrap();
+            dc.auth_key = Some([7u8; 256]);
+            s.set_dc_option(&dc).await.unwrap();
+        }
+        // A newer version added a field: still loads.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json["future_field"] = serde_json::json!(true);
+        std::fs::write(&path, json.to_string()).unwrap();
+
+        let s2 = JsonFileSession::load_or_create(&path).unwrap();
+        assert_eq!(s2.dc_option(2).unwrap().unwrap().auth_key, Some([7u8; 256]));
     }
 
     #[tokio::test]
@@ -487,7 +568,7 @@ mod tests {
         let path = unique_session_path();
         let _ = std::fs::remove_file(&path);
         {
-            let s = JsonFileSession::load_or_create(&path);
+            let s = JsonFileSession::load_or_create(&path).unwrap();
             s.set_update_state(UpdateState::All(UpdatesState {
                 pts: 10,
                 qts: 20,
@@ -511,7 +592,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let s2 = JsonFileSession::load_or_create(&path);
+        let s2 = JsonFileSession::load_or_create(&path).unwrap();
         let st = s2.updates_state().await.unwrap();
         assert_eq!((st.pts, st.qts, st.date, st.seq), (11, 21, 31, 41));
         let mut channels: Vec<(i64, i32)> = st.channels.iter().map(|c| (c.id, c.pts)).collect();
@@ -525,10 +606,10 @@ mod tests {
         let path = unique_session_path();
         let _ = std::fs::remove_file(&path);
         {
-            let s = JsonFileSession::load_or_create(&path);
+            let s = JsonFileSession::load_or_create(&path).unwrap();
             s.set_home_dc_id(4).await.unwrap();
         }
-        let s2 = JsonFileSession::load_or_create(&path);
+        let s2 = JsonFileSession::load_or_create(&path).unwrap();
         assert_eq!(s2.home_dc_id().unwrap(), 4);
         let _ = std::fs::remove_file(&path);
     }
@@ -554,12 +635,12 @@ mod tests {
             })
             .collect();
         {
-            let s = JsonFileSession::load_or_create(&path);
+            let s = JsonFileSession::load_or_create(&path).unwrap();
             for peer in &peers {
                 s.cache_peer(peer.clone()).await.unwrap();
             }
         }
-        let s2 = JsonFileSession::load_or_create(&path);
+        let s2 = JsonFileSession::load_or_create(&path).unwrap();
         for peer in peers {
             let found = s2.peer(peer.id()).await.unwrap();
             assert_eq!(found, Some(peer));
