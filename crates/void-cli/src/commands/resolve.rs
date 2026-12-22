@@ -27,15 +27,6 @@ pub fn resolve_message(db: &Database, input: &str) -> anyhow::Result<Message> {
         .ok_or_else(|| anyhow::anyhow!("Message not found: {input}"))
 }
 
-/// Pick the connection to use for a forwarded message: explicit `--connection`
-/// flag wins, otherwise fall back to the message's original connection.
-pub fn resolve_forward_connection<'a>(
-    explicit: Option<&'a str>,
-    message_connection: &'a str,
-) -> &'a str {
-    explicit.unwrap_or(message_connection)
-}
-
 /// Ensure a message belongs to the expected connector, or bail with a
 /// descriptive error mentioning both the actual and expected connectors.
 pub fn check_forward_connector(
@@ -170,19 +161,6 @@ mod tests {
         };
         db.upsert_message(&msg).unwrap();
         (conv_id, msg_id)
-    }
-
-    #[test]
-    fn forward_connection_prefers_explicit() {
-        assert_eq!(
-            resolve_forward_connection(Some("explicit"), "msg-conn"),
-            "explicit"
-        );
-    }
-
-    #[test]
-    fn forward_connection_falls_back_to_message() {
-        assert_eq!(resolve_forward_connection(None, "msg-conn"), "msg-conn");
     }
 
     #[test]

@@ -96,7 +96,7 @@ pub(crate) async fn download(
     let (raw_msg_id, raw_chat_id) =
         download_ids(&msg.external_id, &conv.external_id, &msg.connection_id)?;
 
-    let connection = super::resolve::resolve_forward_connection(connection, &msg.connection_id);
+    let connection = connection.unwrap_or(&msg.connection_id);
     let connector = build_telegram_connector(Some(connection), cfg)?;
 
     eprintln!("Downloading media from Telegram...");

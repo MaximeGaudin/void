@@ -81,7 +81,7 @@ pub(crate) async fn download(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("No media_type in metadata."))?;
 
-    let connection = super::resolve::resolve_forward_connection(connection, &msg.connection_id);
+    let connection = connection.unwrap_or(&msg.connection_id);
     let connector = build_whatsapp_connector_for_cli(Some(connection), cfg)?;
     let store_path = crate::context::store_path();
     let connection_id = connector.connection_id();

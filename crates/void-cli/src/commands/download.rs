@@ -121,7 +121,7 @@ async fn download_gmail(
         anyhow::bail!("Message has no attachments.");
     }
     let connector = super::connector_factory::build_gmail_connector(Some(
-        super::resolve::resolve_forward_connection(connection, &msg.connection_id),
+        connection.unwrap_or(&msg.connection_id),
     ))?;
     let fetch = |id: String| {
         let connector = &connector;

@@ -59,7 +59,7 @@ pub(crate) async fn download(
         anyhow::bail!("Message has no file attachments.");
     }
 
-    let connection = super::resolve::resolve_forward_connection(connection, &msg.connection_id);
+    let connection = connection.unwrap_or(&msg.connection_id);
     let connector = build_slack_connector(Some(connection), load_config())?;
 
     let chosen = match index {

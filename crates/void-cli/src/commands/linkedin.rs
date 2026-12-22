@@ -68,7 +68,7 @@ pub(crate) async fn download(
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("Missing attachment_id in metadata."))?;
 
-    let id = super::resolve::resolve_forward_connection(connection, &msg.connection_id);
+    let id = connection.unwrap_or(&msg.connection_id);
     let connection = cfg
         .find_connection(id)
         .ok_or_else(|| anyhow::anyhow!("Connection '{id}' not found."))?;
