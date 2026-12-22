@@ -106,7 +106,11 @@ struct LiveState {
 }
 
 impl LiveContext {
-    pub(crate) fn new(config_path: Option<PathBuf>, store: Option<&str>, force_local: bool) -> Self {
+    pub(crate) fn new(
+        config_path: Option<PathBuf>,
+        store: Option<&str>,
+        force_local: bool,
+    ) -> Self {
         Self {
             config_path,
             store: store.map(str::to_string),
@@ -322,11 +326,15 @@ mod tests {
 
         let first = live.get().unwrap();
         assert!(first.config().mcp.allowed_recipients.is_empty());
-        assert!(Arc::ptr_eq(&first, &live.get().unwrap()), "unchanged: cached");
+        assert!(
+            Arc::ptr_eq(&first, &live.get().unwrap()),
+            "unchanged: cached"
+        );
 
         std::fs::write(&path, "[mcp]\nallowed_recipients = [\"me@example.com\"]\n").unwrap();
         let f = std::fs::File::options().write(true).open(&path).unwrap();
-        f.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
         let second = live.get().unwrap();
         assert_eq!(second.config().mcp.allowed_recipients, ["me@example.com"]);
         let agent = crate::service::guard::AgentContext {
@@ -344,7 +352,8 @@ mod tests {
         // A broken edit keeps the last good configuration.
         std::fs::write(&path, "[mcp\n").unwrap();
         let f = std::fs::File::options().write(true).open(&path).unwrap();
-        f.set_modified(SystemTime::now() + Duration::from_secs(10)).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(10))
+            .unwrap();
         assert_eq!(
             live.get().unwrap().config().mcp.allowed_recipients,
             ["me@example.com"]

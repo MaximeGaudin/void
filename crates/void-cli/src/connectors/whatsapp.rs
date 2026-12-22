@@ -59,4 +59,3 @@ fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::
         ctx.add_only,
     ))
 }
-

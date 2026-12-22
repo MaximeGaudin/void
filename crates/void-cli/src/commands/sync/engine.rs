@@ -400,7 +400,9 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
             Ok(())
         } else {
             let engine = SyncEngine::new(gen.connectors, Arc::clone(&db), &store_path, None);
-            engine.run_supervised_holding(gen_cancel.clone(), &lock).await
+            engine
+                .run_supervised_holding(gen_cancel.clone(), &lock)
+                .await
         };
         gen_cancel.cancel();
         if let Some(task) = rpc_task {

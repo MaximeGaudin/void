@@ -161,8 +161,16 @@ pub async fn send(
     guard::check_recipients(cfg, &agent, "send", &recipients)?;
 
     if let Some(at_str) = params.at {
-        let (id, scheduled_at) =
-            schedule_slack(cfg, connection, store_path, &to, None, params.message, at_str).await?;
+        let (id, scheduled_at) = schedule_slack(
+            cfg,
+            connection,
+            store_path,
+            &to,
+            None,
+            params.message,
+            at_str,
+        )
+        .await?;
         return Ok(OutboundResult::scheduled(id, scheduled_at));
     }
 
@@ -289,7 +297,8 @@ pub async fn reply(
         },
         || async {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
-            conn.reply(&reply_id, content.clone(), params.in_thread).await
+            conn.reply(&reply_id, content.clone(), params.in_thread)
+                .await
         },
     )
     .await?;
@@ -305,7 +314,11 @@ pub async fn reply(
 /// endpoint is missing, refuses the connection, or does not know the
 /// connection, the daemon is not using that session, so the direct route is
 /// safe and is taken instead of failing.
-async fn via_daemon_or_direct<T, R, RF, D, DF>(use_daemon: bool, rpc: R, direct: D) -> anyhow::Result<T>
+async fn via_daemon_or_direct<T, R, RF, D, DF>(
+    use_daemon: bool,
+    rpc: R,
+    direct: D,
+) -> anyhow::Result<T>
 where
     R: FnOnce() -> RF,
     RF: std::future::Future<Output = anyhow::Result<T>>,
@@ -662,10 +675,11 @@ fn resolve_channel_name(
         .find_conversations_by_name_contains(name, Some(connector_type))?
         .into_iter()
         .find(|c| {
-            c.name.as_deref() == Some(name)
-                && connection_id.is_none_or(|id| c.connection_id == id)
+            c.name.as_deref() == Some(name) && connection_id.is_none_or(|id| c.connection_id == id)
         });
-    Ok(found.map(|c| c.external_id).unwrap_or_else(|| to.to_string()))
+    Ok(found
+        .map(|c| c.external_id)
+        .unwrap_or_else(|| to.to_string()))
 }
 
 /// Resolve `#channel-name` to a channel ID using the local database, or map a
@@ -1663,7 +1677,10 @@ type = "slack"
         let listed = list_snoozes(&db).unwrap();
         let entry = &listed["data"][0];
         assert_eq!(entry["id"], "100", "{entry}");
-        assert!(entry.get("body").is_none(), "not the other message: {entry}");
+        assert!(
+            entry.get("body").is_none(),
+            "not the other message: {entry}"
+        );
     }
 
     #[test]
@@ -1689,7 +1706,10 @@ type = "slack"
         .unwrap();
         let row = &value["data"][0];
         assert_eq!(row["is_muted"], false, "{row}");
-        assert!(row["error"].as_str().unwrap().contains("test-slack"), "{row}");
+        assert!(
+            row["error"].as_str().unwrap().contains("test-slack"),
+            "{row}"
+        );
         assert!(!db.get_conversation("c1").unwrap().unwrap().is_muted);
     }
 

@@ -86,7 +86,6 @@ impl SyncEngine {
     }
 
     async fn run_body(&self, cancel: CancellationToken) -> anyhow::Result<()> {
-
         if self.connectors.is_empty() {
             warn!("no connectors configured, nothing to sync");
             return Ok(());

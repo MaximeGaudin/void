@@ -392,7 +392,10 @@ mod tests {
         assert!(!ctx.mcp);
 
         let ctx = AgentContext::from_parts(Some("  ".into()), Some("1".into()), false);
-        assert!(ctx.hook.is_some(), "a blank marker still marks a hook agent");
+        assert!(
+            ctx.hook.is_some(),
+            "a blank marker still marks a hook agent"
+        );
         assert!(ctx.mcp);
         assert!(AgentContext::from_parts(Some(String::new()), None, false)
             .hook
@@ -657,7 +660,10 @@ mod tests {
             .iter()
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
-        assert_eq!(guarded, 8, "update tests/agent_guardrails.rs for a new guarded command");
+        assert_eq!(
+            guarded, 8,
+            "update tests/agent_guardrails.rs for a new guarded command"
+        );
     }
 
     #[test]

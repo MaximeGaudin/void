@@ -139,6 +139,9 @@ fn doctor_reports_unknown_and_mistyped_config_keys() {
         "sync.retention_days",
         "hooks.alow_send",
     ] {
-        assert!(stderr.contains(&format!("[!!] Config: {key}")), "{key}:\n{stderr}");
+        assert!(
+            stderr.contains(&format!("[!!] Config: {key}")),
+            "{key}:\n{stderr}"
+        );
     }
 }

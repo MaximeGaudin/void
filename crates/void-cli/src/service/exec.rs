@@ -60,7 +60,9 @@ pub async fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResul
 async fn run_with_timeout(mut cmd: Command, timeout: Duration) -> anyhow::Result<ExecResult> {
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
     let output = match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(output) => output.map_err(|e| anyhow::anyhow!("failed to execute void subprocess: {e}"))?,
+        Ok(output) => {
+            output.map_err(|e| anyhow::anyhow!("failed to execute void subprocess: {e}"))?
+        }
         Err(_) => anyhow::bail!(
             "void subprocess killed after {}s without finishing",
             timeout.as_secs()
@@ -390,7 +392,9 @@ mod tests {
     async fn child_output_is_captured() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
-        let r = run_with_timeout(cmd, Duration::from_secs(10)).await.unwrap();
+        let r = run_with_timeout(cmd, Duration::from_secs(10))
+            .await
+            .unwrap();
         assert_eq!(r.exit_code, 3);
         assert_eq!(r.stdout.trim(), "out");
         assert_eq!(r.stderr.trim(), "err");

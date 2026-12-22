@@ -27,10 +27,20 @@ impl Connector for MockConnector {
     async fn authenticate(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn start_sync(&self, _db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
-        self.events.lock().unwrap().push(format!("start:{}", self.id));
+    async fn start_sync(
+        &self,
+        _db: Arc<Database>,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("start:{}", self.id));
         cancel.cancelled().await;
-        self.events.lock().unwrap().push(format!("stop:{}", self.id));
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("stop:{}", self.id));
         Ok(())
     }
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
@@ -188,7 +198,11 @@ async fn connector_filter_selects_by_type() {
     h.wait_for("start:gh").await;
     h.shutdown.cancel();
     daemon.await.unwrap().unwrap();
-    assert!(!h.events().iter().any(|e| e == "start:hn"), "{:?}", h.events());
+    assert!(
+        !h.events().iter().any(|e| e == "start:hn"),
+        "{:?}",
+        h.events()
+    );
 }
 
 #[tokio::test]
@@ -222,7 +236,10 @@ async fn config_edits_apply_while_running() {
         metadata: None,
     })
     .unwrap();
-    write_config(&h.config, &config_text(&[("hn", "hackernews")], "\"noise\""));
+    write_config(
+        &h.config,
+        &config_text(&[("hn", "hackernews")], "\"noise\""),
+    );
     let deadline = Instant::now() + Duration::from_secs(15);
     while !h.db.get_conversation("c1").unwrap().unwrap().is_muted {
         assert!(Instant::now() < deadline, "mute not applied");

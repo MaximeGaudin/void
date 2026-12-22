@@ -232,7 +232,10 @@ fn mcp_allow_list_covers_calendar_attendees() {
         .expect("run void");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("not in [mcp] allowed_recipients"), "{stderr}");
+    assert!(
+        stderr.contains("not in [mcp] allowed_recipients"),
+        "{stderr}"
+    );
 }
 
 #[test]

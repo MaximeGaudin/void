@@ -104,7 +104,10 @@ impl Mcp {
 
     /// Call a tool and return the JSON envelope it answered with.
     fn call(&mut self, name: &str, arguments: Value) -> Value {
-        let resp = self.request("tools/call", json!({ "name": name, "arguments": arguments }));
+        let resp = self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
         let text = resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_else(|| panic!("{name}: no text content in {resp}"));
@@ -162,9 +165,15 @@ fn every_outbound_tool_is_guarded_under_a_hook() {
             a["openWorldHint"] == true && a["readOnlyHint"] == false && t["name"] != "run"
         })
         .collect();
-    let names: Vec<&str> = outbound.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> = outbound
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
     for expected in ["send", "reply", "forward", "edit"] {
-        assert!(names.contains(&expected), "{expected} missing from {names:?}");
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
     }
     for tool in &outbound {
         let name = tool["name"].as_str().unwrap();
@@ -201,10 +210,7 @@ fn mcp_allow_list_applies_to_named_tools_and_run() {
         err.contains("allowed_recipients") || err.contains("No gmail connection"),
         "{envelope}"
     );
-    let envelope = mcp.call(
-        "forward",
-        json!({ "message_id": "m1", "to": "evil@x.com" }),
-    );
+    let envelope = mcp.call("forward", json!({ "message_id": "m1", "to": "evil@x.com" }));
     assert!(
         error_of(&envelope).contains("not in [mcp] allowed_recipients"),
         "{envelope}"
@@ -222,7 +228,11 @@ fn mcp_allow_list_applies_to_named_tools_and_run() {
 #[test]
 fn run_refuses_daemon_control_and_writes_into_hooks() {
     let mut mcp = Mcp::start("", None);
-    for args in [json!(["sync"]), json!(["sync", "--clear"]), json!(["update"])] {
+    for args in [
+        json!(["sync"]),
+        json!(["sync", "--clear"]),
+        json!(["update"]),
+    ] {
         let envelope = mcp.call("run", json!({ "args": args }));
         assert!(!error_of(&envelope).is_empty(), "{args}: {envelope}");
     }
@@ -231,7 +241,10 @@ fn run_refuses_daemon_control_and_writes_into_hooks() {
         "run",
         json!({ "args": ["gmail", "attachment", "m", "a", "--out", hook.to_string_lossy()] }),
     );
-    assert!(error_of(&envelope).contains("agents may not write"), "{envelope}");
+    assert!(
+        error_of(&envelope).contains("agents may not write"),
+        "{envelope}"
+    );
     assert!(!hook.exists());
 }
 

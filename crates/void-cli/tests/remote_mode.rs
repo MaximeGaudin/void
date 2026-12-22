@@ -40,11 +40,8 @@ impl Remote {
         };
         let ssh = bin.join("ssh");
         std::fs::write(&ssh, body).unwrap();
-        std::fs::set_permissions(
-            &ssh,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
 
         // The "server": its config and store.
         let server_store = dir.path().join("server-store");
@@ -154,13 +151,20 @@ fn writes_are_proxied_to_the_server_store() {
     let out = r.void(&["archive", "m1"]);
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
     assert!(
-        r.server_db().get_message("m1").unwrap().unwrap().is_archived,
+        r.server_db()
+            .get_message("m1")
+            .unwrap()
+            .unwrap()
+            .is_archived,
         "archived on the server"
     );
     let log = r.ssh_log();
     assert!(log.contains("--local-store"), "{log}");
     assert!(log.contains(&r.server_store.display().to_string()), "{log}");
-    assert!(!log.contains(&r.client_config.display().to_string()), "client-only --config stripped: {log}");
+    assert!(
+        !log.contains(&r.client_config.display().to_string()),
+        "client-only --config stripped: {log}"
+    );
 
     // The remote exit code is relayed.
     let out = r.void(&["archive", "nope"]);
@@ -170,7 +174,11 @@ fn writes_are_proxied_to_the_server_store() {
 #[test]
 fn hook_guard_applies_before_proxying() {
     let r = Remote::new(None);
-    let path = format!("{}:{}", r.bin.display(), std::env::var("PATH").unwrap_or_default());
+    let path = format!(
+        "{}:{}",
+        r.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let out = Command::cargo_bin("void")
         .unwrap()
         .env("PATH", path)
@@ -183,8 +191,16 @@ fn hook_guard_applies_before_proxying() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("disabled for agents started by a hook"), "{}", stderr(&out));
-    assert!(!r.ssh_log().contains(" send "), "never proxied: {}", r.ssh_log());
+    assert!(
+        stderr(&out).contains("disabled for agents started by a hook"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !r.ssh_log().contains(" send "),
+        "never proxied: {}",
+        r.ssh_log()
+    );
 }
 
 #[test]
@@ -193,8 +209,15 @@ fn unreachable_host_is_reported() {
     let out = r.void(&["archive", "m1"]);
     assert!(!out.status.success());
     let err = stderr(&out);
-    assert!(err.contains("Connection refused") || err.contains("255"), "{err}");
+    assert!(
+        err.contains("Connection refused") || err.contains("255"),
+        "{err}"
+    );
 
     let out = r.void(&["inbox"]);
-    assert!(!out.status.success(), "no snapshot and no host: {}", stdout(&out));
+    assert!(
+        !out.status.success(),
+        "no snapshot and no host: {}",
+        stdout(&out)
+    );
 }
