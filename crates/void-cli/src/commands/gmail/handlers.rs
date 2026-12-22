@@ -50,29 +50,9 @@ async fn run_search(args: &SearchArgs) -> anyhow::Result<()> {
         .search_api(&args.query, args.max, args.live)
         .await?;
 
-    let items: Vec<serde_json::Value> = messages
+    let items: Vec<_> = messages
         .iter()
-        .map(|m| {
-            let attachments: Vec<serde_json::Value> = m
-                .file_attachments()
-                .iter()
-                .map(|a| serde_json::json!(a))
-                .collect();
-            serde_json::json!({
-                "id": m.id,
-                "threadId": m.thread_id,
-                "from": m.get_header("From"),
-                "to": m.get_header("To"),
-                "cc": m.get_header("Cc"),
-                "bcc": m.get_header("Bcc"),
-                "subject": m.get_header("Subject"),
-                "date": m.timestamp_rfc3339(),
-                "timestamp": m.timestamp_rfc3339(),
-                "snippet": m.snippet,
-                "labels": m.label_ids,
-                "attachments": attachments,
-            })
-        })
+        .map(void_gmail::api::MessageView::summary)
         .collect();
     print_data(items)?;
     Ok(())
@@ -83,35 +63,12 @@ async fn run_thread(args: &ThreadArgs) -> anyhow::Result<()> {
     let thread_id = to_gmail_id(&args.thread_id, connector.connection_id());
     let thread = connector.get_thread(thread_id, args.live).await?;
 
-    let msgs: Vec<serde_json::Value> = thread
+    let msgs: Vec<_> = thread
         .messages
-        .as_ref()
-        .map(|msgs| {
-            msgs.iter()
-                .map(|m| {
-                    let attachments: Vec<serde_json::Value> = m
-                        .file_attachments()
-                        .iter()
-                        .map(|a| serde_json::json!(a))
-                        .collect();
-                    serde_json::json!({
-                        "id": m.id,
-                        "from": m.get_header("From"),
-                        "to": m.get_header("To"),
-                        "cc": m.get_header("Cc"),
-                        "bcc": m.get_header("Bcc"),
-                        "subject": m.get_header("Subject"),
-                        "date": m.timestamp_rfc3339(),
-                        "timestamp": m.timestamp_rfc3339(),
-                        "snippet": m.snippet,
-                        "labels": m.label_ids,
-                        "body": m.display_body(),
-                        "attachments": attachments,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .iter()
+        .flatten()
+        .map(void_gmail::api::MessageView::full)
+        .collect();
     print_data(serde_json::json!({
         "threadId": thread.id,
         "messages": msgs,
