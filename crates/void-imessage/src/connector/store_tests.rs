@@ -244,3 +244,42 @@ fn unix_permission_denial_is_not_reported_as_full_disk_access() {
     let err = open_read_only(&path).unwrap_err();
     assert!(matches!(err, StoreError::Unreadable(_)), "got: {err}");
 }
+
+#[test]
+fn apple_time_threshold_and_negative_values() {
+    // Exactly at the threshold the value is still read as seconds.
+    assert_eq!(
+        apple_time_to_unix(1_000_000_000_000),
+        1_000_000_000_000 + 978_307_200
+    );
+    // One past it, nanoseconds.
+    assert_eq!(apple_time_to_unix(1_000_000_000_001), 1_000 + 978_307_200);
+    // Dates before 2001 are negative in both encodings.
+    assert_eq!(apple_time_to_unix(-86_400), 978_307_200 - 86_400);
+    assert_eq!(
+        apple_time_to_unix(-86_400 * 1_000_000_000),
+        978_307_200 - 86_400
+    );
+}
+
+/// A message joined to two chats must come back once, not twice.
+#[test]
+fn message_joined_to_two_chats_is_read_once() {
+    use super::test_fixtures::{add_chat, join_chat};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let conn = make_chat_db(&path);
+    let a = add_chat(&conn, "iMessage;-;+1", 45, "+1", None);
+    let b = add_chat(&conn, "SMS;-;+1", 45, "+1", None);
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, date) VALUES (1, 'g1', 'x', 0)",
+        [],
+    )
+    .unwrap();
+    join_chat(&conn, a, 1);
+    join_chat(&conn, b, 1);
+    drop(conn);
+
+    let rows = fetch_since(&open_read_only(&path).unwrap(), 0, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+}

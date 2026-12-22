@@ -464,3 +464,19 @@ fn split_reply_id_handles_all_forms() {
     assert_eq!(split_reply_id("a:b", "imessage_a:b_G"), (None, "G"));
     assert_eq!(split_reply_id("c", "G"), (None, "G"));
 }
+
+/// Every special character at once, end to end in the assembled script:
+/// the recipient and the body each stay one AppleScript string literal.
+#[test]
+fn build_applescript_escapes_recipient_and_body_end_to_end() {
+    let body = "say \"hi\"\nC:\\path \\\" end";
+    let script = build_applescript("a\"b\\c@example.com", &text(body)).unwrap();
+    assert!(
+        script.contains(r#"buddy "a\"b\\c@example.com" of targetService"#),
+        "{script}"
+    );
+    assert!(
+        script.contains("send \"say \\\"hi\\\"\nC:\\\\path \\\\\\\" end\" to targetBuddy"),
+        "{script}"
+    );
+}

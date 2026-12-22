@@ -554,3 +554,40 @@ async fn repeated_poll_failures_end_the_sync_with_an_error() {
     let err = result.unwrap_err();
     assert!(format!("{err:#}").contains("2 times in a row"), "{err:#}");
 }
+
+// -- ingest_row details (IMSG-11) --
+
+#[tokio::test]
+async fn own_message_is_sent_by_me_in_its_chat() {
+    let f = fixture();
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+             VALUES (1, 'g1', 'mine', ?1, 1, ?2)",
+            rusqlite::params![f.handle, apple_ns(chrono::Utc::now().timestamp() - 60)],
+        )
+        .unwrap();
+    join_chat(&f.conn, f.chat, 1);
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    let msg = message(&db, 1);
+    assert_eq!(msg.sender, "me");
+    assert_eq!(msg.conversation_id, format!("im_{CONN}_iMessage;-;+15551234567"));
+}
+
+/// A settled row with neither a chat nor a handle is bookkeeping: skipped,
+/// and the cursor moves past it.
+#[tokio::test]
+async fn row_without_chat_or_handle_is_skipped() {
+    let f = fixture();
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, date) VALUES (1, 'g1', 'x', 0, ?1)",
+            [apple_ns(chrono::Utc::now().timestamp() - 600)],
+        )
+        .unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    assert!(!stored(&db, 1));
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(1));
+}
