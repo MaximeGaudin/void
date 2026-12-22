@@ -45,7 +45,11 @@ impl Connector for CalendarConnector {
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
-        self.initial_sync(&db).await?;
+        // A failed first sync (no network at daemon start) is not fatal:
+        // every poll bootstraps the calendars that still have no token.
+        if let Err(e) = self.initial_sync(&db).await {
+            warn!(connection_id = %self.connection_id, "Calendar initial sync failed, will retry: {e}");
+        }
 
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(self.poll_interval_secs));

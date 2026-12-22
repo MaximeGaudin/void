@@ -127,6 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Calendar** — `void calendar update`, `delete` and `respond` act on the calendar the event belongs to instead of always the first entry of `calendar_ids` (which answered 404 for events of a second calendar). `delete` also removes the event from the local store at once instead of leaving it visible until the next poll.
 - **Gmail** — `void forward` now includes the original message's attachments, as Gmail's own forward does; they were silently dropped.
 - **Calendar** — `void calendar --day` / `week` and `--from`/`--to` ranges are half-open (`[from, to)`): a meeting ending exactly at midnight (23:00–00:00) no longer also appears on the next day, and an event starting exactly at the end of the range belongs to the next range. All-day events are now stored at the exact local midnights they span.
+- **Gmail / Calendar** — a daemon started without network (or while Google is failing) keeps the connector alive: the first sync is retried on every poll instead of failing the connector.
 
 ### Changed
 

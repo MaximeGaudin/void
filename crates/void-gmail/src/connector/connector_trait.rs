@@ -69,7 +69,16 @@ impl Connector for GmailConnector {
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
-        self.initial_sync(&db).await?;
+        // The first sync needs the network (token, profile, INBOX listing).
+        // A daemon started offline (train, captive portal) must not fail the
+        // connector: the bootstrap is retried on every tick until it works.
+        let mut bootstrapped = match self.initial_sync(&db).await {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
+                false
+            }
+        };
 
         let poll = Duration::from_secs(self.poll_interval_secs);
         let idle_after = idle_threshold(poll);
@@ -84,6 +93,21 @@ impl Connector for GmailConnector {
                     break;
                 }
                 _ = tokio::time::sleep_until(next) => {
+                    if !bootstrapped {
+                        match self.initial_sync(&db).await {
+                            Ok(()) => {
+                                info!(connection_id = %self.config_id, "Gmail initial sync succeeded after retry");
+                                bootstrapped = true;
+                                last_refresh = SystemTime::now();
+                                last_sync = SystemTime::now();
+                            }
+                            Err(e) => {
+                                warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
+                                next = tokio::time::Instant::now() + poll;
+                                continue;
+                            }
+                        }
+                    }
                     let elapsed = last_sync.elapsed().unwrap_or_default();
                     if elapsed > idle_after {
                         warn!(

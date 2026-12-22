@@ -616,3 +616,62 @@ async fn ids_cannot_change_the_endpoint() {
     );
     assert_eq!(reqs[0].url.query(), None);
 }
+
+// GML-08 (Calendar): a failed first sync is retried by the poll loop.
+#[tokio::test]
+async fn calendar_initial_sync_failure_is_not_fatal() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .respond_with(google_error(401, "Invalid Credentials"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("singleEvents", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param_is_missing("singleEvents"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [], "nextSyncToken": "tok"})))
+        .mount(&server)
+        .await;
+    let db = std::sync::Arc::new(Database::open_in_memory().unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let c = CalendarConnector::new(
+        "cal",
+        None,
+        vec![],
+        std::path::Path::new("/nonexistent-void-calendar-test-store"),
+        1,
+    )
+    .with_api_base_url(&server.uri());
+    let watcher_db = db.clone();
+    let stopper = cancel.clone();
+    tokio::spawn(async move {
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if watcher_db
+                .get_sync_state("cal", "sync_token:primary")
+                .unwrap()
+                .is_some_and(|t| !t.is_empty())
+            {
+                break;
+            }
+        }
+        stopper.cancel();
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), c.start_sync(db.clone(), cancel))
+        .await
+        .expect("loop stops on cancel")
+        .expect("start_sync must not fail on a failed first sync");
+    assert_eq!(
+        db.get_sync_state("cal", "sync_token:primary").unwrap().as_deref(),
+        Some("tok")
+    );
+}
