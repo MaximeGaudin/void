@@ -104,7 +104,7 @@ impl SlackApiClient {
                 return Err(resp.error_for_status().expect_err("retryable 5xx").into());
             }
 
-            let slack_resp: SlackResponse<T> = resp.json().await?;
+            let slack_resp = SlackResponse::from_value(resp.json().await?);
             if let Some(ref err) = slack_resp.error {
                 if is_retryable_json(err) && attempt < MAX_RETRIES {
                     warn!(

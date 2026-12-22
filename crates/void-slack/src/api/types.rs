@@ -8,20 +8,34 @@ use tracing::error;
 use crate::error::SlackError;
 
 /// Generic Slack response envelope (`{ ok, error, ...data }`).
-#[derive(Debug, Deserialize)]
-pub(crate) struct SlackResponse<T> {
+///
+/// Parsed in two steps: the envelope first, then the payload, so a payload
+/// that does not match its struct is reported with the serde error (which
+/// names the field) instead of a generic "no data".
+#[derive(Debug)]
+pub(crate) struct SlackResponse {
     ok: bool,
     pub(crate) error: Option<String>,
-    #[serde(flatten)]
-    data: Option<T>,
+    body: serde_json::Value,
 }
 
-impl<T> SlackResponse<T> {
-    pub(crate) fn into_result(self) -> Result<T, SlackError> {
+impl SlackResponse {
+    pub(crate) fn from_value(body: serde_json::Value) -> Self {
+        Self {
+            ok: body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+            error: body
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            body,
+        }
+    }
+
+    pub(crate) fn into_result<T: serde::de::DeserializeOwned>(self) -> Result<T, SlackError> {
         if self.ok {
-            self.data.ok_or_else(|| {
-                error!("slack: ok=true but no data");
-                SlackError::Api("Slack returned ok=true but no data".into())
+            serde_json::from_value(self.body).map_err(|e| {
+                error!(error = %e, "slack: unexpected response shape");
+                SlackError::Api(format!("unexpected Slack response: {e}"))
             })
         } else {
             let err = self.error.unwrap_or_else(|| "unknown".into());
@@ -119,6 +133,7 @@ impl SlackMessage {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SlackFile {
+    #[serde(default)]
     pub id: String,
     pub name: Option<String>,
     pub title: Option<String>,
@@ -146,7 +161,9 @@ pub struct SlackAttachment {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SlackReaction {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub count: u32,
     #[serde(default)]
     pub users: Vec<String>,
@@ -166,6 +183,7 @@ pub struct UsersListResponse {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SlackUser {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     pub real_name: Option<String>,
     pub profile: Option<SlackUserProfile>,

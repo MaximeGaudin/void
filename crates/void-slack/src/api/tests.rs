@@ -414,13 +414,32 @@ async fn malformed_history_missing_messages_is_clean_err() {
         .conversations_history("C1", 100, None, None)
         .await
         .expect_err("expected error for missing messages");
-    // `messages` is required; with `#[serde(flatten)]` a body that omits it makes
-    // `data` deserialize to None, surfacing as Api("ok=true but no data").
-    // Either way it is a clean Err and never a panic.
-    assert!(
-        matches!(err, SlackError::Http(_) | SlackError::Api(_)),
-        "got {err:?}"
-    );
+    // SLK-16: the error names the missing field.
+    assert!(err.to_string().contains("messages"), "got {err:?}");
+}
+
+/// SLK-16: one element missing a non-essential field does not discard the
+/// whole page.
+#[tokio::test]
+async fn malformed_reaction_does_not_drop_the_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [
+                {"ts": "1.1", "text": "a", "reactions": [{"name": "eyes"}]},
+                {"ts": "1.2", "text": "b", "files": [{"name": "no-id.png"}]}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    let api = SlackApiClient::with_base_url("xoxp-test", &server.uri()).unwrap();
+    let resp = api
+        .conversations_history("C1", 100, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resp.messages.len(), 2);
 }
 
 #[tokio::test]
