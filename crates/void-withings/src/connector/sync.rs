@@ -21,6 +21,8 @@ const RECHECK_WINDOW_DAYS: i64 = 7;
 
 const STATE_LAST_POLL: &str = "withings_last_poll";
 const STATE_MEAS_LASTUPDATE: &str = "withings_meas_lastupdate";
+/// Device ids stored at least once.
+const STATE_DEVICES_SEEN: &str = "withings_devices_seen";
 
 /// Poll Withings every `poll_interval_secs` on the shared loop
 /// (`void_core::poll`). A dead grant (re-authorization needed) ends the loop
@@ -399,6 +401,10 @@ async fn sync_devices(
     let devices = client.devices().await?;
     let conv_id = conversation_id(connection_id, Stream::Devices);
     let mut stats = SyncStats::default();
+    let known: std::collections::HashSet<String> = db
+        .get_sync_state(connection_id, STATE_DEVICES_SEEN)?
+        .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+        .unwrap_or_default();
 
     for device in &devices {
         stats.seen += 1;
@@ -406,13 +412,37 @@ async fn sync_devices(
             p.inc(1);
         }
         // One row per device, rewritten on each poll: the battery level and the
-        // last session are state, not events.
-        db.upsert_message(&device_message(device, connection_id, &conv_id))?;
+        // last session are state, not events. The row is dated when it is
+        // created (an upsert keeps that date), not by the device's last
+        // session, which was often already past the retention window.
+        //
+        // Retention still deletes the row after `retention_days`; a device
+        // seen before is then re-created quietly (no hook) and archived, so
+        // it does not come back to the inbox as news.
+        let mut msg = device_message(device, connection_id, &conv_id);
+        msg.timestamp = chrono::Utc::now().timestamp();
+        let recreated = known.contains(&device.deviceid)
+            && !db.message_exists(connection_id, &msg.external_id)?;
+        if recreated {
+            msg.is_archived = true;
+            void_core::hooks::without_hooks_sync(|| db.upsert_message(&msg))?;
+        } else {
+            db.upsert_message(&msg)?;
+        }
         stats.imported += 1;
         if let Some(p) = progress.as_mut() {
             p.inc_secondary(1);
         }
     }
+    let mut ids: Vec<&str> = devices.iter().map(|d| d.deviceid.as_str()).collect();
+    ids.extend(known.iter().map(String::as_str));
+    ids.sort_unstable();
+    ids.dedup();
+    db.set_sync_state(
+        connection_id,
+        STATE_DEVICES_SEEN,
+        &serde_json::to_string(&ids)?,
+    )?;
 
     Ok(stats)
 }
@@ -929,6 +959,55 @@ mod poll_tests {
             {{"grpid":{grpid},"attrib":0,"date":{},"measures":[{{"value":705,"type":1,"unit":-1}}]}}]}}}}"#,
             chrono::Utc::now().timestamp()
         )
+    }
+
+    /// POLL-03: an idle device (last session 100 days ago) is stored dated
+    /// now; once retention deleted its row it comes back archived and without
+    /// firing a hook.
+    #[tokio::test]
+    async fn a_pruned_device_row_comes_back_archived_and_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        // Not the first run: hooks are live.
+        db.set_sync_state("w", STATE_LAST_POLL, "1").unwrap();
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let server = MockServer::start().await;
+        let old = chrono::Utc::now().timestamp() - 100 * 86_400;
+        Mock::given(method("POST"))
+            .and(path("/v2/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"{{"status":0,"body":{{"devices":[{{"deviceid":"d1","type":"Scale","last_session_date":{old}}}]}}}}"#
+            )))
+            .mount(&server)
+            .await;
+        let c = client(&server, &token);
+        let cancel = CancellationToken::new();
+        let id = "withings_w_device_d1";
+
+        sync_once(&c, &db, "w", &[Stream::Devices], 30, &cancel, false)
+            .await
+            .unwrap();
+        let row = db.find_message_by_external_id("w", id).unwrap().unwrap();
+        assert!(row.timestamp > chrono::Utc::now().timestamp() - 60);
+        assert_eq!(
+            runs.settled_runs().await.len(),
+            1,
+            "a new device is news once"
+        );
+
+        db.prune_messages_before(i64::MAX).unwrap();
+        sync_once(&c, &db, "w", &[Stream::Devices], 30, &cancel, false)
+            .await
+            .unwrap();
+        let row = db.find_message_by_external_id("w", id).unwrap().unwrap();
+        assert!(row.is_archived);
+        assert_eq!(
+            runs.settled_runs().await.len(),
+            1,
+            "no hook for a re-created row"
+        );
     }
 
     /// CORE-04: the first sync (the backfill) is stored without firing
