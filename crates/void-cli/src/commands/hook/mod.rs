@@ -2,7 +2,19 @@ mod handlers;
 
 pub(crate) use handlers::warn_local_hooks_ignored;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
+
+/// `hook create --trigger` values (case-insensitive; the former spellings
+/// `new-message`, `message` and `cron` are still accepted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TriggerKind {
+    /// Run for each new message (optionally of one connector)
+    #[value(name = "new_message", alias = "new-message", alias = "message")]
+    NewMessage,
+    /// Run on a cron schedule (`--cron`)
+    #[value(alias = "cron")]
+    Schedule,
+}
 
 #[derive(Debug, Args)]
 pub struct HookArgs {
@@ -20,9 +32,9 @@ pub enum HookCommand {
         /// Hook name
         #[arg(long)]
         name: String,
-        /// Trigger type: new_message or schedule
-        #[arg(long)]
-        trigger: String,
+        /// Trigger type
+        #[arg(long, value_enum, ignore_case = true)]
+        trigger: TriggerKind,
         /// Connector filter (only for new_message triggers)
         #[arg(long)]
         connector: Option<String>,
@@ -140,7 +152,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
         } => cmd_create(
             &dir,
             name,
-            trigger,
+            *trigger,
             connector.as_deref(),
             cron.as_deref(),
             prompt.as_deref(),

@@ -644,6 +644,34 @@ mod tests {
         ));
     }
 
+    /// SURF-13: `hook create --trigger` is checked by the parser (exit 2,
+    /// values listed in `--help`) and keeps its former spellings.
+    #[test]
+    fn hook_trigger_is_a_value_enum_with_the_old_spellings() {
+        use commands::hook::{HookCommand, TriggerKind};
+        let trigger = |t: &str| match parse(&[
+            "void", "hook", "create", "--name", "h", "--prompt", "p", "--trigger", t,
+        ])
+        .command
+        {
+            Some(Command::Hook(h)) => match h.command {
+                HookCommand::Create { trigger, .. } => trigger,
+                other => panic!("expected create, got {other:?}"),
+            },
+            other => panic!("expected hook, got {other:?}"),
+        };
+        for t in ["new_message", "new-message", "message", "NEW_MESSAGE"] {
+            assert_eq!(trigger(t), TriggerKind::NewMessage, "{t}");
+        }
+        for t in ["schedule", "cron", "Schedule"] {
+            assert_eq!(trigger(t), TriggerKind::Schedule, "{t}");
+        }
+        let err = parse_err(&[
+            "void", "hook", "create", "--name", "h", "--prompt", "p", "--trigger", "daily",
+        ]);
+        assert_eq!(err.exit_code(), 2);
+    }
+
     #[test]
     fn no_context_is_hidden_but_still_accepted_anywhere() {
         let help = Cli::try_parse_from(["void", "hook", "list", "--help"])

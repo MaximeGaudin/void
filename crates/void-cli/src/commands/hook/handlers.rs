@@ -85,7 +85,7 @@ pub(crate) fn cmd_list(dir: &std::path::Path) -> anyhow::Result<()> {
 pub(crate) fn cmd_create(
     dir: &std::path::Path,
     name: &str,
-    trigger: &str,
+    trigger: super::TriggerKind,
     connector: Option<&str>,
     cron: Option<&str>,
     prompt: Option<&str>,
@@ -110,11 +110,11 @@ pub(crate) fn cmd_create(
 
     let resolved_connector = resolve_connector_filter(connector)?;
 
-    let trigger = match trigger.to_lowercase().as_str() {
-        "new_message" | "new-message" | "message" => Trigger::NewMessage {
+    let trigger = match trigger {
+        super::TriggerKind::NewMessage => Trigger::NewMessage {
             connector: resolved_connector,
         },
-        "schedule" | "cron" => {
+        super::TriggerKind::Schedule => {
             let cron_expr =
                 cron.ok_or_else(|| anyhow::anyhow!("--cron is required for schedule triggers"))?;
             std::str::FromStr::from_str(cron_expr)
@@ -124,10 +124,6 @@ pub(crate) fn cmd_create(
                 cron: cron_expr.to_string(),
             }
         }
-        other => anyhow::bail!(
-            "Unknown trigger type '{}'. Supported: new_message, schedule",
-            other
-        ),
     };
 
     let active_window = if let Some(days_str) = active_days {
