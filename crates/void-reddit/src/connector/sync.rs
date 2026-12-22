@@ -192,10 +192,14 @@ async fn poll_subreddits_stored(
             if comment_sync_enabled
                 && (already_exists || matches_filters(&post, keywords, min_score))
             {
-                if let Err(e) = sync_post_comments(client, db, connection_id, &post, &sub).await {
-                    warn!(post_id = %post.id, error = %e, "failed to sync Reddit post comments");
+                match sync_post_comments(client, db, connection_id, &post, &sub).await {
+                    Ok(false) => {}
+                    Ok(true) => tokio::time::sleep(COMMENT_FETCH_DELAY).await,
+                    Err(e) => {
+                        warn!(post_id = %post.id, error = %e, "failed to sync Reddit post comments");
+                        tokio::time::sleep(COMMENT_FETCH_DELAY).await;
+                    }
                 }
-                tokio::time::sleep(COMMENT_FETCH_DELAY).await;
             }
         }
         if !cancel.is_cancelled() {
@@ -225,27 +229,58 @@ async fn poll_subreddits_stored(
     Ok(())
 }
 
+/// Per-thread state: the comment count when the thread was last read, and
+/// the comment ids already stored.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ThreadState {
+    num_comments: Option<u32>,
+    seen: HashSet<String>,
+}
+
+impl ThreadState {
+    fn load(db: &Database, connection_id: &str, key: &str) -> anyhow::Result<Option<Self>> {
+        Ok(db.get_sync_state(connection_id, key)?.map(|raw| {
+            serde_json::from_str::<ThreadState>(&raw)
+                // Written before the comment count was kept: ids only.
+                .or_else(|_| {
+                    serde_json::from_str::<HashSet<String>>(&raw).map(|seen| ThreadState {
+                        num_comments: None,
+                        seen,
+                    })
+                })
+                .unwrap_or_default()
+        }))
+    }
+}
+
+/// Sync the comments of one post. Returns whether the comment tree was
+/// downloaded: an unchanged `num_comments` (from the listing) skips the
+/// request, the database writes and the pacing sleep.
 async fn sync_post_comments(
     client: &RedditClient,
     db: &Arc<Database>,
     connection_id: &str,
     post: &RedditPost,
     subreddit: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let thread_key = format!("{THREAD_KEY_PREFIX}{}", post.id);
+    let state = ThreadState::load(db, connection_id, &thread_key)?;
+    if let (Some(state), Some(count)) = (&state, post.num_comments) {
+        if state.num_comments == Some(count) {
+            return Ok(false);
+        }
+    }
+
     let (thread_conv, post_body_msg) =
         build_post_thread_conversation(post, connection_id, subreddit);
-    let thread_key = format!("{THREAD_KEY_PREFIX}{}", post.id);
-    let thread_state = db.get_sync_state(connection_id, &thread_key)?;
-    let previously_seen: HashSet<String> = thread_state
-        .as_deref()
-        .map(|raw| serde_json::from_str(raw).unwrap_or_default())
-        .unwrap_or_default();
     db.upsert_conversation(&thread_conv)?;
     // The post body is stored once per thread: after retention deleted it,
-    // it must not come back as a new message.
-    if thread_state.is_none() {
-        db.upsert_message(&post_body_msg)?;
+    // it must not come back as a new message. It repeats the post message of
+    // the subreddit, which already fired the hooks: stored quietly.
+    if state.is_none() {
+        void_core::hooks::without_hooks_sync(|| db.upsert_message(&post_body_msg))?;
     }
+    let previously_seen = state.map(|s| s.seen).unwrap_or_default();
 
     let (_, comments) = client.get_post_comments(&post.id, "new", 200, 3).await?;
 
@@ -267,9 +302,13 @@ async fn sync_post_comments(
         );
         db.upsert_message(&msg)?;
     }
-    save_ids(db, connection_id, &thread_key, &seen)?;
+    let state = ThreadState {
+        num_comments: post.num_comments,
+        seen,
+    };
+    db.set_sync_state(connection_id, &thread_key, &serde_json::to_string(&state)?)?;
 
-    Ok(())
+    Ok(true)
 }
 
 /// sync_state key prefix: post ids of a subreddit stored by the last poll.
@@ -621,6 +660,42 @@ mod poll_tests {
         assert!(!db.message_exists("rd", "reddit_rd_p1").unwrap());
         assert!(!db.message_exists("rd", "reddit_rd_comment_c1").unwrap());
         assert!(!db.message_exists("rd", "reddit_rd_postbody_p1").unwrap());
+    }
+
+    /// POLL-15: the comment tree of a post whose comment count did not
+    /// change is not downloaded again, and its post-body row fires no hook.
+    #[tokio::test]
+    async fn comments_of_an_unchanged_post_are_not_fetched_again() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.set_sync_state("rd", LAST_SYNC_KEY, "1").unwrap();
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let subreddits = vec!["rust".to_string()];
+        let now = chrono::Utc::now().timestamp();
+        let server = reddit_server(vec![post_json("p1", "Post", now)]).await;
+        Mock::given(method("GET"))
+            .and(path("/comments/p1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"data": {"children": [post_json("p1", "Post", now)]}},
+                {"data": {"children": []}}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut with_comments = subs(&subreddits);
+        with_comments.comment_sync_enabled = true;
+        let cancel = CancellationToken::new();
+
+        for _ in 0..2 {
+            poll_subreddits(&client(&server), &db, &with_comments, &cancel, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            runs.settled_runs().await,
+            vec!["rd-p1".to_string()],
+            "the post fires once, its post-body copy does not"
+        );
     }
 
     /// POLL-01: the retention prune deletes the empty subreddit conversation;

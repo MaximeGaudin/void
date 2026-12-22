@@ -149,6 +149,27 @@ pub struct RedditClient {
     cancel: CancellationToken,
 }
 
+/// Longest wait for Reddit's rate-limit window to reset.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(120);
+
+/// When Reddit says the request budget is used up (`X-Ratelimit-Remaining`
+/// below 1), how long until it resets (`X-Ratelimit-Reset`, capped).
+fn rate_limit_wait(resp: &Response) -> Option<Duration> {
+    let header = |name: &str| -> Option<f64> {
+        resp.headers().get(name)?.to_str().ok()?.trim().parse().ok()
+    };
+    ratelimit_wait_for(header("x-ratelimit-remaining"), header("x-ratelimit-reset"))
+}
+
+fn ratelimit_wait_for(remaining: Option<f64>, reset_secs: Option<f64>) -> Option<Duration> {
+    let remaining = remaining?;
+    if remaining >= 1.0 {
+        return None;
+    }
+    let reset = reset_secs?.max(0.0);
+    Some(Duration::from_secs_f64(reset).min(MAX_RATE_LIMIT_WAIT))
+}
+
 /// Turn a non-2xx response into an error carrying the status and a truncated body.
 async fn checked(resp: Response, what: &str) -> anyhow::Result<Response> {
     match http::ensure_success(resp).await {
@@ -223,14 +244,23 @@ impl RedditClient {
     ) -> anyhow::Result<Response> {
         let token = self.access_token().await?;
         let resp = self.send(build(&token)).await?;
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
-            return Ok(resp);
+        let resp = if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            resp
+        } else {
+            if let Ok(mut guard) = self.token.lock() {
+                *guard = None;
+            }
+            let token = self.fetch_token().await?;
+            self.send(build(&token)).await?
+        };
+        if let Some(wait) = rate_limit_wait(&resp) {
+            tracing::warn!(
+                wait_secs = wait.as_secs(),
+                "Reddit rate limit used up, waiting for the reset"
+            );
+            tokio::time::sleep(wait).await;
         }
-        if let Ok(mut guard) = self.token.lock() {
-            *guard = None;
-        }
-        let token = self.fetch_token().await?;
-        self.send(build(&token)).await
+        Ok(resp)
     }
 
     pub fn has_user_token(&self) -> bool {
@@ -883,6 +913,20 @@ mod tests {
         client.store_access_token("stale", 3600);
         assert!(client.subreddit_hot("rust", 10).await.unwrap().is_empty());
         assert_eq!(client.access_token().await.unwrap(), "fresh");
+    }
+
+    #[test]
+    fn rate_limit_headers_pace_only_when_the_budget_is_spent() {
+        assert_eq!(ratelimit_wait_for(Some(50.0), Some(300.0)), None);
+        assert_eq!(
+            ratelimit_wait_for(Some(0.0), Some(12.0)),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            ratelimit_wait_for(Some(0.0), Some(9_999.0)),
+            Some(MAX_RATE_LIMIT_WAIT)
+        );
+        assert_eq!(ratelimit_wait_for(None, Some(12.0)), None);
     }
 
     #[test]
