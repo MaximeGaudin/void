@@ -125,6 +125,16 @@ struct RunToolParams {
     timeout_secs: Option<u64>,
 }
 
+/// `?` for tool handlers: an `Err(CallToolResult)` is the tool's answer.
+macro_rules! tool_try {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(err) => return Ok(err),
+        }
+    };
+}
+
 /// The context for this tool call: re-read when `config.toml` changed (and
 /// in remote mode when the snapshot may be stale), so a long-running server
 /// applies the current `[mcp]` rules and connections.
@@ -341,10 +351,7 @@ impl VoidMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn inbox(&self, params: Parameters<InboxToolParams>) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::inbox(
             &db,
@@ -368,10 +375,7 @@ impl VoidMcpServer {
         &self,
         params: Parameters<ConversationsToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::conversations(
             &db,
@@ -393,10 +397,7 @@ impl VoidMcpServer {
         &self,
         params: Parameters<MessagesToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::messages(
             &db,
@@ -419,10 +420,7 @@ impl VoidMcpServer {
         &self,
         params: Parameters<SearchToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::search(
             &db,
@@ -446,10 +444,7 @@ impl VoidMcpServer {
         &self,
         params: Parameters<ContactsToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::contacts(
             &db,
@@ -471,10 +466,7 @@ impl VoidMcpServer {
         &self,
         params: Parameters<ChannelsToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::channels(
             &db,
@@ -497,10 +489,7 @@ impl VoidMcpServer {
         &self,
         params: Parameters<CalendarToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         let result = if p.week {
             reads::calendar_week(&db)
@@ -527,10 +516,7 @@ impl VoidMcpServer {
         &self,
         _params: Parameters<HealthToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let ctx = match live() {
-            Ok(ctx) => ctx,
-            Err(err) => return Ok(err),
-        };
+        let ctx = tool_try!(live());
         let cfg = ctx.config();
         let store_path = ctx.store_path();
         let statuses = health::check_connections(cfg, &store_path).await;
@@ -545,10 +531,7 @@ impl VoidMcpServer {
         &self,
         params: Parameters<SlackSavedToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::slack_saved(
             &db,
@@ -573,10 +556,7 @@ impl VoidMcpServer {
         if p.args.is_empty() {
             return Ok(tool_err("args must include a void subcommand"));
         }
-        let ctx = match live() {
-            Ok(ctx) => ctx,
-            Err(err) => return Ok(err),
-        };
+        let ctx = tool_try!(live());
         let store = child_store_arg(
             ctx.is_remote(),
             crate::context::store_override(),
@@ -613,15 +593,9 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let ctx = match live() {
-            Ok(ctx) => ctx,
-            Err(err) => return Ok(err),
-        };
+        let ctx = tool_try!(live());
         let cfg = ctx.config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let store_path = ctx.store_path();
         let p = params.0;
         match writes::send(
@@ -662,15 +636,9 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let ctx = match live() {
-            Ok(ctx) => ctx,
-            Err(err) => return Ok(err),
-        };
+        let ctx = tool_try!(live());
         let cfg = ctx.config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let store_path = ctx.store_path();
         let p = params.0;
         match writes::reply(
@@ -708,15 +676,9 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let ctx = match live() {
-            Ok(ctx) => ctx,
-            Err(err) => return Ok(err),
-        };
+        let ctx = tool_try!(live());
         let cfg = ctx.config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         match writes::edit(
             &db,
@@ -749,15 +711,9 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let ctx = match live() {
-            Ok(ctx) => ctx,
-            Err(err) => return Ok(err),
-        };
+        let ctx = tool_try!(live());
         let cfg = ctx.config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let store_path = ctx.store_path();
         let p = params.0;
         match writes::forward(
@@ -796,15 +752,9 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let ctx = match live() {
-            Ok(ctx) => ctx,
-            Err(err) => return Ok(err),
-        };
+        let ctx = tool_try!(live());
         let cfg = ctx.config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let store_path = ctx.store_path();
         let p = params.0;
         Ok(service_result(
@@ -840,18 +790,12 @@ impl VoidMcpServer {
         if p.targets.is_empty() {
             return Ok(tool_err("at least one target is required"));
         }
-        let config_path = match live() {
-            Ok(ctx) => ctx.client_config_path().to_path_buf(),
-            Err(err) => return Ok(err),
-        };
+        let config_path = tool_try!(live()).client_config_path().to_path_buf();
         let mut cfg = match void_core::config::VoidConfig::load(&config_path) {
             Ok(c) => c,
             Err(e) => return Ok(tool_err(format!("Cannot load config: {e}"))),
         };
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         Ok(service_result(writes::mute(
             &db,
             &mut cfg,
