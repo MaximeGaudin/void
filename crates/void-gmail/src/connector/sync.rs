@@ -177,7 +177,9 @@ impl GmailConnector {
         Ok(())
     }
 
-    pub(crate) async fn incremental_sync(&self, db: &Database) -> anyhow::Result<()> {
+    /// Apply the history since the stored cursor. Returns how many new
+    /// messages were stored (the poll loop speeds up while mail arrives).
+    pub(crate) async fn incremental_sync(&self, db: &Database) -> anyhow::Result<usize> {
         let api = self.get_client().await?;
         self.incremental_sync_with_api(db, &api).await
     }
@@ -186,11 +188,12 @@ impl GmailConnector {
         &self,
         db: &Database,
         api: &GmailApiClient,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
         let Some(history_id) = db.get_sync_state(&self.config_id, "history_id")? else {
             debug!("no history_id, skipping incremental sync");
-            return Ok(());
+            return Ok(0);
         };
+        let mut arrived = 0usize;
 
         let connection_id = self.display_connection_id();
         let resp = match api.list_history(&history_id, Some("INBOX")).await {
@@ -209,7 +212,7 @@ impl GmailConnector {
                 if let Some(new_id) = profile.history_id {
                     db.set_sync_state(&self.config_id, "history_id", &new_id)?;
                 }
-                return Ok(());
+                return Ok(0);
             }
             Err(e) => return Err(e.into()),
         };
@@ -253,6 +256,7 @@ impl GmailConnector {
                                     time,
                                 );
                                 self.store_message(db, &msg)?;
+                                arrived += 1;
                             }
                             Err(e) => {
                                 warn!(message_id = %item.message.id, "failed to fetch: {e}");
@@ -313,7 +317,7 @@ impl GmailConnector {
             db.set_sync_state(&self.config_id, "history_id", &new_id)?;
         }
 
-        Ok(())
+        Ok(arrived)
     }
 
     pub(crate) fn store_message(&self, db: &Database, msg: &GmailMessage) -> anyhow::Result<()> {

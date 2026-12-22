@@ -73,10 +73,8 @@ impl Connector for GmailConnector {
 
         let poll = Duration::from_secs(self.poll_interval_secs);
         let idle_after = idle_threshold(poll);
-        let mut interval = tokio::time::interval(poll);
-        // After a long refresh, wait a full period instead of firing every
-        // missed tick back to back.
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut next = tokio::time::Instant::now();
+        let mut active_until: Option<tokio::time::Instant> = None;
         let mut last_sync = SystemTime::now();
         let mut last_refresh = SystemTime::now();
         loop {
@@ -85,7 +83,7 @@ impl Connector for GmailConnector {
                     info!(connection_id = %self.config_id, "Gmail sync cancelled");
                     break;
                 }
-                _ = interval.tick() => {
+                _ = tokio::time::sleep_until(next) => {
                     let elapsed = last_sync.elapsed().unwrap_or_default();
                     if elapsed > idle_after {
                         warn!(
@@ -109,10 +107,22 @@ impl Connector for GmailConnector {
                         }
                         last_refresh = SystemTime::now();
                     }
-                    if let Err(e) = self.incremental_sync(&db).await {
-                        error!(connection_id = %self.config_id, "incremental sync error: {e}");
-                    }
+                    let arrived = match self.incremental_sync(&db).await {
+                        Ok(arrived) => arrived,
+                        Err(e) => {
+                            error!(connection_id = %self.config_id, "incremental sync error: {e}");
+                            0
+                        }
+                    };
                     last_sync = SystemTime::now();
+                    // Measured from the end of the tick: after a long refresh
+                    // the next poll waits a full period instead of firing at
+                    // once (no burst of missed ticks).
+                    let now = tokio::time::Instant::now();
+                    if arrived > 0 {
+                        active_until = Some(now + ACTIVE_WINDOW);
+                    }
+                    next = now + poll_period(poll, active_until, now);
                 }
             }
         }
@@ -459,6 +469,25 @@ fn sent_message_id(resp: crate::api::GmailMessage) -> anyhow::Result<String> {
     })
 }
 
+/// Poll period while a conversation is active (mail arrived recently).
+const ACTIVE_POLL: Duration = Duration::from_secs(15);
+/// How long "recently" lasts after a message arrives.
+const ACTIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Wait before the next poll: the configured period, shortened to
+/// [`ACTIVE_POLL`] for a few minutes after mail arrived, when a reply is
+/// most likely. Never longer than what the user configured.
+fn poll_period(
+    poll: Duration,
+    active_until: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Duration {
+    match active_until {
+        Some(until) if until > now => poll.min(ACTIVE_POLL),
+        _ => poll,
+    }
+}
+
 #[cfg(test)]
 mod idle_tests {
     use super::*;
@@ -472,6 +501,21 @@ mod idle_tests {
             Duration::from_secs(900)
         );
         assert!(idle_threshold(Duration::from_secs(300)) > Duration::from_secs(300));
+    }
+
+    #[test]
+    fn poll_period_speeds_up_while_mail_arrives() {
+        let now = tokio::time::Instant::now();
+        let poll = Duration::from_secs(60);
+        assert_eq!(poll_period(poll, None, now), poll);
+        assert_eq!(
+            poll_period(poll, Some(now + Duration::from_secs(10)), now),
+            ACTIVE_POLL
+        );
+        assert_eq!(poll_period(poll, Some(now), now), poll);
+        // A poll already faster than the active one is kept.
+        let fast = Duration::from_secs(5);
+        assert_eq!(poll_period(fast, Some(now + ACTIVE_WINDOW), now), fast);
     }
 }
 
