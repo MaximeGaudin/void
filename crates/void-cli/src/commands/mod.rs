@@ -34,7 +34,20 @@ pub mod whatsapp;
 /// Write downloaded bytes to `path`, creating parent directories as needed.
 /// Download commands receive staging paths in remote mode; the staging
 /// directory may not exist yet on a fresh store.
+/// `-` and `/dev/stdout` stream the bytes to stdout untouched.
 pub(crate) fn write_download(path: &str, data: &[u8]) -> std::io::Result<()> {
+    write_download_to(path, data, &mut std::io::stdout().lock())
+}
+
+fn write_download_to(
+    path: &str,
+    data: &[u8],
+    stdout: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    if void_core::store::is_stdout_path(path) {
+        stdout.write_all(data)?;
+        return stdout.flush();
+    }
     let path = std::path::Path::new(path);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -46,7 +59,19 @@ pub(crate) fn write_download(path: &str, data: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_download;
+    use super::{write_download, write_download_to};
+
+    /// `--out -` / `--out /dev/stdout` stream raw bytes (issue #155).
+    #[test]
+    fn write_download_streams_binary_to_stdout() {
+        let jpeg_head: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+        for path in ["-", "/dev/stdout"] {
+            let mut out = Vec::new();
+            write_download_to(path, jpeg_head, &mut out).unwrap();
+            assert_eq!(out, jpeg_head, "{path}");
+        }
+        assert!(!std::path::Path::new("-").exists());
+    }
 
     #[test]
     fn write_download_creates_parent_directories() {

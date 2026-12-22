@@ -285,8 +285,11 @@ impl Connector for GmailConnector {
         } else {
             format!("Re: {subj}")
         };
-        let in_reply_to = orig.get_header("Message-ID");
-        let references = in_reply_to.as_deref();
+        // Thread id + RFC 5322 `In-Reply-To` / `References` (the original's
+        // chain followed by its Message-ID), as drafts already do.
+        let reply_ctx = super::api_methods::ReplyContext::replying_to(&orig);
+        let in_reply_to = reply_ctx.in_reply_to.clone();
+        let references = reply_ctx.references.as_deref();
 
         let raw = match &content {
             MessageContent::Text { body, .. } => {
@@ -333,7 +336,9 @@ impl Connector for GmailConnector {
         let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
         // Fresh client in case signature append triggered settings-scope re-auth.
         let api = self.get_client().await?;
-        let resp = api.send_message(&encoded).await?;
+        let resp = api
+            .send_message_in_thread(&encoded, reply_ctx.thread_id.as_deref())
+            .await?;
         let reply_id = resp.id.clone().unwrap_or_default();
         debug!(reply_id = %reply_id, "Gmail reply sent");
         Ok(reply_id)

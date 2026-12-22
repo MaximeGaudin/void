@@ -356,3 +356,72 @@ fn timestamp_rfc3339_uses_internal_date_then_date_header() {
     let none: GmailMessage = serde_json::from_value(serde_json::json!({ "id": "m" })).unwrap();
     assert_eq!(none.timestamp_rfc3339(), None);
 }
+
+/// Regression (issue #154): `reply()` must send with the original message's
+/// `threadId`, or Gmail files the reply in a new thread of the sender's
+/// mailbox. `References` must carry the original's chain plus its Message-ID.
+#[tokio::test]
+async fn reply_is_sent_in_the_original_thread() {
+    use void_core::connector::Connector;
+    use void_core::models::MessageContent;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/orig-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "orig-1",
+            "threadId": "thread_orig",
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "alice@example.com"},
+                    {"name": "Subject", "value": "Hello"},
+                    {"name": "Message-ID", "value": "<orig@mail.example.com>"},
+                    {"name": "References", "value": "<root@mail.example.com>"}
+                ],
+                "body": {"data": "aGk", "size": 2}
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "reply-1", "threadId": "thread_orig"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let connector = GmailConnector::new(
+        "test-gmail",
+        None,
+        std::path::Path::new("/tmp/void-gmail-test"),
+        60,
+    )
+    .with_api_base_url(&server.uri());
+    let id = connector
+        .reply("orig-1", MessageContent::from_text("Salut !"), false)
+        .await
+        .unwrap();
+    assert_eq!(id, "reply-1");
+
+    let req = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.method.as_str() == "POST")
+        .expect("send request");
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+    assert_eq!(body["threadId"], "thread_orig");
+    let raw = String::from_utf8(
+        URL_SAFE_NO_PAD
+            .decode(body["raw"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(raw.contains("Subject: Re: Hello\r\n"));
+    assert!(raw.contains("In-Reply-To: <orig@mail.example.com>\r\n"));
+    assert!(raw.contains("References: <root@mail.example.com> <orig@mail.example.com>\r\n"));
+}

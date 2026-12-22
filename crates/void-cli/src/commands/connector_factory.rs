@@ -116,3 +116,25 @@ pub fn build_connector(
     let sync_cfg = &crate::context::config().sync;
     (plugin.build)(connection, store_path, sync_cfg)
 }
+
+/// Connector for an immediate `send` / `reply` outside the sync daemon.
+///
+/// WhatsApp never echoes a device's own sends back to it, so its connector
+/// records what it sends into the local store itself (issue #153); the daemon
+/// does the same with its own store.
+pub fn build_outbound_connector(
+    connection: &ConnectionConfig,
+    store_path: &Path,
+) -> anyhow::Result<Arc<dyn Connector>> {
+    if connection.connector_type.as_str() == void_whatsapp::CONNECTOR_ID {
+        let connector = build_whatsapp_owned(connection, store_path);
+        match void_core::db::Database::open(&store_path.join("void.db")) {
+            Ok(db) => connector.attach_store(Arc::new(db)),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot open store, sent WhatsApp message will not be recorded")
+            }
+        }
+        return Ok(Arc::new(connector));
+    }
+    build_connector(connection, store_path)
+}

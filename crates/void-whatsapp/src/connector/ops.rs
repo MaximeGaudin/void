@@ -14,7 +14,7 @@ use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, upload_and_build_media_message};
 use super::self_chat::send_self_chat_message;
 use super::send::{build_wa_message, parse_jid};
-use super::WhatsAppConnector;
+use super::{SentTo, WhatsAppConnector};
 use crate::rpc::rpc_to_message_content;
 use crate::rpc::{RpcMethod, RpcResult};
 use void_core::models::parse_reply_id;
@@ -80,9 +80,11 @@ impl WhatsAppConnector {
         precheck(&client, &self.config_id).await?;
 
         if identity.should_route_as_self_chat(to) {
-            let msg_id =
+            let (msg_id, sent) =
                 send_self_chat_message(&client, &identity, content, None, &self.config_id).await?;
             confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
+            self.record_sent(&client, SentTo::SelfChat(to), &msg_id, &sent)
+                .await;
             super::presence::schedule_unavailable(Arc::clone(&client));
             return Ok(msg_id);
         }
@@ -109,13 +111,16 @@ impl WhatsAppConnector {
             _ => build_wa_message(&content, None)?,
         };
 
+        let chat_jid = jid.to_string();
         let msg_id = with_send_timeout(
             &self.config_id,
-            client.send_message_with_options(jid, msg, SendOptions::default()),
+            client.send_message_with_options(jid, msg.clone(), SendOptions::default()),
         )
         .await?;
         confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
         debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp message sent via sync");
+        self.record_sent(&client, SentTo::Chat(&chat_jid), &msg_id, &msg)
+            .await;
         super::presence::schedule_unavailable(Arc::clone(&client));
         Ok(msg_id)
     }
@@ -155,10 +160,12 @@ impl WhatsAppConnector {
                 in_thread,
                 "sending WhatsApp notes-to-self reply via sync"
             );
-            let msg_id =
+            let (msg_id, sent) =
                 send_self_chat_message(&client, &identity, content, context_info, &self.config_id)
                     .await?;
             confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
+            self.record_sent(&client, SentTo::SelfChat(&chat_jid_str), &msg_id, &sent)
+                .await;
             super::presence::schedule_unavailable(Arc::clone(&client));
             return Ok(msg_id);
         }
@@ -193,13 +200,16 @@ impl WhatsAppConnector {
             _ => build_wa_message(&content, context_info)?,
         };
 
+        let chat_jid = jid.to_string();
         let msg_id = with_send_timeout(
             &self.config_id,
-            client.send_message_with_options(jid, msg, SendOptions::default()),
+            client.send_message_with_options(jid, msg.clone(), SendOptions::default()),
         )
         .await?;
         confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
         debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp reply sent via sync");
+        self.record_sent(&client, SentTo::Chat(&chat_jid), &msg_id, &msg)
+            .await;
         super::presence::schedule_unavailable(Arc::clone(&client));
         Ok(msg_id)
     }

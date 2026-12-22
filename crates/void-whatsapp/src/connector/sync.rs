@@ -275,20 +275,7 @@ pub(super) fn handle_message(
     }
 
     let msg_ts = info.timestamp.timestamp();
-    let context_id = {
-        let last = db.last_message_in_conversation(&conv_id).ok().flatten();
-        if let Some(prev) = last {
-            if (msg_ts - prev.timestamp).abs() <= 3600 {
-                prev.context_id.unwrap_or_else(|| {
-                    format!("wa_{connection_id}-group-{chat_jid}-{}", prev.timestamp)
-                })
-            } else {
-                format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}")
-            }
-        } else {
-            format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}")
-        }
-    };
+    let context_id = context_id_for(db, connection_id, &conv_id, &chat_jid, msg_ts);
 
     let message = void_core::models::Message {
         id: format!("wa_{connection_id}_{}", info.id),
@@ -331,6 +318,108 @@ pub(super) fn handle_message(
         body_preview,
         timestamp: msg_ts,
     }))
+}
+
+/// Context window id for a new message: joins the previous message's context
+/// when it is less than an hour older, starts a new one otherwise.
+fn context_id_for(
+    db: &Database,
+    connection_id: &str,
+    conv_id: &str,
+    chat_jid: &str,
+    msg_ts: i64,
+) -> String {
+    let last = db.last_message_in_conversation(conv_id).ok().flatten();
+    match last {
+        Some(prev) if (msg_ts - prev.timestamp).abs() <= 3600 => prev
+            .context_id
+            .unwrap_or_else(|| format!("wa_{connection_id}-group-{chat_jid}-{}", prev.timestamp)),
+        _ => format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}"),
+    }
+}
+
+/// Store a message this connection just sent (`void send` / `void reply`).
+///
+/// WhatsApp does not echo a device's own sends back to that device, so unlike
+/// messages sent from the phone they never come back through sync: without
+/// this they never reach the store (issue #153). Stored like a synced own
+/// message: id from the send, sender = the account's own LID (phone JID when
+/// the LID is unknown), `reply_to_id` = the quoted stanza for a quote reply.
+///
+/// An existing conversation keeps its name and kind; a new one is created
+/// with the chat JID as name until sync renames it.
+pub(super) fn store_sent_message(
+    db: &Database,
+    connection_id: &str,
+    own_identity: &OwnIdentity,
+    chat_jid: &str,
+    msg_id: &str,
+    msg: &WaMessage,
+    timestamp: i64,
+) -> anyhow::Result<()> {
+    let conv_id = format!("wa_{connection_id}_{chat_jid}");
+    let conversation = match db.get_conversation(&conv_id)? {
+        Some(mut existing) => {
+            existing.last_message_at = existing.last_message_at.max(Some(timestamp));
+            existing
+        }
+        None => {
+            let is_self = own_identity.is_self_chat(chat_jid);
+            Conversation {
+                id: conv_id.clone(),
+                connection_id: connection_id.to_string(),
+                connector: "whatsapp".into(),
+                external_id: chat_jid.to_string(),
+                name: Some(if is_self {
+                    SELF_CHAT_DISPLAY_NAME.to_string()
+                } else {
+                    chat_jid.to_string()
+                }),
+                kind: if chat_jid.ends_with("@g.us") {
+                    ConversationKind::Group
+                } else if is_self {
+                    ConversationKind::SelfChat
+                } else {
+                    ConversationKind::Dm
+                },
+                last_message_at: Some(timestamp),
+                unread_count: 0,
+                is_muted: false,
+                metadata: None,
+            }
+        }
+    };
+    db.upsert_conversation(&conversation)?;
+
+    let sender = own_identity
+        .lid_jid
+        .clone()
+        .or_else(|| own_identity.phone_jid.clone())
+        .unwrap_or_else(|| connection_id.to_string());
+    let context_id = context_id_for(db, connection_id, &conv_id, chat_jid, timestamp);
+    let message = void_core::models::Message {
+        id: format!("wa_{connection_id}_{msg_id}"),
+        conversation_id: conv_id,
+        connection_id: connection_id.to_string(),
+        connector: "whatsapp".into(),
+        external_id: msg_id.to_string(),
+        sender,
+        sender_name: None,
+        sender_avatar_url: None,
+        body: extract_text(msg),
+        timestamp,
+        synced_at: None,
+        is_archived: false,
+        is_saved: false,
+        reply_to_id: extract_quoted_id(msg),
+        media_type: extract_media_type(msg),
+        metadata: extract_media_metadata(msg),
+        context_id: Some(context_id),
+        context: None,
+    };
+    db.upsert_message(&message)?;
+    debug!(msg_id = %msg_id, chat = %chat_jid, "stored sent WA message");
+    Ok(())
 }
 
 fn handle_reaction(

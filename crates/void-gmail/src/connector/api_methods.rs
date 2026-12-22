@@ -11,6 +11,10 @@ use super::GmailConnector;
 
 impl GmailConnector {
     pub(crate) async fn get_client(&self) -> anyhow::Result<GmailApiClient> {
+        #[cfg(test)]
+        if let Some(base_url) = &self.api_base_url {
+            return Ok(GmailApiClient::with_base_url("test-token", base_url));
+        }
         let token_path = self.token_path();
         let mut cache = auth::TokenCache::load(&token_path)?;
 

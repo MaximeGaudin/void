@@ -28,11 +28,32 @@ use wa_rs_sqlite_storage::SqliteStore;
 use wa_rs_tokio_transport::TokioWebSocketTransportFactory;
 use wa_rs_ureq_http::UreqHttpClient;
 
+/// Where a sent message went, to file it under the conversation sync uses.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SentTo<'a> {
+    /// A chat JID, as sent to.
+    Chat(&'a str),
+    /// Notes-to-self: stored under the account's own LID, the key sync uses
+    /// for that thread, whatever form the target was given in.
+    SelfChat(&'a str),
+}
+
+impl SentTo<'_> {
+    fn chat_jid(self, identity: &OwnIdentity) -> String {
+        match self {
+            Self::Chat(jid) => jid.to_string(),
+            Self::SelfChat(target) => identity.self_chat_jid().unwrap_or(target).to_string(),
+        }
+    }
+}
+
 pub struct WhatsAppConnector {
     config_id: String,
     session_db_path: String,
     client: Arc<Mutex<Option<Arc<Client>>>>,
     own_identity: Arc<std::sync::Mutex<OwnIdentity>>,
+    /// Store that sent messages are recorded into (see [`Self::attach_store`]).
+    store_db: Arc<std::sync::Mutex<Option<Arc<void_core::db::Database>>>>,
 }
 
 /// Open the WhatsApp session store, restricting it (and its WAL sidecars) to
@@ -56,6 +77,50 @@ impl WhatsAppConnector {
             session_db_path: session_db_path.to_string(),
             client: Arc::new(Mutex::new(None)),
             own_identity: Arc::new(std::sync::Mutex::new(OwnIdentity::default())),
+            store_db: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Record messages sent through this connector into `db`. WhatsApp never
+    /// echoes a device's own sends back to it, so this is the only way they
+    /// reach the store. `start_sync` attaches its store itself.
+    pub fn attach_store(&self, db: Arc<void_core::db::Database>) {
+        *self.store_db.lock().expect("mutex") = Some(db);
+    }
+
+    /// Store a message this connector just sent; a failure is logged, never
+    /// turned into a send error (the message did go out).
+    pub(crate) async fn record_sent(
+        &self,
+        client: &Client,
+        to: SentTo<'_>,
+        msg_id: &str,
+        msg: &wa_rs_proto::whatsapp::Message,
+    ) {
+        let Some(db) = self.store_db.lock().expect("mutex").clone() else {
+            tracing::warn!(connection_id = %self.config_id, message_id = %msg_id, "no store attached, sent WhatsApp message not recorded");
+            return;
+        };
+        // Outside the daemon the identity is only learnt from the client.
+        let identity = self.own_identity.lock().expect("mutex").clone();
+        let identity = identity.enrich_from_client(client).await;
+        let chat_jid = to.chat_jid(&identity);
+        self.store_sent(&db, &identity, &chat_jid, msg_id, msg);
+    }
+
+    fn store_sent(
+        &self,
+        db: &void_core::db::Database,
+        identity: &OwnIdentity,
+        chat_jid: &str,
+        msg_id: &str,
+        msg: &wa_rs_proto::whatsapp::Message,
+    ) {
+        let now = chrono::Utc::now().timestamp();
+        if let Err(e) =
+            sync::store_sent_message(db, &self.config_id, identity, chat_jid, msg_id, msg, now)
+        {
+            tracing::warn!(connection_id = %self.config_id, message_id = %msg_id, error = %e, "failed to store sent WhatsApp message");
         }
     }
 
