@@ -73,7 +73,7 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
     let mut saved = Vec::new();
     for (i, file) in files.iter().enumerate() {
         let name = file.get("name").and_then(|v| v.as_str()).unwrap_or("file");
-        let dest = std::path::Path::new(&args.out).join(format!("{i}_{name}"));
+        let dest = crate::commands::numbered_download_path(&args.out, i, name)?;
         match connector.download_file(file).await {
             Ok(data) => {
                 crate::commands::write_download(dest.to_string_lossy().as_ref(), &data)?;

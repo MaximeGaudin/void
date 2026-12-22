@@ -59,9 +59,71 @@ fn write_download_to(
     std::fs::write(path, data)
 }
 
+/// A file name chosen by a message's sender, made safe to join to a local
+/// directory: the last path component only, characters outside
+/// `[A-Za-z0-9._ -]` replaced by `_`, no leading dot, at most 120 bytes,
+/// `file` when nothing is left.
+pub(crate) fn safe_file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut out: String = last
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ' ' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = out.trim_start_matches(['.', ' ']).trim_end().to_string();
+    out = trimmed;
+    while out.len() > 120 {
+        out.pop();
+    }
+    if out.is_empty() {
+        "file".into()
+    } else {
+        out
+    }
+}
+
+/// `<dir>/<i>_<safe name>`, guaranteed to be directly inside `dir`.
+pub(crate) fn numbered_download_path(
+    dir: &str,
+    index: usize,
+    name: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let base = std::path::Path::new(dir);
+    let dest = base.join(format!("{index}_{}", safe_file_name(name)));
+    if dest.parent() != Some(base) {
+        anyhow::bail!("refusing to write {} outside {dir}", dest.display());
+    }
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{write_download, write_download_to};
+    use super::{numbered_download_path, safe_file_name, write_download, write_download_to};
+
+    #[test]
+    fn sender_file_names_cannot_leave_the_output_directory() {
+        for (name, expected) in [
+            ("../../evil", "evil"),
+            ("../../../escaped_cli.txt", "escaped_cli.txt"),
+            ("a/b.png", "b.png"),
+            ("C:\\x\\..\\y.doc", "y.doc"),
+            ("", "file"),
+            ("..", "file"),
+            ("/etc/passwd", "passwd"),
+            (".bashrc", "bashrc"),
+            ("rapport d'été.pdf", "rapport d__t_.pdf"),
+        ] {
+            assert_eq!(safe_file_name(name), expected, "{name:?}");
+        }
+        let p = numbered_download_path("/tmp/out", 0, "../../etc/x").unwrap();
+        assert_eq!(p, std::path::Path::new("/tmp/out/0_x"));
+        assert_eq!(safe_file_name(&"a".repeat(300)).len(), 120);
+    }
 
     /// `--out -` / `--out /dev/stdout` stream raw bytes (issue #155).
     #[test]
