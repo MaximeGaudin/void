@@ -27,7 +27,8 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
     let api_key = prompt("Circleback API key: ")?;
     let api_key = api_key.trim().to_string();
     if api_key.is_empty() {
-        anyhow::bail!("Circleback API key is required");
+        eprintln!("  Skipped (no API key provided).");
+        return Ok(());
     }
 
     let client = void_circleback::api::CirclebackClient::new(api_key.clone());

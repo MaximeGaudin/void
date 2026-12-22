@@ -89,9 +89,13 @@ pub async fn run() -> anyhow::Result<()> {
 
         match action_idx {
             1 => {
-                add_connection(&mut cfg, &store_path).await?;
+                let result = add_connection(&mut cfg, &store_path).await;
                 cfg.save(&config_path)?;
-                eprintln!("\nConfiguration saved.");
+                match result {
+                    Ok(()) => eprintln!("\nConfiguration saved."),
+                    Err(e) if e.is::<prompt::StdinClosed>() => return Err(e),
+                    Err(e) => eprintln!("\n  ✗ Setup failed: {e:#}"),
+                }
             }
             2 => {
                 remove_connection(&mut cfg)?;

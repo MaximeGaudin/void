@@ -27,7 +27,8 @@ pub(crate) async fn setup_linkedin(
     eprintln!();
     let api_key = prompt("Unipile API key: ")?;
     if api_key.trim().is_empty() {
-        anyhow::bail!("API key is required.");
+        eprintln!("  Skipped (no API key provided).");
+        return Ok(());
     }
 
     eprintln!();
@@ -39,7 +40,8 @@ pub(crate) async fn setup_linkedin(
     eprintln!("Account ID is the Unipile id of your connected LinkedIn account.");
     let account_id = prompt("Unipile account ID: ")?;
     if account_id.trim().is_empty() {
-        anyhow::bail!("Account ID is required.");
+        eprintln!("  Skipped (no account ID provided).");
+        return Ok(());
     }
 
     let connection_id = prompt_default("\nConnection name", "linkedin")?;

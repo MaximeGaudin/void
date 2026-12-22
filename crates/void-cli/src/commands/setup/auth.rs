@@ -77,13 +77,17 @@ fn pick_connector_action(
 pub(crate) enum SetupSlot {
     /// Append a new connection.
     New,
+    /// Replace the existing connection at this index. The old connection
+    /// stays in place until the new one is complete, so a setup that is
+    /// skipped or fails half-way keeps it.
+    Replace(usize),
 }
 
 /// Shared start of every connector setup: unless `add_only`, show the
 /// existing connections of `connector_type` and ask what to do. `None` means
 /// the user keeps or skips; the setup function then returns without changes.
 pub(crate) fn begin_setup(
-    cfg: &mut VoidConfig,
+    cfg: &VoidConfig,
     connector_type: ConnectorType,
     label: &str,
     add_only: bool,
@@ -100,10 +104,7 @@ pub(crate) fn begin_setup(
         .collect();
     Ok(match pick_connector_action(label, &existing, cfg)? {
         ConnectorAction::Skip | ConnectorAction::Keep => None,
-        ConnectorAction::Replace(idx) => {
-            cfg.connections.remove(idx);
-            Some(SetupSlot::New)
-        }
+        ConnectorAction::Replace(idx) => Some(SetupSlot::Replace(idx)),
         ConnectorAction::Add => Some(SetupSlot::New),
     })
 }
@@ -112,6 +113,7 @@ pub(crate) fn begin_setup(
 pub(crate) fn finish_setup(cfg: &mut VoidConfig, slot: SetupSlot, connection: ConnectionConfig) {
     match slot {
         SetupSlot::New => cfg.connections.push(connection),
+        SetupSlot::Replace(idx) => cfg.connections[idx] = connection,
     }
 }
 

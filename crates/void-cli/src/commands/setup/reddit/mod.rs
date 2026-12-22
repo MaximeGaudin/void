@@ -30,13 +30,15 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     eprintln!();
     let client_id = prompt("Reddit client ID: ")?;
     if client_id.trim().is_empty() {
-        anyhow::bail!("Reddit client ID is required");
+        eprintln!("  Skipped (no client ID provided).");
+        return Ok(());
     }
 
     eprintln!();
     let client_secret = prompt("Reddit client secret: ")?;
     if client_secret.trim().is_empty() {
-        anyhow::bail!("Reddit client secret is required");
+        eprintln!("  Skipped (no client secret provided).");
+        return Ok(());
     }
 
     eprintln!();
@@ -49,7 +51,8 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
         .filter(|s| !s.is_empty())
         .collect();
     if subreddits.is_empty() {
-        anyhow::bail!("At least one subreddit is required");
+        eprintln!("  Skipped (no subreddit provided).");
+        return Ok(());
     }
 
     eprintln!();

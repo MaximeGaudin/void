@@ -24,7 +24,8 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     eprintln!();
     let token = prompt("GitHub Personal Access Token: ")?;
     if token.trim().is_empty() {
-        anyhow::bail!("GitHub token is required");
+        eprintln!("  Skipped (no token provided).");
+        return Ok(());
     }
 
     let client = void_github::api::GitHubClient::new(token.trim());

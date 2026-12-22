@@ -46,13 +46,15 @@ pub(crate) async fn setup_withings(
     eprintln!();
     let client_id = prompt("Withings client ID: ")?;
     if client_id.trim().is_empty() {
-        anyhow::bail!("Withings client ID is required");
+        eprintln!("  Skipped (no client ID provided).");
+        return Ok(());
     }
 
     eprintln!();
     let client_secret = prompt("Withings client secret: ")?;
     if client_secret.trim().is_empty() {
-        anyhow::bail!("Withings client secret is required");
+        eprintln!("  Skipped (no client secret provided).");
+        return Ok(());
     }
 
     eprintln!();
