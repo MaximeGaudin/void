@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Build** — the release workflow verifies the tag before building: it must look like `X.Y.Z`, match the `Cargo.toml` version, and point at a commit whose CI run passed, and `cargo test --locked` must pass on it. Release binaries are built with `--locked` and without a build cache, only the job that publishes the release holds a write token, every action is pinned to a commit SHA, the tag input never reaches a shell script directly, and a re-run can no longer replace the binaries of a published version. `scripts/check.sh` / `check.ps1` now run the same `--all` / `--locked` commands as CI.
+- **Slack** — attachments that are not images, video or audio get `media_type: "document"`, like Telegram, WhatsApp and LinkedIn, instead of `"file"`. Messages stored before keep `"file"`.
 
 ### Fixed
 

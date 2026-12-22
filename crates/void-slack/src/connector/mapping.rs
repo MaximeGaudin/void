@@ -206,7 +206,9 @@ pub(crate) fn build_metadata(
     Some(meta)
 }
 
-/// `media_type` for a file's MIME type.
+/// `media_type` for a file's MIME type, in the vocabulary the other
+/// connectors (Telegram, LinkedIn) use: `image`, `video`, `audio`,
+/// `document`. The single place Slack maps MIME types.
 pub(crate) fn media_type_from_mime(mime: &str) -> &'static str {
     if mime.starts_with("image/") {
         "image"
@@ -215,7 +217,7 @@ pub(crate) fn media_type_from_mime(mime: &str) -> &'static str {
     } else if mime.starts_with("audio/") {
         "audio"
     } else {
-        "file"
+        "document"
     }
 }
 
@@ -262,5 +264,18 @@ pub(crate) fn assign_time_window_context(
             current_group = Some(group_id);
         }
         last_ts = msg.timestamp;
+    }
+}
+
+#[cfg(test)]
+mod media_type_tests {
+    use super::media_type_from_mime;
+
+    #[test]
+    fn mime_types_use_the_shared_vocabulary() {
+        assert_eq!(media_type_from_mime("image/png"), "image");
+        assert_eq!(media_type_from_mime("video/mp4"), "video");
+        assert_eq!(media_type_from_mime("audio/ogg"), "audio");
+        assert_eq!(media_type_from_mime("application/pdf"), "document");
     }
 }
