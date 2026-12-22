@@ -460,6 +460,64 @@ mod tests {
         assert_eq!(tokens.refresh_token.as_deref(), Some("1//rotated"));
     }
 
+    fn write_creds(dir: &std::path::Path, token_uri: &str) -> String {
+        let path = dir.join("creds.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"installed": {
+                "client_id": "cid", "client_secret": "s",
+                "auth_uri": "https://accounts.example/auth", "token_uri": token_uri}})
+            .to_string(),
+        )
+        .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn fresh_token_refreshes_an_expired_token_and_rewrites_the_file() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.new", "expires_in": 3600})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let creds = write_creds(dir.path(), &server.uri());
+        let token_path = token_cache_path(dir.path(), "g");
+        TokenCache {
+            access_token: "ya29.old".into(),
+            refresh_token: Some("1//r".into()),
+            expires_at: Some(0),
+        }
+        .save(&token_path)
+        .unwrap();
+        let http = crate::api::build_http_client();
+        let fresh = fresh_token(&http, dir.path(), "g", Some(&creds)).await.unwrap();
+        assert_eq!(fresh.access_token, "ya29.new");
+        let on_disk = TokenCache::load(&token_path).unwrap();
+        assert_eq!(on_disk.access_token, "ya29.new");
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("1//r"));
+        // Now fresh: served from the file, no second request (expect(1)).
+        fresh_token(&http, dir.path(), "g", Some(&creds)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_token_without_refresh_token_points_at_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        TokenCache {
+            access_token: "ya29.old".into(),
+            refresh_token: None,
+            expires_at: Some(0),
+        }
+        .save(&token_cache_path(dir.path(), "g"))
+        .unwrap();
+        let err = fresh_access_token(dir.path(), "g", None).await.unwrap_err();
+        assert!(err.to_string().contains("void setup"), "{err}");
+    }
+
     #[test]
     fn authorization_url_carries_state_and_pkce() {
         let url = authorization_url(&creds("x"), "http://127.0.0.1:1", "s", "st-1", "chal");

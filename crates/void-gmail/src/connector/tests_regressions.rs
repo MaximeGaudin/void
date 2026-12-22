@@ -833,3 +833,99 @@ fn stored_rows_of_another_account_are_not_served() {
     let theirs = ["other".to_string()];
     assert!(super::store::load_stored_message(&db, "m1", &theirs).is_some());
 }
+
+// GML-19: archive_batch removes INBOX through batchModify; unarchive labels the thread.
+#[tokio::test]
+async fn archive_and_unarchive_reach_gmail() {
+    use wiremock::matchers::body_partial_json;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1", "messages": [{"id": "m1", "internalDate": "1", "labelIds": ["INBOX"]}]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/batchModify"))
+        .and(body_partial_json(serde_json::json!({"ids": ["m1"], "removeLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/threads/t1/modify"))
+        .and(body_partial_json(serde_json::json!({"addLabelIds": ["INBOX"]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "t1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = connector(&server, no_store());
+    c.archive_batch(&["m1"], "t1").await.unwrap();
+    c.unarchive("m1", "t1").await.unwrap();
+}
+
+// GML-19: the sync loop runs the first sync and stops on cancellation.
+#[tokio::test]
+async fn start_sync_stops_when_cancelled() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "emailAddress": "me@example.com", "historyId": "5"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId": "5"})))
+        .mount(&server)
+        .await;
+    let db = std::sync::Arc::new(Database::open_in_memory().unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let c = connector(&server, no_store());
+    let stopper = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        stopper.cancel();
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), c.start_sync(db.clone(), cancel))
+        .await
+        .expect("loop must stop on cancel")
+        .unwrap();
+    assert_eq!(
+        db.get_sync_state("gmail", "history_id").unwrap().as_deref(),
+        Some("5")
+    );
+}
+
+// GML-19: a 401 in the middle of an INBOX refresh renews the token and retries.
+#[tokio::test]
+async fn refresh_renews_the_token_after_a_401() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "messages": [{"id": "m1", "threadId": "t1"}]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m1"))
+        .respond_with(google_error(401, "authError", "Invalid Credentials"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_message(
+        &server,
+        "m1",
+        msg_json("m1", &["INBOX"], "Ann <ann@x.example>", serde_json::json!([])),
+    )
+    .await;
+    let db = Database::open_in_memory().unwrap();
+    let c = connector(&server, no_store());
+    c.refresh_inbox(&db).await.unwrap();
+    assert!(db.get_message("gmail-m1").unwrap().is_some());
+}

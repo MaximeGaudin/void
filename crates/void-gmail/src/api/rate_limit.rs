@@ -51,3 +51,23 @@ impl StoreRateLimiter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn acquire_returns_at_once_while_tokens_remain() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let limiter = StoreRateLimiter::new(db.clone(), "g".into());
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            limiter.acquire().await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The bucket is shared through the store: another limiter on the
+        // same connection draws from it too.
+        let other = StoreRateLimiter::new(db, "g".into());
+        other.acquire().await;
+    }
+}
