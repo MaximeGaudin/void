@@ -168,10 +168,11 @@ async fn catch_up_crosses_the_batch_boundary() {
     assert_eq!(load_cursor(&db, CONN).unwrap(), Some(last));
 }
 
-/// A row that fails to store must not be skipped: the cursor stops before it
-/// and the next pass stores it (IMSG-05).
+/// A batch that fails to store must not be skipped: it is written in one
+/// transaction, so nothing of it lands, the cursor stays before it and the
+/// next pass stores it (IMSG-05, IMSG-03).
 #[tokio::test]
-async fn failed_row_stops_the_cursor_and_is_retried() {
+async fn failed_batch_leaves_the_cursor_and_is_retried() {
     let f = fixture();
     let now = chrono::Utc::now().timestamp();
     for rowid in 1..=4 {
@@ -180,21 +181,37 @@ async fn failed_row_stops_the_cursor_and_is_retried() {
     let db = Database::open_in_memory().unwrap();
     save_cursor(&db, CONN, 0).unwrap();
 
-    let failing = |db: &Database, id: &str, row: &store::ImessageRow| {
-        if row.rowid == 3 {
-            anyhow::bail!("database is locked");
-        }
-        ingest_row(db, id, row)
+    let failing = |_: &Database, _: &[void_core::models::Message]| -> anyhow::Result<()> {
+        anyhow::bail!("database is locked")
     };
     assert!(poll_batch_with(&db, CONN, &f.path, 15, now, failing).is_err());
-    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(2));
-    assert!(stored(&db, 2));
-    assert!(!stored(&db, 3));
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(0));
+    assert!(!stored(&db, 1));
 
-    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 2);
-    assert!(stored(&db, 3));
-    assert!(stored(&db, 4));
+    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 4);
+    assert!(stored(&db, 1) && stored(&db, 4));
     assert_eq!(load_cursor(&db, CONN).unwrap(), Some(4));
+}
+
+/// One write per batch: the messages of a pass reach the store in a single
+/// `upsert_messages` call.
+#[tokio::test]
+async fn a_batch_is_written_in_one_call() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=5 {
+        f.add_message(rowid, now - 60, "m");
+    }
+    let db = Database::open_in_memory().unwrap();
+    save_cursor(&db, CONN, 0).unwrap();
+    let calls = std::sync::Mutex::new(Vec::new());
+    let counting = |db: &Database, msgs: &[void_core::models::Message]| -> anyhow::Result<()> {
+        calls.lock().unwrap().push(msgs.len());
+        db.upsert_messages(msgs)?;
+        Ok(())
+    };
+    assert_eq!(poll_batch_with(&db, CONN, &f.path, 15, now, counting).unwrap(), 5);
+    assert_eq!(*calls.lock().unwrap(), vec![5]);
 }
 
 /// A fresh row whose chat join is not written yet waits for the next pass
@@ -572,7 +589,7 @@ async fn repeated_poll_failures_end_the_sync_with_an_error() {
     assert!(format!("{err:#}").contains("2 times in a row"), "{err:#}");
 }
 
-// -- ingest_row details (IMSG-11) --
+// -- row storage details (IMSG-11) --
 
 #[tokio::test]
 async fn own_message_is_sent_by_me_in_its_chat() {

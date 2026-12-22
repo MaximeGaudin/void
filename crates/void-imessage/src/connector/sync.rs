@@ -267,14 +267,10 @@ fn poll_batch(
     backfill_days: u64,
     now_unix: i64,
 ) -> anyhow::Result<usize> {
-    poll_batch_with(
-        db,
-        connection_id,
-        db_path,
-        backfill_days,
-        now_unix,
-        ingest_row,
-    )
+    poll_batch_with(db, connection_id, db_path, backfill_days, now_unix, |db, msgs| {
+        db.upsert_messages(msgs)?;
+        Ok(())
+    })
 }
 
 fn poll_batch_with(
@@ -283,7 +279,7 @@ fn poll_batch_with(
     db_path: &std::path::Path,
     backfill_days: u64,
     now_unix: i64,
-    ingest: impl Fn(&Database, &str, &ImessageRow) -> anyhow::Result<()>,
+    write_messages: impl Fn(&Database, &[Message]) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
     let conn = store::open_read_only(db_path)?;
     let cursor = match load_cursor(db, connection_id)? {
@@ -311,79 +307,153 @@ fn poll_batch_with(
         .unwrap_or(0);
 
     let rows = store::fetch_since(&conn, cursor, BATCH_SIZE)?;
-    // The cursor only moves past rows that were stored: a row that fails (a
-    // locked void.db, a full disk) stops the batch and is read again on the
-    // next pass instead of being skipped for good.
-    let mut stored = 0;
-    let mut last_done = cursor;
-    let mut failure = None;
-    for row in &rows {
-        if row.chat_guid.is_none() && now_unix - row.date_unix < CHAT_JOIN_GRACE_SECS {
-            break;
+    let mut batch = Batch::new(cursor);
+    // The cursor only moves past rows that were stored: a failure (a locked
+    // void.db, a full disk) stops the batch at the last stored row and the
+    // rest is read again on the next pass instead of being skipped for good.
+    let result = (|| -> anyhow::Result<()> {
+        for row in &rows {
+            if row.chat_guid.is_none() && now_unix - row.date_unix < CHAT_JOIN_GRACE_SECS {
+                break;
+            }
+            let backfill = row.rowid <= backfill_end;
+            if backfill != batch.backfill {
+                batch.flush(db, &write_messages)?;
+                batch.backfill = backfill;
+            }
+            if row.is_tapback() {
+                // The target may be in this batch: store it first.
+                batch.flush(db, &write_messages)?;
+                apply_tapback(db, connection_id, row)?;
+                batch.done(row.rowid);
+                continue;
+            }
+            match plan_row(db, connection_id, row, &batch.conversations)? {
+                Some((conv, message)) => batch.add(conv, message, row.rowid),
+                None => batch.skip(row.rowid),
+            }
         }
-        let result = if row.rowid <= backfill_end {
-            void_core::hooks::without_hooks_sync(|| ingest(db, connection_id, row))
-        } else {
-            ingest(db, connection_id, row)
-        };
-        if let Err(e) = result {
-            error!(rowid = row.rowid, error = %e, "could not ingest iMessage row, will retry");
-            failure = Some(e);
-            break;
-        }
-        last_done = row.rowid;
-        stored += 1;
-    }
-    if last_done != cursor {
-        save_cursor(db, connection_id, last_done)?;
+        batch.flush(db, &write_messages)
+    })();
+
+    if batch.stored_up_to != cursor {
+        save_cursor(db, connection_id, batch.stored_up_to)?;
         info!(
             connection_id,
-            cursor = last_done,
+            cursor = batch.stored_up_to,
             "ingested a batch of iMessage rows"
         );
     }
-    match failure {
-        Some(e) => Err(e),
-        None => Ok(stored),
+    if let Err(e) = result {
+        error!(connection_id, error = %e, "could not store iMessage rows, will retry");
+        return Err(e);
+    }
+    Ok(batch.rows_done)
+}
+
+/// Rows of one pass waiting to be written together: their conversations,
+/// then their messages in a single transaction.
+struct Batch {
+    conversations: std::collections::HashMap<String, Conversation>,
+    messages: Vec<Message>,
+    /// Highest ROWID read since the last flush (written or skipped).
+    pending_up_to: Option<i64>,
+    /// Highest ROWID known to be stored: where the cursor may go.
+    stored_up_to: i64,
+    rows_done: usize,
+    pending_rows: usize,
+    /// Whether the pending rows are first-sync backfill (no hooks).
+    backfill: bool,
+}
+
+impl Batch {
+    fn new(cursor: i64) -> Self {
+        Self {
+            conversations: std::collections::HashMap::new(),
+            messages: Vec::new(),
+            pending_up_to: None,
+            stored_up_to: cursor,
+            rows_done: 0,
+            pending_rows: 0,
+            backfill: false,
+        }
+    }
+
+    fn add(&mut self, conv: Conversation, message: Message, rowid: i64) {
+        self.conversations.insert(conv.id.clone(), conv);
+        self.messages.push(message);
+        self.skip(rowid);
+    }
+
+    fn skip(&mut self, rowid: i64) {
+        self.pending_up_to = Some(rowid);
+        self.pending_rows += 1;
+    }
+
+    fn done(&mut self, rowid: i64) {
+        self.stored_up_to = rowid;
+        self.rows_done += 1;
+    }
+
+    fn flush(
+        &mut self,
+        db: &Database,
+        write_messages: &impl Fn(&Database, &[Message]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let Some(up_to) = self.pending_up_to else {
+            return Ok(());
+        };
+        let write = || -> anyhow::Result<()> {
+            for conv in self.conversations.values() {
+                db.upsert_conversation(conv)?;
+            }
+            if !self.messages.is_empty() {
+                write_messages(db, &self.messages)?;
+            }
+            Ok(())
+        };
+        if self.backfill {
+            void_core::hooks::without_hooks_sync(write)?;
+        } else {
+            write()?;
+        }
+        self.conversations.clear();
+        self.messages.clear();
+        self.pending_up_to = None;
+        self.stored_up_to = up_to;
+        self.rows_done += self.pending_rows;
+        self.pending_rows = 0;
+        Ok(())
     }
 }
 
-/// Store one row as a Void message, creating its conversation if needed.
-/// A tapback is folded into the message it reacts to instead.
-fn ingest_row(db: &Database, connection_id: &str, row: &ImessageRow) -> anyhow::Result<()> {
-    if row.is_tapback() {
-        return apply_tapback(db, connection_id, row);
-    }
-
+/// What storing `row` takes: its conversation and message, or `None` for a
+/// row that is skipped (no chat nor handle, already stored). Tapbacks are
+/// handled by the caller. `pending` holds conversations of this batch not
+/// written yet.
+fn plan_row(
+    db: &Database,
+    connection_id: &str,
+    row: &ImessageRow,
+    pending: &std::collections::HashMap<String, Conversation>,
+) -> anyhow::Result<Option<(Conversation, Message)>> {
     // A message with neither a chat nor a handle cannot be addressed or
     // displayed; Messages keeps such rows for internal bookkeeping.
     let Some(conv_external) = conversation_key(row) else {
-        return Ok(());
+        return Ok(None);
     };
-
-    let external_id = external_id(connection_id, &row.guid);
-    if db.message_exists(connection_id, &external_id)? {
-        return Ok(());
+    if db.message_exists(connection_id, &external_id(connection_id, &row.guid))? {
+        return Ok(None);
     }
 
     let conv_id = format!("im_{connection_id}_{conv_external}");
-    let conv = conversation_for(
-        db.get_conversation(&conv_id)?,
-        connection_id,
-        &conv_id,
-        &conv_external,
-        row,
-    );
-    db.upsert_conversation(&conv)?;
-
-    db.upsert_message(&build_message(
-        connection_id,
-        &conv_id,
-        &conv_external,
-        row,
-        None,
-    ))?;
-    Ok(())
+    let existing = match pending.get(&conv_id) {
+        Some(conv) => Some(conv.clone()),
+        None => db.get_conversation(&conv_id)?,
+    };
+    let conv = conversation_for(existing, connection_id, &conv_id, &conv_external, row);
+    let message = build_message(connection_id, &conv_id, &conv_external, row, None);
+    Ok(Some((conv, message)))
 }
 
 /// The conversation row to write for `row`.
