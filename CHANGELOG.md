@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Gmail** — `void reply` sends with the original message's `threadId`, so the reply sits in the same thread of the sender's mailbox instead of a new one (#154). `References` now carries the original's `References` chain followed by its `Message-ID`, as drafts already did.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added

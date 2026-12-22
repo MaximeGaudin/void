@@ -257,8 +257,22 @@ impl GmailApiClient {
     }
 
     pub async fn send_message(&self, raw: &str) -> Result<GmailMessage, GmailError> {
-        info!("gmail: send_message");
-        let body = serde_json::json!({ "raw": raw });
+        self.send_message_in_thread(raw, None).await
+    }
+
+    /// Send a message, filed into `thread_id` when given. Gmail only threads a
+    /// sent message into an existing conversation when `threadId` is set (the
+    /// `In-Reply-To` / `References` headers alone are not enough).
+    pub async fn send_message_in_thread(
+        &self,
+        raw: &str,
+        thread_id: Option<&str>,
+    ) -> Result<GmailMessage, GmailError> {
+        info!(?thread_id, "gmail: send_message");
+        let mut body = serde_json::json!({ "raw": raw });
+        if let Some(tid) = thread_id {
+            body["threadId"] = serde_json::Value::String(tid.to_string());
+        }
         let resp: GmailMessage = self
             .http
             .post(format!("{}/gmail/v1/users/me/messages/send", self.base_url))
