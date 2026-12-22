@@ -1,8 +1,10 @@
-//! Sync loop: poll the local Messages store and mirror new rows into Void.
+//! Sync loop: mirror new rows of the local Messages store into Void.
 //!
-//! There is no push notification for `chat.db`, so this polls. The cursor is
-//! `message.ROWID`, which Messages assigns monotonically, so a poll only ever
-//! reads rows appended since the previous pass.
+//! A file-system watcher on the store's directory triggers a pass as soon as
+//! Messages writes; a poll interval stays as the fallback. The cursor is
+//! `message.ROWID`, which Messages assigns monotonically, so a pass only ever
+//! reads rows appended since the previous one (catch-up after downtime is the
+//! first pass).
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -42,15 +44,43 @@ pub(super) async fn run_sync(
         error!(connection_id, error = %e, "initial iMessage sync failed");
     }
 
+    // Messages appends every new message to chat.db-wal: wake on that
+    // instead of waiting for the next poll. The interval stays as a
+    // fallback for missed events and for when no watcher can be created.
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let _watcher = match watch_store(db_path, Arc::clone(&changed)) {
+        Ok(watcher) => {
+            info!(connection_id, "watching the Messages store for changes");
+            Some(watcher)
+        }
+        Err(e) => {
+            warn!(connection_id, error = %e, "cannot watch the Messages store, polling only");
+            None
+        }
+    };
+
     let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs));
     interval.tick().await; // first tick is immediate; we just synced
     let mut last_poll = SystemTime::now();
+    let mut last_signature = store_signature(db_path);
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
                 info!(connection_id, "iMessage sync cancelled");
                 break;
+            }
+            _ = changed.notified() => {
+                // Debounce: one message touches the WAL and its index several
+                // times.
+                tokio::time::sleep(WATCH_DEBOUNCE).await;
+                // Our own reads touch the shared-memory index too: only a
+                // change of the database or its WAL is worth a pass, which
+                // also keeps those reads from re-triggering us.
+                let signature = store_signature(db_path);
+                if signature == last_signature {
+                    continue;
+                }
             }
             _ = interval.tick() => {
                 let elapsed = last_poll.elapsed().unwrap_or_default();
@@ -65,14 +95,79 @@ pub(super) async fn run_sync(
                         elapsed.as_secs(),
                     );
                 }
-                if let Err(e) = poll_once(db, connection_id, db_path, backfill_days, &cancel).await {
-                    error!(connection_id, error = %e, "iMessage poll error");
-                }
-                last_poll = SystemTime::now();
             }
         }
+        // The ROWID cursor makes a pass idempotent, so a spurious wake-up
+        // costs one empty query. The signature is taken before the pass: a
+        // write during it shows up as a change next time.
+        last_signature = store_signature(db_path);
+        if let Err(e) = poll_once(db, connection_id, db_path, backfill_days, &cancel).await {
+            error!(connection_id, error = %e, "iMessage poll error");
+        }
+        last_poll = SystemTime::now();
     }
     Ok(())
+}
+
+/// Delay between a store change and the pass it triggers.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// Watch the directory holding the store, non-recursively, and signal
+/// `changed` when the database or its WAL changes.
+///
+/// The directory, not the file: the `-wal` file is deleted and recreated on
+/// checkpoint, and a watch on a deleted file goes silent.
+fn watch_store(
+    db_path: &std::path::Path,
+    changed: Arc<tokio::sync::Notify>,
+) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::Watcher;
+
+    let dir = db_path
+        .parent()
+        .ok_or_else(|| notify::Error::generic("the Messages store has no parent directory"))?
+        .to_path_buf();
+    let db_file = db_path.file_name().map(|n| n.to_os_string());
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let (Ok(event), Some(db_file)) = (res, db_file.as_deref()) {
+            if is_store_change(&event.paths, db_file) {
+                changed.notify_one();
+            }
+        }
+    })?;
+    watcher.watch(&dir, notify::RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
+/// Whether an event touches the store, its WAL or its shared-memory index.
+/// FSEvents may report a commit only on the index (`-shm`), so all three
+/// count; [`store_signature`] then tells a real write from a read.
+fn is_store_change(paths: &[std::path::PathBuf], db_file: &std::ffi::OsStr) -> bool {
+    let with_suffix = |suffix: &str| {
+        let mut name = db_file.to_os_string();
+        name.push(suffix);
+        name
+    };
+    let (wal, shm) = (with_suffix("-wal"), with_suffix("-shm"));
+    paths
+        .iter()
+        .filter_map(|p| p.file_name())
+        .any(|name| name == db_file || name == wal.as_os_str() || name == shm.as_os_str())
+}
+
+/// Size and modification time of the store and its WAL: what a write
+/// changes and a read does not.
+type StoreSignature = [Option<(u64, SystemTime)>; 2];
+
+fn store_signature(db_path: &std::path::Path) -> StoreSignature {
+    let stat = |p: &std::path::Path| {
+        std::fs::metadata(p)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)))
+    };
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    [stat(db_path), stat(std::path::Path::new(&wal))]
 }
 
 /// One pass: read everything past the cursor and store it, one batch at a

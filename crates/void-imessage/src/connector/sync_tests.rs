@@ -385,3 +385,63 @@ async fn store_without_the_newer_columns_still_syncs() {
 
     assert!(stored(&db, 1));
 }
+
+// -- real-time trigger (IMSG-07) --
+
+#[test]
+fn store_change_filter_matches_the_database_files_only() {
+    let db = std::ffi::OsStr::new("chat.db");
+    let p = |s: &str| vec![PathBuf::from(s)];
+    assert!(is_store_change(&p("/x/Messages/chat.db"), db));
+    assert!(is_store_change(&p("/x/Messages/chat.db-wal"), db));
+    assert!(is_store_change(&p("/x/Messages/chat.db-shm"), db));
+    assert!(!is_store_change(&p("/x/Messages/other.db-wal"), db));
+    assert!(!is_store_change(&p("/x/Messages/Attachments"), db));
+}
+
+/// A read does not change the store signature (no self-triggered loop); a
+/// write does.
+#[test]
+fn store_signature_changes_on_writes_not_reads() {
+    let f = fixture();
+    f.conn
+        .pragma_update(None, "journal_mode", "WAL")
+        .unwrap();
+    // The first open may create the WAL; Messages keeps one open anyway.
+    drop(store::open_read_only(&f.path).unwrap());
+    let before = store_signature(&f.path);
+    let read = store::open_read_only(&f.path).unwrap();
+    store::fetch_since(&read, 0, 10).unwrap();
+    drop(read);
+    assert_eq!(store_signature(&f.path), before);
+    f.add_message(1, 0, "x");
+    assert_ne!(store_signature(&f.path), before);
+}
+
+/// A row written to a WAL-mode store is synced long before the (one hour)
+/// poll interval: the watcher triggers the pass.
+#[tokio::test]
+async fn new_row_is_synced_without_waiting_for_the_interval() {
+    let f = fixture();
+    f.conn
+        .pragma_update(None, "journal_mode", "WAL")
+        .unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let cancel = CancellationToken::new();
+    let task = {
+        let (db, path, cancel) = (Arc::clone(&db), f.path.clone(), cancel.clone());
+        tokio::spawn(async move { run_sync(&db, CONN, &path, 3600, 15, cancel).await })
+    };
+    // Let the initial pass run and the watcher start.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    f.add_message(1, chrono::Utc::now().timestamp() - 30, "live");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !stored(&db, 1) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    assert!(stored(&db, 1), "row not synced by the watcher");
+}
