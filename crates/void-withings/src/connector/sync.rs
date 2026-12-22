@@ -1069,8 +1069,12 @@ mod poll_tests {
         .await
         .unwrap();
         assert_eq!((stats.seen, stats.imported), (2, 1));
-        assert!(db.message_exists("w", "withings_w_activity_2026-09-01").unwrap());
-        assert!(!db.message_exists("w", "withings_w_activity_2026-09-02").unwrap());
+        assert!(db
+            .message_exists("w", "withings_w_activity_2026-09-01")
+            .unwrap());
+        assert!(!db
+            .message_exists("w", "withings_w_activity_2026-09-02")
+            .unwrap());
     }
 
     /// POLL-03: an idle device (last session 100 days ago) is stored dated

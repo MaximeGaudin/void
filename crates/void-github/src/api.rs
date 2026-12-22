@@ -342,6 +342,39 @@ mod tests {
         assert_eq!(user.login, "octocat");
     }
 
+    /// POLL-29: a full page of 100 is followed by the next page.
+    #[tokio::test]
+    async fn review_requested_prs_follows_full_pages() {
+        let item = |n: u64| {
+            serde_json::json!({
+                "id": n, "number": n, "title": "PR",
+                "html_url": format!("https://github.com/o/r/pull/{n}"),
+                "repository_url": "https://api.github.com/repos/o/r",
+                "user": { "login": "a" }, "updated_at": "2024-01-01T00:00:00Z"
+            })
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "items": (0..100).map(item).collect::<Vec<_>>() }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .and(query_param("page", "2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "items": [item(100)] })),
+            )
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        assert_eq!(client.review_requested_prs().await.unwrap().len(), 101);
+    }
+
     #[tokio::test]
     async fn review_requested_prs_paginates() {
         let server = MockServer::start().await;

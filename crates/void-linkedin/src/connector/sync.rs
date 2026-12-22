@@ -610,6 +610,39 @@ pub(crate) mod poll_tests {
         ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": items}))
     }
 
+    /// POLL-29: a walk cancelled half-way does not move the watermark.
+    #[tokio::test]
+    async fn a_cancelled_walk_keeps_the_watermark() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[("a1", &iso_ago(60))]))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut cache = ProfileCache::default();
+        let after = effective_after_iso(&db, "li", 15);
+        sync_incremental(
+            &client(&server),
+            "acc",
+            &db,
+            "li",
+            after.as_deref(),
+            15,
+            &mut cache,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .get_sync_state("li", CHATS_WATERMARK_KEY)
+            .unwrap()
+            .is_none());
+    }
+
     /// CORE-04: the first backfill is stored without firing hooks; a message
     /// seen by a later poll fires one.
     #[tokio::test]

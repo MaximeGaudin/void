@@ -467,6 +467,7 @@ pub struct WithingsClient {
     token: Mutex<Option<TokenCache>>,
     retry: RetryPolicy,
     cancel: CancellationToken,
+    rate_limit_wait: Duration,
 }
 
 /// Retries for data calls. Every data action is a read sent as a `POST`
@@ -502,6 +503,7 @@ impl WithingsClient {
             token: Mutex::new(None),
             retry: default_retry_policy(),
             cancel: CancellationToken::new(),
+            rate_limit_wait: RATE_LIMIT_WAIT,
         }
     }
 
@@ -712,7 +714,7 @@ impl WithingsClient {
                         attempt = rate_limit_attempt,
                         "Withings rate limited the request, waiting"
                     );
-                    tokio::time::sleep(RATE_LIMIT_WAIT).await;
+                    tokio::time::sleep(self.rate_limit_wait).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -913,6 +915,28 @@ mod tests {
                 ..default_retry_policy()
             },
         )
+    }
+
+    /// POLL-29: status 601 (Withings' rate limit) is retried a bounded
+    /// number of times, then surfaced.
+    #[tokio::test]
+    async fn rate_limit_601_retries_are_bounded() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = token_file(dir.path(), chrono::Utc::now().timestamp() + 3_600);
+        Mock::given(method("POST"))
+            .and(path("/v2/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status":601,"body":{}}"#))
+            .expect(u64::from(MAX_RATE_LIMIT_RETRIES) + 1)
+            .mount(&server)
+            .await;
+        let mut c = client(&server, &token_path);
+        c.rate_limit_wait = Duration::from_millis(1);
+        let err = c.devices().await.unwrap_err();
+        assert!(
+            matches!(err, WithingsError::Api { status: 601, .. }),
+            "{err}"
+        );
     }
 
     #[tokio::test]
