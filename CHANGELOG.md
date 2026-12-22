@@ -131,6 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Gmail** — the sync daemon keeps one HTTP connection, one rate-limiter store handle and the current access token between polls instead of rebuilding them (new TLS handshake, store re-open with migrations, token file read) every 30 seconds. With `gmail_poll_interval_secs` above 60 the "woke from sleep" full inbox refresh no longer runs on every ordinary tick (the threshold is now three poll periods), missed ticks are not fired back to back after a long refresh, and unknown inbox messages are fetched several at a time.
 - **Gmail** — for five minutes after new mail arrives, the sync daemon polls every 15 s instead of every `gmail_poll_interval_secs` (never slower than configured), so replies in an active conversation arrive sooner.
+- **WhatsApp** — when WhatsApp logs the device out, replaces the stream, bans the account or rejects the client, the sync connector now stops with an error (`[error]` line with the reason, "run `void setup` to pair it again" for a logout) so the daemon restarts it with backoff, instead of reporting "sync stopped cleanly" and never syncing WhatsApp again. `health_check` reports the live connection state and the last terminal reason. A restarted sync publishes its new client to RPC sends.
 
 ## [0.16.0] - 2026-11-15
 

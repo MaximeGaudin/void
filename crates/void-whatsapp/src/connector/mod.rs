@@ -3,6 +3,7 @@
 mod connector_trait;
 mod delivery;
 mod extract;
+mod lifecycle;
 mod media;
 mod ops;
 mod presence;
@@ -54,6 +55,9 @@ pub struct WhatsAppConnector {
     own_identity: Arc<std::sync::Mutex<OwnIdentity>>,
     /// Store that sent messages are recorded into (see [`Self::attach_store`]).
     store_db: Arc<std::sync::Mutex<Option<Arc<void_core::db::Database>>>>,
+    /// Last terminal event of the sync connection (logout, ban, replaced
+    /// stream...). Cleared when a new sync run starts.
+    terminal: Arc<std::sync::Mutex<Option<lifecycle::TerminalReason>>>,
 }
 
 /// Open the WhatsApp session store, restricting it (and its WAL sidecars) to
@@ -78,6 +82,7 @@ impl WhatsAppConnector {
             client: Arc::new(Mutex::new(None)),
             own_identity: Arc::new(std::sync::Mutex::new(OwnIdentity::default())),
             store_db: Arc::new(std::sync::Mutex::new(None)),
+            terminal: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 

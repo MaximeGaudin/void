@@ -45,6 +45,24 @@ async fn health_check_empty_session_db_file_is_ok() {
     let _ = std::fs::remove_file(&session_path);
 }
 
+/// After a logout the session file is still on disk, but the connection is
+/// gone for good: health must say so and point at `void setup` (WA-01).
+#[tokio::test]
+async fn health_check_reports_a_logged_out_session_as_broken() {
+    let session_path =
+        std::env::temp_dir().join(format!("void-wa-loggedout-{}.db", uuid::Uuid::new_v4()));
+    std::fs::File::create(&session_path).unwrap();
+    let connector = WhatsAppConnector::new("test-conn", &session_path.to_string_lossy());
+    *connector.terminal.lock().unwrap() =
+        Some(lifecycle::TerminalReason::LoggedOut("code 401".into()));
+
+    let status = connector.health_check().await.unwrap();
+
+    assert!(!status.ok);
+    assert!(status.message.contains("void setup"), "{}", status.message);
+    let _ = std::fs::remove_file(&session_path);
+}
+
 #[test]
 fn parse_jid_phone_number() {
     let jid = parse_jid("33612345678").unwrap();

@@ -15,6 +15,7 @@ use void_core::models::*;
 
 use crate::CONNECTOR_ID;
 
+use super::lifecycle::{classify_bot_exit, TerminalReason};
 use super::presence::schedule_unavailable;
 use super::sync::{handle_history_sync, handle_message, render_qr, store_conversation};
 use super::WhatsAppConnector;
@@ -90,10 +91,11 @@ impl Connector for WhatsAppConnector {
         info!(config_id = %self.config_id, "starting WhatsApp sync");
         self.attach_store(Arc::clone(&db));
 
+        *self.terminal.lock().expect("mutex") = None;
         let backend = super::open_session_store(&self.session_db_path).await?;
         let db_clone = Arc::clone(&db);
         let config_id = self.config_id.clone();
-        let client_holder = Arc::clone(&self.client);
+        let terminal_holder = Arc::clone(&self.terminal);
         let own_identity_holder = Arc::clone(&self.own_identity);
         // Cumulative counter of imported history messages, shared across handler
         // calls (one per conversation during a backfill).
@@ -110,16 +112,15 @@ impl Connector for WhatsAppConnector {
             .on_event(move |event, client| {
                 let db = Arc::clone(&db_clone);
                 let config_id = config_id.clone();
-                let client_holder = Arc::clone(&client_holder);
+                let terminal_holder = Arc::clone(&terminal_holder);
                 let own_identity_holder = Arc::clone(&own_identity_holder);
                 let history_count = Arc::clone(&history_count);
                 let history_gate = Arc::clone(&history_gate);
                 async move {
-                    {
-                        let mut holder = client_holder.lock().await;
-                        if holder.is_none() {
-                            *holder = Some(Arc::clone(&client));
-                        }
+                    if let Some(reason) = TerminalReason::from_event(&event) {
+                        error!(connection_id = %config_id, %reason, "WhatsApp connection ended");
+                        void_core::status!("[whatsapp:{config_id}] [error] {reason}");
+                        *terminal_holder.lock().expect("mutex") = Some(reason);
                     }
 
                     match event {
@@ -255,32 +256,45 @@ impl Connector for WhatsAppConnector {
             .build()
             .await?;
 
+        // Always publish this run's client: a restarted sync must not keep
+        // serving RPC sends through the dead client of the previous run.
+        *self.client.lock().await = Some(bot.client());
+
         super::presence::spawn_unavailable_refresher(Arc::clone(&self.client), cancel.clone());
 
         let bot_future = bot.run().await?;
 
-        tokio::select! {
-            result = bot_future => {
-                result.map_err(|e| anyhow::anyhow!("WhatsApp bot error: {e}"))?;
-            }
+        let (cancelled, task_result) = tokio::select! {
+            result = bot_future => (false, result),
             _ = cancel.cancelled() => {
                 info!("WhatsApp sync cancelled");
+                (true, Ok(()))
             }
-        }
-        Ok(())
+        };
+        *self.client.lock().await = None;
+        task_result.map_err(|e| anyhow::anyhow!("WhatsApp bot error: {e}"))?;
+        let terminal = self.terminal.lock().expect("mutex").clone();
+        classify_bot_exit(terminal.as_ref(), cancelled)
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
         let has_session = std::path::Path::new(&self.session_db_path).exists();
-        let connected = self.client.lock().await.is_some();
-        let ok = connected || has_session;
-        debug!(connection_id = %self.config_id, connected, has_session, "WhatsApp health check");
-        let message = if connected {
-            "connected".into()
-        } else if has_session {
-            "session found, will connect on sync".into()
-        } else {
-            "no session found. Run `void setup` to pair.".into()
+        let terminal = self.terminal.lock().expect("mutex").clone();
+        let client = self.client.lock().await.clone();
+        // A client object existing is not the same as being connected: report
+        // the live state of the socket and the login.
+        let live = client
+            .as_ref()
+            .map(|c| c.is_connected() && c.is_logged_in());
+        debug!(connection_id = %self.config_id, ?live, has_session, ?terminal, "WhatsApp health check");
+        let (ok, message) = match (&terminal, live) {
+            (Some(reason), _) => (false, reason.to_string()),
+            (None, Some(true)) => (true, "connected".to_string()),
+            (None, Some(false)) => (false, "disconnected, reconnecting".to_string()),
+            (None, None) if has_session => {
+                (true, "session found, will connect on sync".to_string())
+            }
+            (None, None) => (false, "no session found. Run `void setup` to pair.".to_string()),
         };
         Ok(HealthStatus {
             connection_id: self.config_id.clone(),
