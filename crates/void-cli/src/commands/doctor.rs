@@ -94,10 +94,10 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     };
 
     let store_path = crate::context::store_path();
-    let lock_path = store_path.join("LOCK");
-    if lock_path.exists() {
-        let pid = std::fs::read_to_string(&lock_path).unwrap_or_default();
-        eprintln!("[OK] Sync daemon appears running ({})", pid.trim());
+    if let Some(pid) = void_core::sync::daemon_pid(&store_path) {
+        eprintln!("[OK] Sync daemon running (pid {pid})");
+    } else if void_core::sync::daemon_running(&store_path) {
+        eprintln!("[OK] Sync daemon running");
     } else {
         eprintln!("[--] Sync daemon not running");
     }

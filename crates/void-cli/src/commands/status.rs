@@ -27,7 +27,7 @@ pub fn run() {
             }
             _ => "stopped (remote)",
         }
-    } else if store_path.join("LOCK").exists() {
+    } else if void_core::sync::daemon_running(&store_path) {
         "running"
     } else {
         "stopped"
@@ -63,7 +63,7 @@ pub fn run() {
         }
     }
 
-    if !crate::context::is_remote() && !store_path.join("LOCK").exists() {
+    if !crate::context::is_remote() && !void_core::sync::daemon_running(&store_path) {
         eprintln!("\nRun `void sync` to start syncing messages.");
     } else if crate::context::is_remote() {
         eprintln!("\nUse `void remote status` for cache and SSH details.");

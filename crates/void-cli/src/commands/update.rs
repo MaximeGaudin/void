@@ -438,15 +438,10 @@ fn daemon_launch_from_argv(argv: &[String]) -> DaemonLaunch {
 /// The live daemon's launch arguments, or `None` when no daemon runs (a stale
 /// LOCK file left by a crash does not count).
 fn running_daemon(store_path: &Path) -> Option<DaemonLaunch> {
-    if !void_core::sync::is_daemon_running(store_path) {
+    if !void_core::sync::daemon_running(store_path) {
         return None;
     }
-    let pid = std::fs::read_to_string(store_path.join("LOCK"))
-        .ok()?
-        .trim()
-        .strip_prefix("pid=")?
-        .parse::<u32>()
-        .ok()?;
+    let pid = void_core::sync::daemon_pid(store_path)?;
     let argv: Vec<String> = sysinfo::System::new_all()
         .ok()
         .and_then(|sys| {

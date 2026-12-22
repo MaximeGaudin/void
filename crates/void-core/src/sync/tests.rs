@@ -278,22 +278,136 @@ fn file_lock_malformed_lock_file_overwritten() {
     std::fs::write(&lock_path, "not-a-pid-line\n").unwrap();
 
     let _lock = FileLock::acquire(&lock_path).unwrap();
-    let content = std::fs::read_to_string(&lock_path).unwrap();
-    assert!(
-        content.starts_with("pid="),
-        "expected lock to be overwritten with pid=..., got {content:?}"
-    );
+    // Read through `daemon_pid`: a held lock is unreadable on Windows.
+    assert_eq!(super::daemon_pid(&dir), Some(std::process::id()));
 
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn is_daemon_running_true_for_current_pid() {
+fn daemon_running_while_the_lock_is_held() {
     let dir = std::env::temp_dir().join(format!("void-daemon-detect-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let lock_path = dir.join("LOCK");
-    std::fs::write(&lock_path, format!("pid={}", std::process::id())).unwrap();
-    assert!(super::is_daemon_running(&dir));
+    assert!(!super::daemon_running(&dir));
+    {
+        let _lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
+        assert!(super::is_daemon_running(&dir));
+        assert_eq!(super::daemon_pid(&dir), Some(std::process::id()));
+    }
+    assert!(!super::daemon_running(&dir));
+    assert_eq!(super::daemon_pid(&dir), None);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn leftover_lock_file_with_our_pid_is_not_a_running_daemon() {
+    // A crashed daemon leaves the file; nobody holds the lock.
+    let dir = std::env::temp_dir().join(format!("void-daemon-leftover-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("LOCK"), format!("pid={}", std::process::id())).unwrap();
+    assert!(!super::daemon_running(&dir));
+    assert_eq!(super::daemon_pid(&dir), None);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn concurrent_acquire_gives_the_lock_to_exactly_one() {
+    let dir = std::env::temp_dir().join(format!("void-lock-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("LOCK");
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    // Threads whose acquire call has returned. A winner keeps its lock until
+    // every other thread has given up, so a loser retrying late on a slow
+    // machine cannot win after the release and be counted twice.
+    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            let finished = Arc::clone(&finished);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let result = FileLock::acquire(&path);
+                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                result.map(|lock| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    while finished.load(std::sync::atomic::Ordering::SeqCst) < 4
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    drop(lock);
+                })
+            })
+        })
+        .collect();
+    let won = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(Result::is_ok)
+        .count();
+    assert_eq!(won, 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn parse_lock_pid_accepts_both_formats() {
+    assert_eq!(super::parse_lock_pid("pid=42\n"), Some(42));
+    assert_eq!(super::parse_lock_pid(" 42 "), Some(42));
+    assert_eq!(super::parse_lock_pid(""), None);
+    assert_eq!(super::parse_lock_pid("pid=abc"), None);
+}
+
+/// Environment variable telling [`lock_holder_child`] which lock to hold.
+const LOCK_CHILD_ENV: &str = "VOID_TEST_LOCK_CHILD_PATH";
+
+/// Not a test: run as a child process by
+/// `lock_is_released_when_the_owner_is_killed`.
+#[test]
+#[ignore = "helper process for lock_is_released_when_the_owner_is_killed"]
+fn lock_holder_child() {
+    let Ok(path) = std::env::var(LOCK_CHILD_ENV) else {
+        return;
+    };
+    let _lock = FileLock::acquire(std::path::Path::new(&path)).unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_is_released_when_the_owner_is_killed() {
+    let dir = std::env::temp_dir().join(format!("void-lock-kill-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("LOCK");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sync::tests::lock_holder_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(LOCK_CHILD_ENV, &path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !super::daemon_running(&dir) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child never took the lock"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(super::daemon_pid(&dir), Some(child.id()));
+    assert!(FileLock::acquire(&path).is_err(), "held by the child");
+
+    child.kill().unwrap(); // SIGKILL: no Drop, the file stays behind
+    child.wait().unwrap();
+    assert!(path.exists());
+    assert!(!super::daemon_running(&dir));
+    let _lock = FileLock::acquire(&path).expect("kernel released the lock");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -308,19 +422,6 @@ fn is_daemon_running_false_when_pid_is_stale() {
 }
 
 #[test]
-fn is_void_process_name_matches_void_binaries_only() {
-    for name in ["void", "void.exe", "void-cli", "void_core-1a2b3c"] {
-        assert!(super::is_void_process_name(name), "{name} should match");
-    }
-    for name in ["", "launchd", "voidlinux-agent", "avoid", "kernel_task"] {
-        assert!(
-            !super::is_void_process_name(name),
-            "{name} should not match"
-        );
-    }
-}
-
-#[test]
 fn file_lock_ignores_lock_owned_by_a_non_void_process() {
     let dir = std::env::temp_dir().join(format!("void-lock-recycled-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -331,8 +432,8 @@ fn file_lock_ignores_lock_owned_by_a_non_void_process() {
     std::fs::write(&lock_path, "pid=1").unwrap();
 
     let _lock = FileLock::acquire(&lock_path).expect("recycled PID must be treated as stale");
-    let content = std::fs::read_to_string(&lock_path).unwrap();
-    assert_eq!(content, format!("pid={}", std::process::id()));
+    // Read through `daemon_pid`: a held lock is unreadable on Windows.
+    assert_eq!(super::daemon_pid(&dir), Some(std::process::id()));
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -404,5 +505,22 @@ async fn supervised_connector_is_never_given_up_and_reports_its_state() {
     cancel.cancel();
     run.await.unwrap().unwrap();
     assert!(status().starts_with("stopped at"), "{}", status());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn daemon_pid_falls_back_to_the_sidecar_when_lock_is_unreadable() {
+    // Windows locks are mandatory, so `LOCK` cannot be read while held:
+    // the PID must still be found through `LOCK.pid`.
+    let dir = std::env::temp_dir().join(format!("void-lock-sidecar-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let _lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
+        assert!(dir.join("LOCK.pid").exists());
+        // Simulate an unreadable/garbled LOCK on this platform.
+        std::fs::write(dir.join("LOCK"), "").unwrap();
+        assert_eq!(super::daemon_pid(&dir), Some(std::process::id()));
+    }
+    assert!(!dir.join("LOCK.pid").exists(), "sidecar removed on release");
     std::fs::remove_dir_all(&dir).ok();
 }

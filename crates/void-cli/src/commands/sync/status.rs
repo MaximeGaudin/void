@@ -1,7 +1,4 @@
-use sysinfo::{Pid, System};
 use void_core::config::VoidConfig;
-
-use super::lock::{parse_lock_pid, refresh_process_exists};
 
 /// Output sync daemon status and per-connector sync info as JSON to stdout.
 pub fn show_status() -> anyhow::Result<()> {
@@ -39,20 +36,15 @@ fn show_remote_status(cfg: &VoidConfig) -> anyhow::Result<()> {
 
 fn show_local_status(cfg: &VoidConfig) -> anyhow::Result<()> {
     let store_path = crate::context::store_path();
-    let lock_path = store_path.join("LOCK");
     let log_path = store_path.join("void-sync.log");
 
-    let mut daemon = serde_json::json!({ "running": false, "location": "local" });
-    if lock_path.exists() {
-        let content = std::fs::read_to_string(&lock_path).unwrap_or_default();
-        if let Ok(pid) = parse_lock_pid(&content) {
-            let sys_pid = Pid::from_u32(pid);
-            let mut system = System::new_all()
-                .map_err(|e| anyhow::anyhow!("cannot read the process table: {e}"))?;
-            let alive = refresh_process_exists(&mut system, sys_pid);
-            daemon = serde_json::json!({ "running": alive, "pid": pid, "location": "local" });
-        }
-    }
+    let daemon = match void_core::sync::daemon_pid(&store_path) {
+        Some(pid) => serde_json::json!({ "running": true, "pid": pid, "location": "local" }),
+        None => serde_json::json!({
+            "running": void_core::sync::daemon_running(&store_path),
+            "location": "local",
+        }),
+    };
 
     let db = crate::context::open_db().ok();
     let connections = build_connection_status(cfg, db.as_ref());

@@ -1,112 +1,92 @@
-#[cfg(unix)]
-use sysinfo::Signal;
-use sysinfo::{Pid, System};
+use std::time::{Duration, Instant};
+
 use tracing::info;
 use void_core::config::VoidConfig;
+use void_core::sync::{daemon_pid, daemon_running};
 
-use super::lock::{parse_lock_pid, refresh_process_exists};
+/// How long `--stop` waits for the daemon to exit after SIGTERM before it
+/// sends SIGKILL.
+const STOP_GRACE: Duration = Duration::from_secs(10);
+const STOP_POLL: Duration = Duration::from_millis(50);
 
-/// Stop a running sync daemon by reading its PID from the lock file, sending
-/// SIGTERM, waiting for it to exit, and cleaning up the lock file.
+/// Stop the running sync daemon: SIGTERM, wait for it to release the store
+/// lock, SIGKILL after [`STOP_GRACE`].
+///
+/// "Running" means "holds the store's advisory lock", so a `LOCK` file left
+/// by a crashed daemon is ignored and no other process is ever signalled.
 pub fn stop_daemon() -> anyhow::Result<()> {
     let cfg = crate::context::config();
-    let lock_path = cfg.store_path().join("LOCK");
+    let store_path = cfg.store_path();
 
-    if !lock_path.exists() {
+    let Some(pid) = daemon_pid(&store_path) else {
+        if daemon_running(&store_path) {
+            anyhow::bail!(
+                "A sync daemon holds {} but its PID cannot be read; stop it by hand.",
+                store_path.join(void_core::sync::LOCK_FILE).display()
+            );
+        }
         eprintln!("No sync daemon is running.");
         return Ok(());
-    }
-
-    let content = std::fs::read_to_string(&lock_path)?;
-    let pid = parse_lock_pid(&content)?;
-    let sys_pid = Pid::from_u32(pid);
-    let mut system =
-        System::new_all().map_err(|e| anyhow::anyhow!("cannot read the process table: {e}"))?;
-    let mut process_alive = refresh_process_exists(&mut system, sys_pid);
-
-    if !process_alive {
-        eprintln!("Daemon (pid {pid}) is no longer running. Cleaning up stale lock file.");
-        std::fs::remove_file(&lock_path).ok();
-        return Ok(());
-    }
+    };
 
     eprintln!("Stopping sync daemon (pid {pid})...");
-    #[cfg(unix)]
-    {
-        info!(pid, "sending SIGTERM to daemon");
-        if let Some(process) = system.process(sys_pid) {
-            match process.kill_with(Signal::Term) {
-                Some(true) => {}
-                Some(false) => anyhow::bail!("Failed to send SIGTERM to daemon (pid {pid})"),
-                None => {
-                    anyhow::bail!(
-                        "Failed to send SIGTERM to daemon (pid {pid}): unsupported signal"
-                    );
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        info!(pid, "sending termination signal to daemon");
-        if let Some(process) = system.process(sys_pid) {
-            process.kill();
-        }
-    }
+    info!(pid, "sending termination signal to daemon");
+    send_signal(pid, false)?;
 
-    const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-    let start = std::time::Instant::now();
-
-    while process_alive {
-        if start.elapsed() > MAX_WAIT {
-            #[cfg(unix)]
-            {
-                eprintln!("Daemon did not exit within {MAX_WAIT:?}, sending SIGKILL...");
-                if let Some(process) = system.process(sys_pid) {
-                    let _ = process.kill_with(Signal::Kill);
-                }
-            }
-            #[cfg(windows)]
-            {
-                eprintln!("Daemon did not exit within {MAX_WAIT:?}, forcing termination...");
-                if let Some(process) = system.process(sys_pid) {
-                    process.kill();
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            break;
+    if !wait_until_stopped(&store_path, STOP_GRACE) {
+        eprintln!("Daemon did not exit within {STOP_GRACE:?}, killing it...");
+        send_signal(pid, true)?;
+        if !wait_until_stopped(&store_path, Duration::from_secs(5)) {
+            anyhow::bail!("Sync daemon (pid {pid}) is still running after SIGKILL");
         }
-        std::thread::sleep(POLL_INTERVAL);
-        process_alive = refresh_process_exists(&mut system, sys_pid);
-    }
-
-    if lock_path.exists() {
-        std::fs::remove_file(&lock_path).ok();
     }
 
     eprintln!("Sync daemon stopped.");
     Ok(())
 }
 
-/// Stop the running daemon and guarantee the lock file is gone.
-///
-/// `--restart` promises a startable daemon, so a lock that survives the stop
-/// (unreadable PID, a daemon we are not allowed to signal) is removed instead
-/// of being left to fail the next `FileLock::acquire`.
-pub(super) fn clear_lock_for_restart(lock_path: &std::path::Path) -> anyhow::Result<()> {
+/// Wait until nobody holds the store lock. Returns `false` on timeout.
+fn wait_until_stopped(store_path: &std::path::Path, limit: Duration) -> bool {
+    let start = Instant::now();
+    while daemon_running(store_path) {
+        if start.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(STOP_POLL);
+    }
+    true
+}
+
+#[cfg(unix)]
+fn send_signal(pid: u32, kill: bool) -> anyhow::Result<()> {
+    let signal = if kill { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: kill(2) only sends a signal; `pid` is the lock holder's PID.
+    if unsafe { libc::kill(pid as libc::pid_t, signal) } != 0 {
+        let err = std::io::Error::last_os_error();
+        // Already gone between the probe and the signal.
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            anyhow::bail!("Failed to signal daemon (pid {pid}): {err}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn send_signal(pid: u32, _kill: bool) -> anyhow::Result<()> {
+    use sysinfo::{Pid, System};
+    let system =
+        System::new_all().map_err(|e| anyhow::anyhow!("cannot read the process table: {e}"))?;
+    if let Some(process) = system.process(Pid::from_u32(pid)) {
+        process.kill();
+    }
+    Ok(())
+}
+
+/// `--restart`: stop the running daemon so a new one can take the lock.
+pub(super) fn stop_for_restart() {
     if let Err(e) = stop_daemon() {
         eprintln!("[warn] Could not stop the running sync daemon cleanly: {e}");
     }
-    if lock_path.exists() {
-        eprintln!(
-            "[warn] --restart: removing leftover lock file {}",
-            lock_path.display()
-        );
-        info!(lock_file = %lock_path.display(), "removing leftover lock file for --restart");
-        std::fs::remove_file(lock_path)?;
-    }
-    Ok(())
 }
 
 /// Spawn a detached child process that runs sync in daemon mode.
@@ -136,15 +116,15 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
         .try_clone()
         .map_err(|e| anyhow::anyhow!("Cannot clone log file handle: {e}"))?;
 
-    let lock_path = store_path.join("LOCK");
-    if lock_path.exists() {
+    if daemon_running(&store_path) {
         if args.restart {
-            clear_lock_for_restart(&lock_path)?;
+            stop_for_restart();
         } else {
-            let content = std::fs::read_to_string(&lock_path).unwrap_or_default();
+            let pid = daemon_pid(&store_path)
+                .map(|pid| format!("pid {pid}"))
+                .unwrap_or_else(|| "unknown pid".into());
             anyhow::bail!(
-                "Sync daemon already running ({}).\nUse --restart to stop it and start a new one, or `void sync --stop` to stop it.",
-                content.trim()
+                "Sync daemon already running ({pid}).\nUse --restart to stop it and start a new one, or `void sync --stop` to stop it."
             );
         }
     }

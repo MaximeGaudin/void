@@ -28,9 +28,9 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     let store_path = crate::context::store_path();
     std::fs::create_dir_all(&store_path)?;
 
-    let lock_path = store_path.join("LOCK");
-    if args.restart && lock_path.exists() {
-        super::daemon::clear_lock_for_restart(&lock_path)?;
+    let lock_path = store_path.join(void_core::sync::LOCK_FILE);
+    if args.restart && void_core::sync::daemon_running(&store_path) {
+        super::daemon::stop_for_restart();
     }
 
     // Claim single-instance ownership before touching anything the running

@@ -24,7 +24,6 @@ uuid = { workspace = true }
 tokio-util = { workspace = true }
 croner = { workspace = true }
 dirs = { workspace = true }
-sysinfo = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

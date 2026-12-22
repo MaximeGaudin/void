@@ -200,6 +200,6 @@ Everything lives locally under `store.path` — no external database, no Docker:
 | `whatsapp-<connection-id>.db` | WhatsApp session |
 | `telegram-<connection-id>.json` | Telegram session |
 | `<connection-id>-token.json` | OAuth2 token cache (Gmail, Calendar) |
-| `LOCK` | PID file while the sync daemon is running |
+| `LOCK` | Single-instance lock: the running sync daemon holds an OS advisory lock on it (and writes its PID in it). A file left behind by a crash is harmless |
 
 The config file lives at the platform config path (above), separate from the store.

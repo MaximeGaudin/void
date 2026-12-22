@@ -3,7 +3,6 @@
 mod args;
 mod daemon;
 mod engine;
-mod lock;
 mod status;
 
 pub use args::SyncArgs;
