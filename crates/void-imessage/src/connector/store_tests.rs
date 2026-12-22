@@ -4,33 +4,10 @@
 //! touching anyone's actual database: the tests must run on CI, on Linux, and
 //! without Full Disk Access.
 
+use super::test_fixtures::make_chat_db;
 use super::store::{apple_time_to_unix, fetch_since, open_read_only, resolve_body, StoreError};
 
 const ASCII_BLOB: &[u8] = include_bytes!("fixtures/ts_ascii.bin");
-
-/// Build a throwaway database with the subset of the Messages schema Void reads.
-fn make_db(path: &std::path::Path) -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE message (
-            ROWID INTEGER PRIMARY KEY,
-            guid TEXT,
-            text TEXT,
-            attributedBody BLOB,
-            handle_id INTEGER,
-            service TEXT,
-            is_from_me INTEGER,
-            date INTEGER,
-            date_delivered INTEGER,
-            date_read INTEGER
-         );
-         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
-         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT);
-         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);",
-    )
-    .unwrap();
-    conn
-}
 
 #[test]
 fn prefers_text_column_when_it_has_content() {
@@ -100,7 +77,7 @@ fn treats_zero_timestamp_as_zero_not_as_2001() {
 fn reads_rows_after_the_cursor_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.db");
-    let conn = make_db(&path);
+    let conn = make_chat_db(&path);
     conn.execute(
         "INSERT INTO handle (ROWID, id) VALUES (1, '+15551234567')",
         [],
@@ -146,7 +123,7 @@ fn reads_rows_after_the_cursor_only() {
 fn decodes_attributed_body_through_the_query() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.db");
-    let conn = make_db(&path);
+    let conn = make_chat_db(&path);
     conn.execute(
         "INSERT INTO message
          (ROWID, guid, text, attributedBody, handle_id, service, is_from_me,
@@ -173,7 +150,7 @@ fn decodes_attributed_body_through_the_query() {
 fn respects_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.db");
-    let conn = make_db(&path);
+    let conn = make_chat_db(&path);
     for rowid in 1..=10 {
         conn.execute(
             "INSERT INTO message

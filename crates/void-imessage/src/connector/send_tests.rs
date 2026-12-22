@@ -3,30 +3,8 @@
 use std::path::PathBuf;
 use void_core::models::MessageContent;
 
+use super::test_fixtures::make_chat_db;
 use super::send::{build_applescript, escape_applescript_string, find_sent_message};
-
-fn make_test_db(path: &std::path::Path) -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE message (
-            ROWID INTEGER PRIMARY KEY,
-            guid TEXT,
-            text TEXT,
-            attributedBody BLOB,
-            handle_id INTEGER,
-            service TEXT,
-            is_from_me INTEGER,
-            date INTEGER,
-            date_delivered INTEGER,
-            date_read INTEGER
-         );
-         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
-         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT);
-         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);",
-    )
-    .unwrap();
-    conn
-}
 
 #[test]
 fn escape_applescript_string_handles_quotes_and_backslashes() {
@@ -142,7 +120,7 @@ fn build_applescript_file_message_with_caption() {
 fn find_sent_message_finds_matching_outgoing_row() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&db_path);
 
     conn.execute(
         "INSERT INTO handle (ROWID, id) VALUES (1, '+14155551212')",
@@ -184,7 +162,7 @@ fn find_sent_message_finds_matching_outgoing_row() {
 fn find_sent_message_returns_none_if_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&db_path);
 
     let found = find_sent_message(&conn, "+141****1212", 1_000_000).unwrap();
     assert_eq!(found, None);
@@ -204,7 +182,7 @@ fn find_sent_message_returns_none_if_not_found() {
 fn find_sent_message_does_not_treat_underscore_in_recipient_as_a_wildcard() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&db_path);
 
     // The only handle in the store is a DIFFERENT address that the naive
     // pattern `%a_b@example.com` matches because `_` is a wildcard.
@@ -235,7 +213,7 @@ fn find_sent_message_does_not_treat_underscore_in_recipient_as_a_wildcard() {
 fn find_sent_message_does_not_treat_percent_in_recipient_as_a_wildcard() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&db_path);
 
     conn.execute(
         "INSERT INTO handle (ROWID, id) VALUES (1, 'anything@example.com')",
@@ -265,7 +243,7 @@ fn find_sent_message_does_not_treat_percent_in_recipient_as_a_wildcard() {
 fn find_sent_message_still_matches_on_phone_number_suffix() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&db_path);
 
     // Stored without the leading "+1" that the caller passes.
     conn.execute(

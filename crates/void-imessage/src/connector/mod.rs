@@ -10,6 +10,8 @@ pub mod typedstream;
 mod send_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod store_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod test_fixtures;
 #[cfg(test)]
 mod typedstream_tests;
 
