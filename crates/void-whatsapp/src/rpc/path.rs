@@ -1,4 +1,11 @@
 //! Cross-platform IPC endpoint paths for the WhatsApp RPC server.
+//!
+//! On Unix the socket lives in a directory only its owner can use: the store
+//! directory when the resulting path fits in `sun_path`, else a per-user
+//! runtime directory (`$XDG_RUNTIME_DIR`, or `<temp>/void-<uid>` created
+//! 0700). It used to be `/tmp/void-wa-<hash>.sock`: a predictable name in a
+//! world-writable directory, which another local user could bind first and
+//! receive every message the CLI sends.
 
 use std::path::Path;
 // `PathBuf` is only used by the Unix socket path; on Windows the endpoint is a
@@ -6,31 +13,95 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 
-#[cfg(unix)]
-fn store_hash(store_path: &Path) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    store_path.hash(&mut hasher);
-    hasher.finish()
+/// Stable short hash of the store path: the first 8 bytes of its SHA-256, in
+/// hex. Fixed by this documentation, unlike `DefaultHasher`, so a CLI and a
+/// daemon built with different toolchains agree on the endpoint.
+fn store_hash(store_path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(store_path.to_string_lossy().as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Unix domain socket path. Uses `/tmp` to stay within `SUN_LEN` on macOS.
+/// Socket file name inside the store directory.
+#[cfg(unix)]
+const SOCKET_NAME: &str = "whatsapp-rpc.sock";
+
+/// Longest socket path used as is. `sun_path` holds 104 bytes on macOS
+/// (108 on Linux), NUL included.
+#[cfg(unix)]
+const MAX_SOCKET_PATH: usize = 100;
+
+/// Unix domain socket path for the store at `store_path` (a directory).
 #[cfg(unix)]
 pub fn endpoint_path(store_path: &Path) -> PathBuf {
-    PathBuf::from(format!("/tmp/void-wa-{:x}.sock", store_hash(store_path)))
+    let in_store = store_path.join(SOCKET_NAME);
+    if in_store.as_os_str().len() <= MAX_SOCKET_PATH {
+        return in_store;
+    }
+    runtime_dir().join(format!("void-wa-{}.sock", store_hash(store_path)))
+}
+
+/// Per-user directory for sockets whose store path is too long.
+#[cfg(unix)]
+fn runtime_dir() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => std::env::temp_dir().join(format!("void-{}", own_uid())),
+    }
+}
+
+/// Effective uid of this process.
+#[cfg(unix)]
+pub fn own_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Make sure the directory holding `endpoint` exists and only its owner (us)
+/// can use it. The store directory is used as is; the fallback runtime
+/// directory is created 0700 and refused if someone else owns it or can
+/// write to it.
+#[cfg(unix)]
+pub fn prepare_endpoint_dir(endpoint: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let Some(dir) = endpoint.parent() else {
+        return Ok(());
+    };
+    if endpoint.file_name().and_then(|n| n.to_str()) == Some(SOCKET_NAME) {
+        return Ok(());
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != own_uid() || meta.mode() & 0o022 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use {} for the WhatsApp RPC socket: not a directory owned by \
+                 this user and closed to others",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `path` is a socket owned by this user. The CLI checks it before
+/// handing a message to whatever listens there.
+#[cfg(unix)]
+pub fn endpoint_owned_by_us(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.uid() == own_uid())
 }
 
 /// Named pipe identifier derived from the store path (Windows).
 #[cfg(windows)]
 pub fn endpoint_path(store_path: &Path) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    store_path.hash(&mut hasher);
-    format!(r"\\.\pipe\void-wa-rpc-{:x}", hasher.finish())
+    format!(r"\\.\pipe\void-wa-rpc-{}", store_hash(store_path))
 }
 
 /// Remove a stale Unix socket before binding.
@@ -58,23 +129,60 @@ mod tests {
 
     #[test]
     fn endpoint_path_is_deterministic_for_same_store() {
-        let store = PathBuf::from("/home/u/.void/void.db");
+        let store = PathBuf::from("/home/u/.void");
         assert_eq!(endpoint_path(&store), endpoint_path(&store));
     }
 
     #[test]
     fn endpoint_path_differs_for_distinct_stores() {
-        let a = endpoint_path(&PathBuf::from("/home/a/void.db"));
-        let b = endpoint_path(&PathBuf::from("/home/b/void.db"));
+        let a = endpoint_path(&PathBuf::from("/home/a/void"));
+        let b = endpoint_path(&PathBuf::from("/home/b/void"));
         assert_ne!(a, b);
     }
 
     #[test]
-    fn endpoint_path_uses_tmp_socket_naming() {
-        let p = endpoint_path(&PathBuf::from("/some/store.db"));
-        let s = p.to_string_lossy();
-        assert!(s.starts_with("/tmp/void-wa-"), "{s}");
-        assert!(s.ends_with(".sock"), "{s}");
+    fn endpoint_lives_in_the_store_directory_not_in_tmp() {
+        let p = endpoint_path(&PathBuf::from("/home/u/.local/share/void"));
+        assert_eq!(p, PathBuf::from("/home/u/.local/share/void/whatsapp-rpc.sock"));
+    }
+
+    #[test]
+    fn long_store_paths_fall_back_to_a_per_user_directory() {
+        let long = PathBuf::from(format!("/home/u/{}", "x".repeat(120)));
+        let p = endpoint_path(&long);
+        assert!(p.as_os_str().len() < 104, "{}", p.display());
+        assert!(!p.starts_with("/tmp/void-wa-"), "{}", p.display());
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("void-wa-") && name.ends_with(".sock"), "{name}");
+    }
+
+    /// The hash is part of the endpoint contract between CLI and daemon.
+    #[test]
+    fn store_hash_is_stable() {
+        assert_eq!(store_hash(Path::new("/home/u/.void")), store_hash(Path::new("/home/u/.void")));
+        assert_eq!(store_hash(Path::new("")), "e3b0c44298fc1c14");
+    }
+
+    #[test]
+    fn fallback_directory_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("void-wa-dir-{}", uuid::Uuid::new_v4()));
+        let endpoint = base.join("void-wa-0123.sock");
+        prepare_endpoint_dir(&endpoint).unwrap();
+        let mode = std::fs::metadata(&base).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn fallback_directory_open_to_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("void-wa-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = prepare_endpoint_dir(&base.join("void-wa-0123.sock")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

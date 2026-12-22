@@ -13,7 +13,7 @@ use crate::connector::WhatsAppConnector;
 
 use super::path::endpoint_path;
 #[cfg(unix)]
-use super::path::{endpoint_is_live, remove_stale_endpoint};
+use super::path::{endpoint_is_live, own_uid, prepare_endpoint_dir, remove_stale_endpoint};
 use super::protocol::{RpcRequest, RpcResponse};
 
 /// How often the running server checks that its socket file is still on disk.
@@ -80,8 +80,6 @@ impl Server {
 
         #[cfg(unix)]
         {
-            use tokio::net::UnixListener;
-
             // Only unlink an endpoint nobody is serving. Blindly removing it
             // would leave a live daemon bound to an unlinked inode: its socket
             // vanishes from disk and every `void send --via whatsapp` fails
@@ -92,10 +90,12 @@ impl Server {
                     endpoint.display()
                 );
             }
+            prepare_endpoint_dir(&endpoint)?;
             remove_stale_endpoint(&endpoint);
 
-            let mut listener = UnixListener::bind(&endpoint)?;
+            let mut listener = bind_owner_only(&endpoint)?;
             let _cleanup = EndpointCleanup(endpoint.clone());
+            let uid = own_uid();
             info!(endpoint = %endpoint.display(), "WhatsApp RPC server listening");
 
             loop {
@@ -120,7 +120,7 @@ impl Server {
                                 endpoint = %endpoint.display(),
                                 "WhatsApp RPC socket disappeared, rebinding"
                             );
-                            match UnixListener::bind(&endpoint) {
+                            match bind_owner_only(&endpoint) {
                                 Ok(rebound) => listener = rebound,
                                 Err(e) => {
                                     warn!("failed to rebind WhatsApp RPC socket: {e}");
@@ -129,6 +129,19 @@ impl Server {
                         }
                     }
                     Some(Ok((stream, _))) => {
+                        // Only this user may drive the daemon's WhatsApp
+                        // session, whatever the socket's permissions are.
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == uid => {}
+                            Ok(cred) => {
+                                warn!(peer_uid = cred.uid(), "refusing WhatsApp RPC connection from another user");
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!("cannot identify WhatsApp RPC peer, refusing: {e}");
+                                continue;
+                            }
+                        }
                         let handlers = Arc::clone(&handlers);
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(stream, handlers).await {
@@ -175,6 +188,16 @@ impl Server {
 
         Ok(())
     }
+}
+
+/// Bind the socket and restrict it to its owner (0600) right away, instead
+/// of leaving it at whatever the process umask allows.
+#[cfg(unix)]
+fn bind_owner_only(endpoint: &Path) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = tokio::net::UnixListener::bind(endpoint)?;
+    std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 fn display_endpoint(endpoint: &Endpoint) -> String {
@@ -520,6 +543,37 @@ mod tests {
         rpc_round_trip(&dir, req)
             .await
             .expect("rebound socket accepts connections");
+
+        cancel.cancel();
+        task.await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn socket_is_owner_only_after_bind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("void-wa-rpc-mode-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = Server::new(&dir);
+        server
+            .register(
+                "c",
+                Arc::new(WhatsAppConnector::new(
+                    "c",
+                    dir.join("c.db").to_str().unwrap(),
+                )),
+            )
+            .await;
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let endpoint = endpoint_path(&dir);
+        let mode = std::fs::metadata(&endpoint).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "socket mode {mode:o}");
+        assert!(!endpoint.starts_with("/tmp/void-wa-"));
 
         cancel.cancel();
         task.await.unwrap();

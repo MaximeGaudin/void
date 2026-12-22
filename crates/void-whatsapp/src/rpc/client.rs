@@ -117,6 +117,12 @@ async fn transport_round_trip(
 ) -> anyhow::Result<RpcResponse> {
     use tokio::net::UnixStream;
     let path = endpoint_path(store_path);
+    if path.exists() && !super::path::endpoint_owned_by_us(&path) {
+        anyhow::bail!(
+            "refusing to use the WhatsApp RPC socket at {}: it is not owned by this user",
+            path.display()
+        );
+    }
     let mut stream = UnixStream::connect(&path).await.map_err(|e| {
         anyhow::anyhow!(
             "failed to connect to WhatsApp RPC socket at {}: {e}",
