@@ -19,6 +19,8 @@ mod socket_mode;
 mod sync;
 
 #[cfg(test)]
+mod socket_tests;
+#[cfg(test)]
 mod sync_tests;
 #[cfg(test)]
 mod tests;

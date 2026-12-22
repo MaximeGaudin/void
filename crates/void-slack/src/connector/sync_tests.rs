@@ -383,3 +383,40 @@ async fn rejected_config_token_is_reported() {
     let err = connector.config_token_error().expect("error recorded");
     assert!(err.contains("invalid_refresh_token"), "{err}");
 }
+
+/// SLK-04: `updated` (a settings-change timestamp) no longer decides which
+/// conversations are read; a channel whose settings have not changed in
+/// years still gets its new messages.
+#[tokio::test]
+async fn stale_updated_field_does_not_skip_conversation() {
+    let server = MockServer::start().await;
+    let mut chan = channel_json("C1", "one");
+    chan["updated"] = serde_json::json!(1_500_000_000_000u64);
+    let mut chan_secs = channel_json("C2", "two");
+    chan_secs["updated"] = serde_json::json!(1_500_000_000u64);
+    mount_users_and_channels(&server, vec![chan, chan_secs]).await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(history(vec![("1741705000.000100", "new")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    test_connector(&server.uri()).catch_up(&db).await.unwrap();
+    assert!(db
+        .get_message("test-slack-1741705000.000100")
+        .unwrap()
+        .is_some());
+}

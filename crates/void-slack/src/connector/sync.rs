@@ -138,12 +138,10 @@ impl SlackConnector {
 
         let conversations = self.list_all_conversations().await?;
 
-        let oldest_secs: u64 = default_oldest.parse().unwrap_or(0);
-
-        let active: Vec<_> = conversations
-            .iter()
-            .filter(|c| c.updated.is_none_or(|u| u >= oldest_secs))
-            .collect();
+        // Every conversation is read: Slack's `updated` field tracks changes
+        // to the channel's settings (not new messages), so it cannot tell
+        // which conversations have something to catch up.
+        let active: Vec<_> = conversations.iter().collect();
 
         void_core::status!(
             "[slack:{}] {} — {}/{} conversations active since {}, fetching…",

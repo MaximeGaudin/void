@@ -22,7 +22,25 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// How often we check the wall clock to detect stale connections.
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Pause before reopening the socket after a disconnect.
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+
+/// Work handed from the socket loop to the catch-up worker on disconnect.
+#[derive(Default)]
+struct ReconnectWork {
+    notify: tokio::sync::Notify,
+    /// Re-verify event subscriptions (set after an idle timeout).
+    repair: std::sync::atomic::AtomicBool,
+}
+
 impl SlackConnector {
+    /// Run Socket Mode until cancelled.
+    ///
+    /// After a disconnect the socket is reopened right away; the catch-up of
+    /// what was missed (history, saved items, event-subscription repair)
+    /// runs concurrently in a worker, so real-time delivery is never down
+    /// for the length of a workspace re-poll. Upserts are idempotent, so the
+    /// overlap between the catch-up and the live socket is harmless.
     pub(crate) async fn run_socket_mode(
         &self,
         db: &Database,
@@ -32,6 +50,59 @@ impl SlackConnector {
             return Ok(());
         }
 
+        let stop = cancel.child_token();
+        let work = ReconnectWork::default();
+        let socket = async {
+            let result = self.socket_loop(db, &stop, &work).await;
+            stop.cancel();
+            result
+        };
+        let worker = self.reconnect_worker(db, &stop, &work);
+        let (result, ()) = tokio::join!(socket, worker);
+        result
+    }
+
+    /// Catch-up worker: waits for a disconnect signal, then catches up.
+    /// Signals that arrive while it is busy are coalesced into one more run.
+    async fn reconnect_worker(&self, db: &Database, stop: &CancellationToken, work: &ReconnectWork) {
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = work.notify.notified() => {}
+            }
+            let repair = work.repair.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let job = async {
+                if repair {
+                    self.repair_event_subscriptions().await;
+                }
+                if let Err(e) = self.catch_up(db).await {
+                    warn!(
+                        connection_id = %self.connection_id,
+                        error = %e,
+                        "catch-up after reconnect failed"
+                    );
+                }
+                if let Err(e) = self.sync_saved(db).await {
+                    warn!(
+                        connection_id = %self.connection_id,
+                        error = %e,
+                        "saved sync after reconnect failed"
+                    );
+                }
+            };
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = job => {}
+            }
+        }
+    }
+
+    async fn socket_loop(
+        &self,
+        db: &Database,
+        cancel: &CancellationToken,
+        work: &ReconnectWork,
+    ) -> anyhow::Result<()> {
         let user_cache = self.prefetch_users().await.unwrap_or_default();
 
         loop {
@@ -59,7 +130,6 @@ impl SlackConnector {
                     continue;
                 }
             };
-
             void_core::status!("[slack:{}] Socket Mode connected", self.connection_id);
             let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -158,33 +228,19 @@ impl SlackConnector {
             }
 
             if idle_timeout_triggered {
-                self.repair_event_subscriptions().await;
+                work.repair.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            // Catch up concurrently; reconnect now.
+            work.notify.notify_one();
 
             void_core::status!(
-                "[slack:{}] catching up missed messages before reconnecting",
+                "[slack:{}] reconnecting Socket Mode (catching up missed messages in the background)",
                 self.connection_id
             );
-            if let Err(e) = self.catch_up(db).await {
-                warn!(
-                    connection_id = %self.connection_id,
-                    error = %e,
-                    "catch-up after reconnect failed"
-                );
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
             }
-            if let Err(e) = self.sync_saved(db).await {
-                warn!(
-                    connection_id = %self.connection_id,
-                    error = %e,
-                    "saved sync after reconnect failed"
-                );
-            }
-
-            void_core::status!(
-                "[slack:{}] reconnecting Socket Mode in 2s...",
-                self.connection_id
-            );
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
