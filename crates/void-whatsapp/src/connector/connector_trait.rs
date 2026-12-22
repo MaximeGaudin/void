@@ -88,6 +88,7 @@ impl Connector for WhatsAppConnector {
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         info!(config_id = %self.config_id, "starting WhatsApp sync");
+        self.attach_store(Arc::clone(&db));
 
         let backend = super::open_session_store(&self.session_db_path).await?;
         let db_clone = Arc::clone(&db);

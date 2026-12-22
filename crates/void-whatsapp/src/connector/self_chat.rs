@@ -8,7 +8,7 @@ use wa_rs::send::SendOptions;
 use wa_rs::types::message::MessageSource;
 use wa_rs::Jid;
 use wa_rs_binary::jid::JidExt;
-use wa_rs_proto::whatsapp::ContextInfo;
+use wa_rs_proto::whatsapp::{ContextInfo, Message as WaMessage};
 
 use super::delivery::with_send_timeout;
 use super::media::upload_and_build_media_message;
@@ -114,7 +114,7 @@ pub async fn send_self_chat_message(
     content: MessageContent,
     context_info: Option<ContextInfo>,
     connection_id: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, WaMessage)> {
     let identity = identity.enrich_from_client(client).await;
     let own_pn = identity.phone_jid.as_deref().ok_or_else(|| {
         anyhow::anyhow!("WhatsApp phone JID not available for notes-to-self send")
@@ -152,10 +152,10 @@ pub async fn send_self_chat_message(
     // this, matching the regular DM path in `ops`.
     let msg_id = with_send_timeout(
         connection_id,
-        client.send_message_with_options(own_pn, msg, SendOptions::default()),
+        client.send_message_with_options(own_pn, msg.clone(), SendOptions::default()),
     )
     .await?;
-    Ok(msg_id)
+    Ok((msg_id, msg))
 }
 
 fn jid_same_user(a: &str, b: &str) -> bool {

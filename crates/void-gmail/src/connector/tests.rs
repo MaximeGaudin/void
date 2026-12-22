@@ -2047,3 +2047,23 @@ async fn search_fetches_when_store_row_predates_recipients() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].get_header("Cc").as_deref(), Some("cc@example.com"));
 }
+
+#[tokio::test]
+async fn move_thread_to_inbox_adds_inbox_label_to_thread() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/threads/t1/modify"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "addLabelIds": ["INBOX"],
+            "removeLabelIds": [],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "t1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let api = GmailApiClient::with_base_url("test-token", &server.uri());
+    super::api_methods::move_thread_to_inbox(&api, "t1")
+        .await
+        .unwrap();
+}

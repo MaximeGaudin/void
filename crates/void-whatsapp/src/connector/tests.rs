@@ -1258,3 +1258,147 @@ fn prepare_image_rejects_heic_without_feature() {
         "error should mention the heic feature: {msg}"
     );
 }
+
+// --- Issue #153: messages sent by void are stored ---------------------------
+
+fn own_identity() -> OwnIdentity {
+    OwnIdentity {
+        phone_jid: Some("33600000000@s.whatsapp.net".into()),
+        lid_jid: Some("94004066660357@lid".into()),
+    }
+}
+
+fn existing_dm(db: &void_core::db::Database, chat_jid: &str, name: &str) {
+    db.upsert_conversation(&void_core::models::Conversation {
+        id: format!("wa_test-conn_{chat_jid}"),
+        connection_id: "test-conn".into(),
+        connector: "whatsapp".into(),
+        external_id: chat_jid.into(),
+        name: Some(name.into()),
+        kind: void_core::models::ConversationKind::Dm,
+        last_message_at: Some(1_000),
+        unread_count: 0,
+        is_muted: false,
+        metadata: None,
+    })
+    .unwrap();
+}
+
+#[test]
+fn sent_message_is_stored_in_its_conversation() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    existing_dm(&db, "12345@lid", "Alice");
+    let msg = build_wa_message(&MessageContent::from_text("diagnostic"), None).unwrap();
+
+    let connector = WhatsAppConnector::new("test-conn", "/nonexistent/wa.db");
+    connector.store_sent(&db, &own_identity(), "12345@lid", "3EB0AAAA", &msg);
+
+    let stored = db
+        .get_message("wa_test-conn_3EB0AAAA")
+        .unwrap()
+        .expect("sent message must be stored");
+    assert_eq!(stored.external_id, "3EB0AAAA");
+    assert_eq!(stored.conversation_id, "wa_test-conn_12345@lid");
+    assert_eq!(stored.sender, "94004066660357@lid");
+    assert_eq!(stored.body.as_deref(), Some("diagnostic"));
+    assert!(stored.reply_to_id.is_none());
+    assert!(!stored.is_archived);
+    assert!(stored.timestamp > 1_000);
+
+    // The contact's name is kept, only the activity time moves.
+    let conv = db
+        .get_conversation("wa_test-conn_12345@lid")
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Alice"));
+    assert_eq!(conv.last_message_at, Some(stored.timestamp));
+}
+
+#[test]
+fn sent_quote_reply_keeps_the_quoted_id() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    existing_dm(&db, "12345@lid", "Alice");
+    let ctx = ContextInfo {
+        stanza_id: Some("ORIG123".into()),
+        ..Default::default()
+    };
+    let msg = build_wa_message(&MessageContent::from_text("ok"), Some(ctx)).unwrap();
+
+    sync::store_sent_message(
+        &db,
+        "test-conn",
+        &own_identity(),
+        "12345@lid",
+        "3EB0BBBB",
+        &msg,
+        2_000,
+    )
+    .unwrap();
+
+    let stored = db.get_message("wa_test-conn_3EB0BBBB").unwrap().unwrap();
+    assert_eq!(stored.reply_to_id.as_deref(), Some("ORIG123"));
+    assert_eq!(stored.body.as_deref(), Some("ok"));
+    assert_eq!(stored.timestamp, 2_000);
+}
+
+#[test]
+fn sent_message_to_new_chat_creates_the_conversation() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let msg = build_wa_message(&MessageContent::from_text("hi"), None).unwrap();
+
+    sync::store_sent_message(
+        &db,
+        "test-conn",
+        &own_identity(),
+        "33611111111@s.whatsapp.net",
+        "3EB0CCCC",
+        &msg,
+        3_000,
+    )
+    .unwrap();
+
+    let conv = db
+        .get_conversation("wa_test-conn_33611111111@s.whatsapp.net")
+        .unwrap()
+        .expect("conversation created");
+    assert_eq!(conv.kind, void_core::models::ConversationKind::Dm);
+    assert_eq!(conv.last_message_at, Some(3_000));
+    let rows = db
+        .list_messages("wa_test-conn_33611111111@s.whatsapp.net", 10, None, None)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn sent_notes_to_self_is_filed_under_own_lid() {
+    let identity = own_identity();
+    assert_eq!(
+        SentTo::SelfChat("33600000000").chat_jid(&identity),
+        "94004066660357@lid"
+    );
+    assert_eq!(SentTo::Chat("12345@lid").chat_jid(&identity), "12345@lid");
+    // LID unknown: keep the target rather than dropping the message.
+    assert_eq!(
+        SentTo::SelfChat("33600000000@s.whatsapp.net").chat_jid(&OwnIdentity::default()),
+        "33600000000@s.whatsapp.net"
+    );
+
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let msg = build_wa_message(&MessageContent::from_text("note"), None).unwrap();
+    sync::store_sent_message(
+        &db,
+        "test-conn",
+        &identity,
+        "94004066660357@lid",
+        "3EB0DDDD",
+        &msg,
+        4_000,
+    )
+    .unwrap();
+    let conv = db
+        .get_conversation("wa_test-conn_94004066660357@lid")
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.kind, void_core::models::ConversationKind::SelfChat);
+    assert_eq!(conv.name.as_deref(), Some(SELF_CHAT_DISPLAY_NAME));
+}

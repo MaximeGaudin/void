@@ -11,6 +11,10 @@ use super::GmailConnector;
 
 impl GmailConnector {
     pub(crate) async fn get_client(&self) -> anyhow::Result<GmailApiClient> {
+        #[cfg(test)]
+        if let Some(base_url) = &self.api_base_url {
+            return Ok(GmailApiClient::with_base_url("test-token", base_url));
+        }
         let token_path = self.token_path();
         let mut cache = auth::TokenCache::load(&token_path)?;
 
@@ -666,4 +670,14 @@ pub(crate) async fn get_thread_resolving_message_id(
         }
         other => other.map_err(Into::into),
     }
+}
+
+/// Add the `INBOX` label back to a thread (end of a snooze). Labelling the
+/// thread, not one message, matches what Gmail does when a snooze ends.
+pub(crate) async fn move_thread_to_inbox(
+    api: &GmailApiClient,
+    thread_id: &str,
+) -> anyhow::Result<()> {
+    api.modify_thread(thread_id, &["INBOX"], &[]).await?;
+    Ok(())
 }

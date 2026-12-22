@@ -19,7 +19,7 @@ pub enum WhatsAppCommand {
 pub struct DownloadArgs {
     /// Message ID (void internal ID or external ID)
     pub message_id: String,
-    /// Output file path
+    /// Output file path (`-` or `/dev/stdout` for stdout)
     #[arg(long)]
     pub out: String,
     /// WhatsApp connection to use

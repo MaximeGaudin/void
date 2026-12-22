@@ -185,7 +185,7 @@ pub async fn send(
     let msg_id = if plugin.uses_daemon_rpc && is_daemon_running(store_path) {
         void_whatsapp::rpc::send_message(store_path, &connection.id, &to, content).await?
     } else {
-        let conn = connector_factory::build_connector(connection, store_path)?;
+        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
         conn.send_message(&to, content).await?
     };
     Ok(OutboundResult::immediate(msg_id))
@@ -280,7 +280,7 @@ pub async fn reply(
         )
         .await?
     } else {
-        let conn = connector_factory::build_connector(connection, store_path)?;
+        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
         conn.reply(&reply_id, content, params.in_thread).await?
     };
     Ok(OutboundResult::immediate(sent_id))
@@ -605,6 +605,8 @@ async fn archive_by_ids(
         }
 
         let archived = db.mark_message_archived_with_context(&msg.id)?;
+        // An explicit archive ends any snooze (and its resurfaced flag).
+        db.delete_snooze_for_message(&msg)?;
 
         let remote_synced = match connectors.get(&connector_key) {
             Some(conn) => {
@@ -634,6 +636,196 @@ async fn archive_by_ids(
     }
 
     Ok(json!({ "data": results, "error": null }))
+}
+
+/// Connector for `msg`, built once per connection and cached in `cache`.
+fn connector_for_message(
+    cache: &mut HashMap<String, Option<std::sync::Arc<dyn Connector>>>,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    msg: &void_core::models::Message,
+) -> Option<std::sync::Arc<dyn Connector>> {
+    let key = format!("{}:{}", msg.connector, msg.connection_id);
+    cache
+        .entry(key)
+        .or_insert_with(|| {
+            cfg.find_connection(&msg.connection_id)
+                .or_else(|| cfg.find_connection_by_connector(&msg.connector))
+                .and_then(|connection| {
+                    connector_factory::build_connector(connection, store_path).ok()
+                })
+        })
+        .clone()
+}
+
+fn iso8601(ts: i64) -> Value {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
+        .map(|dt| json!(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
+        .unwrap_or_else(|| json!(ts))
+}
+
+fn warn_if_no_daemon(store_path: &Path) {
+    if !is_daemon_running(store_path) {
+        eprintln!(
+            "warning: the sync daemon is not running. Snoozed messages come back only while \
+             `void sync --daemon` runs."
+        );
+    }
+}
+
+/// Snooze messages until `until_ts`: archive each one with its context group
+/// (removing it from the Gmail inbox, as `archive` does) and record the
+/// wake-up time. The sync daemon brings it back.
+pub async fn snooze(
+    db: &Database,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    message_ids: &[String],
+    until_ts: i64,
+) -> anyhow::Result<Value> {
+    if message_ids.is_empty() {
+        anyhow::bail!("at least one message ID is required");
+    }
+    let now = chrono::Utc::now().timestamp();
+    if until_ts <= now {
+        anyhow::bail!("--until must be in the future");
+    }
+
+    let mut connectors = HashMap::new();
+    let mut results = Vec::new();
+
+    for message_id in message_ids {
+        let msg = match resolve_message(db, message_id) {
+            Ok(m) => m,
+            Err(_) => {
+                results.push(json!({
+                    "message_id": message_id,
+                    "is_snoozed": false,
+                    "error": "message not found",
+                }));
+                continue;
+            }
+        };
+        let Some(conv) = db.get_conversation(&msg.conversation_id)? else {
+            results.push(json!({
+                "message_id": message_id,
+                "is_snoozed": false,
+                "error": "conversation not found",
+            }));
+            continue;
+        };
+
+        // Archive first, then record the snooze: the daemon ends a snooze as
+        // soon as a message of its group is unarchived.
+        let archived = db.mark_message_archived_with_context(&msg.id)?;
+        let remote_synced = match connector_for_message(&mut connectors, cfg, store_path, &msg) {
+            Some(conn) => {
+                sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived).await?
+            }
+            None => false,
+        };
+        let snooze = db.snooze_message(&msg, now, until_ts)?;
+
+        results.push(json!({
+            "message_id": message_id,
+            "is_snoozed": true,
+            "snoozed_until": iso8601(snooze.snoozed_until),
+            "archived_count": archived.len(),
+            "remote_synced": remote_synced,
+        }));
+    }
+
+    if results.iter().any(|r| r["is_snoozed"] == true) {
+        warn_if_no_daemon(store_path);
+    }
+    Ok(json!({ "data": results, "error": null }))
+}
+
+/// Put snoozed messages back in the inbox now and forget their snooze.
+pub async fn unsnooze(
+    db: &Database,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    message_ids: &[String],
+) -> anyhow::Result<Value> {
+    if message_ids.is_empty() {
+        anyhow::bail!("at least one message ID is required");
+    }
+
+    let mut connectors = HashMap::new();
+    let mut results = Vec::new();
+
+    for message_id in message_ids {
+        let msg = match resolve_message(db, message_id) {
+            Ok(m) => m,
+            Err(_) => {
+                results.push(json!({
+                    "message_id": message_id,
+                    "is_snoozed": false,
+                    "error": "message not found",
+                }));
+                continue;
+            }
+        };
+        let Some(snooze) = db.snooze_for_message(&msg)?.filter(|s| s.is_active()) else {
+            results.push(json!({
+                "message_id": message_id,
+                "is_snoozed": false,
+                "error": "message is not snoozed",
+            }));
+            continue;
+        };
+
+        let remote_synced = match (
+            connector_for_message(&mut connectors, cfg, store_path, &msg),
+            db.get_conversation(&snooze.conversation_id)?,
+        ) {
+            (Some(conn), Some(conv)) => {
+                match conn.unarchive(&msg.external_id, &conv.external_id).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(message_id = %msg.id, error = %e, "remote unarchive failed");
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        let unarchived = db.cancel_snooze(&snooze)?;
+
+        results.push(json!({
+            "message_id": message_id,
+            "is_snoozed": false,
+            "unarchived_count": unarchived,
+            "remote_synced": remote_synced,
+        }));
+    }
+
+    Ok(json!({ "data": results, "error": null }))
+}
+
+/// Active snoozes, soonest wake-up first: each entry is the snoozed message
+/// (as in `void inbox`) plus `snoozed_at` and `snoozed_until`.
+pub fn list_snoozes(db: &Database) -> anyhow::Result<Value> {
+    let mut data = Vec::new();
+    for snooze in db.list_active_snoozes()? {
+        let mut entry = match db.get_message(&snooze.message_id)? {
+            Some(msg) => serde_json::to_value(&msg)?,
+            None => json!({
+                "id": snooze.message_id,
+                "conversation_id": snooze.conversation_id,
+                "connection_id": snooze.connection_id,
+                "connector": snooze.connector,
+                "context_id": snooze.context_id,
+            }),
+        };
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("snoozed_at".into(), iso8601(snooze.snoozed_at));
+            obj.insert("snoozed_until".into(), iso8601(snooze.snoozed_until));
+        }
+        data.push(entry);
+    }
+    Ok(json!({ "data": data, "error": null }))
 }
 
 /// Push an archive to the remote service for every row that was just archived,
@@ -1059,5 +1251,87 @@ mod tests {
             ))
             .unwrap_err();
         assert!(err.to_string().contains("message ID is required"));
+    }
+
+    fn seed_thread(db: &Database) {
+        seed_conversation(db, "c1", "C1");
+        for (id, ts) in [("m1", 1_000), ("m2", 1_100)] {
+            let mut msg = stub_message(id, "c1", id);
+            msg.timestamp = ts;
+            msg.context_id = Some("t1".into());
+            db.upsert_message(&msg).unwrap();
+        }
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Runtime::new().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn snooze_archives_group_and_lists_it() {
+        let db = test_db();
+        seed_thread(&db);
+        let cfg = VoidConfig::default();
+        let until = chrono::Utc::now().timestamp() + 3_600;
+        let store = std::env::temp_dir();
+
+        let value = run(snooze(&db, &cfg, &store, &["m2".to_string()], until)).unwrap();
+        let row = &value["data"][0];
+        assert_eq!(row["is_snoozed"], true);
+        assert_eq!(row["archived_count"], 2);
+        assert!(db.get_message("m1").unwrap().unwrap().is_archived);
+
+        let listed = list_snoozes(&db).unwrap();
+        let entries = listed["data"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "m2");
+        assert_eq!(entries[0]["snoozed_until"], row["snoozed_until"]);
+    }
+
+    #[test]
+    fn snooze_rejects_past_time_and_reports_unknown_ids() {
+        let db = test_db();
+        seed_thread(&db);
+        let cfg = VoidConfig::default();
+        let store = std::env::temp_dir();
+        assert!(run(snooze(&db, &cfg, &store, &["m1".to_string()], 1)).is_err());
+
+        let until = chrono::Utc::now().timestamp() + 60;
+        let value = run(snooze(&db, &cfg, &store, &["nope".to_string()], until)).unwrap();
+        assert_eq!(value["data"][0]["error"], "message not found");
+    }
+
+    #[test]
+    fn unsnooze_brings_group_back_and_errors_when_not_snoozed() {
+        let db = test_db();
+        seed_thread(&db);
+        let cfg = VoidConfig::default();
+        let store = std::env::temp_dir();
+        let until = chrono::Utc::now().timestamp() + 3_600;
+        run(snooze(&db, &cfg, &store, &["m2".to_string()], until)).unwrap();
+
+        let value = run(unsnooze(&db, &cfg, &store, &["m1".to_string()])).unwrap();
+        assert_eq!(value["data"][0]["unarchived_count"], 2);
+        assert!(!db.get_message("m2").unwrap().unwrap().is_archived);
+        assert!(list_snoozes(&db).unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let value = run(unsnooze(&db, &cfg, &store, &["m1".to_string()])).unwrap();
+        assert_eq!(value["data"][0]["error"], "message is not snoozed");
+    }
+
+    #[test]
+    fn archive_clears_snooze() {
+        let db = test_db();
+        seed_thread(&db);
+        let cfg = VoidConfig::default();
+        let store = std::env::temp_dir();
+        let until = chrono::Utc::now().timestamp() + 3_600;
+        run(snooze(&db, &cfg, &store, &["m2".to_string()], until)).unwrap();
+
+        run(archive_by_ids(&db, &cfg, &store, &["m2".to_string()])).unwrap();
+        assert!(db.list_active_snoozes().unwrap().is_empty());
     }
 }

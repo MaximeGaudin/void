@@ -78,6 +78,17 @@ pub trait Connector: Send + Sync {
         Ok(())
     }
 
+    /// Put an archived conversation back in the inbox on the remote service
+    /// (e.g., add the Gmail `INBOX` label back). Used when a snooze ends.
+    /// Connectors whose archive is local-only keep the default no-op.
+    async fn unarchive(
+        &self,
+        _external_id: &str,
+        _conversation_external_id: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Archive several messages of the same conversation.
     ///
     /// Default implementation archives them one by one and reports an error if

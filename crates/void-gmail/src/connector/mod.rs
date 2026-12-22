@@ -25,6 +25,10 @@ pub struct GmailConnector {
     store_path: std::path::PathBuf,
     poll_interval_secs: u64,
     my_email: std::sync::Mutex<Option<String>>,
+    /// Test-only: point API calls at a mock server instead of Google,
+    /// skipping the token cache.
+    #[cfg(test)]
+    api_base_url: Option<String>,
 }
 
 impl GmailConnector {
@@ -40,7 +44,15 @@ impl GmailConnector {
             store_path: store_path.to_path_buf(),
             poll_interval_secs,
             my_email: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            api_base_url: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_api_base_url(mut self, base_url: &str) -> Self {
+        self.api_base_url = Some(base_url.to_string());
+        self
     }
 
     fn token_path(&self) -> std::path::PathBuf {
