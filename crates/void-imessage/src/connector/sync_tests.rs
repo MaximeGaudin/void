@@ -161,3 +161,61 @@ async fn catch_up_crosses_the_batch_boundary() {
     assert!(stored(&db, last));
     assert_eq!(load_cursor(&db, CONN).unwrap(), Some(last));
 }
+
+/// A row that fails to store must not be skipped: the cursor stops before it
+/// and the next pass stores it (IMSG-05).
+#[tokio::test]
+async fn failed_row_stops_the_cursor_and_is_retried() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=4 {
+        f.add_message(rowid, now - 60, "m");
+    }
+    let db = Database::open_in_memory().unwrap();
+    save_cursor(&db, CONN, 0).unwrap();
+
+    let failing = |db: &Database, id: &str, row: &store::ImessageRow| {
+        if row.rowid == 3 {
+            anyhow::bail!("database is locked");
+        }
+        ingest_row(db, id, row)
+    };
+    assert!(poll_batch_with(&db, CONN, &f.path, 15, now, failing).is_err());
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(2));
+    assert!(stored(&db, 2));
+    assert!(!stored(&db, 3));
+
+    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 2);
+    assert!(stored(&db, 3));
+    assert!(stored(&db, 4));
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(4));
+}
+
+/// A fresh row whose chat join is not written yet waits for the next pass
+/// instead of being filed under its handle.
+#[tokio::test]
+async fn fresh_row_without_chat_join_is_retried_not_misfiled() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, service, date)
+             VALUES (1, 'g1', 'just now', ?1, 'iMessage', ?2)",
+            rusqlite::params![f.handle, apple_ns(now)],
+        )
+        .unwrap();
+    let db = Database::open_in_memory().unwrap();
+    save_cursor(&db, CONN, 0).unwrap();
+
+    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 0);
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(0));
+
+    // Messages writes the join; the next pass files it under the chat.
+    join_chat(&f.conn, f.chat, 1);
+    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 1);
+    let msg = db
+        .find_message_by_external_id(CONN, &format!("imessage_{CONN}_g1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.conversation_id, format!("im_{CONN}_iMessage;-;+15551234567"));
+}

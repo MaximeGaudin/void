@@ -106,13 +106,31 @@ async fn poll_once(
     Ok(total)
 }
 
-/// Read and store one batch past the cursor. Returns the number of rows read.
+/// A row with no chat yet is not stored while it is younger than this: the
+/// `chat_message_join` row may not be written yet, and filing the message
+/// under its bare handle would put it in a second conversation (or drop my
+/// own message in a group, which has no handle).
+const CHAT_JOIN_GRACE_SECS: i64 = 10;
+
+/// Read and store one batch past the cursor. Returns the number of rows
+/// stored (the cursor only moves past stored rows).
 fn poll_batch(
     db: &Database,
     connection_id: &str,
     db_path: &std::path::Path,
     backfill_days: u64,
     now_unix: i64,
+) -> anyhow::Result<usize> {
+    poll_batch_with(db, connection_id, db_path, backfill_days, now_unix, ingest_row)
+}
+
+fn poll_batch_with(
+    db: &Database,
+    connection_id: &str,
+    db_path: &std::path::Path,
+    backfill_days: u64,
+    now_unix: i64,
+    ingest: impl Fn(&Database, &str, &ImessageRow) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
     let conn = store::open_read_only(db_path)?;
     let cursor = match load_cursor(db, connection_id)? {
@@ -132,22 +150,36 @@ fn poll_batch(
     };
 
     let rows = store::fetch_since(&conn, cursor, BATCH_SIZE)?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let highest = rows.iter().map(|r| r.rowid).max().unwrap_or(cursor);
+    // The cursor only moves past rows that were stored: a row that fails (a
+    // locked void.db, a full disk) stops the batch and is read again on the
+    // next pass instead of being skipped for good.
+    let mut stored = 0;
+    let mut last_done = cursor;
+    let mut failure = None;
     for row in &rows {
-        if let Err(e) = ingest_row(db, connection_id, row) {
-            error!(rowid = row.rowid, error = %e, "could not ingest iMessage row");
+        if row.chat_guid.is_none() && now_unix - row.date_unix < CHAT_JOIN_GRACE_SECS {
+            break;
         }
+        if let Err(e) = ingest(db, connection_id, row) {
+            error!(rowid = row.rowid, error = %e, "could not ingest iMessage row, will retry");
+            failure = Some(e);
+            break;
+        }
+        last_done = row.rowid;
+        stored += 1;
     }
-    save_cursor(db, connection_id, highest)?;
-    info!(
-        connection_id,
-        cursor = highest,
-        "ingested a batch of iMessage rows"
-    );
-    Ok(rows.len())
+    if last_done != cursor {
+        save_cursor(db, connection_id, last_done)?;
+        info!(
+            connection_id,
+            cursor = last_done,
+            "ingested a batch of iMessage rows"
+        );
+    }
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(stored),
+    }
 }
 
 /// Store one row as a Void message, creating its conversation if needed.
