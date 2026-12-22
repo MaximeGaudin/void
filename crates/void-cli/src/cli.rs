@@ -3,7 +3,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::commands;
 use crate::context;
 
-/// Void: one CLI and inbox for your messages (the full connector list is
+/// Void: unified communication CLI (the full connector list is
 /// added at runtime by `output::patch_connector_arg_help`).
 #[derive(Debug, Parser)]
 #[command(name = "void", version, about)]

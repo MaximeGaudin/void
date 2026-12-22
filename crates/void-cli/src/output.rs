@@ -102,7 +102,7 @@ pub fn patch_connector_arg_help(cmd: &mut clap::Command) {
         .collect();
     labels.sort_unstable();
     *cmd = cmd.clone().about(format!(
-        "Void: one CLI and inbox for your messages ({})",
+        "Void: unified communication CLI for {}",
         labels.join(", ")
     ));
     patch_connector_arg_help_recursive(cmd, &ids);
