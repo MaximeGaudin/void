@@ -100,9 +100,11 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
 
         if plugin.is_some_and(|p| p.uses_daemon_rpc) {
             let wa = connector_factory::build_whatsapp_connector(connection, &store_path);
-            wa_rpc.register(&connection.id, Arc::clone(&wa)).await;
             match wa.health_check().await {
+                // Only a connection the daemon syncs is served over RPC; a
+                // skipped one stays usable directly by `void send`.
                 Ok(status) if status.ok => {
+                    wa_rpc.register(&connection.id, Arc::clone(&wa)).await;
                     connectors.push(wa as Arc<dyn void_core::connector::Connector>)
                 }
                 Ok(status) => {
