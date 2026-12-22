@@ -13,6 +13,7 @@ mod mute;
 mod permissions;
 mod prune;
 mod rate_limit;
+mod read_paths;
 mod rename;
 mod saved;
 mod search;
