@@ -675,3 +675,26 @@ async fn calendar_initial_sync_failure_is_not_fatal() {
         Some("tok")
     );
 }
+
+// CAL-09: `refresh` pulls the latest changes into the store on demand.
+#[tokio::test]
+async fn refresh_pulls_changes_before_a_read() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("syncToken", "tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [timed_event("ev9", "Just booked", "2026-12-24")],
+            "nextSyncToken": "tok2"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap();
+    let far = (chrono::Utc::now() + chrono::Duration::days(85)).timestamp();
+    db.set_sync_state("cal", "window_end:primary", &far.to_string())
+        .unwrap();
+    conn(&server, &["primary"]).refresh(&db).await.unwrap();
+    assert_eq!(stored_titles(&db), ["Just booked"]);
+}

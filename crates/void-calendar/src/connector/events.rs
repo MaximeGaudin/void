@@ -147,6 +147,16 @@ impl CalendarConnector {
         Ok(cal_event)
     }
 
+    /// Bring the local `events` table up to date before a read: one
+    /// `events.list?syncToken=` per configured calendar (bootstrapping any
+    /// calendar that has none). `void calendar` reads only the store, so a
+    /// caller that wants fresh data without waiting for the next background
+    /// poll calls this first. Errors leave the store as it was; the caller
+    /// can still read the (possibly stale) local data.
+    pub async fn refresh(&self, db: &Database) -> anyhow::Result<()> {
+        self.incremental_sync(db).await
+    }
+
     pub async fn search_events(
         &self,
         query: &str,
