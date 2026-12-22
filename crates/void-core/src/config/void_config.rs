@@ -214,45 +214,34 @@ pub struct SyncConfig {
     values: BTreeMap<String, toml::Value>,
 }
 
+/// Default `[sync]` values, written into a new `config.toml` and used when
+/// a key is absent.
+pub const SYNC_DEFAULTS: &[(&str, u64)] = &[
+    ("gmail_poll_interval_secs", 30),
+    ("calendar_poll_interval_secs", 60),
+    ("hackernews_poll_interval_secs", 3600),
+    ("googlenews_poll_interval_secs", 3600),
+    ("reddit_poll_interval_secs", 3600),
+    ("linkedin_poll_interval_secs", 30 * 60),
+    ("linkedin_backfill_days", 15),
+    ("github_poll_interval_secs", 120),
+    ("retention_days", 15),
+];
+
+fn sync_default(key: &str) -> u64 {
+    SYNC_DEFAULTS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| *v)
+        .unwrap_or_default()
+}
+
 impl Default for SyncConfig {
     fn default() -> Self {
-        let mut values = BTreeMap::new();
-        values.insert(
-            "gmail_poll_interval_secs".into(),
-            toml::Value::Integer(default_gmail_poll() as i64),
-        );
-        values.insert(
-            "calendar_poll_interval_secs".into(),
-            toml::Value::Integer(default_calendar_poll() as i64),
-        );
-        values.insert(
-            "hackernews_poll_interval_secs".into(),
-            toml::Value::Integer(default_hackernews_poll() as i64),
-        );
-        values.insert(
-            "googlenews_poll_interval_secs".into(),
-            toml::Value::Integer(default_googlenews_poll() as i64),
-        );
-        values.insert(
-            "linkedin_poll_interval_secs".into(),
-            toml::Value::Integer(default_linkedin_poll() as i64),
-        );
-        values.insert(
-            "linkedin_backfill_days".into(),
-            toml::Value::Integer(default_linkedin_backfill_days() as i64),
-        );
-        values.insert(
-            "retention_days".into(),
-            toml::Value::Integer(default_retention_days() as i64),
-        );
-        values.insert(
-            "github_poll_interval_secs".into(),
-            toml::Value::Integer(default_github_poll() as i64),
-        );
-        values.insert(
-            "reddit_poll_interval_secs".into(),
-            toml::Value::Integer(default_reddit_poll() as i64),
-        );
+        let values = SYNC_DEFAULTS
+            .iter()
+            .map(|(key, value)| (key.to_string(), toml::Value::Integer(*value as i64)))
+            .collect();
         Self { values }
     }
 }
@@ -284,92 +273,29 @@ impl SyncConfig {
         secs.max(min)
     }
 
+    /// Days of LinkedIn history fetched on the first sync (default 15).
     pub fn linkedin_backfill_days(&self) -> u64 {
-        self.values
-            .get("linkedin_backfill_days")
-            .and_then(|v| v.as_integer())
-            .and_then(|i| u64::try_from(i).ok())
-            .unwrap_or(default_linkedin_backfill_days())
+        self.u64_or_default("linkedin_backfill_days")
     }
 
     /// Delete stored messages older than this many days. `0` keeps everything.
     ///
     /// Missing key uses the default (15). Saved messages (`is_saved`) are kept.
     pub fn retention_days(&self) -> u64 {
+        self.u64_or_default("retention_days")
+    }
+
+    fn u64_or_default(&self, key: &str) -> u64 {
         self.values
-            .get("retention_days")
+            .get(key)
             .and_then(|v| v.as_integer())
             .and_then(|i| u64::try_from(i).ok())
-            .unwrap_or(default_retention_days())
-    }
-
-    pub fn gmail_poll_interval_secs(&self) -> u64 {
-        self.poll_interval_secs("gmail", default_gmail_poll())
-    }
-
-    pub fn calendar_poll_interval_secs(&self) -> u64 {
-        self.poll_interval_secs("calendar", default_calendar_poll())
-    }
-
-    pub fn hackernews_poll_interval_secs(&self) -> u64 {
-        self.poll_interval_secs("hackernews", default_hackernews_poll())
-    }
-
-    pub fn googlenews_poll_interval_secs(&self) -> u64 {
-        self.poll_interval_secs("googlenews", default_googlenews_poll())
-    }
-
-    pub fn linkedin_poll_interval_secs(&self) -> u64 {
-        self.poll_interval_secs("linkedin", default_linkedin_poll())
-    }
-
-    pub fn github_poll_interval_secs(&self) -> u64 {
-        self.poll_interval_secs("github", default_github_poll())
-    }
-
-    pub fn reddit_poll_interval_secs(&self) -> u64 {
-        self.poll_interval_secs("reddit", default_reddit_poll())
+            .unwrap_or_else(|| sync_default(key))
     }
 
     pub fn iter_values(&self) -> impl Iterator<Item = (&String, &toml::Value)> {
         self.values.iter()
     }
-}
-
-fn default_gmail_poll() -> u64 {
-    30
-}
-
-fn default_calendar_poll() -> u64 {
-    60
-}
-
-fn default_hackernews_poll() -> u64 {
-    3600
-}
-
-fn default_googlenews_poll() -> u64 {
-    3600
-}
-
-fn default_linkedin_poll() -> u64 {
-    30 * 60
-}
-
-fn default_linkedin_backfill_days() -> u64 {
-    15
-}
-
-fn default_retention_days() -> u64 {
-    15
-}
-
-fn default_github_poll() -> u64 {
-    120
-}
-
-fn default_reddit_poll() -> u64 {
-    3600
 }
 
 impl VoidConfig {

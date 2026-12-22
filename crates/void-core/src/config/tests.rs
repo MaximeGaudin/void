@@ -67,8 +67,8 @@ calendar_ids = ["primary", "holidays"]
 "#;
     let config: VoidConfig = toml::from_str(toml).unwrap();
     assert_eq!(config.connections.len(), 4);
-    assert_eq!(config.sync.gmail_poll_interval_secs(), 15);
-    assert_eq!(config.sync.calendar_poll_interval_secs(), 120);
+    assert_eq!(config.sync.poll_interval_secs("gmail", 30), 15);
+    assert_eq!(config.sync.poll_interval_secs("calendar", 60), 120);
     assert_eq!(
         config.connections[0].connector_type,
         ConnectorType::from_static("whatsapp")
@@ -91,9 +91,9 @@ calendar_ids = ["primary", "holidays"]
 fn parse_empty_config() {
     let config: VoidConfig = toml::from_str("").unwrap();
     assert!(config.connections.is_empty());
-    assert_eq!(config.sync.gmail_poll_interval_secs(), 30);
-    assert_eq!(config.sync.calendar_poll_interval_secs(), 60);
-    assert_eq!(config.sync.hackernews_poll_interval_secs(), 3600);
+    assert_eq!(config.sync.poll_interval_secs("gmail", 30), 30);
+    assert_eq!(config.sync.poll_interval_secs("calendar", 60), 60);
+    assert_eq!(config.sync.poll_interval_secs("hackernews", 3600), 3600);
     assert_eq!(config.sync.retention_days(), 15);
 }
 
@@ -104,9 +104,23 @@ fn parse_defaults() {
     assert!(!config.store.path.is_empty());
     #[cfg(not(windows))]
     assert!(config.store.path.contains(".local/share/void"));
-    assert_eq!(config.sync.gmail_poll_interval_secs(), 30);
-    assert_eq!(config.sync.hackernews_poll_interval_secs(), 3600);
+    assert_eq!(config.sync.poll_interval_secs("gmail", 30), 30);
+    assert_eq!(config.sync.poll_interval_secs("hackernews", 3600), 3600);
     assert_eq!(config.sync.retention_days(), 15);
+}
+
+#[test]
+fn default_config_lists_every_sync_default() {
+    let cfg = VoidConfig::parse(&default_config()).unwrap();
+    for (key, value) in super::void_config::SYNC_DEFAULTS {
+        let got = cfg
+            .sync
+            .iter_values()
+            .find(|(k, _)| k.as_str() == *key)
+            .and_then(|(_, v)| v.as_integer());
+        assert_eq!(got, Some(*value as i64), "{key}");
+    }
+    assert_eq!(cfg.sync.retention_days(), 15);
 }
 
 #[test]
@@ -121,14 +135,14 @@ hackernews_poll_interval_secs = 3600
 "#,
     )
     .unwrap();
-    assert_eq!(cfg.sync.gmail_poll_interval_secs(), 10);
-    assert_eq!(cfg.sync.github_poll_interval_secs(), 10);
+    assert_eq!(cfg.sync.poll_interval_secs("gmail", 30), 10);
+    assert_eq!(cfg.sync.poll_interval_secs("github", 120), 10);
     assert_eq!(
-        cfg.sync.reddit_poll_interval_secs(),
+        cfg.sync.poll_interval_secs("reddit", 3600),
         3600,
         "invalid -> default"
     );
-    assert_eq!(cfg.sync.hackernews_poll_interval_secs(), 3600);
+    assert_eq!(cfg.sync.poll_interval_secs("hackernews", 3600), 3600);
     assert_eq!(cfg.sync.poll_interval_secs("circleback", 0), 10);
 }
 
@@ -461,7 +475,7 @@ min_score = 50
 #[test]
 fn sync_config_linkedin_defaults() {
     let sync = SyncConfig::default();
-    assert_eq!(sync.linkedin_poll_interval_secs(), 30 * 60);
+    assert_eq!(sync.poll_interval_secs("linkedin", 1800), 30 * 60);
     assert_eq!(sync.linkedin_backfill_days(), 15);
 }
 
@@ -509,7 +523,7 @@ type = "hackernews"
 #[test]
 fn sync_config_reddit_default() {
     let sync = SyncConfig::default();
-    assert_eq!(sync.reddit_poll_interval_secs(), 3600);
+    assert_eq!(sync.poll_interval_secs("reddit", 3600), 3600);
 }
 
 #[test]
@@ -934,8 +948,6 @@ fn save_keeps_comments_unknown_sections_and_unchanged_defaults() {
         after.replace("ignore_conversations = [\"C123\"]\n", ""),
         original
     );
-    // `[sync]` defaults the file never had are not pinned into it.
-    assert!(!after.contains("retention_days"));
 }
 
 #[test]

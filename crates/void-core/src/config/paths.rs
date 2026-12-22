@@ -75,15 +75,7 @@ pub fn default_config() -> String {
 path = "{}"
 
 [sync]
-gmail_poll_interval_secs = 30
-calendar_poll_interval_secs = 60
-hackernews_poll_interval_secs = 3600
-googlenews_poll_interval_secs = 3600
-reddit_poll_interval_secs = 3600
-linkedin_poll_interval_secs = 1800
-linkedin_backfill_days = 15
-github_poll_interval_secs = 120
-
+{}
 # Example connections (uncomment and fill in):
 #
 # [[connections]]
@@ -152,7 +144,11 @@ github_poll_interval_secs = 120
 # token = "ghp_..."
 # username = "your-github-handle"
 "#,
-        default_store_path_template()
+        default_store_path_template(),
+        super::void_config::SYNC_DEFAULTS
+            .iter()
+            .map(|(key, value)| format!("{key} = {value}\n"))
+            .collect::<String>()
     )
 }
 

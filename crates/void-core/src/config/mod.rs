@@ -22,5 +22,5 @@ pub use paths::{
 pub use secure_fs::{restrict_file, write_secure};
 pub use void_config::{
     HooksConfig, LoadedSnapshot, McpConfig, RemoteCacheConfig, RemoteSshConfig, RemoteStoreConfig,
-    StoreConfig, StoreMode, SyncConfig, VoidConfig,
+    StoreConfig, StoreMode, SyncConfig, VoidConfig, SYNC_DEFAULTS,
 };
