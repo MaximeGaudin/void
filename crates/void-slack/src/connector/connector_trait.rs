@@ -113,6 +113,19 @@ impl Connector for SlackConnector {
             }
         };
 
+        if let Some(err) = self.config_token_error() {
+            return Ok(HealthStatus {
+                connection_id: self.connection_id.clone(),
+                connector_type: ConnectorType::from_static(CONNECTOR_ID),
+                ok: false,
+                message: format!(
+                    "Auth OK, but Slack rejected config_refresh_token ({err}); run void setup again to restore auto-repair"
+                ),
+                last_sync: None,
+                message_count: None,
+            });
+        }
+
         if self.app_id.is_some() && !self.has_config_refresh_token() {
             return Ok(HealthStatus {
                 connection_id: self.connection_id.clone(),

@@ -130,11 +130,19 @@ async fn ensure_event_subscriptions_rotates_token_in_place() {
         .await;
 
     let mut token = Some("xoxe-old-refresh".to_string());
-    ensure_event_subscriptions_with_url(&mut token, "A0123456", "work-slack", &mock_server.uri())
-        .await
-        .unwrap();
+    let mut saved = Vec::new();
+    ensure_event_subscriptions_with_url(
+        &mut token,
+        "A0123456",
+        "work-slack",
+        &mock_server.uri(),
+        &mut |t: &str| saved.push(t.to_string()),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(token.as_deref(), Some("xoxe-new-refresh-token"));
+    assert_eq!(saved, vec!["xoxe-new-refresh-token".to_string()]);
 }
 
 #[tokio::test]

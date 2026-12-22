@@ -1,6 +1,7 @@
 //! Slack connector: struct, Connector trait impl, action methods.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use anyhow::Context;
@@ -33,6 +34,15 @@ pub struct SlackConnector {
     pub(crate) config_refresh_token: Mutex<Option<String>>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) store_path: PathBuf,
+    /// Base URL of the App Manifest / tooling API (overridden in tests).
+    pub(crate) manifest_base_url: String,
+    /// A rotated config refresh token that could not be written to
+    /// `config.toml` yet: memory holds the only valid copy, so it must not be
+    /// replaced by the (consumed) token on disk.
+    pub(crate) config_token_unsaved: AtomicBool,
+    /// Last error that makes event-subscription auto-repair impossible
+    /// (rejected refresh token), reported by `health_check`.
+    pub(crate) config_token_error: Mutex<Option<String>>,
 }
 
 fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
@@ -78,6 +88,9 @@ impl SlackConnector {
             config_refresh_token: Mutex::new(config_refresh_token.map(|token| token.to_string())),
             config_path: config_path.map(Path::to_path_buf),
             store_path: store_path.to_path_buf(),
+            manifest_base_url: crate::manifest::SLACK_API_BASE.to_string(),
+            config_token_unsaved: AtomicBool::new(false),
+            config_token_error: Mutex::new(None),
         })
     }
 
@@ -94,10 +107,16 @@ impl SlackConnector {
         };
 
         self.reload_config_refresh_token_from_disk();
-        let result = self.try_event_subscription_check(app_id).await;
+        let mut result = self.try_event_subscription_check(app_id).await;
         if result.is_err() && is_invalid_refresh_token_err(&result) {
             self.reload_config_refresh_token_from_disk();
-            return self.try_event_subscription_check(app_id).await;
+            result = self.try_event_subscription_check(app_id).await;
+        }
+        if let Ok(mut err) = self.config_token_error.lock() {
+            *err = match &result {
+                Err(e) if is_invalid_refresh_token_err(&result) => Some(e.to_string()),
+                _ => None,
+            };
         }
         result
     }
@@ -112,30 +131,65 @@ impl SlackConnector {
             return Ok(());
         }
 
-        let used = token.clone();
-        let result =
-            crate::manifest::ensure_event_subscriptions(&mut token, app_id, &self.connection_id)
-                .await;
+        let mut rotated = false;
+        let result = crate::manifest::ensure_event_subscriptions_with_url(
+            &mut token,
+            app_id,
+            &self.connection_id,
+            &self.manifest_base_url,
+            &mut |new_token: &str| {
+                rotated = true;
+                self.store_rotated_config_token(new_token);
+            },
+        )
+        .await;
 
-        match &result {
-            Ok(()) if token.as_deref() != used.as_deref() => {
-                if let Some(new_token) = token {
-                    *self.config_refresh_token.lock().map_err(|_| {
-                        anyhow::anyhow!("Slack config refresh token lock poisoned")
-                    })? = Some(new_token.clone());
-                    self.persist_config_refresh_token(&new_token);
-                }
-            }
-            Err(_) => {
-                self.reload_config_refresh_token_from_disk();
-            }
-            _ => {}
+        // Slack consumed the old token only if rotation succeeded. When it did
+        // not, another process may have rotated it: pick up its copy.
+        if result.is_err() && !rotated {
+            self.reload_config_refresh_token_from_disk();
         }
 
         result
     }
 
+    /// Keep a freshly rotated refresh token in memory and write it to
+    /// `config.toml` right away. The old token is already invalid, so a lost
+    /// write would break auto-repair until `void setup` is run again.
+    fn store_rotated_config_token(&self, token: &str) {
+        if let Ok(mut guard) = self.config_refresh_token.lock() {
+            *guard = Some(token.to_string());
+        }
+        match self.persist_config_refresh_token(token) {
+            Ok(()) => self.config_token_unsaved.store(false, Ordering::SeqCst),
+            Err(e) => {
+                self.config_token_unsaved.store(true, Ordering::SeqCst);
+                tracing::warn!(
+                    connection_id = %self.connection_id,
+                    error = %e,
+                    "could not save rotated Slack config token"
+                );
+                void_core::status!(
+                    "[slack:{}] Warning: could not save the rotated config token to config.toml: {e}. \
+                     Keeping it in memory; event-subscription auto-repair stops after a restart until it is saved.",
+                    self.connection_id
+                );
+            }
+        }
+    }
+
     fn reload_config_refresh_token_from_disk(&self) {
+        if self.config_token_unsaved.load(Ordering::SeqCst) {
+            // Memory holds the only valid token: retry the write instead of
+            // replacing it with the consumed one from disk.
+            let pending = self.config_refresh_token.lock().ok().and_then(|t| t.clone());
+            if let Some(token) = pending {
+                if self.persist_config_refresh_token(&token).is_ok() {
+                    self.config_token_unsaved.store(false, Ordering::SeqCst);
+                }
+            }
+            return;
+        }
         let path = self.config_path.clone().unwrap_or_else(default_config_path);
         let Some(token) = Self::read_config_refresh_token(&path, &self.connection_id) else {
             return;
@@ -155,13 +209,26 @@ impl SlackConnector {
         Some(token)
     }
 
-    fn persist_config_refresh_token(&self, token: &str) {
+    fn persist_config_refresh_token(&self, token: &str) -> anyhow::Result<()> {
         let path = self.config_path.clone().unwrap_or_else(default_config_path);
-        if let Ok(mut cfg) = VoidConfig::load(&path) {
-            if cfg.set_slack_config_refresh_token(&self.connection_id, Some(token.to_string())) {
-                let _ = cfg.save(&path);
-            }
+        let mut cfg = VoidConfig::load(&path)
+            .with_context(|| format!("failed to load {}", path.display()))?;
+        if !cfg.set_slack_config_refresh_token(&self.connection_id, Some(token.to_string())) {
+            anyhow::bail!(
+                "connection '{}' not found in {}",
+                self.connection_id,
+                path.display()
+            );
         }
+        cfg.save(&path)
+            .with_context(|| format!("failed to save {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Why event-subscription auto-repair cannot run, if Slack rejected the
+    /// stored config refresh token on the last attempt.
+    pub(crate) fn config_token_error(&self) -> Option<String> {
+        self.config_token_error.lock().ok().and_then(|e| e.clone())
     }
 
     pub(crate) fn has_config_refresh_token(&self) -> bool {

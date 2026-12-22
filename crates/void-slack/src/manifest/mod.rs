@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use tracing::{debug, info};
 
-const SLACK_API_BASE: &str = "https://slack.com/api";
+pub(crate) const SLACK_API_BASE: &str = "https://slack.com/api";
 
 const EXPECTED_USER_EVENTS: &[&str] = &[
     "message.channels",
@@ -184,16 +184,26 @@ pub(crate) fn patch_event_subscriptions(manifest: &mut serde_json::Value) {
 /// This is designed to be **non-fatal**: callers should log errors and
 /// continue with sync even if this fails.
 ///
-/// On success, `config_refresh_token` is updated when Slack rotates the token.
+/// `config_refresh_token` is updated as soon as Slack rotates the token, and
+/// `on_rotated` is called with the new refresh token **before** any other
+/// call: rotation invalidates the old token, so the new one must be saved
+/// even if the manifest export or update fails afterwards.
 /// On `invalid_refresh_token`, callers should reload from config and retry —
 /// the token is not cleared here because another process may have rotated it.
 pub async fn ensure_event_subscriptions(
     config_refresh_token: &mut Option<String>,
     app_id: &str,
     connection_id: &str,
+    on_rotated: &mut (dyn FnMut(&str) + Send),
 ) -> anyhow::Result<()> {
-    ensure_event_subscriptions_with_url(config_refresh_token, app_id, connection_id, SLACK_API_BASE)
-        .await
+    ensure_event_subscriptions_with_url(
+        config_refresh_token,
+        app_id,
+        connection_id,
+        SLACK_API_BASE,
+        on_rotated,
+    )
+    .await
 }
 
 pub(crate) async fn ensure_event_subscriptions_with_url(
@@ -201,6 +211,7 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
     app_id: &str,
     connection_id: &str,
     base_url: &str,
+    on_rotated: &mut (dyn FnMut(&str) + Send),
 ) -> anyhow::Result<()> {
     let Some(refresh_token) = config_refresh_token.clone() else {
         return Ok(());
@@ -224,6 +235,7 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
     };
 
     *config_refresh_token = Some(rotated.refresh_token.clone());
+    on_rotated(&rotated.refresh_token);
     debug!(connection_id, "saved rotated refresh token");
 
     debug!(connection_id, app_id, "exporting Slack app manifest");

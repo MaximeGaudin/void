@@ -289,3 +289,97 @@ async fn catch_up_refreshes_locally_known_threads() {
         .expect("late thread reply stored");
     assert_eq!(reply.body.as_deref(), Some("late reply"));
 }
+
+/// SLK-03: when the manifest export fails after `tooling.tokens.rotate`
+/// succeeded, the new refresh token is kept in memory and saved to
+/// `config.toml` (the old one is already consumed by Slack).
+#[tokio::test]
+async fn rotated_config_token_is_saved_even_if_manifest_export_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/tooling.tokens.rotate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "token": "xoxe.xoxp-new-access",
+            "refresh_token": "xoxe-new-refresh"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/apps.manifest.export"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[[connections]]
+id = "test-slack"
+type = "slack"
+app_token = "xapp-test"
+user_token = "xoxp-test"
+app_id = "A0123456"
+config_refresh_token = "xoxe-old-refresh"
+"#,
+    )
+    .unwrap();
+
+    let mut connector = SlackConnector::new(
+        "test-slack",
+        "xoxp-test",
+        "xapp-test",
+        Some("A0123456"),
+        Some("xoxe-old-refresh"),
+        dir.path(),
+        Some(&config_path),
+    )
+    .unwrap();
+    connector.manifest_base_url = server.uri();
+
+    assert!(connector.run_event_subscription_check().await.is_err());
+
+    assert_eq!(
+        connector.config_refresh_token.lock().unwrap().as_deref(),
+        Some("xoxe-new-refresh")
+    );
+    let saved = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        saved.contains("xoxe-new-refresh"),
+        "config.toml must hold the rotated token: {saved}"
+    );
+    assert!(connector.config_token_error().is_none());
+}
+
+/// SLK-03: a refresh token Slack rejects is remembered, so `health_check`
+/// can report it instead of only checking that a token is present.
+#[tokio::test]
+async fn rejected_config_token_is_reported() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/tooling.tokens.rotate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"ok": false, "error": "invalid_refresh_token"}),
+        ))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut connector = SlackConnector::new(
+        "test-slack",
+        "xoxp-test",
+        "xapp-test",
+        Some("A0123456"),
+        Some("xoxe-old-refresh"),
+        dir.path(),
+        Some(&dir.path().join("missing.toml")),
+    )
+    .unwrap();
+    connector.manifest_base_url = server.uri();
+
+    assert!(connector.run_event_subscription_check().await.is_err());
+    let err = connector.config_token_error().expect("error recorded");
+    assert!(err.contains("invalid_refresh_token"), "{err}");
+}
