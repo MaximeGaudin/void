@@ -213,44 +213,174 @@ fn extract_archive(archive: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Atomically replace the running executable with `new_bin`.
+/// The new binary copied next to the install target, ready to be renamed
+/// over it. Copying it there first proves the directory is writable before
+/// anything (the daemon) is stopped. Removed on drop unless installed.
+struct StagedBinary(std::path::PathBuf);
+
+impl StagedBinary {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagedBinary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn stage_binary(new_bin: &Path, target: &Path) -> anyhow::Result<StagedBinary> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve install directory"))?;
+    let staged = StagedBinary(dir.join(format!(".void.tmp.{}", std::process::id())));
+    std::fs::copy(new_bin, staged.path()).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot write the new binary into {}: {e}",
+            dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o755))?;
+        if cfg!(target_os = "macos") {
+            let _ = std::process::Command::new("xattr")
+                .arg("-cr")
+                .arg(staged.path())
+                .status();
+        }
+    }
+    Ok(staged)
+}
+
+/// Whether `void --version` output names exactly `expected`.
+fn version_output_matches(output: &str, expected: &str) -> bool {
+    output
+        .split_whitespace()
+        .any(|tok| tok.trim_start_matches('v') == expected)
+}
+
+/// Run the staged binary once before it replaces the current one, so a
+/// broken artifact (wrong architecture, truncated) never bricks the install.
+fn check_binary_version(bin: &Path, expected: &str) -> anyhow::Result<()> {
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .map_err(|e| anyhow::anyhow!("the downloaded binary does not run: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !version_output_matches(&stdout, expected) {
+        anyhow::bail!(
+            "the downloaded binary reports `{}` instead of void {expected}; not installing it",
+            stdout.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Replace `target` with the staged binary.
 ///
 /// Unix allows renaming over a running process's file (it keeps the old
 /// inode alive for the process using it); Windows does not allow overwriting
 /// an open executable's *contents*, but does allow renaming it out of the
-/// way first, which is the standard self-update trick on that platform.
-fn install_binary(new_bin: &Path) -> anyhow::Result<()> {
-    // Replace the real file, not a symlink pointing at it.
-    let current_exe = current_exe_resolved()?;
-
+/// way first, which is the standard self-update trick on that platform. If
+/// the copy then fails, the old executable is renamed back.
+fn install_binary(staged: StagedBinary, target: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = current_exe
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("cannot resolve install directory"))?;
-        let tmp = dir.join(format!(".void.tmp.{}", std::process::id()));
-        std::fs::copy(new_bin, &tmp)?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        if cfg!(target_os = "macos") {
-            let _ = std::process::Command::new("xattr")
-                .arg("-cr")
-                .arg(&tmp)
-                .status();
-        }
-        std::fs::rename(&tmp, &current_exe)?;
+        std::fs::rename(staged.path(), target)?;
     }
 
     #[cfg(windows)]
     {
-        let old = current_exe.with_extension("exe.old");
+        let old = target.with_extension("exe.old");
         let _ = std::fs::remove_file(&old);
-        std::fs::rename(&current_exe, &old)?;
-        std::fs::copy(new_bin, &current_exe)?;
+        std::fs::rename(target, &old)?;
+        if let Err(e) = std::fs::copy(staged.path(), target) {
+            let _ = std::fs::remove_file(target);
+            std::fs::rename(&old, target)?;
+            return Err(e.into());
+        }
         let _ = std::fs::remove_file(&old);
     }
 
+    drop(staged);
     Ok(())
+}
+
+/// How the running sync daemon was started, so `void update` can restart it
+/// the same way.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DaemonLaunch {
+    connectors: Option<String>,
+    allow_broken: bool,
+    verbose: bool,
+}
+
+/// Read `--connectors`, `--allow-broken` and `--verbose` back from the
+/// daemon's command line (`void [--verbose] ... sync --daemon-inner ...`).
+fn daemon_launch_from_argv(argv: &[String]) -> DaemonLaunch {
+    let mut launch = DaemonLaunch::default();
+    let mut iter = argv.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--verbose" | "-v" => launch.verbose = true,
+            "--allow-broken" => launch.allow_broken = true,
+            "--connectors" => launch.connectors = iter.next().cloned(),
+            other => {
+                if let Some(v) = other.strip_prefix("--connectors=") {
+                    launch.connectors = Some(v.to_string());
+                }
+            }
+        }
+    }
+    launch
+}
+
+/// The live daemon's launch arguments, or `None` when no daemon runs (a stale
+/// LOCK file left by a crash does not count).
+fn running_daemon(store_path: &Path) -> Option<DaemonLaunch> {
+    if !void_core::sync::is_daemon_running(store_path) {
+        return None;
+    }
+    let pid = std::fs::read_to_string(store_path.join("LOCK"))
+        .ok()?
+        .trim()
+        .strip_prefix("pid=")?
+        .parse::<u32>()
+        .ok()?;
+    let argv: Vec<String> = sysinfo::System::new_all()
+        .ok()
+        .and_then(|sys| {
+            sys.process(sysinfo::Pid::from_u32(pid)).map(|p| {
+                p.cmd()
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if argv.is_empty() {
+        eprintln!("[warn] could not read the daemon's arguments; it will restart with defaults");
+    }
+    Some(daemon_launch_from_argv(&argv))
+}
+
+fn restart_daemon(launch: &DaemonLaunch) -> anyhow::Result<()> {
+    eprintln!("Restarting sync daemon...");
+    let sync_args = crate::commands::sync::SyncArgs {
+        connectors: launch.connectors.clone(),
+        daemon: false,
+        restart: false,
+        clear: false,
+        clear_connector: None,
+        stop: false,
+        status: false,
+        allow_broken: launch.allow_broken,
+        daemon_inner: false,
+    };
+    crate::commands::sync::daemonize(&sync_args, launch.verbose)
 }
 
 pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
@@ -368,33 +498,34 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
         anyhow::bail!("extracted archive did not contain {bin_name}");
     }
 
-    let daemon_was_running = crate::context::store_path().join("LOCK").exists();
-    if daemon_was_running {
+    // Everything that can fail without side effects happens first: stage the
+    // new binary next to the target (proves the directory is writable) and
+    // run it once. Only then is the daemon stopped.
+    let target = current_exe_resolved()?;
+    let staged = stage_binary(&extracted_bin, &target)?;
+    check_binary_version(staged.path(), &latest)?;
+
+    let daemon = running_daemon(&crate::context::store_path());
+    if daemon.is_some() {
         crate::commands::sync::stop_daemon()?;
     }
 
-    install_binary(&extracted_bin)?;
+    let installed = install_binary(staged, &target);
     drop(work_dir);
-
-    eprintln!("Updated to void {latest}.");
-
-    if daemon_was_running {
-        eprintln!("Restarting sync daemon...");
-        let sync_args = crate::commands::sync::SyncArgs {
-            connectors: None,
-            daemon: false,
-            restart: false,
-            clear: false,
-            clear_connector: None,
-            stop: false,
-            status: false,
-            allow_broken: false,
-            daemon_inner: false,
-        };
-        crate::commands::sync::daemonize(&sync_args, false)?;
+    if installed.is_ok() {
+        eprintln!("Updated to void {latest}.");
     }
 
-    Ok(())
+    // Restart on every path: after a failed install the old binary is still
+    // in place and must keep syncing.
+    if let Some(launch) = daemon {
+        if let Err(e) = restart_daemon(&launch) {
+            eprintln!("[warn] could not restart the sync daemon: {e}");
+            eprintln!("       Start it again with `void sync --daemon`.");
+        }
+    }
+
+    installed
 }
 
 #[cfg(test)]
@@ -481,6 +612,102 @@ mod tests {
         assert_ne!(other.path(), path.as_path());
         drop(wd);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn daemon_launch_reads_connectors_allow_broken_and_verbose() {
+        let argv: Vec<String> = [
+            "/bin/void",
+            "--verbose",
+            "--config",
+            "/c.toml",
+            "sync",
+            "--daemon-inner",
+            "--connectors",
+            "slack,gmail",
+            "--allow-broken",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            daemon_launch_from_argv(&argv),
+            DaemonLaunch {
+                connectors: Some("slack,gmail".into()),
+                allow_broken: true,
+                verbose: true,
+            }
+        );
+        let plain: Vec<String> = ["void", "sync", "--daemon-inner", "--connectors=slack"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            daemon_launch_from_argv(&plain),
+            DaemonLaunch {
+                connectors: Some("slack".into()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn stale_lock_is_not_a_running_daemon() {
+        let store = tempfile::tempdir().unwrap();
+        std::fs::write(store.path().join("LOCK"), "pid=4294967").unwrap();
+        assert_eq!(running_daemon(store.path()), None);
+    }
+
+    #[test]
+    fn version_output_must_name_the_expected_version() {
+        assert!(version_output_matches("void 0.17.0\n", "0.17.0"));
+        assert!(!version_output_matches("void 0.16.0\n", "0.17.0"));
+        assert!(!version_output_matches("void 0.17.01\n", "0.17.0"));
+    }
+
+    #[test]
+    fn install_replaces_target_and_removes_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("void");
+        std::fs::write(&target, b"old").unwrap();
+        let new_bin = dir.path().join("new");
+        std::fs::write(&new_bin, b"new").unwrap();
+
+        let staged = stage_binary(&new_bin, &target).unwrap();
+        let staged_path = staged.path().to_path_buf();
+        install_binary(staged, &target).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!staged_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_into_readonly_dir_fails_and_keeps_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let target = bin_dir.join("void");
+        std::fs::write(&target, b"old").unwrap();
+        let new_bin = dir.path().join("new");
+        std::fs::write(&new_bin, b"new").unwrap();
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = stage_binary(&new_bin, &target);
+
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if is_root() {
+            return; // root ignores directory permissions
+        }
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    fn is_root() -> bool {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
     }
 
     #[test]
