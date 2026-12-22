@@ -8,6 +8,27 @@ use super::{
     UrlArgs,
 };
 
+/// Print `data` in the standard `{"data": ..., "error": null}` envelope.
+fn print_data<T: serde::Serialize>(data: T) -> anyhow::Result<()> {
+    println!(
+        "{}",
+        crate::service::render(&crate::output::json_wrap(data))?
+    );
+    Ok(())
+}
+
+/// Split a comma-separated label list, dropping empty entries so `"A,"` or
+/// `""` never sends an empty label id to Gmail.
+fn split_labels(list: Option<&str>) -> Vec<&str> {
+    list.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 pub(super) async fn dispatch(args: &GmailArgs) -> anyhow::Result<()> {
     match &args.command {
         GmailCommand::Search(a) => run_search(a).await,
@@ -53,10 +74,7 @@ async fn run_search(args: &SearchArgs) -> anyhow::Result<()> {
             })
         })
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": items, "error": null }))?
-    );
+    print_data(items)?;
     Ok(())
 }
 
@@ -94,16 +112,10 @@ async fn run_thread(args: &ThreadArgs) -> anyhow::Result<()> {
                 .collect()
         })
         .unwrap_or_default();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "data": {
-                "threadId": thread.id,
-                "messages": msgs,
-            },
-            "error": null,
-        }))?
-    );
+    print_data(serde_json::json!({
+        "threadId": thread.id,
+        "messages": msgs,
+    }))?;
     Ok(())
 }
 
@@ -129,26 +141,15 @@ async fn run_labels(args: &LabelsArgs) -> anyhow::Result<()> {
             })
         })
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": items, "error": null }))?
-    );
+    print_data(items)?;
     Ok(())
 }
 
 async fn run_label_modify(args: &LabelModifyArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
 
-    let add_labels: Vec<&str> = args
-        .add
-        .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim()).collect())
-        .unwrap_or_default();
-    let remove_labels: Vec<&str> = args
-        .remove
-        .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim()).collect())
-        .unwrap_or_default();
+    let add_labels = split_labels(args.add.as_deref());
+    let remove_labels = split_labels(args.remove.as_deref());
 
     if add_labels.is_empty() && remove_labels.is_empty() {
         anyhow::bail!("Specify at least --add or --remove labels.");
@@ -169,16 +170,8 @@ async fn run_label_modify(args: &LabelModifyArgs) -> anyhow::Result<()> {
 async fn run_batch_modify(args: &BatchModifyArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
 
-    let add_labels: Vec<&str> = args
-        .add
-        .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim()).collect())
-        .unwrap_or_default();
-    let remove_labels: Vec<&str> = args
-        .remove
-        .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim()).collect())
-        .unwrap_or_default();
+    let add_labels = split_labels(args.add.as_deref());
+    let remove_labels = split_labels(args.remove.as_deref());
 
     if add_labels.is_empty() && remove_labels.is_empty() {
         anyhow::bail!("Specify at least --add or --remove labels.");
@@ -239,10 +232,7 @@ async fn run_drafts(args: &DraftsArgs) -> anyhow::Result<()> {
             })
             .collect()
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": items, "error": null }))?
-    );
+    print_data(items)?;
     Ok(())
 }
 
@@ -285,13 +275,7 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
                 )
                 .await?;
 
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "data": draft_ids_json(&draft),
-                    "error": null,
-                }))?
-            );
+            print_data(draft_ids_json(&draft))?;
             Ok(())
         }
         DraftAction::Update(a) => {
@@ -320,26 +304,14 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
                 )
                 .await?;
 
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "data": draft_ids_json(&draft),
-                    "error": null,
-                }))?
-            );
+            print_data(draft_ids_json(&draft))?;
             Ok(())
         }
         DraftAction::Delete(a) => {
             let connector = build_gmail_connector(a.connection.as_deref())?;
             connector.delete_draft(&a.draft_id).await?;
 
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "data": { "deleted": true },
-                    "error": null,
-                }))?
-            );
+            print_data(serde_json::json!({ "deleted": true }))?;
             Ok(())
         }
     }
@@ -397,4 +369,18 @@ async fn run_attachment(args: &AttachmentArgs) -> anyhow::Result<()> {
     crate::commands::write_download(&args.out, &data)?;
     eprintln!("Attachment saved to {} ({} bytes).", args.out, data.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_labels;
+
+    #[test]
+    fn split_labels_drops_empty_entries() {
+        assert_eq!(split_labels(Some("STARRED, INBOX")), ["STARRED", "INBOX"]);
+        assert_eq!(split_labels(Some("STARRED,")), ["STARRED"]);
+        assert!(split_labels(Some("")).is_empty());
+        assert!(split_labels(Some(" , ")).is_empty());
+        assert!(split_labels(None).is_empty());
+    }
 }
