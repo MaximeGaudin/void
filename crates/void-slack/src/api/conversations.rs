@@ -63,12 +63,14 @@ impl SlackApiClient {
     }
 
     /// Fetch replies for a single thread.  Slack returns the parent message
-    /// first, followed by all replies. Pagination via `cursor` is supported.
+    /// first, followed by all replies. Pagination via `cursor` is supported;
+    /// `oldest` restricts the replies to those newer than a `ts`.
     pub async fn conversations_replies(
         &self,
         channel_id: &str,
         thread_ts: &str,
         limit: u32,
+        oldest: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<ConversationsHistoryResponse, SlackError> {
         let mut params: Vec<(&str, String)> = vec![
@@ -76,6 +78,9 @@ impl SlackApiClient {
             ("ts", thread_ts.to_string()),
             ("limit", limit.to_string()),
         ];
+        if let Some(o) = oldest {
+            params.push(("oldest", o.to_string()));
+        }
         if let Some(c) = cursor {
             params.push(("cursor", c.to_string()));
         }

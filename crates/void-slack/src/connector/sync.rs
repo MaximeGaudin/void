@@ -18,6 +18,10 @@ pub(crate) fn history_cursor_key(channel_id: &str) -> String {
     format!("hist:{channel_id}")
 }
 
+/// Locally known threads with activity in this many days are re-read on
+/// catch-up, to pick up replies posted while void was offline.
+const THREAD_REFRESH_DAYS: i64 = 7;
+
 /// Start of the 7-day backfill window, in Unix seconds.
 fn backfill_window_start() -> i64 {
     chrono::Utc::now()
@@ -207,52 +211,57 @@ impl SlackConnector {
                 .max_by_key(|ts| ts_sort_key(ts))
                 .map(str::to_string);
 
-            if !all_messages.is_empty() {
-                // For every thread parent with replies, pull the replies too.
-                // `conversations.history` returns only the parent; without
-                // this step, messages like `p...ts...` deep inside threads
-                // would never land in the local DB.
-                let thread_parents: Vec<String> = all_messages
-                    .iter()
-                    .filter(|m| m.is_thread_parent_with_replies())
-                    .map(|m| m.ts.clone())
-                    .collect();
-                for thread_ts in &thread_parents {
-                    let mut reply_cursor: Option<String> = None;
-                    loop {
-                        match self
-                            .api
-                            .conversations_replies(
-                                &conv.id,
-                                thread_ts,
-                                200,
-                                reply_cursor.as_deref(),
-                            )
-                            .await
-                        {
-                            Ok(resp) => {
-                                // Skip the parent (already in `all_messages`).
-                                for msg in resp.messages.into_iter().filter(|m| m.ts != *thread_ts)
-                                {
-                                    all_messages.push(msg);
-                                }
-                                reply_cursor = resp
-                                    .response_metadata
-                                    .and_then(|m| m.next_cursor)
-                                    .filter(|c| !c.is_empty());
-                                if reply_cursor.is_none() || !resp.has_more.unwrap_or(false) {
-                                    break;
-                                }
+            // Threads to (re)fetch: parents returned by this history window,
+            // plus threads already stored locally whose parent is older than
+            // the window. Replies posted while void was offline in such a
+            // thread never show up in `conversations.history`.
+            let mut threads: Vec<(String, Option<&str>)> = all_messages
+                .iter()
+                .filter(|m| m.is_thread_parent_with_replies())
+                .map(|m| (m.ts.clone(), None))
+                .collect();
+            for thread_ts in self.recent_local_threads(db, &conversation.id)? {
+                if !threads.iter().any(|(t, _)| *t == thread_ts) {
+                    threads.push((thread_ts, Some(oldest.as_str())));
+                }
+            }
+            for (thread_ts, replies_oldest) in &threads {
+                let mut reply_cursor: Option<String> = None;
+                loop {
+                    match self
+                        .api
+                        .conversations_replies(
+                            &conv.id,
+                            thread_ts,
+                            200,
+                            *replies_oldest,
+                            reply_cursor.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(resp) => {
+                            // Skip the parent (already in `all_messages` or stored).
+                            for msg in resp.messages.into_iter().filter(|m| m.ts != *thread_ts) {
+                                all_messages.push(msg);
                             }
-                            Err(e) => {
-                                warn!(channel_id = %conv.id, thread_ts, "{label}: failed to fetch replies: {e}");
-                                complete = false;
+                            reply_cursor = resp
+                                .response_metadata
+                                .and_then(|m| m.next_cursor)
+                                .filter(|c| !c.is_empty());
+                            if reply_cursor.is_none() || !resp.has_more.unwrap_or(false) {
                                 break;
                             }
                         }
+                        Err(e) => {
+                            warn!(channel_id = %conv.id, thread_ts, "{label}: failed to fetch replies: {e}");
+                            complete = false;
+                            break;
+                        }
                     }
                 }
+            }
 
+            if !all_messages.is_empty() {
                 let mut mapped: Vec<Message> = all_messages
                     .iter()
                     .filter_map(|msg| {
@@ -464,6 +473,26 @@ impl SlackConnector {
         self.download_message_files(&mut batch).await;
         db.upsert_message(&batch[0])?;
         Ok(true)
+    }
+
+    /// Thread roots (`thread_ts`) of messages stored for this conversation in
+    /// the last [`THREAD_REFRESH_DAYS`] days.
+    fn recent_local_threads(
+        &self,
+        db: &Database,
+        conversation_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let since = chrono::Utc::now().timestamp() - THREAD_REFRESH_DAYS * 86_400;
+        let prefix = format!("{}-thread-", self.connection_id);
+        let mut threads: Vec<String> = Vec::new();
+        for msg in db.list_messages(conversation_id, 10_000, Some(since), None)? {
+            if let Some(ts) = msg.context_id.as_deref().and_then(|c| c.strip_prefix(&prefix)) {
+                if !threads.iter().any(|t| t == ts) {
+                    threads.push(ts.to_string());
+                }
+            }
+        }
+        Ok(threads)
     }
 
     /// Backfill avatar URLs: first from the prefetched user cache, then resolve

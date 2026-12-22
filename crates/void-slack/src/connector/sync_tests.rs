@@ -234,3 +234,58 @@ async fn backfill_with_failed_conversation_is_not_done() {
         .unwrap()
         .is_none());
 }
+
+/// SLK-02: a reply posted while void was offline, in a thread whose parent
+/// is older than the catch-up window, is fetched through
+/// `conversations.replies` even though `conversations.history` returns
+/// nothing for the window.
+#[tokio::test]
+async fn catch_up_refreshes_locally_known_threads() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+
+    let now = chrono::Utc::now().timestamp();
+    let parent_ts = format!("{}.000100", now - 2 * 86_400);
+    let cursor_ts = format!("{}.000100", now - 3_600);
+    let reply_ts = format!("{}.000100", now - 600);
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", &parent_ts);
+    // Mark the seeded message as a thread parent, as the mapping does.
+    let mut parent = db
+        .get_message(&format!("test-slack-{parent_ts}"))
+        .unwrap()
+        .unwrap();
+    parent.context_id = Some(format!("test-slack-thread-{parent_ts}"));
+    db.upsert_message(&parent).unwrap();
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), &cursor_ts)
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.replies"))
+        .and(query_param("ts", parent_ts.as_str()))
+        .and(query_param("oldest", cursor_ts.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [
+                {"ts": parent_ts, "thread_ts": parent_ts, "user": "U1", "text": "parent", "reply_count": 1},
+                {"ts": reply_ts, "thread_ts": parent_ts, "user": "U1", "text": "late reply"}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let failed = test_connector(&server.uri()).catch_up(&db).await.unwrap();
+    assert_eq!(failed, 0);
+    let reply = db
+        .get_message(&format!("test-slack-{reply_ts}"))
+        .unwrap()
+        .expect("late thread reply stored");
+    assert_eq!(reply.body.as_deref(), Some("late reply"));
+}
