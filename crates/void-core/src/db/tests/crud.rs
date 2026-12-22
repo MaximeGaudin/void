@@ -698,3 +698,23 @@ fn find_by_connector_external_id_ignores_connection_id() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn column_lists_match_the_row_mappers() {
+    use crate::db::row::{CONVERSATION_COLUMNS, MESSAGE_COLUMNS, MESSAGE_COLUMNS_M};
+    let db = test_db();
+    let conn = db.conn().unwrap();
+    let count = |sql: &str| conn.prepare(sql).unwrap().column_count();
+    assert_eq!(
+        count(&format!("SELECT {MESSAGE_COLUMNS} FROM messages")),
+        17
+    );
+    assert_eq!(
+        count(&format!("SELECT {MESSAGE_COLUMNS_M} FROM messages m")),
+        17
+    );
+    assert_eq!(
+        count(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations")),
+        10
+    );
+}

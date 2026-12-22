@@ -1,5 +1,6 @@
 //! Aggregated contact and channel listings.
 
+use super::row::CONVERSATION_COLUMNS;
 use rusqlite::Connection;
 
 use super::row;
@@ -119,8 +120,8 @@ pub(super) fn list_channels(
     offset: i64,
     include_muted: bool,
 ) -> Result<Vec<Conversation>, DbError> {
-    let mut sql = String::from(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
+    let mut sql = format!(
+        "SELECT {CONVERSATION_COLUMNS}
          FROM conversations WHERE kind IN ('group', 'channel')",
     );
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();

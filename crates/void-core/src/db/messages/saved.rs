@@ -1,3 +1,4 @@
+use super::super::row::MESSAGE_COLUMNS;
 use std::collections::HashSet;
 
 use rusqlite::{params, Connection};
@@ -5,8 +6,6 @@ use rusqlite::{params, Connection};
 use super::super::row;
 use crate::error::DbError;
 use crate::models::Message;
-
-const MESSAGE_COLUMNS: &str = "id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved";
 
 /// Reconcile `is_saved` for a connection: messages whose external_id is in
 /// `saved_external_ids` get `is_saved = 1`, all others get `is_saved = 0`.

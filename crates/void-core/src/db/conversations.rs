@@ -1,5 +1,6 @@
 //! Conversation row operations.
 
+use super::row::CONVERSATION_COLUMNS;
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
@@ -43,8 +44,8 @@ pub(super) fn list(
     offset: i64,
     include_muted: bool,
 ) -> Result<Vec<Conversation>, DbError> {
-    let mut sql = String::from(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
+    let mut sql = format!(
+        "SELECT {CONVERSATION_COLUMNS}
          FROM conversations WHERE 1=1",
     );
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -114,8 +115,10 @@ pub(super) fn find_by_name(
     connector: &str,
 ) -> Result<Option<Conversation>, DbError> {
     conn.query_row(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
-         FROM conversations WHERE name = ?1 AND connector = ?2 LIMIT 1",
+        &format!(
+            "SELECT {CONVERSATION_COLUMNS}
+         FROM conversations WHERE name = ?1 AND connector = ?2 LIMIT 1"
+        ),
         params![name, connector],
         row::row_to_conversation,
     )
@@ -129,8 +132,8 @@ pub(super) fn find_by_name_contains(
     connector_filter: Option<&str>,
 ) -> Result<Vec<Conversation>, DbError> {
     let pattern = format!("%{}%", super::search::like_escape(name_substring));
-    let mut sql = String::from(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
+    let mut sql = format!(
+        "SELECT {CONVERSATION_COLUMNS}
          FROM conversations WHERE name LIKE ?1 ESCAPE '\\'",
     );
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(pattern)];
@@ -153,8 +156,10 @@ pub(super) fn find_by_connector_external_id(
     external_id: &str,
 ) -> Result<Option<Conversation>, DbError> {
     conn.query_row(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
-         FROM conversations WHERE connector = ?1 AND external_id = ?2 LIMIT 1",
+        &format!(
+            "SELECT {CONVERSATION_COLUMNS}
+         FROM conversations WHERE connector = ?1 AND external_id = ?2 LIMIT 1"
+        ),
         params![connector, external_id],
         row::row_to_conversation,
     )
@@ -164,8 +169,10 @@ pub(super) fn find_by_connector_external_id(
 
 pub(super) fn get(conn: &Connection, id: &str) -> Result<Option<Conversation>, DbError> {
     conn.query_row(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
-         FROM conversations WHERE id = ?1",
+        &format!(
+            "SELECT {CONVERSATION_COLUMNS}
+         FROM conversations WHERE id = ?1"
+        ),
         params![id],
         row::row_to_conversation,
     )
@@ -174,10 +181,10 @@ pub(super) fn get(conn: &Connection, id: &str) -> Result<Option<Conversation>, D
 }
 
 pub(super) fn list_muted(conn: &Connection) -> Result<Vec<Conversation>, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
-         FROM conversations WHERE is_muted = 1",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CONVERSATION_COLUMNS}
+         FROM conversations WHERE is_muted = 1"
+    ))?;
     let rows = stmt.query_map([], row::row_to_conversation)?;
     rows.collect::<Result<_, _>>().map_err(Into::into)
 }

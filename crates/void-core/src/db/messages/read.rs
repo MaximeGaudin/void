@@ -1,3 +1,4 @@
+use super::super::row::MESSAGE_COLUMNS;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::super::row;
@@ -16,8 +17,8 @@ pub fn list_for_conversation(
     dedup_context: bool,
 ) -> Result<Vec<Message>, DbError> {
     let conversation_id = resolve_conversation_id(conn, conversation_id)?;
-    let mut sql = String::from(
-        "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
+    let mut sql = format!(
+        "SELECT {MESSAGE_COLUMNS}
          FROM messages WHERE conversation_id = ?1",
     );
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(conversation_id)];
@@ -79,13 +80,10 @@ pub fn count_for_conversation(
     Ok(count)
 }
 
-const MESSAGE_SELECT: &str = "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
-         FROM messages";
-
 /// Look a message up by its exact id (primary-key lookup).
 pub fn get_exact(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
     conn.query_row(
-        &format!("{MESSAGE_SELECT} WHERE id = ?1"),
+        &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"),
         params![id],
         row::row_to_message,
     )
@@ -104,7 +102,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
     }
     let pattern = format!("%-{}", like_escape(id));
     let mut stmt = conn.prepare(&format!(
-        "{MESSAGE_SELECT} WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2"
+        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2"
     ))?;
     let mut found: Vec<Message> = stmt
         .query_map(params![pattern], row::row_to_message)?
@@ -172,8 +170,8 @@ pub fn list_recent(
     include_muted: bool,
     dedup_context: bool,
 ) -> Result<Vec<Message>, DbError> {
-    let mut sql = String::from(
-        "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
+    let mut sql = format!(
+        "SELECT {MESSAGE_COLUMNS}
          FROM messages WHERE 1=1",
     );
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();

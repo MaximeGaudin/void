@@ -1,3 +1,4 @@
+use super::super::row::MESSAGE_COLUMNS;
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection};
@@ -9,8 +10,6 @@ use crate::models::Message;
 
 /// Most messages attached as `context` to one inbox row.
 pub const CONTEXT_LIMIT: i64 = 50;
-
-const COLUMNS: &str = "id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved";
 
 /// Attach to each message the newest [`CONTEXT_LIMIT`] messages of its context
 /// group (oldest first), when the group has more than one message.
@@ -29,8 +28,8 @@ pub fn enrich_with_context(conn: &Connection, messages: &mut [Message]) -> Resul
     let ids_json = serde_json::to_string(&context_ids.iter().collect::<Vec<_>>())
         .map_err(|e| DbError::Other(e.to_string()))?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM (
-             SELECT {COLUMNS}, ROW_NUMBER() OVER (
+        "SELECT {MESSAGE_COLUMNS} FROM (
+             SELECT {MESSAGE_COLUMNS}, ROW_NUMBER() OVER (
                  PARTITION BY context_id ORDER BY timestamp DESC, id DESC
              ) AS rn
              FROM messages
@@ -128,14 +127,14 @@ pub fn messages_pending_file_download(
     connector: &str,
     limit: i64,
 ) -> Result<Vec<Message>, DbError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS}
          FROM messages
          WHERE connection_id = ?1 AND connector = ?2
            AND metadata LIKE '%url_private%'
            AND EXISTS (
                SELECT 1 FROM json_each(
-                   CASE WHEN json_valid(messages.metadata) THEN messages.metadata ELSE '{}' END,
+                   CASE WHEN json_valid(messages.metadata) THEN messages.metadata ELSE '{{}}' END,
                    '$.files'
                ) f
                WHERE json_extract(f.value, '$.url_private') IS NOT NULL
@@ -143,8 +142,8 @@ pub fn messages_pending_file_download(
                  AND json_extract(f.value, '$.download_skipped') IS NULL
            )
          ORDER BY timestamp DESC
-         LIMIT ?3",
-    )?;
+         LIMIT ?3"
+    ))?;
     let rows = stmt.query_map(
         params![connection_id, connector, limit],
         row::row_to_message,

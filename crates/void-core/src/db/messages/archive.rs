@@ -1,3 +1,4 @@
+use super::super::row::MESSAGE_COLUMNS;
 use rusqlite::{params, Connection};
 use tracing::debug;
 
@@ -25,8 +26,8 @@ fn bulk_archive_before_in_tx(
     before_ts: i64,
     connector_filter: Option<&str>,
 ) -> Result<Vec<Message>, DbError> {
-    let mut sql = String::from(
-        "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
+    let mut sql = format!(
+        "SELECT {MESSAGE_COLUMNS}
          FROM messages WHERE is_archived = 0 AND timestamp < ?1 AND synced_at < ?1",
     );
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(before_ts)];
@@ -90,7 +91,7 @@ fn archive_with_context_in_tx(conn: &Connection, id: &str) -> Result<Vec<Message
     };
 
     let mut stmt = conn.prepare(&format!(
-        "SELECT id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved
+        "SELECT {MESSAGE_COLUMNS}
          FROM messages WHERE {where_clause} AND is_archived = 0"
     ))?;
     let to_archive: Vec<Message> = stmt

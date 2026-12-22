@@ -1,5 +1,6 @@
 //! FTS5 search and query escaping for messages.
 
+use super::row::MESSAGE_COLUMNS_M;
 use tracing::debug;
 
 use super::messages::DEDUP_CONTEXT_CLAUSE_ALIASED;
@@ -140,7 +141,7 @@ impl Database {
              ) ";
         let count_sql = format!("{FTS_CTE}SELECT COUNT(*) FROM messages m{where_sql}");
         let sql = format!(
-            "{FTS_CTE}SELECT m.id, m.conversation_id, m.connection_id, m.connector, m.external_id, m.sender, m.sender_name, m.sender_avatar_url, m.body, m.timestamp, m.synced_at, m.is_archived, m.reply_to_id, m.media_type, m.metadata, m.context_id, m.is_saved
+            "{FTS_CTE}SELECT {MESSAGE_COLUMNS_M}
              FROM messages m
              LEFT JOIN fts ON fts.rid = m.rowid{where_sql}
              ORDER BY fts.score IS NULL, fts.score, m.timestamp DESC, m.id DESC
