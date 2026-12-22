@@ -143,16 +143,6 @@ impl Measure {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-struct ActivityPage {
-    #[serde(default)]
-    activities: Vec<Activity>,
-    #[serde(default)]
-    more: Option<serde_json::Value>,
-    #[serde(default)]
-    offset: Option<i64>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct Activity {
     /// `YYYY-MM-DD` in the user's timezone.
@@ -185,16 +175,6 @@ pub struct Activity {
     pub hr_min: Option<i64>,
     #[serde(default)]
     pub hr_max: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct SleepPage {
-    #[serde(default)]
-    series: Vec<SleepSummary>,
-    #[serde(default)]
-    more: Option<serde_json::Value>,
-    #[serde(default)]
-    offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -253,16 +233,6 @@ impl SleepData {
             + self.deepsleepduration.unwrap_or(0)
             + self.remsleepduration.unwrap_or(0)
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct WorkoutPage {
-    #[serde(default)]
-    series: Vec<Workout>,
-    #[serde(default)]
-    more: Option<serde_json::Value>,
-    #[serde(default)]
-    offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -382,16 +352,6 @@ pub fn workout_label(category: i64) -> Option<&'static str> {
     })
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-struct HeartPage {
-    #[serde(default)]
-    series: Vec<HeartMeasure>,
-    #[serde(default)]
-    more: Option<serde_json::Value>,
-    #[serde(default)]
-    offset: Option<i64>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct HeartMeasure {
     #[serde(default)]
@@ -483,6 +443,19 @@ fn has_more(value: &Option<serde_json::Value>) -> bool {
         Some(serde_json::Value::String(s)) => s == "1" || s.eq_ignore_ascii_case("true"),
         _ => false,
     }
+}
+
+/// One page of a paginated list (`activities` for activity, `series` for
+/// the others), with Withings' `more` / `offset` continuation.
+#[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct Page<T> {
+    #[serde(default, alias = "activities")]
+    series: Vec<T>,
+    #[serde(default)]
+    more: Option<serde_json::Value>,
+    #[serde(default)]
+    offset: Option<i64>,
 }
 
 pub struct WithingsClient {
@@ -746,6 +719,31 @@ impl WithingsClient {
         }
     }
 
+    /// Every item of a paginated list: `params` plus `offset` until Withings
+    /// says there is no more (or the offset stops moving).
+    async fn paged<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        params: Vec<(&str, String)>,
+    ) -> Result<Vec<T>, WithingsError> {
+        let mut all = Vec::new();
+        let mut offset: Option<i64> = None;
+        loop {
+            let mut page_params = params.clone();
+            if let Some(offset) = offset {
+                page_params.push(("offset", offset.to_string()));
+            }
+            let raw = self.post(path, &page_params).await?;
+            let mut page: Page<T> = decode_body(&raw)?;
+            all.append(&mut page.series);
+            match (has_more(&page.more), page.offset) {
+                (true, Some(next)) if Some(next) != offset => offset = Some(next),
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
     /// Measurement groups in a closed time range (the first, backfilling sync).
     pub async fn measures_between(
         &self,
@@ -803,31 +801,16 @@ impl WithingsClient {
         start_ymd: &str,
         end_ymd: &str,
     ) -> Result<Vec<Activity>, WithingsError> {
-        let mut all = Vec::new();
-        let mut offset: Option<i64> = None;
-
-        loop {
-            let mut params = vec![
+        self.paged(
+            "v2/measure",
+            vec![
                 ("action", "getactivity".to_string()),
                 ("startdateymd", start_ymd.to_string()),
                 ("enddateymd", end_ymd.to_string()),
                 ("data_fields", ACTIVITY_FIELDS.to_string()),
-            ];
-            if let Some(offset) = offset {
-                params.push(("offset", offset.to_string()));
-            }
-
-            let raw = self.post("v2/measure", &params).await?;
-            let mut page: ActivityPage = decode_body(&raw)?;
-            all.append(&mut page.activities);
-
-            match (has_more(&page.more), page.offset) {
-                (true, Some(next)) if Some(next) != offset => offset = Some(next),
-                _ => break,
-            }
-        }
-
-        Ok(all)
+            ],
+        )
+        .await
     }
 
     /// Sleep summaries between two `YYYY-MM-DD` dates, inclusive.
@@ -836,31 +819,16 @@ impl WithingsClient {
         start_ymd: &str,
         end_ymd: &str,
     ) -> Result<Vec<SleepSummary>, WithingsError> {
-        let mut all = Vec::new();
-        let mut offset: Option<i64> = None;
-
-        loop {
-            let mut params = vec![
+        self.paged(
+            "v2/sleep",
+            vec![
                 ("action", "getsummary".to_string()),
                 ("startdateymd", start_ymd.to_string()),
                 ("enddateymd", end_ymd.to_string()),
                 ("data_fields", SLEEP_FIELDS.to_string()),
-            ];
-            if let Some(offset) = offset {
-                params.push(("offset", offset.to_string()));
-            }
-
-            let raw = self.post("v2/sleep", &params).await?;
-            let mut page: SleepPage = decode_body(&raw)?;
-            all.append(&mut page.series);
-
-            match (has_more(&page.more), page.offset) {
-                (true, Some(next)) if Some(next) != offset => offset = Some(next),
-                _ => break,
-            }
-        }
-
-        Ok(all)
+            ],
+        )
+        .await
     }
 
     /// Workout sessions between two `YYYY-MM-DD` dates, inclusive.
@@ -869,31 +837,16 @@ impl WithingsClient {
         start_ymd: &str,
         end_ymd: &str,
     ) -> Result<Vec<Workout>, WithingsError> {
-        let mut all = Vec::new();
-        let mut offset: Option<i64> = None;
-
-        loop {
-            let mut params = vec![
+        self.paged(
+            "v2/measure",
+            vec![
                 ("action", "getworkouts".to_string()),
                 ("startdateymd", start_ymd.to_string()),
                 ("enddateymd", end_ymd.to_string()),
                 ("data_fields", WORKOUT_FIELDS.to_string()),
-            ];
-            if let Some(offset) = offset {
-                params.push(("offset", offset.to_string()));
-            }
-
-            let raw = self.post("v2/measure", &params).await?;
-            let mut page: WorkoutPage = decode_body(&raw)?;
-            all.append(&mut page.series);
-
-            match (has_more(&page.more), page.offset) {
-                (true, Some(next)) if Some(next) != offset => offset = Some(next),
-                _ => break,
-            }
-        }
-
-        Ok(all)
+            ],
+        )
+        .await
     }
 
     /// Heart measurements (ECG recordings, blood pressure) in a time range.
@@ -904,30 +857,15 @@ impl WithingsClient {
         start: i64,
         end: i64,
     ) -> Result<Vec<HeartMeasure>, WithingsError> {
-        let mut all = Vec::new();
-        let mut offset: Option<i64> = None;
-
-        loop {
-            let mut params = vec![
+        self.paged(
+            "v2/heart",
+            vec![
                 ("action", "list".to_string()),
                 ("startdate", start.to_string()),
                 ("enddate", end.to_string()),
-            ];
-            if let Some(offset) = offset {
-                params.push(("offset", offset.to_string()));
-            }
-
-            let raw = self.post("v2/heart", &params).await?;
-            let mut page: HeartPage = decode_body(&raw)?;
-            all.append(&mut page.series);
-
-            match (has_more(&page.more), page.offset) {
-                (true, Some(next)) if Some(next) != offset => offset = Some(next),
-                _ => break,
-            }
-        }
-
-        Ok(all)
+            ],
+        )
+        .await
     }
 
     /// Devices linked to the account, with their battery level.
