@@ -8,6 +8,10 @@ use crate::api::CalendarApiClient;
 
 impl CalendarConnector {
     pub(crate) async fn get_client(&self) -> anyhow::Result<CalendarApiClient> {
+        #[cfg(test)]
+        if let Some(base_url) = &self.api_base_url {
+            return Ok(CalendarApiClient::with_base_url("test-token", base_url));
+        }
         let token_path = void_gmail::auth::token_cache_path(&self.store_path, &self.connection_id);
         let mut cache = void_gmail::auth::TokenCache::load(&token_path)?;
 

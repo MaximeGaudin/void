@@ -40,31 +40,9 @@ impl CalendarConnector {
             .insert_event(cal_id, &request, conference_version, send_notif)
             .await?;
 
-        let event_id = resp.id.as_deref().unwrap_or("new");
-        debug!(connection_id = %self.connection_id, event_id = %event_id, "Calendar event created");
+        debug!(connection_id = %self.connection_id, event_id = ?resp.id, "Calendar event created");
 
-        let cal_event =
-            map_event(&resp, &self.connection_id, cal_id).unwrap_or_else(|| CalendarEvent {
-                id: format!(
-                    "{}-{}",
-                    self.connection_id,
-                    resp.id.as_deref().unwrap_or("new")
-                ),
-                connection_id: self.connection_id.clone(),
-                connector: "calendar".into(),
-                external_id: resp.id.clone().unwrap_or_default(),
-                title: params.title.to_string(),
-                description: params.description.map(|d| d.to_string()),
-                location: None,
-                start_at: 0,
-                end_at: 0,
-                all_day: false,
-                attendees: None,
-                status: Some("confirmed".into()),
-                calendar_name: Some(cal_id.into()),
-                meet_link: None,
-                metadata: None,
-            });
+        let cal_event = stored_event(&resp, &self.connection_id, cal_id)?;
 
         db.upsert_event(&cal_event)?;
         Ok(cal_event)
@@ -89,24 +67,7 @@ impl CalendarConnector {
         let resp = api
             .update_event(cal_id, event_id, &update, params.send_updates)
             .await?;
-        let cal_event =
-            map_event(&resp, &self.connection_id, cal_id).unwrap_or_else(|| CalendarEvent {
-                id: format!("{}-{}", self.connection_id, event_id),
-                connection_id: self.connection_id.clone(),
-                connector: "calendar".into(),
-                external_id: event_id.to_string(),
-                title: params.title.unwrap_or("(updated)").to_string(),
-                description: params.description.map(|s| s.to_string()),
-                location: None,
-                start_at: 0,
-                end_at: 0,
-                all_day: false,
-                attendees: None,
-                status: Some("confirmed".into()),
-                calendar_name: Some(cal_id.into()),
-                meet_link: None,
-                metadata: None,
-            });
+        let cal_event = stored_event(&resp, &self.connection_id, cal_id)?;
         db.upsert_event(&cal_event)?;
         Ok(cal_event)
     }
@@ -151,26 +112,9 @@ impl CalendarConnector {
         let event_id = external_event_id(&self.connection_id, event_id);
         info!(connection_id = %self.connection_id, event_id, status, "responding to Calendar event");
 
-        let (event, resp) =
+        let (_event, resp) =
             respond_with_client(&api, cal_id, event_id, email, status, comment).await?;
-        let cal_event =
-            map_event(&resp, &self.connection_id, cal_id).unwrap_or_else(|| CalendarEvent {
-                id: format!("{}-{}", self.connection_id, event_id),
-                connection_id: self.connection_id.clone(),
-                connector: "calendar".into(),
-                external_id: event_id.to_string(),
-                title: event.summary.unwrap_or_default(),
-                description: None,
-                location: None,
-                start_at: 0,
-                end_at: 0,
-                all_day: false,
-                attendees: None,
-                status: Some("confirmed".into()),
-                calendar_name: Some(cal_id.into()),
-                meet_link: None,
-                metadata: None,
-            });
+        let cal_event = stored_event(&resp, &self.connection_id, cal_id)?;
         db.upsert_event(&cal_event)?;
         Ok(cal_event)
     }
@@ -217,6 +161,17 @@ impl CalendarConnector {
             .await
             .map_err(Into::into)
     }
+}
+
+/// Map Google's answer to a stored event. A 2xx answer without an event id
+/// is not a confirmation: report it instead of inventing a placeholder row.
+fn stored_event(
+    resp: &GoogleCalendarEvent,
+    connection_id: &str,
+    cal_id: &str,
+) -> anyhow::Result<CalendarEvent> {
+    map_event(resp, connection_id, cal_id)
+        .ok_or_else(|| anyhow::anyhow!("Google Calendar answered without an event id"))
 }
 
 /// Build the events.insert body. Optional fields left `None` are not sent.

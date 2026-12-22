@@ -11,3 +11,5 @@ mod types;
 mod tests;
 
 pub use types::{CalendarConnector, CreateEventParams, UpdateEventParams};
+#[cfg(test)]
+mod tests_regressions;

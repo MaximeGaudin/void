@@ -78,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Config** — `--config <path>` pointing at a file that does not exist now prints a warning that a new, empty config was created there, instead of silently starting an empty profile (usually a typo in the path).
 - **Gmail** — a send, reply, forward, mark-read or profile call that Google rejects is now an error carrying Google's reason. Three client calls skipped the HTTP status check, so a `400 Invalid To header` (or an expired token) decoded as an empty message and `void send` printed `Message sent (id: )` and exited 0; the health check also reported OK on a 401. A send answer without a message id is now an error too.
 - **Gmail** — sends and draft creations are no longer repeated after a timeout or a 5xx answer, which could deliver the same email twice (Gmail has no idempotency key). They are retried only on a refused connection, a 429 or a quota 403; a timed-out send now reports that its outcome is unknown so you can check the Sent folder. The send timeout grows with the size of the message, so large attachments on a slow uplink are no longer cut off at 30 s.
+- **Calendar** — `void calendar create` (and `update` / `respond`) report an error when Google rejects the request, instead of printing and storing a fake event (`<connection>-new`, start 0). Event creation and the calendar list skipped the HTTP status check; the health check also reported OK on a 401. Errors now carry Google's reason.
 
 ## [0.16.0] - 2026-11-15
 

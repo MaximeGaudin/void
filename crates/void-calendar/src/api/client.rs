@@ -32,20 +32,53 @@ impl CalendarApiClient {
         }
     }
 
+    fn url(&self, path: &str) -> String {
+        format!("{}/calendar/v3/{path}", self.base_url)
+    }
+
+    fn events_url(&self, calendar_id: &str) -> String {
+        self.url(&format!("calendars/{}/events", urlencoded(calendar_id)))
+    }
+
+    fn event_url(&self, calendar_id: &str, event_id: &str) -> String {
+        self.url(&format!(
+            "calendars/{}/events/{}",
+            urlencoded(calendar_id),
+            urlencoded(event_id)
+        ))
+    }
+
+    /// Send, check the status and return the response.
+    ///
+    /// Every request goes through here: Google error bodies are JSON objects
+    /// and every response type is all-`Option`, so decoding without a status
+    /// check turns `{"error":…}` into an empty, "successful" value.
+    async fn send_ok(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, CalendarError> {
+        let resp = req.bearer_auth(&self.access_token).send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(CalendarError::Status {
+            status,
+            message: void_gmail::error::google_error_message(&body),
+        })
+    }
+
+    /// [`Self::send_ok`] and decode the JSON body.
+    async fn send_json<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T, CalendarError> {
+        Ok(self.send_ok(req).await?.json().await?)
+    }
+
     pub async fn list_calendars(&self) -> Result<CalendarListResponse, CalendarError> {
         debug!("calendar: list_calendars");
         let resp: CalendarListResponse = self
-            .http
-            .get(format!(
-                "{}/calendar/v3/users/me/calendarList",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .send()
-            .await?
-            .json()
-            .await
-            .map_err(CalendarError::from)?;
+            .send_json(self.http.get(self.url("users/me/calendarList")))
+            .await?;
         let count = resp.items.as_ref().map(|i| i.len()).unwrap_or(0);
         debug!(count, "calendar: list_calendars ok");
         Ok(resp)
@@ -67,12 +100,10 @@ impl CalendarApiClient {
         );
         let mut params: Vec<(&str, String)> = vec![("maxResults", "2500".into())];
 
-        if sync_token.is_some() {
-            // syncToken is incompatible with singleEvents, orderBy, timeMin, timeMax
-            if let Some(st) = sync_token {
-                params.push(("syncToken", st.into()));
-            }
-            // showDeleted must be true (default) to receive cancelled events
+        if let Some(st) = sync_token {
+            // syncToken is incompatible with singleEvents, orderBy, timeMin, timeMax.
+            // showDeleted must be true (default) to receive cancelled events.
+            params.push(("syncToken", st.into()));
         } else {
             // singleEvents expands recurring instances for display; orderBy must not be
             // set — Google Calendar API does not return nextSyncToken when orderBy is used.
@@ -88,22 +119,9 @@ impl CalendarApiClient {
             params.push(("pageToken", pt.into()));
         }
 
-        let url = format!(
-            "{}/calendar/v3/calendars/{}/events",
-            self.base_url,
-            urlencoded(calendar_id)
-        );
         let resp: EventListResponse = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.access_token)
-            .query(&params)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-            .map_err(CalendarError::from)?;
+            .send_json(self.http.get(self.events_url(calendar_id)).query(&params))
+            .await?;
         let count = resp.items.as_ref().map(|i| i.len()).unwrap_or(0);
         let has_sync_token = resp.next_sync_token.is_some();
         let has_page_token = resp.next_page_token.is_some();
@@ -125,23 +143,9 @@ impl CalendarApiClient {
         if let Some(pt) = page_token {
             params.push(("pageToken", pt.into()));
         }
-
-        let url = format!(
-            "{}/calendar/v3/calendars/{}/events",
-            self.base_url,
-            urlencoded(calendar_id)
-        );
         let resp: EventListResponse = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.access_token)
-            .query(&params)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-            .map_err(CalendarError::from)?;
+            .send_json(self.http.get(self.events_url(calendar_id)).query(&params))
+            .await?;
         debug!(
             count = resp.items.as_ref().map(|i| i.len()).unwrap_or(0),
             has_sync_token = resp.next_sync_token.is_some(),
@@ -163,30 +167,14 @@ impl CalendarApiClient {
             summary = event.summary.as_str(),
             "calendar: insert_event"
         );
-        let url = format!(
-            "{}/calendar/v3/calendars/{}/events",
-            self.base_url,
-            urlencoded(calendar_id)
-        );
-        let mut req = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.access_token)
-            .json(event);
-
+        let mut req = self.http.post(self.events_url(calendar_id)).json(event);
         if let Some(v) = conference_data_version {
             req = req.query(&[("conferenceDataVersion", v.to_string())]);
         }
         if let Some(su) = send_updates {
             req = req.query(&[("sendUpdates", su)]);
         }
-
-        let resp: GoogleCalendarEvent = req
-            .send()
-            .await?
-            .json()
-            .await
-            .map_err(CalendarError::from)?;
+        let resp: GoogleCalendarEvent = self.send_json(req).await?;
         let event_id = resp.id.as_deref().unwrap_or("(none)");
         debug!(event_id, "calendar: insert_event ok");
         Ok(resp)
@@ -198,22 +186,9 @@ impl CalendarApiClient {
         event_id: &str,
     ) -> Result<GoogleCalendarEvent, CalendarError> {
         debug!(calendar_id, event_id, "calendar: get_event");
-        let url = format!(
-            "{}/calendar/v3/calendars/{}/events/{}",
-            self.base_url,
-            urlencoded(calendar_id),
-            urlencoded(event_id)
-        );
         let resp: GoogleCalendarEvent = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.access_token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-            .map_err(CalendarError::from)?;
+            .send_json(self.http.get(self.event_url(calendar_id, event_id)))
+            .await?;
         debug!(event_id, "calendar: get_event ok");
         Ok(resp)
     }
@@ -238,22 +213,9 @@ impl CalendarApiClient {
         if let Some(t) = time_max {
             params.push(("timeMax", t.into()));
         }
-        let url = format!(
-            "{}/calendar/v3/calendars/{}/events",
-            self.base_url,
-            urlencoded(calendar_id)
-        );
         let resp: EventListResponse = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.access_token)
-            .query(&params)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-            .map_err(CalendarError::from)?;
+            .send_json(self.http.get(self.events_url(calendar_id)).query(&params))
+            .await?;
         let count = resp.items.as_ref().map(|i| i.len()).unwrap_or(0);
         debug!(count, "calendar: search_events ok");
         Ok(resp)
@@ -267,21 +229,14 @@ impl CalendarApiClient {
         send_updates: Option<&str>,
     ) -> Result<GoogleCalendarEvent, CalendarError> {
         debug!(calendar_id, event_id, "calendar: update_event");
-        let url = format!(
-            "{}/calendar/v3/calendars/{}/events/{}",
-            self.base_url,
-            urlencoded(calendar_id),
-            urlencoded(event_id)
-        );
         let mut req = self
             .http
-            .patch(&url)
-            .bearer_auth(&self.access_token)
+            .patch(self.event_url(calendar_id, event_id))
             .json(update);
         if let Some(su) = send_updates {
             req = req.query(&[("sendUpdates", su)]);
         }
-        let resp: GoogleCalendarEvent = req.send().await?.error_for_status()?.json().await?;
+        let resp: GoogleCalendarEvent = self.send_json(req).await?;
         debug!(event_id, "calendar: update_event ok");
         Ok(resp)
     }
@@ -307,16 +262,8 @@ impl CalendarApiClient {
             "timeMax": time_max,
             "items": items,
         });
-        let url = format!("{}/calendar/v3/freeBusy", self.base_url);
         let resp: FreeBusyResponse = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.access_token)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(self.http.post(self.url("freeBusy")).json(&body))
             .await?;
         debug!(calendars = resp.calendars.len(), "calendar: freebusy ok");
         Ok(resp)
@@ -329,17 +276,11 @@ impl CalendarApiClient {
         send_updates: Option<&str>,
     ) -> Result<(), CalendarError> {
         debug!(calendar_id, event_id, "calendar: delete_event");
-        let url = format!(
-            "{}/calendar/v3/calendars/{}/events/{}",
-            self.base_url,
-            urlencoded(calendar_id),
-            urlencoded(event_id)
-        );
-        let mut req = self.http.delete(&url).bearer_auth(&self.access_token);
+        let mut req = self.http.delete(self.event_url(calendar_id, event_id));
         if let Some(su) = send_updates {
             req = req.query(&[("sendUpdates", su)]);
         }
-        req.send().await?.error_for_status()?;
+        self.send_ok(req).await?;
         debug!(event_id, "calendar: delete_event ok");
         Ok(())
     }

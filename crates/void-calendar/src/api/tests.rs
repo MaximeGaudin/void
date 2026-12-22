@@ -151,12 +151,7 @@ async fn list_events_401_preserves_status() {
         .list_events("primary", None, None, None, None)
         .await
         .expect_err("expected error");
-    match err {
-        CalendarError::Http(e) => {
-            assert_eq!(e.status(), Some(reqwest::StatusCode::UNAUTHORIZED))
-        }
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(err.status(), Some(reqwest::StatusCode::UNAUTHORIZED), "got {err:?}");
 }
 
 /// `get_event` 429 is preserved via `.error_for_status()`.
@@ -174,12 +169,7 @@ async fn get_event_429_preserves_status() {
         .get_event("primary", "ev1")
         .await
         .expect_err("expected error");
-    match err {
-        CalendarError::Http(e) => {
-            assert_eq!(e.status(), Some(reqwest::StatusCode::TOO_MANY_REQUESTS))
-        }
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(err.status(), Some(reqwest::StatusCode::TOO_MANY_REQUESTS), "got {err:?}");
 }
 
 /// `search_events` 5xx is preserved via `.error_for_status()`.
@@ -197,16 +187,10 @@ async fn search_events_500_preserves_status() {
         .search_events("primary", "lunch", None, None)
         .await
         .expect_err("expected error");
-    match err {
-        CalendarError::Http(e) => {
-            assert_eq!(e.status(), Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR))
-        }
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(err.status(), Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR), "got {err:?}");
 }
 
-/// `list_calendars` decodes directly (no `error_for_status`); a non-JSON 500
-/// body surfaces as an Http decode error rather than a panic.
+/// `list_calendars` checks the status: a non-JSON 500 is an error with its status.
 #[tokio::test]
 async fn list_calendars_5xx_surfaces_http_error() {
     let server = MockServer::start().await;
@@ -218,7 +202,7 @@ async fn list_calendars_5xx_surfaces_http_error() {
 
     let api = CalendarApiClient::with_base_url("test-token", &server.uri());
     let err = api.list_calendars().await.expect_err("expected error");
-    assert!(matches!(err, CalendarError::Http(_)), "got {err:?}");
+    assert_eq!(err.status(), Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
 }
 
 /// Malformed JSON: a CalendarListEntry missing required `id` -> clean Err.
