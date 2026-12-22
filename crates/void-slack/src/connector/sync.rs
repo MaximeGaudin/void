@@ -275,10 +275,10 @@ impl SlackConnector {
                     .collect();
                 mapped.sort_by_key(|m| m.timestamp);
                 self.assign_group_context(db, &conversation.id, &conv.id, &mut mapped);
-                for message in &mapped {
-                    self.upsert_slack_message(db, message)?;
-                    progress.inc_secondary(1);
-                }
+                // One transaction per conversation page set.
+                let batch: Vec<Message> = mapped.iter().map(|m| self.flag_own(m)).collect();
+                db.upsert_messages(&batch)?;
+                progress.inc_secondary(batch.len() as u64);
                 if let Some(last) = all_messages.first() {
                     let mut conv_update = conversation.clone();
                     conv_update.last_message_at = parse_ts(&last.ts);

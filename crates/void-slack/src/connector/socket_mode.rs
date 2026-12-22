@@ -634,29 +634,14 @@ impl SlackConnector {
 }
 
 impl SlackConnector {
-    /// Store a Slack message unless its `ts` is already stored for another
-    /// conversation. A Slack `ts` is only unique within a channel and the
-    /// stored identity is the bare `ts`, so such a collision would overwrite
-    /// the other channel's message; it is skipped and logged instead.
+    /// Store a Slack message (flagging the user's own). A `ts` is only
+    /// unique within a channel; the database keeps a message already stored
+    /// for another conversation instead of overwriting it (DB-03 guard).
     pub(crate) fn upsert_slack_message(
         &self,
         db: &Database,
         message: &Message,
     ) -> anyhow::Result<bool> {
-        if let Some(existing) =
-            db.find_message_by_external_id(&message.connection_id, &message.external_id)?
-        {
-            if existing.conversation_id != message.conversation_id {
-                warn!(
-                    connection_id = %self.connection_id,
-                    ts = %message.external_id,
-                    stored_in = %existing.conversation_id,
-                    incoming_in = %message.conversation_id,
-                    "Slack ts collision across channels, not overwriting the stored message"
-                );
-                return Ok(false);
-            }
-        }
         Ok(db.upsert_message(&self.flag_own(message))?)
     }
 

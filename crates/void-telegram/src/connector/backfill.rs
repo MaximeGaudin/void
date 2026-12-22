@@ -158,16 +158,23 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
             }
         };
         let mut newest: Option<i64> = None;
+        let mut batch = Vec::with_capacity(messages.len());
         for fields in &messages {
             newest = newest.max(Some(fields.date));
             let external_id = ids::message_external_id(connection_id, &dialog.chat_id, fields.id);
             if db.message_exists(connection_id, &external_id)? {
                 continue;
             }
-            let msg = build_void_message(fields, connection_id, &dialog.chat_id, &conv_id);
-            db.upsert_message(&msg)?;
-            progress.inc_secondary(1);
+            batch.push(build_void_message(
+                fields,
+                connection_id,
+                &dialog.chat_id,
+                &conv_id,
+            ));
         }
+        // One transaction per dialog.
+        db.upsert_messages(&batch)?;
+        progress.inc_secondary(batch.len() as u64);
         if newest.is_some() {
             let mut update = conv.clone();
             update.last_message_at = newest;

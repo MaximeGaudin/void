@@ -152,9 +152,10 @@ async fn upload_streams_the_file_bytes() {
         .await;
     Mock::given(method("POST"))
         .and(path("/files.completeUploadExternal"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            serde_json::json!({"ok": true, "files": [{"id": "F9"}]}),
-        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "files": [{"id": "F9"}]})),
+        )
         .mount(&server)
         .await;
 
