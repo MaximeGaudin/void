@@ -168,6 +168,22 @@ fn exec_to_tool_result(result: exec::ExecResult) -> CallToolResult {
     tool_ok(wrap)
 }
 
+/// `--store` for a `run` child. Locally it is the store in use. In remote
+/// mode the child reads `--store` as the path on the remote host, so only the
+/// user's own `--store` may be forwarded, never the local cache directory
+/// that [`crate::context::store_path`] returns there.
+fn child_store_arg(
+    remote: bool,
+    user_override: Option<std::path::PathBuf>,
+    resolved: std::path::PathBuf,
+) -> Option<std::path::PathBuf> {
+    if remote {
+        user_override
+    } else {
+        Some(resolved)
+    }
+}
+
 fn open_db() -> Result<void_core::db::Database, CallToolResult> {
     crate::context::open_db().map_err(tool_err)
 }
@@ -544,11 +560,15 @@ impl VoidMcpServer {
         if p.args.is_empty() {
             return Ok(tool_err("args must include a void subcommand"));
         }
-        let store = crate::context::store_path();
+        let store = child_store_arg(
+            crate::context::is_remote(),
+            crate::context::store_override(),
+            crate::context::store_path(),
+        );
         let config = crate::context::client_config_path();
         match exec::run_subcommand(&ExecParams {
             args: &p.args,
-            store: Some(store.as_path()),
+            store: store.as_deref(),
             config: Some(config.as_path()),
             no_context: p.no_context,
         }) {
@@ -914,6 +934,21 @@ mod tests {
             .unwrap();
         assert_eq!(send["annotations"]["destructiveHint"], true);
         assert_eq!(send["annotations"]["readOnlyHint"], false);
+    }
+
+    #[test]
+    fn run_child_never_gets_the_remote_cache_as_store() {
+        use std::path::PathBuf;
+        let cache = PathBuf::from("/Users/me/.cache/void/host");
+        assert_eq!(child_store_arg(true, None, cache.clone()), None);
+        assert_eq!(
+            child_store_arg(true, Some("/srv/void".into()), cache.clone()),
+            Some(PathBuf::from("/srv/void"))
+        );
+        assert_eq!(
+            child_store_arg(false, None, "/local/store".into()),
+            Some(PathBuf::from("/local/store"))
+        );
     }
 
     #[test]
