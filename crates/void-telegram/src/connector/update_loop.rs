@@ -34,6 +34,9 @@ impl UpdateSource for grammers_client::client::UpdateStream {
     }
 }
 
+/// Extra attempts to store an update before giving up on the stream.
+const HANDLE_RETRIES: u32 = 3;
+
 /// How a stream error is handled.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StreamError {
@@ -81,7 +84,9 @@ impl Backoff {
 ///
 /// Stream errors are classified: fatal ones end the loop with `Err`,
 /// transient ones are retried after an exponential, cancel-aware backoff.
-/// The update state is not persisted after an error.
+/// The update state is not persisted after an error. An update that cannot
+/// be stored is retried; if it still fails the loop returns `Err` without
+/// persisting the state, so the update is replayed after the restart.
 pub(crate) async fn run_update_loop<S, H, Fut>(
     source: &mut S,
     mut handle: H,
@@ -105,8 +110,30 @@ where
         match next {
             Ok(update) => {
                 failures = 0;
-                if let Err(e) = handle(Arc::new(update)).await {
-                    warn!(error = %e, "error handling telegram update");
+                let update = Arc::new(update);
+                let mut attempt = 0u32;
+                loop {
+                    match handle(update.clone()).await {
+                        Ok(()) => break,
+                        Err(e) if attempt < HANDLE_RETRIES => {
+                            attempt += 1;
+                            let delay = backoff.delay(attempt);
+                            warn!(error = %e, attempt, "error storing telegram update, retrying");
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                        Err(e) => {
+                            // Do not persist the update state: after a restart
+                            // Telegram replays this update from the last saved
+                            // state instead of skipping it for good.
+                            return Err(anyhow::anyhow!(
+                                "failed to store a telegram update after {} attempts: {e}",
+                                HANDLE_RETRIES + 1
+                            ));
+                        }
+                    }
                 }
                 source.persist_state().await;
             }
@@ -237,6 +264,55 @@ pub(crate) mod tests {
         assert_eq!(seen, vec![1]);
         assert_eq!(src.next_calls, 2);
         assert_eq!(src.persisted, 1);
+    }
+
+    /// TG-05: a storage failure is retried before the state is persisted.
+    #[tokio::test]
+    async fn failed_store_is_retried_before_state_is_saved() {
+        let mut src = FakeSource::new(vec![Ok(1)]);
+        let cancel = CancellationToken::new();
+        let mut calls = 0;
+        let run = run_update_loop(
+            &mut src,
+            |_: Arc<u32>| {
+                calls += 1;
+                let fail = calls == 1;
+                async move {
+                    if fail {
+                        anyhow::bail!("database is locked")
+                    }
+                    Ok(())
+                }
+            },
+            &cancel,
+            fast(),
+        );
+        let stopper = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(run, stopper);
+        result.unwrap();
+        assert_eq!(calls, 2);
+        // once after the stored update, once on cancel
+        assert_eq!(src.persisted, 2);
+    }
+
+    /// TG-05: an update that can never be stored ends the loop without
+    /// persisting the state that would skip it.
+    #[tokio::test]
+    async fn unstorable_update_is_not_skipped() {
+        let mut src = FakeSource::new(vec![Ok(1)]);
+        let cancel = CancellationToken::new();
+        let result = run_update_loop(
+            &mut src,
+            |_: Arc<u32>| async { anyhow::bail!("disk full") },
+            &cancel,
+            fast(),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("disk full"));
+        assert_eq!(src.persisted, 0);
     }
 
     /// TG-03: a closed update channel (runner gone) is fatal too.
