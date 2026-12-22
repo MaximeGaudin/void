@@ -64,38 +64,74 @@ async fn try_loopback_callback(auth_url: &str, state: &str) -> anyhow::Result<St
     Ok(result)
 }
 
+/// Wait for the browser's redirect. Anything that is not a callback for
+/// this flow (a pre-connect that sends nothing, `/favicon.ico`, a stale tab
+/// with another `state`, a port scanner) is answered and ignored; the caller's
+/// timeout bounds the wait.
 async fn accept_oauth_callback(
     listener: TcpListener,
     expected_state: &str,
 ) -> anyhow::Result<String> {
-    let (mut stream, _) = listener.accept().await?;
-    let mut buffer = vec![0_u8; 8192];
-    let n = stream.read(&mut buffer).await?;
-    let request = String::from_utf8_lossy(&buffer[..n]);
-    let request_line = request
-        .lines()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("invalid OAuth callback request"))?;
-
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("invalid OAuth callback request line"))?;
-
-    match parse_callback_path(path, expected_state) {
-        Ok(code) => {
-            stream
-                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SUCCESS_HTML}", SUCCESS_HTML.len()).as_bytes())
-                .await?;
-            Ok(code)
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let Ok(request) = read_request_head(&mut stream).await else {
+            continue;
+        };
+        let path = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("");
+        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let params = parse_query(query);
+        if params.get("state").map(String::as_str) != Some(expected_state) {
+            let _ = respond(&mut stream, "404 Not Found", ERROR_HTML).await;
+            continue;
         }
-        Err(err) => {
-            stream
-                .write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ERROR_HTML}", ERROR_HTML.len()).as_bytes())
-                .await?;
-            Err(err)
-        }
+        return match parse_callback_path(path, expected_state) {
+            Ok(code) => {
+                respond(&mut stream, "200 OK", SUCCESS_HTML).await?;
+                Ok(code)
+            }
+            Err(err) => {
+                let _ = respond(&mut stream, "400 Bad Request", ERROR_HTML).await;
+                Err(err)
+            }
+        };
     }
+}
+
+/// Read an HTTP request up to the end of its headers (or 8 KiB).
+async fn read_request_head(stream: &mut tokio::net::TcpStream) -> anyhow::Result<String> {
+    let mut buffer = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while !buffer.windows(4).any(|w| w == b"\r\n\r\n") && buffer.len() < 8192 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+    }
+    if buffer.is_empty() {
+        anyhow::bail!("empty request");
+    }
+    Ok(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+async fn respond(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
 }
 
 pub(crate) fn parse_callback_path(path: &str, expected_state: &str) -> anyhow::Result<String> {
@@ -120,7 +156,10 @@ pub(crate) fn parse_callback_path(path: &str, expected_state: &str) -> anyhow::R
 }
 
 pub(crate) fn extract_code_from_input(input: &str, expected_state: &str) -> anyhow::Result<String> {
+    // Reddit appends a `#_` fragment to its redirect URL; it is not part of
+    // the code or the state.
     let trimmed = input.trim();
+    let trimmed = trimmed.split_once('#').map_or(trimmed, |(before, _)| before);
     if trimmed.is_empty() {
         anyhow::bail!("authorization code is empty");
     }
@@ -170,6 +209,55 @@ mod tests {
             extract_code_from_input("http://localhost:8765/?code=manual-code&state=xyz", "xyz")
                 .unwrap();
         assert_eq!(code, "manual-code");
+    }
+
+    #[test]
+    fn extract_code_from_input_strips_reddit_fragment() {
+        let code = extract_code_from_input(
+            "http://localhost:8765/?state=xyz&code=manual-code#_",
+            "xyz",
+        )
+        .unwrap();
+        assert_eq!(code, "manual-code");
+        let code = extract_code_from_input(
+            "http://localhost:8765/?code=manual-code&state=xyz#_",
+            "xyz",
+        )
+        .unwrap();
+        assert_eq!(code, "manual-code");
+        assert_eq!(extract_code_from_input("raw#_", "x").unwrap(), "raw");
+    }
+
+    #[tokio::test]
+    async fn listener_ignores_stray_connections_until_the_callback() {
+        use tokio::net::TcpStream;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wait = tokio::spawn(async move { accept_oauth_callback(listener, "xyz").await });
+
+        // A pre-connect that sends nothing.
+        drop(TcpStream::connect(addr).await.unwrap());
+        // A favicon request and a stale tab with another state.
+        for path in ["/favicon.ico", "/?code=old&state=stale"] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+        }
+        // The real redirect, split across two writes.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /?state=xyz&code=good HTTP/1.1\r\n").await.unwrap();
+        s.write_all(b"Host: x\r\n\r\n").await.unwrap();
+
+        let code = tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, "good");
     }
 
     #[test]
