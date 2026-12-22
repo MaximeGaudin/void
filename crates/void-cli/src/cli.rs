@@ -873,6 +873,72 @@ mod tests {
         parse_err(&["void", "hn", "forward", "msg1", "--to", "dest"]);
     }
 
+    // --- Invalid input is rejected by the parser (exit code 2) ---
+
+    #[test]
+    fn invalid_dates_and_connectors_are_rejected_by_every_command() {
+        let bad: &[&[&str]] = &[
+            &["void", "messages", "c1", "--since", "garbage"],
+            &["void", "messages", "c1", "--until", "2026-13-45"],
+            &["void", "calendar", "--from", "10/01/2027"],
+            &["void", "calendar", "--to", "alsogarbage"],
+            &["void", "calendar", "--day", "someday"],
+            &["void", "calendar", "search", "q", "--from", "nope"],
+            &[
+                "void", "calendar", "create", "--title", "t", "--start", "nope",
+            ],
+            &[
+                "void",
+                "calendar",
+                "availability",
+                "--attendees",
+                "a@b.c",
+                "--from",
+                "x",
+                "--to",
+                "y",
+            ],
+            &["void", "archive", "--before", "garbage"],
+            &["void", "archive", "m1", "--connector", "gmail"],
+            &[
+                "void",
+                "archive",
+                "--before",
+                "2026-01-01",
+                "--connector",
+                "bogus",
+            ],
+            &[
+                "void",
+                "send",
+                "--via",
+                "slack",
+                "--to",
+                "x",
+                "--message",
+                "m",
+                "--at",
+                "soon",
+            ],
+            &["void", "snooze", "m1", "--until", "someday"],
+            &["void", "inbox", "--connector", "bogus"],
+            &["void", "search", "q", "--connector", "bogus"],
+            &["void", "contacts", "--connector", "bogus"],
+            &["void", "channels", "--connector", "bogus"],
+            &["void", "calendar", "--connector", "bogus"],
+            &["void", "mute", "x", "--connector", "bogus"],
+        ];
+        for args in bad {
+            let err = parse_err(args);
+            assert_eq!(err.exit_code(), 2, "{args:?}: {err}");
+        }
+        // Aliases are canonicalised.
+        match parse(&["void", "inbox", "--connector", "GM"]).command {
+            Some(Command::Inbox(a)) => assert_eq!(a.connector.as_deref(), Some("gmail")),
+            other => panic!("expected Inbox, got {other:?}"),
+        }
+    }
+
     // --- Remote mode: local times resolved on the client ---
 
     fn rewritten(args: &[&str]) -> Vec<String> {

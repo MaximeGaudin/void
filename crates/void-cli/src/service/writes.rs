@@ -12,7 +12,6 @@ use void_core::sync::is_daemon_running;
 
 use tracing::{debug, warn};
 
-use crate::commands::calendar::parsing::parse_date_to_ts_local;
 use crate::commands::connector_factory;
 use crate::commands::resolve::resolve_message;
 use crate::connectors;
@@ -545,8 +544,7 @@ fn archive_bulk_before(
     date_str: &str,
     connector: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let before_ts = parse_date_to_ts_local(date_str)
-        .ok_or_else(|| anyhow::anyhow!("invalid date \"{date_str}\", expected YYYY-MM-DD"))?;
+    let before_ts = crate::commands::time_args::range_start(date_str, "--before")?;
 
     let connector_filter = resolve_connector_filter(connector)?;
 

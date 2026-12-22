@@ -111,6 +111,19 @@ fn patch_connector_arg_help_recursive(cmd: &mut clap::Command, help: String) {
     }
 }
 
+/// clap `value_parser` for `--connector`: the canonical connector id for any
+/// registered id or alias, or an error listing the valid ones (exit code 2).
+pub fn connector_arg(s: &str) -> Result<String, String> {
+    parse_connector_type(s.trim())
+        .map(|ct| ct.to_string())
+        .ok_or_else(|| {
+            format!(
+                "Unknown connector \"{s}\". Valid connectors: {}",
+                known_connectors_csv()
+            )
+        })
+}
+
 pub fn resolve_connector_filter(raw: Option<&str>) -> anyhow::Result<Option<String>> {
     match raw {
         None => Ok(None),
@@ -297,6 +310,14 @@ mod tests {
             parse_connector_type("hn"),
             Some(ConnectorType::from_static("hackernews"))
         );
+    }
+
+    #[test]
+    fn connector_arg_canonicalises_aliases_and_rejects_unknown() {
+        assert_eq!(connector_arg("GM").unwrap(), "gmail");
+        assert_eq!(connector_arg("hn").unwrap(), "hackernews");
+        let err = connector_arg("bogus").unwrap_err();
+        assert!(err.contains("Valid connectors"), "{err}");
     }
 
     #[test]

@@ -15,12 +15,6 @@ pub(crate) fn parse_day_spec(spec: &str) -> anyhow::Result<chrono::NaiveDate> {
     time_args::local_day(spec, "--day")
 }
 
-/// Start of a local day (or an exact instant), for range lower bounds.
-/// `None` when the input does not parse.
-pub(crate) fn parse_date_to_ts_local(date: &str) -> Option<i64> {
-    time_args::range_start(date, "date").ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,20 +38,6 @@ mod tests {
         );
         assert!(parse_day_spec("not-a-date").is_err());
         assert!(parse_day_spec("2026-13-01").is_err());
-    }
-
-    #[test]
-    fn parse_date_to_ts_local_is_local_midnight() {
-        let ts = parse_date_to_ts_local("2026-06-15").unwrap();
-        let local_midnight = NaiveDate::from_ymd_opt(2026, 6, 15)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_local_timezone(Local)
-            .unwrap()
-            .timestamp();
-        assert_eq!(ts, local_midnight);
-        assert!(parse_date_to_ts_local("2026-13-45").is_none());
     }
 
     #[test]

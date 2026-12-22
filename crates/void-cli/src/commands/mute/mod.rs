@@ -26,7 +26,7 @@ pub struct MuteArgs {
     /// Filter by connection (partial match on connection_id)
     #[arg(long)]
     pub connection: Option<String>,
-    #[arg(long, help = CONNECTOR_FILTER_HELP)]
+    #[arg(long, help = CONNECTOR_FILTER_HELP, value_parser = crate::output::connector_arg)]
     pub connector: Option<String>,
     /// List all currently muted conversations
     #[arg(long)]

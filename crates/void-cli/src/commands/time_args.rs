@@ -133,6 +133,31 @@ pub fn to_local_rfc3339(instant: DateTime<Utc>) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// clap `value_parser` for a point in time: rejects text that matches no
+/// format (exit code 2), keeps the text as typed. Whether a valid time is
+/// acceptable (in the future, …) is checked when the command runs.
+pub fn instant_arg(s: &str) -> Result<String, String> {
+    parse_instant(s, &Local::now(), NaiveTime::MIN)
+        .map(|_| s.to_string())
+        .map_err(|e| e.to_string())
+}
+
+/// clap `value_parser` for a range bound: a day or a point in time.
+pub fn bound_arg(s: &str) -> Result<String, String> {
+    let now = Local::now();
+    if parse_local_date(s, &now).is_ok() {
+        return Ok(s.to_string());
+    }
+    instant_arg(s)
+}
+
+/// clap `value_parser` for a calendar day.
+pub fn day_arg(s: &str) -> Result<String, String> {
+    parse_local_date(s, &Local::now())
+        .map(|_| s.to_string())
+        .map_err(|e| e.to_string())
+}
+
 /// Unix timestamp as RFC 3339 in the local offset.
 pub fn ts_to_local_rfc3339(ts: i64) -> anyhow::Result<String> {
     let instant = DateTime::<Utc>::from_timestamp(ts, 0)
@@ -290,6 +315,18 @@ mod tests {
             out,
             ["send", "--at", "1700000000", "--to=x", "--start=S", "--atx"]
         );
+    }
+
+    #[test]
+    fn clap_value_parsers_reject_garbage_and_keep_valid_text() {
+        assert_eq!(instant_arg("tomorrow 9:00").unwrap(), "tomorrow 9:00");
+        assert!(instant_arg("garbage").is_err());
+        assert_eq!(bound_arg("2026-12-22").unwrap(), "2026-12-22");
+        assert_eq!(bound_arg("yesterday").unwrap(), "yesterday");
+        assert!(bound_arg("2026-13-45").is_err());
+        assert!(bound_arg("10/01/2027").is_err());
+        assert_eq!(day_arg("today").unwrap(), "today");
+        assert!(day_arg("3h").is_err());
     }
 
     #[test]

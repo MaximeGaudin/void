@@ -56,8 +56,8 @@ pub struct ScheduleArgs {
     /// Message text
     #[arg(long)]
     pub message: String,
-    /// When to send — accepts "HH:MM" (today), "YYYY-MM-DD HH:MM", or a Unix timestamp
-    #[arg(long)]
+    /// When to send, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00")
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: String,
     /// Thread timestamp to reply in a thread
     #[arg(long)]

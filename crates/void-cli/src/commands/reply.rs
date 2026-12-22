@@ -29,8 +29,8 @@ pub struct ReplyArgs {
     /// Bcc recipient(s), comma-separated (gmail only)
     #[arg(long)]
     pub bcc: Option<String>,
-    /// Schedule for later — "HH:MM", "YYYY-MM-DD HH:MM", or Unix timestamp (Slack only)
-    #[arg(long)]
+    /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"; Slack only)
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: Option<String>,
 }
 

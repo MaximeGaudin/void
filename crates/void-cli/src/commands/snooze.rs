@@ -17,7 +17,11 @@ pub struct SnoozeArgs {
     /// `tomorrow`, a weekday (`monday`, `next fri`), optionally followed by
     /// `HH:MM`, or a duration (`30m`, `3h`, `2d`, `1w`). Days without a time
     /// wake up at 08:00.
-    #[arg(long, required_unless_present = "list")]
+    #[arg(
+        long,
+        required_unless_present = "list",
+        value_parser = crate::commands::time_args::instant_arg
+    )]
     pub until: Option<String>,
 
     /// List snoozed messages instead of snoozing (JSON)

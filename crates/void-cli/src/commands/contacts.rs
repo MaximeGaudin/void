@@ -12,7 +12,7 @@ pub struct ContactsArgs {
     /// Filter by connection (partial match on connection_id)
     #[arg(long)]
     pub connection: Option<String>,
-    #[arg(long, help = crate::output::CONNECTOR_FILTER_HELP)]
+    #[arg(long, help = crate::output::CONNECTOR_FILTER_HELP, value_parser = crate::output::connector_arg)]
     pub connector: Option<String>,
     /// Maximum number of results to return
     #[arg(short = 'n', long, default_value = "100")]

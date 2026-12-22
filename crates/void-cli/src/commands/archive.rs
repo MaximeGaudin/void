@@ -8,13 +8,18 @@ pub struct ArchiveArgs {
     /// Message IDs to archive (one or more)
     pub message_ids: Vec<String>,
 
-    /// Archive all unarchived messages before this date (YYYY-MM-DD).
-    /// Mutually exclusive with positional message IDs.
-    #[arg(long)]
+    /// Archive all unarchived messages before this local day (YYYY-MM-DD)
+    /// or time. Mutually exclusive with positional message IDs.
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg, conflicts_with = "message_ids")]
     pub before: Option<String>,
 
     /// Restrict --before to a specific connector (e.g. slack, gmail)
-    #[arg(long)]
+    #[arg(
+        long,
+        requires = "before",
+        conflicts_with = "message_ids",
+        value_parser = crate::output::connector_arg
+    )]
     pub connector: Option<String>,
 }
 

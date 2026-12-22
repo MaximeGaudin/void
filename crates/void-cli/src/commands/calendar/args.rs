@@ -12,18 +12,18 @@ pub struct CalendarArgs {
     #[command(subcommand)]
     pub command: Option<CalendarCommand>,
     /// Show events for a specific day (YYYY-MM-DD, "today", "tomorrow", "yesterday")
-    #[arg(long, short)]
+    #[arg(long, short, value_parser = crate::commands::time_args::day_arg)]
     pub day: Option<String>,
     /// Start date filter (YYYY-MM-DD)
-    #[arg(long)]
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
     pub from: Option<String>,
     /// End date filter (YYYY-MM-DD)
-    #[arg(long)]
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
     pub to: Option<String>,
     /// Filter by calendar connection
     #[arg(long)]
     pub connection: Option<String>,
-    #[arg(long, help = CONNECTOR_FILTER_HELP)]
+    #[arg(long, help = CONNECTOR_FILTER_HELP, value_parser = crate::output::connector_arg)]
     pub connector: Option<String>,
 }
 
@@ -55,11 +55,11 @@ pub struct CreateEventArgs {
     /// Event description / notes
     #[arg(long)]
     pub description: Option<String>,
-    /// Start time in ISO 8601 format (e.g. 2026-03-31T17:00:00)
-    #[arg(long)]
+    /// Start time, local (e.g. 2026-03-31T17:00, "tomorrow 14:00")
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub start: String,
-    /// End time in ISO 8601 format (default: start + 30min)
-    #[arg(long)]
+    /// End time, local (default: start + 30min)
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub end: Option<String>,
     /// Auto-attach Google Meet link
     #[arg(long)]
@@ -83,10 +83,10 @@ pub struct SearchEventArgs {
     /// Search query
     pub query: String,
     /// Start date filter (YYYY-MM-DD)
-    #[arg(long)]
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
     pub from: Option<String>,
-    /// End date filter (YYYY-MM-DD)
-    #[arg(long)]
+    /// End date filter, inclusive (YYYY-MM-DD)
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
     pub to: Option<String>,
     /// Calendar connection to use
     #[arg(long)]
@@ -103,11 +103,11 @@ pub struct UpdateEventArgs {
     /// New description
     #[arg(long)]
     pub description: Option<String>,
-    /// New start time in ISO 8601 format (e.g. 2026-03-31T17:00:00)
-    #[arg(long)]
+    /// New start time, local (e.g. 2026-03-31T17:00)
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub start: Option<String>,
-    /// New end time in ISO 8601 format (e.g. 2026-03-31T17:00:00)
-    #[arg(long)]
+    /// New end time, local (e.g. 2026-03-31T17:30)
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub end: Option<String>,
     /// New event visibility
     #[arg(long, value_parser = VISIBILITY_VALUES)]
@@ -143,11 +143,11 @@ pub struct AvailabilityArgs {
     /// Comma-separated email addresses to check
     #[arg(long)]
     pub attendees: String,
-    /// Start of time window (YYYY-MM-DD or RFC 3339)
-    #[arg(long)]
+    /// Start of time window (local date or time, or RFC 3339)
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub from: String,
-    /// End of time window (YYYY-MM-DD or RFC 3339)
-    #[arg(long)]
+    /// End of time window (local date or time, or RFC 3339)
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub to: String,
     /// Calendar connection to use
     #[arg(long)]

@@ -5,9 +5,10 @@ use serde_json::Value;
 use void_core::db::Database;
 use void_core::models::{Message, Snooze};
 
-use crate::commands::calendar::parsing::{parse_date_to_ts_local, parse_day_spec};
+use crate::commands::calendar::parsing::parse_day_spec;
 use crate::commands::pagination::{build_meta, parse_page};
 use crate::commands::resolve::{resolve_messages_target, MessagesTarget};
+use crate::commands::time_args;
 use crate::output::{json_wrap, json_wrap_paginated, resolve_connector_filter};
 
 pub struct InboxQuery<'a> {
@@ -166,8 +167,18 @@ pub fn messages(
             The channel may not be synced yet, or the specific message hasn't been fetched — try `void sync` first."
         ),
         MessagesTarget::ConversationId(conv_id) => {
-            let since = query.since.and_then(parse_date_to_ts_local);
-            let until = query.until.and_then(parse_date_to_ts_local);
+            if db.get_conversation(&conv_id)?.is_none() {
+                anyhow::bail!("Conversation not found: {conv_id}");
+            }
+            let since = query
+                .since
+                .map(|s| time_args::range_start(s, "--since"))
+                .transpose()?;
+            // A day is inclusive; the store compares `timestamp <= until`.
+            let until = query
+                .until
+                .map(|s| time_args::range_end(s, "--until").map(|end| end - 1))
+                .transpose()?;
             let offset = parse_page(query.size, query.page)?;
 
             let (mut messages, total_elements) = db.list_messages_paginated(
@@ -286,14 +297,22 @@ pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result
         (start, end)
     } else {
         let today = Local::now().date_naive();
-        let from = query.from.and_then(parse_date_to_ts_local).or_else(|| {
+        let from = query
+            .from
+            .map(|s| time_args::range_start(s, "--from"))
+            .transpose()?;
+        let to = query
+            .to
+            .map(|s| time_args::range_start(s, "--to"))
+            .transpose()?;
+        let from = from.or_else(|| {
             today
                 .and_hms_opt(0, 0, 0)
                 .and_then(|dt| dt.and_local_timezone(Local).single())
                 .map(|dt| dt.timestamp())
         });
 
-        let to = query.to.and_then(parse_date_to_ts_local).or_else(|| {
+        let to = to.or_else(|| {
             (today + chrono::Duration::days(1))
                 .and_hms_opt(0, 0, 0)
                 .and_then(|dt| dt.and_local_timezone(Local).single())
@@ -435,6 +454,41 @@ mod tests {
         let data = value.get("data").unwrap().as_array().unwrap();
         assert_eq!(data.len(), 1);
         assert_eq!(data[0].get("id").unwrap(), "m1");
+    }
+
+    fn messages_query<'a>(target: &'a str, since: Option<&'a str>) -> MessagesQuery<'a> {
+        MessagesQuery {
+            target,
+            since,
+            until: None,
+            size: 50,
+            page: 1,
+        }
+    }
+
+    #[test]
+    fn messages_rejects_invalid_dates_and_unknown_conversations() {
+        let db = test_db();
+        seed_basic(&db);
+        let err = messages(&db, &messages_query("c-chan", Some("garbage")), false).unwrap_err();
+        assert!(err.to_string().contains("--since"), "{err}");
+        let err = messages(&db, &messages_query("nosuchconv", None), false).unwrap_err();
+        assert!(err.to_string().contains("Conversation not found"), "{err}");
+        let ok = messages(&db, &messages_query("c-chan", Some("2020-01-01")), false).unwrap();
+        assert_eq!(ok["data"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn calendar_list_rejects_invalid_dates() {
+        let db = test_db();
+        let query = CalendarQuery {
+            day: None,
+            from: Some("10/01/2027"),
+            to: None,
+            connection: None,
+            connector: None,
+        };
+        assert!(calendar_list(&db, &query).is_err());
     }
 
     #[test]

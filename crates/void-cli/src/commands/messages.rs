@@ -8,11 +8,11 @@ use crate::service::reads::{self, MessagesQuery};
 pub struct MessagesArgs {
     /// Conversation ID or Slack message link
     pub target: String,
-    /// Show messages since this date (YYYY-MM-DD)
-    #[arg(long)]
+    /// Show messages since this local day (YYYY-MM-DD, today, ...) or time
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
     pub since: Option<String>,
-    /// Show messages until this date (YYYY-MM-DD)
-    #[arg(long)]
+    /// Show messages until this local day, inclusive (YYYY-MM-DD, today, ...) or time
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
     pub until: Option<String>,
     /// Maximum number of results to return
     #[arg(short = 'n', long, default_value = "100")]
