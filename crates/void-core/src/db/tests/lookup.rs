@@ -82,3 +82,32 @@ fn get_message_is_a_primary_key_lookup() {
         .join("\n");
     assert!(plan.contains("SEARCH messages"), "{plan}");
 }
+
+/// SLK-14: a Slack permalink finds messages stored as `channel:ts` and
+/// legacy rows stored with the bare `ts`.
+#[test]
+fn slack_link_matches_channel_ts_and_legacy_ids() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("sl-C1", "sl", "C1"))
+        .unwrap();
+    db.upsert_conversation(&make_conversation("sl-C2", "sl", "C2"))
+        .unwrap();
+    let mut new = make_message("sl-C1-1.5", "sl-C1", "sl", "new", 1);
+    new.connector = "slack".into();
+    new.external_id = "C1:1.5".into();
+    db.upsert_message(&new).unwrap();
+    let mut legacy = make_message("sl-2.5", "sl-C2", "sl", "legacy", 2);
+    legacy.connector = "slack".into();
+    legacy.external_id = "2.5".into();
+    db.upsert_message(&legacy).unwrap();
+
+    assert_eq!(
+        db.find_slack_message_by_link("C1", "1.5").unwrap().unwrap().id,
+        "sl-C1-1.5"
+    );
+    assert_eq!(
+        db.find_slack_message_by_link("C2", "2.5").unwrap().unwrap().id,
+        "sl-2.5"
+    );
+    assert!(db.find_slack_message_by_link("C2", "1.5").unwrap().is_none());
+}

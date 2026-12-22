@@ -77,11 +77,11 @@ pub(crate) fn seed_message(db: &Database, channel: &str, ts: &str) {
     ))
     .unwrap();
     db.upsert_message(&Message {
-        id: format!("test-slack-{ts}"),
+        id: format!("test-slack-{channel}-{ts}"),
         conversation_id: format!("test-slack-{channel}"),
         connection_id: "test-slack".into(),
         connector: "slack".into(),
-        external_id: ts.into(),
+        external_id: format!("{channel}:{ts}"),
         sender: "U1".into(),
         sender_name: None,
         sender_avatar_url: None,
@@ -169,7 +169,7 @@ async fn failed_conversation_keeps_its_gap_for_next_catch_up() {
 
     let failed = connector.catch_up(&db).await.unwrap();
     assert_eq!(failed, 0);
-    let gap = db.get_message("test-slack-1741705000.000100").unwrap();
+    let gap = db.get_message("test-slack-C1-1741705000.000100").unwrap();
     assert_eq!(gap.unwrap().body.as_deref(), Some("gap"));
 }
 
@@ -207,7 +207,7 @@ async fn history_pagination_has_no_page_cap() {
     let failed = test_connector(&server.uri()).backfill(&db).await.unwrap();
     assert_eq!(failed, 0);
     for page in 0..PAGES {
-        let id = format!("test-slack-17417{:05}.000100", page);
+        let id = format!("test-slack-C1-17417{:05}.000100", page);
         assert!(
             db.get_message(&id).unwrap().is_some(),
             "page {page} missing"
@@ -257,7 +257,7 @@ async fn catch_up_refreshes_locally_known_threads() {
     seed_message(&db, "C1", &parent_ts);
     // Mark the seeded message as a thread parent, as the mapping does.
     let mut parent = db
-        .get_message(&format!("test-slack-{parent_ts}"))
+        .get_message(&format!("test-slack-C1-{parent_ts}"))
         .unwrap()
         .unwrap();
     parent.context_id = Some(format!("test-slack-thread-{parent_ts}"));
@@ -288,7 +288,7 @@ async fn catch_up_refreshes_locally_known_threads() {
     let failed = test_connector(&server.uri()).catch_up(&db).await.unwrap();
     assert_eq!(failed, 0);
     let reply = db
-        .get_message(&format!("test-slack-{reply_ts}"))
+        .get_message(&format!("test-slack-C1-{reply_ts}"))
         .unwrap()
         .expect("late thread reply stored");
     assert_eq!(reply.body.as_deref(), Some("late reply"));
@@ -421,7 +421,7 @@ async fn stale_updated_field_does_not_skip_conversation() {
     seed_message(&db, "C1", "1741700000.000100");
     test_connector(&server.uri()).catch_up(&db).await.unwrap();
     assert!(db
-        .get_message("test-slack-1741705000.000100")
+        .get_message("test-slack-C2-1741705000.000100")
         .unwrap()
         .is_some());
 }

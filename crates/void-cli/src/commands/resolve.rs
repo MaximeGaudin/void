@@ -10,6 +10,8 @@ use crate::output::resolve_connector_filter;
 /// - A Slack permalink URL — resolved via `(channel_id, ts)` across Slack
 ///   connections, independent of the URL's workspace subdomain.
 /// - A void internal message ID (exact match).
+/// - A Slack message id from before SLK-14 (`<connection>-<ts>`), now stored
+///   as `<connection>-<channel>-<ts>`.
 pub fn resolve_message(db: &Database, input: &str) -> anyhow::Result<Message> {
     if let Some(link) = SlackLink::parse(input) {
         return db
@@ -23,8 +25,26 @@ pub fn resolve_message(db: &Database, input: &str) -> anyhow::Result<Message> {
             });
     }
 
-    db.get_message(input)?
-        .ok_or_else(|| anyhow::anyhow!("Message not found: {input}"))
+    if let Some(msg) = db.get_message(input)? {
+        return Ok(msg);
+    }
+    legacy_slack_message(db, input)?.ok_or_else(|| anyhow::anyhow!("Message not found: {input}"))
+}
+
+/// A Slack message addressed by its pre-SLK-14 id `<connection>-<ts>`.
+fn legacy_slack_message(db: &Database, input: &str) -> anyhow::Result<Option<Message>> {
+    let Some((connection_id, ts)) = input.rsplit_once('-') else {
+        return Ok(None);
+    };
+    let looks_like_ts = ts.contains('.') && ts.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !looks_like_ts {
+        return Ok(None);
+    }
+    Ok(db.get_message(ts)?.filter(|m| {
+        m.connector == void_slack::CONNECTOR_ID
+            && m.connection_id == connection_id
+            && void_slack::connector::ids::message_ts(&m.external_id) == ts
+    }))
 }
 
 /// Ensure a message belongs to the expected connector, or bail with a
@@ -125,7 +145,7 @@ mod tests {
         body: &str,
     ) -> (String, String) {
         let conv_id = format!("{connection_id}-{channel_ext}");
-        let msg_id = format!("{connection_id}-{message_ts}");
+        let msg_id = format!("{connection_id}-{channel_ext}-{message_ts}");
         let conv = Conversation {
             id: conv_id.clone(),
             connection_id: connection_id.into(),
@@ -144,7 +164,7 @@ mod tests {
             conversation_id: conv_id.clone(),
             connection_id: connection_id.into(),
             connector: "slack".into(),
-            external_id: message_ts.into(),
+            external_id: format!("{channel_ext}:{message_ts}"),
             sender: "U1".into(),
             sender_name: Some("Alice".into()),
             sender_avatar_url: None,
@@ -234,6 +254,18 @@ mod tests {
         let url = "https://acme.slack.com/archives/C0123ABCDEF/p1776936528857609";
         let msg = resolve_message(&db, url).unwrap();
         assert_eq!(msg.id, msg_id);
+    }
+
+    /// SLK-14: an id handed out before the `channel:ts` identity still
+    /// resolves to the migrated row.
+    #[test]
+    fn resolve_message_accepts_legacy_slack_id() {
+        let db = test_db();
+        let (_, msg_id) =
+            insert_slack_message(&db, "slack", "C0123ABCDEF", "1776936528.857609", "hi");
+        let msg = resolve_message(&db, "slack-1776936528.857609").unwrap();
+        assert_eq!(msg.id, msg_id);
+        assert!(resolve_message(&db, "other-1776936528.857609").is_err());
     }
 
     #[test]

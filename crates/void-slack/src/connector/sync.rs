@@ -367,9 +367,10 @@ impl SlackConnector {
 
             for m in &resp.messages.matches {
                 slack_matches += 1;
-                match db.find_message_by_external_id(&self.connection_id, &m.ts) {
-                    Ok(Some(_)) => {
-                        saved_external_ids.insert(m.ts.clone());
+                let external_id = super::ids::message_external_id(&m.channel.id, &m.ts);
+                match db.find_message_by_external_id(&self.connection_id, &external_id) {
+                    Ok(Some(stored)) => {
+                        saved_external_ids.insert(stored.external_id);
                     }
                     Ok(None) => match self
                         .ingest_saved_match(db, &m.channel.id, &m.ts, &user_cache)
@@ -377,7 +378,7 @@ impl SlackConnector {
                     {
                         Ok(true) => {
                             ingested += 1;
-                            saved_external_ids.insert(m.ts.clone());
+                            saved_external_ids.insert(external_id);
                         }
                         Ok(false) => {
                             complete = false;

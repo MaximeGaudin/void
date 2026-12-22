@@ -33,7 +33,7 @@ async fn unknown_sender_is_resolved_with_users_info() {
         connector.handle_socket_event(&payload, &db).await;
     }
     let msg = db
-        .get_message("test-slack-1741700002.000100")
+        .get_message("test-slack-C1-1741700002.000100")
         .unwrap()
         .unwrap();
     assert_eq!(msg.sender_name.as_deref(), Some("Zed Real"));

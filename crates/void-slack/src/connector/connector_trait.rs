@@ -37,6 +37,9 @@ impl Connector for SlackConnector {
         db: Arc<Database>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
+        if let Err(e) = super::ids::migrate_message_identity(&db, &self.connection_id) {
+            warn!(connection_id = %self.connection_id, error = %e, "slack message id migration failed");
+        }
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             _ = self.load_self_user_id() => {}
@@ -163,7 +166,7 @@ impl Connector for SlackConnector {
     ) -> anyhow::Result<()> {
         info!(connection_id = %self.connection_id, ts = %external_id, channel = %conversation_external_id, "marking Slack message as read");
         self.api
-            .conversations_mark(conversation_external_id, external_id)
+            .conversations_mark(conversation_external_id, super::ids::message_ts(external_id))
             .await?;
         Ok(())
     }
@@ -199,11 +202,12 @@ impl Connector for SlackConnector {
     ) -> anyhow::Result<String> {
         info!(connection_id = %self.connection_id, message_id = %message_id, in_thread, "sending Slack reply");
 
-        let parts: Vec<&str> = message_id.splitn(2, ':').collect();
-        if parts.len() != 2 {
+        // `channel_id:ts`; the ts part may itself be a stored
+        // `channel_id:ts` external id.
+        let Some((channel_id, ts)) = message_id.split_once(':') else {
             anyhow::bail!("invalid message_id format, expected 'channel_id:ts'");
-        }
-        let (channel_id, ts) = (parts[0], parts[1]);
+        };
+        let ts = super::ids::message_ts(ts);
 
         match &content {
             MessageContent::File { path, caption, .. } => {
@@ -243,7 +247,7 @@ impl Connector for SlackConnector {
 
         let orig = self
             .api
-            .get_single_message(conversation_external_id, external_id)
+            .get_single_message(conversation_external_id, super::ids::message_ts(external_id))
             .await?
             .ok_or_else(|| anyhow::anyhow!("Original message not found (ts={external_id})"))?;
 

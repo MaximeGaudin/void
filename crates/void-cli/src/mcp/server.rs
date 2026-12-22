@@ -81,7 +81,7 @@ struct ForwardToolParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EditToolParams {
-    /// Void message ID (`{connection}-{ts}`) or Slack permalink
+    /// Void message ID (`{connection}-{channel}-{ts}`) or Slack permalink
     message_id: String,
     /// Replacement message text
     message: String,

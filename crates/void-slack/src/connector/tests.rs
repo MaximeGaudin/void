@@ -220,7 +220,7 @@ async fn backfill_stores_conversations_and_messages() {
     assert_eq!(conv.name.as_deref(), Some("general"));
 
     let msg = db
-        .get_message("test-slack-1741700000.000100")
+        .get_message("test-slack-C1-1741700000.000100")
         .unwrap()
         .unwrap();
     assert_eq!(msg.body.as_deref(), Some("Hello world"));
@@ -322,18 +322,18 @@ async fn backfill_fetches_thread_replies() {
 
     // Both the parent and the replies should be persisted.
     assert!(
-        db.get_message("test-slack-1776932503.025469")
+        db.get_message("test-slack-C1-1776932503.025469")
             .unwrap()
             .is_some(),
         "parent should be stored"
     );
     let reply1 = db
-        .get_message("test-slack-1776936528.857609")
+        .get_message("test-slack-C1-1776936528.857609")
         .unwrap()
         .expect("thread reply must be fetched via conversations.replies");
     assert_eq!(reply1.body.as_deref(), Some("reply one"));
     assert!(db
-        .get_message("test-slack-1776937000.111111")
+        .get_message("test-slack-C1-1776937000.111111")
         .unwrap()
         .is_some());
 
@@ -342,7 +342,7 @@ async fn backfill_fetches_thread_replies() {
         .find_slack_message_by_link("C1", "1776936528.857609")
         .unwrap()
         .expect("link-based lookup should resolve the reply");
-    assert_eq!(msg.id, "test-slack-1776936528.857609");
+    assert_eq!(msg.id, "test-slack-C1-1776936528.857609");
 }
 
 #[tokio::test]
@@ -854,11 +854,11 @@ async fn catch_up_fetches_messages_since_latest() {
     db.upsert_conversation(&existing_conv).unwrap();
 
     let existing_msg = Message {
-        id: "test-slack-1741700000.000100".into(),
+        id: "test-slack-C1-1741700000.000100".into(),
         conversation_id: "test-slack-C1".into(),
         connection_id: "test-slack".into(),
         connector: "slack".into(),
-        external_id: "1741700000.000100".into(),
+        external_id: "C1:1741700000.000100".into(),
         sender: "U1".into(),
         sender_name: Some("Alice".into()),
         sender_avatar_url: None,
@@ -880,7 +880,7 @@ async fn catch_up_fetches_messages_since_latest() {
     connector.catch_up(&db).await.unwrap();
 
     let new_msg = db
-        .get_message("test-slack-1741800000.000200")
+        .get_message("test-slack-C1-1741800000.000200")
         .unwrap()
         .unwrap();
     assert_eq!(new_msg.body.as_deref(), Some("Caught up message"));
@@ -978,7 +978,7 @@ async fn sync_saved_fetches_missing_message_and_marks_saved() {
     connector.sync_saved(&db).await.unwrap();
 
     let msg = db
-        .get_message("test-slack-1741700000.000100")
+        .get_message("test-slack-C1-1741700000.000100")
         .unwrap()
         .expect("message should be ingested");
     assert_eq!(msg.body.as_deref(), Some("Saved item"));
@@ -987,7 +987,7 @@ async fn sync_saved_fetches_missing_message_and_marks_saved() {
     let (rows, total) = db.list_saved_messages(None, None, 50, 0).unwrap();
     assert_eq!(total, 1);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, "test-slack-1741700000.000100");
+    assert_eq!(rows[0].id, "test-slack-C1-1741700000.000100");
 }
 
 #[tokio::test]
@@ -1099,14 +1099,14 @@ async fn sync_saved_skips_inaccessible_item_and_continues() {
     connector.sync_saved(&db).await.unwrap();
 
     let msg = db
-        .get_message("test-slack-1741700000.000100")
+        .get_message("test-slack-C1-1741700000.000100")
         .unwrap()
         .expect("accessible message should be ingested");
     assert_eq!(msg.body.as_deref(), Some("Accessible saved item"));
     assert!(msg.is_saved);
 
     assert!(
-        db.get_message("test-slack-1741700000.000200")
+        db.get_message("test-slack-C1-1741700000.000200")
             .unwrap()
             .is_none(),
         "inaccessible message should not be ingested"
@@ -1115,7 +1115,7 @@ async fn sync_saved_skips_inaccessible_item_and_continues() {
     let (rows, total) = db.list_saved_messages(None, None, 50, 0).unwrap();
     assert_eq!(total, 1);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, "test-slack-1741700000.000100");
+    assert_eq!(rows[0].id, "test-slack-C1-1741700000.000100");
 }
 
 #[tokio::test]
@@ -1184,11 +1184,11 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
     db.upsert_conversation(&existing_conv).unwrap();
 
     let existing_msg = Message {
-        id: "test-slack-1741700000.000100".into(),
+        id: "test-slack-C1-1741700000.000100".into(),
         conversation_id: "test-slack-C1".into(),
         connection_id: "test-slack".into(),
         connector: "slack".into(),
-        external_id: "1741700000.000100".into(),
+        external_id: "C1:1741700000.000100".into(),
         sender: "U1".into(),
         sender_name: Some("Alice".into()),
         sender_avatar_url: None,
@@ -1210,7 +1210,7 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
     run_start_sync_briefly(&connector, db.clone()).await;
 
     let new_msg = db
-        .get_message("test-slack-1741800000.000200")
+        .get_message("test-slack-C1-1741800000.000200")
         .unwrap()
         .unwrap();
     assert_eq!(new_msg.body.as_deref(), Some("New message after restart"));

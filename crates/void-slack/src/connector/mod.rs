@@ -14,6 +14,7 @@ use crate::error::SlackError;
 
 mod connector_trait;
 mod files;
+pub mod ids;
 mod mapping;
 mod socket_mode;
 mod sync;
@@ -281,8 +282,11 @@ impl SlackConnector {
             .unwrap_or(false)
     }
 
+    /// `ts` may be a bare Slack ts or a stored `<channel>:<ts>` external id.
     pub async fn react(&self, channel: &str, ts: &str, emoji: &str) -> anyhow::Result<()> {
-        self.api.reactions_add(channel, ts, emoji).await
+        self.api
+            .reactions_add(channel, ids::message_ts(ts), emoji)
+            .await
     }
 
     pub async fn edit_message(
@@ -291,7 +295,10 @@ impl SlackConnector {
         ts: &str,
         text: &str,
     ) -> anyhow::Result<String> {
-        let resp = self.api.chat_update(channel, ts, text).await?;
+        let resp = self
+            .api
+            .chat_update(channel, ids::message_ts(ts), text)
+            .await?;
         Ok(resp.ts.unwrap_or_default())
     }
 

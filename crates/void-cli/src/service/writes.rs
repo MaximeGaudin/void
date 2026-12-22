@@ -363,35 +363,34 @@ pub(crate) fn conversation_recipient(conv: &void_core::models::Conversation) -> 
     Recipient::new([conv.id.as_str(), conv.external_id.as_str()])
 }
 
-/// External id an immediate reply targets: the thread root for a threaded
-/// Slack reply, the message itself otherwise.
+/// External id an immediate reply targets: for Slack the bare `ts` (the
+/// thread root for a threaded reply), the message itself otherwise.
 fn reply_target_external_id(
     msg: &void_core::models::Message,
     connector_type: void_core::models::ConnectorType,
     in_thread: bool,
 ) -> &str {
-    if in_thread
-        && connector_type == void_core::models::ConnectorType::from_static(void_slack::CONNECTOR_ID)
-    {
+    if connector_type != void_core::models::ConnectorType::from_static(void_slack::CONNECTOR_ID) {
+        &msg.external_id
+    } else if in_thread {
         slack_thread_root_ts(msg)
     } else {
-        &msg.external_id
+        void_slack::connector::ids::message_ts(&msg.external_id)
     }
 }
 
 /// `ts` of the thread a Slack reply should land in.
 ///
 /// Slack requires `thread_ts` to be the parent's `ts`, never a reply's. Sync
-/// stores the parent as `reply_to_id` (`{connection_id}-{thread_ts}`), so a
+/// stores the parent as `reply_to_id` (`{connection_id}-{channel}-{thread_ts}`,
+/// or `{connection_id}-{thread_ts}` for rows stored before SLK-14), so a
 /// message that is itself a threaded reply resolves to its parent; anything
 /// else is (or starts) its own thread.
 fn slack_thread_root_ts(msg: &void_core::models::Message) -> &str {
     msg.reply_to_id
         .as_deref()
-        .and_then(|id| id.strip_prefix(msg.connection_id.as_str()))
-        .and_then(|rest| rest.strip_prefix('-'))
-        .filter(|ts| !ts.is_empty())
-        .unwrap_or(&msg.external_id)
+        .and_then(|id| void_slack::connector::ids::ts_from_row_id(id, &msg.connection_id))
+        .unwrap_or_else(|| void_slack::connector::ids::message_ts(&msg.external_id))
 }
 
 /// Edit a Slack message body via `chat.update`.
@@ -1268,6 +1267,29 @@ mod tests {
         let mut msg = stub_message("test-slack-1700000005.000200", "c1", "1700000005.000200");
         msg.reply_to_id = Some("other-1700000000.000100".into());
         assert_eq!(slack_thread_root_ts(&msg), "1700000005.000200");
+    }
+
+    /// SLK-14: messages stored as `channel:ts` (with a `{conn}-{channel}-{ts}`
+    /// parent) resolve to bare Slack ts values.
+    #[test]
+    fn slack_ids_in_channel_ts_format_resolve_to_bare_ts() {
+        let mut msg = stub_message(
+            "test-slack-C1-1700000005.000200",
+            "c1",
+            "C1:1700000005.000200",
+        );
+        let slack = ConnectorType::from_static(void_slack::CONNECTOR_ID);
+        assert_eq!(slack_thread_root_ts(&msg), "1700000005.000200");
+        assert_eq!(
+            reply_target_external_id(&msg, slack, false),
+            "1700000005.000200"
+        );
+        msg.reply_to_id = Some("test-slack-C1-1700000000.000100".into());
+        assert_eq!(slack_thread_root_ts(&msg), "1700000000.000100");
+        assert_eq!(
+            reply_target_external_id(&msg, slack, true),
+            "1700000000.000100"
+        );
     }
 
     #[test]

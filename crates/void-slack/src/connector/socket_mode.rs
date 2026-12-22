@@ -448,9 +448,17 @@ impl SlackConnector {
     /// Remove a message deleted in Slack (only if it belongs to `channel_id`).
     fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str) {
         let conv_id = format!("{}-{}", self.connection_id, channel_id);
-        match db.find_message_by_external_id(&self.connection_id, ts) {
+        let external_id = super::ids::message_external_id(channel_id, ts);
+        // A row not yet migrated still carries the bare ts.
+        let found = db
+            .find_message_by_external_id(&self.connection_id, &external_id)
+            .and_then(|m| match m {
+                Some(m) => Ok(Some(m)),
+                None => db.find_message_by_external_id(&self.connection_id, ts),
+            });
+        match found {
             Ok(Some(msg)) if msg.conversation_id == conv_id => {
-                match db.delete_message_by_external_id(&self.connection_id, ts) {
+                match db.delete_message_by_external_id(&self.connection_id, &msg.external_id) {
                     Ok(_) => void_core::status!(
                         "[slack:{}] message {} deleted in {}",
                         self.connection_id,

@@ -36,7 +36,7 @@ fn file_event(ts: &str, size: u64) -> serde_json::Value {
 }
 
 fn file_entry(db: &Database, ts: &str) -> serde_json::Value {
-    db.get_message(&format!("test-slack-{ts}"))
+    db.get_message(&format!("test-slack-C1-{ts}"))
         .unwrap()
         .unwrap()
         .metadata

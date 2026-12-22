@@ -41,7 +41,8 @@ pub fn find_by_external_id(
 
 /// Find a Slack message by its native Slack identifiers: the channel's
 /// `external_id` (e.g. `C08UDH5JE57`) and the message `ts` (e.g.
-/// `1776936528.857609`).
+/// `1776936528.857609`). The message's `external_id` is `<channel>:<ts>`,
+/// or the bare `ts` for a row stored before that format.
 ///
 /// Searches across all Slack connections — the void connection ID does not
 /// have to match the Slack workspace subdomain, so we must route by the
@@ -57,7 +58,7 @@ pub fn find_by_slack_link(
          FROM messages m
          JOIN conversations c ON m.conversation_id = c.id
          WHERE m.connector = 'slack'
-           AND m.external_id = ?1
+           AND (m.external_id = ?2 || ':' || ?1 OR m.external_id = ?1)
            AND c.external_id = ?2
          LIMIT 1"
         ),

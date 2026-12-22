@@ -35,12 +35,12 @@ async fn thread_reply_from_socket_links_to_parent() {
         )
         .await;
     let m = db
-        .get_message("test-slack-1741700100.000100")
+        .get_message("test-slack-C1-1741700100.000100")
         .unwrap()
         .unwrap();
     assert_eq!(
         m.reply_to_id.as_deref(),
-        Some("test-slack-1741700000.000100")
+        Some("test-slack-C1-1741700000.000100")
     );
     assert_eq!(
         m.context_id.as_deref(),
@@ -73,7 +73,7 @@ async fn unknown_channel_is_fetched_with_conversations_info() {
     let conv = db.get_conversation("test-slack-C77").unwrap().unwrap();
     assert_eq!(conv.name.as_deref(), Some("fresh"));
     assert!(db
-        .get_message("test-slack-1741700001.000100")
+        .get_message("test-slack-C77-1741700001.000100")
         .unwrap()
         .is_some());
 }
@@ -95,7 +95,7 @@ async fn channel_events_and_bot_messages_are_ignored() {
             .await;
     }
     assert!(db
-        .get_message("test-slack-1741700500.000100")
+        .get_message("test-slack-C1-1741700500.000100")
         .unwrap()
         .is_none());
 }
@@ -112,7 +112,7 @@ async fn duplicate_delivery_is_not_a_new_message() {
     connector.handle_socket_event(&ev, &db).await;
     connector.handle_socket_event(&ev, &db).await;
     let stored = db
-        .get_message("test-slack-1741700100.000100")
+        .get_message("test-slack-C1-1741700100.000100")
         .unwrap()
         .unwrap();
     // A third write of the same row reports "not new" (no hook).

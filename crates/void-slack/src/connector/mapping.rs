@@ -139,11 +139,11 @@ pub(crate) fn map_message_cached(
         .map(|thread_ts| format!("{connection_id}-thread-{thread_ts}"));
 
     Some(Message {
-        id: format!("{connection_id}-{}", msg.ts),
+        id: super::ids::message_row_id(connection_id, &conv.id, &msg.ts),
         conversation_id: conversation_id.to_string(),
         connection_id: connection_id.to_string(),
         connector: "slack".into(),
-        external_id: msg.ts.clone(),
+        external_id: super::ids::message_external_id(&conv.id, &msg.ts),
         sender: sender.clone(),
         sender_name: Some(sender_name),
         sender_avatar_url,
@@ -155,7 +155,7 @@ pub(crate) fn map_message_cached(
         reply_to_id: msg
             .thread_ts
             .as_ref()
-            .map(|ts| format!("{connection_id}-{ts}")),
+            .map(|ts| super::ids::message_row_id(connection_id, &conv.id, ts)),
         media_type,
         metadata,
         context_id,

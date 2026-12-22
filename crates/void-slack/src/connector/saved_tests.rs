@@ -37,7 +37,7 @@ async fn mount_users(server: &MockServer) {
 }
 
 fn is_saved(db: &Database, ts: &str) -> bool {
-    db.get_message(&format!("test-slack-{ts}"))
+    db.get_message(&format!("test-slack-C1-{ts}"))
         .unwrap()
         .unwrap()
         .is_saved
@@ -141,7 +141,7 @@ async fn partial_saved_crawl_does_not_unsave() {
     seed_message(&db, "C1", "1741700001.000100");
     seed_message(&db, "C1", "1741700002.000100");
     let mut earlier: std::collections::HashSet<String> = Default::default();
-    earlier.insert("1741700002.000100".into());
+    earlier.insert("C1:1741700002.000100".into());
     db.reconcile_saved("test-slack", "slack", &earlier).unwrap();
 
     test_connector(&server.uri()).sync_saved(&db).await.unwrap();

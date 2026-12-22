@@ -128,7 +128,7 @@ async fn live_messages_join_the_previous_group() {
         connector.handle_socket_event(&ev, &db).await;
     }
     let ctx = |ts: &str| {
-        db.get_message(&format!("test-slack-{ts}"))
+        db.get_message(&format!("test-slack-G1-{ts}"))
             .unwrap()
             .unwrap()
             .context_id
@@ -147,7 +147,7 @@ async fn edits_and_deletions_are_applied() {
     let conv = private_channel();
     db.upsert_conversation(&map_conversation(&conv, "test-slack", &Default::default()))
         .unwrap();
-    let id = "test-slack-1741700000.000100";
+    let id = "test-slack-G1-1741700000.000100";
     let original = serde_json::json!({"event": {"type": "message", "channel": "G1",
         "ts": "1741700000.000100", "user": "", "text": "deploy at 5pm"}});
     connector.handle_socket_event(&original, &db).await;
@@ -165,7 +165,7 @@ async fn edits_and_deletions_are_applied() {
     assert_eq!(edited.body.as_deref(), Some("deploy cancelled"));
     // The edit event's own ts is not stored as a message.
     assert!(db
-        .get_message("test-slack-1741700100.000200")
+        .get_message("test-slack-G1-1741700100.000200")
         .unwrap()
         .is_none());
     // Re-upserting the same row is not "new" (no second hook).
@@ -183,8 +183,8 @@ async fn edits_and_deletions_are_applied() {
     assert!(db.get_message(id).unwrap().is_none());
 }
 
-/// SLK-14: a message whose `ts` is already stored for another channel does
-/// not overwrite that channel's message.
+/// SLK-14: a `ts` is unique per channel only; the same `ts` in two
+/// channels is stored as two messages (identity `channel:ts`).
 #[tokio::test]
 async fn ts_collision_across_channels_does_not_overwrite() {
     let connector = test_connector("http://127.0.0.1:9");
@@ -200,12 +200,15 @@ async fn ts_collision_across_channels_does_not_overwrite() {
             "ts": "1741700000.000100", "user": "", "text": text}});
         connector.handle_socket_event(&ev, &db).await;
     }
-    let stored = db
-        .get_message("test-slack-1741700000.000100")
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.body.as_deref(), Some("first"));
-    assert_eq!(stored.conversation_id, "test-slack-G1");
+    for (channel, text) in [("G1", "first"), ("G2", "second")] {
+        let stored = db
+            .get_message(&format!("test-slack-{channel}-1741700000.000100"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.body.as_deref(), Some(text));
+        assert_eq!(stored.conversation_id, format!("test-slack-{channel}"));
+        assert_eq!(stored.external_id, format!("{channel}:1741700000.000100"));
+    }
 }
 
 /// CORE-04: messages sent by the authorizing user are flagged `is_from_me`
@@ -226,12 +229,12 @@ async fn own_messages_are_flagged() {
         connector.handle_socket_event(&ev, &db).await;
     }
     let mine = db
-        .get_message("test-slack-1741700000.000100")
+        .get_message("test-slack-G1-1741700000.000100")
         .unwrap()
         .unwrap();
     assert_eq!(mine.metadata.unwrap()["is_from_me"], true);
     let other = db
-        .get_message("test-slack-1741700001.000100")
+        .get_message("test-slack-G1-1741700001.000100")
         .unwrap()
         .unwrap();
     assert!(other.metadata.unwrap().get("is_from_me").is_none());
