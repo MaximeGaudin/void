@@ -247,3 +247,49 @@ async fn cancellation_interrupts_rate_limit_wait() {
     .expect("shutdown must not wait for Retry-After");
     result.unwrap();
 }
+
+/// SLK-10: a hung manifest call does not keep Socket Mode from starting.
+#[tokio::test]
+async fn hung_manifest_call_does_not_block_socket_start() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![]).await;
+    Mock::given(method("POST"))
+        .and(path("/tooling.tokens.rotate"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "slow"}))
+                .set_delay(Duration::from_secs(120)),
+        )
+        .mount(&server)
+        .await;
+    let mut ws = start_ws_server(|_| vec![r#"{"type":"hello"}"#.to_string()]).await;
+    mount_connections_open(&server, &ws.url).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut connector = super::SlackConnector::new(
+        "test-slack",
+        "xoxp-test",
+        "xapp-test",
+        Some("A0123456"),
+        Some("xoxe-refresh"),
+        dir.path(),
+        Some(&dir.path().join("config.toml")),
+    )
+    .unwrap()
+    .with_api_base_url(&server.uri());
+    connector.manifest_base_url = server.uri();
+
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    db.set_sync_state("test-slack", "backfill_done", "1")
+        .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    use void_core::connector::Connector;
+    let check = async {
+        tokio::time::timeout(Duration::from_secs(5), ws.accepted.recv())
+            .await
+            .expect("socket must connect while the manifest call hangs");
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(connector.start_sync(db, cancel.clone()), check);
+    result.unwrap();
+}

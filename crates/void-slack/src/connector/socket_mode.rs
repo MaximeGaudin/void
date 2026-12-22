@@ -25,6 +25,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// How often we check the wall clock to detect stale connections.
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Overall limit for the rotate + export + update manifest sequence.
+const EVENT_SUBSCRIPTION_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Pause before reopening the socket after a disconnect.
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
@@ -341,14 +344,32 @@ impl SlackConnector {
             "[slack:{}] re-verifying event subscriptions after stale connection",
             self.connection_id
         );
-        if let Err(e) = self.run_event_subscription_check().await {
+        self.check_event_subscriptions_bounded().await;
+    }
+
+    /// Run the event-subscription check with an overall time limit; a
+    /// failure or timeout is reported and sync continues.
+    pub(crate) async fn check_event_subscriptions_bounded(&self) {
+        let result = match tokio::time::timeout(
+            EVENT_SUBSCRIPTION_CHECK_TIMEOUT,
+            self.run_event_subscription_check(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!(
+                "timed out after {}s",
+                EVENT_SUBSCRIPTION_CHECK_TIMEOUT.as_secs()
+            )),
+        };
+        if let Err(e) = result {
             warn!(
                 connection_id = %self.connection_id,
                 error = %e,
-                "event subscription repair failed after stale connection"
+                "event subscription check failed (non-fatal, continuing sync)"
             );
             void_core::status!(
-                "[slack:{}] event subscription repair failed: {e}",
+                "[slack:{}] Warning: event subscription check failed: {e}",
                 self.connection_id
             );
         }

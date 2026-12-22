@@ -37,27 +37,18 @@ impl Connector for SlackConnector {
         db: Arc<Database>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
-        if self.app_id.is_some() {
-            if let Err(e) = self.run_event_subscription_check().await {
-                warn!(
-                    connection_id = %self.connection_id,
-                    error = %e,
-                    "event subscription check failed (non-fatal, continuing sync)"
-                );
-                void_core::status!(
-                    "[slack:{}] Warning: event subscription check failed: {e}",
-                    self.connection_id
-                );
-            }
-        }
-
         let needs_backfill = db
             .get_sync_state(&self.connection_id, "backfill_done")?
             .is_none();
 
         // Start Socket Mode immediately alongside backfill/catch-up so that
-        // real-time messages arriving during backfill are not lost.
+        // real-time messages arriving during backfill are not lost. The
+        // event-subscription check runs first in that task, bounded in
+        // time, so a hung manifest call can never keep the socket down.
         let backfill_task = async {
+            if self.app_id.is_some() {
+                self.check_event_subscriptions_bounded().await;
+            }
             if needs_backfill {
                 match self.backfill(&db).await {
                     Ok(0) => {

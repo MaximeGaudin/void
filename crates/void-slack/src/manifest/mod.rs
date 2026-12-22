@@ -124,6 +124,15 @@ pub(crate) async fn update_manifest_with_url(
     Ok(())
 }
 
+/// HTTP client for the tooling / manifest API, with the same kind of limits
+/// as the Web API client: a stalled call must fail, not hang sync startup.
+fn manifest_http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()?)
+}
+
 // ---------------------------------------------------------------------------
 // Manifest patching
 // ---------------------------------------------------------------------------
@@ -217,7 +226,7 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
         return Ok(());
     };
 
-    let http = reqwest::Client::new();
+    let http = manifest_http_client()?;
 
     debug!(connection_id, "rotating Slack config token");
     let rotated = match rotate_config_token_with_url(&http, base_url, &refresh_token).await {
