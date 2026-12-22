@@ -10,6 +10,7 @@ mod hook_logs;
 mod lookup;
 mod migrations;
 mod mute;
+mod permissions;
 mod prune;
 mod rate_limit;
 mod rename;

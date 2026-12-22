@@ -41,11 +41,10 @@ pub struct Database {
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         info!(path = %path.display(), "opening database");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        prepare_private_file(path)?;
         let conn = Connection::open(path)?;
         Self::configure_connection(&conn)?;
+        restrict_database_files(path);
         let db = Self {
             conn: Mutex::new(conn),
             hook_runner: std::sync::RwLock::new(None),
@@ -124,6 +123,67 @@ impl Database {
         Ok(())
     }
 }
+
+/// The database holds every synced message: keep it owner-only, like config
+/// and tokens (`SECURITY.md`). Create the store directory `0700` and the
+/// database file `0600` *before* SQLite opens it, so the `-wal` and `-shm`
+/// files SQLite creates next to it inherit the same mode.
+fn prepare_private_file(path: &Path) -> Result<(), DbError> {
+    if is_in_memory(path) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+        restrict_dir(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !path.exists() {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// `:memory:` and `file:` URIs are not plain files SQLite creates at `path`.
+fn is_in_memory(path: &Path) -> bool {
+    let s = path.as_os_str().to_string_lossy();
+    s == ":memory:" || s.starts_with("file:")
+}
+
+/// Tighten `void.db`, `void.db-wal` and `void.db-shm` to `0600` (databases
+/// created by older versions are `0644`). Best effort: a failure is logged.
+fn restrict_database_files(path: &Path) {
+    if is_in_memory(path) {
+        return;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let file = std::path::PathBuf::from(name);
+        if file.exists() {
+            if let Err(e) = crate::config::restrict_file(&file) {
+                tracing::warn!(path = %file.display(), error = %e, "cannot restrict database file permissions");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn restrict_dir(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+        tracing::warn!(path = %dir.display(), error = %e, "cannot restrict store directory permissions");
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_dir(_dir: &Path) {}
 
 #[cfg(test)]
 mod tests;

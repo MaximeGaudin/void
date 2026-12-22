@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Messages** — a message or conversation id given to `void reply`, `archive`, `snooze`, `messages` and the other commands that take one now resolves to the exact id first. Before, `tg-100` could pick `perso-tg-100` of another account, and `%` or `_` in an id acted as wildcards. A short id (`100`) still works when it matches one message; when it matches several, the command fails with an "ambiguous" error listing two candidates instead of picking one at random.
 - **Retention** — the `retention_days` prune also deletes hook logs older than the cutoff and snoozes left without messages. Hook logs keep the triggering message and the agent's full output, so they kept message content past retention and grew without bound.
 - **Inbox** — the `context` attached to an inbox, search or message row holds the 50 most recent messages of its thread, oldest first. It held the 50 oldest, so in a long Slack or Gmail thread or a Telegram chat it missed the message being shown and everything recent.
+- **Security** — the message database is owner-only: opening it sets the store directory to `0700` and `void.db`, `void.db-wal` and `void.db-shm` to `0600`, including databases created by earlier versions with `0644`. Before, any local user of a shared host could read every synced message and hook log.
 
 ## [0.16.0] - 2026-11-15
 
