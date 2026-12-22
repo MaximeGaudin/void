@@ -365,6 +365,12 @@ mod tests {
             &["sync", "--restart"][..],
             &["sync", "--clear-connector", "gmail"][..],
             &["sync", "--status", "--stop"][..],
+            &["sync", "start"][..],
+            &["sync", "start", "--daemon"][..],
+            &["sync", "stop"][..],
+            &["sync", "restart", "--daemon"][..],
+            &["sync", "clear"][..],
+            &["sync", "clear", "--connector", "gmail"][..],
             &["update"][..],
             &["update", "-y"][..],
             &["remote", "update"][..],
@@ -372,6 +378,21 @@ mod tests {
             assert!(validate_run_args(&args(a)).is_err(), "{a:?}");
         }
         assert!(validate_run_args(&args(&["remote", "status"])).is_ok());
+        assert!(validate_run_args(&args(&["sync", "status"])).is_ok());
+        assert!(validate_run_args(&args(&["sync", "--status"])).is_ok());
+    }
+
+    /// The generic `void download` (and its old per-connector spellings)
+    /// expose their `--out` to the agent download guard.
+    #[test]
+    fn out_targets_cover_the_generic_download() {
+        let a = args(&["download", "m1", "--out", "/x", "--index", "2"]);
+        assert!(validate_run_args(&a).is_ok());
+        assert_eq!(out_targets(&a), vec!["/x"]);
+        assert_eq!(
+            out_targets(&args(&["slack", "download", "m1", "--out=/y"])),
+            vec!["/y"]
+        );
     }
 
     #[cfg(unix)]
