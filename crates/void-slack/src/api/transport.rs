@@ -10,38 +10,32 @@ use super::types::SlackResponse;
 use super::SlackApiClient;
 use crate::error::SlackError;
 
+use void_core::http::{is_retryable_status, is_retryable_transport, RetryPolicy};
+
 pub(crate) const MAX_RETRIES: u32 = 5;
-const DEFAULT_RETRY_SECS: u64 = 5;
-/// Upper bound for one `Retry-After` wait: a huge value must not park a
-/// sync task for hours.
-pub(crate) const MAX_RETRY_WAIT_SECS: u64 = 120;
+/// Wait used when a `429` / `5xx` / `ratelimited` answer has no
+/// `Retry-After`.
+const DEFAULT_RETRY_WAIT: Duration = Duration::from_secs(5);
 
-/// Retries after a transport failure (1 + 2 + 4 s): enough for a dropped
-/// connection, short enough that a CLI command on a dead network fails
-/// fast.
-const MAX_TRANSPORT_RETRIES: u32 = 3;
-
-/// A transport failure (connection refused/reset, timeout, broken request)
-/// that is worth retrying for an idempotent call.
-fn is_retryable_transport(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request()
+/// Transport-error retries for idempotent calls: the shared policy (capped
+/// `Retry-After`, jittered exponential backoff) with 3 retries starting at
+/// 1 s, short enough that a CLI command on a dead network fails fast.
+fn transport_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_retries: 3,
+        initial_backoff: Duration::from_secs(1),
+        ..RetryPolicy::default()
+    }
 }
 
-/// Seconds to wait before retrying, from a `Retry-After` value, capped.
-pub(crate) fn retry_wait_secs(header: Option<&str>) -> u64 {
+/// Seconds to wait before retrying, from a `Retry-After` value (seconds or
+/// HTTP date), defaulted and capped like every other connector.
+pub(crate) fn retry_wait(header: Option<&str>) -> Duration {
+    let cap = RetryPolicy::default().max_retry_after;
     header
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_RETRY_SECS)
-        .min(MAX_RETRY_WAIT_SECS)
-}
-
-/// Backoff after the `attempt`-th transport failure (0-based): 1, 2, 4… s.
-fn transport_backoff(attempt: u32) -> Duration {
-    Duration::from_secs(1u64 << attempt.min(5)).min(Duration::from_secs(MAX_RETRY_WAIT_SECS))
-}
-
-fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+        .and_then(|v| void_core::http::parse_retry_after(v, chrono::Utc::now()))
+        .unwrap_or(DEFAULT_RETRY_WAIT)
+        .min(cap)
 }
 
 fn is_retryable_json(err: &str) -> bool {
@@ -49,11 +43,11 @@ fn is_retryable_json(err: &str) -> bool {
 }
 
 impl SlackApiClient {
-    /// `Retry-After` header (seconds) of a response, defaulted and capped.
-    fn retry_after(resp: &Response) -> u64 {
-        retry_wait_secs(
+    /// `Retry-After` of a response, defaulted and capped.
+    fn retry_after(resp: &Response) -> Duration {
+        retry_wait(
             resp.headers()
-                .get("retry-after")
+                .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok()),
         )
     }
@@ -82,10 +76,10 @@ impl SlackApiClient {
                 Ok(resp) => resp,
                 Err(e)
                     if idempotent
-                        && attempt < MAX_TRANSPORT_RETRIES
+                        && attempt < transport_policy().max_retries
                         && is_retryable_transport(&e) =>
                 {
-                    let wait = transport_backoff(attempt);
+                    let wait = transport_policy().backoff(attempt + 1);
                     warn!(error = %e, attempt, label, wait_secs = wait.as_secs(), "slack: transport error, retrying");
                     tokio::time::sleep(wait).await;
                     continue;
@@ -99,12 +93,12 @@ impl SlackApiClient {
                 if attempt < MAX_RETRIES {
                     warn!(
                         %status,
-                        wait_secs = wait,
+                        wait_secs = wait.as_secs(),
                         attempt,
                         label,
                         "slack: transient HTTP failure, backing off"
                     );
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -118,12 +112,12 @@ impl SlackApiClient {
                 if is_retryable_json(err) && attempt < MAX_RETRIES {
                     warn!(
                         error = %err,
-                        wait_secs = wait,
+                        wait_secs = wait.as_secs(),
                         attempt,
                         label,
                         "slack: transient API error, backing off"
                     );
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
             }
@@ -188,11 +182,16 @@ mod tests {
 
     #[test]
     fn retry_after_is_capped_and_defaulted() {
-        assert_eq!(retry_wait_secs(Some("0")), 0);
-        assert_eq!(retry_wait_secs(Some("30")), 30);
-        assert_eq!(retry_wait_secs(Some("100000")), MAX_RETRY_WAIT_SECS);
-        assert_eq!(retry_wait_secs(Some("soon")), DEFAULT_RETRY_SECS);
-        assert_eq!(retry_wait_secs(None), DEFAULT_RETRY_SECS);
+        assert_eq!(retry_wait(Some("0")), Duration::ZERO);
+        assert_eq!(retry_wait(Some("30")), Duration::from_secs(30));
+        assert_eq!(retry_wait(Some("100000")), Duration::from_secs(120));
+        assert_eq!(retry_wait(Some("soon")), DEFAULT_RETRY_WAIT);
+        assert_eq!(retry_wait(None), DEFAULT_RETRY_WAIT);
+        // HTTP-date form, now supported through void_core::http.
+        assert_eq!(
+            retry_wait(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Duration::ZERO
+        );
     }
 
     #[test]

@@ -127,9 +127,8 @@ pub(crate) async fn update_manifest_with_url(
 /// HTTP client for the tooling / manifest API, with the same kind of limits
 /// as the Web API client: a stalled call must fail, not hang sync startup.
 fn manifest_http_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(void_core::http::client_builder()
         .timeout(std::time::Duration::from_secs(30))
-        .connect_timeout(std::time::Duration::from_secs(10))
         .build()?)
 }
 

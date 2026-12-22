@@ -27,9 +27,8 @@ pub struct SlackApiClient {
 
 impl SlackApiClient {
     fn build_http_client() -> Result<reqwest::Client, SlackError> {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .connect_timeout(std::time::Duration::from_secs(10))
+        // Shared defaults: 10 s connect, 60 s request, void User-Agent.
+        void_core::http::client_builder()
             .build()
             .map_err(|e| SlackError::Other(format!("failed to build HTTP client: {e}")))
     }
