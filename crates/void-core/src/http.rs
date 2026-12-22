@@ -440,11 +440,8 @@ mod tests {
 
     #[tokio::test]
     async fn post_is_sent_once_unless_caller_opts_in() {
-        let (server, calls) = server_with(vec![
-            ResponseTemplate::new(503),
-            ResponseTemplate::new(200),
-        ])
-        .await;
+        let (server, calls) =
+            server_with(vec![ResponseTemplate::new(503), ResponseTemplate::new(200)]).await;
         let c = client().unwrap();
         let url = format!("{}/x", server.uri());
         let resp = send_with_retry(c.post(&url).body("m"), &fast(), &CancellationToken::new())
@@ -486,9 +483,10 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_interrupts_a_retry_wait() {
-        let (server, _) =
-            server_with(vec![ResponseTemplate::new(429).insert_header("Retry-After", "3600")])
-                .await;
+        let (server, _) = server_with(vec![
+            ResponseTemplate::new(429).insert_header("Retry-After", "3600")
+        ])
+        .await;
         let policy = RetryPolicy {
             max_retry_after: Duration::from_secs(3600),
             ..fast()

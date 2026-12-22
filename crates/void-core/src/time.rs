@@ -414,7 +414,11 @@ mod tests {
 
     #[test]
     fn huge_durations_are_rejected_without_panic() {
-        for s in ["99999999999999999d", "99999999999999999w", "9999999999999999m"] {
+        for s in [
+            "99999999999999999d",
+            "99999999999999999w",
+            "9999999999999999m",
+        ] {
             assert!(
                 matches!(
                     parse_instant(s, &now(), eight()),
@@ -453,7 +457,16 @@ mod tests {
 
     #[test]
     fn garbage_is_rejected() {
-        for s in ["", "   ", "0m", "someday", "25:00", "2026-13-01", "-5m", "3x"] {
+        for s in [
+            "",
+            "   ",
+            "0m",
+            "someday",
+            "25:00",
+            "2026-13-01",
+            "-5m",
+            "3x",
+        ] {
             assert!(parse_instant(s, &now(), eight()).is_err(), "{s:?}");
         }
     }
@@ -481,8 +494,8 @@ mod tests {
         let now = CAIRO.with_ymd_and_hms(2026, 4, 20, 12, 0, 0).unwrap();
         let got = parse_instant("2026-04-24", &now, NaiveTime::MIN).unwrap();
         assert_eq!(got.to_rfc3339(), "2026-04-23T22:00:00+00:00");
-        let start = start_of_local_day(&CAIRO, NaiveDate::from_ymd_opt(2026, 4, 24).unwrap())
-            .unwrap();
+        let start =
+            start_of_local_day(&CAIRO, NaiveDate::from_ymd_opt(2026, 4, 24).unwrap()).unwrap();
         assert_eq!(start, got);
     }
 
@@ -490,8 +503,14 @@ mod tests {
     fn local_date_keywords_and_iso() {
         let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
         assert_eq!(parse_local_date("today", &now()).unwrap(), d(2026, 12, 23));
-        assert_eq!(parse_local_date("Tomorrow", &now()).unwrap(), d(2026, 12, 24));
-        assert_eq!(parse_local_date("yesterday", &now()).unwrap(), d(2026, 12, 22));
+        assert_eq!(
+            parse_local_date("Tomorrow", &now()).unwrap(),
+            d(2026, 12, 24)
+        );
+        assert_eq!(
+            parse_local_date("yesterday", &now()).unwrap(),
+            d(2026, 12, 22)
+        );
         assert_eq!(
             parse_local_date(" 2026-02-28 ", &now()).unwrap(),
             d(2026, 2, 28)

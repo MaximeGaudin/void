@@ -185,8 +185,8 @@ where
             "poll interval below the minimum, using the minimum"
         );
     }
-    let catch_up_after = chrono::Duration::from_std(interval + CATCH_UP_GRACE)
-        .unwrap_or(chrono::Duration::MAX);
+    let catch_up_after =
+        chrono::Duration::from_std(interval + CATCH_UP_GRACE).unwrap_or(chrono::Duration::MAX);
 
     if !spec.poll_immediately && !sleep_until_due(interval, &cancel).await {
         return Ok(());
@@ -250,7 +250,9 @@ async fn sleep_until_due(delay: Duration, cancel: &CancellationToken) -> bool {
         Utc::now() + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX);
     loop {
         let mono_left = mono_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let wall_left = (wall_deadline - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+        let wall_left = (wall_deadline - Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO);
         let left = mono_left.min(wall_left);
         if left.is_zero() {
             return true;
@@ -477,7 +479,10 @@ mod tests {
             },
         ));
         tokio::time::sleep(Duration::from_secs(30)).await;
-        assert!(seen.lock().unwrap().is_empty(), "first poll waits one interval");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "first poll waits one interval"
+        );
         tokio::time::sleep(Duration::from_secs(95)).await;
         // Paused tokio time does not move the wall clock, so the second poll
         // sees a recent success.
