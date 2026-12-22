@@ -169,7 +169,10 @@ impl Server {
                         match stream.peer_cred() {
                             Ok(cred) if cred.uid() == uid => {}
                             Ok(cred) => {
-                                warn!(peer_uid = cred.uid(), "refusing WhatsApp RPC connection from another user");
+                                warn!(
+                                    peer_uid = cred.uid(),
+                                    "refusing WhatsApp RPC connection from another user"
+                                );
                                 continue;
                             }
                             Err(e) => {
@@ -309,9 +312,9 @@ async fn dispatch(
     let connection_id = request.connection_id.clone();
     let handler = handlers.read().await.get(&connection_id).cloned();
     let Some(connector) = handler else {
-        return RpcResponse::error(
-            format!("no WhatsApp connection registered for '{connection_id}'"),
-        );
+        return RpcResponse::error(format!(
+            "no WhatsApp connection registered for '{connection_id}'"
+        ));
     };
 
     match connector.dispatch_rpc(request.method).await {

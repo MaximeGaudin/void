@@ -154,9 +154,7 @@ pub fn build_applescript(to: &str, content: &MessageContent) -> Result<String> {
 pub fn split_reply_id<'a>(connection_id: &str, reply_id: &'a str) -> (Option<&'a str>, &'a str) {
     let prefix = format!("imessage_{connection_id}_");
     if let Some(pos) = reply_id.rfind(&prefix) {
-        let conv = reply_id[..pos]
-            .strip_suffix(':')
-            .filter(|c| !c.is_empty());
+        let conv = reply_id[..pos].strip_suffix(':').filter(|c| !c.is_empty());
         return (conv, &reply_id[pos + prefix.len()..]);
     }
     match reply_id.rsplit_once(':') {
@@ -236,9 +234,11 @@ pub async fn execute_applescript(script: &str) -> Result<()> {
 
 /// Highest `message.ROWID` in the store; rows written by a send come after it.
 pub fn max_rowid(conn: &rusqlite::Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| {
-        r.get(0)
-    })?)
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 /// State of a send in `chat.db`.

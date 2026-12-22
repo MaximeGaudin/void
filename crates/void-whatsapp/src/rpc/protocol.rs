@@ -173,11 +173,9 @@ mod tests {
 
     #[test]
     fn response_round_trip_media() {
-        let resp = RpcResponse::ok(
-            RpcResult::MediaBytes {
-                data_base64: "AQID".into(),
-            },
-        );
+        let resp = RpcResponse::ok(RpcResult::MediaBytes {
+            data_base64: "AQID".into(),
+        });
         let line = resp.encode_line().unwrap();
         let parsed = RpcResponse::decode_line(&line).unwrap();
         assert_eq!(parsed, resp);

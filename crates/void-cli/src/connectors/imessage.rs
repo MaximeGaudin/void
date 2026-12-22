@@ -56,10 +56,12 @@ fn build(
         sync.poll_interval_secs(void_imessage::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS);
     let connector =
         void_imessage::connector::ImessageConnector::new(&connection.id, db_path, poll_secs);
-    Ok(Arc::new(match settings_u32(&connection.settings, "backfill_days") {
-        Some(days) => connector.with_backfill_days(u64::from(days)),
-        None => connector,
-    }))
+    Ok(Arc::new(
+        match settings_u32(&connection.settings, "backfill_days") {
+            Some(days) => connector.with_backfill_days(u64::from(days)),
+            None => connector,
+        },
+    ))
 }
 
 /// Expand a leading `~` so a config written by hand still resolves.

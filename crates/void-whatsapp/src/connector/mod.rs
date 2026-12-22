@@ -291,8 +291,11 @@ impl WhatsAppConnector {
         let bot_future = bot.run().await?;
         // wa-rs retries a failed connect forever: offline, this would never
         // return.
-        match tokio::time::timeout(CONNECT_TIMEOUT, self.await_ready(bot_future, &mut rx, false))
-            .await
+        match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.await_ready(bot_future, &mut rx, false),
+        )
+        .await
         {
             Ok(result) => result,
             Err(_) => {

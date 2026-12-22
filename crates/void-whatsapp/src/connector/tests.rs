@@ -100,7 +100,10 @@ async fn cli_side_connection_stores_incoming_messages() {
         .find_message_by_external_id("c", "MSG1")
         .unwrap()
         .expect("message stored by the CLI-side connection");
-    assert_eq!(stored.body.as_deref(), Some("hello while the daemon was down"));
+    assert_eq!(
+        stored.body.as_deref(),
+        Some("hello while the daemon was down")
+    );
     // The on-disk store next to the session file holds it, not a scratch DB.
     assert!(dir.join("void.db").exists());
     std::fs::remove_dir_all(&dir).ok();
@@ -1136,32 +1139,17 @@ fn determine_media_type_heic_and_heif_are_images() {
 #[test]
 fn determine_media_type_heic_declares_jpeg_because_we_transcode() {
     // With the `heic` feature we transcode before upload, so MIME is JPEG.
-    assert_eq!(
-        media::determine_media_type("IMG_0042.heic").1,
-        "image/jpeg"
-    );
-    assert_eq!(
-        media::determine_media_type("IMG_0042.heif").1,
-        "image/jpeg"
-    );
-    assert_eq!(
-        media::determine_media_type("IMG_0042.HEIC").1,
-        "image/jpeg"
-    );
+    assert_eq!(media::determine_media_type("IMG_0042.heic").1, "image/jpeg");
+    assert_eq!(media::determine_media_type("IMG_0042.heif").1, "image/jpeg");
+    assert_eq!(media::determine_media_type("IMG_0042.HEIC").1, "image/jpeg");
 }
 
 #[cfg(not(feature = "heic"))]
 #[test]
 fn determine_media_type_does_not_lie_about_heic_without_feature() {
     // Without libheif we must not announce image/jpeg over raw HEIC bytes.
-    assert_eq!(
-        media::determine_media_type("IMG_0042.heic").1,
-        "image/heic"
-    );
-    assert_eq!(
-        media::determine_media_type("IMG_0042.heif").1,
-        "image/heif"
-    );
+    assert_eq!(media::determine_media_type("IMG_0042.heic").1, "image/heic");
+    assert_eq!(media::determine_media_type("IMG_0042.heif").1, "image/heif");
 }
 
 #[test]
@@ -1515,7 +1503,13 @@ fn seed_conversation(db: &void_core::db::Database, jid: &str, name: &str, unread
 fn live_group_message_keeps_the_history_name_and_unread_count() {
     let db = void_core::db::Database::open_in_memory().unwrap();
     seed_conversation(&db, "120363@g.us", "Family", 4);
-    let info = live_info("M1", "120363@g.us", "33611111111@s.whatsapp.net", false, "Bob");
+    let info = live_info(
+        "M1",
+        "120363@g.us",
+        "33611111111@s.whatsapp.net",
+        false,
+        "Bob",
+    );
 
     sync::handle_message(&db, "c", &text_msg("hi"), &info, &OwnIdentity::default()).unwrap();
 
@@ -1577,7 +1571,9 @@ fn normalize_recipient_strips_phone_formatting() {
         "33612345678@s.whatsapp.net"
     );
     assert_eq!(
-        normalize_recipient("+33 6 12 34 56 78").unwrap().to_string(),
+        normalize_recipient("+33 6 12 34 56 78")
+            .unwrap()
+            .to_string(),
         "33612345678@s.whatsapp.net"
     );
     assert_eq!(
@@ -1591,7 +1587,9 @@ fn normalize_recipient_strips_phone_formatting() {
 #[test]
 fn normalize_recipient_refuses_an_unresolved_name() {
     let err = normalize_recipient("#Family").unwrap_err();
-    assert!(err.to_string().contains("no WhatsApp conversation named 'Family'"));
+    assert!(err
+        .to_string()
+        .contains("no WhatsApp conversation named 'Family'"));
 }
 
 #[test]
@@ -1604,7 +1602,11 @@ fn normalize_recipient_refuses_bogus_jids() {
 
 #[test]
 fn normalize_recipient_keeps_valid_jids() {
-    for jid in ["120363@g.us", "94004066660357@lid", "33612345678@s.whatsapp.net"] {
+    for jid in [
+        "120363@g.us",
+        "94004066660357@lid",
+        "33612345678@s.whatsapp.net",
+    ] {
         assert_eq!(normalize_recipient(jid).unwrap().to_string(), jid);
     }
 }
@@ -1627,13 +1629,22 @@ fn inbound_lid_message_lands_in_the_conversation_of_a_send_to_the_phone() {
     info.source.sender_alt = Some(parse_jid(PN).unwrap());
     sync::handle_message(&db, "c", &text_msg("hello back"), &info, &identity).unwrap();
 
-    let reply = db.find_message_by_external_id("c", "REPLY1").unwrap().unwrap();
+    let reply = db
+        .find_message_by_external_id("c", "REPLY1")
+        .unwrap()
+        .unwrap();
     assert_eq!(reply.conversation_id, format!("wa_c_{PN}"));
-    assert!(db.get_conversation(&format!("wa_c_{LID}")).unwrap().is_none());
+    assert!(db
+        .get_conversation(&format!("wa_c_{LID}"))
+        .unwrap()
+        .is_none());
 
     // Once the pair is known, a later send to the LID joins it too.
     sync::store_sent_message(&db, "c", &identity, LID, "SENT2", &text_msg("again"), 200).unwrap();
-    let sent = db.find_message_by_external_id("c", "SENT2").unwrap().unwrap();
+    let sent = db
+        .find_message_by_external_id("c", "SENT2")
+        .unwrap()
+        .unwrap();
     assert_eq!(sent.conversation_id, format!("wa_c_{PN}"));
 }
 
@@ -1652,7 +1663,10 @@ fn unrelated_jids_are_not_merged() {
 fn transfer_timeout_grows_with_size_and_is_capped() {
     use super::media::transfer_timeout;
     assert_eq!(transfer_timeout(0), std::time::Duration::from_secs(30));
-    assert_eq!(transfer_timeout(10_000_000), std::time::Duration::from_secs(130));
+    assert_eq!(
+        transfer_timeout(10_000_000),
+        std::time::Duration::from_secs(130)
+    );
     assert_eq!(transfer_timeout(u64::MAX), MAX_TRANSFER_TIMEOUT);
 }
 
@@ -1706,9 +1720,11 @@ fn quoted_id_through_an_ephemeral_wrapper() {
         ..Default::default()
     };
     let msg = WaMessage {
-        ephemeral_message: Some(Box::new(wa_rs_proto::whatsapp::message::FutureProofMessage {
-            message: Some(Box::new(inner)),
-        })),
+        ephemeral_message: Some(Box::new(
+            wa_rs_proto::whatsapp::message::FutureProofMessage {
+                message: Some(Box::new(inner)),
+            },
+        )),
         ..Default::default()
     };
     assert_eq!(extract::extract_quoted_id(&msg).as_deref(), Some("ORIG2"));
@@ -1761,8 +1777,16 @@ fn own_messages_get_the_same_sender_on_every_path() {
     sync::handle_message(&db, "c", &text_msg("from phone"), &info, &identity).unwrap();
 
     // Sent by void.
-    sync::store_sent_message(&db, "c", &identity, chat, "SENT", &text_msg("from void"), 100)
-        .unwrap();
+    sync::store_sent_message(
+        &db,
+        "c",
+        &identity,
+        chat,
+        "SENT",
+        &text_msg("from void"),
+        100,
+    )
+    .unwrap();
 
     // History.
     let conv = wa_rs_proto::whatsapp::Conversation {
@@ -1812,7 +1836,11 @@ fn context_window_joins_within_an_hour_and_splits_after() {
     let db = void_core::db::Database::open_in_memory().unwrap();
     let identity = OwnIdentity::default();
     let chat = "33622222222@s.whatsapp.net";
-    for (id, ts) in [("A", 1_000), ("B", 1_000 + 3_600), ("C", 1_000 + 3_600 + 3_601)] {
+    for (id, ts) in [
+        ("A", 1_000),
+        ("B", 1_000 + 3_600),
+        ("C", 1_000 + 3_600 + 3_601),
+    ] {
         sync::store_sent_message(&db, "c", &identity, chat, id, &text_msg(id), ts).unwrap();
     }
     let ctx = |id| {
@@ -1824,7 +1852,10 @@ fn context_window_joins_within_an_hour_and_splits_after() {
     };
     assert_eq!(ctx("A"), ctx("B"));
     assert_ne!(ctx("B"), ctx("C"));
-    assert_eq!(ctx("C"), format!("wa_c-group-{chat}-{}", 1_000 + 3_600 + 3_601));
+    assert_eq!(
+        ctx("C"),
+        format!("wa_c-group-{chat}-{}", 1_000 + 3_600 + 3_601)
+    );
 }
 
 // -- remaining WA-18 cases --
@@ -1859,8 +1890,14 @@ fn reactions_are_added_replaced_and_removed_per_sender() {
     let chat = "120363@g.us";
     let bob = "33611111111@s.whatsapp.net";
     let carol = "33633333333@s.whatsapp.net";
-    sync::handle_message(&db, "c", &text_msg("hi"), &live_info("T", chat, bob, false, "Bob"), &identity)
-        .unwrap();
+    sync::handle_message(
+        &db,
+        "c",
+        &text_msg("hi"),
+        &live_info("T", chat, bob, false, "Bob"),
+        &identity,
+    )
+    .unwrap();
 
     let react = |id: &str, sender: &str, emoji: &str| {
         let info = live_info(id, chat, sender, false, "x");
@@ -1889,9 +1926,21 @@ fn reactions_are_added_replaced_and_removed_per_sender() {
 #[test]
 fn reaction_to_an_unknown_message_is_ignored() {
     let db = void_core::db::Database::open_in_memory().unwrap();
-    let info = live_info("R", "120363@g.us", "33611111111@s.whatsapp.net", false, "Bob");
-    sync::handle_message(&db, "c", &reaction_msg("MISSING", "👍"), &info, &OwnIdentity::default())
-        .unwrap();
+    let info = live_info(
+        "R",
+        "120363@g.us",
+        "33611111111@s.whatsapp.net",
+        false,
+        "Bob",
+    );
+    sync::handle_message(
+        &db,
+        "c",
+        &reaction_msg("MISSING", "👍"),
+        &info,
+        &OwnIdentity::default(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1900,13 +1949,29 @@ fn reaction_replaces_non_object_metadata() {
     let identity = OwnIdentity::default();
     let chat = "120363@g.us";
     let bob = "33611111111@s.whatsapp.net";
-    sync::handle_message(&db, "c", &text_msg("hi"), &live_info("T", chat, bob, false, "Bob"), &identity)
-        .unwrap();
-    let id = db.find_message_by_external_id("c", "T").unwrap().unwrap().id;
+    sync::handle_message(
+        &db,
+        "c",
+        &text_msg("hi"),
+        &live_info("T", chat, bob, false, "Bob"),
+        &identity,
+    )
+    .unwrap();
+    let id = db
+        .find_message_by_external_id("c", "T")
+        .unwrap()
+        .unwrap()
+        .id;
     db.update_message_metadata(&id, &serde_json::json!("garbage"))
         .unwrap();
-    sync::handle_message(&db, "c", &reaction_msg("T", "👍"), &live_info("R", chat, bob, false, "Bob"), &identity)
-        .unwrap();
+    sync::handle_message(
+        &db,
+        "c",
+        &reaction_msg("T", "👍"),
+        &live_info("R", chat, bob, false, "Bob"),
+        &identity,
+    )
+    .unwrap();
     assert_eq!(reactions_of(&db, "T")[0]["emoji"], "👍");
 }
 
@@ -1932,21 +1997,34 @@ fn message_without_content_is_not_stored_and_wrapped_text_is() {
     let db = void_core::db::Database::open_in_memory().unwrap();
     let chat = "33622222222@s.whatsapp.net";
     let info = live_info("EMPTY", chat, chat, false, "Alice");
-    let stored =
-        sync::handle_message(&db, "c", &WaMessage::default(), &info, &OwnIdentity::default())
-            .unwrap();
+    let stored = sync::handle_message(
+        &db,
+        "c",
+        &WaMessage::default(),
+        &info,
+        &OwnIdentity::default(),
+    )
+    .unwrap();
     assert!(stored.is_none());
-    assert!(db.find_message_by_external_id("c", "EMPTY").unwrap().is_none());
+    assert!(db
+        .find_message_by_external_id("c", "EMPTY")
+        .unwrap()
+        .is_none());
 
     let wrapped = WaMessage {
-        ephemeral_message: Some(Box::new(wa_rs_proto::whatsapp::message::FutureProofMessage {
-            message: Some(Box::new(text_msg("disappearing"))),
-        })),
+        ephemeral_message: Some(Box::new(
+            wa_rs_proto::whatsapp::message::FutureProofMessage {
+                message: Some(Box::new(text_msg("disappearing"))),
+            },
+        )),
         ..Default::default()
     };
     let info = live_info("WRAPPED", chat, chat, false, "Alice");
     sync::handle_message(&db, "c", &wrapped, &info, &OwnIdentity::default()).unwrap();
-    let msg = db.find_message_by_external_id("c", "WRAPPED").unwrap().unwrap();
+    let msg = db
+        .find_message_by_external_id("c", "WRAPPED")
+        .unwrap()
+        .unwrap();
     assert_eq!(msg.body.as_deref(), Some("disappearing"));
 }
 
@@ -2002,7 +2080,10 @@ fn sent_media_reply_keeps_its_quoted_id() {
         10,
     )
     .unwrap();
-    let stored = db.find_message_by_external_id("c", "SENTIMG").unwrap().unwrap();
+    let stored = db
+        .find_message_by_external_id("c", "SENTIMG")
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.reply_to_id.as_deref(), Some("ORIG"));
     assert_eq!(stored.body.as_deref(), Some("look"));
 }
@@ -2011,8 +2092,16 @@ fn sent_media_reply_keeps_its_quoted_id() {
 fn context_id_falls_back_when_the_previous_message_has_none() {
     let db = void_core::db::Database::open_in_memory().unwrap();
     let chat = "33622222222@s.whatsapp.net";
-    sync::store_sent_message(&db, "c", &OwnIdentity::default(), chat, "A", &text_msg("a"), 100)
-        .unwrap();
+    sync::store_sent_message(
+        &db,
+        "c",
+        &OwnIdentity::default(),
+        chat,
+        "A",
+        &text_msg("a"),
+        100,
+    )
+    .unwrap();
     // Strip A's context id, as rows stored before context groups existed.
     let mut a = db.find_message_by_external_id("c", "A").unwrap().unwrap();
     a.context_id = None;
@@ -2021,10 +2110,21 @@ fn context_id_falls_back_when_the_previous_message_has_none() {
     a.id = "wa_c_A0".into();
     a.timestamp = 150;
     db.upsert_message(&a).unwrap();
-    sync::store_sent_message(&db, "c", &OwnIdentity::default(), chat, "B", &text_msg("b"), 200)
-        .unwrap();
+    sync::store_sent_message(
+        &db,
+        "c",
+        &OwnIdentity::default(),
+        chat,
+        "B",
+        &text_msg("b"),
+        200,
+    )
+    .unwrap();
     let b = db.find_message_by_external_id("c", "B").unwrap().unwrap();
-    assert_eq!(b.context_id.as_deref(), Some(format!("wa_c-group-{chat}-150").as_str()));
+    assert_eq!(
+        b.context_id.as_deref(),
+        Some(format!("wa_c-group-{chat}-150").as_str())
+    );
 }
 
 fn fake_upload() -> wa_rs::upload::UploadResponse {
@@ -2059,9 +2159,15 @@ fn media_message_document_keeps_its_file_name_and_caption_goes_on_images() {
         height: Some(1),
         thumbnail: None,
     };
-    let img = media::media_message(prepared, fake_upload(), Some("cap"), "a.png", quoting("Q").map(|b| *b))
-        .image_message
-        .expect("image");
+    let img = media::media_message(
+        prepared,
+        fake_upload(),
+        Some("cap"),
+        "a.png",
+        quoting("Q").map(|b| *b),
+    )
+    .image_message
+    .expect("image");
     assert_eq!(img.caption.as_deref(), Some("cap"));
     assert_eq!(img.context_info.unwrap().stanza_id.as_deref(), Some("Q"));
 }

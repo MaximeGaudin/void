@@ -10,7 +10,7 @@ mod tests;
 
 pub use client::{download_media, reply_message, send_message};
 pub use protocol::{
-    check_rpc_content, message_content_to_rpc, rpc_to_message_content, RpcContent, RpcDownloadParams, RpcMethod,
-    RpcRequest, RpcResponse, RpcResult,
+    check_rpc_content, message_content_to_rpc, rpc_to_message_content, RpcContent,
+    RpcDownloadParams, RpcMethod, RpcRequest, RpcResponse, RpcResult,
 };
 pub use server::Server;

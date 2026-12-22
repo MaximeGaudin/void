@@ -46,7 +46,13 @@ impl Fixture {
             .execute(
                 "INSERT INTO message (ROWID, guid, text, handle_id, service, date)
                  VALUES (?1, ?2, ?3, ?4, 'iMessage', ?5)",
-                rusqlite::params![rowid, format!("g{rowid}"), text, self.handle, apple_ns(unix)],
+                rusqlite::params![
+                    rowid,
+                    format!("g{rowid}"),
+                    text,
+                    self.handle,
+                    apple_ns(unix)
+                ],
             )
             .unwrap();
         join_chat(&self.conn, self.chat, rowid);
@@ -217,7 +223,10 @@ async fn fresh_row_without_chat_join_is_retried_not_misfiled() {
         .find_message_by_external_id(CONN, &format!("imessage_{CONN}_g1"))
         .unwrap()
         .unwrap();
-    assert_eq!(msg.conversation_id, format!("im_{CONN}_iMessage;-;+15551234567"));
+    assert_eq!(
+        msg.conversation_id,
+        format!("im_{CONN}_iMessage;-;+15551234567")
+    );
 }
 
 // -- tapbacks, attachments, edits (IMSG-06) --
@@ -302,7 +311,10 @@ async fn attachment_row_gets_a_media_type_and_a_readable_body() {
     let msg = message(&db, 1);
     assert_eq!(msg.media_type.as_deref(), Some("image"));
     assert_eq!(msg.body.as_deref(), Some("📎 IMG_1.HEIC"));
-    assert_eq!(msg.metadata.unwrap()["attachments"][0]["mime_type"], "image/heic");
+    assert_eq!(
+        msg.metadata.unwrap()["attachments"][0]["mime_type"],
+        "image/heic"
+    );
 }
 
 #[tokio::test]
@@ -405,9 +417,7 @@ fn store_change_filter_matches_the_database_files_only() {
 #[test]
 fn store_signature_changes_on_writes_not_reads() {
     let f = fixture();
-    f.conn
-        .pragma_update(None, "journal_mode", "WAL")
-        .unwrap();
+    f.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     // The first open may create the WAL; Messages keeps one open anyway.
     drop(store::open_read_only(&f.path).unwrap());
     let before = store_signature(&f.path);
@@ -424,9 +434,7 @@ fn store_signature_changes_on_writes_not_reads() {
 #[tokio::test]
 async fn new_row_is_synced_without_waiting_for_the_interval() {
     let f = fixture();
-    f.conn
-        .pragma_update(None, "journal_mode", "WAL")
-        .unwrap();
+    f.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     let db = Arc::new(Database::open_in_memory().unwrap());
     let cancel = CancellationToken::new();
     let task = {
@@ -501,10 +509,16 @@ async fn chat_display_name_wins_and_follows_renames() {
     let db = Arc::new(Database::open_in_memory().unwrap());
     poll(&db, &f.path, 15).await;
     let id = format!("im_{CONN}_iMessage;+;chat8");
-    assert_eq!(db.get_conversation(&id).unwrap().unwrap().name.as_deref(), Some("Family"));
+    assert_eq!(
+        db.get_conversation(&id).unwrap().unwrap().name.as_deref(),
+        Some("Family")
+    );
 
     f.conn
-        .execute("UPDATE chat SET display_name = 'Famille' WHERE ROWID = ?1", [group])
+        .execute(
+            "UPDATE chat SET display_name = 'Famille' WHERE ROWID = ?1",
+            [group],
+        )
         .unwrap();
     f.conn
         .execute(
@@ -514,7 +528,10 @@ async fn chat_display_name_wins_and_follows_renames() {
         .unwrap();
     join_chat(&f.conn, group, 2);
     poll(&db, &f.path, 15).await;
-    assert_eq!(db.get_conversation(&id).unwrap().unwrap().name.as_deref(), Some("Famille"));
+    assert_eq!(
+        db.get_conversation(&id).unwrap().unwrap().name.as_deref(),
+        Some("Famille")
+    );
 }
 
 // -- resilience (IMSG-10) --
@@ -572,7 +589,10 @@ async fn own_message_is_sent_by_me_in_its_chat() {
     poll(&db, &f.path, 15).await;
     let msg = message(&db, 1);
     assert_eq!(msg.sender, "me");
-    assert_eq!(msg.conversation_id, format!("im_{CONN}_iMessage;-;+15551234567"));
+    assert_eq!(
+        msg.conversation_id,
+        format!("im_{CONN}_iMessage;-;+15551234567")
+    );
 }
 
 /// A settled row with neither a chat nor a handle is bookkeeping: skipped,

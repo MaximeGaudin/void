@@ -140,7 +140,9 @@ fn classify_open_error(path: &Path, source: rusqlite::Error) -> StoreError {
         };
     }
     match std::fs::File::open(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error() == Some(13) => {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error() == Some(13) =>
+        {
             StoreError::Unreadable(path.to_path_buf())
         }
         _ => StoreError::AccessDenied(path.to_path_buf()),
@@ -378,7 +380,9 @@ fn fetch_where(
             let text: Option<String> = row.get(2)?;
             let blob: Option<Vec<u8>> = row.get(3)?;
             let opt_time = |idx: usize| -> rusqlite::Result<i64> {
-                Ok(apple_time_to_unix(row.get::<_, Option<i64>>(idx)?.unwrap_or(0)))
+                Ok(apple_time_to_unix(
+                    row.get::<_, Option<i64>>(idx)?.unwrap_or(0),
+                ))
             };
             Ok(ImessageRow {
                 rowid: row.get(0)?,

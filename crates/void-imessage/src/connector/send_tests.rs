@@ -3,11 +3,11 @@
 use std::path::PathBuf;
 use void_core::models::MessageContent;
 
-use super::test_fixtures::make_chat_db;
 use super::send::{
     build_applescript, escape_applescript_string, find_sent_message, max_rowid, SendTarget,
     SentCheck,
 };
+use super::test_fixtures::make_chat_db;
 use super::test_fixtures::{add_chat, add_handle, join_chat};
 
 #[test]
@@ -128,7 +128,15 @@ fn buddy(handle: &str) -> SendTarget {
 }
 
 /// Insert an outgoing row (ROWID, guid, handle, error, is_sent) and join it.
-fn outgoing(conn: &rusqlite::Connection, rowid: i64, guid: &str, handle: i64, error: i64, sent: i64, chat: Option<i64>) {
+fn outgoing(
+    conn: &rusqlite::Connection,
+    rowid: i64,
+    guid: &str,
+    handle: i64,
+    error: i64,
+    sent: i64,
+    chat: Option<i64>,
+) {
     conn.execute(
         "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, error, is_sent, date)
          VALUES (?1, ?2, 'x', ?3, 1, ?4, ?5, 0)",
@@ -328,7 +336,10 @@ fn text(body: &str) -> MessageContent {
 #[test]
 fn build_applescript_addresses_the_handle_of_a_one_to_one_chat_guid() {
     let script = build_applescript("iMessage;-;+15551234567", &text("hi")).unwrap();
-    assert!(script.contains(r#"buddy "+15551234567" of targetService"#), "{script}");
+    assert!(
+        script.contains(r#"buddy "+15551234567" of targetService"#),
+        "{script}"
+    );
     assert!(script.contains("service type = iMessage"), "{script}");
     assert!(!script.contains("iMessage;-;"), "{script}");
 }
@@ -389,7 +400,10 @@ fn parse_target_forms() {
         }
     );
     // An empty identifier is not a GUID.
-    assert!(matches!(parse_target("iMessage;-;"), SendTarget::Buddy { .. }));
+    assert!(matches!(
+        parse_target("iMessage;-;"),
+        SendTarget::Buddy { .. }
+    ));
 }
 
 /// `void reply` passes the stored external id `imessage_<conn>_<guid>`. The
@@ -459,7 +473,10 @@ fn reply_to_an_unknown_message_is_an_error_not_a_bogus_buddy() {
 fn split_reply_id_handles_all_forms() {
     use super::send::split_reply_id;
     assert_eq!(split_reply_id("c", "imessage_c_G"), (None, "G"));
-    assert_eq!(split_reply_id("c", "conv:imessage_c_G"), (Some("conv"), "G"));
+    assert_eq!(
+        split_reply_id("c", "conv:imessage_c_G"),
+        (Some("conv"), "G")
+    );
     // A connection id containing ':' does not break the split.
     assert_eq!(split_reply_id("a:b", "imessage_a:b_G"), (None, "G"));
     assert_eq!(split_reply_id("c", "G"), (None, "G"));

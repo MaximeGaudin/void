@@ -52,7 +52,6 @@ impl TerminalReason {
             _ => None,
         }
     }
-
 }
 
 impl std::fmt::Display for TerminalReason {
@@ -162,8 +161,10 @@ mod tests {
                 raw: None,
             })
         };
-        assert!(TerminalReason::from_event(&failure(ConnectFailureReason::MainDeviceGone))
-            .is_some_and(|r| matches!(r, TerminalReason::LoggedOut(_))));
+        assert!(
+            TerminalReason::from_event(&failure(ConnectFailureReason::MainDeviceGone))
+                .is_some_and(|r| matches!(r, TerminalReason::LoggedOut(_)))
+        );
         // wa-rs retries these itself: not terminal.
         assert_eq!(
             TerminalReason::from_event(&failure(ConnectFailureReason::ServiceUnavailable)),
@@ -178,9 +179,7 @@ mod tests {
     #[test]
     fn ordinary_events_are_not_terminal() {
         assert_eq!(
-            TerminalReason::from_event(&Event::Disconnected(
-                wa_rs::types::events::Disconnected
-            )),
+            TerminalReason::from_event(&Event::Disconnected(wa_rs::types::events::Disconnected)),
             None
         );
     }

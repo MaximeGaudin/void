@@ -69,9 +69,9 @@ async fn run_sync_with(
                 failures += 1;
                 error!(connection_id, error = %e, failures, "iMessage poll error");
                 if failures >= max_failures {
-                    return Err(e.context(format!(
-                        "iMessage sync failed {failures} times in a row"
-                    )));
+                    return Err(
+                        e.context(format!("iMessage sync failed {failures} times in a row"))
+                    );
                 }
             }
         }
@@ -232,10 +232,9 @@ async fn poll_once(
             db_path.to_path_buf(),
         );
         let now = chrono::Utc::now().timestamp();
-        let read = tokio::task::spawn_blocking(move || {
-            poll_batch(&db, &id, &path, backfill_days, now)
-        })
-        .await??;
+        let read =
+            tokio::task::spawn_blocking(move || poll_batch(&db, &id, &path, backfill_days, now))
+                .await??;
         if read == 0 {
             break;
         }
@@ -268,7 +267,14 @@ fn poll_batch(
     backfill_days: u64,
     now_unix: i64,
 ) -> anyhow::Result<usize> {
-    poll_batch_with(db, connection_id, db_path, backfill_days, now_unix, ingest_row)
+    poll_batch_with(
+        db,
+        connection_id,
+        db_path,
+        backfill_days,
+        now_unix,
+        ingest_row,
+    )
 }
 
 fn poll_batch_with(
@@ -348,10 +354,22 @@ fn ingest_row(db: &Database, connection_id: &str, row: &ImessageRow) -> anyhow::
     }
 
     let conv_id = format!("im_{connection_id}_{conv_external}");
-    let conv = conversation_for(db.get_conversation(&conv_id)?, connection_id, &conv_id, &conv_external, row);
+    let conv = conversation_for(
+        db.get_conversation(&conv_id)?,
+        connection_id,
+        &conv_id,
+        &conv_external,
+        row,
+    );
     db.upsert_conversation(&conv)?;
 
-    db.upsert_message(&build_message(connection_id, &conv_id, &conv_external, row, None))?;
+    db.upsert_message(&build_message(
+        connection_id,
+        &conv_id,
+        &conv_external,
+        row,
+        None,
+    ))?;
     Ok(())
 }
 
@@ -431,7 +449,9 @@ fn build_message(
     let sender = if row.is_from_me {
         "me".to_string()
     } else {
-        row.handle.clone().unwrap_or_else(|| conv_external.to_string())
+        row.handle
+            .clone()
+            .unwrap_or_else(|| conv_external.to_string())
     };
 
     let mut metadata = serde_json::json!({
@@ -616,7 +636,9 @@ fn refresh_changed(
     let mut refreshed = 0;
     let mut newest = watermark;
     for row in &rows {
-        newest = newest.max(row.date_edited_unix).max(row.date_retracted_unix);
+        newest = newest
+            .max(row.date_edited_unix)
+            .max(row.date_retracted_unix);
         if row.is_tapback() {
             continue;
         }

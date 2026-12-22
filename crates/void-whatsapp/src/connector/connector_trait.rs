@@ -79,7 +79,10 @@ impl Connector for WhatsAppConnector {
             (None, None) if has_session => {
                 (true, "session found, will connect on sync".to_string())
             }
-            (None, None) => (false, "no session found. Run `void setup` to pair.".to_string()),
+            (None, None) => (
+                false,
+                "no session found. Run `void setup` to pair.".to_string(),
+            ),
         };
         Ok(HealthStatus {
             connection_id: self.config_id.clone(),

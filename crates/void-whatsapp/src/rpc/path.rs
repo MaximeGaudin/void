@@ -152,7 +152,10 @@ mod tests {
     #[test]
     fn endpoint_lives_in_the_store_directory_not_in_tmp() {
         let p = endpoint_path(&PathBuf::from("/home/u/.local/share/void"));
-        assert_eq!(p, PathBuf::from("/home/u/.local/share/void/whatsapp-rpc.sock"));
+        assert_eq!(
+            p,
+            PathBuf::from("/home/u/.local/share/void/whatsapp-rpc.sock")
+        );
     }
 
     #[test]
@@ -162,21 +165,31 @@ mod tests {
         assert!(p.as_os_str().len() < 104, "{}", p.display());
         assert!(!p.starts_with("/tmp/void-wa-"), "{}", p.display());
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("void-wa-") && name.ends_with(".sock"), "{name}");
+        assert!(
+            name.starts_with("void-wa-") && name.ends_with(".sock"),
+            "{name}"
+        );
     }
 
     /// The hash is part of the endpoint contract between CLI and daemon.
     #[test]
     fn only_a_socket_under_the_temp_dir_needs_the_watchdog() {
-        assert!(!endpoint_may_be_pruned(Path::new("/home/u/.void/whatsapp-rpc.sock")));
+        assert!(!endpoint_may_be_pruned(Path::new(
+            "/home/u/.void/whatsapp-rpc.sock"
+        )));
         assert!(endpoint_may_be_pruned(
-            &std::env::temp_dir().join("void-501").join("void-wa-0123.sock")
+            &std::env::temp_dir()
+                .join("void-501")
+                .join("void-wa-0123.sock")
         ));
     }
 
     #[test]
     fn store_hash_is_stable() {
-        assert_eq!(store_hash(Path::new("/home/u/.void")), store_hash(Path::new("/home/u/.void")));
+        assert_eq!(
+            store_hash(Path::new("/home/u/.void")),
+            store_hash(Path::new("/home/u/.void"))
+        );
         assert_eq!(store_hash(Path::new("")), "e3b0c44298fc1c14");
     }
 

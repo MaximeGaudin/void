@@ -4,8 +4,8 @@
 //! touching anyone's actual database: the tests must run on CI, on Linux, and
 //! without Full Disk Access.
 
-use super::test_fixtures::make_chat_db;
 use super::store::{apple_time_to_unix, fetch_since, open_read_only, resolve_body, StoreError};
+use super::test_fixtures::make_chat_db;
 
 const ASCII_BLOB: &[u8] = include_bytes!("fixtures/ts_ascii.bin");
 

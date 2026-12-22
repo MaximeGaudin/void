@@ -355,5 +355,6 @@ pub(crate) fn extract_quoted_id(msg: &WaMessage) -> Option<String> {
         poll_creation_message,
         group_invite_message,
     );
-    ctx.and_then(|c| c.stanza_id.clone()).filter(|id| !id.is_empty())
+    ctx.and_then(|c| c.stanza_id.clone())
+        .filter(|id| !id.is_empty())
 }

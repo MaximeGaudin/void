@@ -9,8 +9,8 @@ use wa_rs_proto::whatsapp::{Conversation as WaConversation, Message as WaMessage
 use void_core::db::Database;
 use void_core::models::*;
 
-use super::jid_alias;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
+use super::jid_alias;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 
 /// Returns true for system/protocol messages that have no user-visible content.
@@ -322,11 +322,9 @@ pub(super) fn live_conversation(
     input: LiveConversationInput<'_>,
 ) -> Conversation {
     let kind = conversation_kind(input.is_group, input.is_self);
-    let inbound_dm_name = (!input.is_group
-        && !input.is_self
-        && !input.is_from_me
-        && !input.push_name.is_empty())
-    .then(|| input.push_name.to_string());
+    let inbound_dm_name =
+        (!input.is_group && !input.is_self && !input.is_from_me && !input.push_name.is_empty())
+            .then(|| input.push_name.to_string());
 
     match existing {
         Some(mut conv) => {
