@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Mute** — a `void mute` or unmute made while `void sync` runs is no longer reverted by the daemon (#159). Every 120 s the daemon re-applied the `ignore_conversations` list it had loaded at startup, unmuting conversations muted since and muting those unmuted since. It now re-reads `config.toml` on each tick, and skips the tick when the file cannot be read.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added

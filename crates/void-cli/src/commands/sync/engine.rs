@@ -200,13 +200,8 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
         });
     }
 
-    let ignore_rules: Vec<(String, Vec<String>)> = cfg
-        .connections
-        .iter()
-        .map(|c| (c.id.clone(), c.ignore_conversations.clone()))
-        .collect();
-
-    apply_ignore_rules(&db, &ignore_rules);
+    apply_ignore_rules(&db, &ignore_rules_of(cfg));
+    let config_path = crate::context::client_config_path();
 
     let retention_days = cfg.sync.retention_days();
     apply_retention(&db, retention_days, true);
@@ -232,7 +227,7 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
         loop {
             tokio::select! {
                 _ = cancel_bg.cancelled() => break,
-                _ = interval.tick() => apply_ignore_rules(&db_bg, &ignore_rules),
+                _ = interval.tick() => reapply_ignore_rules(&db_bg, &config_path),
             }
         }
     });
@@ -325,6 +320,29 @@ fn apply_retention(db: &Database, retention_days: u64, vacuum: bool) {
     }
 }
 
+/// Per-connection `ignore_conversations` patterns of `cfg`.
+fn ignore_rules_of(cfg: &void_core::config::VoidConfig) -> Vec<(String, Vec<String>)> {
+    cfg.connections
+        .iter()
+        .map(|c| (c.id.clone(), c.ignore_conversations.clone()))
+        .collect()
+}
+
+/// Periodic mute sync: re-reads `config.toml` so a `void mute` / unmute made
+/// after the daemon started is kept, not reverted to the startup list (issue
+/// #159). When the config cannot be read, the tick is skipped rather than
+/// applying a stale list.
+fn reapply_ignore_rules(db: &Database, config_path: &std::path::Path) {
+    match void_core::config::VoidConfig::load(config_path) {
+        Ok(cfg) => apply_ignore_rules(db, &ignore_rules_of(&cfg)),
+        Err(e) => warn!(
+            config = %config_path.display(),
+            error = %e,
+            "cannot reload config, skipping mute sync"
+        ),
+    }
+}
+
 fn apply_ignore_rules(db: &Database, rules: &[(String, Vec<String>)]) {
     for (connection_id, patterns) in rules {
         match db.sync_ignore_conversations(connection_id, patterns) {
@@ -352,5 +370,78 @@ fn apply_ignore_rules(db: &Database, rules: &[(String, Vec<String>)]) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use void_core::models::{Conversation, ConversationKind};
+
+    fn write_config(path: &std::path::Path, ignore: &[&str]) {
+        let list = ignore
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(
+            path,
+            format!(
+                "[[connections]]\nid = \"wa\"\ntype = \"whatsapp\"\nignore_conversations = [{list}]\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn is_muted(db: &Database) -> bool {
+        db.get_conversation("wa_chat").unwrap().unwrap().is_muted
+    }
+
+    /// Regression (issue #159): the periodic mute sync must follow the config
+    /// as it is now, not the list loaded when the daemon started, or it
+    /// reverts every `void mute` / unmute made since.
+    #[test]
+    fn periodic_mute_sync_keeps_changes_made_after_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_conversation(&Conversation {
+            id: "wa_chat".into(),
+            connection_id: "wa".into(),
+            connector: "whatsapp".into(),
+            external_id: "chat@g.us".into(),
+            name: Some("Chat".into()),
+            kind: ConversationKind::Group,
+            last_message_at: None,
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        })
+        .unwrap();
+
+        // Daemon starts with nothing muted.
+        write_config(&config_path, &[]);
+        reapply_ignore_rules(&db, &config_path);
+        assert!(!is_muted(&db));
+
+        // `void mute` after startup: config + store updated.
+        write_config(&config_path, &["chat@g.us"]);
+        db.sync_ignore_conversations("wa", &["chat@g.us".to_string()])
+            .unwrap();
+        reapply_ignore_rules(&db, &config_path);
+        assert!(is_muted(&db), "tick must not unmute a later mute");
+
+        // Unmute after startup.
+        write_config(&config_path, &[]);
+        db.sync_ignore_conversations("wa", &[]).unwrap();
+        reapply_ignore_rules(&db, &config_path);
+        assert!(!is_muted(&db), "tick must not re-mute a later unmute");
+
+        // Unreadable config: the tick changes nothing.
+        db.sync_ignore_conversations("wa", &["chat@g.us".to_string()])
+            .unwrap();
+        std::fs::write(&config_path, "not = [valid").unwrap();
+        reapply_ignore_rules(&db, &config_path);
+        assert!(is_muted(&db));
     }
 }
