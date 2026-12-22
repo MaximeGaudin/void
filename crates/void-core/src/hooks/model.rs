@@ -330,18 +330,16 @@ pub(crate) fn default_agent() -> String {
     "claude".to_string()
 }
 
-/// Agent CLIs a hook may name by bare name (resolved through `PATH`).
-///
-/// Only agents that accept void's command line (`-p --verbose
-/// --output-format stream-json --max-turns N`, prompt on stdin) and print
-/// Claude's stream-json are listed. Others (cursor-agent, codex, gemini,
-/// opencode) reject those flags; run them through an absolute-path wrapper
-/// script that implements the contract.
-pub const SUPPORTED_AGENTS: &[&str] = &["claude"];
+/// Agent CLIs a hook may name by bare name (resolved through `PATH`). Each
+/// one has an adapter ([`super::agents::AgentKind`]) that builds the command
+/// line its documented headless mode accepts and reads its output.
+pub const SUPPORTED_AGENTS: &[&str] = &["claude", "codex", "gemini"];
 
-/// Agent CLIs that used to be accepted by name but do not implement the
-/// contract; named in the error to explain the wrapper-script route.
-const UNSUPPORTED_KNOWN_AGENTS: &[&str] = &["cursor-agent", "codex", "gemini", "opencode"];
+/// Agent CLIs void knows but cannot drive: their official documentation does
+/// not establish a headless mode that reads the prompt from stdin (void never
+/// puts message content on a command line) with a documented machine-readable
+/// result. Named in the error to explain the wrapper-script route.
+const UNSUPPORTED_KNOWN_AGENTS: &[&str] = &["cursor-agent", "opencode"];
 
 /// Check that a hook's `agent` is safe to spawn.
 ///
@@ -355,9 +353,12 @@ pub fn validate_agent(agent: &str) -> Result<(), String> {
     }
     if UNSUPPORTED_KNOWN_AGENTS.contains(&agent) {
         return Err(format!(
-            "unsupported hook agent '{agent}': it does not accept void's agent command line \
-             (-p --verbose --output-format stream-json --max-turns, prompt on stdin). Use \
-             `claude`, or an absolute path to a wrapper script that runs {agent} with that contract"
+            "unsupported hook agent '{agent}': its documented headless mode does not read the \
+             prompt from stdin, which void requires (message content is never put on a command \
+             line). Use one of {}, or an absolute path to a wrapper script that accepts \
+             `-p --verbose --output-format stream-json --max-turns <N>`, reads the prompt on \
+             stdin and runs {agent}",
+            SUPPORTED_AGENTS.join(", ")
         ));
     }
     let path = std::path::Path::new(agent);

@@ -1,3 +1,4 @@
+mod agents;
 mod cron;
 mod execute;
 mod hook_fs;
@@ -10,6 +11,7 @@ mod suppress;
 #[cfg(test)]
 mod tests;
 
+pub use agents::AgentKind;
 pub use cron::{next_cron_fire, next_cron_fire_in};
 pub use execute::{execute_hook_public, HookExecOptions, HookExecResult, HOOK_ENV_VAR};
 pub use hook_fs::{

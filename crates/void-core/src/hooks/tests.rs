@@ -1022,8 +1022,6 @@ fn validate_agent_rejects_relative_and_unknown() {
         "claude --dangerously-skip-permissions",
         "",
         "cursor-agent",
-        "codex",
-        "gemini",
         "opencode",
     ] {
         let err = validate_agent(agent).unwrap_err();
@@ -1149,4 +1147,145 @@ fn is_error_result_with_exit_zero_is_a_failure() {
     .unwrap();
     assert!(!out.success);
     assert!(out.error.unwrap().contains("API overloaded"));
+}
+
+// ---- Per-agent command lines (CORE-11) ----
+
+#[test]
+fn agent_kind_is_chosen_by_bare_name_or_file_name() {
+    use crate::hooks::AgentKind;
+    assert_eq!(AgentKind::for_agent("claude"), AgentKind::Claude);
+    assert_eq!(AgentKind::for_agent("codex"), AgentKind::Codex);
+    assert_eq!(AgentKind::for_agent("gemini"), AgentKind::Gemini);
+    assert_eq!(
+        AgentKind::for_agent("/opt/homebrew/bin/codex"),
+        AgentKind::Codex
+    );
+    assert_eq!(
+        AgentKind::for_agent("/home/me/bin/my-wrapper.sh"),
+        AgentKind::Claude
+    );
+}
+
+#[test]
+fn agent_command_lines_match_each_cli() {
+    use crate::hooks::AgentKind;
+    let extra = vec!["--model".to_string(), "m".to_string()];
+    assert_eq!(
+        AgentKind::Claude.command_line(4, &extra),
+        [
+            "-p",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--max-turns",
+            "4",
+            "--model",
+            "m"
+        ]
+    );
+    // `-` (prompt on stdin) is positional: options go before it.
+    assert_eq!(
+        AgentKind::Codex.command_line(4, &extra),
+        [
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--model",
+            "m",
+            "-"
+        ]
+    );
+    assert_eq!(
+        AgentKind::Gemini.command_line(4, &extra),
+        ["--output-format", "json", "--model", "m"]
+    );
+}
+
+#[test]
+fn codex_output_is_parsed_from_json_lines() {
+    use crate::hooks::AgentKind;
+    let ok = concat!(
+        "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i0\",\"type\":\"reasoning\",\"text\":\"thinking\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"first\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i2\",\"type\":\"agent_message\",\"text\":\"final answer\"}}\n",
+        "{\"type\":\"turn.completed\",\"usage\":{}}\n",
+    );
+    assert_eq!(AgentKind::Codex.extract_result(ok), "final answer");
+    assert!(AgentKind::Codex.extract_error(ok).is_none());
+
+    let failed = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"quota exceeded\"}}\n";
+    assert_eq!(
+        AgentKind::Codex.extract_error(failed).unwrap(),
+        "turn.failed: quota exceeded"
+    );
+    let bare = "{\"type\":\"error\",\"message\":\"stream lost\"}\n";
+    assert_eq!(
+        AgentKind::Codex.extract_error(bare).unwrap(),
+        "error: stream lost"
+    );
+}
+
+#[test]
+fn gemini_output_is_parsed_from_one_json_object() {
+    use crate::hooks::AgentKind;
+    let ok = "{\n  \"response\": \"triaged 3 messages\",\n  \"stats\": {}\n}\n";
+    assert_eq!(AgentKind::Gemini.extract_result(ok), "triaged 3 messages");
+    assert!(AgentKind::Gemini.extract_error(ok).is_none());
+    let err = "{\"response\":\"\",\"error\":{\"type\":\"ApiError\",\"message\":\"429 rate limited\"}}";
+    assert_eq!(
+        AgentKind::Gemini.extract_error(err).unwrap(),
+        "429 rate limited"
+    );
+    assert!(AgentKind::Gemini
+        .extract_error("{\"response\":\"x\",\"error\":null}")
+        .is_none());
+}
+
+/// A stub named like each supported CLI that refuses any argv other than the
+/// one that CLI's documentation accepts, and echoes the prompt it read on
+/// stdin in that CLI's output format.
+#[cfg(unix)]
+#[test]
+fn each_supported_agent_receives_flags_it_accepts() {
+    use crate::hooks::execute::{execute_hook_public, HookExecOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let cases = [
+        (
+            "claude",
+            "-p --verbose --output-format stream-json --max-turns 2",
+            r#"printf '{"type":"result","result":"%s","is_error":false}\n' "$prompt""#,
+        ),
+        (
+            "codex",
+            "exec --json --skip-git-repo-check -",
+            r#"printf '{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"%s"}}\n' "$prompt""#,
+        ),
+        (
+            "gemini",
+            "--output-format json",
+            r#"printf '{"response":"%s","stats":{}}\n' "$prompt""#,
+        ),
+    ];
+    for (name, expected_argv, reply) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$*\" != \"{expected_argv}\" ]; then echo \"unknown option: $*\" >&2; exit 2; fi\nprompt=$(cat)\n{reply}\n"
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = execute_hook_public(
+            path.to_str().unwrap(),
+            "hello from stdin",
+            2,
+            &HookExecOptions::default(),
+        )
+        .unwrap();
+        assert!(out.success, "{name}: {:?}", out.error);
+        assert_eq!(out.result_summary, "hello from stdin", "{name}");
+    }
 }

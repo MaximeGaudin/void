@@ -1,6 +1,6 @@
 # Hooks — LLM automation
 
-Hooks run an AI agent (Claude Code by default, or any compatible agent CLI) with a prompt of your choice, triggered by **new messages** or a **cron schedule**. Since the agent can call `void` itself, hooks can triage, draft, label, archive, and summarize on your behalf.
+Hooks run an AI agent (Claude Code by default, or the Codex or Gemini CLI) with a prompt of your choice, triggered by **new messages** or a **cron schedule**. Since the agent can call `void` itself, hooks can triage, draft, label, archive, and summarize on your behalf.
 
 - [How it works](#how-it-works)
 - [Creating hooks](#creating-hooks)
@@ -17,10 +17,10 @@ Hooks run an AI agent (Claude Code by default, or any compatible agent CLI) with
 The sync daemon evaluates triggers. When one fires, void expands the placeholders in your prompt and spawns the agent:
 
 ```
-<agent> -p --verbose --output-format stream-json --max-turns <N> [extra args...]   < expanded prompt on stdin
+claude -p --verbose --output-format stream-json --max-turns <N> [extra args...]   < expanded prompt on stdin
 ```
 
-The prompt is written to the agent's standard input, never on its command line: command lines are visible to every local user (`ps`), and Linux caps a single argument at 128 KiB, which a long email would exceed. That's the Claude Code headless contract (`claude -p` reads the prompt from stdin), so any agent CLI implementing the same flags works. Results and errors are recorded in the hook log.
+(other agents get their own command line, see [Choosing the agent](#choosing-the-agent)). The prompt is written to the agent's standard input, never on its command line: command lines are visible to every local user (`ps`), and Linux caps a single argument at 128 KiB, which a long email would exceed. Results and errors are recorded in the hook log.
 
 At most two agents run at the same time. Each run is limited to `timeout_secs` (default 600 s): when it expires, void kills the agent together with every process it started and logs the run as failed ("timed out after N s"). Stopping the sync daemon kills running agents the same way and records them before exiting.
 
@@ -136,14 +136,22 @@ Without `--active-utc-offset`, system local time is used (following daylight sav
 
 The default agent is `claude`. `--agent` (and `agent` in the hook file) accepts:
 
-- `claude` by bare name, resolved through `PATH`
+- `claude`, `codex` or `gemini` by bare name, resolved through `PATH`
 - an absolute path to an executable file, e.g. `/opt/homebrew/bin/claude` or a wrapper script you wrote
 
-Other agent CLIs (`cursor-agent`, `codex`, `gemini`, `opencode`) do not accept the command line void uses and are refused by name. To use one, write a wrapper script that accepts `-p --verbose --output-format stream-json --max-turns <N>`, reads the prompt on stdin, runs the agent and prints a stream-json `result` record (`{"type":"result","result":"<summary>","is_error":false}`) on stdout, then point `agent` at its absolute path.
+Each supported agent is started with the headless command line its documentation describes, the prompt always on stdin:
+
+| Agent | Command line | Summary in the hook log |
+|---|---|---|
+| `claude` | `claude -p --verbose --output-format stream-json --max-turns <N> [extra args]` | the `result` record |
+| `codex` | `codex exec --json --skip-git-repo-check [extra args] -` | the last `agent_message` item; a `turn.failed` / `error` event fails the run |
+| `gemini` | `gemini --output-format json [extra args]` (headless because stdin is not a terminal) | the `response` field; an `error` field fails the run |
+
+`max_turns` only applies to `claude`: Codex and Gemini have no turn-limit flag, so bound their runs with `timeout_secs`. Permissions are the agent's own: pass them in `extra_args` (for example Codex's `--sandbox` or Gemini's `--approval-mode`). An absolute path whose file name is `codex` or `gemini` uses that agent's command line; any other absolute path gets Claude's.
+
+`cursor-agent` and `opencode` are refused by name: their documentation shows the prompt only as a command-line argument, and void never puts message content on a command line. To use one, write a wrapper script that accepts `-p --verbose --output-format stream-json --max-turns <N>`, reads the prompt on stdin, runs the agent and prints a stream-json `result` record (`{"type":"result","result":"<summary>","is_error":false}`) on stdout, then point `agent` at its absolute path.
 
 Anything else — another bare name (`sh`, `python`), a relative path (`./agent`, `bin/claude`), or a command line with arguments (`sh -c ...`) — is rejected by `void hook create`. A hand-edited hook file with such an agent still loads (so `void hook list` / `show` / `disable` work), but void logs a warning and refuses to run it.
-
-The agent must accept the flags shown in [How it works](#how-it-works).
 
 Hooks can only be created, changed, tested or pushed from a terminal: the MCP `run` tool allows `void hook list`, `show` and `log` only (see [MCP](mcp.md#full-cli-parity-the-run-tool)).
 

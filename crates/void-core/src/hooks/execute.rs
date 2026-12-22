@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use super::agents::AgentKind;
+
 /// Environment variable set on every agent process a hook spawns, holding the
 /// hook's name. `void send` / `reply` / `forward` read it to refuse sending
 /// from hook agents unless `[hooks] allow_send = true` (prompt-injection guard).
@@ -20,9 +22,9 @@ pub struct HookExecResult {
 /// Runtime configuration for a single hook execution.
 #[derive(Debug, Clone, Default)]
 pub struct HookExecOptions {
-    /// Extra CLI arguments forwarded verbatim to the agent process, appended
-    /// after the framework-managed flags (`-p`, `--verbose`, `--output-format`,
-    /// `--max-turns`). The prompt itself is written to the agent's stdin. Each entry becomes a single argv slot (no shell
+    /// Extra CLI arguments forwarded verbatim to the agent process, after the
+    /// framework-managed flags of its adapter (see [`AgentKind`]). The prompt
+    /// itself is written to the agent's stdin. Each entry becomes a single argv slot (no shell
     /// splitting). Use this to pass agent-specific flags — `void` does not
     /// interpret the contents.
     pub extra_args: Vec<String>,
@@ -60,8 +62,8 @@ pub fn execute_hook_public(
     }
 }
 
-/// Spawn the agent, wait for it with `opts.timeout` and `cancel`, and parse
-/// its stream-json output.
+/// Spawn the agent with its adapter's command line, wait for it with
+/// `opts.timeout` and `cancel`, and parse its output.
 ///
 /// The agent runs in its own process group (Unix) so a timeout or a
 /// cancellation kills the agent together with the tools it started.
@@ -76,17 +78,11 @@ pub(crate) async fn execute_hook(
     super::model::validate_agent(agent)
         .map_err(|e| anyhow::anyhow!("refusing to run hook: {e}"))?;
 
+    let kind = AgentKind::for_agent(agent);
     let mut cmd = tokio::process::Command::new(agent);
     // The prompt goes on stdin, not in argv: argv is readable by every local
     // user (`ps`) and a single argument is capped at 128 KiB on Linux.
-    cmd.arg("-p");
-    cmd.args(["--verbose"]);
-    cmd.args(["--output-format", "stream-json"]);
-    cmd.args(["--max-turns", &max_turns.to_string()]);
-
-    if !opts.extra_args.is_empty() {
-        cmd.args(&opts.extra_args);
-    }
+    cmd.args(kind.command_line(max_turns, &opts.extra_args));
 
     let marker = if opts.hook_name.is_empty() {
         "1"
@@ -161,7 +157,8 @@ pub(crate) async fn execute_hook(
         // inside a stream-json `result` record and leave stderr empty. Prefer
         // that over the raw stderr so operators see "HTTP 429: rate limited"
         // instead of a blank error message.
-        let detail = extract_error_from_stream(&stdout)
+        let detail = kind
+            .extract_error(&stdout)
             .or_else(|| {
                 let s = stderr.trim();
                 (!s.is_empty()).then(|| s.to_string())
@@ -183,17 +180,17 @@ pub(crate) async fn execute_hook(
 
     // Exit status 0 is not enough: the agent reports a failed run (turn
     // limit, API error) in its `result` record.
-    if let Some(error) = extract_error_from_stream(&stdout) {
+    if let Some(error) = kind.extract_error(&stdout) {
         return Ok(HookExecResult {
             input_prompt: prompt.to_string(),
-            result_summary: extract_result_from_stream(&stdout),
+            result_summary: kind.extract_result(&stdout),
             raw_output: stdout,
             success: false,
             error: Some(format!("{agent} reported an error: {error}")),
         });
     }
 
-    let result_summary = extract_result_from_stream(&stdout);
+    let result_summary = kind.extract_result(&stdout);
 
     Ok(HookExecResult {
         input_prompt: prompt.to_string(),
