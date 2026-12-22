@@ -184,4 +184,3 @@ pub(super) fn merge_into(conn: &Connection, from: &str, into: &str) -> Result<bo
         Ok(true)
     })
 }
-
