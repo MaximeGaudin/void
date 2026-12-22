@@ -737,6 +737,152 @@ mod fake_ssh_tests {
         assert_eq!(status["remote_daemon_running"], false);
     }
 
+    /// A logging fake ssh that runs every remote command locally.
+    fn logging_local_ssh(dir: &std::path::Path) {
+        write_script(
+            dir,
+            "ssh",
+            &format!(
+                "#!/bin/sh\nfor last; do :; done\nprintf 'x\\n' >> '{}'\nexec sh -c \"$last\"\n",
+                dir.join("ssh.log").display()
+            ),
+        );
+    }
+
+    /// Client profile pointing at a "server" config and store in `dir`.
+    fn local_server_profile(dir: &std::path::Path, database_ttl: u64) -> std::path::PathBuf {
+        let server_cfg = dir.join("server-config.toml");
+        std::fs::write(
+            &server_cfg,
+            "[[connections]]\nid = \"work\"\ntype = \"slack\"\n",
+        )
+        .unwrap();
+        let config = dir.join("client.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[store]\nmode = \"remote\"\n[store.remote]\nhost = \"h\"\n\
+                 remote_config_path = \"{}\"\nremote_store_path = \"{}\"\n\
+                 [store.remote.cache]\npath = \"{}\"\ndatabase_ttl_secs = {database_ttl}\n",
+                server_cfg.display(),
+                dir.join("store").display(),
+                dir.join("cache").display()
+            ),
+        )
+        .unwrap();
+        config
+    }
+
+    #[test]
+    fn load_refreshes_expired_caches_and_then_uses_them() {
+        use crate::store::{RefreshPolicy, ResolvedContext};
+
+        let dir = tempfile::tempdir().unwrap();
+        logging_local_ssh(dir.path());
+        let server = server_db(&dir.path().join("store"));
+        insert(&server);
+        let config = local_server_profile(dir.path(), 300);
+
+        let ctx = with_path_prefix(dir.path(), || {
+            ResolvedContext::load(Some(&config), None, RefreshPolicy::UseCache, false).unwrap()
+        });
+        assert!(ctx.is_remote());
+        assert_eq!(ctx.config().connections[0].id, "work", "remote config read");
+        assert_eq!(ctx.db_path(), dir.path().join("cache").join("void.db"));
+        assert_eq!(count(&ctx.db_path()), (1, 1));
+        let calls = ssh_calls(dir.path());
+        assert_eq!(calls, 2, "config + snapshot");
+
+        // Within both TTLs: no SSH at all.
+        with_path_prefix(dir.path(), || {
+            ResolvedContext::load(Some(&config), None, RefreshPolicy::UseCache, false).unwrap()
+        });
+        assert_eq!(ssh_calls(dir.path()), calls);
+
+        // Force refreshes both again.
+        insert(&server);
+        let ctx = with_path_prefix(dir.path(), || {
+            ResolvedContext::load(Some(&config), None, RefreshPolicy::Force, false).unwrap()
+        });
+        assert_eq!(ssh_calls(dir.path()), calls + 2);
+        assert_eq!(count(&ctx.db_path()), (2, 2));
+    }
+
+    #[test]
+    fn load_with_a_zero_ttl_refreshes_the_snapshot_every_time() {
+        use crate::store::{RefreshPolicy, ResolvedContext};
+
+        let dir = tempfile::tempdir().unwrap();
+        logging_local_ssh(dir.path());
+        drop(server_db(&dir.path().join("store")));
+        let config = local_server_profile(dir.path(), 0);
+        for _ in 0..2 {
+            with_path_prefix(dir.path(), || {
+                ResolvedContext::load(Some(&config), None, RefreshPolicy::UseCache, false).unwrap()
+            });
+        }
+        assert_eq!(ssh_calls(dir.path()), 3, "config once, snapshot twice");
+    }
+
+    #[test]
+    fn proxy_only_never_touches_ssh_even_without_a_cache() {
+        use crate::store::RefreshPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        logging_local_ssh(dir.path());
+        let ctx = with_path_prefix(dir.path(), || {
+            remote_context(dir.path(), RefreshPolicy::ProxyOnly)
+        });
+        assert!(ctx.config().connections.is_empty());
+        assert_eq!(ssh_calls(dir.path()), 0);
+    }
+
+    #[test]
+    fn unreachable_host_without_any_cache_is_an_error() {
+        use crate::store::{RefreshPolicy, ResolvedContext};
+
+        let dir = tempfile::tempdir().unwrap();
+        write_script(
+            dir.path(),
+            "ssh",
+            "#!/bin/sh\necho 'ssh: connect to host h: Connection timed out' >&2\nexit 255\n",
+        );
+        let config = local_server_profile(dir.path(), 30);
+        let err = with_path_prefix(dir.path(), || {
+            ResolvedContext::load(Some(&config), None, RefreshPolicy::UseCache, false).unwrap_err()
+        });
+        assert!(err.to_string().contains("Connection timed out"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_upload_removes_the_files_already_staged() {
+        use crate::store::proxy_files::{upload_all, StagedUpload};
+
+        let dir = tempfile::tempdir().unwrap();
+        logging_local_ssh(dir.path());
+        let staging = dir.path().join("staging");
+        let good = dir.path().join("a.pdf");
+        std::fs::write(&good, b"a").unwrap();
+        let uploads = vec![
+            StagedUpload {
+                local_path: good,
+                remote_path: staging.join("u1/a.pdf").to_string_lossy().into_owned(),
+            },
+            StagedUpload {
+                local_path: dir.path().join("missing.pdf"),
+                remote_path: staging
+                    .join("u2/missing.pdf")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        ];
+        let err = with_path_prefix(dir.path(), || {
+            upload_all(&target(22), &uploads).unwrap_err()
+        });
+        assert!(err.to_string().contains("missing.pdf"), "{err}");
+        assert!(!staging.join("u1").exists(), "first upload cleaned up");
+    }
+
     #[test]
     fn failed_refresh_uses_the_stale_copy_without_retrying_at_once() {
         use crate::store::{CacheMeta, RefreshPolicy};
