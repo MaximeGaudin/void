@@ -130,10 +130,16 @@ impl SlackConnector {
 
         let conversations = self.list_all_conversations().await?;
 
-        // Every conversation is read: Slack's `updated` field tracks changes
-        // to the channel's settings (not new messages), so it cannot tell
-        // which conversations have something to catch up.
-        let active: Vec<_> = conversations.iter().collect();
+        // Slack's `updated` field tracks changes to the channel's settings
+        // (not new messages), so it cannot tell which conversations have
+        // something to catch up. Public channels the user never joined are
+        // skipped: real-time delivery does not cover them either, and
+        // reading them stored (and fired hooks for) whole channels the user
+        // is not in.
+        let active: Vec<_> = conversations
+            .iter()
+            .filter(|c| c.is_member != Some(false))
+            .collect();
 
         void_core::status!(
             "[slack:{}] {} — {}/{} conversations active since {}, fetching…",

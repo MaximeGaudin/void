@@ -62,6 +62,10 @@ pub struct SlackConversation {
     pub is_private: Option<bool>,
     pub user: Option<String>,
     pub updated: Option<u64>,
+    /// Whether the authorizing user is in the conversation. Absent for
+    /// DMs; `Some(false)` for public channels the user never joined.
+    #[serde(default)]
+    pub is_member: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

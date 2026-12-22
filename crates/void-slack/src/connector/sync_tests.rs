@@ -429,3 +429,28 @@ async fn stale_updated_field_does_not_skip_conversation() {
         .unwrap()
         .is_some());
 }
+
+/// SLK-06: a public channel the user is not a member of is not read.
+#[tokio::test]
+async fn non_member_channels_are_not_read() {
+    let server = MockServer::start().await;
+    let mut joined = channel_json("C1", "joined");
+    joined["is_member"] = serde_json::json!(true);
+    let mut other = channel_json("C2", "not-joined");
+    other["is_member"] = serde_json::json!(false);
+    let dm = serde_json::json!({"id": "D1", "is_im": true, "user": "U1"});
+    mount_users_and_channels(&server, vec![joined, other, dm]).await;
+    for (channel, calls) in [("C1", 1), ("C2", 0), ("D1", 1)] {
+        Mock::given(method("GET"))
+            .and(path("/conversations.history"))
+            .and(query_param("channel", channel))
+            .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![])))
+            .expect(calls)
+            .named(channel)
+            .mount(&server)
+            .await;
+    }
+    let db = Database::open_in_memory().unwrap();
+    test_connector(&server.uri()).backfill(&db).await.unwrap();
+    assert!(db.get_conversation("test-slack-C2").unwrap().is_none());
+}

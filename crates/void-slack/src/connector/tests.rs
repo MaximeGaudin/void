@@ -20,6 +20,7 @@ fn map_conversation_dm() {
         is_private: Some(true),
         user: Some("U456".into()),
         updated: None,
+        is_member: None,
     };
     let mut cache = HashMap::new();
     cache.insert(
@@ -48,6 +49,7 @@ fn map_conversation_channel() {
         is_private: Some(false),
         user: None,
         updated: None,
+        is_member: None,
     };
     let result = map_conversation(&conv, "work-slack", &HashMap::new());
     assert_eq!(result.kind, ConversationKind::Channel);
@@ -73,6 +75,7 @@ fn build_metadata_channel_no_reactions() {
         is_private: Some(false),
         user: None,
         updated: None,
+        is_member: None,
     };
     let meta = build_metadata(&conv, &[], &HashMap::new()).unwrap();
     assert_eq!(meta["channel_id"], "C789");
@@ -94,6 +97,7 @@ fn build_metadata_dm_with_reactions() {
         is_private: Some(true),
         user: Some("U456".into()),
         updated: None,
+        is_member: None,
     };
     let reactions = vec![
         SlackReaction {
@@ -139,6 +143,7 @@ fn build_metadata_private_channel() {
         is_private: Some(true),
         user: None,
         updated: None,
+        is_member: None,
     };
     let meta = build_metadata(&conv, &[], &HashMap::new()).unwrap();
     assert_eq!(meta["channel_kind"], "private_channel");

@@ -548,5 +548,6 @@ fn slack_flags_from_kind(conv: &Conversation, channel_id: &str) -> SlackConversa
         is_private: None,
         user: None,
         updated: None,
+        is_member: None,
     }
 }

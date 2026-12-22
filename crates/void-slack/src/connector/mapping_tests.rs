@@ -21,6 +21,7 @@ fn private_channel() -> SlackConversation {
         is_private: Some(true),
         user: None,
         updated: None,
+        is_member: None,
     }
 }
 
