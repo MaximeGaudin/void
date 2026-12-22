@@ -222,3 +222,11 @@ fn mcp_allow_list_covers_calendar_attendees() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("not in [mcp] allowed_recipients"), "{stderr}");
 }
+
+#[test]
+fn empty_hook_marker_still_blocks_sending() {
+    let env = env_with_config("");
+    let (ok, stderr) = run(&env, Some(""), SEND);
+    assert!(!ok);
+    assert!(stderr.contains(GUARD_MSG), "{stderr}");
+}

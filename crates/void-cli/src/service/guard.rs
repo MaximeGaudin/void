@@ -49,7 +49,16 @@ impl AgentContext {
     }
 
     fn from_parts(hook: Option<String>, mcp_env: Option<String>, mcp_server: bool) -> Self {
-        let hook = hook.filter(|h| !h.trim().is_empty());
+        // A *present* marker counts, even empty: `VOID_HOOK=` must not turn
+        // the guard off (fail closed).
+        let hook = hook.map(|h| {
+            let h = h.trim();
+            if h.is_empty() {
+                "(unnamed)".to_string()
+            } else {
+                h.to_string()
+            }
+        });
         let mcp = mcp_server || mcp_env.is_some_and(|v| !v.trim().is_empty());
         Self { hook, mcp }
     }
@@ -383,8 +392,11 @@ mod tests {
         assert!(!ctx.mcp);
 
         let ctx = AgentContext::from_parts(Some("  ".into()), Some("1".into()), false);
-        assert!(ctx.hook.is_none(), "blank marker is ignored");
+        assert!(ctx.hook.is_some(), "a blank marker still marks a hook agent");
         assert!(ctx.mcp);
+        assert!(AgentContext::from_parts(Some(String::new()), None, false)
+            .hook
+            .is_some());
 
         let ctx = AgentContext::from_parts(None, None, true);
         assert!(ctx.mcp);

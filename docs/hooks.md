@@ -197,7 +197,7 @@ allowed_recipients = ["me@example.com", "wa_whatsapp_94004066660357@lid"]
 
 When `allowed_recipients` is non-empty, every recipient must be on it, including `cc` and `bcc`. Entries match an email address, phone number, Slack channel or user ID, a void conversation ID or a connector-side conversation ID (case-insensitive). A Gmail reply is checked against the original sender, since that is who it goes to. See [`[hooks]`](configuration.md#hooks).
 
-Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void from sending, not other tools the agent might have (a shell with `curl`, a browser, another MCP server).
+Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void from sending, not other tools the agent might have (a shell with `curl`, a browser, another MCP server). The marker counts as soon as the variable exists, even empty (`VOID_HOOK=` does not turn the check off), but it is an environment variable: an agent that can run arbitrary shell commands can remove it with `env -u VOID_HOOK void send …`. Do not give a hook agent a generic shell if sending must be impossible; allow only specific `void` subcommands (`Bash(void inbox:*)`), and no `env`, `sh -c` or similar.
 
 ## Hook files
 
