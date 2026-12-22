@@ -115,13 +115,10 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
     })?;
 
     let store_path = std::path::absolute(crate::context::store_path())?;
-    std::fs::create_dir_all(&store_path)?;
+    create_private_dir(&store_path)?;
 
     let log_path = store_path.join("void-sync.log");
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
+    let log_file = open_private_log(&log_path)
         .map_err(|e| anyhow::anyhow!("Cannot open log file {}: {e}", log_path.display()))?;
     let log_err = log_file
         .try_clone()
@@ -256,6 +253,34 @@ pub(super) fn signal_ready() {
             tracing::warn!(error = %e, "cannot signal readiness to the parent process");
         }
     }
+}
+
+/// Create the store directory owner-only (`0700` on Unix): it holds the
+/// message database, tokens and session files (SECURITY.md).
+pub(super) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Open the daemon log for appending, owner-only (`0600` on Unix): it holds
+/// connection names, message ids and error text. A log created by an older
+/// version is tightened too.
+fn open_private_log(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    void_core::config::restrict_file(path)?;
+    Ok(file)
 }
 
 /// Command line of the detached `sync --daemon-inner` child. The config and
@@ -414,6 +439,28 @@ mod tests {
             Ready::Up
         ));
         let _ = child.kill();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_dir_and_log_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        create_private_dir(&store).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&store), 0o700);
+
+        // An existing world-readable log is tightened.
+        let log = store.join("void-sync.log");
+        std::fs::write(&log, "old").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_private_log(&log).unwrap();
+        assert_eq!(mode(&log), 0o600);
+
+        let fresh = store.join("new.log");
+        open_private_log(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o600);
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     let connector_filter = resolve_connector_list(args.connectors.as_deref())?;
 
     let store_path = crate::context::store_path();
-    std::fs::create_dir_all(&store_path)?;
+    super::daemon::create_private_dir(&store_path)?;
 
     let lock_path = store_path.join(void_core::sync::LOCK_FILE);
     if args.restart && void_core::sync::daemon_running(&store_path) {
