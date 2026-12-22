@@ -149,7 +149,7 @@ pub fn messages(
             conversation_id: _,
         } => {
             let msg = db
-                .get_message(&message_id)?
+                .get_message_exact(&message_id)?
                 .ok_or_else(|| anyhow::anyhow!("Message vanished after lookup: {message_id}"))?;
             let mut messages = vec![msg];
             if enrich_context {

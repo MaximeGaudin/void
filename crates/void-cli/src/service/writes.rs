@@ -937,7 +937,7 @@ pub async fn unsnooze(
 pub fn list_snoozes(db: &Database) -> anyhow::Result<Value> {
     let mut data = Vec::new();
     for snooze in db.list_active_snoozes()? {
-        let mut entry = match db.get_message(&snooze.message_id)? {
+        let mut entry = match db.get_message_exact(&snooze.message_id)? {
             Some(msg) => serde_json::to_value(&msg)?,
             None => json!({
                 "id": snooze.message_id,
@@ -1601,6 +1601,24 @@ type = "slack"
 
         let value = run(unsnooze(&db, &cfg, &store, &["m1".to_string()])).unwrap();
         assert_eq!(value["data"][0]["error"], "message is not snoozed");
+    }
+
+    /// DB-05: an id read back from the database is looked up exactly. A
+    /// snooze whose message is gone must not list `acct-100` for `100`.
+    #[test]
+    fn list_snoozes_does_not_suffix_match_the_snoozed_id() {
+        let db = test_db();
+        seed_conversation(&db, "c1", "C1");
+        let other = stub_message("acct-100", "c1", "x");
+        db.upsert_message(&other).unwrap();
+        let gone = stub_message("100", "c1", "y");
+        let now = chrono::Utc::now().timestamp();
+        db.snooze_message(&gone, now, now + 3_600).unwrap();
+
+        let listed = list_snoozes(&db).unwrap();
+        let entry = &listed["data"][0];
+        assert_eq!(entry["id"], "100", "{entry}");
+        assert!(entry.get("body").is_none(), "not the other message: {entry}");
     }
 
     #[test]

@@ -166,7 +166,7 @@ async fn unarchive_remote(
         return Ok(());
     };
     let msg_external_id = db
-        .get_message(&snooze.message_id)?
+        .get_message_exact(&snooze.message_id)?
         .map(|m| m.external_id)
         .unwrap_or_default();
     conn.unarchive(&msg_external_id, &conv.external_id).await
