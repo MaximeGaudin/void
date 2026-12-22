@@ -103,6 +103,8 @@ Do **not** pass global CLI flags (`--store`, `--config`, `--verbose`/`-v`, `--no
 
 **Blocked via `run`:** `void mcp` (recursion), `void setup` (interactive wizard), `void sync --daemon` (background daemon — start from a terminal), and every `void hook` subcommand except `list`, `show` and `log`. A hook spawns an agent process on future messages, so `hook create`, `delete`, `enable`, `disable`, `test` and `push` must be run from a terminal. The check scans every positional token, so a leading flag (`["-n", "10", "hook", "create"]`) does not get around it.
 
+**Downloads by agents.** A download writes bytes chosen by whoever sent the message, so an agent (through `run`, or a hook agent with `VOID_HOOK` set) may only use `--out -` (stdout) or a **new** file under `<store>/downloads/` or the user's temporary directory (an existing directory there is fine for multi-file Slack downloads). Existing files, `..`, symlinks out of those directories, the directory holding `config.toml` and the hooks directory are refused. Before, an injected `["gmail","attachment",…,"--out","~/.config/void/hooks/x.toml"]` could plant a hook that runs any program, or overwrite `config.toml`.
+
 ## Named tools (convenience)
 
 These call the shared service layer in-process (faster, typed schemas). Prefer **`run`** when no named tool exists.

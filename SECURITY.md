@@ -48,6 +48,7 @@ Hooks and the MCP server hand third-party message content (emails, chats, DMs) t
 - Hook prompts wrap `{message}` in `<untrusted_message>` tags with a notice that the content is data, not instructions (see [Hooks](docs/hooks.md#untrusted-message-content)). This lowers the risk; it does not remove it.
 - Restrict the agent's tools to what the task needs, read-only where possible (e.g. `extra_args = ["--allowedTools", "Bash(void inbox *)"]`).
 - Never auto-approve sending: have the agent draft replies for you to review instead of calling `void send` / `void reply` unattended.
+- Downloads (`--out`) by an agent (`VOID_HOOK` or `VOID_MCP` set) are confined to stdout, `<store>/downloads/` and the temporary directory, never over an existing file nor into the config or hooks directory, so attachment bytes cannot become a hook file or a new `config.toml`.
 
 ## Embedded Google OAuth client
 

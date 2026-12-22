@@ -13,6 +13,7 @@
 //!
 //! Gmail drafts are deliberately not guarded: a draft needs a human to send it.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use void_core::config::VoidConfig;
@@ -201,6 +202,123 @@ pub fn check_before_proxy(
         );
     }
     Ok(())
+}
+
+/// Directory where agents may save downloads: `<store>/downloads`.
+pub fn agent_downloads_dir(store: &Path) -> PathBuf {
+    store.join("downloads")
+}
+
+/// Where an agent (hook or MCP) may write a download (`--out`).
+///
+/// A download writes bytes chosen by whoever sent the message. Left free, a
+/// prompt-injected agent could plant a hook file (which runs any program) or
+/// overwrite `config.toml`. Agents may therefore only stream to stdout or
+/// create a *new* file (or use an existing directory) under
+/// `<store>/downloads` or the user's temporary directory. `..` components and
+/// symlinked parents are resolved before the check. Paths inside `protected`
+/// (the config and hooks directories) are refused even under those roots.
+pub fn check_agent_download_target(
+    target: &str,
+    store: &Path,
+    protected: &[PathBuf],
+) -> anyhow::Result<()> {
+    if void_core::store::is_stdout_path(target) {
+        return Ok(());
+    }
+    let roots = [agent_downloads_dir(store), std::env::temp_dir()];
+    let refuse = |why: &str| {
+        anyhow::anyhow!(
+            "agents may not write `--out {target}`: {why}. Use `--out -` (stdout) or a new path \
+             under {} or {}",
+            roots[0].display(),
+            roots[1].display()
+        )
+    };
+
+    let path = Path::new(target);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if absolute
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(refuse("`..` is not allowed"));
+    }
+
+    let existing = std::fs::symlink_metadata(&absolute).ok();
+    if let Some(meta) = &existing {
+        if !meta.is_dir() {
+            return Err(refuse("the file already exists"));
+        }
+    }
+
+    let resolved = resolve_existing_prefix(&absolute)?;
+    let under = |root: &PathBuf| {
+        let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        resolved.starts_with(&real) || resolved.starts_with(root)
+    };
+    if protected.iter().any(under) {
+        return Err(refuse("the path is inside void's configuration"));
+    }
+    if !roots.iter().any(under) {
+        return Err(refuse("the path is outside the agent download directories"));
+    }
+    Ok(())
+}
+
+/// Canonicalize the longest existing ancestor of `path` (following
+/// symlinks) and re-append the components that do not exist yet.
+fn resolve_existing_prefix(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        match std::fs::canonicalize(&cur) {
+            Ok(real) => {
+                let mut out = real;
+                for part in missing.iter().rev() {
+                    out.push(part);
+                }
+                return Ok(out);
+            }
+            Err(_) => {
+                let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+                    return Ok(path.to_path_buf());
+                };
+                missing.push(name);
+                if !cur.pop() {
+                    return Ok(path.to_path_buf());
+                }
+            }
+        }
+    }
+}
+
+/// Apply [`check_agent_download_target`] when this process is driven by an
+/// agent; a human at a terminal may write anywhere.
+pub fn check_download_target(target: &str) -> anyhow::Result<()> {
+    let ctx = AgentContext::detect();
+    if ctx.hook.is_some() || ctx.mcp {
+        check_agent_download_target(
+            target,
+            &crate::context::store_path(),
+            &protected_dirs(&crate::context::client_config_path()),
+        )?;
+    }
+    Ok(())
+}
+
+/// Directories an agent download must never land in: the one holding
+/// `config.toml` and the hooks directory.
+pub fn protected_dirs(config_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![void_core::hooks::hooks_dir_for(config_path)];
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs
 }
 
 fn check_allow_list(
@@ -395,6 +513,57 @@ mod tests {
         let mut r = vec![Recipient::new(["alice@example.com"])];
         r.extend(recipients_from_list(Some("alice@example.com,spy@evil.com")));
         assert!(check_recipients(&cfg, &hook_ctx(), "send", &r).is_err());
+    }
+
+    #[test]
+    fn agent_downloads_are_confined() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let downloads = agent_downloads_dir(&store);
+        std::fs::create_dir_all(&downloads).unwrap();
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(config_dir.join("hooks")).unwrap();
+        let protected = protected_dirs(&config_dir.join("config.toml"));
+        let check = |t: &str| check_agent_download_target(t, &store, &protected);
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+        // stdout, a new file in downloads (even in a new sub-directory), an
+        // existing directory and the temp dir are fine.
+        assert!(check("-").is_ok());
+        assert!(check(&s(&downloads.join("a.pdf"))).is_ok());
+        assert!(check(&s(&downloads.join("x/y/a.pdf"))).is_ok());
+        assert!(check(&s(&downloads)).is_ok());
+        let tmp = std::env::temp_dir().join(format!("void-guard-{}.bin", std::process::id()));
+        assert!(check(&s(&tmp)).is_ok());
+
+        // The hooks directory, config.toml, `..` escapes and overwrites are not.
+        let hook = config_dir.join("hooks").join("x.toml");
+        let err = check(&s(&hook)).unwrap_err();
+        assert!(err.to_string().contains("configuration"), "{err}");
+        assert!(check(&s(&config_dir.join("config.toml"))).is_err());
+        let escape = format!("{}/../../config/hooks/x.toml", s(&downloads));
+        assert!(check(&escape).is_err());
+        std::fs::write(downloads.join("old.pdf"), b"x").unwrap();
+        assert!(check(&s(&downloads.join("old.pdf"))).is_err());
+        let err = check("/usr/local/void-planted.toml").unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_downloads_follow_symlinked_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let downloads = agent_downloads_dir(&store);
+        std::fs::create_dir_all(&downloads).unwrap();
+        let hooks = dir.path().join("config").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::os::unix::fs::symlink(&hooks, downloads.join("link")).unwrap();
+        let target = downloads.join("link").join("x.toml");
+        let protected = protected_dirs(&dir.path().join("config").join("config.toml"));
+        assert!(
+            check_agent_download_target(&target.to_string_lossy(), &store, &protected).is_err()
+        );
     }
 
     #[test]

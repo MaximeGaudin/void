@@ -41,6 +41,11 @@ const BLOCKED_HOOK_SUBCOMMANDS: &[&str] =
 /// This keeps MCP in full parity with the CLI without duplicating every subcommand as a tool.
 pub fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResult> {
     validate_run_args(params.args)?;
+    // The child checks again before writing; this also covers remote mode,
+    // where the client copies the proxied download to `--out` itself.
+    for target in out_targets(params.args) {
+        crate::service::guard::check_download_target(target)?;
+    }
 
     let exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("cannot resolve void executable path: {e}"))?;
@@ -70,6 +75,25 @@ pub fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResult> {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
+}
+
+/// Values of every `--out` option (`--out X` and `--out=X`).
+pub(crate) fn out_targets(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--out" {
+            if let Some(v) = iter.next() {
+                out.push(v);
+            }
+        } else if let Some(v) = arg.strip_prefix("--out=") {
+            out.push(v);
+        }
+    }
+    out
 }
 
 fn flag_name(arg: &str) -> &str {
@@ -247,6 +271,13 @@ mod tests {
         assert!(validate_run_args(&args(&["hook", "log", "-n", "5"])).is_ok());
         assert!(validate_run_args(&args(&["hook", "log", "--hook", "triage"])).is_ok());
         assert!(validate_run_args(&args(&["hook"])).is_ok());
+    }
+
+    #[test]
+    fn out_targets_finds_both_forms() {
+        let a = args(&["gmail", "attachment", "m", "a", "--out", "/x", "--out=/y"]);
+        assert_eq!(out_targets(&a), vec!["/x", "/y"]);
+        assert!(out_targets(&args(&["inbox"])).is_empty());
     }
 
     #[test]
