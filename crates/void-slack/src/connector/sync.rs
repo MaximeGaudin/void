@@ -275,7 +275,7 @@ impl SlackConnector {
                 mapped.sort_by_key(|m| m.timestamp);
                 self.assign_group_context(db, &conversation.id, &conv.id, &mut mapped);
                 for message in &mapped {
-                    db.upsert_message(message)?;
+                    self.upsert_slack_message(db, message)?;
                     progress.inc_secondary(1);
                 }
                 if let Some(last) = all_messages.first() {
@@ -509,7 +509,7 @@ impl SlackConnector {
 
         let mut batch = [message];
         self.assign_group_context(db, &conv_id, channel_id, &mut batch);
-        db.upsert_message(&batch[0])?;
+        self.upsert_slack_message(db, &batch[0])?;
         self.downloads_wanted.notify_one();
         Ok(true)
     }

@@ -182,3 +182,28 @@ async fn edits_and_deletions_are_applied() {
     connector.handle_socket_event(&delete, &db).await;
     assert!(db.get_message(id).unwrap().is_none());
 }
+
+/// SLK-14: a message whose `ts` is already stored for another channel does
+/// not overwrite that channel's message.
+#[tokio::test]
+async fn ts_collision_across_channels_does_not_overwrite() {
+    let connector = test_connector("http://127.0.0.1:9");
+    let db = Database::open_in_memory().unwrap();
+    let mut other = private_channel();
+    other.id = "G2".into();
+    for conv in [private_channel(), other] {
+        db.upsert_conversation(&map_conversation(&conv, "test-slack", &Default::default()))
+            .unwrap();
+    }
+    for (channel, text) in [("G1", "first"), ("G2", "second")] {
+        let ev = serde_json::json!({"event": {"type": "message", "channel": channel,
+            "ts": "1741700000.000100", "user": "", "text": text}});
+        connector.handle_socket_event(&ev, &db).await;
+    }
+    let stored = db
+        .get_message("test-slack-1741700000.000100")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.body.as_deref(), Some("first"));
+    assert_eq!(stored.conversation_id, "test-slack-G1");
+}
