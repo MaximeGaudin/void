@@ -14,3 +14,4 @@ pub mod poll;
 pub mod progress;
 pub mod store;
 pub mod sync;
+pub mod time;
