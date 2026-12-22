@@ -10,19 +10,24 @@ mod upsert;
 
 /// SQL clause that keeps only the most recent message per `context_id`,
 /// letting NULL-context messages pass through unchanged.
-const DEDUP_CONTEXT_CLAUSE: &str =
-    " AND (context_id IS NULL OR id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = messages.context_id ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))";
-
-/// Variant that picks the latest *unarchived* message per thread. Without this,
-/// a thread whose newest message is archived becomes invisible in the inbox even
-/// if older unarchived messages exist (the global-latest wins dedup, then gets
-/// filtered out by `is_archived = 0`).
-const DEDUP_CONTEXT_CLAUSE_UNARCHIVED: &str =
-    " AND (context_id IS NULL OR id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = messages.context_id AND m2.is_archived = 0 ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))";
-
-/// Same clause but using `m.` alias (for JOINed queries like FTS search).
-pub(super) const DEDUP_CONTEXT_CLAUSE_ALIASED: &str =
-    " AND (m.context_id IS NULL OR m.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = m.context_id ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))";
+///
+/// `table` is how the outer query names `messages` (`"messages"`, or an alias
+/// such as `"m"` in JOINed queries like FTS search). With `unarchived_only`
+/// the latest *unarchived* message of the thread wins: otherwise a thread
+/// whose newest message is archived disappears from a listing that also
+/// filters `is_archived = 0`, although older unarchived messages exist.
+pub(super) fn dedup_context_clause(table: &str, unarchived_only: bool) -> String {
+    let unarchived = if unarchived_only {
+        " AND m2.is_archived = 0"
+    } else {
+        ""
+    };
+    format!(
+        " AND ({table}.context_id IS NULL OR {table}.id = (SELECT m2.id FROM messages m2 \
+         WHERE m2.context_id = {table}.context_id{unarchived} \
+         ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))"
+    )
+}
 
 /// A boolean message column kept in step with a set of keys reported by the
 /// server (Gmail inbox threads, Slack saved items).
@@ -104,3 +109,24 @@ pub use read::{
 };
 pub use saved::{count_saved, list_saved, reconcile_saved};
 pub use upsert::{message_exists, upsert_row};
+
+#[cfg(test)]
+mod dedup_clause_tests {
+    use super::dedup_context_clause;
+
+    #[test]
+    fn one_builder_yields_the_three_former_clauses() {
+        assert_eq!(
+            dedup_context_clause("messages", false),
+            " AND (messages.context_id IS NULL OR messages.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = messages.context_id ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))"
+        );
+        assert_eq!(
+            dedup_context_clause("messages", true),
+            " AND (messages.context_id IS NULL OR messages.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = messages.context_id AND m2.is_archived = 0 ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))"
+        );
+        assert_eq!(
+            dedup_context_clause("m", false),
+            " AND (m.context_id IS NULL OR m.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = m.context_id ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))"
+        );
+    }
+}

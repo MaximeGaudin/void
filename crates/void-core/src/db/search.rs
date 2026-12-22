@@ -4,7 +4,7 @@ use super::row::MESSAGE_COLUMNS_M;
 use tracing::debug;
 
 use super::filter::Filter;
-use super::messages::DEDUP_CONTEXT_CLAUSE_ALIASED;
+use super::messages::dedup_context_clause;
 use super::row;
 use super::Database;
 use crate::models::Message;
@@ -104,7 +104,7 @@ impl Database {
             f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.is_muted = 1)");
         }
         if dedup_context {
-            f.raw(DEDUP_CONTEXT_CLAUSE_ALIASED);
+            f.raw(&dedup_context_clause("m", false));
         }
         f.connection(&conn, "m.connection_id", connection_filter)?
             .bind_opt(" AND m.connector = ?", connector_filter.map(str::to_owned));

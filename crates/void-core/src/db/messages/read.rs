@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::super::filter::Filter;
 use super::super::row;
-use super::{DEDUP_CONTEXT_CLAUSE, DEDUP_CONTEXT_CLAUSE_UNARCHIVED};
+use super::dedup_context_clause;
 use crate::db::search::like_escape;
 use crate::error::DbError;
 use crate::models::Message;
@@ -21,7 +21,7 @@ fn conversation_filter(
         resolve_conversation_id(conn, conversation_id)?,
     );
     if dedup_context {
-        f.raw(DEDUP_CONTEXT_CLAUSE);
+        f.raw(&dedup_context_clause("messages", false));
     }
     f.bind_opt(" AND timestamp >= ?", since)
         .bind_opt(" AND timestamp <= ?", until);
@@ -155,11 +155,7 @@ fn recent_filter(
         f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = messages.conversation_id AND c.is_muted = 1)");
     }
     if dedup_context {
-        f.raw(if include_archived {
-            DEDUP_CONTEXT_CLAUSE
-        } else {
-            DEDUP_CONTEXT_CLAUSE_UNARCHIVED
-        });
+        f.raw(&dedup_context_clause("messages", !include_archived));
     }
     f.connection(conn, "connection_id", connection_filter)?
         .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
