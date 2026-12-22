@@ -589,3 +589,23 @@ async fn update_and_delete_target_the_events_own_calendar() {
     c.delete_event("cal-t1", None).await.unwrap();
     assert!(all_events(&db).is_empty(), "deleted event must leave the store");
 }
+
+// CAL-13: event and calendar ids are percent-encoded as one path segment.
+#[tokio::test]
+async fn ids_cannot_change_the_endpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let api = crate::api::CalendarApiClient::with_base_url("t", &server.uri());
+    api.delete_event("team@group.calendar.google.com", "x?sendUpdates=none", None)
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(
+        reqs[0].url.path(),
+        "/calendar/v3/calendars/team%40group.calendar.google.com/events/x%3FsendUpdates%3Dnone"
+    );
+    assert_eq!(reqs[0].url.query(), None);
+}

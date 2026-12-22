@@ -723,3 +723,25 @@ fn names_and_addresses_are_written_in_valid_header_syntax() {
     let raw = compose_rfc2822("renée@exemple.fr", "S", "b", None, None).unwrap();
     assert_eq!(raw.lines().next().unwrap(), "To: renée@exemple.fr");
 }
+
+// CAL-13 (Gmail half): ids are percent-encoded as one path segment.
+#[tokio::test]
+async fn ids_cannot_change_the_endpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let api = GmailApiClient::with_base_url("t", &server.uri());
+    let _ = api.get_thread("abc/../../labels").await;
+    let _ = api.get_message("m1?format=raw").await;
+    let paths: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(paths.contains(&"/gmail/v1/users/me/threads/abc%2F..%2F..%2Flabels".to_string()), "{paths:?}");
+    assert!(paths.contains(&"/gmail/v1/users/me/messages/m1%3Fformat%3Draw".to_string()), "{paths:?}");
+}

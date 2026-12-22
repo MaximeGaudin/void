@@ -354,6 +354,8 @@ impl CalendarApiClient {
     }
 }
 
+/// Percent-encode one path segment. Ids come from CLI / MCP arguments: an id
+/// containing `/`, `?` or `%` must not change the endpoint that is called.
 fn urlencoded(s: &str) -> String {
-    s.replace('#', "%23").replace(' ', "%20")
+    urlencoding::encode(s).into_owned()
 }

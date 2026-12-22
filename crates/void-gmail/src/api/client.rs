@@ -202,7 +202,7 @@ impl GmailApiClient {
         debug!(message_id, "gmail: get_message");
         self.send_json(
             self.http
-                .get(self.url(&format!("messages/{message_id}")))
+                .get(self.url(&format!("messages/{}", seg(message_id))))
                 .query(&[("format", "full")]),
         )
         .await
@@ -296,7 +296,7 @@ impl GmailApiClient {
         let resp: GmailMessage = self
             .send_json(
                 self.http
-                    .post(self.url(&format!("messages/{message_id}/modify")))
+                    .post(self.url(&format!("messages/{}/modify", seg(message_id))))
                     .json(&body),
             )
             .await?;
@@ -349,7 +349,7 @@ impl GmailApiClient {
         let resp: GmailThread = self
             .send_json(
                 self.http
-                    .get(self.url(&format!("threads/{thread_id}")))
+                    .get(self.url(&format!("threads/{}", seg(thread_id))))
                     .query(&[("format", format)]),
             )
             .await?;
@@ -366,7 +366,9 @@ impl GmailApiClient {
         debug!(message_id, attachment_id, "gmail: get_attachment");
         let resp: AttachmentResponse = self
             .send_json(self.http.get(self.url(&format!(
-                "messages/{message_id}/attachments/{attachment_id}"
+                "messages/{}/attachments/{}",
+                seg(message_id),
+                seg(attachment_id)
             ))))
             .await?;
         debug!(message_id, attachment_id, "gmail: get_attachment ok");
@@ -400,7 +402,7 @@ impl GmailApiClient {
         let resp: GmailThread = self
             .send_json(
                 self.http
-                    .post(self.url(&format!("threads/{thread_id}/modify")))
+                    .post(self.url(&format!("threads/{}/modify", seg(thread_id))))
                     .json(&body),
             )
             .await?;
@@ -463,7 +465,7 @@ impl GmailApiClient {
         let resp: GmailDraft = self
             .send_json(
                 self.http
-                    .get(self.url(&format!("drafts/{draft_id}")))
+                    .get(self.url(&format!("drafts/{}", seg(draft_id))))
                     .query(&[
                         ("format", "metadata"),
                         ("metadataHeaders", "To"),
@@ -482,7 +484,7 @@ impl GmailApiClient {
         let resp: GmailDraft = self
             .send_json(
                 self.http
-                    .get(self.url(&format!("drafts/{draft_id}")))
+                    .get(self.url(&format!("drafts/{}", seg(draft_id))))
                     .query(&[("format", "full")]),
             )
             .await?;
@@ -526,7 +528,7 @@ impl GmailApiClient {
         let resp: GmailDraft = self
             .send_json(
                 self.http
-                    .put(self.url(&format!("drafts/{draft_id}")))
+                    .put(self.url(&format!("drafts/{}", seg(draft_id))))
                     .json(&body),
             )
             .await?;
@@ -536,7 +538,7 @@ impl GmailApiClient {
 
     pub async fn delete_draft(&self, draft_id: &str) -> Result<(), GmailError> {
         debug!(draft_id, "gmail: delete_draft");
-        self.send_ok(self.http.delete(self.url(&format!("drafts/{draft_id}"))))
+        self.send_ok(self.http.delete(self.url(&format!("drafts/{}", seg(draft_id)))))
             .await?;
         debug!(draft_id, "gmail: delete_draft ok");
         Ok(())
@@ -556,9 +558,11 @@ impl GmailApiClient {
     /// Get a specific send-as alias (including its HTML signature).
     pub async fn get_send_as(&self, send_as_email: &str) -> Result<SendAsAlias, GmailError> {
         debug!(send_as_email, "gmail: get_send_as");
-        let encoded = urlencoding::encode(send_as_email);
         let resp: SendAsAlias = self
-            .send_json_settings(self.http.get(self.url(&format!("settings/sendAs/{encoded}"))))
+            .send_json_settings(
+                self.http
+                    .get(self.url(&format!("settings/sendAs/{}", seg(send_as_email)))),
+            )
             .await?;
         debug!(send_as_email, "gmail: get_send_as ok");
         Ok(resp)
@@ -604,6 +608,13 @@ impl GmailApiClient {
 
         Ok(alias.and_then(|a| a.signature.clone()).unwrap_or_default())
     }
+}
+
+/// Percent-encode one path segment. Ids come from CLI / MCP arguments, i.e.
+/// possibly from an agent acting on untrusted content: `abc/../../labels` or
+/// `x?y` must not reach a different endpoint.
+fn seg(id: &str) -> std::borrow::Cow<'_, str> {
+    urlencoding::encode(id)
 }
 
 /// Open the store backing the shared rate limiter. A missing or unreadable
