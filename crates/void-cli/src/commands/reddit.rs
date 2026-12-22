@@ -2,8 +2,8 @@
 
 use clap::{Args, Subcommand};
 
-use super::config::{run_edit, run_get, Edit};
-use super::hackernews::{run_list_action, KeywordsAction, MinScoreArgs};
+use super::config::{Edit, Request};
+use super::hackernews::{list_request, KeywordsAction, MinScoreArgs};
 
 #[derive(Debug, Args)]
 pub struct RedditArgs {
@@ -32,28 +32,19 @@ pub struct ListArgs {
     pub action: KeywordsAction,
 }
 
-pub fn run(args: &RedditArgs) -> anyhow::Result<()> {
-    let spec = args
-        .connection
-        .as_deref()
-        .unwrap_or(void_reddit::CONNECTOR_ID);
-    match &args.command {
-        RedditCommand::Config => run_get(spec, None),
-        RedditCommand::Subreddits(a) => run_list_action(spec, "subreddits", &a.action),
-        RedditCommand::Keywords(a) => run_list_action(spec, "keywords", &a.action),
-        RedditCommand::MinScore(s) => {
-            run_edit(spec, "min_score", Edit::Set(vec![s.score.to_string()]))
+impl RedditArgs {
+    pub fn request(&self) -> Request {
+        let spec = self
+            .connection
+            .as_deref()
+            .unwrap_or(void_reddit::CONNECTOR_ID);
+        match &self.command {
+            RedditCommand::Config => Request::get(spec, None),
+            RedditCommand::Subreddits(a) => list_request(spec, "subreddits", &a.action),
+            RedditCommand::Keywords(a) => list_request(spec, "keywords", &a.action),
+            RedditCommand::MinScore(s) => {
+                Request::edit(spec, "min_score", Edit::Set(vec![s.score.to_string()]))
+            }
         }
-    }
-}
-
-/// Whether the command only reads (runs on the local snapshot in remote mode).
-pub fn is_read_only(args: &RedditArgs) -> bool {
-    match &args.command {
-        RedditCommand::Config => true,
-        RedditCommand::Subreddits(a) | RedditCommand::Keywords(a) => {
-            matches!(a.action, KeywordsAction::List)
-        }
-        RedditCommand::MinScore(_) => false,
     }
 }

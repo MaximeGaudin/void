@@ -250,6 +250,7 @@ fn draft_ids_json(draft: &void_gmail::api::GmailDraft) -> serde_json::Value {
 
 async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
     match &args.action {
+        DraftAction::List(a) => run_drafts(a).await,
         DraftAction::Create(a) => {
             let connector = build_gmail_connector(a.connection.as_deref())?;
             let files: Vec<&std::path::Path> = a.file.iter().map(std::path::Path::new).collect();
@@ -319,17 +320,7 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
 
 /// `void gmail forward`: hidden alias of `void forward`.
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
-    let generic = crate::commands::forward::ForwardArgs {
-        message_id: args.message_id.clone(),
-        to: args.to.clone(),
-        comment: args.comment.clone(),
-        signature: args.signature,
-        signature_from: args.signature_from.clone(),
-        cc: args.cc.iter().cloned().collect(),
-        bcc: args.bcc.iter().cloned().collect(),
-        ..Default::default()
-    };
-    crate::commands::forward::run_for("gmail", args.connection.as_deref(), &generic).await
+    crate::commands::forward::run_for("gmail", &args.generic()).await
 }
 
 async fn run_attachment(args: &AttachmentArgs) -> anyhow::Result<()> {

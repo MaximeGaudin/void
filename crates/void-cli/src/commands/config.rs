@@ -411,28 +411,77 @@ pub(crate) fn print_changed(value: Value) -> anyhow::Result<()> {
 
 /// `void config get`, reading the effective config (the remote snapshot in
 /// remote store mode).
-pub(crate) fn run_get(spec: &str, key: Option<&str>) -> anyhow::Result<()> {
-    print(get(crate::context::void_config(), spec, key)?)
+/// One `void config` operation, whatever its spelling (`void config …`
+/// or the hidden `void hn|gn|reddit …` aliases).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub connection: String,
+    pub key: Option<String>,
+    /// `None` reads; `Some` changes `key`.
+    pub edit: Option<Edit>,
 }
 
-pub(crate) fn run_edit(spec: &str, key: &str, change: Edit) -> anyhow::Result<()> {
-    let config_path = crate::context::client_config_path();
-    print_changed(edit(&config_path, spec, key, change)?)
-}
+impl Request {
+    pub(crate) fn get(connection: &str, key: Option<&str>) -> Self {
+        Self {
+            connection: connection.to_string(),
+            key: key.map(String::from),
+            edit: None,
+        }
+    }
 
-pub fn run(args: &ConfigArgs) -> anyhow::Result<()> {
-    match &args.command {
-        ConfigCommand::Get(a) => run_get(&a.connection, a.key.as_deref()),
-        ConfigCommand::Set(a) => run_edit(&a.connection, &a.key, Edit::Set(a.values.clone())),
-        ConfigCommand::Add(a) => run_edit(&a.connection, &a.key, Edit::Add(a.values.clone())),
-        ConfigCommand::Remove(a) => run_edit(&a.connection, &a.key, Edit::Remove(a.values.clone())),
-        ConfigCommand::Clear(a) => run_edit(&a.connection, &a.key, Edit::Clear),
+    pub(crate) fn edit(connection: &str, key: &str, edit: Edit) -> Self {
+        Self {
+            connection: connection.to_string(),
+            key: Some(key.to_string()),
+            edit: Some(edit),
+        }
+    }
+
+    /// Reads run on the local snapshot in remote store mode.
+    pub fn is_read_only(&self) -> bool {
+        self.edit.is_none()
     }
 }
 
-/// Whether `void config` only reads (runs on the local snapshot in remote mode).
-pub fn is_read_only(args: &ConfigArgs) -> bool {
-    matches!(args.command, ConfigCommand::Get(_))
+impl ConfigArgs {
+    pub fn request(&self) -> Request {
+        match &self.command {
+            ConfigCommand::Get(a) => Request::get(&a.connection, a.key.as_deref()),
+            ConfigCommand::Set(a) => {
+                Request::edit(&a.connection, &a.key, Edit::Set(a.values.clone()))
+            }
+            ConfigCommand::Add(a) => {
+                Request::edit(&a.connection, &a.key, Edit::Add(a.values.clone()))
+            }
+            ConfigCommand::Remove(a) => {
+                Request::edit(&a.connection, &a.key, Edit::Remove(a.values.clone()))
+            }
+            ConfigCommand::Clear(a) => Request::edit(&a.connection, &a.key, Edit::Clear),
+        }
+    }
+}
+
+/// Run a request: reads use the effective config (the remote snapshot in
+/// remote store mode), changes the client config file (on the remote host
+/// the command is proxied to).
+pub fn run_request(req: &Request) -> anyhow::Result<()> {
+    match (&req.edit, &req.key) {
+        (None, key) => print(get(
+            crate::context::void_config(),
+            &req.connection,
+            key.as_deref(),
+        )?),
+        (Some(change), Some(key)) => {
+            let config_path = crate::context::client_config_path();
+            print_changed(edit(&config_path, &req.connection, key, change.clone())?)
+        }
+        (Some(_), None) => anyhow::bail!("a setting name is required"),
+    }
+}
+
+pub fn run(args: &ConfigArgs) -> anyhow::Result<()> {
+    run_request(&args.request())
 }
 
 #[cfg(test)]

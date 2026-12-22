@@ -54,9 +54,19 @@ pub async fn run(args: &TelegramArgs) -> anyhow::Result<()> {
 
 /// `void telegram download`: hidden alias of `void download`.
 async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
-    let db = crate::context::open_db()?;
-    let msg = super::download::message_for(&db, &args.message_id, "telegram")?;
-    download(&db, &msg, &args.out, args.connection.as_deref()).await
+    crate::commands::download::run_for("telegram", &args.generic()).await
+}
+
+impl DownloadArgs {
+    /// The `void download` command this hidden alias stands for.
+    pub fn generic(&self) -> crate::commands::download::DownloadArgs {
+        crate::commands::download::DownloadArgs {
+            message_id: self.message_id.clone(),
+            out: self.out.clone(),
+            index: None,
+            connection: self.connection.clone(),
+        }
+    }
 }
 
 /// Download the media of a Telegram message.
@@ -129,13 +139,20 @@ fn download_ids(
 
 /// `void telegram forward`: hidden alias of `void forward`.
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
-    let generic = crate::commands::forward::ForwardArgs {
-        message_id: args.message_id.clone(),
-        to: args.to.clone(),
-        comment: args.comment.clone(),
-        ..Default::default()
-    };
-    crate::commands::forward::run_for("telegram", args.connection.as_deref(), &generic).await
+    crate::commands::forward::run_for("telegram", &args.generic()).await
+}
+
+impl ForwardArgs {
+    /// The `void forward` command this hidden alias stands for.
+    pub fn generic(&self) -> crate::commands::forward::ForwardArgs {
+        crate::commands::forward::ForwardArgs {
+            message_id: self.message_id.clone(),
+            to: self.to.clone(),
+            comment: self.comment.clone(),
+            connection: self.connection.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]

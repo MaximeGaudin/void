@@ -20,9 +20,10 @@ pub enum GmailCommand {
     Label(LabelModifyArgs),
     /// Batch modify labels on multiple messages
     BatchModify(BatchModifyArgs),
-    /// List drafts
+    /// List drafts (hidden: `void gmail draft list`)
+    #[command(hide = true)]
     Drafts(DraftsArgs),
-    /// Draft management (create, update, delete)
+    /// Drafts: list, create, update, delete
     Draft(DraftCommand),
     /// Download an attachment by id (hidden: use `void download <id> --index N`)
     #[command(hide = true)]
@@ -105,7 +106,7 @@ pub struct BatchModifyArgs {
     pub connection: Option<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, PartialEq, Eq, Args)]
 pub struct DraftsArgs {
     /// Maximum number of results (paginates past Gmail's 500-per-page limit)
     #[arg(short = 'n', long = "limit", alias = "max", default_value = "20")]
@@ -130,6 +131,8 @@ pub struct DraftCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum DraftAction {
+    /// List drafts
+    List(DraftsArgs),
     /// Create a new draft
     Create(DraftCreateArgs),
     /// Update an existing draft
@@ -260,4 +263,28 @@ pub struct AttachmentArgs {
     /// Gmail connection to use
     #[arg(long)]
     pub connection: Option<String>,
+}
+
+impl ForwardArgs {
+    /// The `void forward` command this hidden alias stands for.
+    pub fn generic(&self) -> crate::commands::forward::ForwardArgs {
+        let split = |list: &Option<String>| -> Vec<String> {
+            list.iter()
+                .flat_map(|s| s.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        crate::commands::forward::ForwardArgs {
+            message_id: self.message_id.clone(),
+            to: self.to.clone(),
+            comment: self.comment.clone(),
+            signature: self.signature,
+            signature_from: self.signature_from.clone(),
+            cc: split(&self.cc),
+            bcc: split(&self.bcc),
+            connection: self.connection.clone(),
+        }
+    }
 }

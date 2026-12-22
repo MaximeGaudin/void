@@ -2,8 +2,8 @@
 
 use clap::{Args, Subcommand};
 
-use super::config::{run_edit, run_get, Edit};
-use super::hackernews::{run_list_action, KeywordsAction};
+use super::config::{Edit, Request};
+use super::hackernews::{list_request, KeywordsAction};
 
 #[derive(Debug, Args)]
 pub struct GoogleNewsArgs {
@@ -47,32 +47,25 @@ pub struct ValueArgs {
     pub value: String,
 }
 
-pub fn run(args: &GoogleNewsArgs) -> anyhow::Result<()> {
-    let spec = args
-        .connection
-        .as_deref()
-        .unwrap_or(void_googlenews::CONNECTOR_ID);
-    let set = |key: &str, value: &str| {
-        if value.trim().is_empty() {
-            run_edit(spec, key, Edit::Clear)
-        } else {
-            run_edit(spec, key, Edit::Set(vec![value.to_string()]))
+impl GoogleNewsArgs {
+    pub fn request(&self) -> Request {
+        let spec = self
+            .connection
+            .as_deref()
+            .unwrap_or(void_googlenews::CONNECTOR_ID);
+        let set = |key: &str, value: &str| {
+            if value.trim().is_empty() {
+                Request::edit(spec, key, Edit::Clear)
+            } else {
+                Request::edit(spec, key, Edit::Set(vec![value.to_string()]))
+            }
+        };
+        match &self.command {
+            GnCommand::Config => Request::get(spec, None),
+            GnCommand::Keywords(kw) => list_request(spec, "keywords", &kw.action),
+            GnCommand::When(w) => set("when", &w.value),
+            GnCommand::Language(v) => set("language", &v.value),
+            GnCommand::Country(v) => set("country", &v.value),
         }
-    };
-    match &args.command {
-        GnCommand::Config => run_get(spec, None),
-        GnCommand::Keywords(kw) => run_list_action(spec, "keywords", &kw.action),
-        GnCommand::When(w) => set("when", &w.value),
-        GnCommand::Language(v) => set("language", &v.value),
-        GnCommand::Country(v) => set("country", &v.value),
-    }
-}
-
-/// Whether the command only reads (runs on the local snapshot in remote mode).
-pub fn is_read_only(args: &GoogleNewsArgs) -> bool {
-    match &args.command {
-        GnCommand::Config => true,
-        GnCommand::Keywords(kw) => matches!(kw.action, KeywordsAction::List),
-        _ => false,
     }
 }

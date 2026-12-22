@@ -40,7 +40,7 @@ macOS Intel, Linux ARM64, Windows, and build-from-source: see [Install](docs/ins
 
 ```bash
 void setup            # interactive wizard — connect WhatsApp, Slack, Gmail, ...
-void sync --daemon    # start the background sync daemon
+void sync start --daemon    # start the background sync daemon
 
 void inbox                                            # everything unprocessed, all services
 void search "quarterly report"                        # full-text search across all of it
@@ -75,7 +75,7 @@ void send --via telegram --to "Notes" --file ./screenshot.png
 # Threads, reactions, edits, scheduled messages
 void reply <id> --message "Agreed" --in-thread
 void slack react <id> --emoji rocket
-void slack schedule --channel "#standup" --message "OOO today" --at "2026-06-12 09:00"
+void slack schedule --to "#standup" --message "OOO today" --at "2026-06-12 09:00"
 
 # Bulk-archive an old backlog
 void archive --before 2026-05-01 --connector slack
@@ -92,7 +92,7 @@ void gmail thread <id>
 # Send, reply, or draft (optional --cc / --bcc / --signature)
 void send --via gmail --to alice@x.com --subject "Q3" --message "LGTM."
 void reply <id> --message "Agreed — shipping Friday."
-void gmail draft create --reply-to <id> --subject "Re: Q3" --body "LGTM, approved."
+void gmail draft create --reply-to <id> --subject "Re: Q3" --message "LGTM, approved."
 
 # Archive in Gmail by removing the INBOX label, in bulk
 void gmail batch-modify <id1> <id2> --remove INBOX
@@ -105,9 +105,9 @@ void gmail batch-modify <id1> <id2> --remove INBOX
 Docs: [commands](docs/commands.md#calendar)
 
 ```bash
-void calendar                       # today
-void calendar week                  # this week
-void calendar --day tomorrow
+void calendar list                  # today
+void calendar list --week           # this week
+void calendar list --day tomorrow
 void calendar create --title "1:1 Alice" --start "2026-06-16T14:00" --meet   # ends +30min by default
 void calendar availability --attendees alice@x.com,bob@x.com --from 2026-06-15T09:00 --to 2026-06-15T18:00
 void calendar respond <id> --status accepted
@@ -118,8 +118,8 @@ void calendar respond <id> --status accepted
 Keyword-watched stories land in your inbox like any other message:
 
 ```bash
-void hn keywords add "rust,local-first"
-void hn min-score 100
+void config add hackernews keywords rust local-first
+void config set hackernews min_score 100
 ```
 
 ### Reddit
@@ -127,10 +127,10 @@ void hn min-score 100
 Keyword- and score-filtered posts from watched subreddits land in your inbox like any other message. Enable commenting during `void setup` to sync thread comments and reply from the CLI (browser OAuth, stores `refresh_token`).
 
 ```bash
-void reddit subreddits add "rust,programming"
-void reddit keywords add "ai,llm"
-void reddit min-score 50
-void reddit config
+void config add reddit subreddits rust programming
+void config add reddit keywords ai llm
+void config set reddit min_score 50
+void config get reddit
 void reply <message-id> --message "Thanks!"
 ```
 
@@ -159,10 +159,10 @@ void search "weight" --connector withings
 Keyword-watched articles from the public Google News RSS feed land in your inbox — one search per keyword, filtered by recency:
 
 ```bash
-void gn keywords add "intelligence artificielle,startup"
-void gn when 7d          # only articles from the last 7 days
-void gn language fr      # hl parameter
-void gn country FR       # gl parameter
+void config add googlenews keywords "intelligence artificielle" startup
+void config set googlenews when 7d          # only articles from the last 7 days
+void config set googlenews language fr      # hl parameter
+void config set googlenews country FR       # gl parameter
 ```
 
 ### Automation with hooks

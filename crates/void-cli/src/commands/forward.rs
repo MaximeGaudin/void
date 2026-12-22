@@ -26,16 +26,17 @@ pub struct ForwardArgs {
     /// Bcc recipient(s), repeat or comma-separate (gmail only)
     #[arg(long, value_delimiter = ',')]
     pub bcc: Vec<String>,
+    /// Must be the message's own connection (kept for the former
+    /// `void slack|telegram|gmail forward --connection`; a message is always
+    /// forwarded from its own account)
+    #[arg(long, hide = true)]
+    pub connection: Option<String>,
 }
 
 /// The connector-specific spellings (`void slack|telegram|gmail forward`,
 /// hidden aliases): the generic forward, for a message of `connector`.
 /// `--connection` may only name the message's own connection.
-pub(crate) async fn run_for(
-    connector: &str,
-    connection: Option<&str>,
-    args: &ForwardArgs,
-) -> anyhow::Result<()> {
+pub(crate) async fn run_for(connector: &str, args: &ForwardArgs) -> anyhow::Result<()> {
     // Guard first, as `void forward` does: no lookup for a refused agent.
     crate::service::guard::check_outbound_lists(
         crate::context::void_config(),
@@ -47,14 +48,7 @@ pub(crate) async fn run_for(
         ],
     )?;
     let db = crate::context::open_db()?;
-    let msg = super::download::message_for(&db, &args.message_id, connector)?;
-    if let Some(c) = connection.filter(|c| *c != msg.connection_id) {
-        anyhow::bail!(
-            "Message {} belongs to connection '{}', not '{c}': a message is forwarded from its own account.",
-            args.message_id,
-            msg.connection_id
-        );
-    }
+    super::download::message_for(&db, &args.message_id, connector)?;
     run(args).await
 }
 
@@ -74,9 +68,22 @@ pub async fn run(args: &ForwardArgs) -> anyhow::Result<()> {
     let cfg = crate::context::void_config();
     let db = crate::context::open_db()?;
     let store_path = crate::context::store_path();
-    if args.comment.is_some() {
+    if args.comment.is_some() || args.connection.is_some() {
         let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-        check_comment_supported(&msg.connector)?;
+        if args.comment.is_some() {
+            check_comment_supported(&msg.connector)?;
+        }
+        if let Some(c) = args
+            .connection
+            .as_deref()
+            .filter(|c| *c != msg.connection_id)
+        {
+            anyhow::bail!(
+                "Message {} belongs to connection '{}', not '{c}': a message is forwarded from its own account.",
+                args.message_id,
+                msg.connection_id
+            );
+        }
     }
 
     let cc = crate::output::join_list(&args.cc);

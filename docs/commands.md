@@ -2,6 +2,7 @@
 
 Complete reference for every `void` command. For per-service credential setup, see [Connector setup](connectors.md).
 
+- [Command tree](#command-tree)
 - [Global flags](#global-flags)
 - [Common read flags](#common-read-flags)
 - [Dates and times](#dates-and-times)
@@ -17,6 +18,37 @@ Complete reference for every `void` command. For per-service credential setup, s
 - [System](#system)
 - [MCP](#mcp)
 - [Remote store](#remote-store)
+
+## Command tree
+
+```
+void setup | doctor | update | mcp
+void sync start|stop|restart|status|clear
+void inbox | conversations | messages <conv> | search <q> | contacts | channels
+void send | reply <id> | forward <id> | download <id>
+void archive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
+void config get|set|add|remove|clear <connection> <key> [values…]
+void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
+void slack react|edit|schedule|open|saved
+void calendar list|create|update|respond|delete|search|availability|calendars
+void hook list|show|create|delete|enable|disable|test|push|log
+void remote status|refresh|update
+```
+
+Former spellings are hidden aliases and keep working:
+
+| Former | Now |
+|--------|-----|
+| `void sync --daemon` / `--status` / `--stop` / `--restart` / `--clear` / `--clear-connector X` | `void sync start --daemon` / `status` / `stop` / `restart` / `clear` / `clear --connector X` |
+| `void hn …`, `void gn …`, `void reddit …` (`rd`) | `void config get|set|add|remove|clear <connection> <key>` |
+| `void slack forward`, `void telegram forward`, `void gmail forward` | `void forward` |
+| `void slack download [--file-index N]`, `void whatsapp download`, `void telegram download`, `void linkedin download` | `void download [--index N]` |
+| `void mute --unmute X`, `void mute --list`, `void snooze --list` | `void unmute X`, `void mute list`, `void snooze list` |
+| `void calendar [--day/--from/--to]`, `void calendar week` | `void calendar list [--day/--from/--to]`, `void calendar list --week` |
+| `void gmail drafts` | `void gmail draft list` |
+| `--size`, `--max` | `-n` / `--limit` |
+| `gmail draft --body` | `gmail draft --message` |
+| `slack schedule --channel`, `slack open --users` | `--to` |
 
 ## Global flags
 
@@ -127,7 +159,7 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void gmail labels` | List labels |
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
 | `void gmail batch-modify <ids...> --add <labels> --remove <labels>` | Batch-modify labels on multiple messages |
-| `void gmail drafts` | List drafts. `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
+| `void gmail draft list` | List drafts (`void gmail drafts` still works). `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
 | `void gmail draft create --subject <s> --message <text>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
 | `void gmail draft update <id> --to <t> --subject <s> --message <text>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
 | `void gmail draft delete <id>` | Delete a draft |

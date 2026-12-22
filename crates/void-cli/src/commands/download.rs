@@ -5,7 +5,7 @@ use clap::Args;
 use void_core::db::Database;
 use void_core::models::Message;
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub struct DownloadArgs {
     /// Message ID (void ID, external ID, or Slack link)
     pub message_id: String,
@@ -27,6 +27,14 @@ pub(crate) fn message_for(db: &Database, id: &str, connector: &str) -> anyhow::R
     let msg = super::resolve::resolve_message(db, id)?;
     super::resolve::check_forward_connector(id, &msg.connector, connector)?;
     Ok(msg)
+}
+
+/// The connector-specific spellings (`void slack|whatsapp|telegram|linkedin
+/// download`, hidden aliases): `void download`, for a message of `connector`.
+pub(crate) async fn run_for(connector: &str, args: &DownloadArgs) -> anyhow::Result<()> {
+    let db = crate::context::open_db()?;
+    message_for(&db, &args.message_id, connector)?;
+    run(args).await
 }
 
 pub async fn run(args: &DownloadArgs) -> anyhow::Result<()> {

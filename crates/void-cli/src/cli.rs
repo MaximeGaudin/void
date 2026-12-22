@@ -337,9 +337,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Unmute(args)) => commands::mute::run_unmute(args),
         Some(Command::Gmail(args)) => commands::gmail::run(args).await,
         Some(Command::Config(args)) => commands::config::run(args),
-        Some(Command::Hn(args)) => Ok(commands::hackernews::run(args)?),
-        Some(Command::Gn(args)) => Ok(commands::googlenews::run(args)?),
-        Some(Command::Reddit(args)) => Ok(commands::reddit::run(args)?),
+        Some(Command::Hn(args)) => commands::config::run_request(&args.request()),
+        Some(Command::Gn(args)) => commands::config::run_request(&args.request()),
+        Some(Command::Reddit(args)) => commands::config::run_request(&args.request()),
         Some(Command::Slack(args)) => commands::slack::run(args).await,
         Some(Command::Whatsapp(args)) => commands::whatsapp::run(args).await,
         Some(Command::Telegram(args)) => commands::telegram::run(args).await,
@@ -770,128 +770,6 @@ mod tests {
         }
     }
 
-    // --- Gmail forward parsing ---
-
-    #[test]
-    fn parse_gmail_forward_minimal() {
-        let cli = parse(&["void", "gmail", "forward", "msg123", "--to", "a@b.com"]);
-        match cli.command {
-            Some(Command::Gmail(ref g)) => match &g.command {
-                commands::gmail::GmailCommand::Forward(f) => {
-                    assert_eq!(f.message_id, "msg123");
-                    assert_eq!(f.to, "a@b.com");
-                    assert!(f.comment.is_none());
-                    assert!(f.connection.is_none());
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Gmail, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_gmail_forward_with_comment_and_connection() {
-        let cli = parse(&[
-            "void",
-            "gmail",
-            "forward",
-            "msg1",
-            "--to",
-            "x@y.com",
-            "--comment",
-            "FYI",
-            "--connection",
-            "work",
-        ]);
-        match cli.command {
-            Some(Command::Gmail(ref g)) => match &g.command {
-                commands::gmail::GmailCommand::Forward(f) => {
-                    assert_eq!(f.comment.as_deref(), Some("FYI"));
-                    assert_eq!(f.connection.as_deref(), Some("work"));
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Gmail, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_gmail_forward_maps_to_gmail_subcommand() {
-        let cli = parse(&["void", "gmail", "forward", "m1", "--to", "a@b.com"]);
-        assert!(matches!(cli.command, Some(Command::Gmail(_))));
-    }
-
-    #[test]
-    fn parse_gmail_forward_requires_to() {
-        parse_err(&["void", "gmail", "forward", "msg123"]);
-    }
-
-    #[test]
-    fn parse_gmail_forward_requires_message_id() {
-        parse_err(&["void", "gmail", "forward", "--to", "a@b.com"]);
-    }
-
-    // --- Slack forward parsing ---
-
-    #[test]
-    fn parse_slack_forward_minimal() {
-        let cli = parse(&["void", "slack", "forward", "msg456", "--to", "C12345"]);
-        match cli.command {
-            Some(Command::Slack(ref s)) => match &s.command {
-                commands::slack::SlackCommand::Forward(f) => {
-                    assert_eq!(f.message_id, "msg456");
-                    assert_eq!(f.to, "C12345");
-                    assert!(f.comment.is_none());
-                    assert!(f.connection.is_none());
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Slack, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_slack_forward_with_comment_and_connection() {
-        let cli = parse(&[
-            "void",
-            "slack",
-            "forward",
-            "msg1",
-            "--to",
-            "C999",
-            "--comment",
-            "check this",
-            "--connection",
-            "acme",
-        ]);
-        match cli.command {
-            Some(Command::Slack(ref s)) => match &s.command {
-                commands::slack::SlackCommand::Forward(f) => {
-                    assert_eq!(f.comment.as_deref(), Some("check this"));
-                    assert_eq!(f.connection.as_deref(), Some("acme"));
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Slack, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_slack_forward_maps_to_slack_subcommand() {
-        let cli = parse(&["void", "slack", "forward", "m1", "--to", "C1"]);
-        assert!(matches!(cli.command, Some(Command::Slack(_))));
-    }
-
-    #[test]
-    fn parse_slack_forward_requires_to() {
-        parse_err(&["void", "slack", "forward", "msg456"]);
-    }
-
-    #[test]
-    fn parse_slack_forward_requires_message_id() {
-        parse_err(&["void", "slack", "forward", "--to", "C12345"]);
-    }
-
     // --- Slack edit parsing ---
 
     #[test]
@@ -948,67 +826,6 @@ mod tests {
     #[test]
     fn parse_slack_edit_requires_message_id() {
         parse_err(&["void", "slack", "edit", "--message", "hi"]);
-    }
-
-    // --- Telegram forward parsing ---
-
-    #[test]
-    fn parse_telegram_forward_minimal() {
-        let cli = parse(&["void", "telegram", "forward", "msg789", "--to", "chat42"]);
-        match cli.command {
-            Some(Command::Telegram(ref t)) => match &t.command {
-                commands::telegram::TelegramCommand::Forward(f) => {
-                    assert_eq!(f.message_id, "msg789");
-                    assert_eq!(f.to, "chat42");
-                    assert!(f.comment.is_none());
-                    assert!(f.connection.is_none());
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Telegram, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_telegram_forward_with_comment_and_connection() {
-        let cli = parse(&[
-            "void",
-            "telegram",
-            "forward",
-            "m1",
-            "--to",
-            "chat1",
-            "--comment",
-            "note",
-            "--connection",
-            "personal",
-        ]);
-        match cli.command {
-            Some(Command::Telegram(ref t)) => match &t.command {
-                commands::telegram::TelegramCommand::Forward(f) => {
-                    assert_eq!(f.comment.as_deref(), Some("note"));
-                    assert_eq!(f.connection.as_deref(), Some("personal"));
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Telegram, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_telegram_forward_maps_to_telegram_subcommand() {
-        let cli = parse(&["void", "telegram", "forward", "m1", "--to", "c1"]);
-        assert!(matches!(cli.command, Some(Command::Telegram(_))));
-    }
-
-    #[test]
-    fn parse_telegram_forward_requires_to() {
-        parse_err(&["void", "telegram", "forward", "msg789"]);
-    }
-
-    #[test]
-    fn parse_telegram_forward_requires_message_id() {
-        parse_err(&["void", "telegram", "forward", "--to", "chat42"]);
     }
 
     // --- Global forward regression ---
@@ -1376,6 +1193,310 @@ mod tests {
         match parse(&["void", "inbox", "--connector", "GM"]).command {
             Some(Command::Inbox(a)) => assert_eq!(a.connector.as_deref(), Some("gmail")),
             other => panic!("expected Inbox, got {other:?}"),
+        }
+    }
+
+    // --- SURF-20: every former spelling parses to its new command ---
+
+    /// The command a command line stands for, whatever its spelling: hidden
+    /// aliases are mapped to the command they are an alias of.
+    fn canonical(args: &[&str]) -> String {
+        use commands::gmail::{DraftAction, GmailCommand as Gm};
+        use commands::linkedin::LinkedInCommand as Li;
+        use commands::slack::SlackCommand as Sl;
+        use commands::telegram::TelegramCommand as Tg;
+        use commands::whatsapp::WhatsAppCommand as Wa;
+        let cmd = parse(args).command.expect("a command");
+        match cmd {
+            Command::Sync(s) => format!("sync {:?}", s.to_args()),
+            Command::Mute(m) => format!("mute {:?}", m.action()),
+            Command::Unmute(u) => format!("mute {:?}", u.action()),
+            Command::Snooze(s) if s.is_list() => "snooze list".into(),
+            Command::Calendar(c) => match c.list_args() {
+                Some(list) => format!("calendar list {list:?}"),
+                None => format!("calendar {:?}", c.command),
+            },
+            Command::Config(c) => format!("config {:?}", c.request()),
+            Command::Hn(c) => format!("config {:?}", c.request()),
+            Command::Gn(c) => format!("config {:?}", c.request()),
+            Command::Reddit(c) => format!("config {:?}", c.request()),
+            Command::Forward(f) => format!("forward {f:?}"),
+            Command::Download(d) => format!("download {d:?}"),
+            Command::Slack(s) => match s.command {
+                Sl::Forward(f) => format!("forward {:?}", f.generic()),
+                Sl::Download(d) => format!("download {:?}", d.generic()),
+                other => format!("slack {other:?}"),
+            },
+            Command::Telegram(t) => match t.command {
+                Tg::Forward(f) => format!("forward {:?}", f.generic()),
+                Tg::Download(d) => format!("download {:?}", d.generic()),
+            },
+            Command::Whatsapp(w) => match w.command {
+                Wa::Download(d) => format!("download {:?}", d.generic()),
+            },
+            Command::Linkedin(l) => match l.command {
+                Li::Download(d) => format!("download {:?}", d.generic()),
+            },
+            Command::Gmail(g) => match g.command {
+                Gm::Forward(f) => format!("forward {:?}", f.generic()),
+                Gm::Drafts(d) => format!("gmail draft list {d:?}"),
+                Gm::Draft(d) => match d.action {
+                    DraftAction::List(l) => format!("gmail draft list {l:?}"),
+                    other => format!("gmail draft {other:?}"),
+                },
+                other => format!("gmail {other:?}"),
+            },
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_former_spelling_parses_to_its_new_command() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            // sync
+            (&["void", "sync", "--status"], &["void", "sync", "status"]),
+            (&["void", "sync", "--stop"], &["void", "sync", "stop"]),
+            (
+                &["void", "sync", "--daemon"],
+                &["void", "sync", "start", "--daemon"],
+            ),
+            (
+                &["void", "sync", "--restart", "--daemon"],
+                &["void", "sync", "restart", "--daemon"],
+            ),
+            (&["void", "sync", "--clear"], &["void", "sync", "clear"]),
+            (
+                &["void", "sync", "--clear-connector", "slack"],
+                &["void", "sync", "clear", "--connector", "slack"],
+            ),
+            (
+                &["void", "sync", "--connectors", "slack,gmail"],
+                &[
+                    "void",
+                    "sync",
+                    "start",
+                    "--connectors",
+                    "slack",
+                    "--connectors",
+                    "gmail",
+                ],
+            ),
+            // settings
+            (
+                &["void", "hn", "config"],
+                &["void", "config", "get", "hackernews"],
+            ),
+            (
+                &["void", "hackernews", "keywords", "list"],
+                &["void", "config", "get", "hackernews", "keywords"],
+            ),
+            (
+                &["void", "hn", "keywords", "add", "rust"],
+                &["void", "config", "add", "hackernews", "keywords", "rust"],
+            ),
+            (
+                &["void", "hn", "keywords", "remove", "rust"],
+                &["void", "config", "remove", "hackernews", "keywords", "rust"],
+            ),
+            (
+                &["void", "hn", "keywords", "set", "a", "b"],
+                &["void", "config", "set", "hackernews", "keywords", "a", "b"],
+            ),
+            (
+                &["void", "hn", "keywords", "clear"],
+                &["void", "config", "clear", "hackernews", "keywords"],
+            ),
+            (
+                &["void", "hn", "min-score", "7", "--connection", "hn2"],
+                &["void", "config", "set", "hn2", "min_score", "7"],
+            ),
+            (
+                &["void", "gn", "config"],
+                &["void", "config", "get", "googlenews"],
+            ),
+            (
+                &["void", "googlenews", "keywords", "add", "ai"],
+                &["void", "config", "add", "googlenews", "keywords", "ai"],
+            ),
+            (
+                &["void", "gn", "when", "7d"],
+                &["void", "config", "set", "googlenews", "when", "7d"],
+            ),
+            (
+                &["void", "gn", "when"],
+                &["void", "config", "clear", "googlenews", "when"],
+            ),
+            (
+                &["void", "gn", "language", "fr"],
+                &["void", "config", "set", "googlenews", "language", "fr"],
+            ),
+            (
+                &["void", "gn", "country", "FR"],
+                &["void", "config", "set", "googlenews", "country", "FR"],
+            ),
+            (
+                &["void", "reddit", "config"],
+                &["void", "config", "get", "reddit"],
+            ),
+            (
+                &["void", "rd", "subreddits", "add", "rust"],
+                &["void", "config", "add", "reddit", "subreddits", "rust"],
+            ),
+            (
+                &["void", "reddit", "keywords", "set", "ai"],
+                &["void", "config", "set", "reddit", "keywords", "ai"],
+            ),
+            (
+                &["void", "reddit", "min-score", "50"],
+                &["void", "config", "set", "reddit", "min_score", "50"],
+            ),
+            // forward / download
+            (
+                &["void", "slack", "forward", "m1", "--to", "C1"],
+                &["void", "forward", "m1", "--to", "C1"],
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "forward",
+                    "m1",
+                    "--to",
+                    "C1",
+                    "--connection",
+                    "acme",
+                ],
+                &[
+                    "void",
+                    "forward",
+                    "m1",
+                    "--to",
+                    "C1",
+                    "--connection",
+                    "acme",
+                ],
+            ),
+            (
+                &["void", "telegram", "forward", "m1", "--to", "c"],
+                &["void", "forward", "m1", "--to", "c"],
+            ),
+            (
+                &[
+                    "void",
+                    "gmail",
+                    "forward",
+                    "m1",
+                    "--to",
+                    "a@b.c",
+                    "--cc",
+                    "x@y.z,u@v.w",
+                    "--comment",
+                    "FYI",
+                ],
+                &[
+                    "void",
+                    "forward",
+                    "m1",
+                    "--to",
+                    "a@b.c",
+                    "--cc",
+                    "x@y.z",
+                    "--cc",
+                    "u@v.w",
+                    "--comment",
+                    "FYI",
+                ],
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "download",
+                    "m1",
+                    "--out",
+                    "d",
+                    "--file-index",
+                    "2",
+                ],
+                &["void", "download", "m1", "--out", "d", "--index", "2"],
+            ),
+            (
+                &["void", "whatsapp", "download", "m1", "--out", "f"],
+                &["void", "download", "m1", "--out", "f"],
+            ),
+            (
+                &["void", "telegram", "download", "m1", "--out", "f"],
+                &["void", "download", "m1", "--out", "f"],
+            ),
+            (
+                &[
+                    "void",
+                    "linkedin",
+                    "download",
+                    "m1",
+                    "--out",
+                    "f",
+                    "--connection",
+                    "li",
+                ],
+                &["void", "download", "m1", "--out", "f", "--connection", "li"],
+            ),
+            // mute / snooze / calendar / gmail
+            (
+                &["void", "mute", "--unmute", "general"],
+                &["void", "unmute", "general"],
+            ),
+            (&["void", "mute", "--list"], &["void", "mute", "list"]),
+            (&["void", "snooze", "--list"], &["void", "snooze", "list"]),
+            (&["void", "calendar"], &["void", "calendar", "list"]),
+            (
+                &["void", "calendar", "--day", "tomorrow"],
+                &["void", "calendar", "list", "--day", "tomorrow"],
+            ),
+            (
+                &["void", "calendar", "week"],
+                &["void", "calendar", "list", "--week"],
+            ),
+            (
+                &["void", "gmail", "drafts", "--max", "5"],
+                &["void", "gmail", "draft", "list", "-n", "5"],
+            ),
+            // flags
+            (
+                &["void", "inbox", "--size", "5"],
+                &["void", "inbox", "-n", "5"],
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--channel",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow",
+                ],
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--to",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow",
+                ],
+            ),
+            (
+                &["void", "slack", "open", "--users", "U1,U2"],
+                &["void", "slack", "open", "--to", "U1", "--to", "U2"],
+            ),
+        ];
+        for (old, new) in pairs {
+            assert_eq!(canonical(old), canonical(new), "{old:?} vs {new:?}");
         }
     }
 

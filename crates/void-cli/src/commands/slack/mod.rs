@@ -24,9 +24,19 @@ pub async fn run(args: &SlackArgs) -> anyhow::Result<()> {
 
 /// `void slack download`: hidden alias of `void download`.
 async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
-    let db = crate::context::open_db()?;
-    let msg = super::download::message_for(&db, &args.message_id, "slack")?;
-    download(&msg, &args.out, args.file_index, args.connection.as_deref()).await
+    crate::commands::download::run_for("slack", &args.generic()).await
+}
+
+impl DownloadArgs {
+    /// The `void download` command this hidden alias stands for.
+    pub fn generic(&self) -> crate::commands::download::DownloadArgs {
+        crate::commands::download::DownloadArgs {
+            message_id: self.message_id.clone(),
+            out: self.out.clone(),
+            index: self.file_index,
+            connection: self.connection.clone(),
+        }
+    }
 }
 
 /// Download the file(s) of a Slack message: the one at `index`, the only
@@ -188,13 +198,20 @@ pub fn parse_schedule_time(input: &str) -> anyhow::Result<i64> {
 
 /// `void slack forward`: hidden alias of `void forward`.
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
-    let generic = crate::commands::forward::ForwardArgs {
-        message_id: args.message_id.clone(),
-        to: args.to.clone(),
-        comment: args.comment.clone(),
-        ..Default::default()
-    };
-    crate::commands::forward::run_for("slack", args.connection.as_deref(), &generic).await
+    crate::commands::forward::run_for("slack", &args.generic()).await
+}
+
+impl ForwardArgs {
+    /// The `void forward` command this hidden alias stands for.
+    pub fn generic(&self) -> crate::commands::forward::ForwardArgs {
+        crate::commands::forward::ForwardArgs {
+            message_id: self.message_id.clone(),
+            to: self.to.clone(),
+            comment: self.comment.clone(),
+            connection: self.connection.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 fn load_config() -> &'static VoidConfig {

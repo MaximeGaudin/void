@@ -2,7 +2,7 @@
 
 use clap::{Args, Subcommand};
 
-use super::config::{run_edit, run_get, Edit};
+use super::config::{Edit, Request};
 
 #[derive(Debug, Args)]
 pub struct HackerNewsArgs {
@@ -70,35 +70,26 @@ impl KeywordsAction {
     }
 }
 
-/// Run a list action on `key` of `spec`.
-pub(crate) fn run_list_action(
-    spec: &str,
-    key: &str,
-    action: &KeywordsAction,
-) -> anyhow::Result<()> {
+/// The `void config` request of a list action on `key` of `spec`.
+pub(crate) fn list_request(spec: &str, key: &str, action: &KeywordsAction) -> Request {
     match action.edit() {
-        None => run_get(spec, Some(key)),
-        Some(edit) => run_edit(spec, key, edit),
+        None => Request::get(spec, Some(key)),
+        Some(edit) => Request::edit(spec, key, edit),
     }
 }
 
-pub fn run(args: &HackerNewsArgs) -> anyhow::Result<()> {
-    let spec = args
-        .connection
-        .as_deref()
-        .unwrap_or(void_hackernews::CONNECTOR_ID);
-    match &args.command {
-        HnCommand::Config => run_get(spec, None),
-        HnCommand::Keywords(kw) => run_list_action(spec, "keywords", &kw.action),
-        HnCommand::MinScore(s) => run_edit(spec, "min_score", Edit::Set(vec![s.score.to_string()])),
-    }
-}
-
-/// Whether the command only reads (runs on the local snapshot in remote mode).
-pub fn is_read_only(args: &HackerNewsArgs) -> bool {
-    match &args.command {
-        HnCommand::Config => true,
-        HnCommand::Keywords(kw) => matches!(kw.action, KeywordsAction::List),
-        HnCommand::MinScore(_) => false,
+impl HackerNewsArgs {
+    pub fn request(&self) -> Request {
+        let spec = self
+            .connection
+            .as_deref()
+            .unwrap_or(void_hackernews::CONNECTOR_ID);
+        match &self.command {
+            HnCommand::Config => Request::get(spec, None),
+            HnCommand::Keywords(kw) => list_request(spec, "keywords", &kw.action),
+            HnCommand::MinScore(s) => {
+                Request::edit(spec, "min_score", Edit::Set(vec![s.score.to_string()]))
+            }
+        }
     }
 }

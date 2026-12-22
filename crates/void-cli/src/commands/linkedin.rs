@@ -34,9 +34,19 @@ pub async fn run(args: &LinkedInArgs) -> anyhow::Result<()> {
 
 /// `void linkedin download`: hidden alias of `void download`.
 async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
-    let db = crate::context::open_db()?;
-    let msg = super::download::message_for(&db, &args.message_id, "linkedin")?;
-    download(&msg, &args.out, args.connection.as_deref()).await
+    crate::commands::download::run_for("linkedin", &args.generic()).await
+}
+
+impl DownloadArgs {
+    /// The `void download` command this hidden alias stands for.
+    pub fn generic(&self) -> crate::commands::download::DownloadArgs {
+        crate::commands::download::DownloadArgs {
+            message_id: self.message_id.clone(),
+            out: self.out.clone(),
+            index: None,
+            connection: self.connection.clone(),
+        }
+    }
 }
 
 /// Download the attachment of a LinkedIn message (via Unipile).
