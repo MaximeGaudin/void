@@ -66,8 +66,8 @@ impl ResolvedContext {
                 "created default config file"
             );
             eprintln!(
-                "Created default config at {}\nEdit it to add your connections, then run `void sync --daemon`.",
-                client_config_path.display()
+                "{}",
+                created_config_notice(&client_config_path, config_path.is_some())
             );
         }
 
@@ -534,6 +534,26 @@ fn refresh_remote_database(
     refresh_database_snapshot(ssh, remote_store_path, cache_dir)
 }
 
+/// What to tell the user after creating a default config at `path`.
+///
+/// An explicit `--config` path that did not exist is most likely a typo, so
+/// say so instead of letting the next command report "no connections".
+fn created_config_notice(path: &Path, explicit: bool) -> String {
+    let created = format!(
+        "Created default config at {}\nEdit it to add your connections, then run `void sync --daemon`.",
+        path.display()
+    );
+    if explicit {
+        format!(
+            "warning: --config {} did not exist, so a new config with no connections was \
+             created there. If you meant an existing file, check the path.\n{created}",
+            path.display()
+        )
+    } else {
+        created
+    }
+}
+
 /// `daemon.running` from `void sync --status` JSON output.
 fn parse_daemon_running(stdout: &[u8]) -> Option<bool> {
     serde_json::from_slice::<serde_json::Value>(stdout)
@@ -637,6 +657,13 @@ mod tests {
         assert_eq!(shell_quote(path), path);
         let bin = "/Users/me/bin/void";
         assert_eq!(shell_quote(bin), bin);
+    }
+
+    #[test]
+    fn creating_a_config_at_an_explicit_path_warns_about_a_typo() {
+        let path = Path::new("/tmp/cofnig.toml");
+        assert!(created_config_notice(path, true).starts_with("warning: --config /tmp/cofnig.toml"));
+        assert!(created_config_notice(path, false).starts_with("Created default config"));
     }
 
     #[test]

@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Remote store** — `void remote status` (and `void sync --status` in remote mode) no longer reports the server daemon as running just because a `LOCK` file exists: it asks the server's `void sync --status`, which checks that the PID is a live void process. `remote_daemon_running` is `null` when the server cannot be asked.
 - **Config** — a newly created `config.toml` lists `retention_days = 15` in `[sync]`, so the 15-day deletion of old messages is visible where it is configured.
 - **Mute** — an empty entry in `ignore_conversations` (`""`) no longer mutes every conversation of the connection; blank entries are ignored.
+- **Config** — `--config <path>` pointing at a file that does not exist now prints a warning that a new, empty config was created there, instead of silently starting an empty profile (usually a typo in the path).
 
 ## [0.16.0] - 2026-11-15
 
