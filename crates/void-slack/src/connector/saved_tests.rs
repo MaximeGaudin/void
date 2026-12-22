@@ -148,3 +148,77 @@ async fn partial_saved_crawl_does_not_unsave() {
     assert!(is_saved(&db, "1741700001.000100"));
     assert!(is_saved(&db, "1741700002.000100"), "must stay saved");
 }
+
+async fn mount_reply_only(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "messages": []})),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.replies"))
+        .and(query_param("ts", "1741700009.000100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [
+                {"ts": "1741700000.000100", "thread_ts": "1741700000.000100", "user": "U1", "text": "parent"},
+                {"ts": "1741700009.000100", "thread_ts": "1741700000.000100", "user": "U1", "text": "the reply"}
+            ]
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// SLK-08: a thread reply is found through `conversations.replies` when
+/// channel history does not contain it.
+#[tokio::test]
+async fn single_message_falls_back_to_replies() {
+    let server = MockServer::start().await;
+    mount_reply_only(&server).await;
+    let api = crate::api::SlackApiClient::with_base_url("t", &server.uri()).unwrap();
+    let msg = api
+        .get_single_message("C1", "1741700009.000100")
+        .await
+        .unwrap()
+        .expect("reply found");
+    assert_eq!(msg.text.as_deref(), Some("the reply"));
+}
+
+/// SLK-08: forwarding a thread reply works.
+#[tokio::test]
+async fn forward_of_thread_reply_succeeds() {
+    use void_core::connector::Connector;
+
+    let server = MockServer::start().await;
+    mount_reply_only(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/users.info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "user": {"id": "U1", "name": "alice"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat.postMessage"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "ts": "1741709999.000100"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ts = test_connector(&server.uri())
+        .forward(
+            "1741700009.000100",
+            "C1",
+            "C2",
+            void_core::connector::ForwardOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ts, "1741709999.000100");
+}

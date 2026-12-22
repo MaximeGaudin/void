@@ -92,6 +92,9 @@ impl SlackApiClient {
         .await
     }
 
+    /// Fetch one message by `ts`. Thread replies are not part of channel
+    /// history, so when `conversations.history` does not return it, the
+    /// thread containing it is asked through `conversations.replies`.
     pub async fn get_single_message(
         &self,
         channel_id: &str,
@@ -112,7 +115,26 @@ impl SlackApiClient {
                 "conversations.history (single)",
             )
             .await?;
-        Ok(resp.messages.into_iter().next())
+        if let Some(found) = resp.messages.into_iter().find(|m| m.ts == ts) {
+            return Ok(Some(found));
+        }
+
+        let mut params = params;
+        params.push(("ts", ts.to_string()));
+        let replies: ConversationsHistoryResponse = match self
+            .get_with_retry(
+                &format!("{}/conversations.replies", self.base_url),
+                &params,
+                "conversations.replies (single)",
+            )
+            .await
+        {
+            Ok(r) => r,
+            // Not a thread message either.
+            Err(SlackError::Api(e)) if e.contains("thread_not_found") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(replies.messages.into_iter().find(|m| m.ts == ts))
     }
 
     pub async fn users_info(&self, user_id: &str) -> Result<UserInfoResponse, SlackError> {
