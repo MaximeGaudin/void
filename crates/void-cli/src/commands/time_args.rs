@@ -133,6 +133,42 @@ pub fn to_local_rfc3339(instant: DateTime<Utc>) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// Unix timestamp as RFC 3339 in the local offset.
+pub fn ts_to_local_rfc3339(ts: i64) -> anyhow::Result<String> {
+    let instant = DateTime::<Utc>::from_timestamp(ts, 0)
+        .ok_or_else(|| anyhow::anyhow!("timestamp {ts} is out of range"))?;
+    Ok(to_local_rfc3339(instant))
+}
+
+/// Replace the value of each `(flag, value)` in `args`, in both the
+/// `--flag value` and `--flag=value` forms.
+///
+/// Used before proxying a command to a remote store: local times are
+/// resolved on the client, whose time zone the remote host may not share,
+/// and forwarded as absolute values.
+pub fn rewrite_flag_values(args: &[String], values: &[(&str, String)]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some((flag, value)) = values.iter().find(|(flag, _)| arg == flag) {
+            out.push(flag.to_string());
+            if iter.next().is_some() {
+                out.push(value.clone());
+            }
+            continue;
+        }
+        let inline = values.iter().find(|(flag, _)| {
+            arg.strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+        });
+        match inline {
+            Some((flag, value)) => out.push(format!("{flag}={value}")),
+            None => out.push(arg.clone()),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,7 +263,33 @@ mod tests {
             at(2026, 12, 22, 15, 0)
         );
         let ts = at(2026, 12, 22, 7, 0);
-        assert_eq!(range_start_at(&ts.to_string(), &now(), "--from").unwrap(), ts);
+        assert_eq!(
+            range_start_at(&ts.to_string(), &now(), "--from").unwrap(),
+            ts
+        );
+    }
+
+    #[test]
+    fn rewrite_flag_values_handles_both_forms_and_leaves_the_rest() {
+        let args: Vec<String> = [
+            "send",
+            "--at",
+            "14:00",
+            "--to=x",
+            "--start=tomorrow",
+            "--atx",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let out = rewrite_flag_values(
+            &args,
+            &[("--at", "1700000000".into()), ("--start", "S".into())],
+        );
+        assert_eq!(
+            out,
+            ["send", "--at", "1700000000", "--to=x", "--start=S", "--atx"]
+        );
     }
 
     #[test]

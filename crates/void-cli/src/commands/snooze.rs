@@ -69,31 +69,8 @@ pub fn parse_until(input: &str) -> anyhow::Result<i64> {
     super::time_args::future_instant(input, super::time_args::SNOOZE_DEFAULT_TIME, "--until")
 }
 
-/// Rewrite `--until <value>` / `--until=<value>` to a Unix timestamp.
-///
-/// In remote store mode the command runs on the remote host, whose time zone
-/// may differ from the user's: the client resolves the time before proxying.
-pub fn resolve_until_arg(args: &[String], until_ts: i64) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--until" {
-            out.push(arg.clone());
-            if iter.next().is_some() {
-                out.push(until_ts.to_string());
-            }
-        } else if arg.starts_with("--until=") {
-            out.push(format!("--until={until_ts}"));
-        } else {
-            out.push(arg.clone());
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::commands::time_args::{future_instant_at, SNOOZE_DEFAULT_TIME};
     use chrono::{DateTime, FixedOffset, TimeZone};
 
@@ -119,7 +96,10 @@ mod tests {
 
     #[test]
     fn date_alone_wakes_at_8() {
-        assert_eq!(parse_until_at("2026-12-28").unwrap(), at(2026, 12, 28, 8, 0));
+        assert_eq!(
+            parse_until_at("2026-12-28").unwrap(),
+            at(2026, 12, 28, 8, 0)
+        );
         assert_eq!(parse_until_at("tomorrow").unwrap(), at(2026, 12, 24, 8, 0));
     }
 
@@ -142,19 +122,5 @@ mod tests {
         assert!(parse_until_at("0m").is_err());
         assert!(parse_until_at("someday").is_err());
         assert!(parse_until_at("").is_err());
-    }
-
-    #[test]
-    fn resolve_until_arg_rewrites_both_forms() {
-        let args: Vec<String> = ["snooze", "m1", "--until", "tomorrow", "m2"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(
-            resolve_until_arg(&args, 42),
-            vec!["snooze", "m1", "--until", "42", "m2"]
-        );
-        let args = vec!["snooze".to_string(), "--until=3h".to_string()];
-        assert_eq!(resolve_until_arg(&args, 7), vec!["snooze", "--until=7"]);
     }
 }

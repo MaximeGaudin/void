@@ -30,8 +30,14 @@ mod tests {
     fn parse_day_spec_keywords_and_iso() {
         let today = Local::now().date_naive();
         assert_eq!(parse_day_spec("today").unwrap(), today);
-        assert_eq!(parse_day_spec("Tomorrow").unwrap(), today + Duration::days(1));
-        assert_eq!(parse_day_spec("YESTERDAY").unwrap(), today - Duration::days(1));
+        assert_eq!(
+            parse_day_spec("Tomorrow").unwrap(),
+            today + Duration::days(1)
+        );
+        assert_eq!(
+            parse_day_spec("YESTERDAY").unwrap(),
+            today - Duration::days(1)
+        );
         assert_eq!(
             parse_day_spec("2026-06-15").unwrap(),
             NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()

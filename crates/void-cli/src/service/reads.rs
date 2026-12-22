@@ -5,9 +5,7 @@ use serde_json::Value;
 use void_core::db::Database;
 use void_core::models::{Message, Snooze};
 
-use crate::commands::calendar::parsing::{
-    parse_date_to_ts_local, parse_day_spec,
-};
+use crate::commands::calendar::parsing::{parse_date_to_ts_local, parse_day_spec};
 use crate::commands::pagination::{build_meta, parse_page};
 use crate::commands::resolve::{resolve_messages_target, MessagesTarget};
 use crate::output::{json_wrap, json_wrap_paginated, resolve_connector_filter};

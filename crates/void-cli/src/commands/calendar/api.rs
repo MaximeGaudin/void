@@ -4,6 +4,7 @@ use super::args::{
 };
 use super::parsing::normalize_datetime;
 use crate::commands::connector_factory::build_calendar_connector;
+use crate::commands::time_args;
 use crate::output::OutputFormatter;
 
 pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
@@ -41,18 +42,17 @@ pub(super) async fn run_search(args: &SearchEventArgs) -> anyhow::Result<()> {
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
-    let time_min = args.from.as_deref().and_then(|d| {
-        chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
-            .ok()
-            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-            .map(|ndt| ndt.and_utc().to_rfc3339())
-    });
-    let time_max = args.to.as_deref().and_then(|d| {
-        chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
-            .ok()
-            .and_then(|nd| nd.and_hms_opt(23, 59, 59))
-            .map(|ndt| ndt.and_utc().to_rfc3339())
-    });
+    // Whole local days: `--to` is inclusive.
+    let time_min = args
+        .from
+        .as_deref()
+        .map(|d| time_args::range_start(d, "--from").and_then(time_args::ts_to_local_rfc3339))
+        .transpose()?;
+    let time_max = args
+        .to
+        .as_deref()
+        .map(|d| time_args::range_end(d, "--to").and_then(time_args::ts_to_local_rfc3339))
+        .transpose()?;
 
     let events = connector
         .search_events(&args.query, time_min.as_deref(), time_max.as_deref(), &db)

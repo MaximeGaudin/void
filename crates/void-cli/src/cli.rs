@@ -147,6 +147,79 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
     }
 }
 
+/// Time-valued flags of `cmd`, resolved in the client's time zone to
+/// absolute values (Unix seconds or RFC 3339 with offset) that the remote
+/// host parses to the same instant.
+fn client_resolved_times(cmd: &Command) -> anyhow::Result<Vec<(&'static str, String)>> {
+    use commands::calendar::CalendarCommand;
+    use commands::slack::SlackCommand;
+    use commands::time_args::{self as t, CALENDAR_DEFAULT_TIME, SCHEDULE_DEFAULT_TIME};
+
+    let at = |v: &str| t::future_instant(v, SCHEDULE_DEFAULT_TIME, "--at").map(|ts| ts.to_string());
+    let instant = |v: &str, flag| {
+        t::instant(v, CALENDAR_DEFAULT_TIME, flag).map(commands::time_args::to_local_rfc3339)
+    };
+    let mut out = Vec::new();
+    match cmd {
+        Command::Send(a) => {
+            if let Some(v) = &a.at {
+                out.push(("--at", at(v)?));
+            }
+        }
+        Command::Reply(a) => {
+            if let Some(v) = &a.at {
+                out.push(("--at", at(v)?));
+            }
+        }
+        Command::Slack(a) => {
+            if let SlackCommand::Schedule(s) = &a.command {
+                out.push(("--at", at(&s.at)?));
+            }
+        }
+        Command::Snooze(a) => {
+            if let Some(v) = &a.until {
+                out.push(("--until", commands::snooze::parse_until(v)?.to_string()));
+            }
+        }
+        Command::Archive(a) => {
+            if let Some(v) = &a.before {
+                out.push(("--before", t::range_start(v, "--before")?.to_string()));
+            }
+        }
+        Command::Calendar(a) => match &a.command {
+            Some(CalendarCommand::Create(c)) => {
+                out.push(("--start", instant(&c.start, "--start")?));
+                if let Some(v) = &c.end {
+                    out.push(("--end", instant(v, "--end")?));
+                }
+            }
+            Some(CalendarCommand::Update(u)) => {
+                if let Some(v) = &u.start {
+                    out.push(("--start", instant(v, "--start")?));
+                }
+                if let Some(v) = &u.end {
+                    out.push(("--end", instant(v, "--end")?));
+                }
+            }
+            Some(CalendarCommand::Search(s)) => {
+                if let Some(v) = &s.from {
+                    out.push(("--from", t::range_start(v, "--from")?.to_string()));
+                }
+                if let Some(v) = &s.to {
+                    out.push(("--to", t::range_end(v, "--to")?.to_string()));
+                }
+            }
+            Some(CalendarCommand::Availability(v)) => {
+                out.push(("--from", instant(&v.from, "--from")?));
+                out.push(("--to", instant(&v.to, "--to")?));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(out)
+}
+
 pub fn run() -> anyhow::Result<()> {
     let mut cmd = Cli::command();
     crate::output::patch_connector_arg_help(&mut cmd);
@@ -199,15 +272,12 @@ pub fn run() -> anyhow::Result<()> {
                         action,
                     )?;
                 }
-                // `--until` is local time: resolve it on the client, whose
-                // time zone the remote host may not share.
-                if let Command::Snooze(commands::snooze::SnoozeArgs {
-                    until: Some(until), ..
-                }) = cmd
-                {
-                    let until_ts = commands::snooze::parse_until(until)?;
+                // Local times are resolved on the client, whose time zone
+                // the remote host may not share.
+                let times = client_resolved_times(cmd)?;
+                if !times.is_empty() {
                     context::proxy_current_command_with(|args| {
-                        commands::snooze::resolve_until_arg(args, until_ts)
+                        commands::time_args::rewrite_flag_values(args, &times)
                     })?;
                 }
                 context::proxy_current_command()?;
@@ -801,6 +871,217 @@ mod tests {
     #[test]
     fn parse_hn_forward_is_rejected() {
         parse_err(&["void", "hn", "forward", "msg1", "--to", "dest"]);
+    }
+
+    // --- Remote mode: local times resolved on the client ---
+
+    fn rewritten(args: &[&str]) -> Vec<String> {
+        let cli = parse(args);
+        let cmd = cli.command.as_ref().expect("command");
+        let times = client_resolved_times(cmd).expect("times resolve");
+        let argv: Vec<String> = args[1..].iter().map(|s| s.to_string()).collect();
+        commands::time_args::rewrite_flag_values(&argv, &times)
+    }
+
+    fn value_after<'a>(argv: &'a [String], flag: &str) -> &'a str {
+        let i = argv.iter().position(|a| a == flag).expect("flag present");
+        &argv[i + 1]
+    }
+
+    #[test]
+    fn every_proxied_time_flag_is_forwarded_as_an_absolute_value() {
+        let unix = |s: &str| s.parse::<i64>().is_ok();
+        let rfc3339 = |s: &str| chrono::DateTime::parse_from_rfc3339(s).is_ok();
+        let cases: &[(&[&str], &str, &dyn Fn(&str) -> bool)] = &[
+            (
+                &[
+                    "void",
+                    "send",
+                    "--via",
+                    "slack",
+                    "--to",
+                    "#t",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow 14:00",
+                ],
+                "--at",
+                &unix,
+            ),
+            (
+                &["void", "reply", "m1", "--message", "m", "--at", "tomorrow"],
+                "--at",
+                &unix,
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--channel",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow 09:00",
+                ],
+                "--at",
+                &unix,
+            ),
+            (
+                &["void", "snooze", "m1", "--until", "tomorrow"],
+                "--until",
+                &unix,
+            ),
+            (
+                &["void", "archive", "--before", "2026-01-01"],
+                "--before",
+                &unix,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "create",
+                    "--title",
+                    "t",
+                    "--start",
+                    "2026-03-31 17:00",
+                    "--end",
+                    "2026-03-31T18:00",
+                ],
+                "--start",
+                &rfc3339,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "create",
+                    "--title",
+                    "t",
+                    "--start",
+                    "2026-03-31 17:00",
+                    "--end",
+                    "2026-03-31T18:00",
+                ],
+                "--end",
+                &rfc3339,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "update",
+                    "e1",
+                    "--start",
+                    "2026-03-31 17:00",
+                ],
+                "--start",
+                &rfc3339,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "search",
+                    "q",
+                    "--from",
+                    "2026-03-01",
+                    "--to",
+                    "2026-03-31",
+                ],
+                "--from",
+                &unix,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "search",
+                    "q",
+                    "--from",
+                    "2026-03-01",
+                    "--to",
+                    "2026-03-31",
+                ],
+                "--to",
+                &unix,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "availability",
+                    "--attendees",
+                    "a@b.c",
+                    "--from",
+                    "2026-03-31",
+                    "--to",
+                    "2026-04-01 12:00",
+                ],
+                "--from",
+                &rfc3339,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "availability",
+                    "--attendees",
+                    "a@b.c",
+                    "--from",
+                    "2026-03-31",
+                    "--to",
+                    "2026-04-01 12:00",
+                ],
+                "--to",
+                &rfc3339,
+            ),
+        ];
+        for (args, flag, is_absolute) in cases {
+            let argv = rewritten(args);
+            let value = value_after(&argv, flag);
+            assert!(is_absolute(value), "{args:?}: {flag} = {value}");
+        }
+    }
+
+    #[test]
+    fn forwarded_time_means_the_same_instant_in_any_time_zone() {
+        use chrono::{FixedOffset, TimeZone};
+        let argv = rewritten(&["void", "snooze", "m1", "--until=tomorrow 09:00"]);
+        let value = argv[2].strip_prefix("--until=").expect("inline form kept");
+        let expected = commands::snooze::parse_until("tomorrow 09:00").unwrap();
+        // The remote host parses the value in its own zone.
+        let far_away = FixedOffset::west_opt(10 * 3600)
+            .unwrap()
+            .from_utc_datetime(&chrono::Utc::now().naive_utc());
+        let remote = commands::time_args::instant_at(
+            value,
+            &far_away,
+            commands::time_args::SNOOZE_DEFAULT_TIME,
+            "--until",
+        )
+        .unwrap();
+        assert_eq!(remote.timestamp(), expected);
+    }
+
+    #[test]
+    fn commands_without_time_flags_are_forwarded_unchanged() {
+        assert_eq!(
+            rewritten(&[
+                "void",
+                "send",
+                "--via",
+                "slack",
+                "--to",
+                "#t",
+                "--message",
+                "m"
+            ]),
+            ["send", "--via", "slack", "--to", "#t", "--message", "m"]
+        );
     }
 
     // --- Help surface tests ---
