@@ -207,8 +207,11 @@ impl GmailConnector {
                     config_id = %self.config_id,
                     "{e}: falling back to full inbox refresh"
                 );
-                self.refresh_inbox_with_api(db, api).await?;
+                // Read the new cursor *before* the listing, as initial_sync
+                // does: a change landing during the refresh is then replayed
+                // by the next poll instead of being skipped.
                 let profile = api.get_profile().await?;
+                self.refresh_inbox_with_api(db, api).await?;
                 if let Some(new_id) = profile.history_id {
                     db.set_sync_state(&self.config_id, "history_id", &new_id)?;
                 }
@@ -220,6 +223,10 @@ impl GmailConnector {
         // Threads that lost `INBOX` on some message: whether the thread left
         // the inbox depends on its other messages, checked once at the end.
         let mut threads_to_check: HashSet<String> = HashSet::new();
+        // Messages that could not be fetched for a reason that may clear
+        // (5xx, 429, network): the cursor must stay put so the next poll
+        // retries them.
+        let mut transient_failures = 0usize;
 
         if let Some(records) = resp.history {
             for record in &records {
@@ -260,6 +267,7 @@ impl GmailConnector {
                             }
                             Err(e) => {
                                 warn!(message_id = %item.message.id, "failed to fetch: {e}");
+                                transient_failures += is_transient(&e) as usize;
                             }
                         }
                     }
@@ -287,6 +295,7 @@ impl GmailConnector {
                                 }
                                 Err(e) => {
                                     warn!(message_id = %item.message.id, "failed to re-fetch: {e}");
+                                    transient_failures += is_transient(&e) as usize;
                                 }
                             }
                         }
@@ -313,6 +322,14 @@ impl GmailConnector {
             }
         }
 
+        if transient_failures > 0 {
+            // Everything else was applied (replaying it is idempotent); keep
+            // the old cursor so the failed fetches are retried.
+            anyhow::bail!(
+                "{transient_failures} Gmail message(s) could not be fetched; \
+                 keeping the history cursor to retry them on the next poll"
+            );
+        }
         if let Some(new_id) = resp.history_id {
             db.set_sync_state(&self.config_id, "history_id", &new_id)?;
         }
@@ -429,6 +446,21 @@ impl GmailConnector {
             db.set_conversation_archived(&message.conversation_id, false)?;
         }
         Ok(())
+    }
+}
+
+/// Whether a failed fetch is worth retrying on the next poll. A 404 (message
+/// deleted since) or another 4xx is a final answer: retrying it forever would
+/// pin the history cursor.
+fn is_transient(e: &GmailError) -> bool {
+    match e {
+        GmailError::Status { status, .. } => {
+            status.is_server_error()
+                || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || *status == reqwest::StatusCode::UNAUTHORIZED
+        }
+        GmailError::Http(err) => err.is_timeout() || err.is_connect() || err.is_request(),
+        _ => false,
     }
 }
 

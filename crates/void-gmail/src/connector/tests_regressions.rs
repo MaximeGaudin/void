@@ -522,3 +522,53 @@ async fn endless_history_falls_back_instead_of_advancing() {
     let err = api.list_history("100", Some("INBOX")).await.unwrap_err();
     assert!(matches!(err, crate::error::GmailError::HistoryTruncated));
 }
+
+async fn history_with_m1(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "history": [{"messagesAdded": [{"message": {"id": "m1", "threadId": "t1"}}]}],
+            "historyId": "200"})))
+        .mount(server)
+        .await;
+}
+
+// GML-12: a transient fetch failure keeps the cursor so the message is retried.
+#[tokio::test]
+async fn transient_fetch_failure_keeps_the_cursor() {
+    let server = MockServer::start().await;
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("gmail", "history_id", "100").unwrap();
+    history_with_m1(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m1"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("x"))
+        .mount(&server)
+        .await;
+    let c = connector(&server, no_store());
+    assert!(c.incremental_sync(&db).await.is_err());
+    assert_eq!(
+        db.get_sync_state("gmail", "history_id").unwrap().as_deref(),
+        Some("100")
+    );
+}
+
+// GML-12: a deleted message (404) is skipped and the cursor advances.
+#[tokio::test]
+async fn deleted_message_is_skipped_and_cursor_advances() {
+    let server = MockServer::start().await;
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("gmail", "history_id", "100").unwrap();
+    history_with_m1(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m1"))
+        .respond_with(google_error(404, "notFound", "Requested entity was not found."))
+        .mount(&server)
+        .await;
+    let c = connector(&server, no_store());
+    c.incremental_sync(&db).await.unwrap();
+    assert_eq!(
+        db.get_sync_state("gmail", "history_id").unwrap().as_deref(),
+        Some("200")
+    );
+}
