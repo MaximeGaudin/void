@@ -628,7 +628,7 @@ fn determine_media_type_mime_case_insensitive() {
 fn determine_media_type_unknown_mime_falls_back_to_extension() {
     // An unrecognized MIME type falls through to the extension check.
     assert_eq!(
-        media::determine_media_type(Some("application/x-weird"), "clip.mov").0,
+        media::determine_media_type(Some("application/x-weird"), "clip.mp4").0,
         WaMediaType::Video
     );
 }
@@ -642,6 +642,27 @@ fn determine_media_type_default_mime_strings() {
     assert_eq!(
         media::determine_media_type(None, "a.ogg").1,
         "audio/ogg; codecs=opus"
+    );
+    // Each audio/video format announces its own MIME, not Ogg/Opus or MP4.
+    assert_eq!(
+        media::determine_media_type(None, "a.mp3"),
+        (WaMediaType::Audio, "audio/mpeg")
+    );
+    assert_eq!(
+        media::determine_media_type(None, "a.m4a"),
+        (WaMediaType::Audio, "audio/mp4")
+    );
+    assert_eq!(
+        media::determine_media_type(None, "a.wav"),
+        (WaMediaType::Document, "audio/wav")
+    );
+    assert_eq!(
+        media::determine_media_type(None, "a.mov"),
+        (WaMediaType::Document, "video/quicktime")
+    );
+    assert_eq!(
+        media::determine_media_type(None, "a.avi"),
+        (WaMediaType::Document, "video/x-msvideo")
     );
     assert_eq!(
         media::determine_media_type(None, "a.bin").1,
@@ -1666,4 +1687,22 @@ fn transfer_timeout_grows_with_size_and_is_capped() {
     assert_eq!(transfer_timeout(0), std::time::Duration::from_secs(30));
     assert_eq!(transfer_timeout(10_000_000), std::time::Duration::from_secs(130));
     assert_eq!(transfer_timeout(u64::MAX), MAX_TRANSFER_TIMEOUT);
+}
+
+/// An image the decoder cannot read is sent as a document, not an error
+/// that fails the whole send (WA-12).
+#[test]
+fn undecodable_image_is_sent_as_a_document() {
+    let prepared = media::prepare_media("broken.jpg", b"not really a jpeg".to_vec(), None);
+    assert_eq!(prepared.media_type, WaMediaType::Document);
+    assert_eq!(prepared.mime, "image/jpeg");
+    assert_eq!(prepared.data, b"not really a jpeg");
+}
+
+#[test]
+fn non_image_media_keeps_its_bytes_and_mime() {
+    let prepared = media::prepare_media("song.mp3", vec![1, 2, 3], None);
+    assert_eq!(prepared.media_type, WaMediaType::Audio);
+    assert_eq!(prepared.mime, "audio/mpeg");
+    assert_eq!(prepared.data, vec![1, 2, 3]);
 }

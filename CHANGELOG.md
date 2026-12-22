@@ -149,6 +149,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **iMessage** — conversation names are stable: a chat takes its Messages display name (or, for an unnamed group, its participants' handles) and keeps it, instead of being renamed after whoever wrote last (or emptied by your own messages in a group). The unread count and mute state are no longer reset on every message.
 - **iMessage** — messages of 32 768 to 65 535 bytes keep their text: the `attributedBody` decoder read their length as a negative number and stored them without a body.
 - **iMessage** — `imessage_poll_interval_secs = 0` no longer panics the connector; after 10 failed passes in a row the sync stops with an error so the daemon reports and restarts it, instead of logging errors forever while looking alive; a `db_path` that is a directory or a file closed by Unix permissions is no longer reported as "grant Full Disk Access"; `osascript` is killed after 30 s; the "sync was idle" warning no longer fires on every tick of a long interval.
+- **WhatsApp** — files are sent with their real MIME type: `.mp3` as `audio/mpeg`, `.m4a` as `audio/mp4`, `.pdf` as `application/pdf`; `.mov`, `.avi` and `.wav`, which WhatsApp does not play inline, go out as documents instead of as video/audio announced with a wrong type. An image that cannot be decoded is sent as a document instead of failing the send, and files above 2 GB are refused before being read into memory.
 
 ## [0.16.0] - 2026-11-15
 
