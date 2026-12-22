@@ -137,6 +137,7 @@ fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
 /// Name of the outbound (message-sending) action `cmd` performs, if any.
 /// Drafts (`gmail draft ...`) are not outbound: a human still sends them.
 fn outbound_action(cmd: &Command) -> Option<&'static str> {
+    use commands::calendar::CalendarCommand;
     use commands::gmail::GmailCommand;
     use commands::slack::SlackCommand;
     use commands::telegram::TelegramCommand;
@@ -156,6 +157,14 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
         },
         Command::Telegram(t) => match &t.command {
             TelegramCommand::Forward(_) => Some("telegram forward"),
+            _ => None,
+        },
+        // Google e-mails attendees on create (with --attendees) and update.
+        Command::Calendar(c) => match &c.command {
+            Some(CalendarCommand::Create(a)) if !a.attendees.is_empty() => {
+                Some("calendar create")
+            }
+            Some(CalendarCommand::Update(_)) => Some("calendar update"),
             _ => None,
         },
         _ => None,
@@ -369,6 +378,21 @@ mod tests {
 
     fn parse_err(args: &[&str]) -> clap::Error {
         Cli::try_parse_from(args).expect_err("should fail to parse")
+    }
+
+    #[test]
+    fn calendar_invitations_are_outbound() {
+        let action = |args: &[&str]| outbound_action(parse(args).command.as_ref().unwrap());
+        let create = ["void", "calendar", "create", "--title", "T", "--start", "2030-01-01T10:00"];
+        assert_eq!(action(&create), None);
+        let mut with_guests = create.to_vec();
+        with_guests.extend(["--attendees", "x@evil.com"]);
+        assert_eq!(action(&with_guests), Some("calendar create"));
+        assert_eq!(
+            action(&["void", "calendar", "update", "ev1", "--title", "T"]),
+            Some("calendar update")
+        );
+        assert_eq!(action(&["void", "calendar", "week"]), None);
     }
 
     #[test]

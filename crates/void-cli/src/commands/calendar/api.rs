@@ -8,6 +8,15 @@ use crate::commands::time_args;
 use crate::output::emit;
 
 pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
+    // Google e-mails the attendees an invitation carrying the description:
+    // an outbound message, guarded like `void send`.
+    if !args.attendees.is_empty() {
+        crate::service::guard::check_outbound_lists(
+            crate::context::void_config(),
+            "calendar create",
+            &[crate::output::join_list(&args.attendees).as_deref()],
+        )?;
+    }
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
@@ -79,6 +88,12 @@ pub(super) async fn run_calendars() -> anyhow::Result<()> {
 }
 
 pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
+    // The update notifies every existing guest (`sendUpdates=all`), whose
+    // addresses are not known here: no recipient can pass an allow-list.
+    crate::service::guard::check_unknown_recipients(
+        crate::context::void_config(),
+        "calendar update",
+    )?;
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 

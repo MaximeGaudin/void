@@ -176,6 +176,13 @@ pub fn check_outbound_lists(
     check_recipients(cfg, &AgentContext::detect(), action, &recipients)
 }
 
+/// Guard an outbound `action` whose recipients cannot be listed (a calendar
+/// update notifies the event's existing guests): hook agents need the opt-in,
+/// and any allow-list that applies refuses it.
+pub fn check_unknown_recipients(cfg: &VoidConfig, action: &str) -> anyhow::Result<()> {
+    check_recipients(cfg, &AgentContext::detect(), action, &[])
+}
+
 /// In remote store mode the command is proxied over SSH before recipients
 /// can be resolved, and the agent marker does not travel with it. Refuse
 /// when a rule would need that resolution; allow otherwise.
@@ -388,6 +395,27 @@ mod tests {
         let mut r = vec![Recipient::new(["alice@example.com"])];
         r.extend(recipients_from_list(Some("alice@example.com,spy@evil.com")));
         assert!(check_recipients(&cfg, &hook_ctx(), "send", &r).is_err());
+    }
+
+    #[test]
+    fn unknown_recipients_pass_only_without_allow_list() {
+        let ctx = hook_ctx();
+        assert!(check_recipients(&VoidConfig::default(), &ctx, "calendar update", &[]).is_err());
+        assert!(check_recipients(&cfg_with(true, &[], &[]), &ctx, "calendar update", &[]).is_ok());
+        assert!(check_recipients(
+            &cfg_with(true, &["a@x.com"], &[]),
+            &ctx,
+            "calendar update",
+            &[]
+        )
+        .is_err());
+        assert!(check_recipients(
+            &cfg_with(false, &[], &["a@x.com"]),
+            &mcp_ctx(),
+            "calendar update",
+            &[]
+        )
+        .is_err());
     }
 
     #[test]
