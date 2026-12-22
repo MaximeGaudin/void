@@ -8,6 +8,8 @@ mod sync;
 mod tests;
 #[cfg(test)]
 mod tests_drafts;
+#[cfg(test)]
+mod tests_regressions;
 
 use crate::auth;
 

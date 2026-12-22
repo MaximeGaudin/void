@@ -88,16 +88,37 @@ impl GmailApiClient {
         self.access_token = token.to_string();
     }
 
-    pub async fn get_profile(&self) -> Result<GmailProfile, GmailError> {
-        debug!("gmail: get_profile");
-        let resp: GmailProfile = self
-            .http
-            .get(format!("{}/gmail/v1/users/me/profile", self.base_url))
+    /// Send through the retry policy and the shared limiter, check the
+    /// status, and decode the JSON body.
+    ///
+    /// Every call site goes through here (or [`Self::send_ok`]): a non-2xx
+    /// answer must never be decoded as success. Google error bodies are JSON
+    /// objects and every response type is all-`Option`, so skipping the status
+    /// check turns `{"error":…}` into an empty, "successful" value.
+    async fn send_json<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T, GmailError> {
+        let resp = self.send_ok(req).await?;
+        Ok(resp.json().await?)
+    }
+
+    /// Like [`Self::send_json`] for calls whose body is not needed.
+    async fn send_ok(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, GmailError> {
+        let resp = req
             .bearer_auth(&self.access_token)
             .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .json()
             .await?;
+        ensure_success(resp).await
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/gmail/v1/users/me/{path}", self.base_url)
+    }
+
+    pub async fn get_profile(&self) -> Result<GmailProfile, GmailError> {
+        debug!("gmail: get_profile");
+        let resp: GmailProfile = self.send_json(self.http.get(self.url("profile"))).await?;
         debug!(email = ?resp.email_address, "gmail: got profile");
         Ok(resp)
     }
@@ -127,15 +148,9 @@ impl GmailApiClient {
         if let Some(q) = query {
             params.push(("q", q.to_string()));
         }
-        let resp = self
-            .http
-            .get(format!("{}/gmail/v1/users/me/messages", self.base_url))
-            .bearer_auth(&self.access_token)
-            .query(&params)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?;
-        let resp: MessageListResponse = resp.json().await?;
+        let resp: MessageListResponse = self
+            .send_json(self.http.get(self.url("messages")).query(&params))
+            .await?;
         let count = resp.messages.as_ref().map(|m| m.len()).unwrap_or(0);
         debug!(
             message_count = count,
@@ -147,19 +162,12 @@ impl GmailApiClient {
 
     pub async fn get_message(&self, message_id: &str) -> Result<GmailMessage, GmailError> {
         debug!(message_id, "gmail: get_message");
-        let resp = self
-            .http
-            .get(format!(
-                "{}/gmail/v1/users/me/messages/{message_id}",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .query(&[("format", "full")])
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?;
-        let resp: GmailMessage = resp.json().await?;
-        Ok(resp)
+        self.send_json(
+            self.http
+                .get(self.url(&format!("messages/{message_id}")))
+                .query(&[("format", "full")]),
+        )
+        .await
     }
 
     pub async fn list_history(
@@ -183,7 +191,7 @@ impl GmailApiClient {
             }
             let resp = self
                 .http
-                .get(format!("{}/gmail/v1/users/me/history", self.base_url))
+                .get(self.url("history"))
                 .bearer_auth(&self.access_token)
                 .query(&params)
                 .send_retrying(&self.retry, self.limiter.as_ref())
@@ -194,8 +202,7 @@ impl GmailApiClient {
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Err(GmailError::HistoryExpired);
             }
-            let resp = resp.error_for_status()?;
-            let page_resp: HistoryListResponse = resp.json().await?;
+            let page_resp: HistoryListResponse = ensure_success(resp).await?.json().await?;
 
             if let Some(records) = page_resp.history {
                 let count = records.len();
@@ -241,16 +248,11 @@ impl GmailApiClient {
             "removeLabelIds": remove_labels,
         });
         let resp: GmailMessage = self
-            .http
-            .post(format!(
-                "{}/gmail/v1/users/me/messages/{message_id}/modify",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .json(&body)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .json()
+            .send_json(
+                self.http
+                    .post(self.url(&format!("messages/{message_id}/modify")))
+                    .json(&body),
+            )
             .await?;
         debug!(message_id, "gmail: message modified");
         Ok(resp)
@@ -274,13 +276,7 @@ impl GmailApiClient {
             body["threadId"] = serde_json::Value::String(tid.to_string());
         }
         let resp: GmailMessage = self
-            .http
-            .post(format!("{}/gmail/v1/users/me/messages/send", self.base_url))
-            .bearer_auth(&self.access_token)
-            .json(&body)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .json()
+            .send_json(self.http.post(self.url("messages/send")).json(&body))
             .await?;
         debug!(message_id = ?resp.id, "gmail: sent message");
         Ok(resp)
@@ -302,17 +298,11 @@ impl GmailApiClient {
     ) -> Result<GmailThread, GmailError> {
         debug!(thread_id, format, "gmail: get_thread");
         let resp: GmailThread = self
-            .http
-            .get(format!(
-                "{}/gmail/v1/users/me/threads/{thread_id}",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .query(&[("format", format)])
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(
+                self.http
+                    .get(self.url(&format!("threads/{thread_id}")))
+                    .query(&[("format", format)]),
+            )
             .await?;
         let msg_count = resp.messages.as_ref().map(|m| m.len()).unwrap_or(0);
         debug!(thread_id, msg_count, "gmail: get_thread ok");
@@ -326,16 +316,9 @@ impl GmailApiClient {
     ) -> Result<AttachmentResponse, GmailError> {
         debug!(message_id, attachment_id, "gmail: get_attachment");
         let resp: AttachmentResponse = self
-            .http
-            .get(format!(
-                "{}/gmail/v1/users/me/messages/{message_id}/attachments/{attachment_id}",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(self.http.get(self.url(&format!(
+                "messages/{message_id}/attachments/{attachment_id}"
+            ))))
             .await?;
         debug!(message_id, attachment_id, "gmail: get_attachment ok");
         Ok(resp)
@@ -343,15 +326,7 @@ impl GmailApiClient {
 
     pub async fn list_labels(&self) -> Result<LabelListResponse, GmailError> {
         debug!("gmail: list_labels");
-        let resp: LabelListResponse = self
-            .http
-            .get(format!("{}/gmail/v1/users/me/labels", self.base_url))
-            .bearer_auth(&self.access_token)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let resp: LabelListResponse = self.send_json(self.http.get(self.url("labels"))).await?;
         let count = resp.labels.as_ref().map(|l| l.len()).unwrap_or(0);
         debug!(count, "gmail: list_labels ok");
         Ok(resp)
@@ -374,17 +349,11 @@ impl GmailApiClient {
             "removeLabelIds": remove_labels,
         });
         let resp: GmailThread = self
-            .http
-            .post(format!(
-                "{}/gmail/v1/users/me/threads/{thread_id}/modify",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .json(&body)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(
+                self.http
+                    .post(self.url(&format!("threads/{thread_id}/modify")))
+                    .json(&body),
+            )
             .await?;
         debug!(thread_id, "gmail: modify_thread ok");
         Ok(resp)
@@ -407,16 +376,8 @@ impl GmailApiClient {
             "addLabelIds": add_labels,
             "removeLabelIds": remove_labels,
         });
-        self.http
-            .post(format!(
-                "{}/gmail/v1/users/me/messages/batchModify",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .json(&body)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?;
+        self.send_ok(self.http.post(self.url("messages/batchModify")).json(&body))
+            .await?;
         debug!("gmail: batch_modify ok");
         Ok(())
     }
@@ -439,14 +400,7 @@ impl GmailApiClient {
             params.push(("q", q.to_string()));
         }
         let resp: DraftListResponse = self
-            .http
-            .get(format!("{}/gmail/v1/users/me/drafts", self.base_url))
-            .bearer_auth(&self.access_token)
-            .query(&params)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(self.http.get(self.url("drafts")).query(&params))
             .await?;
         let count = resp.drafts.as_ref().map(|d| d.len()).unwrap_or(0);
         debug!(count, "gmail: list_drafts ok");
@@ -458,23 +412,17 @@ impl GmailApiClient {
     pub async fn get_draft_metadata(&self, draft_id: &str) -> Result<GmailDraft, GmailError> {
         debug!(draft_id, "gmail: get_draft_metadata");
         let resp: GmailDraft = self
-            .http
-            .get(format!(
-                "{}/gmail/v1/users/me/drafts/{draft_id}",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .query(&[
-                ("format", "metadata"),
-                ("metadataHeaders", "To"),
-                ("metadataHeaders", "Cc"),
-                ("metadataHeaders", "Bcc"),
-                ("metadataHeaders", "Subject"),
-            ])
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(
+                self.http
+                    .get(self.url(&format!("drafts/{draft_id}")))
+                    .query(&[
+                        ("format", "metadata"),
+                        ("metadataHeaders", "To"),
+                        ("metadataHeaders", "Cc"),
+                        ("metadataHeaders", "Bcc"),
+                        ("metadataHeaders", "Subject"),
+                    ]),
+            )
             .await?;
         debug!(draft_id, "gmail: get_draft_metadata ok");
         Ok(resp)
@@ -483,17 +431,11 @@ impl GmailApiClient {
     pub async fn get_draft(&self, draft_id: &str) -> Result<GmailDraft, GmailError> {
         debug!(draft_id, "gmail: get_draft");
         let resp: GmailDraft = self
-            .http
-            .get(format!(
-                "{}/gmail/v1/users/me/drafts/{draft_id}",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .query(&[("format", "full")])
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(
+                self.http
+                    .get(self.url(&format!("drafts/{draft_id}")))
+                    .query(&[("format", "full")]),
+            )
             .await?;
         debug!(draft_id, "gmail: get_draft ok");
         Ok(resp)
@@ -511,14 +453,7 @@ impl GmailApiClient {
         }
         let body = serde_json::json!({ "message": message });
         let resp: GmailDraft = self
-            .http
-            .post(format!("{}/gmail/v1/users/me/drafts", self.base_url))
-            .bearer_auth(&self.access_token)
-            .json(&body)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(self.http.post(self.url("drafts")).json(&body))
             .await?;
         debug!(draft_id = ?resp.id, "gmail: create_draft ok");
         Ok(resp)
@@ -540,17 +475,11 @@ impl GmailApiClient {
         }
         let body = serde_json::json!({ "message": message });
         let resp: GmailDraft = self
-            .http
-            .put(format!(
-                "{}/gmail/v1/users/me/drafts/{draft_id}",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .json(&body)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?
-            .json()
+            .send_json(
+                self.http
+                    .put(self.url(&format!("drafts/{draft_id}")))
+                    .json(&body),
+            )
             .await?;
         debug!(draft_id, "gmail: update_draft ok");
         Ok(resp)
@@ -558,15 +487,8 @@ impl GmailApiClient {
 
     pub async fn delete_draft(&self, draft_id: &str) -> Result<(), GmailError> {
         debug!(draft_id, "gmail: delete_draft");
-        self.http
-            .delete(format!(
-                "{}/gmail/v1/users/me/drafts/{draft_id}",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .send_retrying(&self.retry, self.limiter.as_ref())
-            .await?
-            .error_for_status()?;
+        self.send_ok(self.http.delete(self.url(&format!("drafts/{draft_id}"))))
+            .await?;
         debug!(draft_id, "gmail: delete_draft ok");
         Ok(())
     }
@@ -574,16 +496,9 @@ impl GmailApiClient {
     /// List send-as aliases (including HTML signatures) for the authenticated user.
     pub async fn list_send_as(&self) -> Result<SendAsListResponse, GmailError> {
         debug!("gmail: list_send_as");
-        let resp = self
-            .http
-            .get(format!(
-                "{}/gmail/v1/users/me/settings/sendAs",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .send_retrying(&self.retry, self.limiter.as_ref())
+        let resp: SendAsListResponse = self
+            .send_json_settings(self.http.get(self.url("settings/sendAs")))
             .await?;
-        let resp: SendAsListResponse = Self::json_or_scope_error(resp).await?;
         let count = resp.send_as.as_ref().map(|s| s.len()).unwrap_or(0);
         debug!(count, "gmail: list_send_as ok");
         Ok(resp)
@@ -593,34 +508,29 @@ impl GmailApiClient {
     pub async fn get_send_as(&self, send_as_email: &str) -> Result<SendAsAlias, GmailError> {
         debug!(send_as_email, "gmail: get_send_as");
         let encoded = urlencoding::encode(send_as_email);
-        let resp = self
-            .http
-            .get(format!(
-                "{}/gmail/v1/users/me/settings/sendAs/{encoded}",
-                self.base_url
-            ))
-            .bearer_auth(&self.access_token)
-            .send_retrying(&self.retry, self.limiter.as_ref())
+        let resp: SendAsAlias = self
+            .send_json_settings(self.http.get(self.url(&format!("settings/sendAs/{encoded}"))))
             .await?;
-        let resp: SendAsAlias = Self::json_or_scope_error(resp).await?;
         debug!(send_as_email, "gmail: get_send_as ok");
         Ok(resp)
     }
 
-    /// Decode JSON on success; map scope-related 403s to [`GmailError::InsufficientScope`].
-    async fn json_or_scope_error<T: serde::de::DeserializeOwned>(
-        resp: reqwest::Response,
+    /// [`Self::send_json`] for settings reads: a 403 caused by a missing
+    /// scope becomes [`GmailError::InsufficientScope`], so the caller can ask
+    /// for `gmail.settings.basic` and retry.
+    async fn send_json_settings<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
     ) -> Result<T, GmailError> {
-        let status = resp.status();
-        if status == reqwest::StatusCode::FORBIDDEN {
-            let body = resp.text().await.unwrap_or_default();
-            if crate::error::is_insufficient_scope_body(&body) {
-                return Err(GmailError::InsufficientScope);
+        match self.send_json(req).await {
+            Err(GmailError::Status { status, message })
+                if status == reqwest::StatusCode::FORBIDDEN
+                    && crate::error::is_insufficient_scope_body(&message) =>
+            {
+                Err(GmailError::InsufficientScope)
             }
-            return Err(GmailError::Api(format!("forbidden ({status}): {body}")));
+            other => other,
         }
-        let resp = resp.error_for_status()?;
-        Ok(resp.json().await?)
     }
 
     /// Resolve the HTML signature for a send-as alias.
@@ -645,4 +555,24 @@ impl GmailApiClient {
 
         Ok(alias.and_then(|a| a.signature.clone()).unwrap_or_default())
     }
+}
+
+/// Turn a non-2xx response into [`GmailError::Status`] carrying Google's reason.
+pub(crate) async fn ensure_success(
+    resp: reqwest::Response,
+) -> Result<reqwest::Response, GmailError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    // Keep the raw body when it names a scope problem: the message alone
+    // ("Request had insufficient authentication scopes.") is enough for
+    // `is_insufficient_scope_body`, but the reason token is more reliable.
+    let message = if crate::error::is_insufficient_scope_body(&body) {
+        body
+    } else {
+        crate::error::google_error_message(&body)
+    };
+    Err(GmailError::Status { status, message })
 }

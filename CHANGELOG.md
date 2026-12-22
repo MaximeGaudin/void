@@ -76,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Config** — a newly created `config.toml` lists `retention_days = 15` in `[sync]`, so the 15-day deletion of old messages is visible where it is configured.
 - **Mute** — an empty entry in `ignore_conversations` (`""`) no longer mutes every conversation of the connection; blank entries are ignored.
 - **Config** — `--config <path>` pointing at a file that does not exist now prints a warning that a new, empty config was created there, instead of silently starting an empty profile (usually a typo in the path).
+- **Gmail** — a send, reply, forward, mark-read or profile call that Google rejects is now an error carrying Google's reason. Three client calls skipped the HTTP status check, so a `400 Invalid To header` (or an expired token) decoded as an empty message and `void send` printed `Message sent (id: )` and exited 0; the health check also reported OK on a 401. A send answer without a message id is now an error too.
 
 ## [0.16.0] - 2026-11-15
 

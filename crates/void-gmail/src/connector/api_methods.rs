@@ -657,9 +657,7 @@ pub(crate) async fn get_thread_resolving_message_id(
     thread_id: &str,
 ) -> anyhow::Result<crate::api::GmailThread> {
     match api.get_thread(thread_id).await {
-        Err(crate::error::GmailError::Http(e))
-            if e.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
-        {
+        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
             let msg = api.get_message(thread_id).await.map_err(|_| e)?;
             let resolved = msg
                 .thread_id

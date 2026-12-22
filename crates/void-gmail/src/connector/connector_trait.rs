@@ -203,7 +203,7 @@ impl Connector for GmailConnector {
         let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
         let api = self.get_client().await?;
         let resp = api.send_message(&encoded).await?;
-        let message_id = resp.id.clone().unwrap_or_default();
+        let message_id = sent_message_id(resp)?;
         debug!(message_id = %message_id, "Gmail message sent");
         Ok(message_id)
     }
@@ -339,7 +339,7 @@ impl Connector for GmailConnector {
         let resp = api
             .send_message_in_thread(&encoded, reply_ctx.thread_id.as_deref())
             .await?;
-        let reply_id = resp.id.clone().unwrap_or_default();
+        let reply_id = sent_message_id(resp)?;
         debug!(reply_id = %reply_id, "Gmail reply sent");
         Ok(reply_id)
     }
@@ -417,10 +417,21 @@ impl Connector for GmailConnector {
         // Fresh client in case signature resolve triggered settings-scope re-auth.
         let api = self.get_client().await?;
         let resp = api.send_message(&encoded).await?;
-        let fwd_id = resp.id.clone().unwrap_or_default();
+        let fwd_id = sent_message_id(resp)?;
         debug!(fwd_id = %fwd_id, "Gmail message forwarded");
         Ok(fwd_id)
     }
+}
+
+/// The id Gmail gave a sent message. A 2xx answer without one is not a
+/// confirmed send: report it instead of printing an empty id.
+fn sent_message_id(resp: crate::api::GmailMessage) -> anyhow::Result<String> {
+    resp.id.filter(|id| !id.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Gmail answered the send request without a message id; \
+             check the Sent folder before retrying"
+        )
+    })
 }
 
 async fn resolve_body_part(

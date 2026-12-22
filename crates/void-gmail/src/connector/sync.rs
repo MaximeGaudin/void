@@ -280,7 +280,7 @@ impl GmailConnector {
                     debug!(thread_id = %thread_id, in_inbox, changed, "thread inbox state updated");
                 }
                 // Deleted thread: nothing left to show in the inbox.
-                Err(GmailError::Http(e)) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
                     db.set_conversation_archived(&conv_id, true)?;
                 }
                 Err(e) => {
@@ -409,7 +409,7 @@ impl GmailConnector {
 }
 
 fn is_unauthorized(e: &GmailError) -> bool {
-    matches!(e, GmailError::Http(err) if err.status() == Some(reqwest::StatusCode::UNAUTHORIZED))
+    e.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
 }
 
 fn has_inbox_label(msg: &GmailMessage) -> bool {
