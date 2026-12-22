@@ -121,6 +121,7 @@ mod tests {
             enabled: true,
             max_turns: 1,
             timeout_secs: 0,
+            max_message_age_secs: 3600,
             agent: agent.into(),
             extra_args: Vec::new(),
             active_window: None,

@@ -32,6 +32,7 @@ fn hook_roundtrip() {
         enabled: true,
         max_turns: 5,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -59,6 +60,7 @@ fn schedule_hook_roundtrip() {
         enabled: true,
         max_turns: 10,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -81,6 +83,7 @@ fn hook_extra_args_roundtrip() {
         enabled: true,
         max_turns: 3,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: vec![
             "--model".into(),
@@ -152,6 +155,7 @@ fn hook_extra_args_omitted_when_empty() {
         enabled: true,
         max_turns: 1,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -284,6 +288,7 @@ fn save_and_load_hook() {
         enabled: true,
         max_turns: 3,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -307,6 +312,7 @@ fn delete_hook_works() {
         enabled: true,
         max_turns: 3,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -330,6 +336,7 @@ fn find_hook_works() {
         enabled: true,
         max_turns: 2,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -352,6 +359,7 @@ fn active_window_roundtrip() {
         enabled: true,
         max_turns: 3,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: Some(ActiveWindow {
@@ -395,6 +403,7 @@ fn active_window_omitted_when_none() {
         enabled: true,
         max_turns: 1,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -454,6 +463,7 @@ fn update_hook_enabled_toggles() {
         enabled: true,
         max_turns: 1,
         timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -811,6 +821,7 @@ mod stub_agent {
         let stub = hanging_stub(dir.path());
         let mut hook = Hook::new("hang", Trigger::NewMessage { connector: None }, "p");
         hook.agent = stub.to_str().unwrap().to_string();
+        hook.max_message_age_secs = 0;
         let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
         let runner = Arc::new(crate::hooks::HookRunner::new(vec![hook]).with_db(Arc::clone(&db)));
 

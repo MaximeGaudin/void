@@ -75,7 +75,16 @@ Key flags for `void hook create`:
 
 ## Triggers
 
-**`new_message`** — fires for every newly synced message. Scope it with `--connector` (e.g. only Gmail). Use `{message}` in the prompt to hand the agent the full message as JSON.
+**`new_message`** — fires for each message that just arrived. Scope it with `--connector` (e.g. only Gmail). Use `{message}` in the prompt to hand the agent the full message as JSON.
+
+A newly stored message does **not** fire `new_message` hooks when:
+
+- it is older than the hook's `max_message_age_secs` (default 3600 s = 1 hour; `0` accepts any age). This keeps history backfills (first sync, `void sync --clear`, a new account) and long catch-ups from starting one agent per old message. Raise it for feeds whose items are already old when they are first seen (Hacker News, GitHub, Circleback notes);
+- the account sent it (your own messages, including a hook agent's own replies);
+- its conversation is muted (`void mute`, `ignore_conversations`);
+- the connector stored it as part of a history import that it marks as backfill.
+
+At most 100 runs wait in the queue; when it is full the oldest pending run is dropped and logged in `void hook log` ("hook queue full"). The active window and the hook's settings are checked again when a queued run starts.
 
 **`schedule`** — fires on a cron expression, evaluated by the running sync daemon.
 
@@ -187,6 +196,7 @@ name = "email-triage"
 enabled = true
 max_turns = 3
 timeout_secs = 600
+max_message_age_secs = 3600   # new_message only
 agent = "claude"
 
 [trigger]

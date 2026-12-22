@@ -172,6 +172,11 @@ pub struct Hook {
     /// is logged as failed. `0` disables the limit.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// `new_message` only: ignore messages older than this many seconds when
+    /// they are stored (history backfill, catch-up after a long outage).
+    /// `0` accepts any age.
+    #[serde(default = "default_max_message_age_secs")]
+    pub max_message_age_secs: u64,
     #[serde(default = "default_agent")]
     pub agent: String,
     /// Extra CLI arguments forwarded verbatim to the agent process. Each
@@ -223,6 +228,13 @@ pub(crate) fn default_timeout_secs() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
 
+pub(crate) fn default_max_message_age_secs() -> u64 {
+    DEFAULT_MAX_MESSAGE_AGE_SECS
+}
+
+/// Default [`Hook::max_message_age_secs`]: 1 hour.
+pub const DEFAULT_MAX_MESSAGE_AGE_SECS: u64 = 3600;
+
 /// Default [`Hook::timeout_secs`]: 10 minutes.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
 
@@ -234,6 +246,7 @@ impl Hook {
             enabled: true,
             max_turns: default_max_turns(),
             timeout_secs: default_timeout_secs(),
+            max_message_age_secs: default_max_message_age_secs(),
             agent: default_agent(),
             extra_args: Vec::new(),
             active_window: None,

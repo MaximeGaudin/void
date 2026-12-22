@@ -59,6 +59,7 @@ impl Clock for SystemClock {
     }
 }
 
+/// Agents running at the same time, all triggers together.
 pub(crate) const MAX_CONCURRENT_HOOKS: usize = 2;
 
 pub struct HookRunner {
@@ -70,6 +71,7 @@ pub struct HookRunner {
     in_flight: Arc<InFlight>,
     executor: Arc<dyn HookExecutor>,
     clock: Arc<dyn Clock>,
+    queue: on_message::Queue,
 }
 
 impl HookRunner {
@@ -82,6 +84,7 @@ impl HookRunner {
             in_flight: Arc::new(InFlight::default()),
             executor: Arc::new(AgentExecutor),
             clock: Arc::new(SystemClock),
+            queue: on_message::Queue::default(),
         }
     }
 
@@ -124,18 +127,6 @@ impl HookRunner {
             .await
             .is_ok()
     }
-
-    /// Spawn a hook task that [`shutdown`](Self::shutdown) waits for.
-    fn spawn_tracked<F>(&self, fut: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let guard = InFlight::enter(&self.in_flight);
-        tokio::spawn(async move {
-            let _guard = guard;
-            fut.await;
-        });
-    }
 }
 
 /// Count of running hook tasks, with a wake-up when it drops to zero.
@@ -162,7 +153,7 @@ impl InFlight {
     }
 }
 
-struct InFlightGuard(Arc<InFlight>);
+pub(super) struct InFlightGuard(Arc<InFlight>);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {

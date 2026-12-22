@@ -236,3 +236,142 @@ async fn schedule_fires_at_cron_slot() {
     assert_eq!(exec.names().len(), 2, "and again at 12:00");
     cancel.cancel();
 }
+
+// ---- Which stored messages are events (CORE-04) ----
+
+#[tokio::test(start_paused = true)]
+async fn old_messages_do_not_fire_unless_the_hook_accepts_any_age() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let mut any_age = message_hook("any-age", None);
+    any_age.max_message_age_secs = 0;
+    let r = runner(vec![message_hook("default", None), any_age], &exec, &clock);
+
+    r.on_new_message(&message("old", "gmail", NOW - 86_400));
+    settle(&r).await;
+    assert_eq!(exec.names(), ["any-age"], "a day-old message is backfill");
+
+    exec.calls.lock().unwrap().clear();
+    r.on_new_message(&message("fresh", "gmail", NOW - 60));
+    settle(&r).await;
+    assert_eq!(exec.names().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn own_messages_do_not_fire() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let r = runner(vec![message_hook("any", None)], &exec, &clock);
+
+    let mut mine = message("m1", "whatsapp", NOW);
+    mine.sender = "me".into();
+    r.on_new_message(&mine);
+    let mut flagged = message("m2", "imessage", NOW);
+    flagged.metadata = Some(serde_json::json!({ "is_from_me": true }));
+    r.on_new_message(&flagged);
+    settle(&r).await;
+    assert!(exec.names().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn muted_conversations_do_not_fire() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+    let mut conv = crate::test_fixtures::make_conversation("c1", "gmail-1", "C1");
+    conv.is_muted = true;
+    db.upsert_conversation(&conv).unwrap();
+    let r = Arc::new(
+        HookRunner::new(vec![message_hook("any", None)])
+            .with_db(Arc::clone(&db))
+            .with_executor(Arc::clone(&exec) as Arc<dyn HookExecutor>)
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+
+    r.on_new_message(&message("m1", "gmail", NOW));
+    settle(&r).await;
+    assert!(exec.names().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_stored_without_hooks_do_not_fire() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let r = runner(vec![message_hook("any", None)], &exec, &clock);
+
+    crate::hooks::without_hooks_sync(|| r.on_new_message(&message("m1", "gmail", NOW)));
+    crate::hooks::without_hooks(async {
+        tokio::task::yield_now().await;
+        r.on_new_message(&message("m2", "gmail", NOW));
+    })
+    .await;
+    settle(&r).await;
+    assert!(exec.names().is_empty());
+
+    r.on_new_message(&message("m3", "gmail", NOW));
+    settle(&r).await;
+    assert_eq!(exec.names(), ["any"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_is_bounded_and_drops_are_logged() {
+    use super::on_message::QUEUE_CAPACITY;
+
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::from_secs(1));
+    let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+    let r = Arc::new(
+        HookRunner::new(vec![message_hook("any", None)])
+            .with_db(Arc::clone(&db))
+            .with_executor(Arc::clone(&exec) as Arc<dyn HookExecutor>)
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+
+    let total = QUEUE_CAPACITY + 50;
+    for i in 0..total {
+        r.on_new_message(&message(&format!("m{i}"), "gmail", NOW));
+    }
+    settle(&r).await;
+
+    let ran = exec.names().len();
+    assert!(
+        ran <= QUEUE_CAPACITY + super::MAX_CONCURRENT_HOOKS,
+        "ran {ran}"
+    );
+    let dropped = db
+        .list_hook_logs(1000)
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.error.as_deref().is_some_and(|e| e.contains("queue full")))
+        .count();
+    assert_eq!(ran + dropped, total);
+    // The newest message is never the one dropped.
+    let last = format!("msg m{}", total - 1);
+    assert!(exec.calls.lock().unwrap().iter().any(|(_, p)| *p == last));
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_window_is_rechecked_when_the_run_starts() {
+    // 10:40:30 UTC Monday; the window closes at 10:41.
+    let clock = TestClock::at(utc(2025, 12, 22, 10, 40, 30));
+    let exec = RecordingExecutor::with_delay(Duration::from_secs(120));
+    let mut hook = message_hook("windowed", None);
+    hook.active_window = Some(ActiveWindow {
+        days: vec![Weekday::Mon],
+        start: "10:00".into(),
+        end: "10:41".into(),
+        utc_offset_hours: Some(0),
+    });
+    let r = runner(vec![hook], &exec, &clock);
+
+    let sent = clock.now().timestamp();
+    for i in 0..3 {
+        r.on_new_message(&message(&format!("m{i}"), "gmail", sent));
+    }
+    settle(&r).await;
+    assert_eq!(
+        exec.names().len(),
+        2,
+        "the third run would start at 10:42:30"
+    );
+}

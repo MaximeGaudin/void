@@ -170,6 +170,7 @@ pub(crate) fn cmd_create(
         enabled: true,
         max_turns,
         timeout_secs,
+        max_message_age_secs: hooks::DEFAULT_MAX_MESSAGE_AGE_SECS,
         agent: agent.to_string(),
         extra_args: Vec::new(),
         active_window,
