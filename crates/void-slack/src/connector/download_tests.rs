@@ -129,3 +129,54 @@ async fn failing_download_is_given_up() {
     let entry = file_entry(&db, "1741700001.000100");
     assert_eq!(entry["download_skip_reason"], "failed");
 }
+
+/// SLK-11: an upload is streamed from disk and Slack receives exactly the
+/// file's bytes.
+#[tokio::test]
+async fn upload_streams_the_file_bytes() {
+    let server = MockServer::start().await;
+    let upload_url = format!("{}/up-stream", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/files.getUploadURLExternal"))
+        .and(wiremock::matchers::query_param("length", "300000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"ok": true, "upload_url": upload_url, "file_id": "F9"}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/up-stream"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/files.completeUploadExternal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"ok": true, "files": [{"id": "F9"}]}),
+        ))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("big.bin");
+    let content: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file, &content).unwrap();
+    let c = connector(&server, dir.path());
+    let id = c
+        .upload_file("C1", file.to_str().unwrap(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(id, "F9");
+
+    let requests = server.received_requests().await.unwrap();
+    let body = &requests
+        .iter()
+        .find(|r| r.url.path() == "/up-stream")
+        .unwrap()
+        .body;
+    assert!(
+        body.windows(content.len()).any(|w| w == content.as_slice()),
+        "multipart body must carry the whole file"
+    );
+}

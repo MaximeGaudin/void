@@ -152,26 +152,40 @@ impl SlackApiClient {
         Ok(result)
     }
 
-    /// Upload file bytes to a pre-signed URL (from files.getUploadURLExternal).
+    /// Upload a file to a pre-signed URL (from files.getUploadURLExternal).
     /// Slack requires multipart/form-data with the file in a field named "file".
     ///
-    /// The client's 60 s total timeout would abort any upload slower than
-    /// that, so this request gets a deadline scaled to the size.
+    /// The file is streamed from disk (exactly `len` bytes), never held in
+    /// memory, and the request gets a deadline scaled to the size instead of
+    /// the client's 60 s.
     pub async fn post_file_to_url(
         &self,
         url: &str,
-        data: Vec<u8>,
+        file: tokio::fs::File,
+        len: u64,
         filename: &str,
     ) -> anyhow::Result<()> {
-        let timeout = transfer_timeout(Some(data.len() as u64));
-        let part = reqwest::multipart::Part::bytes(data)
-            .file_name(filename.to_string())
-            .mime_str("application/octet-stream")?;
+        use tokio::io::AsyncReadExt;
+
+        let reader = file.take(len);
+        let chunks = futures_util::stream::try_unfold(reader, |mut r| async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = r.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            buf.truncate(n);
+            Ok(Some((buf, r)))
+        });
+        let part =
+            reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap_stream(chunks), len)
+                .file_name(filename.to_string())
+                .mime_str("application/octet-stream")?;
         let form = reqwest::multipart::Form::new().part("file", part);
         let resp = self
             .http
             .post(url)
-            .timeout(timeout)
+            .timeout(transfer_timeout(Some(len)))
             .multipart(form)
             .send()
             .await?;

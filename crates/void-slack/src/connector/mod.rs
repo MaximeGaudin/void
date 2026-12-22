@@ -482,20 +482,27 @@ impl SlackConnector {
             .len();
         check_upload_size(filename, len)?;
 
-        let data = tokio::fs::read(file_path)
+        // Open once and size the upload from the open handle; the body is
+        // streamed from it, so a 1 GB file is never read into memory.
+        let file = tokio::fs::File::open(file_path)
             .await
-            .with_context(|| format!("failed to read file {file_path}"))?;
-        // Re-check: the file may have been truncated or grown between the stat
-        // and the read, and `length` must match the bytes actually posted.
-        check_upload_size(filename, data.len() as u64)?;
+            .with_context(|| format!("failed to open file {file_path}"))?;
+        let len = file
+            .metadata()
+            .await
+            .with_context(|| format!("failed to stat file {file_path}"))?
+            .len();
+        // Re-check: the file may have changed since the first stat, and
+        // `length` must match the bytes actually posted.
+        check_upload_size(filename, len)?;
 
         let upload_info = self
             .api
-            .files_get_upload_url_external(filename, data.len() as u64)
+            .files_get_upload_url_external(filename, len)
             .await
             .context("files.getUploadURLExternal failed")?;
         self.api
-            .post_file_to_url(&upload_info.upload_url, data, filename)
+            .post_file_to_url(&upload_info.upload_url, file, len, filename)
             .await
             .context("file upload to URL failed")?;
         let completed = self
