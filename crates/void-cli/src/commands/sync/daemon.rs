@@ -103,7 +103,7 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
         )
     })?;
 
-    let store_path = crate::context::store_path();
+    let store_path = std::path::absolute(crate::context::store_path())?;
     std::fs::create_dir_all(&store_path)?;
 
     let log_path = store_path.join("void-sync.log");
@@ -133,23 +133,7 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
 
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
-    if verbose {
-        cmd.arg("--verbose");
-    }
-    cmd.arg("--config").arg(&config_path);
-    cmd.arg("sync").arg("--daemon-inner");
-    if let Some(ref connectors) = args.connectors {
-        cmd.arg("--connectors").arg(connectors);
-    }
-    if args.clear {
-        cmd.arg("--clear");
-    }
-    if let Some(ref clear_connector) = args.clear_connector {
-        cmd.arg("--clear-connector").arg(clear_connector);
-    }
-    if args.allow_broken {
-        cmd.arg("--allow-broken");
-    }
+    cmd.args(daemon_child_args(args, verbose, &config_path, &store_path));
 
     cmd.current_dir(&store_path)
         .stdin(Stdio::null())
@@ -180,6 +164,42 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
     let child = cmd.spawn()?;
     eprintln!("Sync daemon started (pid {}).", child.id());
     Ok(())
+}
+
+/// Command line of the detached `sync --daemon-inner` child. The config and
+/// store are passed as absolute paths so the child (which runs from the
+/// store directory) uses exactly the store the parent checked and logs to.
+fn daemon_child_args(
+    args: &super::SyncArgs,
+    verbose: bool,
+    config_path: &std::path::Path,
+    store_path: &std::path::Path,
+) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = Vec::new();
+    if verbose {
+        out.push("--verbose".into());
+    }
+    out.push("--config".into());
+    out.push(config_path.into());
+    out.push("--store".into());
+    out.push(store_path.into());
+    out.push("sync".into());
+    out.push("--daemon-inner".into());
+    if let Some(ref connectors) = args.connectors {
+        out.push("--connectors".into());
+        out.push(connectors.into());
+    }
+    if args.clear {
+        out.push("--clear".into());
+    }
+    if let Some(ref clear_connector) = args.clear_connector {
+        out.push("--clear-connector".into());
+        out.push(clear_connector.into());
+    }
+    if args.allow_broken {
+        out.push("--allow-broken".into());
+    }
+    out
 }
 
 pub fn run_daemon_inner(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
@@ -214,4 +234,76 @@ pub fn run_daemon_inner(args: &super::SyncArgs, verbose: bool) -> anyhow::Result
         info!("daemon child started");
         super::engine::run(&inner_args).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrap {
+        #[command(flatten)]
+        sync: super::super::SyncArgs,
+    }
+
+    fn sync_args(argv: &[&str]) -> super::super::SyncArgs {
+        Wrap::parse_from(std::iter::once("sync").chain(argv.iter().copied())).sync
+    }
+
+    fn strings(v: Vec<std::ffi::OsString>) -> Vec<String> {
+        v.into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn child_args_carry_store_and_config() {
+        let args = sync_args(&["--daemon", "--connectors", "slack", "--allow-broken"]);
+        let argv = strings(daemon_child_args(
+            &args,
+            true,
+            std::path::Path::new("/c/config.toml"),
+            std::path::Path::new("/data/alt"),
+        ));
+        assert_eq!(
+            argv,
+            [
+                "--verbose",
+                "--config",
+                "/c/config.toml",
+                "--store",
+                "/data/alt",
+                "sync",
+                "--daemon-inner",
+                "--connectors",
+                "slack",
+                "--allow-broken",
+            ]
+        );
+    }
+
+    #[test]
+    fn child_args_forward_clear_flags() {
+        let args = sync_args(&["--daemon", "--clear-connector", "gmail"]);
+        let argv = strings(daemon_child_args(
+            &args,
+            false,
+            std::path::Path::new("/c.toml"),
+            std::path::Path::new("/s"),
+        ));
+        assert_eq!(
+            argv,
+            [
+                "--config",
+                "/c.toml",
+                "--store",
+                "/s",
+                "sync",
+                "--daemon-inner",
+                "--clear-connector",
+                "gmail"
+            ]
+        );
+    }
 }
