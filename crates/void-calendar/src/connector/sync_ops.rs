@@ -390,6 +390,41 @@ impl CalendarConnector {
         Ok(stored)
     }
 
+    /// Apply every page of the changes since `sync_token`, then store the
+    /// new token. The token is written only after the last page: Google puts
+    /// `nextSyncToken` on the last page only, and a failure mid-way must
+    /// replay the whole delta (applying a change twice is harmless).
+    async fn apply_delta(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+        sync_token: &str,
+    ) -> Result<(), CalendarError> {
+        let mut page_token: Option<String> = None;
+        loop {
+            let resp = api
+                .list_events(cal_id, None, None, Some(sync_token), page_token.as_deref())
+                .await?;
+            for event in resp.items.iter().flatten() {
+                self.apply_change(api, db, cal_id, event)
+                    .await
+                    .map_err(|e| CalendarError::Other(e.to_string()))?;
+            }
+            if let Some(token) = &resp.next_sync_token {
+                db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), token)
+                    .map_err(|e| CalendarError::Other(e.to_string()))?;
+                return Ok(());
+            }
+            page_token = resp.next_page_token;
+            if page_token.is_none() {
+                // Neither a next page nor a new token: keep the old token.
+                warn!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar delta ended without a sync token");
+                return Ok(());
+            }
+        }
+    }
+
     pub(crate) async fn incremental_sync(&self, db: &Database) -> anyhow::Result<()> {
         let api = self.get_client().await?;
 
@@ -402,18 +437,8 @@ impl CalendarConnector {
                 continue;
             };
 
-            match api
-                .list_events(cal_id, None, None, Some(&sync_token), None)
-                .await
-            {
-                Ok(resp) => {
-                    for event in resp.items.iter().flatten() {
-                        self.apply_change(&api, db, cal_id, event).await?;
-                    }
-                    if let Some(token) = &resp.next_sync_token {
-                        db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), token)?;
-                    }
-                }
+            match self.apply_delta(&api, db, cal_id, &sync_token).await {
+                Ok(()) => {}
                 Err(CalendarError::SyncTokenExpired) => {
                     self.resync_calendar(&api, db, cal_id).await?;
                 }

@@ -313,3 +313,41 @@ async fn recurring_master_replaces_and_deletes_its_occurrences() {
     c.incremental_sync(&db).await.unwrap();
     assert_eq!(stored_ids(&db), ["other"]);
 }
+
+// CAL-05: a delta spread over two pages is applied entirely and the token advances.
+#[tokio::test]
+async fn incremental_sync_follows_next_page_token() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("syncToken", "tok"))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [timed_event("ev1", "page1", "2026-03-11")],
+            "nextPageToken": "p2"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("pageToken", "p2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [timed_event("ev2", "page2", "2026-03-12")],
+            "nextSyncToken": "tok2"
+        })))
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap();
+    let far = (chrono::Utc::now() + chrono::Duration::days(85)).timestamp();
+    db.set_sync_state("cal", "window_end:primary", &far.to_string())
+        .unwrap();
+    let c = conn(&server, &["primary"]);
+    c.incremental_sync(&db).await.unwrap();
+    assert_eq!(stored_titles(&db), ["page1", "page2"]);
+    assert_eq!(
+        db.get_sync_state("cal", "sync_token:primary").unwrap().as_deref(),
+        Some("tok2")
+    );
+}
