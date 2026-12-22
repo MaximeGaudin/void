@@ -8,6 +8,7 @@ mod fixtures;
 mod hook_logs;
 mod mute;
 mod prune;
+mod rename;
 mod rate_limit;
 mod saved;
 mod search;
