@@ -32,10 +32,11 @@ async fn start_test_server(
     server.register(connection_id, connector).await;
     let cancel = CancellationToken::new();
     let cancel_bg = cancel.clone();
+    let listening = server.listening();
     let handle = tokio::spawn(async move {
         server.run(cancel_bg).await.unwrap();
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    listening.await;
     (cancel, handle)
 }
 
@@ -203,5 +204,41 @@ async fn client_gives_up_on_a_daemon_that_never_answers() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
     hold.abort();
     crate::rpc::path::remove_stale_endpoint(&endpoint);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Concurrent clients are served independently.
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_clients_each_get_their_answer() {
+    let dir = std::env::temp_dir().join(format!("void-wa-rpc-conc-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cancel, handle) = start_test_server(&dir, "c").await;
+
+    let calls = (0..8).map(|i| {
+        let dir = dir.clone();
+        tokio::spawn(async move {
+            send_message(
+                &dir,
+                if i % 2 == 0 { "c" } else { "unknown" },
+                "33612345678",
+                MessageContent::from_text("x"),
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+        })
+    });
+    for (i, call) in calls.enumerate() {
+        let err = call.await.unwrap();
+        if i % 2 == 0 {
+            assert!(err.contains("not ready"), "{err}");
+        } else {
+            assert!(err.contains("unknown"), "{err}");
+        }
+    }
+
+    cancel.cancel();
+    handle.await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }

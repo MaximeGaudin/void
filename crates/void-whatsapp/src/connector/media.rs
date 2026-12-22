@@ -320,8 +320,41 @@ pub(crate) async fn upload_and_build_media_message(
         })?
         .context("WhatsApp media upload failed")?;
 
+    Ok(media_message(
+        PreparedMedia {
+            media_type,
+            data: Vec::new(),
+            mime,
+            width,
+            height,
+            thumbnail,
+        },
+        upload,
+        caption,
+        filename,
+        context_info,
+    ))
+}
+
+/// The message announcing uploaded media. Pure: the upload already happened.
+/// `prepared.data` is not used (the bytes are on the media server).
+pub(crate) fn media_message(
+    prepared: PreparedMedia,
+    upload: wa_rs::upload::UploadResponse,
+    caption: Option<&str>,
+    filename: &str,
+    context_info: Option<ContextInfo>,
+) -> WaMessage {
+    let PreparedMedia {
+        media_type,
+        mime,
+        width,
+        height,
+        thumbnail,
+        ..
+    } = prepared;
     #[allow(clippy::wildcard_in_or_patterns)]
-    let msg = match media_type {
+    match media_type {
         WaMediaType::Image => WaMessage {
             image_message: Some(Box::new(ImageMessage {
                 url: Some(upload.url),
@@ -384,9 +417,7 @@ pub(crate) async fn upload_and_build_media_message(
             })),
             ..Default::default()
         },
-    };
-
-    Ok(msg)
+    }
 }
 
 /// MIME passed to `prepare_image` for HEIC/HEIF detection.

@@ -27,6 +27,8 @@ const DEFAULT_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from
 pub struct Server {
     handlers: Arc<RwLock<HashMap<String, Arc<WhatsAppConnector>>>>,
     store_path: PathBuf,
+    /// Becomes `true` once the endpoint accepts connections.
+    listening: tokio::sync::watch::Sender<bool>,
     #[cfg(unix)]
     watchdog_interval: std::time::Duration,
     /// Run the watchdog whatever the socket location (set by
@@ -52,6 +54,7 @@ impl Server {
         Self {
             handlers: Arc::new(RwLock::new(HashMap::new())),
             store_path: store_path.to_path_buf(),
+            listening: tokio::sync::watch::channel(false).0,
             #[cfg(unix)]
             watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
             #[cfg(unix)]
@@ -74,6 +77,16 @@ impl Server {
             .write()
             .await
             .insert(connection_id.to_string(), connector);
+    }
+
+    /// Resolves once the endpoint is bound, so a caller (or a test) can
+    /// connect without sleeping and hoping. Take it before moving the server
+    /// into its task.
+    pub fn listening(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut rx = self.listening.subscribe();
+        async move {
+            let _ = rx.wait_for(|bound| *bound).await;
+        }
     }
 
     pub async fn has_handlers(&self) -> bool {
@@ -112,6 +125,7 @@ impl Server {
             // us; one in the store directory needs no polling.
             let watchdog = self.force_watchdog || endpoint_may_be_pruned(&endpoint);
             info!(endpoint = %endpoint.display(), "WhatsApp RPC server listening");
+            self.listening.send_replace(true);
 
             loop {
                 // `None` means the watchdog fired instead of a connection.
@@ -184,6 +198,7 @@ impl Server {
             let mut server = ServerOptions::new()
                 .first_pipe_instance(true)
                 .create(&endpoint)?;
+            self.listening.send_replace(true);
             loop {
                 let connect = tokio::select! {
                     _ = cancel.cancelled() => {
@@ -334,9 +349,9 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let server_task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         let req = RpcRequest {
             connection_id: "test".into(),
@@ -377,8 +392,9 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let server_task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         let req = RpcRequest {
             connection_id: "missing".into(),
@@ -442,8 +458,9 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         // Send a blank line; the server should close the connection with no
         // response (handle_connection bails on the empty request).
@@ -477,8 +494,9 @@ mod tests {
             .await;
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = running.listening();
         let task = tokio::spawn(async move { running.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         // A second sync process must not unlink the live daemon's socket.
         let intruder = Server::new(&dir);
@@ -536,8 +554,9 @@ mod tests {
             .await;
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         let endpoint = endpoint_path(&dir);
         assert!(endpoint.exists());
@@ -583,8 +602,9 @@ mod tests {
             .await;
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         let endpoint = endpoint_path(&dir);
         let mode = std::fs::metadata(&endpoint).unwrap().permissions().mode();
