@@ -20,18 +20,7 @@ use void_core::db::Database;
 pub(super) const CONFIG_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Size and modification time of a file (`None` when it cannot be read).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct FileStamp(Option<(u64, Option<SystemTime>)>);
-
-impl FileStamp {
-    pub(super) fn of(path: &Path) -> Self {
-        Self(
-            std::fs::metadata(path)
-                .ok()
-                .map(|m| (m.len(), m.modified().ok())),
-        )
-    }
-}
+type FileStamp = Option<(u64, Option<SystemTime>)>;
 
 /// `ignore_conversations` patterns of every connection, by connection id.
 pub(super) fn ignore_rules(cfg: &VoidConfig) -> HashMap<String, Vec<String>> {
@@ -84,7 +73,7 @@ impl ConfigWatch {
     pub(super) fn new(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
-            seen: FileStamp::of(path),
+            seen: crate::context::file_stamp(path),
         }
     }
 
@@ -92,7 +81,7 @@ impl ConfigWatch {
     /// no longer parses is reported once and ignored: the daemon keeps the
     /// last good configuration.
     pub(super) fn poll(&mut self) -> Option<VoidConfig> {
-        let current = FileStamp::of(&self.path);
+        let current = crate::context::file_stamp(&self.path);
         if current == self.seen {
             return None;
         }

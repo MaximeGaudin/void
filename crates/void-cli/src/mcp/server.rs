@@ -125,8 +125,15 @@ struct RunToolParams {
     timeout_secs: Option<u64>,
 }
 
+/// The context for this tool call: re-read when `config.toml` changed (and
+/// in remote mode when the snapshot may be stale), so a long-running server
+/// applies the current `[mcp]` rules and connections.
+fn live() -> Result<std::sync::Arc<void_core::store::ResolvedContext>, CallToolResult> {
+    crate::context::current().map_err(tool_err)
+}
+
 fn require_local_store_for_writes() -> Option<CallToolResult> {
-    if crate::context::is_remote() {
+    if live().is_ok_and(|ctx| ctx.is_remote()) {
         Some(tool_err(
             "MCP write tools require local store mode; run `void mcp` on the machine that hosts the sync daemon",
         ))
@@ -187,7 +194,7 @@ fn child_store_arg(
 }
 
 fn open_db() -> Result<void_core::db::Database, CallToolResult> {
-    crate::context::open_db().map_err(tool_err)
+    live()?.open_database().map_err(tool_err)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -520,8 +527,12 @@ impl VoidMcpServer {
         &self,
         _params: Parameters<HealthToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let cfg = crate::context::void_config();
-        let store_path = crate::context::store_path();
+        let ctx = match live() {
+            Ok(ctx) => ctx,
+            Err(err) => return Ok(err),
+        };
+        let cfg = ctx.config();
+        let store_path = ctx.store_path();
         let statuses = health::check_connections(cfg, &store_path).await;
         Ok(tool_ok(statuses))
     }
@@ -562,12 +573,16 @@ impl VoidMcpServer {
         if p.args.is_empty() {
             return Ok(tool_err("args must include a void subcommand"));
         }
+        let ctx = match live() {
+            Ok(ctx) => ctx,
+            Err(err) => return Ok(err),
+        };
         let store = child_store_arg(
-            crate::context::is_remote(),
+            ctx.is_remote(),
             crate::context::store_override(),
-            crate::context::store_path(),
+            ctx.store_path(),
         );
-        let config = crate::context::client_config_path();
+        let config = ctx.client_config_path().to_path_buf();
         match exec::run_subcommand(&ExecParams {
             args: &p.args,
             store: store.as_deref(),
@@ -598,12 +613,16 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
+        let ctx = match live() {
+            Ok(ctx) => ctx,
+            Err(err) => return Ok(err),
+        };
+        let cfg = ctx.config();
         let db = match open_db() {
             Ok(db) => db,
             Err(err) => return Ok(err),
         };
-        let store_path = crate::context::store_path();
+        let store_path = ctx.store_path();
         let p = params.0;
         match writes::send(
             &db,
@@ -649,12 +668,16 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
+        let ctx = match live() {
+            Ok(ctx) => ctx,
+            Err(err) => return Ok(err),
+        };
+        let cfg = ctx.config();
         let db = match open_db() {
             Ok(db) => db,
             Err(err) => return Ok(err),
         };
-        let store_path = crate::context::store_path();
+        let store_path = ctx.store_path();
         let p = params.0;
         match writes::reply(
             &db,
@@ -697,7 +720,11 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
+        let ctx = match live() {
+            Ok(ctx) => ctx,
+            Err(err) => return Ok(err),
+        };
+        let cfg = ctx.config();
         let db = match open_db() {
             Ok(db) => db,
             Err(err) => return Ok(err),
@@ -734,12 +761,16 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
+        let ctx = match live() {
+            Ok(ctx) => ctx,
+            Err(err) => return Ok(err),
+        };
+        let cfg = ctx.config();
         let db = match open_db() {
             Ok(db) => db,
             Err(err) => return Ok(err),
         };
-        let store_path = crate::context::store_path();
+        let store_path = ctx.store_path();
         let p = params.0;
         match writes::forward(
             &db,
@@ -777,12 +808,16 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
+        let ctx = match live() {
+            Ok(ctx) => ctx,
+            Err(err) => return Ok(err),
+        };
+        let cfg = ctx.config();
         let db = match open_db() {
             Ok(db) => db,
             Err(err) => return Ok(err),
         };
-        let store_path = crate::context::store_path();
+        let store_path = ctx.store_path();
         let p = params.0;
         Ok(service_result(
             writes::archive(
@@ -812,7 +847,10 @@ impl VoidMcpServer {
         if p.targets.is_empty() {
             return Ok(tool_err("at least one target is required"));
         }
-        let config_path = crate::context::client_config_path();
+        let config_path = match live() {
+            Ok(ctx) => ctx.client_config_path().to_path_buf(),
+            Err(err) => return Ok(err),
+        };
         let mut cfg = match void_core::config::VoidConfig::load(&config_path) {
             Ok(c) => c,
             Err(e) => return Ok(tool_err(format!("Cannot load config: {e}"))),
