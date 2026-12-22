@@ -511,12 +511,12 @@ impl WhatsAppConnector {
         self.ensure_connected()
             .await
             .map_err(|e| crate::error::WhatsAppError::Connection(e.to_string()))?;
-        let guard = self.client.lock().await;
-        let client = guard.as_ref().ok_or_else(|| {
+        // Clone the client out of the mutex: the transfer can take minutes.
+        let client = self.client.lock().await.clone().ok_or_else(|| {
             crate::error::WhatsAppError::Connection("WhatsApp not connected".into())
         })?;
         download_media_with_client(
-            client,
+            &client,
             direct_path,
             media_key_b64,
             file_sha256_b64,

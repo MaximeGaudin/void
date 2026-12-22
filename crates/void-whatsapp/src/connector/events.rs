@@ -123,25 +123,16 @@ impl EventSink {
                 let own_identity = self.own_identity.lock().expect("mutex").clone();
                 match handle_message(db, &self.config_id, msg, info, &own_identity) {
                     Ok(Some(stored)) => {
-                        let sender = if info.source.is_from_me {
-                            "me".to_string()
-                        } else {
-                            info.push_name.clone()
-                        };
-                        if !stored.body_preview.is_empty() {
-                            let time = chrono::DateTime::from_timestamp(stored.timestamp, 0)
-                                .map(|utc| utc.with_timezone(&chrono::Local))
-                                .map(|local| local.format("%Y-%m-%d %H:%M:%S %Z").to_string())
-                                .unwrap_or_default();
-                            eprintln!(
-                                "[whatsapp:{}] {} {} — {}: {}",
-                                self.config_id,
-                                time,
-                                stored.conv_name,
-                                sender,
-                                stored.body_preview
-                            );
-                        }
+                        // Message text stays out of the daemon log (a plain
+                        // file in the store) unless debug logging is on.
+                        debug!(
+                            connection_id = %self.config_id,
+                            timestamp = stored.timestamp,
+                            conversation = %stored.conv_name,
+                            from_me = info.source.is_from_me,
+                            preview = %stored.body_preview,
+                            "stored WhatsApp message"
+                        );
                     }
                     Ok(None) => {}
                     Err(e) => warn!("Failed to store WA message: {e}"),
