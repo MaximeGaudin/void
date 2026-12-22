@@ -112,28 +112,54 @@ fn save_seen(
     Ok(())
 }
 
+/// The message id for a review request listed now, or `None` when it needs
+/// no new message.
+///
+/// A request still listed since the last search is the same request. One
+/// that appears again after it left the list (the review was given, then
+/// asked for again) is a new request: it gets its own message, keyed by the
+/// time it was seen, instead of being dropped because the first one exists.
+fn review_request_message_id(
+    db: &Database,
+    connection_id: &str,
+    request_id: &str,
+    previous: Option<&HashSet<String>>,
+) -> anyhow::Result<Option<String>> {
+    if previous.is_some_and(|p| p.contains(request_id)) {
+        return Ok(None);
+    }
+    if !db.message_exists(connection_id, request_id)? {
+        return Ok(Some(request_id.to_string()));
+    }
+    // Before the seen list existed (upgrade), a stored request is the same one.
+    if previous.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(format!("{request_id}@{}", Utc::now().timestamp())))
+}
+
 async fn sync_review_requests(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
 ) -> anyhow::Result<()> {
     let prs = client.review_requested_prs().await?;
-    let previously_seen = load_seen(db, connection_id, REVIEW_SEEN_KEY)?.unwrap_or_default();
+    let previous = load_seen(db, connection_id, REVIEW_SEEN_KEY)?;
     let mut seen = HashSet::new();
     for pr in prs {
         let repo_full_name = repo_full_name_from_url(&pr.repository_url)
             .unwrap_or_else(|| "unknown/unknown".to_string());
 
-        let external_id = format!(
+        let request_id = format!(
             "github_{connection_id}_review_{repo_full_name}_{}",
             pr.number
         );
-        seen.insert(external_id.clone());
-        if previously_seen.contains(&external_id)
-            || db.message_exists(connection_id, &external_id)?
-        {
+        seen.insert(request_id.clone());
+        let Some(external_id) =
+            review_request_message_id(db, connection_id, &request_id, previous.as_ref())?
+        else {
             continue;
-        }
+        };
         let (conv_id, conv_external_id) =
             upsert_repo_conversation(db, connection_id, &repo_full_name)?;
 
@@ -147,7 +173,11 @@ async fn sync_review_requests(
         let timestamp = Utc::now().timestamp();
 
         let msg = Message {
-            id: format!("{connection_id}-review-{}", pr.id),
+            id: if external_id == request_id {
+                format!("{connection_id}-review-{}", pr.id)
+            } else {
+                format!("{connection_id}-review-{}-{timestamp}", pr.id)
+            },
             conversation_id: conv_id,
             connection_id: connection_id.to_string(),
             connector: "github".to_string(),
@@ -208,8 +238,16 @@ async fn sync_notifications(
             continue;
         }
 
-        let external_id = format!("github_{connection_id}_notification_{}", notification.id);
-        if db.message_exists(connection_id, &external_id)? {
+        // `id` names the thread: a new mention or comment in the same issue
+        // or PR comes back with the same id and a newer `updated_at`. Each
+        // update is its own message (it used to be dropped as a duplicate).
+        let external_id = format!(
+            "github_{connection_id}_notification_{}_{}",
+            notification.id, notification.updated_at
+        );
+        if db.message_exists(connection_id, &external_id)?
+            || stored_before_upgrade(db, connection_id, &notification)?
+        {
             continue;
         }
 
@@ -244,7 +282,11 @@ async fn sync_notifications(
             .unwrap_or_else(|| "github".to_string());
 
         let msg = Message {
-            id: format!("{connection_id}-notification-{}", notification.id),
+            id: format!(
+                "{connection_id}-notification-{}-{}",
+                notification.id,
+                parse_github_timestamp(&notification.updated_at)
+            ),
             conversation_id: conv_id,
             connection_id: connection_id.to_string(),
             connector: "github".to_string(),
@@ -283,6 +325,19 @@ async fn sync_notifications(
     }
 
     Ok(())
+}
+
+/// Rows written before thread updates were keyed by `updated_at` used the
+/// thread id alone; the same update must not be stored twice.
+fn stored_before_upgrade(
+    db: &Database,
+    connection_id: &str,
+    notification: &GhNotification,
+) -> anyhow::Result<bool> {
+    let legacy = format!("github_{connection_id}_notification_{}", notification.id);
+    Ok(db
+        .find_message_by_external_id(connection_id, &legacy)?
+        .is_some_and(|m| m.timestamp == parse_github_timestamp(&notification.updated_at)))
 }
 
 fn should_include_notification(notification: &GhNotification) -> bool {
@@ -403,6 +458,68 @@ mod review_tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// POLL-08: a review requested again after it left the list is a new
+    /// message; one still listed is not.
+    #[tokio::test]
+    async fn a_second_review_request_on_the_same_pr_is_a_new_message() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let listed = review_server("2024-01-01T00:00:00Z").await;
+        let empty = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})),
+            )
+            .mount(&empty)
+            .await;
+        let listed = GitHubClient::with_base_url(listed.uri(), "t");
+        let empty = GitHubClient::with_base_url(empty.uri(), "t");
+        let count = |db: &Database| {
+            db.list_messages("gh-o/r", 100, None, None)
+                .unwrap()
+                .iter()
+                .filter(|m| m.external_id.starts_with("github_gh_review_o/r_42"))
+                .count()
+        };
+
+        sync_review_requests(&listed, &db, "gh").await.unwrap();
+        sync_review_requests(&listed, &db, "gh").await.unwrap();
+        assert_eq!(count(&db), 1, "still listed: same request");
+        sync_review_requests(&empty, &db, "gh").await.unwrap();
+        sync_review_requests(&listed, &db, "gh").await.unwrap();
+        assert_eq!(count(&db), 2, "requested again: a new message");
+    }
+
+    /// POLL-08: the same notification thread with a newer `updated_at` (a
+    /// second mention in the same issue) is a second message.
+    #[tokio::test]
+    async fn each_update_of_a_notification_thread_is_a_message() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        for updated in ["2026-01-01T10:00:00Z", "2026-01-02T10:00:00Z"] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/notifications"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                        "id": "123", "reason": "mention", "updated_at": updated,
+                        "subject": {"title": "Bug", "type": "Issue", "url": null},
+                        "repository": {"full_name": "o/r"}
+                    }])),
+                )
+                .mount(&server)
+                .await;
+            let client = GitHubClient::with_base_url(server.uri(), "t");
+            sync_notifications(&client, &db, "gh").await.unwrap();
+        }
+        let ids: Vec<String> = db
+            .list_messages("gh-o/r", 100, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.external_id)
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
     }
 
     /// CORE-04: the first sync stores pending review requests without firing
