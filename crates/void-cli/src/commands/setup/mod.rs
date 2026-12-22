@@ -98,9 +98,10 @@ pub async fn run() -> anyhow::Result<()> {
                 }
             }
             2 => {
-                remove_connection(&mut cfg)?;
-                cfg.save(&config_path)?;
-                eprintln!("\nConnection removed. Configuration saved.");
+                if remove_connection(&mut cfg, &store_path)? {
+                    cfg.save(&config_path)?;
+                    eprintln!("\nConnection removed. Configuration saved.");
+                }
             }
             3 => {
                 if rename_connection(&mut cfg, &store_path)? {

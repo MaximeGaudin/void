@@ -7,7 +7,7 @@ use void_core::config::{
 use crate::connectors::{self, SetupCtx};
 
 use super::auth::authenticate_connection;
-use super::prompt::{prompt, select, separator};
+use super::prompt::{confirm_default_yes, confirm_typed, prompt, select, separator};
 
 pub(crate) async fn add_connection(cfg: &mut VoidConfig, store_path: &Path) -> anyhow::Result<()> {
     let plugins = connectors::all();
@@ -25,10 +25,11 @@ pub(crate) async fn add_connection(cfg: &mut VoidConfig, store_path: &Path) -> a
     Ok(())
 }
 
-pub(crate) fn remove_connection(cfg: &mut VoidConfig) -> anyhow::Result<()> {
+/// Returns whether a connection was removed (the caller then saves).
+pub(crate) fn remove_connection(cfg: &mut VoidConfig, store_path: &Path) -> anyhow::Result<bool> {
     if cfg.connections.is_empty() {
         eprintln!("No connections to remove.");
-        return Ok(());
+        return Ok(false);
     }
 
     let options: Vec<String> = cfg
@@ -39,8 +40,26 @@ pub(crate) fn remove_connection(cfg: &mut VoidConfig) -> anyhow::Result<()> {
     let options_refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
 
     let choice = select("Which connection would you like to remove?", &options_refs)?;
-    cfg.connections.remove(choice);
-    Ok(())
+    let id = cfg.connections[choice].id.clone();
+    if !confirm_typed(&format!("Remove connection '{id}'?"), &id)? {
+        eprintln!("  Nothing removed.");
+        return Ok(false);
+    }
+    let delete_data = confirm_default_yes(
+        "Also delete its stored credentials/session files and synced messages?",
+    )?;
+    if let Err(e) = super::connection_ops::remove_connection_in(cfg, store_path, choice, delete_data)
+    {
+        eprintln!("  ✗ {e}");
+        return Ok(false);
+    }
+    if delete_data {
+        eprintln!("  To revoke access completely, also remove void from the account's");
+        eprintln!("  authorised apps (Google/Slack/...) or unlink the device on your phone.");
+    } else {
+        eprintln!("  Credentials and synced messages were kept in {}.", store_path.display());
+    }
+    Ok(true)
 }
 
 pub(crate) fn rename_connection(

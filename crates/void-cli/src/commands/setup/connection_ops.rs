@@ -183,6 +183,53 @@ pub(crate) fn rename_connection_in(
     Ok(())
 }
 
+/// Remove connection `index` from the config. With `delete_data`, also
+/// delete its session/token files (with SQLite side files) and all its rows
+/// in the message database, so a removed account leaves no live credential
+/// or mailbox copy behind and a later connection with the same id starts
+/// clean. Refused while the sync daemon runs, since it holds both open.
+/// The caller saves the config.
+pub(crate) fn remove_connection_in(
+    cfg: &mut VoidConfig,
+    store_path: &Path,
+    index: usize,
+    delete_data: bool,
+) -> anyhow::Result<()> {
+    let conn = cfg
+        .connections
+        .get(index)
+        .ok_or_else(|| anyhow::anyhow!("no connection at index {index}"))?;
+    if delete_data {
+        if void_core::sync::is_daemon_running(store_path) {
+            anyhow::bail!(
+                "the sync daemon is running; stop it with `void sync --stop` before deleting a connection's data"
+            );
+        }
+        if let Some(plugin) = connectors::by_id(conn.connector_type.as_str()) {
+            for file in (plugin.session_files)(store_path, &conn.id) {
+                for path in SQLITE_SIDECARS
+                    .iter()
+                    .map(|sfx| with_suffix(&file, sfx))
+                    .chain(std::iter::once(file.clone()))
+                {
+                    if path.exists() {
+                        std::fs::remove_file(&path)?;
+                        eprintln!("  Deleted {}", path.display());
+                    }
+                }
+            }
+        }
+        let db_path = store_path.join("void.db");
+        if db_path.exists() {
+            let db = void_core::db::Database::open(&db_path)?;
+            let rows = db.clear_connection_data(&conn.id)?;
+            eprintln!("  Deleted {rows} synced row(s) from the database.");
+        }
+    }
+    cfg.connections.remove(index);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +364,53 @@ mod tests {
         let mut cfg = cfg_with(vec![conn("a", void_gmail::CONNECTOR_ID)]);
         assert!(rename_connection_in(&mut cfg, dir.path(), 0, "../evil").is_err());
         assert_eq!(cfg.connections[0].id, "a");
+    }
+
+    #[test]
+    fn remove_with_data_deletes_token_and_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path();
+        std::fs::write(store.join("work-token.json"), b"refresh").unwrap();
+        std::fs::write(store.join("other-token.json"), b"keep").unwrap();
+        let db = void_core::db::Database::open(&store.join("void.db")).unwrap();
+        db.set_sync_state("work", "history_id", "1").unwrap();
+        db.set_sync_state("other", "history_id", "2").unwrap();
+        use void_core::test_fixtures::{make_conversation, make_message};
+        db.upsert_conversation(&make_conversation("work-c1", "work", "c1"))
+            .unwrap();
+        db.upsert_message(&make_message("work-m1", "work-c1", "work", "hi", 1))
+            .unwrap();
+        drop(db);
+        let mut cfg = cfg_with(vec![
+            conn("work", void_gmail::CONNECTOR_ID),
+            conn("other", void_gmail::CONNECTOR_ID),
+        ]);
+
+        remove_connection_in(&mut cfg, store, 0, true).unwrap();
+
+        assert_eq!(cfg.connections.len(), 1);
+        assert_eq!(cfg.connections[0].id, "other");
+        assert!(!store.join("work-token.json").exists());
+        assert!(store.join("other-token.json").exists());
+        let db = void_core::db::Database::open(&store.join("void.db")).unwrap();
+        assert_eq!(db.get_sync_state("work", "history_id").unwrap(), None);
+        assert!(db.get_message("work-m1").unwrap().is_none());
+        assert_eq!(
+            db.get_sync_state("other", "history_id").unwrap().as_deref(),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn remove_without_data_keeps_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("work-token.json"), b"refresh").unwrap();
+        let mut cfg = cfg_with(vec![conn("work", void_gmail::CONNECTOR_ID)]);
+
+        remove_connection_in(&mut cfg, dir.path(), 0, false).unwrap();
+
+        assert!(cfg.connections.is_empty());
+        assert!(dir.path().join("work-token.json").exists());
     }
 
     #[test]

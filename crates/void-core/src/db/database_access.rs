@@ -455,6 +455,23 @@ impl Database {
         })
     }
 
+    /// Delete all data of one connection (messages, conversations, events,
+    /// snoozes, sync_state), in one transaction. Used when a connection is
+    /// removed from the config. Returns the number of deleted rows.
+    pub fn clear_connection_data(&self, connection_id: &str) -> Result<usize, DbError> {
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let mut deleted = 0;
+        for table in ["messages", "snoozes", "conversations", "events", "sync_state"] {
+            deleted += tx.execute(
+                &format!("DELETE FROM {table} WHERE connection_id = ?1"),
+                rusqlite::params![connection_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     pub fn list_events(
         &self,
         from: Option<i64>,
