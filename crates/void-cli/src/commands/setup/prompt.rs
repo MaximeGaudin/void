@@ -59,13 +59,17 @@ pub(crate) fn prompt(label: &str) -> anyhow::Result<String> {
 pub(crate) fn prompt_secret(label: &str) -> anyhow::Result<String> {
     eprint!("{label}");
     io::stderr().flush().ok();
-    let line = {
-        let _echo_off = EchoOff::new();
+    let scripted = SCRIPT.with(|s| s.borrow().is_some());
+    let line = if scripted {
         read_line()
+    } else {
+        let _echo_off = EchoOff::new();
+        let line = read_line();
+        if std::io::IsTerminal::is_terminal(&io::stdin()) {
+            eprintln!();
+        }
+        line
     };
-    if std::io::IsTerminal::is_terminal(&io::stdin()) {
-        eprintln!();
-    }
     Ok(line?.trim().to_string())
 }
 

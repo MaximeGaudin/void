@@ -20,6 +20,9 @@ pub(crate) mod whatsapp;
 pub(crate) mod withings;
 mod wizard;
 
+#[cfg(test)]
+mod tests;
+
 use void_core::config::VoidConfig;
 
 use crate::connectors;
