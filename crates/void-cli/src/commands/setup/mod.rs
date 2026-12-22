@@ -5,6 +5,7 @@ pub(crate) mod calendar;
 pub(crate) mod circleback;
 mod config_ui;
 pub(crate) mod connection_menu;
+mod connection_ops;
 pub(crate) mod github;
 pub(crate) mod gmail;
 pub(crate) mod googlenews;
@@ -105,9 +106,10 @@ pub async fn run() -> anyhow::Result<()> {
                 eprintln!("\nConnection removed. Configuration saved.");
             }
             3 => {
-                rename_connection(&mut cfg, &store_path)?;
-                cfg.save(&config_path)?;
-                eprintln!("\nConnection renamed. Configuration saved.");
+                if rename_connection(&mut cfg, &store_path)? {
+                    cfg.save(&config_path)?;
+                    eprintln!("\nConnection renamed. Configuration saved.");
+                }
             }
             4 => {
                 reauthenticate_connection(&mut cfg, &config_path, &store_path).await?;

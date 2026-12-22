@@ -46,10 +46,10 @@ pub(crate) fn remove_connection(cfg: &mut VoidConfig) -> anyhow::Result<()> {
 pub(crate) fn rename_connection(
     cfg: &mut VoidConfig,
     store_path: &std::path::Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if cfg.connections.is_empty() {
         eprintln!("No connections to rename.");
-        return Ok(());
+        return Ok(false);
     }
 
     let options: Vec<String> = cfg
@@ -62,51 +62,15 @@ pub(crate) fn rename_connection(
     let choice = select("Which connection would you like to rename?", &options_refs);
     let new_name = prompt("New connection name: ");
     if new_name.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
-    let old_name = cfg.connections[choice].id.clone();
-    let connector_type = cfg.connections[choice].connector_type;
-
-    // Rename token files (Gmail / Calendar)
-    let old_token = store_path.join(format!("{old_name}-token.json"));
-    let new_token = store_path.join(format!("{new_name}-token.json"));
-    if old_token.exists() {
-        std::fs::rename(&old_token, &new_token)?;
-        eprintln!(
-            "  Renamed token: {} → {}",
-            old_token.display(),
-            new_token.display()
-        );
+    if let Err(e) = super::connection_ops::rename_connection_in(cfg, store_path, choice, &new_name)
+    {
+        eprintln!("  ✗ Rename failed: {e}");
+        return Ok(false);
     }
-
-    if let Some(plugin) = connectors::by_id(connector_type.as_str()) {
-        for old_path in (plugin.session_files)(store_path, &old_name) {
-            if let Some(file_name) = old_path.file_name() {
-                let new_path = old_path
-                    .with_file_name(file_name.to_string_lossy().replace(&old_name, &new_name));
-                if old_path.exists() {
-                    std::fs::rename(&old_path, &new_path)?;
-                    eprintln!(
-                        "  Renamed session: {} → {}",
-                        old_path.display(),
-                        new_path.display()
-                    );
-                }
-            }
-        }
-    }
-
-    // Update DB references (sync_state, conversations, messages)
-    let db_path = cfg.db_path();
-    if db_path.exists() {
-        let db = void_core::db::Database::open(&db_path)?;
-        db.rename_connection(&old_name, &new_name)?;
-        eprintln!("  Updated database references.");
-    }
-
-    cfg.connections[choice].id = new_name;
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn reauthenticate_connection(
