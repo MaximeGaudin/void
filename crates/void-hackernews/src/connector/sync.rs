@@ -31,7 +31,6 @@ pub(super) async fn run_sync(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let connection_id = feed.connection_id;
-    ensure_feed_conversation(db, connection_id)?;
     let spec = PollSpec::new(
         format!("hackernews:{connection_id}"),
         Duration::from_secs(poll_interval_secs),
@@ -129,6 +128,10 @@ pub(super) async fn poll_stories(
         }
 
         let msg = build_message(&item, connection_id, &conv_id);
+        // Re-asserted before every insert: the daily retention prune deletes
+        // a conversation left empty, and the insert would then hit the
+        // foreign key until the daemon restarts.
+        ensure_feed_conversation(db, connection_id)?;
         db.upsert_message(&msg)?;
         if let Some(ref mut p) = progress {
             p.inc(1);
@@ -275,6 +278,33 @@ mod loop_tests {
         result.unwrap();
         assert!(db.message_exists("hn", "hackernews_hn_1").unwrap());
         assert!(health.status().last_success.is_some());
+    }
+
+    /// POLL-01: the retention prune deletes the empty feed conversation; the
+    /// next story must still be stored (it used to hit the foreign key).
+    #[tokio::test]
+    async fn a_story_after_the_retention_prune_is_still_stored() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let cancel = CancellationToken::new();
+
+        let server = hn_server(&[(1, "First")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        db.prune_messages_before(i64::MAX).unwrap();
+
+        let server = hn_server(&[(2, "Second")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("hn", "hackernews_hn_2").unwrap());
     }
 }
 

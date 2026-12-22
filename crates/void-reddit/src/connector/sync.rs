@@ -35,9 +35,6 @@ pub(super) async fn run_sync(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let connection_id = subs.connection_id;
-    for subreddit in subs.subreddits {
-        ensure_subreddit_conversation(db, connection_id, subreddit)?;
-    }
     let spec = PollSpec::new(
         format!("reddit:{connection_id}"),
         Duration::from_secs(poll_interval_secs),
@@ -140,6 +137,9 @@ pub(super) async fn poll_subreddits(
                 }
 
                 let msg = build_message(&post, connection_id, &conv_id, &sub);
+                // Re-asserted before every insert: the daily retention prune
+                // deletes a conversation left empty.
+                ensure_subreddit_conversation(db, connection_id, &sub)?;
                 db.upsert_message(&msg)?;
 
                 let when_str = chrono::DateTime::from_timestamp(msg.timestamp, 0)
@@ -430,6 +430,76 @@ pub(crate) fn build_message(
         metadata: Some(metadata),
         context_id: None,
         context: None,
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) fn post_json(id: &str, title: &str, created: i64) -> serde_json::Value {
+        serde_json::json!({"kind": "t3", "data": {
+            "id": id, "title": title, "author": "alice", "score": 50,
+            "permalink": format!("/r/rust/comments/{id}/x/"), "num_comments": 0,
+            "created_utc": created as f64, "subreddit": "rust"
+        }})
+    }
+
+    pub(super) async fn reddit_server(posts: Vec<serde_json::Value>) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok", "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/r/rust/hot"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "children": posts }
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    pub(super) fn client(server: &MockServer) -> RedditClient {
+        RedditClient::with_bases("id", "secret", None, &server.uri(), &server.uri())
+    }
+
+    pub(super) fn subs(subreddits: &[String]) -> Subscriptions<'_> {
+        Subscriptions {
+            connection_id: "rd",
+            subreddits,
+            keywords: &[],
+            min_score: 0,
+            comment_sync_enabled: false,
+        }
+    }
+
+    /// POLL-01: the retention prune deletes the empty subreddit conversation;
+    /// the next post must still be stored.
+    #[tokio::test]
+    async fn a_post_after_the_retention_prune_is_still_stored() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let subreddits = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+        let now = chrono::Utc::now().timestamp();
+
+        let server = reddit_server(vec![post_json("p1", "First", now)]).await;
+        poll_subreddits(&client(&server), &db, &subs(&subreddits), &cancel, false)
+            .await
+            .unwrap();
+        db.prune_messages_before(i64::MAX).unwrap();
+
+        let server = reddit_server(vec![post_json("p2", "Second", now)]).await;
+        poll_subreddits(&client(&server), &db, &subs(&subreddits), &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("rd", "reddit_rd_p2").unwrap());
     }
 }
 

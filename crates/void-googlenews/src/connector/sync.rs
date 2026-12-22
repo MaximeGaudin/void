@@ -30,7 +30,6 @@ pub(super) async fn run_sync(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let connection_id = searches.connection_id;
-    ensure_feed_conversation(db, connection_id)?;
     let spec = PollSpec::new(
         format!("googlenews:{connection_id}"),
         Duration::from_secs(poll_interval_secs),
@@ -132,6 +131,9 @@ pub(super) async fn poll_keywords(
             }
 
             let msg = build_message(&item, connection_id, &conv_id, &gid, keyword);
+            // Re-asserted before every insert: the daily retention prune
+            // deletes a conversation left empty.
+            ensure_feed_conversation(db, connection_id)?;
             db.upsert_message(&msg)?;
 
             let when_str = chrono::DateTime::from_timestamp(msg.timestamp, 0)
@@ -236,6 +238,75 @@ fn parse_pub_date(raw: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc2822(raw)
         .ok()
         .map(|dt| dt.timestamp())
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use crate::api::GoogleNewsClient;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) fn rss(items: &[(&str, &str)]) -> String {
+        let items: String = items
+            .iter()
+            .map(|(guid, title)| {
+                format!(
+                    "<item><title>{title}</title><link>https://news.example/{guid}</link>\
+                     <guid isPermaLink=\"false\">{guid}</guid>\
+                     <pubDate>{}</pubDate><source url=\"https://src\">Src</source></item>",
+                    chrono::Utc::now().to_rfc2822()
+                )
+            })
+            .collect();
+        format!("<rss version=\"2.0\"><channel><title>x</title>{items}</channel></rss>")
+    }
+
+    pub(super) async fn gn_server(items: &[(&str, &str)]) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rss/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(rss(items), "application/xml"))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    pub(super) fn client(server: &MockServer) -> GoogleNewsClient {
+        GoogleNewsClient::with_base_url(format!("{}/rss/search", server.uri()))
+    }
+
+    pub(super) fn searches(keywords: &[String]) -> Searches<'_> {
+        Searches {
+            connection_id: "gn",
+            keywords,
+            when: "",
+            language: "en",
+            country: "US",
+        }
+    }
+
+    /// POLL-01: the retention prune deletes the empty feed conversation; the
+    /// next article must still be stored.
+    #[tokio::test]
+    async fn an_article_after_the_retention_prune_is_still_stored() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let keywords = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+
+        let server = gn_server(&[("AAA", "First")]).await;
+        poll_keywords(&client(&server), &db, &searches(&keywords), &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("gn", "googlenews_gn_AAA").unwrap());
+        db.prune_messages_before(i64::MAX).unwrap();
+
+        let server = gn_server(&[("BBB", "Second")]).await;
+        poll_keywords(&client(&server), &db, &searches(&keywords), &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("gn", "googlenews_gn_BBB").unwrap());
+    }
 }
 
 #[cfg(test)]

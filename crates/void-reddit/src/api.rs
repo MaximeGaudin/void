@@ -171,7 +171,7 @@ impl RedditClient {
         )
     }
 
-    fn with_bases(
+    pub(crate) fn with_bases(
         client_id: &str,
         client_secret: &str,
         refresh_token: Option<String>,

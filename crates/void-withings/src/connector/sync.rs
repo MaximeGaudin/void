@@ -36,9 +36,6 @@ pub(super) async fn run_sync(
     health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    for stream in streams {
-        ensure_conversation(db, connection_id, *stream)?;
-    }
     info!(connection_id, backfill_days, "starting Withings sync");
     let spec = PollSpec::new(
         format!("withings:{connection_id}"),
@@ -89,6 +86,10 @@ pub(super) async fn sync_once(
         if cancel.is_cancelled() {
             break;
         }
+        // Re-asserted on every poll: the daily retention prune deletes a
+        // stream's conversation once its last row aged out (someone weighing
+        // in every three weeks), and inserts would then hit the foreign key.
+        ensure_conversation(db, connection_id, *stream)?;
         let result = match stream {
             Stream::Measures => {
                 sync_measures(
@@ -862,6 +863,77 @@ fn format_duration(secs: i64) -> String {
         (0, m) => format!("{m}m"),
         (h, 0) => format!("{h}h"),
         (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use crate::auth::TokenCache;
+    use std::path::{Path, PathBuf};
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) fn token_file(dir: &Path) -> PathBuf {
+        let path = dir.join("w-withings-token.json");
+        TokenCache {
+            access_token: "acc".into(),
+            refresh_token: "ref".into(),
+            expires_at: chrono::Utc::now().timestamp() + 3_600,
+            userid: Some("1".into()),
+            scope: None,
+        }
+        .save(&path)
+        .unwrap();
+        path
+    }
+
+    pub(super) fn client(server: &MockServer, token: &Path) -> WithingsClient {
+        WithingsClient::with_api_base("cid", "secret", token, &server.uri())
+    }
+
+    pub(super) fn measures_body(grpid: i64, updatetime: i64) -> String {
+        format!(
+            r#"{{"status":0,"body":{{"updatetime":{updatetime},"measuregrps":[
+            {{"grpid":{grpid},"attrib":0,"date":{},"measures":[{{"value":705,"type":1,"unit":-1}}]}}]}}}}"#,
+            chrono::Utc::now().timestamp()
+        )
+    }
+
+    /// POLL-01: the retention prune deletes the "Body measurements"
+    /// conversation after the last weigh-in aged out; the next weigh-in must
+    /// still be stored.
+    #[tokio::test]
+    async fn a_measure_after_the_retention_prune_is_still_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/measure"))
+            .and(body_string_contains("startdate"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(1, 100)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/measure"))
+            .and(body_string_contains("lastupdate=100"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(2, 200)))
+            .mount(&server)
+            .await;
+
+        let c = client(&server, &token);
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("w", "withings_w_meas_1").unwrap());
+        db.prune_messages_before(i64::MAX).unwrap();
+
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("w", "withings_w_meas_2").unwrap());
     }
 }
 
