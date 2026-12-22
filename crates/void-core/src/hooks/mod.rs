@@ -1,6 +1,7 @@
 mod cron;
 mod execute;
 mod hook_fs;
+mod log_queries;
 mod model;
 mod placeholders;
 mod runner;

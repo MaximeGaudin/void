@@ -267,25 +267,17 @@ pub(crate) fn cmd_log(
     detail_id: Option<i64>,
 ) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
-    let mut logs = db.list_hook_logs(limit)?;
-
-    if let Some(filter) = hook_filter {
-        let filter_lower = filter.to_lowercase();
-        logs.retain(|l| l.hook_name.to_lowercase().contains(&filter_lower));
-    }
 
     if let Some(id) = detail_id {
-        let entry = logs.iter().find(|l| l.id == id);
-        return match entry {
-            Some(log) => print_log_detail(log),
-            None => {
-                anyhow::bail!(
-                    "Log entry #{id} not found. Run `void hook log` to list available entries."
-                );
-            }
+        return match db.get_hook_log(id)? {
+            Some(log) => print_log_detail(&log),
+            None => anyhow::bail!(
+                "Log entry #{id} not found. Run `void hook log` to list available entries."
+            ),
         };
     }
 
+    let logs = db.list_hook_logs_for(limit, hook_filter)?;
     let output = serde_json::json!({ "data": logs });
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
