@@ -106,39 +106,17 @@ pub(super) fn list(
     connector_filter: Option<&str>,
     limit: i64,
 ) -> Result<Vec<CalendarEvent>, DbError> {
-    let mut sql = String::from(
-        "SELECT id, connection_id, connector, external_id, title, description, location, start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata FROM events WHERE 1=1",
+    let mut f = super::filter::Filter::new();
+    f.bind_opt(" AND end_at >= ?", from)
+        .bind_opt(" AND start_at <= ?", to)
+        .connection(conn, "connection_id", connection_filter)?
+        .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
+    let (tail, params) = f.page("start_at ASC", &limit, &0);
+    let sql = format!(
+        "SELECT id, connection_id, connector, external_id, title, description, location, start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata FROM events WHERE 1=1{}{tail}",
+        f.sql()
     );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if let Some(f) = from {
-        sql.push_str(&format!(" AND end_at >= ?{}", param_values.len() + 1));
-        param_values.push(Box::new(f));
-    }
-    if let Some(t) = to {
-        sql.push_str(&format!(" AND start_at <= ?{}", param_values.len() + 1));
-        param_values.push(Box::new(t));
-    }
-    if let Some(acct) = connection_filter {
-        let (clause, value) =
-            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
-        sql.push_str(&clause);
-        param_values.push(Box::new(value));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-
-    sql.push_str(&format!(
-        " ORDER BY start_at ASC LIMIT ?{}",
-        param_values.len() + 1
-    ));
-    param_values.push(Box::new(limit));
-
     let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), row::row_to_event)?;
+    let rows = stmt.query_map(params.as_slice(), row::row_to_event)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }

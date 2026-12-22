@@ -1,11 +1,32 @@
 use super::super::row::MESSAGE_COLUMNS;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::super::filter::Filter;
 use super::super::row;
 use super::{DEDUP_CONTEXT_CLAUSE, DEDUP_CONTEXT_CLAUSE_UNARCHIVED};
 use crate::db::search::like_escape;
 use crate::error::DbError;
 use crate::models::Message;
+
+fn conversation_filter(
+    conn: &Connection,
+    conversation_id: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    dedup_context: bool,
+) -> Result<Filter, DbError> {
+    let mut f = Filter::new();
+    f.bind(
+        " AND conversation_id = ?",
+        resolve_conversation_id(conn, conversation_id)?,
+    );
+    if dedup_context {
+        f.raw(DEDUP_CONTEXT_CLAUSE);
+    }
+    f.bind_opt(" AND timestamp >= ?", since)
+        .bind_opt(" AND timestamp <= ?", until);
+    Ok(f)
+}
 
 pub fn list_for_conversation(
     conn: &Connection,
@@ -16,37 +37,14 @@ pub fn list_for_conversation(
     until: Option<i64>,
     dedup_context: bool,
 ) -> Result<Vec<Message>, DbError> {
-    let conversation_id = resolve_conversation_id(conn, conversation_id)?;
-    let mut sql = format!(
-        "SELECT {MESSAGE_COLUMNS}
-         FROM messages WHERE conversation_id = ?1",
+    let f = conversation_filter(conn, conversation_id, since, until, dedup_context)?;
+    let (tail, params) = f.page("timestamp ASC", &limit, &offset);
+    let sql = format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE 1=1{}{tail}",
+        f.sql()
     );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(conversation_id)];
-
-    if dedup_context {
-        sql.push_str(DEDUP_CONTEXT_CLAUSE);
-    }
-    if let Some(s) = since {
-        sql.push_str(&format!(" AND timestamp >= ?{}", param_values.len() + 1));
-        param_values.push(Box::new(s));
-    }
-    if let Some(u) = until {
-        sql.push_str(&format!(" AND timestamp <= ?{}", param_values.len() + 1));
-        param_values.push(Box::new(u));
-    }
-
-    sql.push_str(&format!(
-        " ORDER BY timestamp ASC LIMIT ?{} OFFSET ?{}",
-        param_values.len() + 1,
-        param_values.len() + 2
-    ));
-    param_values.push(Box::new(limit));
-    param_values.push(Box::new(offset));
-
     let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), row::row_to_message)?;
+    let rows = stmt.query_map(params.as_slice(), row::row_to_message)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
@@ -57,27 +55,9 @@ pub fn count_for_conversation(
     until: Option<i64>,
     dedup_context: bool,
 ) -> Result<i64, DbError> {
-    let conversation_id = resolve_conversation_id(conn, conversation_id)?;
-    let mut sql = String::from("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1");
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(conversation_id)];
-
-    if dedup_context {
-        sql.push_str(DEDUP_CONTEXT_CLAUSE);
-    }
-    if let Some(s) = since {
-        sql.push_str(&format!(" AND timestamp >= ?{}", param_values.len() + 1));
-        param_values.push(Box::new(s));
-    }
-    if let Some(u) = until {
-        sql.push_str(&format!(" AND timestamp <= ?{}", param_values.len() + 1));
-        param_values.push(Box::new(u));
-    }
-
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let count = stmt.query_row(params_ref.as_slice(), |row| row.get(0))?;
-    Ok(count)
+    let f = conversation_filter(conn, conversation_id, since, until, dedup_context)?;
+    let sql = format!("SELECT COUNT(*) FROM messages WHERE 1=1{}", f.sql());
+    Ok(conn.query_row(&sql, f.params().as_slice(), |row| row.get(0))?)
 }
 
 /// Look a message up by its exact id (primary-key lookup).
@@ -159,6 +139,33 @@ pub fn latest_timestamp(
     .map_err(Into::into)
 }
 
+fn recent_filter(
+    conn: &Connection,
+    connection_filter: Option<&str>,
+    connector_filter: Option<&str>,
+    include_archived: bool,
+    include_muted: bool,
+    dedup_context: bool,
+) -> Result<Filter, DbError> {
+    let mut f = Filter::new();
+    if !include_archived {
+        f.raw(" AND is_archived = 0");
+    }
+    if !include_muted {
+        f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = messages.conversation_id AND c.is_muted = 1)");
+    }
+    if dedup_context {
+        f.raw(if include_archived {
+            DEDUP_CONTEXT_CLAUSE
+        } else {
+            DEDUP_CONTEXT_CLAUSE_UNARCHIVED
+        });
+    }
+    f.connection(conn, "connection_id", connection_filter)?
+        .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
+    Ok(f)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn list_recent(
     conn: &Connection,
@@ -170,54 +177,21 @@ pub fn list_recent(
     include_muted: bool,
     dedup_context: bool,
 ) -> Result<Vec<Message>, DbError> {
-    let mut sql = format!(
-        "SELECT {MESSAGE_COLUMNS}
-         FROM messages WHERE 1=1",
+    let f = recent_filter(
+        conn,
+        connection_filter,
+        connector_filter,
+        include_archived,
+        include_muted,
+        dedup_context,
+    )?;
+    let (tail, params) = f.page("timestamp DESC", &limit, &offset);
+    let sql = format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE 1=1{}{tail}",
+        f.sql()
     );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if !include_archived {
-        sql.push_str(" AND is_archived = 0");
-    }
-    if !include_muted {
-        sql.push_str(
-            " AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = messages.conversation_id AND c.is_muted = 1)",
-        );
-    }
-    if dedup_context {
-        if include_archived {
-            sql.push_str(DEDUP_CONTEXT_CLAUSE);
-        } else {
-            sql.push_str(DEDUP_CONTEXT_CLAUSE_UNARCHIVED);
-        }
-    }
-    if let Some(acct) = connection_filter {
-        let (clause, value) = super::super::filter::connection_clause(
-            conn,
-            "connection_id",
-            acct,
-            param_values.len() + 1,
-        )?;
-        sql.push_str(&clause);
-        param_values.push(Box::new(value));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-
-    sql.push_str(&format!(
-        " ORDER BY timestamp DESC LIMIT ?{} OFFSET ?{}",
-        param_values.len() + 1,
-        param_values.len() + 2
-    ));
-    param_values.push(Box::new(limit));
-    param_values.push(Box::new(offset));
-
     let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), row::row_to_message)?;
+    let rows = stmt.query_map(params.as_slice(), row::row_to_message)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
@@ -229,42 +203,14 @@ pub fn count_recent(
     include_muted: bool,
     dedup_context: bool,
 ) -> Result<i64, DbError> {
-    let mut sql = String::from("SELECT COUNT(*) FROM messages WHERE 1=1");
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if !include_archived {
-        sql.push_str(" AND is_archived = 0");
-    }
-    if !include_muted {
-        sql.push_str(
-            " AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = messages.conversation_id AND c.is_muted = 1)",
-        );
-    }
-    if dedup_context {
-        if include_archived {
-            sql.push_str(DEDUP_CONTEXT_CLAUSE);
-        } else {
-            sql.push_str(DEDUP_CONTEXT_CLAUSE_UNARCHIVED);
-        }
-    }
-    if let Some(acct) = connection_filter {
-        let (clause, value) = super::super::filter::connection_clause(
-            conn,
-            "connection_id",
-            acct,
-            param_values.len() + 1,
-        )?;
-        sql.push_str(&clause);
-        param_values.push(Box::new(value));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let count = stmt.query_row(params_ref.as_slice(), |row| row.get(0))?;
-    Ok(count)
+    let f = recent_filter(
+        conn,
+        connection_filter,
+        connector_filter,
+        include_archived,
+        include_muted,
+        dedup_context,
+    )?;
+    let sql = format!("SELECT COUNT(*) FROM messages WHERE 1=1{}", f.sql());
+    Ok(conn.query_row(&sql, f.params().as_slice(), |row| row.get(0))?)
 }

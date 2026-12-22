@@ -4,6 +4,7 @@ use super::row::CONVERSATION_COLUMNS;
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
+use super::filter::Filter;
 use super::row;
 use crate::error::DbError;
 use crate::models::Conversation;
@@ -36,6 +37,21 @@ pub(super) fn upsert(conn: &Connection, conv: &Conversation) -> Result<(), DbErr
     Ok(())
 }
 
+fn list_filter(
+    conn: &Connection,
+    connection_filter: Option<&str>,
+    connector_filter: Option<&str>,
+    include_muted: bool,
+) -> Result<Filter, DbError> {
+    let mut f = Filter::new();
+    if !include_muted {
+        f.raw(" AND is_muted = 0");
+    }
+    f.connection(conn, "connection_id", connection_filter)?
+        .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
+    Ok(f)
+}
+
 pub(super) fn list(
     conn: &Connection,
     connection_filter: Option<&str>,
@@ -44,38 +60,14 @@ pub(super) fn list(
     offset: i64,
     include_muted: bool,
 ) -> Result<Vec<Conversation>, DbError> {
-    let mut sql = format!(
-        "SELECT {CONVERSATION_COLUMNS}
-         FROM conversations WHERE 1=1",
+    let f = list_filter(conn, connection_filter, connector_filter, include_muted)?;
+    let (tail, params) = f.page("last_message_at DESC NULLS LAST", &limit, &offset);
+    let sql = format!(
+        "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE 1=1{}{tail}",
+        f.sql()
     );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if !include_muted {
-        sql.push_str(" AND is_muted = 0");
-    }
-    if let Some(acct) = connection_filter {
-        let (clause, value) =
-            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
-        sql.push_str(&clause);
-        param_values.push(Box::new(value));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-
-    sql.push_str(&format!(
-        " ORDER BY last_message_at DESC NULLS LAST LIMIT ?{} OFFSET ?{}",
-        param_values.len() + 1,
-        param_values.len() + 2
-    ));
-    param_values.push(Box::new(limit));
-    param_values.push(Box::new(offset));
-
     let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), row::row_to_conversation)?;
+    let rows = stmt.query_map(params.as_slice(), row::row_to_conversation)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
@@ -85,28 +77,9 @@ pub(super) fn count(
     connector_filter: Option<&str>,
     include_muted: bool,
 ) -> Result<i64, DbError> {
-    let mut sql = String::from("SELECT COUNT(*) FROM conversations WHERE 1=1");
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if !include_muted {
-        sql.push_str(" AND is_muted = 0");
-    }
-    if let Some(acct) = connection_filter {
-        let (clause, value) =
-            super::filter::connection_clause(conn, "connection_id", acct, param_values.len() + 1)?;
-        sql.push_str(&clause);
-        param_values.push(Box::new(value));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let count = stmt.query_row(params_ref.as_slice(), |row| row.get(0))?;
-    Ok(count)
+    let f = list_filter(conn, connection_filter, connector_filter, include_muted)?;
+    let sql = format!("SELECT COUNT(*) FROM conversations WHERE 1=1{}", f.sql());
+    Ok(conn.query_row(&sql, f.params().as_slice(), |row| row.get(0))?)
 }
 
 pub(super) fn find_by_name(
@@ -131,22 +104,16 @@ pub(super) fn find_by_name_contains(
     name_substring: &str,
     connector_filter: Option<&str>,
 ) -> Result<Vec<Conversation>, DbError> {
-    let pattern = format!("%{}%", super::search::like_escape(name_substring));
-    let mut sql = format!(
-        "SELECT {CONVERSATION_COLUMNS}
-         FROM conversations WHERE name LIKE ?1 ESCAPE '\\'",
+    let mut f = Filter::new();
+    f.contains(&["name"], Some(name_substring))
+        .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
+    let sql = format!(
+        "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE 1=1{}
+         ORDER BY last_message_at DESC LIMIT 10",
+        f.sql()
     );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(pattern)];
-    if let Some(connector) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(connector.to_string()));
-    }
-    sql.push_str(" ORDER BY last_message_at DESC LIMIT 10");
-
     let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), row::row_to_conversation)?;
+    let rows = stmt.query_map(f.params().as_slice(), row::row_to_conversation)?;
     rows.collect::<Result<_, _>>().map_err(Into::into)
 }
 

@@ -2,6 +2,7 @@ use super::super::row::MESSAGE_COLUMNS;
 use rusqlite::{params, Connection};
 use tracing::debug;
 
+use super::super::filter::Filter;
 use super::super::row;
 use crate::error::DbError;
 use crate::models::Message;
@@ -26,37 +27,25 @@ fn bulk_archive_before_in_tx(
     before_ts: i64,
     connector_filter: Option<&str>,
 ) -> Result<Vec<Message>, DbError> {
-    let mut sql = format!(
-        "SELECT {MESSAGE_COLUMNS}
-         FROM messages WHERE is_archived = 0 AND timestamp < ?1 AND synced_at < ?1",
-    );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(before_ts)];
+    let mut f = Filter::new();
+    f.bind(
+        " AND is_archived = 0 AND timestamp < ? AND synced_at < ?",
+        before_ts,
+    )
+    .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
+    let params = f.params();
 
-    if let Some(ct) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(ct.to_string()));
-    }
-
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let messages: Vec<Message> = stmt
-        .query_map(params_ref.as_slice(), row::row_to_message)?
+    let messages: Vec<Message> = conn
+        .prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE 1=1{}",
+            f.sql()
+        ))?
+        .query_map(params.as_slice(), row::row_to_message)?
         .collect::<Result<_, _>>()?;
-
-    let mut update_sql = String::from(
-        "UPDATE messages SET is_archived = 1 WHERE is_archived = 0 AND timestamp < ?1 AND synced_at < ?1",
-    );
-    let mut update_params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(before_ts)];
-
-    if let Some(ct) = connector_filter {
-        update_sql.push_str(&format!(" AND connector = ?{}", update_params.len() + 1));
-        update_params.push(Box::new(ct.to_string()));
-    }
-
-    let update_ref: Vec<&dyn rusqlite::types::ToSql> =
-        update_params.iter().map(|p| p.as_ref()).collect();
-    conn.execute(&update_sql, update_ref.as_slice())?;
+    conn.execute(
+        &format!("UPDATE messages SET is_archived = 1 WHERE 1=1{}", f.sql()),
+        params.as_slice(),
+    )?;
 
     debug!(
         count = messages.len(),

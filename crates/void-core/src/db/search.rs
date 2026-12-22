@@ -3,6 +3,7 @@
 use super::row::MESSAGE_COLUMNS_M;
 use tracing::debug;
 
+use super::filter::Filter;
 use super::messages::DEDUP_CONTEXT_CLAUSE_ALIASED;
 use super::row;
 use super::Database;
@@ -32,29 +33,6 @@ pub fn like_escape(input: &str) -> String {
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
-}
-
-/// Build the "conversation name contains every term" predicate.
-///
-/// Returns `m.conversation_id IN (SELECT id FROM conversations WHERE name LIKE ?a
-/// AND name LIKE ?b ...)` and the bound patterns. `LIKE` is case-insensitive for
-/// ASCII in SQLite.
-fn conversation_name_match_sql(terms: &[&str], next_param: usize) -> (String, Vec<String>) {
-    if terms.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    let conds: Vec<String> = (0..terms.len())
-        .map(|i| format!("c.name LIKE ?{} ESCAPE '\\'", next_param + i))
-        .collect();
-    let clause = format!(
-        "m.conversation_id IN (SELECT c.id FROM conversations c WHERE {})",
-        conds.join(" AND ")
-    );
-    let patterns = terms
-        .iter()
-        .map(|t| format!("%{}%", like_escape(t)))
-        .collect();
-    (clause, patterns)
 }
 
 impl Database {
@@ -99,70 +77,64 @@ impl Database {
         dedup_context: bool,
     ) -> Result<(Vec<Message>, i64), crate::error::DbError> {
         let conn = self.conn()?;
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        let escaped = fts5_escape(query);
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(escaped)];
+        let mut f = Filter::new();
+        let fts_param = f.param(fts5_escape(query));
 
         // `MATCH` cannot sit under an `OR` in a WHERE clause, so the FTS hits are
-        // materialised first and the union is expressed on `messages`.
-        let mut match_clause = String::from("m.rowid IN (SELECT rid FROM fts)");
-        let (name_clause, name_patterns) = conversation_name_match_sql(&terms, 2);
-        if !name_clause.is_empty() {
-            match_clause = format!("({match_clause} OR {name_clause})");
-            for pattern in name_patterns {
-                param_values.push(Box::new(pattern));
-            }
+        // materialised first and the union is expressed on `messages`: body
+        // matches, or conversations whose name contains every term
+        // (case-insensitive `LIKE`).
+        let mut matcher = String::from("m.rowid IN (SELECT rid FROM fts)");
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        if !terms.is_empty() {
+            let conds: Vec<String> = terms
+                .iter()
+                .map(|t| {
+                    let p = f.param(format!("%{}%", like_escape(t)));
+                    format!("c.name LIKE {p} ESCAPE '\\'")
+                })
+                .collect();
+            matcher = format!(
+                "({matcher} OR m.conversation_id IN (SELECT c.id FROM conversations c WHERE {}))",
+                conds.join(" AND ")
+            );
         }
-
-        let mut where_sql = format!(" WHERE {match_clause}");
+        f.raw(&format!(" AND {matcher}"));
         if !include_muted {
-            where_sql.push_str(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.is_muted = 1)");
+            f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.is_muted = 1)");
         }
         if dedup_context {
-            where_sql.push_str(DEDUP_CONTEXT_CLAUSE_ALIASED);
+            f.raw(DEDUP_CONTEXT_CLAUSE_ALIASED);
         }
-        if let Some(acct) = connection_filter {
-            let (clause, value) = super::filter::connection_clause(
-                &conn,
-                "m.connection_id",
-                acct,
-                param_values.len() + 1,
-            )?;
-            where_sql.push_str(&clause);
-            param_values.push(Box::new(value));
-        }
-        if let Some(conn_type) = connector_filter {
-            where_sql.push_str(&format!(" AND m.connector = ?{}", param_values.len() + 1));
-            param_values.push(Box::new(conn_type.to_string()));
-        }
+        f.connection(&conn, "m.connection_id", connection_filter)?
+            .bind_opt(" AND m.connector = ?", connector_filter.map(str::to_owned));
 
-        const FTS_CTE: &str = "WITH fts(rid, score) AS MATERIALIZED (
-                SELECT rowid, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH ?1
-             ) ";
-        let count_sql = format!("{FTS_CTE}SELECT COUNT(*) FROM messages m{where_sql}");
-        let sql = format!(
-            "{FTS_CTE}SELECT {MESSAGE_COLUMNS_M}
-             FROM messages m
-             LEFT JOIN fts ON fts.rid = m.rowid{where_sql}
-             ORDER BY fts.score IS NULL, fts.score, m.timestamp DESC, m.id DESC
-             LIMIT ?{} OFFSET ?{}",
-            param_values.len() + 1,
-            param_values.len() + 2
+        let fts_cte = format!(
+            "WITH fts(rid, score) AS MATERIALIZED (
+                SELECT rowid, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH {fts_param}
+             ) "
         );
+        let count_sql = format!(
+            "{fts_cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}",
+            f.sql()
+        );
+        let total: i64 = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
 
-        let count_params_ref: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-        let total: i64 = conn
-            .prepare(&count_sql)?
-            .query_row(count_params_ref.as_slice(), |row| row.get(0))?;
-
-        param_values.push(Box::new(limit));
-        param_values.push(Box::new(offset));
-        let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
+        let (tail, params) = f.page(
+            "fts.score IS NULL, fts.score, m.timestamp DESC, m.id DESC",
+            &limit,
+            &offset,
+        );
+        let sql = format!(
+            "{fts_cte}SELECT {MESSAGE_COLUMNS_M}
+             FROM messages m
+             LEFT JOIN fts ON fts.rid = m.rowid
+             WHERE 1=1{}{tail}",
+            f.sql()
+        );
         let mut stmt = conn.prepare(&sql)?;
         let results: Vec<Message> = stmt
-            .query_map(params_ref.as_slice(), row::row_to_message)?
+            .query_map(params.as_slice(), row::row_to_message)?
             .collect::<Result<_, _>>()?;
 
         debug!(
