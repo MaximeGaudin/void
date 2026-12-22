@@ -13,10 +13,14 @@ use crate::connector::WhatsAppConnector;
 
 use super::path::endpoint_path;
 #[cfg(unix)]
-use super::path::{endpoint_is_live, own_uid, prepare_endpoint_dir, remove_stale_endpoint};
+use super::path::{
+    endpoint_is_live, endpoint_may_be_pruned, own_uid, prepare_endpoint_dir, remove_stale_endpoint,
+};
 use super::protocol::{RpcRequest, RpcResponse};
 
-/// How often the running server checks that its socket file is still on disk.
+/// How often the running server checks that its socket file is still on disk,
+/// when the socket lives in the temporary directory (see
+/// `path::endpoint_may_be_pruned`).
 #[cfg(unix)]
 const DEFAULT_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -25,6 +29,10 @@ pub struct Server {
     store_path: PathBuf,
     #[cfg(unix)]
     watchdog_interval: std::time::Duration,
+    /// Run the watchdog whatever the socket location (set by
+    /// [`Server::with_watchdog_interval`]).
+    #[cfg(unix)]
+    force_watchdog: bool,
 }
 
 /// RAII guard that removes the IPC endpoint when dropped, covering panics and
@@ -46,14 +54,18 @@ impl Server {
             store_path: store_path.to_path_buf(),
             #[cfg(unix)]
             watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
+            #[cfg(unix)]
+            force_watchdog: false,
         }
     }
 
-    /// Override how often the socket-file watchdog runs (tests only need a
-    /// short interval; the daemon is fine with the 30 s default).
+    /// Run the socket-file watchdog at `interval`, wherever the socket is
+    /// (tests use a short interval; without this call the daemon runs it every
+    /// 30 s, and only for a socket the system may prune).
     #[cfg(unix)]
     pub fn with_watchdog_interval(mut self, interval: std::time::Duration) -> Self {
         self.watchdog_interval = interval;
+        self.force_watchdog = true;
         self
     }
 
@@ -96,6 +108,9 @@ impl Server {
             let mut listener = bind_owner_only(&endpoint)?;
             let _cleanup = EndpointCleanup(endpoint.clone());
             let uid = own_uid();
+            // Only a socket in the temporary directory can be pruned from under
+            // us; one in the store directory needs no polling.
+            let watchdog = self.force_watchdog || endpoint_may_be_pruned(&endpoint);
             info!(endpoint = %endpoint.display(), "WhatsApp RPC server listening");
 
             loop {
@@ -105,15 +120,21 @@ impl Server {
                         info!("WhatsApp RPC server shutting down");
                         break;
                     }
-                    _ = tokio::time::sleep(self.watchdog_interval) => None,
+                    _ = async {
+                        if watchdog {
+                            tokio::time::sleep(self.watchdog_interval).await
+                        } else {
+                            std::future::pending::<()>().await
+                        }
+                    } => None,
                     accept = listener.accept() => Some(accept),
                 };
 
                 match accepted {
-                    // The socket file can disappear under us — a stale `void
-                    // sync` cleaning up, a manual `rm`, or macOS pruning old
-                    // files from /tmp. Rebind so the daemon heals itself
-                    // instead of silently refusing writes forever.
+                    // The socket file can disappear under us when macOS
+                    // prunes old files from the temporary directory. Rebind so
+                    // the daemon heals itself instead of silently refusing
+                    // writes forever.
                     None => {
                         if !endpoint.exists() {
                             warn!(

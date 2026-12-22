@@ -90,6 +90,15 @@ pub fn prepare_endpoint_dir(endpoint: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether the socket file at `endpoint` can be pruned by the system: true
+/// only for the fallback location under the temporary directory (macOS
+/// deletes old files there). A socket in the store directory stays put.
+#[cfg(unix)]
+pub fn endpoint_may_be_pruned(endpoint: &Path) -> bool {
+    endpoint.file_name().and_then(|n| n.to_str()) != Some(SOCKET_NAME)
+        && endpoint.starts_with(std::env::temp_dir())
+}
+
 /// Whether `path` is a socket owned by this user. The CLI checks it before
 /// handing a message to whatever listens there.
 #[cfg(unix)]
@@ -157,6 +166,14 @@ mod tests {
     }
 
     /// The hash is part of the endpoint contract between CLI and daemon.
+    #[test]
+    fn only_a_socket_under_the_temp_dir_needs_the_watchdog() {
+        assert!(!endpoint_may_be_pruned(Path::new("/home/u/.void/whatsapp-rpc.sock")));
+        assert!(endpoint_may_be_pruned(
+            &std::env::temp_dir().join("void-501").join("void-wa-0123.sock")
+        ));
+    }
+
     #[test]
     fn store_hash_is_stable() {
         assert_eq!(store_hash(Path::new("/home/u/.void")), store_hash(Path::new("/home/u/.void")));
