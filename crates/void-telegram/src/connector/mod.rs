@@ -4,6 +4,7 @@ mod ids;
 mod media;
 mod send;
 mod sync;
+mod update_loop;
 
 #[cfg(test)]
 mod tests;

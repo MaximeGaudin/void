@@ -56,7 +56,7 @@ impl Connector for TelegramConnector {
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         let (client, pool) = self.connect()?;
-        let runner = tokio::spawn(pool.runner.run());
+        let mut runner = tokio::spawn(pool.runner.run());
 
         if !client.is_authorized().await? {
             anyhow::bail!(
@@ -71,7 +71,19 @@ impl Connector for TelegramConnector {
             warn!(connection_id = %self.config_id, error = %e, "telegram message id migration failed");
         }
 
-        let result = sync::run_sync(&client, pool.updates, &db, &self.config_id, &cancel).await;
+        // If the connection runner stops (it re-raises panics of its
+        // connection tasks), no update will ever arrive again: end the sync
+        // with an error so the engine restarts it.
+        let result = tokio::select! {
+            result = sync::run_sync(&client, pool.updates, &db, &self.config_id, &cancel) => result,
+            ended = &mut runner => Err(anyhow::anyhow!(
+                "telegram connection runner stopped: {}",
+                match ended {
+                    Ok(()) => "exited".to_string(),
+                    Err(e) => e.to_string(),
+                }
+            )),
+        };
 
         client.disconnect();
         runner.abort();

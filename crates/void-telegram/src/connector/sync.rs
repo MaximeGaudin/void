@@ -40,33 +40,24 @@ pub(super) async fn run_sync(
         void_core::status!("[telegram:{connection_id}] listening for new messages");
     };
 
-    let updates_task = async {
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    info!(connection_id, "telegram sync cancelled, persisting update state");
-                    let _ = stream.sync_update_state().await;
-                    break;
-                }
-                update = stream.next() => {
-                    match update {
-                        Ok(update) => {
-                            if let Err(e) = handle_update(client, db, connection_id, &update).await {
-                                warn!(error = %e, "error handling telegram update");
-                            }
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "telegram update stream error");
-                        }
-                    }
-                    let _ = stream.sync_update_state().await;
-                }
-            }
-        }
-    };
+    let updates_task = super::update_loop::run_update_loop(
+        &mut stream,
+        |update: Arc<Update>| async move { handle_update(client, db, connection_id, &update).await },
+        cancel,
+        super::update_loop::Backoff::default(),
+    );
 
-    tokio::join!(backfill_task, updates_task);
-    Ok(())
+    // The backfill runs alongside the live stream; a fatal stream error ends
+    // the sync right away instead of waiting for the backfill.
+    tokio::pin!(backfill_task);
+    tokio::pin!(updates_task);
+    let mut backfill_running = true;
+    loop {
+        tokio::select! {
+            _ = &mut backfill_task, if backfill_running => backfill_running = false,
+            result = &mut updates_task => return result,
+        }
+    }
 }
 
 async fn backfill_dialogs(
