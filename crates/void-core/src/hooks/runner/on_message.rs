@@ -90,6 +90,9 @@ impl HookRunner {
     /// conversation and is recent enough for the hook. Matching hooks are
     /// queued; at most [`QUEUE_CAPACITY`] runs wait at any time.
     pub fn on_new_message(self: &Arc<Self>, msg: &Message) {
+        // A new message can interrupt a snoozed thread: let the daemon's
+        // wake loop check now rather than at its next deadline.
+        crate::sync::notify_snooze_activity();
         if let Some(skip) = self.skip_reason(msg) {
             debug!(message_id = %msg.id, ?skip, "new message does not fire hooks");
             return;

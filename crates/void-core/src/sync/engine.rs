@@ -102,6 +102,7 @@ impl SyncEngine {
             Arc::clone(&self.db),
             self.connectors.clone(),
             cancel.clone(),
+            || chrono::Utc::now().timestamp(),
         ));
         for conn in &self.connectors {
             let db = Arc::clone(&self.db);
