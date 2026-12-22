@@ -36,15 +36,17 @@ pub enum KeywordsAction {
     Add(KeywordValue),
     /// Remove one or more keywords (comma-separated)
     Remove(KeywordValue),
-    /// Replace all keywords (comma-separated, or empty to clear)
+    /// Replace all keywords
     Set(KeywordValue),
+    /// Remove every keyword
+    Clear,
 }
 
 #[derive(Debug, Args)]
 pub struct KeywordValue {
-    /// Keywords (comma-separated)
-    #[arg(default_value = "")]
-    pub value: String,
+    /// Keywords (several arguments and/or comma-separated)
+    #[arg(required = true, num_args = 1..)]
+    pub value: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -95,7 +97,7 @@ fn run_keywords(args: &KeywordsArgs) -> anyhow::Result<()> {
     match &args.action {
         KeywordsAction::List => return Ok(()),
         KeywordsAction::Add(v) => {
-            let new: Vec<String> = parse_csv(&v.value);
+            let new: Vec<String> = parse_csv(&v.value.join(","));
             for kw in new {
                 if !keywords.contains(&kw) {
                     keywords.push(kw);
@@ -103,12 +105,13 @@ fn run_keywords(args: &KeywordsArgs) -> anyhow::Result<()> {
             }
         }
         KeywordsAction::Remove(v) => {
-            let remove: Vec<String> = parse_csv(&v.value);
+            let remove: Vec<String> = parse_csv(&v.value.join(","));
             keywords.retain(|k| !remove.contains(k));
         }
         KeywordsAction::Set(v) => {
-            keywords = parse_csv(&v.value);
+            keywords = parse_csv(&v.value.join(","));
         }
+        KeywordsAction::Clear => keywords.clear(),
     }
 
     set_hn_keywords(&mut cfg, keywords.clone())?;

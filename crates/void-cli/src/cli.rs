@@ -873,6 +873,22 @@ mod tests {
         parse_err(&["void", "hn", "forward", "msg1", "--to", "dest"]);
     }
 
+    #[test]
+    fn list_settings_need_a_value_and_clear_is_explicit() {
+        for args in [
+            &["void", "hn", "keywords", "add"][..],
+            &["void", "hn", "keywords", "set"][..],
+            &["void", "hn", "keywords", "remove"][..],
+            &["void", "gn", "keywords", "set"][..],
+            &["void", "reddit", "keywords", "set"][..],
+            &["void", "reddit", "subreddits", "set"][..],
+        ] {
+            parse_err(args);
+        }
+        parse(&["void", "hn", "keywords", "clear"]);
+        parse(&["void", "hn", "keywords", "add", "rust", "ai,llm"]);
+    }
+
     // --- Invalid input is rejected by the parser (exit code 2) ---
 
     #[test]

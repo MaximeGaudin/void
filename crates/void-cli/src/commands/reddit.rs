@@ -45,9 +45,9 @@ pub enum SubredditsAction {
 
 #[derive(Debug, Args)]
 pub struct SubredditValue {
-    /// Subreddits (comma-separated, r/ prefix optional)
-    #[arg(default_value = "")]
-    pub value: String,
+    /// Subreddits (several arguments and/or comma-separated, r/ prefix optional)
+    #[arg(required = true, num_args = 1..)]
+    pub value: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -64,15 +64,17 @@ pub enum KeywordsAction {
     Add(KeywordValue),
     /// Remove one or more keywords (comma-separated)
     Remove(KeywordValue),
-    /// Replace all keywords (comma-separated, or empty to clear)
+    /// Replace all keywords
     Set(KeywordValue),
+    /// Remove every keyword
+    Clear,
 }
 
 #[derive(Debug, Args)]
 pub struct KeywordValue {
-    /// Keywords (comma-separated)
-    #[arg(default_value = "")]
-    pub value: String,
+    /// Keywords (several arguments and/or comma-separated)
+    #[arg(required = true, num_args = 1..)]
+    pub value: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -134,18 +136,18 @@ fn run_subreddits(args: &SubredditsArgs) -> anyhow::Result<()> {
     match &args.action {
         SubredditsAction::List => return Ok(()),
         SubredditsAction::Add(v) => {
-            for sub in parse_subreddits(&v.value) {
+            for sub in parse_subreddits(&v.value.join(",")) {
                 if !subreddits.contains(&sub) {
                     subreddits.push(sub);
                 }
             }
         }
         SubredditsAction::Remove(v) => {
-            let remove = parse_subreddits(&v.value);
+            let remove = parse_subreddits(&v.value.join(","));
             subreddits.retain(|s| !remove.contains(s));
         }
         SubredditsAction::Set(v) => {
-            subreddits = parse_subreddits(&v.value);
+            subreddits = parse_subreddits(&v.value.join(","));
         }
     }
 
@@ -180,19 +182,20 @@ fn run_keywords(args: &KeywordsArgs) -> anyhow::Result<()> {
     match &args.action {
         KeywordsAction::List => return Ok(()),
         KeywordsAction::Add(v) => {
-            for kw in parse_keywords(&v.value) {
+            for kw in parse_keywords(&v.value.join(",")) {
                 if !keywords.contains(&kw) {
                     keywords.push(kw);
                 }
             }
         }
         KeywordsAction::Remove(v) => {
-            let remove = parse_keywords(&v.value);
+            let remove = parse_keywords(&v.value.join(","));
             keywords.retain(|k| !remove.contains(k));
         }
         KeywordsAction::Set(v) => {
-            keywords = parse_keywords(&v.value);
+            keywords = parse_keywords(&v.value.join(","));
         }
+        KeywordsAction::Clear => keywords.clear(),
     }
 
     set_reddit_keywords(&mut cfg, keywords.clone())?;

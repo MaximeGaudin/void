@@ -166,9 +166,10 @@ Tune the watched-keywords feed without editing `config.toml`. See [Connector set
 |---------|-------------|
 | `void hn config` | Show current keywords and minimum score |
 | `void hn keywords list` | List watched keywords |
-| `void hn keywords add <csv>` | Add one or more keywords (comma-separated) |
-| `void hn keywords remove <csv>` | Remove one or more keywords (comma-separated) |
-| `void hn keywords set <csv>` | Replace all keywords (empty to clear) |
+| `void hn keywords add <kw>...` | Add one or more keywords (several arguments or comma-separated) |
+| `void hn keywords remove <kw>...` | Remove one or more keywords |
+| `void hn keywords set <kw>...` | Replace all keywords |
+| `void hn keywords clear` | Remove every keyword |
 | `void hn min-score <N>` | Set the minimum score threshold for stories |
 
 ## Reddit
@@ -179,13 +180,14 @@ Tune watched subreddits, keywords, and score threshold without editing `config.t
 |---------|-------------|
 | `void reddit config` | Show current subreddits, keywords, and minimum score (credentials redacted) |
 | `void reddit subreddits list` | List watched subreddits |
-| `void reddit subreddits add <csv>` | Add one or more subreddits (comma-separated) |
-| `void reddit subreddits remove <csv>` | Remove one or more subreddits (comma-separated) |
-| `void reddit subreddits set <csv>` | Replace all subreddits |
+| `void reddit subreddits add <sub>...` | Add one or more subreddits (several arguments or comma-separated) |
+| `void reddit subreddits remove <sub>...` | Remove one or more subreddits |
+| `void reddit subreddits set <sub>...` | Replace all subreddits |
 | `void reddit keywords list` | List watched keywords |
-| `void reddit keywords add <csv>` | Add one or more keywords (comma-separated) |
-| `void reddit keywords remove <csv>` | Remove one or more keywords (comma-separated) |
-| `void reddit keywords set <csv>` | Replace all keywords (empty to clear) |
+| `void reddit keywords add <kw>...` | Add one or more keywords |
+| `void reddit keywords remove <kw>...` | Remove one or more keywords |
+| `void reddit keywords set <kw>...` | Replace all keywords |
+| `void reddit keywords clear` | Remove every keyword |
 | `void reddit min-score <N>` | Set the minimum score threshold for posts |
 
 Reply to synced Reddit comments (requires OAuth commenting enabled during setup):
