@@ -681,6 +681,28 @@ mod fake_ssh_tests {
     }
 
     #[test]
+    fn remote_status_asks_the_server_instead_of_trusting_the_lock_file() {
+        use crate::store::RefreshPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        // The store has a LOCK left by a crashed daemon, but the server's
+        // `void sync --status` (which checks the PID) says it is not running.
+        write_script(
+            dir.path(),
+            "ssh",
+            "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in\n\
+             *'command -v void'*) printf '/home/bob\\n/home/bob/bin/void\\nvoid 0\\n';;\n\
+             *'sync --status'*) printf '{\"daemon\":{\"running\":false,\"location\":\"local\"}}';;\n\
+             *'test -f'*) echo running;;\n\
+             *) exec sh -c \"$last\";;\nesac\n",
+        );
+        let ctx = remote_context(dir.path(), RefreshPolicy::ProxyOnly);
+        let status = with_path_prefix(dir.path(), || ctx.remote_status().unwrap());
+        assert_eq!(status["ssh_reachable"], true);
+        assert_eq!(status["remote_daemon_running"], false);
+    }
+
+    #[test]
     fn failed_refresh_uses_the_stale_copy_without_retrying_at_once() {
         use crate::store::{CacheMeta, RefreshPolicy};
 

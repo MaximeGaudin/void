@@ -18,7 +18,7 @@ pub use remote::{
     REMOTE_PATH_PREFIX, SSH_CONNECT_TIMEOUT_SECS, TARGETS_TTL_SECS,
 };
 
-use remote::{shell_quote_remote_path, void_not_found};
+use remote::{shell_quote, void_not_found};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedContext {
@@ -308,7 +308,7 @@ impl ResolvedContext {
             .map(|output| output.status.success())
             .unwrap_or(false);
 
-        let daemon_running = remote_daemon_running(&remote.ssh, &remote.remote_store_path);
+        let daemon_running = ssh_check.then(|| remote.daemon_running()).flatten();
         let remote_version = ssh_check
             .then(|| remote_void_version(&remote.ssh))
             .flatten();
@@ -479,6 +479,28 @@ impl RemoteHandle {
         Ok(targets)
     }
 
+    /// Ask the server's own `void sync --status` whether its daemon runs.
+    ///
+    /// A leftover `LOCK` file from a crashed daemon is not "running": the
+    /// server checks that the PID in it is a live void process. `None` when
+    /// the answer cannot be obtained.
+    fn daemon_running(&self) -> Option<bool> {
+        let targets = self.cached_proxy_targets().ok()?;
+        let store = expand_remote_home(&self.remote_store_path, &targets.home);
+        let output = self
+            .ssh
+            .run_remote(&format!(
+                "{REMOTE_PATH_PREFIX}; void --config {} --local-store --store {} sync --status",
+                shell_quote(&targets.config_path),
+                shell_quote(&store)
+            ))
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_daemon_running(&output.stdout)
+    }
+
     /// Drop the cached targets (the remote binary moved or was updated).
     fn forget_targets(&self) {
         let _ = CacheMeta::update(&self.cache_dir, |m| m.targets = None);
@@ -512,15 +534,13 @@ fn refresh_remote_database(
     refresh_database_snapshot(ssh, remote_store_path, cache_dir)
 }
 
-fn remote_daemon_running(ssh: &SshTarget, remote_store_path: &str) -> bool {
-    let lock_path = format!("{remote_store_path}/LOCK");
-    let quoted = shell_quote_remote_path(&lock_path);
-    let cmd = format!("test -f {quoted} && echo running || echo stopped");
-    ssh.run_remote(&cmd)
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|s| s.trim() == "running")
-        .unwrap_or(false)
+/// `daemon.running` from `void sync --status` JSON output.
+fn parse_daemon_running(stdout: &[u8]) -> Option<bool> {
+    serde_json::from_slice::<serde_json::Value>(stdout)
+        .ok()?
+        .get("daemon")?
+        .get("running")?
+        .as_bool()
 }
 
 fn remote_void_version(ssh: &SshTarget) -> Option<String> {
@@ -579,7 +599,6 @@ impl ProxyStdio {
 
 #[cfg(test)]
 mod tests {
-    use super::remote::shell_quote;
     use super::*;
 
     #[cfg(unix)]
@@ -618,6 +637,19 @@ mod tests {
         assert_eq!(shell_quote(path), path);
         let bin = "/Users/me/bin/void";
         assert_eq!(shell_quote(bin), bin);
+    }
+
+    #[test]
+    fn daemon_state_comes_from_the_status_json() {
+        assert_eq!(
+            parse_daemon_running(br#"{"daemon":{"running":true,"pid":4}}"#),
+            Some(true)
+        );
+        assert_eq!(
+            parse_daemon_running(br#"{"daemon":{"running":false}}"#),
+            Some(false)
+        );
+        assert_eq!(parse_daemon_running(b"error: unknown flag"), None);
     }
 
     #[test]
