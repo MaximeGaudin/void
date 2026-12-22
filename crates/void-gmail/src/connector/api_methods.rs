@@ -579,6 +579,25 @@ async fn download_attachments(
     Ok(out)
 }
 
+/// Where a reply to `msg` goes: its `Reply-To` when set (mailing lists,
+/// ticketing systems, "noreply" senders), else its `From`. A reply to a
+/// message the user sent themselves (`SENT` label) goes to its recipients.
+pub(super) fn reply_recipient(msg: &crate::api::GmailMessage) -> String {
+    let is_own = msg
+        .label_ids
+        .as_ref()
+        .is_some_and(|labels| labels.iter().any(|l| l == "SENT"));
+    if is_own {
+        if let Some(to) = msg.get_header("To").filter(|v| !v.trim().is_empty()) {
+            return to;
+        }
+    }
+    msg.get_header("Reply-To")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| msg.get_header("From"))
+        .unwrap_or_default()
+}
+
 /// Build a reply-all recipient string from From + To + CC headers, excluding `own_email`.
 pub(super) fn build_reply_all_recipients(
     msg: &crate::api::GmailMessage,
@@ -588,8 +607,13 @@ pub(super) fn build_reply_all_recipients(
     let mut seen: Vec<String> = Vec::new();
     let mut recipients: Vec<String> = Vec::new();
 
-    for header in ["From", "To", "Cc"] {
-        if let Some(val) = msg.get_header(header) {
+    // The sender's slot honours Reply-To, as a single reply does.
+    let sender = msg
+        .get_header("Reply-To")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| msg.get_header("From"));
+    for val in [sender, msg.get_header("To"), msg.get_header("Cc")] {
+        if let Some(val) = val {
             for raw_addr in val.split(',') {
                 let raw_addr = raw_addr.trim();
                 if raw_addr.is_empty() {

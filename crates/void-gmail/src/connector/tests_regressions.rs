@@ -120,7 +120,6 @@ async fn initial_sync_with_failing_profile_writes_nothing() {
     );
 }
 
-#[allow(dead_code)]
 fn decode_raw(body: &[u8]) -> String {
     let json: serde_json::Value = serde_json::from_slice(body).unwrap();
     String::from_utf8(
@@ -411,4 +410,68 @@ fn html_body_and_attachments_keep_their_shape() {
 fn signature_append_escapes_plain_text() {
     let out = super::compose::append_gmail_signature("a < b\nc", "<b>Sig</b>");
     assert!(out.starts_with("a &lt; b<br>\nc"), "{out}");
+}
+
+async fn reply_to_raw(orig: serde_json::Value, subject_check: Option<&str>) -> String {
+    let server = MockServer::start().await;
+    mount_message(&server, "m1", orig).await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "sent1"})))
+        .mount(&server)
+        .await;
+    let c = connector(&server, no_store());
+    c.reply("m1", MessageContent::from_text("thanks"), true)
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let post = reqs.iter().find(|r| r.method.as_str() == "POST").unwrap();
+    let raw = decode_raw(&post.body);
+    if let Some(subject) = subject_check {
+        assert!(raw.contains(&format!("Subject: {subject}\r\n")), "{raw}");
+    }
+    raw
+}
+
+// GML-07: a reply goes to Reply-To when the original has one.
+#[tokio::test]
+async fn reply_uses_reply_to_header() {
+    let orig = msg_json(
+        "m1",
+        &["INBOX"],
+        "Notifications <noreply@shop.example>",
+        serde_json::json!([{"name": "Reply-To", "value": "support@shop.example"}]),
+    );
+    let raw = reply_to_raw(orig, Some("Re: Quote")).await;
+    assert_eq!(raw.lines().next().unwrap(), "To: support@shop.example");
+}
+
+// GML-07: without Reply-To the reply goes to From; "RE:" is not doubled.
+#[tokio::test]
+async fn reply_falls_back_to_from_and_keeps_existing_re_prefix() {
+    let mut orig = msg_json("m1", &["INBOX"], "Ann <ann@x.example>", serde_json::json!([]));
+    orig["payload"]["headers"][2]["value"] = serde_json::json!("RE: Quote");
+    let raw = reply_to_raw(orig, Some("RE: Quote")).await;
+    assert_eq!(raw.lines().next().unwrap(), "To: Ann <ann@x.example>");
+}
+
+// GML-07: replying to one's own sent message addresses its recipients.
+#[tokio::test]
+async fn reply_to_own_sent_message_goes_to_its_recipients() {
+    let orig = msg_json("m1", &["SENT"], "Me <me@example.com>", serde_json::json!([]));
+    let raw = reply_to_raw(orig, None).await;
+    assert_eq!(raw.lines().next().unwrap(), "To: me@example.com");
+}
+
+// GML-07: reply-all puts Reply-To in the sender's slot.
+#[test]
+fn reply_all_uses_reply_to_for_the_sender() {
+    let msg: crate::api::GmailMessage = serde_json::from_value(serde_json::json!({
+        "id": "m1", "payload": {"headers": [
+            {"name": "From", "value": "noreply@shop.example"},
+            {"name": "Reply-To", "value": "support@shop.example"},
+            {"name": "To", "value": "me@example.com, bob@example.com"}]}}))
+    .unwrap();
+    let r = super::api_methods::build_reply_all_recipients(&msg, "me@example.com");
+    assert_eq!(r, "support@shop.example, bob@example.com");
 }

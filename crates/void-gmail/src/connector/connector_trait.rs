@@ -276,11 +276,11 @@ impl Connector for GmailConnector {
 
         let api = self.get_client().await?;
         let orig = api.get_message(message_id).await?;
-        let to = orig.get_header("From").unwrap_or_default();
+        let to = super::api_methods::reply_recipient(&orig);
         let subj = orig
             .get_header("Subject")
             .unwrap_or_else(|| "(no subject)".into());
-        let subject = if subj.starts_with("Re:") {
+        let subject = if has_prefix_ci(&subj, &["Re:"]) {
             subj
         } else {
             format!("Re: {subj}")
@@ -363,7 +363,7 @@ impl Connector for GmailConnector {
             .get_header("Subject")
             .unwrap_or_else(|| "(no subject)".into());
 
-        let subject = if orig_subject.starts_with("Fwd:") || orig_subject.starts_with("Fw:") {
+        let subject = if has_prefix_ci(&orig_subject, &["Fwd:", "Fw:"]) {
             orig_subject.clone()
         } else {
             format!("Fwd: {orig_subject}")
@@ -423,6 +423,16 @@ impl Connector for GmailConnector {
         debug!(fwd_id = %fwd_id, "Gmail message forwarded");
         Ok(fwd_id)
     }
+}
+
+/// Whether `subject` already starts with one of `prefixes` (`Re:`, `RE:`, …).
+fn has_prefix_ci(subject: &str, prefixes: &[&str]) -> bool {
+    let subject = subject.trim_start();
+    prefixes.iter().any(|p| {
+        subject
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    })
 }
 
 /// The id Gmail gave a sent message. A 2xx answer without one is not a
