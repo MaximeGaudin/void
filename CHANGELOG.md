@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — `void reply` sends with the original message's `threadId`, so the reply sits in the same thread of the sender's mailbox instead of a new one (#154). `References` now carries the original's `References` chain followed by its `Message-ID`, as drafts already did.
 - **Remote store** — binary downloads to stdout are no longer corrupted (#155). The proxy relayed the remote command's stdout through a lossy UTF-8 decode, turning every non-UTF-8 byte into `U+FFFD`; it now relays raw bytes. Download commands take `--out -` or `--out /dev/stdout` to stream to stdout: in remote mode the bytes come back on the proxied command's stdout instead of being staged into a file. `--out=<path>` is handled like `--out <path>`.
 - **Mute** — a `void mute` or unmute made while `void sync` runs is no longer reverted by the daemon (#159). Every 120 s the daemon re-applied the `ignore_conversations` list it had loaded at startup, unmuting conversations muted since and muting those unmuted since. It now re-reads `config.toml` on each tick, and skips the tick when the file cannot be read.
+- **Search** — `void search` honours `--size` and `--page` when the query also matches a conversation name. Before, every message of every conversation whose name contained the query was appended to each page (a channel called `general` returned its whole history for `void search general --size 10`), and `total` counted messages matching both ways twice.
 
 ## [0.16.0] - 2026-11-15
 

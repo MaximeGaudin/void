@@ -367,6 +367,87 @@ fn search_matches_conversation_name() {
     assert_eq!(rows[0].id, "m1");
 }
 
+/// 30 messages in a conversation named "general" plus one body hit elsewhere.
+fn seed_general_channel() -> crate::db::Database {
+    let db = test_db();
+    let mut general = make_conversation("c-gen", "test-slack", "CGEN");
+    general.name = Some("general".into());
+    db.upsert_conversation(&general).unwrap();
+    let other = make_conversation("c-other", "test-slack", "COTHER");
+    db.upsert_conversation(&other).unwrap();
+    for i in 0..30 {
+        db.upsert_message(&make_message(
+            &format!("g{i:02}"),
+            "c-gen",
+            "test-slack",
+            &format!("message number {i}"),
+            1_000 + i,
+        ))
+        .unwrap();
+    }
+    // Matches both the body and the conversation name.
+    db.upsert_message(&make_message(
+        "g-both",
+        "c-gen",
+        "test-slack",
+        "general assembly today",
+        5_000,
+    ))
+    .unwrap();
+    // Body-only hit in another conversation.
+    db.upsert_message(&make_message(
+        "o-body",
+        "c-other",
+        "test-slack",
+        "the general idea",
+        6_000,
+    ))
+    .unwrap();
+    db
+}
+
+#[test]
+fn search_conversation_name_match_respects_limit_and_total() {
+    let db = seed_general_channel();
+    let (rows, total) = db
+        .search_messages_paginated("general", None, None, 10, 0, true, false)
+        .unwrap();
+    assert_eq!(rows.len(), 10, "limit must apply to name matches too");
+    // 30 name-only + g-both (body and name, counted once) + o-body.
+    assert_eq!(total, 32);
+    // FTS hits rank before name-only matches.
+    let first_two: std::collections::HashSet<&str> =
+        rows[..2].iter().map(|m| m.id.as_str()).collect();
+    assert!(first_two.contains("g-both") && first_two.contains("o-body"));
+}
+
+#[test]
+fn search_pages_do_not_repeat_rows() {
+    let db = seed_general_channel();
+    let mut seen = std::collections::HashSet::new();
+    let mut fetched = 0;
+    for page in 0..4 {
+        let (rows, total) = db
+            .search_messages_paginated("general", None, None, 10, page * 10, true, false)
+            .unwrap();
+        assert_eq!(total, 32);
+        for m in rows {
+            fetched += 1;
+            assert!(seen.insert(m.id.clone()), "{} returned twice", m.id);
+        }
+    }
+    assert_eq!(fetched, 32);
+}
+
+#[test]
+fn search_conversation_name_match_is_case_insensitive() {
+    let db = seed_general_channel();
+    let (_, total) = db
+        .search_messages_paginated("GENERAL", None, None, 5, 0, true, false)
+        .unwrap();
+    assert_eq!(total, 32);
+}
+
 // ---- Area C: FTS5 search robustness (property test) ----
 
 proptest::proptest! {
