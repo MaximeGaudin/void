@@ -552,7 +552,7 @@ pub fn mute(
         }
     }
 
-    Ok(json!({ "data": results, "error": null }))
+    Ok(batch_envelope(results))
 }
 
 /// The account a reply (or any outbound action on an existing message) must
@@ -704,17 +704,17 @@ async fn archive_by_ids(
     store_path: &Path,
     message_ids: &[String],
 ) -> anyhow::Result<Value> {
-    let mut connectors: HashMap<String, std::sync::Arc<dyn Connector>> = HashMap::new();
+    let mut connectors = ConnectorCache::default();
     let mut results = Vec::new();
 
     for message_id in message_ids {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
-            Err(_) => {
+            Err(e) => {
                 results.push(json!({
                     "message_id": message_id,
                     "is_archived": false,
-                    "error": "message not found",
+                    "error": e.to_string(),
                 }));
                 continue;
             }
@@ -732,27 +732,15 @@ async fn archive_by_ids(
             }
         };
 
-        let connector_key = format!("{}:{}", msg.connector, msg.connection_id);
-        if !connectors.contains_key(&connector_key) {
-            if let Some(connection) = cfg
-                .find_connection(&msg.connection_id)
-                .or_else(|| cfg.find_connection_by_connector(&msg.connector))
-            {
-                if let Ok(c) = connector_factory::build_connector(connection, store_path) {
-                    connectors.insert(connector_key.clone(), c);
-                }
-            }
-        }
-
         let archived = db.mark_message_archived_with_context(&msg.id)?;
         // An explicit archive ends any snooze (and its resurfaced flag).
         db.delete_snooze_for_message(&msg)?;
 
-        let remote_synced = match connectors.get(&connector_key) {
-            Some(conn) => {
+        let remote_error = match connectors.get(cfg, store_path, &msg) {
+            Ok(conn) => {
                 sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived).await?
             }
-            None => false,
+            Err(e) => Some(e),
         };
 
         if archived.is_empty() {
@@ -765,37 +753,70 @@ async fn archive_by_ids(
             }
         }
 
-        results.push(json!({
+        let mut row = json!({
             "message_id": message_id,
             "is_archived": true,
             // Rows newly archived by this call: the message plus its context
             // siblings. Zero means it was already archived.
             "archived_count": archived.len(),
-            "remote_synced": remote_synced,
-        }));
+            "remote_synced": remote_error.is_none(),
+        });
+        if let Some(e) = remote_error {
+            row["remote_error"] = json!(e);
+        }
+        results.push(row);
     }
 
-    Ok(json!({ "data": results, "error": null }))
+    Ok(batch_envelope(results))
 }
 
-/// Connector for `msg`, built once per connection and cached in `cache`.
-fn connector_for_message(
-    cache: &mut HashMap<String, Option<std::sync::Arc<dyn Connector>>>,
-    cfg: &VoidConfig,
-    store_path: &Path,
-    msg: &void_core::models::Message,
-) -> Option<std::sync::Arc<dyn Connector>> {
-    let key = format!("{}:{}", msg.connector, msg.connection_id);
-    cache
-        .entry(key)
-        .or_insert_with(|| {
-            cfg.find_connection(&msg.connection_id)
-                .or_else(|| cfg.find_connection_by_connector(&msg.connector))
-                .and_then(|connection| {
-                    connector_factory::build_connector(connection, store_path).ok()
-                })
-        })
-        .clone()
+/// Envelope of a batch write (`archive`, `snooze`, `unsnooze`, `mute`): one
+/// row per item in `data`, and a top-level `error` when any item failed
+/// (`error`) or could not be applied on the service (`remote_error`), so a
+/// caller checking `error` or the exit code sees it.
+pub(crate) fn batch_envelope(results: Vec<Value>) -> Value {
+    let has = |r: &Value, key: &str| r.get(key).is_some_and(|v| !v.is_null());
+    let total = results.len();
+    let failed = results.iter().filter(|r| has(r, "error")).count();
+    let remote = results.iter().filter(|r| has(r, "remote_error")).count();
+    let mut problems = Vec::new();
+    if failed > 0 {
+        problems.push(format!("{failed} of {total} item(s) failed"));
+    }
+    if remote > 0 {
+        problems.push(format!(
+            "{remote} of {total} item(s) not updated on the remote service"
+        ));
+    }
+    let error = if problems.is_empty() {
+        Value::Null
+    } else {
+        json!(problems.join("; "))
+    };
+    json!({ "data": results, "error": error })
+}
+
+/// Connectors for remote updates of stored messages, built once per
+/// connection. A message is only ever updated through its own connection.
+#[derive(Default)]
+struct ConnectorCache(HashMap<String, Result<std::sync::Arc<dyn Connector>, String>>);
+
+impl ConnectorCache {
+    fn get(
+        &mut self,
+        cfg: &VoidConfig,
+        store_path: &Path,
+        msg: &void_core::models::Message,
+    ) -> Result<std::sync::Arc<dyn Connector>, String> {
+        self.0
+            .entry(msg.connection_id.clone())
+            .or_insert_with(|| {
+                let connection = connection_of_message(cfg, msg).map_err(|e| e.to_string())?;
+                connector_factory::build_connector(connection, store_path)
+                    .map_err(|e| format!("cannot build the {} connector: {e}", msg.connector))
+            })
+            .clone()
+    }
 }
 
 fn iso8601(ts: i64) -> Value {
@@ -831,17 +852,17 @@ pub async fn snooze(
         anyhow::bail!("--until must be in the future");
     }
 
-    let mut connectors = HashMap::new();
+    let mut connectors = ConnectorCache::default();
     let mut results = Vec::new();
 
     for message_id in message_ids {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
-            Err(_) => {
+            Err(e) => {
                 results.push(json!({
                     "message_id": message_id,
                     "is_snoozed": false,
-                    "error": "message not found",
+                    "error": e.to_string(),
                 }));
                 continue;
             }
@@ -858,27 +879,31 @@ pub async fn snooze(
         // Archive first, then record the snooze: the daemon ends a snooze as
         // soon as a message of its group is unarchived.
         let archived = db.mark_message_archived_with_context(&msg.id)?;
-        let remote_synced = match connector_for_message(&mut connectors, cfg, store_path, &msg) {
-            Some(conn) => {
+        let remote_error = match connectors.get(cfg, store_path, &msg) {
+            Ok(conn) => {
                 sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived).await?
             }
-            None => false,
+            Err(e) => Some(e),
         };
         let snooze = db.snooze_message(&msg, now, until_ts)?;
 
-        results.push(json!({
+        let mut row = json!({
             "message_id": message_id,
             "is_snoozed": true,
             "snoozed_until": iso8601(snooze.snoozed_until),
             "archived_count": archived.len(),
-            "remote_synced": remote_synced,
-        }));
+            "remote_synced": remote_error.is_none(),
+        });
+        if let Some(e) = remote_error {
+            row["remote_error"] = json!(e);
+        }
+        results.push(row);
     }
 
     if results.iter().any(|r| r["is_snoozed"] == true) {
         warn_if_no_daemon(store_path);
     }
-    Ok(json!({ "data": results, "error": null }))
+    Ok(batch_envelope(results))
 }
 
 /// Put snoozed messages back in the inbox now and forget their snooze.
@@ -892,17 +917,17 @@ pub async fn unsnooze(
         anyhow::bail!("at least one message ID is required");
     }
 
-    let mut connectors = HashMap::new();
+    let mut connectors = ConnectorCache::default();
     let mut results = Vec::new();
 
     for message_id in message_ids {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
-            Err(_) => {
+            Err(e) => {
                 results.push(json!({
                     "message_id": message_id,
                     "is_snoozed": false,
-                    "error": "message not found",
+                    "error": e.to_string(),
                 }));
                 continue;
             }
@@ -916,32 +941,37 @@ pub async fn unsnooze(
             continue;
         };
 
-        let remote_synced = match (
-            connector_for_message(&mut connectors, cfg, store_path, &msg),
+        let remote_error = match (
+            connectors.get(cfg, store_path, &msg),
             db.get_conversation(&snooze.conversation_id)?,
         ) {
-            (Some(conn), Some(conv)) => {
+            (Ok(conn), Some(conv)) => {
                 match conn.unarchive(&msg.external_id, &conv.external_id).await {
-                    Ok(()) => true,
+                    Ok(()) => None,
                     Err(e) => {
                         warn!(message_id = %msg.id, error = %e, "remote unarchive failed");
-                        false
+                        Some(format!("remote unarchive failed: {e}"))
                     }
                 }
             }
-            _ => false,
+            (Err(e), _) => Some(e),
+            (Ok(_), None) => Some("conversation not found".to_string()),
         };
         let unarchived = db.cancel_snooze(&snooze)?;
 
-        results.push(json!({
+        let mut row = json!({
             "message_id": message_id,
             "is_snoozed": false,
             "unarchived_count": unarchived,
-            "remote_synced": remote_synced,
-        }));
+            "remote_synced": remote_error.is_none(),
+        });
+        if let Some(e) = remote_error {
+            row["remote_error"] = json!(e);
+        }
+        results.push(row);
     }
 
-    Ok(json!({ "data": results, "error": null }))
+    Ok(batch_envelope(results))
 }
 
 /// Active snoozes, soonest wake-up first: each entry is the snoozed message
@@ -970,21 +1000,23 @@ pub fn list_snoozes(db: &Database) -> anyhow::Result<Value> {
 
 /// Push an archive to the remote service for every row that was just archived,
 /// grouped by conversation so connectors with a bulk endpoint issue one call per
-/// conversation instead of one per message. Returns whether every call succeeded.
+/// conversation instead of one per message. Returns the remote error, if
+/// any call failed.
 async fn sync_remote_archive(
     db: &Database,
     conn: &dyn Connector,
     msg: &void_core::models::Message,
     conv_external_id: &str,
     archived: &[void_core::models::Message],
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<String>> {
     if archived.is_empty() {
         // Nothing newly archived: still push the resolved message so remote
         // state converges even when the local row was already archived.
         return Ok(conn
             .archive(&msg.external_id, conv_external_id)
             .await
-            .is_ok());
+            .err()
+            .map(|e| format!("remote archive failed: {e}")));
     }
 
     let mut conv_ext_cache: HashMap<String, String> = HashMap::new();
@@ -1008,14 +1040,14 @@ async fn sync_remote_archive(
             .push(archived_msg.external_id.as_str());
     }
 
-    let mut synced = true;
+    let mut errors = Vec::new();
     for (peer_conv_ext, external_ids) in &by_conversation {
         if let Err(e) = conn.archive_batch(external_ids, peer_conv_ext).await {
             warn!(conversation = %peer_conv_ext, error = %e, "remote archive failed");
-            synced = false;
+            errors.push(e.to_string());
         }
     }
-    Ok(synced)
+    Ok((!errors.is_empty()).then(|| format!("remote archive failed: {}", errors.join("; "))))
 }
 
 /// `--at` schedules a plain Slack text message: refuse the options it would
@@ -1271,11 +1303,11 @@ mod tests {
             stub_message("m3", "c2", "ts-3"),
         ];
 
-        let synced = sync_remote_archive(&db, &conn, &archived[0], "C111", &archived)
+        let error = sync_remote_archive(&db, &conn, &archived[0], "C111", &archived)
             .await
             .expect("sync");
 
-        assert!(synced);
+        assert_eq!(error, None);
         assert!(conn.singles.lock().unwrap().is_empty());
         let mut batches = conn.batches.lock().unwrap().clone();
         batches.sort();
@@ -1299,11 +1331,11 @@ mod tests {
         let conn = RecordingConnector::new();
         let msg = stub_message("m1", "c1", "ts-1");
 
-        let synced = sync_remote_archive(&db, &conn, &msg, "C111", &[])
+        let error = sync_remote_archive(&db, &conn, &msg, "C111", &[])
             .await
             .expect("sync");
 
-        assert!(synced);
+        assert_eq!(error, None);
         assert!(conn.batches.lock().unwrap().is_empty());
         assert_eq!(
             *conn.singles.lock().unwrap(),
@@ -1591,7 +1623,9 @@ type = "slack"
 
         let until = chrono::Utc::now().timestamp() + 60;
         let value = run(snooze(&db, &cfg, &store, &["nope".to_string()], until)).unwrap();
-        assert_eq!(value["data"][0]["error"], "message not found");
+        let err = value["data"][0]["error"].as_str().unwrap();
+        assert!(err.contains("not found"), "{err}");
+        assert_eq!(value["error"], "1 of 1 item(s) failed");
     }
 
     #[test]

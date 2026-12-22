@@ -73,3 +73,20 @@ fn channels_lists_only_channel_conversations() {
         .stdout(predicate::str::contains("general-announcements"))
         .stdout(predicate::str::contains("Direct With Alice").not());
 }
+
+/// CLI-21: a batch where an item failed exits non-zero, with the per-item
+/// rows on stdout and a top-level `error`.
+#[test]
+fn archive_with_unknown_id_exits_non_zero() {
+    let sb = SeededStore::new();
+    let out = sb
+        .cmd()
+        .args(["archive", "no-such-message"])
+        .output()
+        .expect("run void");
+    assert!(!out.status.success(), "{out:?}");
+    let stdout: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json envelope");
+    assert_eq!(stdout["error"], "1 of 1 item(s) failed");
+    assert_eq!(stdout["data"][0]["message_id"], "no-such-message");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 of 1 item(s) failed"));
+}

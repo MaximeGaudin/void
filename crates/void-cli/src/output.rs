@@ -31,10 +31,11 @@ pub fn emit<T: serde::Serialize>(data: T) -> anyhow::Result<()> {
     emit_envelope(&json_wrap(data))
 }
 
-/// Print an envelope already built by the service layer.
+/// Print an envelope already built by the service layer. A non-null
+/// top-level `error` (a batch where items failed) makes the command fail
+/// after printing (see [`crate::service::emit`]).
 pub fn emit_envelope(envelope: &serde_json::Value) -> anyhow::Result<()> {
-    println!("{}", crate::service::render(envelope)?);
-    Ok(())
+    crate::service::emit(envelope)
 }
 
 /// A list flag (repeatable and comma-separated) as the comma-separated
