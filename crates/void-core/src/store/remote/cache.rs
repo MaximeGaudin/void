@@ -119,11 +119,16 @@ pub fn now_secs() -> u64 {
 }
 
 /// Whether something fetched at `fetched_at` is younger than `ttl_secs`.
+///
+/// A timestamp in the future (the clock was ahead when it was written and
+/// has been corrected since) is never fresh: otherwise the copy would count
+/// as fresh until the clock caught up.
 pub fn cache_is_fresh(fetched_at: u64, ttl_secs: u64) -> bool {
     if ttl_secs == 0 {
         return false;
     }
-    now_secs().saturating_sub(fetched_at) < ttl_secs
+    let now = now_secs();
+    fetched_at <= now && now - fetched_at < ttl_secs
 }
 
 /// Whether a refresh failed less than [`FAILED_REFRESH_RETRY_SECS`] ago.

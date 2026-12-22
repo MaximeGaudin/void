@@ -796,5 +796,9 @@ mod ssh_tests {
         assert!(cache_is_fresh(now, 30));
         assert!(!cache_is_fresh(now.saturating_sub(60), 30));
         assert!(!cache_is_fresh(now, 0));
+        assert!(
+            !cache_is_fresh(now + 3600, 30),
+            "a timestamp from a clock that was ahead is stale"
+        );
     }
 }
