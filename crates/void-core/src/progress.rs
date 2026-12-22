@@ -8,7 +8,8 @@ use std::time::Instant;
 pub struct BackfillProgress {
     connector: String,
     start: Instant,
-    last_print: Instant,
+    /// `None` until the first line is printed, so the first update prints.
+    last_print: Option<Instant>,
     interval_secs: f64,
 
     pub items: u64,
@@ -24,11 +25,10 @@ pub struct BackfillProgress {
 
 impl BackfillProgress {
     pub fn new(connector: &str, items_label: &str) -> Self {
-        let epoch = Instant::now() - std::time::Duration::from_secs(120);
         Self {
             connector: connector.into(),
             start: Instant::now(),
-            last_print: epoch,
+            last_print: None,
             interval_secs: 2.0,
             items: 0,
             items_label: items_label.into(),
@@ -69,13 +69,16 @@ impl BackfillProgress {
     }
 
     fn maybe_print(&mut self) {
-        if self.last_print.elapsed().as_secs_f64() >= self.interval_secs {
+        if self
+            .last_print
+            .is_none_or(|t| t.elapsed().as_secs_f64() >= self.interval_secs)
+        {
             self.print();
         }
     }
 
     fn print(&mut self) {
-        self.last_print = Instant::now();
+        self.last_print = Some(Instant::now());
         let elapsed = self.start.elapsed().as_secs_f64();
 
         let mut parts = Vec::with_capacity(6);
@@ -168,6 +171,20 @@ fn format_duration(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_update_prints_then_rate_limits() {
+        let mut p = BackfillProgress::new("test", "messages");
+        assert!(p.last_print.is_none());
+        p.inc_page();
+        let first = p.last_print.expect("first update prints");
+        p.inc_page();
+        assert_eq!(
+            p.last_print,
+            Some(first),
+            "second update within 2 s is quiet"
+        );
+    }
 
     #[test]
     fn format_duration_seconds() {
