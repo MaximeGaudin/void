@@ -488,3 +488,52 @@ async fn get_client_reuses_the_token_between_polls() {
     // The file is gone: only the cached token can serve this call.
     c.get_client().await.expect("token served from memory");
 }
+
+// CAL-12: an RSVP sends every other guest back unchanged (optional flag,
+// display name, resource, attendee without email) and only edits the owner.
+#[tokio::test]
+async fn rsvp_round_trips_other_guests_fields() {
+    let server = MockServer::start().await;
+    let event = serde_json::json!({
+        "id": "ev1", "summary": "Review",
+        "start": {"dateTime": "2026-09-30T07:00:00Z"}, "end": {"dateTime": "2026-09-30T07:30:00Z"},
+        "attendees": [
+            {"email": "carol@example.com", "displayName": "Carol", "optional": true,
+             "responseStatus": "accepted", "comment": "late", "additionalGuests": 1},
+            {"id": "room-1", "displayName": "Room 1", "resource": true, "responseStatus": "accepted"},
+            {"email": "owner@example.com", "responseStatus": "needsAction", "self": true}
+        ]
+    });
+    let event_path = format!("{EVENTS}/ev1");
+    Mock::given(method("GET"))
+        .and(path(event_path.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(event.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(event_path))
+        .respond_with(ResponseTemplate::new(200).set_body_json(event))
+        .mount(&server)
+        .await;
+    let api = crate::api::CalendarApiClient::with_base_url("t", &server.uri());
+    super::events::respond_with_client(&api, "primary", "ev1", None, "declined", Some("sorry"))
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let patch = reqs.iter().find(|r| r.method.as_str() == "PATCH").unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+    let atts = body["attendees"].as_array().unwrap();
+    assert_eq!(
+        atts[0],
+        serde_json::json!({"email": "carol@example.com", "displayName": "Carol", "optional": true,
+            "responseStatus": "accepted", "comment": "late", "additionalGuests": 1})
+    );
+    assert_eq!(
+        atts[1],
+        serde_json::json!({"id": "room-1", "displayName": "Room 1", "resource": true,
+            "responseStatus": "accepted"})
+    );
+    assert!(atts[1].get("email").is_none(), "no empty email invented");
+    assert_eq!(atts[2]["responseStatus"], "declined");
+    assert_eq!(atts[2]["comment"], "sorry");
+}

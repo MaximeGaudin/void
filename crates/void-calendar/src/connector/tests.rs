@@ -109,6 +109,7 @@ fn map_event_with_meet() {
             email: Some("alice@example.com".into()),
             response_status: Some("accepted".into()),
             is_self: None,
+            ..Default::default()
         }]),
         conference_data: Some(ConferenceData {
             entry_points: Some(vec![EntryPoint {
@@ -614,6 +615,7 @@ fn attendee(email: &str, is_self: Option<bool>) -> EventAttendee {
         email: Some(email.into()),
         response_status: Some("needsAction".into()),
         is_self,
+        ..Default::default()
     }
 }
 

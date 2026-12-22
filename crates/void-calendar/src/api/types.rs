@@ -64,14 +64,27 @@ pub struct EventDateTime {
     pub date: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// One guest of an event, as Google returns it.
+///
+/// Every field Google sends is kept (`extra`: `displayName`, `optional`,
+/// `resource`, `additionalGuests`, `comment`, `organizer`, …) and sent back
+/// unchanged by an RSVP: a PATCH of `attendees` replaces the whole list, so a
+/// field that is not echoed would be dropped from other guests.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct EventAttendee {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    #[serde(rename = "responseStatus")]
+    #[serde(
+        rename = "responseStatus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub response_status: Option<String>,
     /// Set by Google on the attendee entry that is the authenticated user.
-    #[serde(rename = "self", default)]
+    #[serde(rename = "self", default, skip_serializing_if = "Option::is_none")]
     pub is_self: Option<bool>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,21 +165,11 @@ pub struct UpdateEventRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<EventDateTimeRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub attendees: Option<Vec<AttendeeResponseRequest>>,
+    pub attendees: Option<Vec<EventAttendee>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transparency: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttendeeResponseRequest {
-    pub email: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub response_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
