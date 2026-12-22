@@ -454,3 +454,32 @@ async fn search_messages_saved_parses_response() {
     assert_eq!(resp.messages.matches[0].channel.id, "C1");
     assert_eq!(resp.messages.matches[0].text.as_deref(), Some("saved item"));
 }
+
+/// SLK-09: a GET whose connection drops before any response is retried.
+#[tokio::test]
+async fn get_retries_after_dropped_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        // First connection: read the request, then hang up.
+        let (mut first, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = first.read(&mut buf).await;
+        drop(first);
+        // Second connection: answer properly.
+        let (mut second, _) = listener.accept().await.unwrap();
+        let _ = second.read(&mut buf).await;
+        let body = r#"{"ok":true,"members":[{"id":"U1","name":"alice"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        second.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let api = SlackApiClient::with_base_url("xoxp-test", &format!("http://{addr}")).unwrap();
+    let resp = api.users_list(None, 10).await.unwrap();
+    assert_eq!(resp.members.len(), 1);
+}

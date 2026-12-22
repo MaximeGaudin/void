@@ -56,20 +56,22 @@ impl SlackApiClient {
     }
 
     /// Call apps.connections.open with an app-level token to get a WebSocket URL for Socket Mode.
+    ///
+    /// Goes through the retry helper (429, 5xx, transport errors): opening a
+    /// connection twice is harmless.
     pub async fn connections_open(
         &self,
         app_token: &str,
     ) -> Result<ConnectionsOpenResponse, SlackError> {
-        let resp = self
-            .http
-            .post(format!("{}/apps.connections.open", self.base_url))
-            .bearer_auth(app_token)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send()
-            .await?;
-
-        let slack_resp: SlackResponse<ConnectionsOpenResponse> = resp.json().await?;
-        slack_resp.into_result()
+        let url = format!("{}/apps.connections.open", self.base_url);
+        self.request_with_retry("apps.connections.open", true, || {
+            self.http
+                .post(&url)
+                .bearer_auth(app_token)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send()
+        })
+        .await
     }
 
     pub async fn chat_schedule_message(

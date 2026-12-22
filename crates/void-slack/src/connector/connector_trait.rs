@@ -93,6 +93,15 @@ impl Connector for SlackConnector {
             }
         };
 
+        // Dropping the backfill on cancellation also interrupts any
+        // rate-limit sleep inside it.
+        let backfill_task = async {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = backfill_task => {}
+            }
+        };
+
         let (_, socket_result) = tokio::join!(backfill_task, self.run_socket_mode(&db, &cancel));
         socket_result
     }

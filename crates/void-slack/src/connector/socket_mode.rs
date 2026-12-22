@@ -28,6 +28,49 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// Pause before reopening the socket after a disconnect.
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
+/// Socket connection timing (overridable in tests).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SocketTiming {
+    /// Limit for the WebSocket TCP + TLS + upgrade handshake.
+    pub connect_timeout: Duration,
+    /// First reconnect delay after a failure; doubles up to `backoff_max`.
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Default for SocketTiming {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(15),
+            backoff_base: Duration::from_secs(5),
+            backoff_max: Duration::from_secs(300),
+        }
+    }
+}
+
+impl SocketTiming {
+    /// Delay before the next attempt after `failures` consecutive failures.
+    pub(crate) fn backoff(&self, failures: u32) -> Duration {
+        let factor = 1u32 << failures.saturating_sub(1).min(16);
+        self.backoff_base
+            .saturating_mul(factor)
+            .min(self.backoff_max)
+    }
+}
+
+/// `apps.connections.open` errors that retrying cannot fix.
+pub(crate) fn is_fatal_socket_error(err: &crate::error::SlackError) -> bool {
+    const FATAL: &[&str] = &[
+        "invalid_auth",
+        "not_authed",
+        "not_allowed_token_type",
+        "account_inactive",
+        "token_revoked",
+        "token_expired",
+    ];
+    matches!(err, crate::error::SlackError::Api(msg) if FATAL.iter().any(|f| msg.contains(f)))
+}
+
 /// Work handed from the socket loop to the catch-up worker on disconnect.
 #[derive(Default)]
 struct ReconnectWork {
@@ -112,33 +155,70 @@ impl SlackConnector {
         work: &ReconnectWork,
     ) -> anyhow::Result<()> {
         // Warm the shared user directory (deduplicated with the catch-up).
-        self.users().await;
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = self.users() => {}
+        }
 
+        let timing = self.socket_timing;
+        let mut failures = 0u32;
         loop {
             if cancel.is_cancelled() {
                 info!(connection_id = %self.connection_id, "Slack sync cancelled");
                 return Ok(());
             }
+            if failures > 0 {
+                let delay = timing.backoff(failures);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
 
-            let wss_url = match self.api.connections_open(&self.app_token).await {
+            let opened = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                r = self.api.connections_open(&self.app_token) => r,
+            };
+            let wss_url = match opened {
                 Ok(resp) => resp.url,
+                Err(e) if is_fatal_socket_error(&e) => {
+                    // Retrying cannot fix a rejected app token: let the sync
+                    // engine report it and apply its own backoff.
+                    return Err(anyhow::anyhow!(
+                        "Slack rejected the app token for Socket Mode ({e}). Run `void setup` to fix the Slack connection."
+                    ));
+                }
                 Err(e) => {
-                    error!(connection_id = %self.connection_id, error = %e, "failed to open Socket Mode connection");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    failures += 1;
+                    error!(connection_id = %self.connection_id, error = %e, failures, "failed to open Socket Mode connection");
                     continue;
                 }
             };
 
             info!(connection_id = %self.connection_id, "connecting to Slack Socket Mode");
 
-            let (ws_stream, _) = match tokio_tungstenite::connect_async(&wss_url).await {
-                Ok(conn) => conn,
-                Err(e) => {
-                    error!(connection_id = %self.connection_id, error = %e, "WebSocket connect failed");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+            let connect = tokio::time::timeout(
+                timing.connect_timeout,
+                tokio_tungstenite::connect_async(&wss_url),
+            );
+            let connected = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                r = connect => r,
+            };
+            let (ws_stream, _) = match connected {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(e)) => {
+                    failures += 1;
+                    error!(connection_id = %self.connection_id, error = %e, failures, "WebSocket connect failed");
+                    continue;
+                }
+                Err(_) => {
+                    failures += 1;
+                    error!(connection_id = %self.connection_id, timeout_secs = timing.connect_timeout.as_secs(), failures, "WebSocket connect timed out");
                     continue;
                 }
             };
+            failures = 0;
             void_core::status!("[slack:{}] Socket Mode connected", self.connection_id);
             let (mut ws_tx, mut ws_rx) = ws_stream.split();
 

@@ -562,12 +562,22 @@ async fn start_sync_runs_saved_sync_without_backfill_or_catch_up() {
 
     let connector = test_connector(&server.uri());
 
+    run_start_sync_briefly(&connector, std::sync::Arc::new(db)).await;
+}
+
+/// Run `start_sync` for a moment, then cancel it (cancellation interrupts
+/// the catch-up, so it must not be cancelled up front).
+async fn run_start_sync_briefly(
+    connector: &SlackConnector,
+    db: std::sync::Arc<void_core::db::Database>,
+) {
     let cancel = tokio_util::sync::CancellationToken::new();
-    cancel.cancel();
-    connector
-        .start_sync(std::sync::Arc::new(db), cancel)
-        .await
-        .unwrap();
+    let stopper = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(connector.start_sync(db, cancel.clone()), stopper);
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -1197,9 +1207,7 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
 
     let connector = test_connector(&server.uri());
 
-    let cancel = tokio_util::sync::CancellationToken::new();
-    cancel.cancel();
-    connector.start_sync(db.clone(), cancel).await.unwrap();
+    run_start_sync_briefly(&connector, db.clone()).await;
 
     let new_msg = db
         .get_message("test-slack-1741800000.000200")

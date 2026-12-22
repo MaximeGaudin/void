@@ -150,3 +150,100 @@ async fn reconnects_before_catch_up_completes() {
         .unwrap()
         .unwrap();
 }
+
+/// SLK-09: a rejected app token ends Socket Mode with an error instead of
+/// retrying every 5 seconds forever.
+#[tokio::test]
+async fn rejected_app_token_is_fatal() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![]).await;
+    Mock::given(method("POST"))
+        .and(path("/apps.connections.open"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "invalid_auth"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        test_connector(&server.uri()).run_socket_mode(&db, &cancel),
+    )
+    .await
+    .expect("must not loop");
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("void setup"), "{err}");
+}
+
+/// SLK-09: a WebSocket handshake that never completes times out and the
+/// connection is retried, instead of blocking Socket Mode forever.
+#[tokio::test]
+async fn stalled_websocket_handshake_times_out_and_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}/", listener.local_addr().unwrap());
+    let (tx, mut accepted) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream); // accept, never answer the upgrade
+            let _ = tx.send(());
+        }
+    });
+
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![]).await;
+    mount_connections_open(&server, &ws_url).await;
+    let mut connector = test_connector(&server.uri());
+    connector.socket_timing = super::socket_mode::SocketTiming {
+        connect_timeout: Duration::from_millis(200),
+        backoff_base: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(100),
+    };
+    let db = Database::open_in_memory().unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let run = connector.run_socket_mode(&db, &cancel);
+    let check = async {
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(3), accepted.recv())
+                .await
+                .expect("a new connection attempt after the timeout")
+                .unwrap();
+        }
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(run, check);
+    result.unwrap();
+}
+
+/// SLK-09: cancellation is observed during a long `Retry-After` wait.
+#[tokio::test]
+async fn cancellation_interrupts_rate_limit_wait() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/users.list"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "100000"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search.messages"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "100000"))
+        .mount(&server)
+        .await;
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let connector = test_connector(&server.uri());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stopper = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+    };
+    use void_core::connector::Connector;
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(connector.start_sync(db, cancel.clone()), stopper)
+    })
+    .await
+    .expect("shutdown must not wait for Retry-After");
+    result.unwrap();
+}

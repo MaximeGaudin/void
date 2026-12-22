@@ -54,6 +54,7 @@ pub struct SlackConnector {
     pub(crate) config_token_error: Mutex<Option<String>>,
     /// Workspace users, shared by every sync path.
     pub(crate) users: users::UserDirectory,
+    pub(crate) socket_timing: socket_mode::SocketTiming,
 }
 
 fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
@@ -103,6 +104,7 @@ impl SlackConnector {
             config_token_unsaved: AtomicBool::new(false),
             config_token_error: Mutex::new(None),
             users: users::UserDirectory::default(),
+            socket_timing: socket_mode::SocketTiming::default(),
         })
     }
 
