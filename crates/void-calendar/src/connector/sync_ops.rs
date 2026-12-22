@@ -34,9 +34,10 @@ impl CalendarConnector {
         let token = match cached {
             Some(token) => token,
             None => {
-                let token = void_gmail::auth::fresh_token(
+                super::migrate_legacy_token(&self.store_path, &self.connection_id);
+                let token = void_gmail::auth::fresh_token_at(
                     &self.http,
-                    &self.store_path,
+                    &super::calendar_token_path(&self.store_path, &self.connection_id),
                     &self.connection_id,
                     self.credentials_file.as_deref(),
                 )

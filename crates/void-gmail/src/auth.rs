@@ -298,6 +298,18 @@ pub async fn fresh_token(
     credentials_file: Option<&str>,
 ) -> Result<TokenCache, GmailError> {
     let token_path = token_cache_path(store_path, connection_id);
+    fresh_token_at(http, &token_path, connection_id, credentials_file).await
+}
+
+/// [`fresh_token`] for the token cache at `token_path` (Calendar keeps its
+/// own file, see `void_calendar::connector::calendar_token_path`).
+pub async fn fresh_token_at(
+    http: &reqwest::Client,
+    token_path: &Path,
+    connection_id: &str,
+    credentials_file: Option<&str>,
+) -> Result<TokenCache, GmailError> {
+    let token_path = token_path.to_path_buf();
     let cache = TokenCache::load(&token_path)?;
     if !cache.expires_within(60) {
         debug!(connection_id, "token fresh, reusing");

@@ -474,7 +474,7 @@ fn multi_day_all_day_event_covers_its_days() {
 #[tokio::test]
 async fn get_client_reuses_the_token_between_polls() {
     let dir = tempfile::tempdir().unwrap();
-    let token_path = void_gmail::auth::token_cache_path(dir.path(), "cal");
+    let token_path = super::calendar_token_path(dir.path(), "cal");
     void_gmail::auth::TokenCache {
         access_token: "ya29.live".into(),
         refresh_token: Some("1//r".into()),
@@ -703,4 +703,44 @@ async fn refresh_pulls_changes_before_a_read() {
         .unwrap();
     conn(&server, &["primary"]).refresh(&db).await.unwrap();
     assert_eq!(stored_titles(&db), ["Just booked"]);
+}
+
+// CMD-15: Calendar keeps its own token file; a token stored under the
+// former shared name is copied once and the former file (maybe Gmail's) is
+// left untouched.
+#[tokio::test]
+async fn calendar_token_moves_to_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = void_gmail::auth::token_cache_path(dir.path(), "work");
+    void_gmail::auth::TokenCache {
+        access_token: "ya29.shared".into(),
+        refresh_token: Some("1//r".into()),
+        expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+    }
+    .save(&legacy)
+    .unwrap();
+    let c = CalendarConnector::new("work", None, vec![], dir.path(), 60);
+    c.get_client().await.unwrap();
+    let own = super::calendar_token_path(dir.path(), "work");
+    assert!(own.ends_with("work-calendar-token.json"));
+    assert_eq!(
+        void_gmail::auth::TokenCache::load(&own).unwrap().access_token,
+        "ya29.shared"
+    );
+    assert!(legacy.exists(), "the Gmail-named file is not touched");
+
+    // Once migrated, a new Gmail token no longer reaches Calendar.
+    void_gmail::auth::TokenCache {
+        access_token: "ya29.gmail".into(),
+        refresh_token: Some("1//g".into()),
+        expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+    }
+    .save(&legacy)
+    .unwrap();
+    let c = CalendarConnector::new("work", None, vec![], dir.path(), 60);
+    c.get_client().await.unwrap();
+    assert_eq!(
+        void_gmail::auth::TokenCache::load(&own).unwrap().access_token,
+        "ya29.shared"
+    );
 }

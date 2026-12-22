@@ -27,7 +27,10 @@ inventory::submit! {
 }
 
 fn session_files(store: &Path, connection_id: &str) -> Vec<PathBuf> {
-    vec![store.join(format!("{connection_id}-token.json"))]
+    vec![void_calendar::connector::calendar_token_path(
+        store,
+        connection_id,
+    )]
 }
 
 fn build(

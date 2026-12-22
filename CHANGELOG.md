@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Calendar** — a Calendar connection keeps its OAuth token in `<store>/<id>-calendar-token.json` instead of `<id>-token.json`, the Gmail file name: a Gmail and a Calendar connection with the same id no longer overwrite each other's token. The existing token is copied to the new name on first use (the old file is left for Gmail); re-run `void setup` for the Calendar connection if it was sharing a Gmail token.
 - **Gmail** — `void gmail search` and `void gmail thread` print messages in one shape: each message of a thread now also carries `threadId`, like search results; only the thread view adds `body`. Other field names are unchanged.
 - **Calendar** — `void calendar list` (and the MCP `calendar` tool) no longer cut a range at 200 events silently: the output has a `pagination` block (`total_elements`, `has_more`), and `-n`/`--limit` (MCP `size`) and `--page` fetch the rest. The MCP tool's `week: true` now honours `connection` / `connector`.
 - **WhatsApp** — `void download <id> --out <file>` streams WhatsApp media to the file (through a private part file renamed once complete) instead of holding it in memory, base64-encoded, in both the daemon and the CLI. `--out -` still writes the bytes to stdout.
