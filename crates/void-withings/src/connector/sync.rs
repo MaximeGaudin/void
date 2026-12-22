@@ -21,6 +21,8 @@ const RECHECK_WINDOW_DAYS: i64 = 7;
 
 const STATE_LAST_POLL: &str = "withings_last_poll";
 const STATE_MEAS_LASTUPDATE: &str = "withings_meas_lastupdate";
+/// Prefix of the per-stream "backfill done" marker.
+const STATE_BACKFILLED_PREFIX: &str = "withings_backfilled_";
 /// Device ids stored at least once.
 const STATE_DEVICES_SEEN: &str = "withings_devices_seen";
 
@@ -106,7 +108,6 @@ async fn sync_once_stored(
     show_progress: bool,
 ) -> anyhow::Result<SyncStats> {
     let now = chrono::Utc::now().timestamp();
-    let first_run = db.get_sync_state(connection_id, STATE_LAST_POLL)?.is_none();
     let backfill_start = now - i64::from(backfill_days.max(1)) * 86_400;
 
     let mut progress = show_progress
@@ -123,65 +124,82 @@ async fn sync_once_stored(
         // stream's conversation once its last row aged out (someone weighing
         // in every three weeks), and inserts would then hit the foreign key.
         ensure_conversation(db, connection_id, *stream)?;
-        let result = match stream {
-            Stream::Measures => {
-                sync_measures(
-                    client,
-                    db,
-                    connection_id,
-                    backfill_start,
-                    now,
-                    &mut progress,
-                )
-                .await
+        // Each windowed stream walks the whole backfill until that stream's
+        // own walk once succeeded. One shared "last poll" marker used to end
+        // the backfill of every stream, including one whose walk had failed.
+        let backfilled_key = format!("{STATE_BACKFILLED_PREFIX}{}", stream.id());
+        let windowed = !matches!(stream, Stream::Measures | Stream::Devices);
+        let first_run = windowed && db.get_sync_state(connection_id, &backfilled_key)?.is_none();
+        let walk = async {
+            match stream {
+                Stream::Measures => {
+                    sync_measures(
+                        client,
+                        db,
+                        connection_id,
+                        backfill_start,
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                Stream::Activity => {
+                    sync_activity(
+                        client,
+                        db,
+                        connection_id,
+                        window_start(first_run, backfill_start, now),
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                Stream::Sleep => {
+                    sync_sleep(
+                        client,
+                        db,
+                        connection_id,
+                        window_start(first_run, backfill_start, now),
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                Stream::Workouts => {
+                    sync_workouts(
+                        client,
+                        db,
+                        connection_id,
+                        window_start(first_run, backfill_start, now),
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                Stream::Heart => {
+                    sync_heart(
+                        client,
+                        db,
+                        connection_id,
+                        window_start(first_run, backfill_start, now),
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                // Devices are current state, not history: there is no window to walk.
+                Stream::Devices => sync_devices(client, db, connection_id, &mut progress).await,
             }
-            Stream::Activity => {
-                sync_activity(
-                    client,
-                    db,
-                    connection_id,
-                    window_start(first_run, backfill_start, now),
-                    now,
-                    &mut progress,
-                )
-                .await
-            }
-            Stream::Sleep => {
-                sync_sleep(
-                    client,
-                    db,
-                    connection_id,
-                    window_start(first_run, backfill_start, now),
-                    now,
-                    &mut progress,
-                )
-                .await
-            }
-            Stream::Workouts => {
-                sync_workouts(
-                    client,
-                    db,
-                    connection_id,
-                    window_start(first_run, backfill_start, now),
-                    now,
-                    &mut progress,
-                )
-                .await
-            }
-            Stream::Heart => {
-                sync_heart(
-                    client,
-                    db,
-                    connection_id,
-                    window_start(first_run, backfill_start, now),
-                    now,
-                    &mut progress,
-                )
-                .await
-            }
-            // Devices are current state, not history: there is no window to walk.
-            Stream::Devices => sync_devices(client, db, connection_id, &mut progress).await,
         };
+        // A backfill is history, not news (CORE-04).
+        let result = if first_run {
+            void_core::hooks::without_hooks(walk).await
+        } else {
+            walk.await
+        };
+        if result.is_ok() && first_run && !cancel.is_cancelled() {
+            db.set_sync_state(connection_id, &backfilled_key, &now.to_string())?;
+        }
 
         match result {
             Ok(stream_stats) => {
@@ -959,6 +977,53 @@ mod poll_tests {
             {{"grpid":{grpid},"attrib":0,"date":{},"measures":[{{"value":705,"type":1,"unit":-1}}]}}]}}}}"#,
             chrono::Utc::now().timestamp()
         )
+    }
+
+    /// POLL-12: the sleep walk fails on the first sync; the next sync still
+    /// asks for the whole backfill window, not the last seven days.
+    #[tokio::test]
+    async fn a_stream_that_failed_its_backfill_is_backfilled_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        let server = MockServer::start().await;
+        let start = to_ymd(chrono::Utc::now().timestamp() - 30 * 86_400);
+        Mock::given(method("POST"))
+            .and(path("/v2/sleep"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"status":2554,"body":{}}"#),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/sleep"))
+            .and(body_string_contains(format!("startdateymd={start}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"status":0,"body":{"series":[]}}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/measure"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"status":0,"body":{"activities":[]}}"#),
+            )
+            .mount(&server)
+            .await;
+        let c = client(&server, &token);
+        let streams = [Stream::Activity, Stream::Sleep];
+
+        sync_once(&c, &db, "w", &streams, 30, &cancel, false)
+            .await
+            .unwrap();
+        sync_once(&c, &db, "w", &streams, 30, &cancel, false)
+            .await
+            .unwrap();
+        // The `expect(1)` above checks the second sleep request.
     }
 
     /// POLL-03: an idle device (last session 100 days ago) is stored dated
