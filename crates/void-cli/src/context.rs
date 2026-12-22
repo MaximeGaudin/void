@@ -178,7 +178,10 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
 fn calendar_reads_local_cache(args: &crate::commands::calendar::CalendarArgs) -> bool {
     use crate::commands::calendar::CalendarCommand;
 
-    matches!(args.command, None | Some(CalendarCommand::Week))
+    matches!(
+        args.command,
+        None | Some(CalendarCommand::Week) | Some(CalendarCommand::List(_))
+    )
 }
 
 /// `hook push` copies client files to the remote host itself; every other

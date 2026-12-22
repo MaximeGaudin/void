@@ -1,35 +1,29 @@
 use clap::{Args, Subcommand};
 
-use crate::output::CONNECTOR_FILTER_HELP;
-
 /// Google Calendar `visibility` values.
 const VISIBILITY_VALUES: [&str; 4] = ["default", "public", "private", "confidential"];
 /// Google Calendar `transparency` values.
 const TRANSPARENCY_VALUES: [&str; 2] = ["opaque", "transparent"];
 
+/// `void calendar <subcommand>`; without one, `void calendar` lists today's
+/// events. The list flags given directly to `void calendar` (`--day`,
+/// `--from`, `--to`, `--connection`) are the former spelling of
+/// `void calendar list`, kept hidden.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct CalendarArgs {
     #[command(subcommand)]
     pub command: Option<CalendarCommand>,
-    /// Show events for a specific day (YYYY-MM-DD, "today", "tomorrow", "yesterday")
-    #[arg(long, short, value_parser = crate::commands::time_args::day_arg)]
-    pub day: Option<String>,
-    /// Start date filter (YYYY-MM-DD)
-    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
-    pub from: Option<String>,
-    /// End date filter (YYYY-MM-DD)
-    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
-    pub to: Option<String>,
-    /// Filter by calendar connection
-    #[arg(long)]
-    pub connection: Option<String>,
-    #[arg(long, help = CONNECTOR_FILTER_HELP, value_parser = crate::output::connector_arg)]
-    pub connector: Option<String>,
+    #[command(flatten)]
+    pub legacy: LegacyListArgs,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum CalendarCommand {
-    /// Show this week's events
+    /// List events from the synced calendar (default: today)
+    List(ListArgs),
+    /// This week's events (hidden: `void calendar list --week`)
+    #[command(hide = true)]
     Week,
     /// Create a new calendar event
     Create(CreateEventArgs),
@@ -45,6 +39,79 @@ pub enum CalendarCommand {
     Delete(DeleteEventArgs),
     /// Check attendees' availability (free/busy)
     Availability(AvailabilityArgs),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct ListArgs {
+    /// Events of one day (YYYY-MM-DD, today, tomorrow, yesterday)
+    #[arg(long, short, value_parser = crate::commands::time_args::day_arg, conflicts_with_all = ["from", "to", "week"])]
+    pub day: Option<String>,
+    /// From this day (included)
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
+    pub from: Option<String>,
+    /// To this day (included)
+    #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
+    pub to: Option<String>,
+    /// This week, Monday to Sunday
+    #[arg(long, conflicts_with_all = ["from", "to"])]
+    pub week: bool,
+    /// Filter by calendar connection
+    #[arg(long)]
+    pub connection: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LegacyListArgs {
+    #[arg(long, short, hide = true, value_parser = crate::commands::time_args::day_arg)]
+    pub day: Option<String>,
+    #[arg(long, hide = true, value_parser = crate::commands::time_args::bound_arg)]
+    pub from: Option<String>,
+    #[arg(long, hide = true, value_parser = crate::commands::time_args::bound_arg)]
+    pub to: Option<String>,
+    #[arg(long, hide = true)]
+    pub connection: Option<String>,
+    /// Ignored: every calendar event comes from the calendar connector
+    #[arg(long, hide = true, value_parser = crate::output::connector_arg)]
+    pub connector: Option<String>,
+}
+
+impl CalendarArgs {
+    /// The list request, whatever its spelling; `None` for other subcommands.
+    pub fn list_args(&self) -> Option<ListArgs> {
+        match &self.command {
+            Some(CalendarCommand::List(a)) => Some(a.clone()),
+            Some(CalendarCommand::Week) => Some(ListArgs {
+                week: true,
+                ..Default::default()
+            }),
+            None => Some(ListArgs {
+                day: self.legacy.day.clone(),
+                from: self.legacy.from.clone(),
+                to: self.legacy.to.clone(),
+                week: false,
+                connection: self.legacy.connection.clone(),
+            }),
+            Some(_) => None,
+        }
+    }
+}
+
+/// `calendar respond --status` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ResponseStatus {
+    Accepted,
+    Declined,
+    Tentative,
+}
+
+impl ResponseStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Declined => "declined",
+            Self::Tentative => "tentative",
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -124,9 +191,9 @@ pub struct UpdateEventArgs {
 pub struct RespondEventArgs {
     /// Event ID to respond to
     pub event_id: String,
-    /// Response: accepted, declined, tentative
-    #[arg(long)]
-    pub status: String,
+    /// Your response
+    #[arg(long, value_enum)]
+    pub status: ResponseStatus,
     /// Optional note/comment with your response
     #[arg(long)]
     pub comment: Option<String>,

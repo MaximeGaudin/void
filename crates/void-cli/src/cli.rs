@@ -484,6 +484,80 @@ mod tests {
     }
 
     #[test]
+    fn calendar_list_is_explicit_and_the_old_spellings_match_it() {
+        let list = |args: &[&str]| match parse(args).command {
+            Some(Command::Calendar(c)) => c.list_args().expect("a list request"),
+            other => panic!("expected Calendar, got {other:?}"),
+        };
+        assert_eq!(
+            list(&["void", "calendar"]),
+            list(&["void", "calendar", "list"])
+        );
+        assert_eq!(
+            list(&[
+                "void",
+                "calendar",
+                "--day",
+                "tomorrow",
+                "--connection",
+                "work"
+            ]),
+            list(&[
+                "void",
+                "calendar",
+                "list",
+                "-d",
+                "tomorrow",
+                "--connection",
+                "work"
+            ])
+        );
+        assert_eq!(
+            list(&[
+                "void",
+                "calendar",
+                "--from",
+                "2026-12-01",
+                "--to",
+                "2026-12-31"
+            ]),
+            list(&[
+                "void",
+                "calendar",
+                "list",
+                "--from",
+                "2026-12-01",
+                "--to",
+                "2026-12-31"
+            ])
+        );
+        assert_eq!(
+            list(&["void", "calendar", "week"]),
+            list(&["void", "calendar", "list", "--week"])
+        );
+        // Parent flags with a subcommand, contradictory ranges, bad status.
+        parse_err(&["void", "calendar", "--from", "2026-12-01", "week"]);
+        parse_err(&["void", "calendar", "list", "--week", "--from", "2026-12-01"]);
+        parse_err(&[
+            "void",
+            "calendar",
+            "list",
+            "--day",
+            "today",
+            "--to",
+            "2026-12-01",
+        ]);
+        let err = parse_err(&["void", "calendar", "respond", "e1", "--status", "maybe"]);
+        assert_eq!(err.exit_code(), 2);
+        assert!(context::runs_with_local_cache(
+            parse(&["void", "calendar", "list", "--week"])
+                .command
+                .as_ref()
+                .unwrap()
+        ));
+    }
+
+    #[test]
     fn snooze_requires_until_and_ids_unless_listing() {
         parse_err(&["void", "snooze", "m1"]);
         parse_err(&["void", "snooze", "--until", "3h"]);

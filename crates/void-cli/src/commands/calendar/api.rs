@@ -110,14 +110,6 @@ pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
 }
 
 pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
-    let valid = ["accepted", "declined", "tentative"];
-    if !valid.contains(&args.status.as_str()) {
-        anyhow::bail!(
-            "Invalid status \"{}\". Must be one of: accepted, declined, tentative.",
-            args.status
-        );
-    }
-
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
@@ -125,7 +117,7 @@ pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
         .respond_to_event(
             &args.event_id,
             args.email.as_deref(),
-            &args.status,
+            args.status.as_str(),
             args.comment.as_deref(),
             &db,
         )
@@ -133,7 +125,8 @@ pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
 
     eprintln!(
         "Responded \"{}\" to event \"{}\".",
-        args.status, event.title
+        args.status.as_str(),
+        event.title
     );
     emit([event])
 }
