@@ -20,6 +20,8 @@ const NEVER_RAN_LOOKBACK_SECS: i64 = 7 * 24 * 3600;
 pub(crate) enum Verdict {
     Ok,
     Disabled,
+    /// Never ran, and its first run is not due yet (a hook created just now).
+    NotYet(String),
     Stale(String),
 }
 
@@ -27,11 +29,14 @@ pub(crate) enum Verdict {
 ///
 /// `hooks` is `Err` when the hook list could not be read (e.g. remote SSH
 /// failure). `db` is the store holding `hook_logs` (in remote mode, the
-/// synced snapshot of the remote daemon's database).
+/// synced snapshot of the remote daemon's database). `created_at` gives a
+/// hook's creation time (its file's mtime) when known, so a hook that has
+/// never run is only judged on what happened since it was created.
 pub(crate) fn report(
     hooks: Result<Vec<Hook>, String>,
     source: &str,
     db: Option<&Database>,
+    created_at: &dyn Fn(&str) -> Option<i64>,
 ) -> usize {
     eprintln!();
     let hooks = match hooks {
@@ -59,13 +64,13 @@ pub(crate) fn report(
     let mut issues = 0;
     for hook in &hooks {
         let last = runs.iter().find(|r| r.hook_name == hook.name);
-        let verdict = assess(hook, last, now, |connector, since| {
+        let verdict = assess(hook, last, created_at(&hook.name), now, |connector, since| {
             db.and_then(|db| db.count_messages_synced_since(connector, since).ok())
                 .unwrap_or(0)
         });
         let tag = match verdict {
             Verdict::Ok => "[OK]",
-            Verdict::Disabled => "[--]",
+            Verdict::Disabled | Verdict::NotYet(_) => "[--]",
             Verdict::Stale(_) => {
                 issues += 1;
                 "[!!]"
@@ -78,7 +83,7 @@ pub(crate) fn report(
             last_run_label(last)
         );
         match verdict {
-            Verdict::Stale(reason) => eprintln!("       {reason}"),
+            Verdict::Stale(reason) | Verdict::NotYet(reason) => eprintln!("       {reason}"),
             Verdict::Disabled => eprintln!("       disabled"),
             Verdict::Ok => {}
         }
@@ -89,6 +94,7 @@ pub(crate) fn report(
 pub(crate) fn assess(
     hook: &Hook,
     last: Option<&HookRunSummary>,
+    created_at: Option<i64>,
     now: i64,
     messages_since: impl Fn(Option<&str>, i64) -> i64,
 ) -> Verdict {
@@ -107,7 +113,11 @@ pub(crate) fn assess(
             if last_at.is_some_and(|t| now - t < stale_after) {
                 return Verdict::Ok;
             }
-            let since = last_at.unwrap_or(now - stale_after);
+            // A hook that never ran is only accountable for messages that
+            // arrived after it was created.
+            let since = last_at.unwrap_or_else(|| {
+                created_at.map_or(now - stale_after, |c| c.max(now - stale_after))
+            });
             let pending = messages_since(connector.as_deref(), since);
             if pending == 0 {
                 return Verdict::Ok;
@@ -129,7 +139,9 @@ pub(crate) fn assess(
                 Ok(c) => c,
                 Err(e) => return Verdict::Stale(format!("invalid cron expression '{cron}': {e}")),
             };
-            let reference = last_at.unwrap_or(now - NEVER_RAN_LOOKBACK_SECS);
+            let lookback = now - NEVER_RAN_LOOKBACK_SECS;
+            let reference =
+                last_at.unwrap_or_else(|| created_at.map_or(lookback, |c| c.max(lookback)));
             let Some(reference) = chrono::DateTime::from_timestamp(reference, 0) else {
                 return Verdict::Ok;
             };
@@ -142,7 +154,13 @@ pub(crate) fn assess(
                 SCHEDULE_GRACE_SECS
             };
             if expected.timestamp() + grace >= now {
-                return Verdict::Ok;
+                return match last_at {
+                    Some(_) => Verdict::Ok,
+                    None => Verdict::NotYet(format!(
+                        "never ran yet; first run due {}",
+                        expected.format("%Y-%m-%d %H:%M UTC")
+                    )),
+                };
             }
             Verdict::Stale(format!(
                 "missed scheduled run due {} — is the sync daemon loading this hook?",
@@ -210,14 +228,14 @@ mod tests {
     fn disabled_hook_is_not_assessed() {
         let mut h = hook(slack());
         h.enabled = false;
-        assert_eq!(assess(&h, None, NOW, |_, _| 100), Verdict::Disabled);
+        assert_eq!(assess(&h, None, None, NOW, |_, _| 100), Verdict::Disabled);
     }
 
     #[test]
     fn message_hook_recent_run_is_ok() {
         let last = run_at(NOW - 3600);
         assert_eq!(
-            assess(&hook(slack()), Some(&last), NOW, |_, _| 500),
+            assess(&hook(slack()), Some(&last), None, NOW, |_, _| 500),
             Verdict::Ok
         );
     }
@@ -226,7 +244,7 @@ mod tests {
     fn message_hook_stale_when_messages_pile_up() {
         let last = run_at(NOW - 12 * 24 * 3600);
         let seen = std::cell::Cell::new(None);
-        let verdict = assess(&hook(slack()), Some(&last), NOW, |connector, since| {
+        let verdict = assess(&hook(slack()), Some(&last), None, NOW, |connector, since| {
             seen.set(Some((connector.map(str::to_string), since)));
             1551
         });
@@ -239,7 +257,7 @@ mod tests {
 
     #[test]
     fn message_hook_never_ran_with_traffic_is_stale() {
-        let verdict = assess(&hook(slack()), None, NOW, |_, _| 3);
+        let verdict = assess(&hook(slack()), None, None, NOW, |_, _| 3);
         assert!(matches!(verdict, Verdict::Stale(ref r) if r.contains("never ran")));
     }
 
@@ -247,7 +265,7 @@ mod tests {
     fn message_hook_idle_without_messages_is_ok() {
         let last = run_at(NOW - 5 * 24 * 3600);
         assert_eq!(
-            assess(&hook(slack()), Some(&last), NOW, |_, _| 0),
+            assess(&hook(slack()), Some(&last), None, NOW, |_, _| 0),
             Verdict::Ok
         );
     }
@@ -262,7 +280,7 @@ mod tests {
             utc_offset_hours: Some(0),
         });
         let last = run_at(NOW - 48 * 3600);
-        assert_eq!(assess(&h, Some(&last), NOW, |_, _| 10), Verdict::Ok);
+        assert_eq!(assess(&h, Some(&last), None, NOW, |_, _| 10), Verdict::Ok);
     }
 
     #[test]
@@ -272,11 +290,11 @@ mod tests {
         });
         let last = run_at(NOW - 5 * 3600);
         assert!(matches!(
-            assess(&h, Some(&last), NOW, |_, _| 0),
+            assess(&h, Some(&last), None, NOW, |_, _| 0),
             Verdict::Stale(_)
         ));
         let recent = run_at(NOW - 30 * 60);
-        assert_eq!(assess(&h, Some(&recent), NOW, |_, _| 0), Verdict::Ok);
+        assert_eq!(assess(&h, Some(&recent), None, NOW, |_, _| 0), Verdict::Ok);
     }
 
     #[test]
@@ -284,17 +302,53 @@ mod tests {
         let h = hook(Trigger::Schedule {
             cron: "not a cron".into(),
         });
-        assert!(matches!(assess(&h, None, NOW, |_, _| 0), Verdict::Stale(_)));
+        assert!(matches!(assess(&h, None, None, NOW, |_, _| 0), Verdict::Stale(_)));
+    }
+
+    #[test]
+    fn new_daily_hook_is_not_flagged_before_its_first_slot() {
+        let h = hook(Trigger::Schedule {
+            cron: "0 9 * * *".into(),
+        });
+        // Created one hour ago; the next 09:00 slot is still ahead or within
+        // grace, whatever NOW's time of day.
+        let verdict = assess(&h, None, Some(NOW - 60), NOW, |_, _| 0);
+        assert!(matches!(verdict, Verdict::NotYet(_)), "{verdict:?}");
+        // Unknown creation time keeps the old 7-day lookback.
+        assert!(matches!(
+            assess(&h, None, None, NOW, |_, _| 0),
+            Verdict::Stale(_)
+        ));
+    }
+
+    #[test]
+    fn new_message_hook_only_counts_messages_since_creation() {
+        let seen = std::cell::Cell::new(0);
+        let verdict = assess(&hook(slack()), None, Some(NOW - 60), NOW, |_, since| {
+            seen.set(since);
+            0
+        });
+        assert_eq!(verdict, Verdict::Ok);
+        assert_eq!(seen.get(), NOW - 60);
     }
 
     #[test]
     fn report_counts_stale_hooks_and_handles_empty() {
         let db = Database::open_in_memory().unwrap();
-        assert_eq!(report(Ok(Vec::new()), "test", Some(&db)), 0);
-        assert_eq!(report(Err("ssh down".into()), "test", Some(&db)), 1);
+        let now = chrono::Utc::now().timestamp();
+        let unknown = |_: &str| None;
+        assert_eq!(report(Ok(Vec::new()), "test", Some(&db), &unknown), 0);
+        assert_eq!(report(Err("ssh down".into()), "test", Some(&db), &unknown), 1);
         let hourly = hook(Trigger::Schedule {
             cron: "0 * * * *".into(),
         });
-        assert_eq!(report(Ok(vec![hourly]), "test", Some(&db)), 1);
+        // Created just now: not stale.
+        let just_created = move |_: &str| Some(now);
+        assert_eq!(
+            report(Ok(vec![hourly.clone()]), "test", Some(&db), &just_created),
+            0
+        );
+        // Created a week ago and never ran: stale.
+        assert_eq!(report(Ok(vec![hourly]), "test", Some(&db), &unknown), 1);
     }
 }

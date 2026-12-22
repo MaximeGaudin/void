@@ -44,10 +44,7 @@ pub fn run() {
     eprintln!("store: {mode} | {connections} connection(s) | sync {sync_label}");
 
     if let Ok(db) = crate::context::open_db() {
-        let convs = db
-            .list_conversations(None, None, 10000, true)
-            .map(|c| c.len())
-            .unwrap_or(0);
+        let convs = db.count_conversations().unwrap_or(0);
         let recent = db
             .recent_messages(None, None, 5, true, true)
             .unwrap_or_default();

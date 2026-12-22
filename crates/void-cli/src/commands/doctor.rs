@@ -109,34 +109,52 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     } else {
         eprintln!("[OK] {} connection(s) configured:", cfg.connections.len());
 
-        let mut failed_connections = Vec::new();
-
-        for conn_config in &cfg.connections {
-            eprint!(
-                "     - {} ({}): checking... ",
-                conn_config.id, conn_config.connector_type
-            );
-
-            // Flush stderr to ensure checking message appears immediately
-            std::io::Write::flush(&mut std::io::stderr()).ok();
-
-            match connector_factory::build_connector(conn_config, &store_path) {
-                Ok(connector) => match connector.health_check().await {
-                    Ok(status) => {
-                        if status.ok {
-                            eprintln!("OK ({})", status.message);
-                        } else {
-                            eprintln!("FAILED ({})", status.message);
-                            failed_connections.push(conn_config.clone());
+        // All checks run at once (each with its own timeout), so one slow or
+        // unreachable service no longer adds up with the others; results are
+        // printed in config order.
+        let mut checks = tokio::task::JoinSet::new();
+        for (idx, conn_config) in cfg.connections.iter().enumerate() {
+            let built = connector_factory::build_connector(conn_config, &store_path);
+            checks.spawn(async move {
+                let outcome = match built {
+                    Err(e) => Err(format!("ERROR BUILDING ({e})")),
+                    Ok(connector) => {
+                        match tokio::time::timeout(HEALTH_CHECK_TIMEOUT, connector.health_check())
+                            .await
+                        {
+                            Err(_) => Err(format!(
+                                "ERROR (no answer within {}s)",
+                                HEALTH_CHECK_TIMEOUT.as_secs()
+                            )),
+                            Ok(Err(e)) => Err(format!("ERROR ({e})")),
+                            Ok(Ok(status)) if status.ok => Ok(format!("OK ({})", status.message)),
+                            Ok(Ok(status)) => Err(format!("FAILED ({})", status.message)),
                         }
                     }
-                    Err(e) => {
-                        eprintln!("ERROR ({})", e);
-                        failed_connections.push(conn_config.clone());
-                    }
-                },
-                Err(e) => {
-                    eprintln!("ERROR BUILDING ({})", e);
+                };
+                (idx, outcome)
+            });
+        }
+        let mut outcomes: Vec<Option<Result<String, String>>> = vec![None; cfg.connections.len()];
+        while let Some(joined) = checks.join_next().await {
+            if let Ok((idx, outcome)) = joined {
+                outcomes[idx] = Some(outcome);
+            }
+        }
+
+        let mut failed_connections = Vec::new();
+        for (conn_config, outcome) in cfg.connections.iter().zip(outcomes) {
+            let outcome = outcome.unwrap_or_else(|| Err("ERROR (check panicked)".into()));
+            match outcome {
+                Ok(line) => eprintln!(
+                    "     - {} ({}): {line}",
+                    conn_config.id, conn_config.connector_type
+                ),
+                Err(line) => {
+                    eprintln!(
+                        "     - {} ({}): {line}",
+                        conn_config.id, conn_config.connector_type
+                    );
                     failed_connections.push(conn_config.clone());
                 }
             }
@@ -182,18 +200,12 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
 
     if let Some(ref db) = db {
         eprintln!();
-        let conv_count = db
-            .list_conversations(None, None, 10000, true)
-            .map(|c| c.len())
-            .unwrap_or(0);
+        let conv_count = db.count_conversations().unwrap_or(0);
         let msg_count = db
             .recent_messages(None, None, 1, true, true)
             .map(|m| m.len())
             .unwrap_or(0);
-        let event_count = db
-            .list_events(Some(0), Some(i64::MAX), None, None, 10000)
-            .map(|e| e.len())
-            .unwrap_or(0);
+        let event_count = db.count_events().unwrap_or(0);
 
         eprintln!("Database stats:");
         eprintln!("  Conversations: {conv_count}");
@@ -208,10 +220,12 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     }
 
     let hooks_dir = crate::context::hooks_dir();
+    let created = hook_file_times(&hooks_dir);
     issues += super::doctor_hooks::report(
         Ok(void_core::hooks::load_hooks(&hooks_dir)),
         &hooks_dir.display().to_string(),
         db.as_ref(),
+        &|name| created.get(name).copied(),
     );
 
     if let Some(latest) = crate::commands::update::check_for_update().await {
@@ -288,17 +302,14 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
         }
     }
 
-    let mut conv_count = 0usize;
+    let mut conv_count = 0i64;
     let snapshot = match crate::context::open_db() {
         Ok(db) => {
             eprintln!(
                 "[OK] Local database snapshot: {}",
                 crate::context::get().db_path().display()
             );
-            conv_count = db
-                .list_conversations(None, None, 10000, true)
-                .map(|c| c.len())
-                .unwrap_or(0);
+            conv_count = db.count_conversations().unwrap_or(0);
             eprintln!("  Conversations: {conv_count}");
             Some(db)
         }
@@ -320,6 +331,7 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
         ctx.remote_hook_list().map_err(|e| e.to_string()),
         &remote_hooks_source,
         snapshot.as_ref(),
+        &|_| None,
     );
     super::hook::warn_local_hooks_ignored(&crate::context::hooks_dir());
 
@@ -377,6 +389,38 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
     finish(args.non_interactive, *issues)
 }
 
+/// Upper bound for one connection's health check.
+const HEALTH_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Hook name -> modification time of its file, used as the hook's creation
+/// time (a hook created today has not missed yesterday's cron slot).
+fn hook_file_times(dir: &std::path::Path) -> std::collections::HashMap<String, i64> {
+    let mut times = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return times;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let name = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string));
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        if let (Some(name), Some(mtime)) = (name, mtime) {
+            times.insert(name, mtime);
+        }
+    }
+    times
+}
+
 /// Open the database at `path` only if it already exists.
 fn open_existing_db(path: &std::path::Path) -> anyhow::Result<Option<Database>> {
     if !path.exists() {
@@ -404,6 +448,36 @@ mod tests {
         assert!(open_existing_db(&path).unwrap().is_none());
         assert!(!path.exists());
         assert!(!dir.path().join("store").exists());
+    }
+
+    #[test]
+    fn hook_file_times_maps_names_to_mtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("whatever.toml"),
+            "name = \"Morning brief\"\nagent = \"claude\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "name = \"x\"").unwrap();
+        let times = hook_file_times(dir.path());
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(times.len(), 1);
+        assert!((now - times["Morning brief"]).abs() < 60);
+    }
+
+    #[test]
+    fn stats_count_rows_without_a_cap() {
+        let db = Database::open_in_memory().unwrap();
+        for i in 0..3 {
+            db.upsert_conversation(&void_core::test_fixtures::make_conversation(
+                &format!("c{i}"),
+                "slack",
+                &format!("C{i}"),
+            ))
+            .unwrap();
+        }
+        assert_eq!(db.count_conversations().unwrap(), 3);
+        assert_eq!(db.count_events().unwrap(), 0);
     }
 
     #[test]

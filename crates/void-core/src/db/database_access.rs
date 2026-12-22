@@ -455,6 +455,20 @@ impl Database {
         })
     }
 
+    /// Number of conversations (muted included), without loading them.
+    pub fn count_conversations(&self) -> Result<i64, DbError> {
+        Ok(self
+            .conn()?
+            .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))?)
+    }
+
+    /// Number of calendar events, without loading them.
+    pub fn count_events(&self) -> Result<i64, DbError> {
+        Ok(self
+            .conn()?
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?)
+    }
+
     /// Delete all data of one connection (messages, conversations, events,
     /// snoozes, sync_state), in one transaction. Used when a connection is
     /// removed from the config. Returns the number of deleted rows.
