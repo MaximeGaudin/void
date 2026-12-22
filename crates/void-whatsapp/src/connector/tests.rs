@@ -63,6 +63,55 @@ async fn health_check_reports_a_logged_out_session_as_broken() {
     let _ = std::fs::remove_file(&session_path);
 }
 
+/// A CLI-side connection (send without the daemon, download, setup) must
+/// store what WhatsApp delivers to it: wa-rs acks every message, so a dropped
+/// one is never delivered again (WA-02).
+#[tokio::test]
+async fn cli_side_connection_stores_incoming_messages() {
+    let dir = tempfile_dir("void-wa-cli-store");
+    let session = dir.join("whatsapp-c.db");
+    let connector = WhatsAppConnector::new("c", &session.to_string_lossy());
+
+    let db = connector
+        .store_for_connection()
+        .expect("store next to the session file");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink = connector.event_sink(Some(Arc::clone(&db)), Some(tx));
+
+    let info = wa_rs::types::message::MessageInfo {
+        id: "MSG1".into(),
+        push_name: "Alice".into(),
+        timestamp: chrono::Utc::now(),
+        source: wa_rs::types::message::MessageSource {
+            chat: parse_jid("33611111111@s.whatsapp.net").unwrap(),
+            sender: parse_jid("33611111111@s.whatsapp.net").unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let msg = WaMessage {
+        conversation: Some("hello while the daemon was down".into()),
+        ..Default::default()
+    };
+    sink.store(&wa_rs::types::events::Event::Message(Box::new(msg), info))
+        .await;
+
+    let stored = db
+        .find_message_by_external_id("c", "MSG1")
+        .unwrap()
+        .expect("message stored by the CLI-side connection");
+    assert_eq!(stored.body.as_deref(), Some("hello while the daemon was down"));
+    // The on-disk store next to the session file holds it, not a scratch DB.
+    assert!(dir.join("void.db").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[test]
 fn parse_jid_phone_number() {
     let jid = parse_jid("33612345678").unwrap();
