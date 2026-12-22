@@ -90,16 +90,29 @@ pub async fn check_newer_than(current: &str) -> Option<String> {
     is_newer(&latest, current).then_some(latest)
 }
 
-/// Parses a `major.minor.patch` version, ignoring any trailing pre-release or
-/// build metadata. Unparseable input can't be compared, so callers treat it
+/// Parses `[v]major.minor[.patch][-pre][+build]` into a comparable key.
+/// The last field is `true` for a final release, so `0.13.0` sorts after
+/// `0.13.0-rc1` (an rc build is told when the final is out). Unparseable
+/// input (including numeric overflow) can't be compared, so callers treat it
 /// as "not newer" rather than nagging on garbled version strings.
-fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
-    let core = version.split(['-', '+']).next().unwrap_or(version);
+fn parse_semver(version: &str) -> Option<(u64, u64, u64, bool)> {
+    let version = version.trim().trim_start_matches('v');
+    let without_build = version.split('+').next().unwrap_or(version);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    Some((major, minor, patch))
+    let patch = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre.is_none()))
 }
 
 /// Whether `candidate` is a strictly newer release than `current`. A locally
@@ -171,7 +184,10 @@ fn find_checksum(checksums: &str, asset_name: &str) -> Option<String> {
     checksums.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
         let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let name = parts
+            .next()?
+            .trim_start_matches('*')
+            .trim_start_matches("./");
         (name == asset_name).then(|| hash.to_lowercase())
     })
 }
@@ -624,6 +640,35 @@ mod tests {
     fn is_newer_ignores_pre_release_and_build_metadata() {
         assert!(is_newer("0.13.0", "0.12.1-rc1"));
         assert!(!is_newer("0.13.0+abc1234", "0.13.0"));
+    }
+
+    #[test]
+    fn final_release_is_newer_than_its_release_candidate() {
+        assert!(is_newer("0.13.0", "0.13.0-rc1"));
+        assert!(!is_newer("0.13.0-rc1", "0.13.0"));
+        assert!(!is_newer("0.13.0-rc2", "0.13.0-rc1"));
+    }
+
+    #[test]
+    fn parse_semver_accepts_v_prefix_and_two_components() {
+        assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3, true)));
+        assert_eq!(parse_semver("1.2"), Some((1, 2, 0, true)));
+        assert_eq!(parse_semver("1.2.3.4"), None);
+        assert_eq!(parse_semver("99999999999999999999.0.0"), None);
+        assert!(is_newer("v0.17.0", "0.16.0"));
+    }
+
+    #[test]
+    fn find_checksum_handles_crlf_dot_slash_and_uppercase() {
+        let checksums = "ABC123  ./void-linux-amd64.tar.gz\r\ndef456  void-darwin-arm64.tar.gz\r\n";
+        assert_eq!(
+            find_checksum(checksums, "void-linux-amd64.tar.gz").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            find_checksum(checksums, "void-darwin-arm64.tar.gz").as_deref(),
+            Some("def456")
+        );
     }
 
     #[test]

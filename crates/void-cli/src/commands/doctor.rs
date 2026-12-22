@@ -442,6 +442,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn non_interactive_exit_code_contract() {
+        assert!(finish(true, 0).is_ok());
+        assert!(finish(true, 2).is_err());
+        // Interactive mode always exits 0 by design.
+        assert!(finish(false, 3).is_ok());
+    }
+
+    #[test]
     fn missing_database_is_not_created() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store").join("void.db");
