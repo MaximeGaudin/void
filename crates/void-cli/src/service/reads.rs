@@ -6,7 +6,7 @@ use void_core::db::Database;
 use void_core::models::{Message, Snooze};
 
 use crate::commands::calendar::parsing::{
-    parse_date_to_ts_local, parse_date_to_ts_utc, parse_day_spec,
+    parse_date_to_ts_local, parse_day_spec,
 };
 use crate::commands::pagination::{build_meta, parse_page};
 use crate::commands::resolve::{resolve_messages_target, MessagesTarget};
@@ -168,8 +168,8 @@ pub fn messages(
             The channel may not be synced yet, or the specific message hasn't been fetched — try `void sync` first."
         ),
         MessagesTarget::ConversationId(conv_id) => {
-            let since = query.since.and_then(parse_date_to_ts_utc);
-            let until = query.until.and_then(parse_date_to_ts_utc);
+            let since = query.since.and_then(parse_date_to_ts_local);
+            let until = query.until.and_then(parse_date_to_ts_local);
             let offset = parse_page(query.size, query.page)?;
 
             let (mut messages, total_elements) = db.list_messages_paginated(

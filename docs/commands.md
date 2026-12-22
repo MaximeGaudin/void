@@ -4,6 +4,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 
 - [Global flags](#global-flags)
 - [Common read flags](#common-read-flags)
+- [Dates and times](#dates-and-times)
 - [Reading](#reading)
 - [Acting](#acting)
 - [Calendar](#calendar)
@@ -43,6 +44,23 @@ Most read commands accept:
 
 Paginated commands (`inbox`, `conversations`, `messages`, …) return a `pagination` object next to `data`: `current_page`, `page_size`, `total_elements`, `total_pages` and `has_more`. When `has_more` is `true`, more results wait on `--page <N+1>` — the default page holds only 50 items.
 
+## Dates and times
+
+Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `slack schedule --at`, `calendar --start` / `--end` / `--day` / `--from` / `--to`, `messages --since` / `--until`, `archive --before`) uses one parser, in your local time zone:
+
+| Input | Meaning |
+|-------|---------|
+| `HH:MM`, `HH:MM:SS` | Today at that time |
+| `YYYY-MM-DD` | That day (at the flag's default time, see below) |
+| `YYYY-MM-DD HH:MM[:SS]`, `YYYY-MM-DDTHH:MM[:SS]` | That local date and time |
+| `2026-03-31T17:00:00+02:00`, `…Z` | That exact instant (RFC 3339) |
+| `today`, `tomorrow`, `yesterday` `[HH:MM]` | That day |
+| `monday`, `mon`, `next fri` `[HH:MM]` | The next such day (never today) |
+| `30m`, `3h`, `2d`, `1w` | Now plus the duration |
+| `1767225600` | Unix timestamp in seconds (a 13-digit millisecond value is refused) |
+
+A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:00 for calendar times. A local time that happens twice (daylight-saving change) is the first one; one that does not exist is an error. `--until` and `--at` must be in the future and at most five years ahead.
+
 ## Reading
 
 | Command | Description |
@@ -50,7 +68,7 @@ Paginated commands (`inbox`, `conversations`, `messages`, …) return a `paginat
 | `void inbox` | Unarchived messages across all connectors. `--all` includes archived items |
 | `void search <query>` | Full-text search (SQLite FTS5) across all messages |
 | `void conversations` | List conversations |
-| `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` |
+| `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` (local days) |
 | `void contacts [search]` | List or search contacts |
 | `void channels [search]` | List channels and groups (excluding DMs) |
 
@@ -62,7 +80,7 @@ Paginated commands (`inbox`, `conversations`, `messages`, …) return a `paginat
 | `void reply <id> --message <text>` | Reply to a message. `--in-thread` for threaded replies, `--file` to attach, `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note, `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
 | `void archive <ids...>` | Archive one or more messages (mark as processed). Archiving an id dismisses its whole context group — Slack thread, Slack 1-hour channel group, Gmail thread — and reports `archived_count`. `--before <date>` and `--connector <type>` for bulk archiving |
-| `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` is local time: `HH:MM` (today; an error when already past), `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, a Unix timestamp, `tomorrow`, a weekday (`monday`, `next fri`) optionally followed by `HH:MM`, or a duration (`30m`, `3h`, `2d`, `1w`). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `--list` prints active snoozes, soonest first |
+| `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `--list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
 | `void mute <targets...>` | Mute conversations/channels (hidden from inbox). `--unmute` to reverse, `--list` to show muted, `--connection`/`--connector` to scope |
 
@@ -70,7 +88,7 @@ Paginated commands (`inbox`, `conversations`, `messages`, …) return a `paginat
 
 `void calendar` with no subcommand lists today's events. Top-level flags: `--day <date>` (`YYYY-MM-DD`, `today`, `tomorrow`, `yesterday`), `--from <date>`, `--to <date>`, `--connection`, `--connector`.
 
-Times are ISO 8601: `2026-03-31T17:00:00`, `2026-03-31 17:00`, or `2026-03-31` (midnight local). Timezone offsets are accepted; without one, local time is assumed.
+Times use the [common date/time formats](#dates-and-times): `2026-03-31T17:00:00`, `2026-03-31 17:00`, `tomorrow 14:00`, or `2026-03-31` (midnight local). Timezone offsets are accepted; without one, local time is assumed.
 
 | Command | Description |
 |---------|-------------|
@@ -116,7 +134,7 @@ All Slack subcommands accept `--connection <id>`.
 |---------|-------------|
 | `void slack react <id> --emoji <name>` | Add an emoji reaction |
 | `void slack edit <id> --message <text>` | Edit a message you sent |
-| `void slack schedule --channel <c> --message <m> --at <time>` | Schedule a message. `--at` accepts `HH:MM` (today), `YYYY-MM-DD HH:MM`, or a Unix timestamp. `--thread <ts>` for threaded |
+| `void slack schedule --channel <c> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
 | `void slack open --users <u1,u2,...>` | Open a DM or group DM with one or more users |
 | `void slack forward <id> --to <channel-or-user>` | Forward a message. `--comment` |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |

@@ -5,7 +5,7 @@ mod saved;
 
 pub use args::*;
 
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::Local;
 use void_core::config::VoidConfig;
 use void_core::connector::Connector;
 
@@ -141,10 +141,6 @@ async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
         &[Some(&args.channel)],
     )?;
     let post_at = parse_schedule_time(&args.at)?;
-    let now = chrono::Utc::now().timestamp();
-    if post_at <= now {
-        anyhow::bail!("Scheduled time must be in the future (parsed as Unix ts {post_at})");
-    }
 
     let cfg = load_config();
     let connector = build_slack_connector(args.connection.as_deref(), cfg)?;
@@ -187,49 +183,15 @@ async fn run_open(args: &OpenArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse a human-friendly time string into a Unix timestamp.
-///
-/// Accepted formats:
-///   - `HH:MM`              — today at this local time
-///   - `YYYY-MM-DD HH:MM`   — specific date and time in local timezone
-///   - Plain integer         — Unix timestamp
+/// Parse `--at` (scheduled send) in local time into a Unix timestamp in the
+/// future. Formats: see [`void_core::time::parse_instant`]; a day without a
+/// time means 09:00.
 pub fn parse_schedule_time(input: &str) -> anyhow::Result<i64> {
-    let s = input.trim();
-
-    if let Ok(ts) = s.parse::<i64>() {
-        return Ok(ts);
-    }
-
-    if let Ok(time) = NaiveTime::parse_from_str(s, "%H:%M") {
-        let today = Local::now().date_naive();
-        let naive = NaiveDateTime::new(today, time);
-        let local = Local
-            .from_local_datetime(&naive)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("Ambiguous local time: {s}"))?;
-        return Ok(local.timestamp());
-    }
-
-    if let Ok(naive) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M") {
-        let local = Local
-            .from_local_datetime(&naive)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("Ambiguous local time: {s}"))?;
-        return Ok(local.timestamp());
-    }
-
-    if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        let naive = date
-            .and_hms_opt(9, 0, 0)
-            .ok_or_else(|| anyhow::anyhow!("Invalid date for schedule time '{s}'"))?;
-        let local = Local
-            .from_local_datetime(&naive)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("Ambiguous local date: {s}"))?;
-        return Ok(local.timestamp());
-    }
-
-    anyhow::bail!("Cannot parse time '{s}'. Use HH:MM, YYYY-MM-DD HH:MM, or a Unix timestamp.")
+    crate::commands::time_args::future_instant(
+        input,
+        crate::commands::time_args::SCHEDULE_DEFAULT_TIME,
+        "--at",
+    )
 }
 
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
@@ -268,34 +230,26 @@ fn load_config() -> &'static VoidConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::commands::time_args::{future_instant_at, SCHEDULE_DEFAULT_TIME};
+    use chrono::{FixedOffset, TimeZone};
 
     #[test]
-    fn parse_schedule_time_unix_timestamp() {
-        let ts = parse_schedule_time("1234567890").unwrap();
-        assert_eq!(ts, 1_234_567_890);
-    }
-
-    #[test]
-    fn parse_schedule_time_invalid_returns_error() {
-        let result = parse_schedule_time("not-a-time");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_schedule_time_date_time_format() {
-        // 2025-01-15 14:30 in local timezone
-        let ts = parse_schedule_time("2025-01-15 14:30").unwrap();
-        let dt = Local.timestamp_opt(ts, 0).single().unwrap();
-        assert_eq!(dt.format("%Y-%m-%d").to_string(), "2025-01-15");
-        assert_eq!(dt.format("%H:%M").to_string(), "14:30");
-    }
-
-    #[test]
-    fn parse_schedule_time_date_only_defaults_to_9am() {
-        let ts = parse_schedule_time("2025-06-10").unwrap();
-        let dt = Local.timestamp_opt(ts, 0).single().unwrap();
-        assert_eq!(dt.format("%Y-%m-%d").to_string(), "2025-06-10");
-        assert_eq!(dt.format("%H").to_string(), "09");
+    fn schedule_time_date_only_defaults_to_9am_and_rejects_the_past() {
+        let now = FixedOffset::east_opt(3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 23, 10, 30, 0)
+            .unwrap();
+        let nine = FixedOffset::east_opt(3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 28, 9, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            future_instant_at("2026-12-28", &now, SCHEDULE_DEFAULT_TIME, "--at").unwrap(),
+            nine
+        );
+        assert!(future_instant_at("09:00", &now, SCHEDULE_DEFAULT_TIME, "--at").is_err());
+        assert!(future_instant_at("1234567890", &now, SCHEDULE_DEFAULT_TIME, "--at").is_err());
+        assert!(future_instant_at("not-a-time", &now, SCHEDULE_DEFAULT_TIME, "--at").is_err());
     }
 }

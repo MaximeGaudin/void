@@ -2,7 +2,7 @@ use super::args::{
     AvailabilityArgs, CreateEventArgs, DeleteEventArgs, RespondEventArgs, SearchEventArgs,
     UpdateEventArgs,
 };
-use super::parsing::{normalize_datetime, parse_datetime_or_date};
+use super::parsing::normalize_datetime;
 use crate::commands::connector_factory::build_calendar_connector;
 use crate::output::OutputFormatter;
 
@@ -10,9 +10,9 @@ pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
-    let start = normalize_datetime(&args.start)?;
+    let start = normalize_datetime(&args.start, "--start")?;
     let end = match &args.end {
-        Some(e) => normalize_datetime(e)?,
+        Some(e) => normalize_datetime(e, "--end")?,
         None => {
             let dt = chrono::DateTime::parse_from_rfc3339(&start).map_err(|e| {
                 anyhow::anyhow!("internal error: normalized start time is not valid RFC 3339: {e}")
@@ -87,8 +87,16 @@ pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
-    let start = args.start.as_deref().map(normalize_datetime).transpose()?;
-    let end = args.end.as_deref().map(normalize_datetime).transpose()?;
+    let start = args
+        .start
+        .as_deref()
+        .map(|s| normalize_datetime(s, "--start"))
+        .transpose()?;
+    let end = args
+        .end
+        .as_deref()
+        .map(|s| normalize_datetime(s, "--end"))
+        .transpose()?;
 
     let params = void_calendar::connector::UpdateEventParams {
         event_id: &args.event_id,
@@ -160,8 +168,8 @@ pub(super) async fn run_availability(args: &AvailabilityArgs) -> anyhow::Result<
         anyhow::bail!("At least one attendee email is required.");
     }
 
-    let time_min = parse_datetime_or_date(&args.from)?;
-    let time_max = parse_datetime_or_date(&args.to)?;
+    let time_min = normalize_datetime(&args.from, "--from")?;
+    let time_max = normalize_datetime(&args.to, "--to")?;
 
     let resp = connector
         .check_availability(&time_min, &time_max, &emails)

@@ -28,6 +28,7 @@ pub mod snooze;
 pub mod status;
 pub mod sync;
 pub mod telegram;
+pub mod time_args;
 pub mod update;
 pub mod whatsapp;
 
