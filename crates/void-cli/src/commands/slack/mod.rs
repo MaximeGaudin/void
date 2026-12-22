@@ -138,19 +138,27 @@ async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
         "slack schedule",
         &[Some(&args.channel)],
     )?;
-    let post_at = parse_schedule_time(&args.at)?;
-
     let cfg = load_config();
-    let connector = build_slack_connector(args.connection.as_deref(), cfg)?;
-
-    let scheduled_id = connector
-        .schedule_message(
-            &args.channel,
-            &args.message,
-            post_at,
-            args.thread.as_deref(),
-        )
-        .await?;
+    let connection = cfg
+        .connections
+        .iter()
+        .find(|c| {
+            c.connector_type.as_str() == void_slack::CONNECTOR_ID
+                && args.connection.as_deref().is_none_or(|n| c.id == n)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("No Slack connection found in config. Run `void setup` to add one.")
+        })?;
+    let (scheduled_id, post_at) = crate::service::writes::schedule_slack(
+        cfg,
+        connection,
+        &crate::context::store_path(),
+        &args.channel,
+        args.thread.as_deref(),
+        &args.message,
+        &args.at,
+    )
+    .await?;
 
     let dt = chrono::DateTime::from_timestamp(post_at, 0)
         .map(|utc| utc.with_timezone(&Local))

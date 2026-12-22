@@ -1093,8 +1093,9 @@ fn scheduled_thread_ts(msg: &void_core::models::Message, in_thread: bool) -> Opt
     in_thread.then(|| slack_thread_root_ts(msg))
 }
 
-/// Schedule a Slack message with the connection's own client.
-async fn schedule_slack(
+/// Schedule a Slack message with the connection's own client (`send --at`,
+/// `reply --at` and `slack schedule`).
+pub(crate) async fn schedule_slack(
     cfg: &VoidConfig,
     connection: &void_core::config::ConnectionConfig,
     store_path: &Path,
