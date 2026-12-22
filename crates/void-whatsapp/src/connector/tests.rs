@@ -1706,3 +1706,74 @@ fn non_image_media_keeps_its_bytes_and_mime() {
     assert_eq!(prepared.mime, "audio/mpeg");
     assert_eq!(prepared.data, vec![1, 2, 3]);
 }
+
+// -- quoted ids and media metadata (WA-13) --
+
+fn quoting(id: &str) -> Option<Box<ContextInfo>> {
+    Some(Box::new(ContextInfo {
+        stanza_id: Some(id.into()),
+        ..Default::default()
+    }))
+}
+
+#[test]
+fn quoted_id_of_an_image_reply() {
+    let msg = WaMessage {
+        image_message: Some(Box::new(wa_rs_proto::whatsapp::message::ImageMessage {
+            context_info: quoting("ORIG1"),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(extract::extract_quoted_id(&msg).as_deref(), Some("ORIG1"));
+}
+
+#[test]
+fn quoted_id_through_an_ephemeral_wrapper() {
+    let inner = WaMessage {
+        extended_text_message: Some(Box::new(ExtendedTextMessage {
+            text: Some("reply".into()),
+            context_info: quoting("ORIG2"),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let msg = WaMessage {
+        ephemeral_message: Some(Box::new(wa_rs_proto::whatsapp::message::FutureProofMessage {
+            message: Some(Box::new(inner)),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(extract::extract_quoted_id(&msg).as_deref(), Some("ORIG2"));
+}
+
+#[test]
+fn sticker_and_video_note_have_download_metadata() {
+    let sticker = WaMessage {
+        sticker_message: Some(Box::new(wa_rs_proto::whatsapp::message::StickerMessage {
+            direct_path: Some("/s".into()),
+            media_key: Some(vec![1]),
+            file_sha256: Some(vec![2]),
+            file_enc_sha256: Some(vec![3]),
+            mimetype: Some("image/webp".into()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let meta = extract::extract_media_metadata(&sticker).expect("sticker metadata");
+    assert_eq!(meta["media_type"], "sticker");
+    assert_eq!(meta["direct_path"], "/s");
+    assert!(meta["media_key"].is_string());
+
+    let note = WaMessage {
+        ptv_message: Some(Box::new(wa_rs_proto::whatsapp::message::VideoMessage {
+            direct_path: Some("/v".into()),
+            media_key: Some(vec![1]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let meta = extract::extract_media_metadata(&note).expect("video note metadata");
+    assert_eq!(meta["media_type"], "video");
+    assert_eq!(meta["video_note"], true);
+}
