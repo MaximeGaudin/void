@@ -527,6 +527,139 @@ mod tests {
         assert!(check_recipients(&cfg, &hook_ctx(), "send", &r).is_err());
     }
 
+    /// How each command relates to the send guard. Every leaf command of the
+    /// CLI must be listed, so a new command cannot ship without someone
+    /// deciding whether it sends on the user's behalf (CLI-22; the gap that
+    /// let `calendar create --attendees` through, CLI-02).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Outbound {
+        /// Sends agent-chosen content to someone: guarded.
+        Guarded,
+        /// Guarded when an option carries content (`--attendees`, `--comment`).
+        GuardedWithOption,
+        /// A draft: a human sends it.
+        Draft,
+        /// A remote write without agent-chosen content for a third party
+        /// (reaction, opening a DM, deleting an event, RSVP status).
+        RemoteNoPayload,
+        /// Local, read-only or configuration (downloads are confined
+        /// separately, see `check_agent_download_target`).
+        No,
+    }
+
+    const COMMANDS: &[(&str, Outbound)] = {
+        use Outbound::*;
+        &[
+            ("setup", No),
+            ("sync start", No),
+            ("sync stop", No),
+            ("sync restart", No),
+            ("sync status", No),
+            ("sync clear", No),
+            ("doctor", No),
+            ("inbox", No),
+            ("conversations", No),
+            ("messages", No),
+            ("contacts", No),
+            ("channels", No),
+            ("search", No),
+            ("send", Guarded),
+            ("reply", Guarded),
+            ("forward", Guarded),
+            ("download", No),
+            ("archive", RemoteNoPayload),
+            ("snooze list", No),
+            ("unsnooze", RemoteNoPayload),
+            ("mute list", No),
+            ("unmute", No),
+            ("gmail search", No),
+            ("gmail thread", No),
+            ("gmail url", No),
+            ("gmail labels", No),
+            ("gmail label", RemoteNoPayload),
+            ("gmail batch-modify", RemoteNoPayload),
+            ("gmail draft list", No),
+            ("gmail draft create", Draft),
+            ("gmail draft update", Draft),
+            ("gmail draft delete", Draft),
+            ("config get", No),
+            ("config set", No),
+            ("config add", No),
+            ("config remove", No),
+            ("config clear", No),
+            ("slack react", RemoteNoPayload),
+            ("slack edit", Guarded),
+            ("slack schedule", Guarded),
+            ("slack open", RemoteNoPayload),
+            ("slack saved", No),
+            ("calendar list", No),
+            ("calendar create", GuardedWithOption),
+            ("calendar search", No),
+            ("calendar calendars", No),
+            ("calendar update", Guarded),
+            ("calendar respond", GuardedWithOption),
+            ("calendar delete", RemoteNoPayload),
+            ("calendar availability", No),
+            ("hook list", No),
+            ("hook create", No),
+            ("hook show", No),
+            ("hook delete", No),
+            ("hook enable", No),
+            ("hook disable", No),
+            ("hook test", No),
+            ("hook push", No),
+            ("hook log", No),
+            ("remote status", No),
+            ("remote refresh", No),
+            ("remote update", No),
+            ("mcp", No),
+            ("update", No),
+        ]
+    };
+
+    fn leaf_commands(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
+        let subs: Vec<_> = cmd
+            .get_subcommands()
+            .filter(|c| c.get_name() != "help" && !c.is_hide_set())
+            .collect();
+        if subs.is_empty() {
+            out.push(prefix.trim().to_string());
+        }
+        for sub in subs {
+            leaf_commands(sub, &format!("{prefix} {}", sub.get_name()), out);
+        }
+    }
+
+    #[test]
+    fn every_command_is_classified_for_the_send_guard() {
+        use clap::CommandFactory;
+        let mut leaves = Vec::new();
+        for sub in crate::cli::Cli::command().get_subcommands() {
+            if sub.get_name() != "help" && !sub.is_hide_set() {
+                leaf_commands(sub, sub.get_name(), &mut leaves);
+            }
+        }
+        let known: Vec<&str> = COMMANDS.iter().map(|(c, _)| *c).collect();
+        let missing: Vec<&String> = leaves
+            .iter()
+            .filter(|l| !known.contains(&l.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "classify these commands in COMMANDS (do they send on the user's behalf?): {missing:?}"
+        );
+        let stale: Vec<&&str> = known
+            .iter()
+            .filter(|k| !leaves.iter().any(|l| l == *k))
+            .collect();
+        assert!(stale.is_empty(), "commands no longer exist: {stale:?}");
+        let guarded = COMMANDS
+            .iter()
+            .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
+            .count();
+        assert_eq!(guarded, 8, "update tests/agent_guardrails.rs for a new guarded command");
+    }
+
     #[test]
     fn agent_downloads_are_confined() {
         let dir = tempfile::tempdir().unwrap();

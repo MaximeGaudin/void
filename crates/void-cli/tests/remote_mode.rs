@@ -6,7 +6,7 @@
 //! its error paths run for real against a local "server" store.
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use assert_cmd::Command;
 use tempfile::TempDir;

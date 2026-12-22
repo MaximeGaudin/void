@@ -259,8 +259,22 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         Command::Slack(args) => slack_reads_local_cache(args),
         Command::Hook(args) => hook_runs_locally(args),
         Command::Sync(args) => args.is_status(),
-        Command::Setup => false,
-        _ => false,
+        // Exhaustive on purpose: a new command must be classified here, not
+        // proxied by default.
+        Command::Setup
+        | Command::Send(_)
+        | Command::Reply(_)
+        | Command::Forward(_)
+        | Command::Archive(_)
+        | Command::Snooze(_)
+        | Command::Unsnooze(_)
+        | Command::Mute(_)
+        | Command::Unmute(_)
+        | Command::Download(_)
+        | Command::Gmail(_)
+        | Command::Whatsapp(_)
+        | Command::Telegram(_)
+        | Command::Linkedin(_) => false,
     }
 }
 
