@@ -252,13 +252,29 @@ impl Default for SyncConfig {
 }
 
 impl SyncConfig {
+    /// `<connector_id>_poll_interval_secs`, else `default`.
+    ///
+    /// Never below [`crate::poll::MIN_POLL_INTERVAL`] (10 s): `0` would panic
+    /// `tokio::time::interval`, and `1` would hammer the API. A value that is
+    /// not a non-negative integer falls back to `default`.
     pub fn poll_interval_secs(&self, connector_id: &str, default: u64) -> u64 {
         let key = format!("{connector_id}_poll_interval_secs");
-        self.values
+        let secs = self
+            .values
             .get(&key)
             .and_then(|v| v.as_integer())
             .and_then(|i| u64::try_from(i).ok())
-            .unwrap_or(default)
+            .unwrap_or(default);
+        let min = crate::poll::MIN_POLL_INTERVAL.as_secs();
+        if secs < min {
+            tracing::warn!(
+                key = %key,
+                configured = secs,
+                used = min,
+                "poll interval below the minimum, using the minimum"
+            );
+        }
+        secs.max(min)
     }
 
     pub fn linkedin_backfill_days(&self) -> u64 {

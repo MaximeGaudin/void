@@ -110,6 +110,25 @@ fn parse_defaults() {
 }
 
 #[test]
+fn poll_interval_is_never_below_the_minimum() {
+    let cfg: VoidConfig = toml::from_str(
+        r#"
+[sync]
+gmail_poll_interval_secs = 0
+github_poll_interval_secs = 1
+reddit_poll_interval_secs = -5
+hackernews_poll_interval_secs = 3600
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.sync.gmail_poll_interval_secs(), 10);
+    assert_eq!(cfg.sync.github_poll_interval_secs(), 10);
+    assert_eq!(cfg.sync.reddit_poll_interval_secs(), 3600, "invalid -> default");
+    assert_eq!(cfg.sync.hackernews_poll_interval_secs(), 3600);
+    assert_eq!(cfg.sync.poll_interval_secs("circleback", 0), 10);
+}
+
+#[test]
 fn retention_days_reads_toml_and_zero_disables() {
     let disabled: VoidConfig = toml::from_str(
         r#"
