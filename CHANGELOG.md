@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Config** — commands that write `config.toml` (`void mute`, `void hn/gn/reddit …`, `void setup`, the daemon's Slack token rotation) no longer delete its comments, reorder `[sync]`, pin default values or drop sections they do not know. Only the changed keys are edited (with `toml_edit`), under a lock on `config.toml.lock`, and each writer applies its own change to the current file, so a concurrent change (a rotated Slack refresh token) is not reverted. A config that does not parse is no longer overwritten, and concurrent writes no longer share one temporary file.
 - **Config** — `<connector>_poll_interval_secs = 0` no longer panics the connector task (it died silently while the daemon kept running). Intervals below 10 seconds are raised to 10 seconds with a warning.
 - **Config** — the default `config.toml` that void creates on first run is now owner-only (`0600`, directory `0700`) like every later save; it was world-readable until the first command rewrote it.
+- **Remote store** — proxied commands handle more argument forms: `--file=<path>` and `--prompt-file=<path>` are uploaded like the spaced form (the laptop path used to reach the server), `void slack download --out <path>` pulls the file back instead of saving it on the server, and the command's stdin is forwarded (`--prompt-file -`). Output now streams live instead of arriving at the end, and is no longer held in memory.
 
 ## [0.16.0] - 2026-11-15
 

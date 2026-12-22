@@ -488,6 +488,96 @@ mod fake_ssh_tests {
         assert!(!cache.join("void.db").exists(), "nothing installed");
     }
 
+    /// A client profile in remote mode whose cache lives in `dir/cache`.
+    pub(super) fn remote_context(
+        dir: &std::path::Path,
+        refresh: crate::store::RefreshPolicy,
+    ) -> crate::store::ResolvedContext {
+        let config = dir.join("client.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[store]\nmode = \"remote\"\n[store.remote]\nhost = \"fakehost\"\nuser = \"bob\"\n\
+                 remote_store_path = \"/srv/void\"\n[store.remote.cache]\npath = \"{}\"\n",
+                dir.join("cache").display()
+            ),
+        )
+        .unwrap();
+        crate::store::ResolvedContext::load(Some(&config), None, refresh, false).unwrap()
+    }
+
+    /// Fake ssh for proxied commands: answers the target lookup, records each
+    /// remote command line in `ssh.log`, copies its stdin to `stdin.bin`,
+    /// prints binary bytes and exits 7.
+    fn proxy_ssh(dir: &std::path::Path) {
+        write_script(
+            dir,
+            "ssh",
+            &format!(
+                "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' \"$last\" >> '{log}'\n\
+                 case \"$last\" in\n\
+                 *'command -v void'*) printf '/home/bob\\n/home/bob/bin/void\\nvoid {ver}\\n'; exit 0;;\n\
+                 *'printf %s \"$HOME\"'*) printf /home/bob; exit 0;;\n\
+                 *) cat > '{stdin}'; printf '\\377\\330\\377\\340'; echo remote-err >&2; exit 7;;\n\
+                 esac\n",
+                log = dir.join("ssh.log").display(),
+                stdin = dir.join("stdin.bin").display(),
+                ver = env!("CARGO_PKG_VERSION"),
+            ),
+        );
+    }
+
+    #[test]
+    fn proxy_command_streams_io_relays_exit_code_and_invalidates_snapshot() {
+        use crate::store::{CacheMeta, ProxyStdio, RefreshPolicy};
+
+        let dir = tempfile::tempdir().unwrap();
+        proxy_ssh(dir.path());
+        let ctx = remote_context(dir.path(), RefreshPolicy::ProxyOnly);
+        let cache = dir.path().join("cache");
+        CacheMeta {
+            config_fetched_at: 1,
+            database_fetched_at: crate::store::now_secs(),
+        }
+        .save(&cache)
+        .unwrap();
+
+        std::fs::write(dir.path().join("in.txt"), b"prompt from stdin").unwrap();
+        let out_path = dir.path().join("out.bin");
+        let err_path = dir.path().join("err.txt");
+        let io = ProxyStdio {
+            stdin: std::fs::File::open(dir.path().join("in.txt"))
+                .unwrap()
+                .into(),
+            stdout: std::fs::File::create(&out_path).unwrap().into(),
+            stderr: std::fs::File::create(&err_path).unwrap().into(),
+        };
+        let args: Vec<String> = ["hook", "create", "--name", "it's", "--prompt-file", "-"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let code = with_path_prefix(dir.path(), || ctx.proxy_command_with(&args, io).unwrap());
+
+        assert_eq!(code, 7, "remote exit code relayed");
+        assert_eq!(std::fs::read(&out_path).unwrap(), [0xff, 0xd8, 0xff, 0xe0]);
+        assert_eq!(std::fs::read_to_string(&err_path).unwrap(), "remote-err\n");
+        assert_eq!(
+            std::fs::read(dir.path().join("stdin.bin")).unwrap(),
+            b"prompt from stdin",
+            "caller's stdin reaches the remote command"
+        );
+        let log = std::fs::read_to_string(dir.path().join("ssh.log")).unwrap();
+        let main = log.lines().last().unwrap();
+        assert!(
+            main.ends_with(
+                "/home/bob/bin/void --config /home/bob/.config/void/config.toml \
+                 --local-store --store /srv/void hook create --name 'it'\\''s' --prompt-file -"
+            ),
+            "{main}"
+        );
+        assert_eq!(CacheMeta::load(&cache).unwrap().database_fetched_at, 0);
+    }
+
     #[test]
     fn execute_proxy_uploads_runs_mkdir_then_scp_in_order() {
         use crate::store::proxy_files::{execute_proxy_uploads, StagedUpload};

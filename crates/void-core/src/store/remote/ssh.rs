@@ -161,6 +161,24 @@ impl SshTarget {
             .map_err(|e| ConfigError::Remote(format!("ssh failed: {e}")))
     }
 
+    /// Run `remote_command` with the given standard streams (inherit them to
+    /// stream a proxied command's input and output live, binary-safe).
+    pub fn run_remote_with_stdio(
+        &self,
+        remote_command: &str,
+        stdin: std::process::Stdio,
+        stdout: std::process::Stdio,
+        stderr: std::process::Stdio,
+    ) -> Result<std::process::ExitStatus, ConfigError> {
+        let mut cmd = Command::new("ssh");
+        cmd.args(self.base_ssh_args());
+        cmd.arg(self.destination());
+        cmd.arg(remote_command);
+        cmd.stdin(stdin).stdout(stdout).stderr(stderr);
+        cmd.status()
+            .map_err(|e| ConfigError::Remote(format!("ssh failed: {e}")))
+    }
+
     /// Run `remote_command` with its stdout streamed into `out` (created or
     /// truncated), so a large payload never sits in memory. Returns the exit
     /// status and the captured stderr.

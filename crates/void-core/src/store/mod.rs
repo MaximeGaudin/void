@@ -352,17 +352,26 @@ impl ResolvedContext {
             .collect::<Vec<_>>()
             .join(" ");
         let remote_command = format!("{REMOTE_PATH_PREFIX} {escaped}");
-        let output = remote.ssh.run_remote(&remote_command)?;
-        relay_output(
-            &mut std::io::stdout().lock(),
-            &mut std::io::stderr().lock(),
-            &output.stdout,
-            &output.stderr,
-        )?;
-        Ok(output.status.code().unwrap_or(1))
+        let io = ProxyStdio::inherit();
+        let status =
+            remote
+                .ssh
+                .run_remote_with_stdio(&remote_command, io.stdin, io.stdout, io.stderr)?;
+        Ok(status.code().unwrap_or(1))
     }
 
+    /// Run `void <args>` on the remote host and return its exit code.
+    ///
+    /// Local `--file`/`--prompt-file` paths are uploaded first and download
+    /// `--out` paths are staged and pulled back (see
+    /// [`plan_proxy_file_transfer`]). The command's stdin, stdout and stderr
+    /// are the caller's own, streamed live and binary-safe, so `--out -`
+    /// downloads and `--prompt-file -` work and long commands show progress.
     pub fn proxy_command(&self, args: &[String]) -> Result<i32, ConfigError> {
+        self.proxy_command_with(args, ProxyStdio::inherit())
+    }
+
+    fn proxy_command_with(&self, args: &[String], io: ProxyStdio) -> Result<i32, ConfigError> {
         let remote = self.remote.as_ref().ok_or_else(|| {
             ConfigError::Remote("cannot proxy commands in local store mode".into())
         })?;
@@ -402,7 +411,10 @@ impl ResolvedContext {
             .collect::<Vec<_>>()
             .join(" ");
         let remote_command = format!("{REMOTE_PATH_PREFIX} {escaped}");
-        let output = remote.ssh.run_remote(&remote_command)?;
+        let status =
+            remote
+                .ssh
+                .run_remote_with_stdio(&remote_command, io.stdin, io.stdout, io.stderr)?;
         // The remote run may have written to the store, even on a non-zero
         // exit (partial batch). Drop the snapshot's freshness so the next
         // local read (`inbox`, `messages`…) sees the write.
@@ -413,14 +425,7 @@ impl ResolvedContext {
                 "failed to invalidate remote database snapshot after proxied command"
             );
         }
-        relay_output(
-            &mut std::io::stdout().lock(),
-            &mut std::io::stderr().lock(),
-            &output.stdout,
-            &output.stderr,
-        )?;
-
-        let exit_code = output.status.code().unwrap_or(1);
+        let exit_code = status.code().unwrap_or(1);
 
         let mut cleanup_paths: Vec<String> = transfer
             .uploads
@@ -433,7 +438,12 @@ impl ResolvedContext {
 
         let result = if exit_code == 0 {
             if let Some(download) = &transfer.download {
-                proxy_files::execute_proxy_download(&remote.ssh, download).map(|()| exit_code)
+                proxy_files::execute_proxy_download(&remote.ssh, download)
+                    .map(|()| exit_code)
+                    .map_err(|e| match proxy_files::download_failure_hint(args) {
+                        Some(hint) => ConfigError::Remote(format!("{e} ({hint})")),
+                        None => e,
+                    })
             } else {
                 Ok(exit_code)
             }
@@ -593,37 +603,26 @@ fn shell_escape_remote_path(path: &str) -> String {
     }
 }
 
-/// Relay a remote command's output byte for byte: stdout may carry a binary
-/// download (`--out /dev/stdout`), which a UTF-8 decode would corrupt.
-fn relay_output(
-    out: &mut impl std::io::Write,
-    err: &mut impl std::io::Write,
-    stdout: &[u8],
-    stderr: &[u8],
-) -> std::io::Result<()> {
-    out.write_all(stdout)?;
-    out.flush()?;
-    err.write_all(stderr)?;
-    err.flush()
+/// Standard streams of a proxied command (the caller's own, or files in tests).
+struct ProxyStdio {
+    stdin: std::process::Stdio,
+    stdout: std::process::Stdio,
+    stderr: std::process::Stdio,
+}
+
+impl ProxyStdio {
+    fn inherit() -> Self {
+        Self {
+            stdin: std::process::Stdio::inherit(),
+            stdout: std::process::Stdio::inherit(),
+            stderr: std::process::Stdio::inherit(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Regression (issue #155): a proxied command's stdout must be relayed
-    /// byte for byte. A lossy UTF-8 decode turned binary downloads streamed to
-    /// stdout (JPEG `ff d8 ff e0`) into `ef bf bd` replacement characters.
-    #[test]
-    fn relay_output_keeps_binary_bytes_intact() {
-        let jpeg_head: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
-        let stderr_bytes: &[u8] = b"Saved to /dev/stdout (10 bytes).\n";
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        relay_output(&mut out, &mut err, jpeg_head, stderr_bytes).unwrap();
-        assert_eq!(out, jpeg_head);
-        assert_eq!(err, stderr_bytes);
-    }
 
     #[cfg(unix)]
     #[test]

@@ -57,7 +57,8 @@ All `[store.remote]` options:
   - A snapshot whose schema is older than the local `void` is refused with a message asking to update the server (`void remote update`)
 - **Write commands** (`send`, `reply`, `archive`, …) are proxied to the server via SSH. Every proxied command marks the local snapshot stale, so the next read re-fetches it: `void archive <ids>` followed by `void inbox` no longer lists the archived items
 - **Hooks** — hooks run in the remote sync daemon and are read from the server's config directory; `void hook ...` commands are proxied. Hook files in the client's `~/.config/void/hooks/` are ignored (a warning says so); copy them with `void hook push`, then restart the remote daemon. See [Hooks](hooks.md#remote-store-mode)
-- **File attachments** — `--file` on proxied sends/replies/drafts is staged to the remote store before the command runs (SCP, or `ssh 'cat > …'` for names that need shell quoting), keeping its original filename; download commands (`gmail attachment`, `whatsapp download`, `telegram download`, `linkedin download`) write to a remote temp path and the result is pulled back to your local `--out` path
+- **File attachments** — `--file` / `--prompt-file` (spaced or `--file=<path>` form) on proxied commands is staged to the remote store before the command runs (SCP, or `ssh 'cat > …'` for names that need shell quoting), keeping its original filename; download commands (`gmail attachment`, `whatsapp download`, `telegram download`, `linkedin download`, `slack download`) write to a remote temp path and the result is pulled back to your local `--out` path. A Slack message with several files is downloaded one file at a time in remote mode (`--file-index N`)
+- **Input and output** — a proxied command runs with your terminal's stdin, stdout and stderr: output streams as it is produced (binary-safe, so `--out -` works), and `--prompt-file -` reads your stdin
 
 ## Inspecting and refreshing
 
