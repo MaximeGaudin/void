@@ -374,6 +374,7 @@ impl Connector for GmailConnector {
             external_id,
             orig.html_body(),
             orig.html_body_attachment_id(),
+            orig.body_charset("text/html").as_deref(),
         )
         .await?;
         let text_body = resolve_body_part(
@@ -381,6 +382,7 @@ impl Connector for GmailConnector {
             external_id,
             orig.text_body(),
             orig.text_body_attachment_id(),
+            orig.body_charset("text/plain").as_deref(),
         )
         .await?;
 
@@ -439,6 +441,7 @@ async fn resolve_body_part(
     message_id: &str,
     inline: Option<String>,
     attachment_id: Option<String>,
+    charset: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     if let Some(body) = inline.filter(|s| !s.is_empty()) {
         return Ok(Some(body));
@@ -453,5 +456,5 @@ async fn resolve_body_part(
     let data = resp
         .data
         .ok_or_else(|| anyhow::anyhow!("message body attachment has no data"))?;
-    Ok(crate::api::decode_attachment_data(&data))
+    Ok(crate::api::decode_attachment_data(&data, charset))
 }

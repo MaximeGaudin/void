@@ -26,6 +26,8 @@ open = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }
 futures-util = { workspace = true }
+# Already in the tree through reqwest; decodes non-UTF-8 message bodies.
+encoding_rs = "0.8"
 
 [dev-dependencies]
 tempfile = { workspace = true }

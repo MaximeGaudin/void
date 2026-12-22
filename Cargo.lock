@@ -5215,6 +5215,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
+ "encoding_rs",
  "futures-util",
  "html-to-markdown-rs",
  "http",
