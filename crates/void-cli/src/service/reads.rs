@@ -285,8 +285,9 @@ pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result
 
     let (start, end) =
         time_args::calendar_window_at(query.day, query.from, query.to, &Local::now())?;
-    // The store compares `start_at <= to`: make the upper bound inclusive.
-    let (from, to) = (Some(start), Some(end - 1));
+    // Both the window and the store's comparison are half-open
+    // (`start_at < to`): pass the exclusive end as is.
+    let (from, to) = (Some(start), Some(end));
 
     let events = db.list_events(from, to, query.connection, connector.as_deref(), 200)?;
     Ok(json_wrap(&events))
@@ -319,6 +320,36 @@ fn local_midnight(date: chrono::NaiveDate) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CAL-07 / CMD-17: the day window is [midnight, next midnight); an
+    /// event in the day's last second is in it, one at the next midnight is
+    /// not.
+    #[test]
+    fn calendar_day_includes_its_last_second() {
+        let db = test_db();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let next = local_midnight(date + chrono::Duration::days(1)).unwrap();
+        db.upsert_event(&event("last-second", next - 1)).unwrap();
+        db.upsert_event(&event("next-day", next)).unwrap();
+        let v = calendar_list(
+            &db,
+            &CalendarQuery {
+                day: Some("2026-03-10"),
+                from: None,
+                to: None,
+                connection: None,
+                connector: None,
+            },
+        )
+        .unwrap();
+        let ids: Vec<&str> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["last-second"]);
+    }
 
     #[test]
     fn local_midnight_is_the_start_of_the_local_day() {
