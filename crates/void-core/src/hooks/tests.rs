@@ -471,49 +471,7 @@ fn update_hook_enabled_toggles() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// ---- Area D(a): new_message trigger connector-filter matching ----
-
-/// Mirror of the predicate `HookRunner::on_new_message` uses to decide whether a
-/// `NewMessage` hook fires for a given message connector. A `None` connector
-/// filter matches everything; `Some(x)` matches only when the message connector
-/// equals `x`.
-fn new_message_hook_fires(trigger: &Trigger, msg_connector: &str) -> bool {
-    matches!(trigger, Trigger::NewMessage { connector }
-        if connector.is_none() || connector.as_deref() == Some(msg_connector))
-}
-
-#[test]
-fn trigger_no_connector_filter_matches_any_connector() {
-    let t = Trigger::NewMessage { connector: None };
-    assert!(new_message_hook_fires(&t, "gmail"));
-    assert!(new_message_hook_fires(&t, "slack"));
-    assert!(new_message_hook_fires(&t, "whatsapp"));
-}
-
-#[test]
-fn trigger_connector_filter_matches_same_connector() {
-    let t = Trigger::NewMessage {
-        connector: Some("gmail".into()),
-    };
-    assert!(new_message_hook_fires(&t, "gmail"));
-}
-
-#[test]
-fn trigger_connector_filter_rejects_other_connector() {
-    let t = Trigger::NewMessage {
-        connector: Some("gmail".into()),
-    };
-    assert!(!new_message_hook_fires(&t, "slack"));
-    assert!(!new_message_hook_fires(&t, "whatsapp"));
-}
-
-#[test]
-fn trigger_schedule_never_matches_new_message() {
-    let t = Trigger::Schedule {
-        cron: "0 9 * * *".into(),
-    };
-    assert!(!new_message_hook_fires(&t, "gmail"));
-}
+// Trigger matching is tested on the real runner in `runner/tests.rs`.
 
 #[test]
 fn trigger_new_message_connector_deserializes_from_toml() {
@@ -854,7 +812,7 @@ mod stub_agent {
         let mut hook = Hook::new("hang", Trigger::NewMessage { connector: None }, "p");
         hook.agent = stub.to_str().unwrap().to_string();
         let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
-        let runner = crate::hooks::HookRunner::new(vec![hook]).with_db(Arc::clone(&db));
+        let runner = Arc::new(crate::hooks::HookRunner::new(vec![hook]).with_db(Arc::clone(&db)));
 
         runner.on_new_message(&super::placeholder_test_message("hi"));
         wait_for_file(&dir.path().join("child.pid")).await;

@@ -21,11 +21,8 @@ impl HookRunner {
 
         for hook in schedule_hooks {
             let cancel = cancel.clone();
-            let sem = Arc::clone(&self.semaphore);
             let hook_name = hook.name.clone();
-            let db = self.db.clone();
-            let runner_cancel = self.cancel.clone();
-            let in_flight = Arc::clone(&self.in_flight);
+            let runner = Arc::clone(self);
 
             let cron_expr = match &hook.trigger {
                 Trigger::Schedule { cron } => cron.clone(),
@@ -44,7 +41,7 @@ impl HookRunner {
 
             tokio::spawn(async move {
                 loop {
-                    let now = chrono::Utc::now();
+                    let now = runner.clock.now();
                     let next = match cron.find_next_occurrence(&now, false) {
                         Ok(next) => next,
                         Err(e) => {
@@ -64,24 +61,24 @@ impl HookRunner {
                             info!(hook = %hook_name, "scheduler cancelled");
                             break;
                         }
-                        _ = runner_cancel.cancelled() => break,
+                        _ = runner.cancel.cancelled() => break,
                     }
 
-                    if cancel.is_cancelled() || runner_cancel.is_cancelled() {
+                    if cancel.is_cancelled() || runner.cancel.is_cancelled() {
                         break;
                     }
 
                     if let Some(ref window) = hook.active_window {
-                        if !window.is_active_now() {
+                        if !window.is_active_at(runner.clock.now()) {
                             info!(hook = %hook_name, "skipping scheduled hook: outside active window");
                             continue;
                         }
                     }
 
-                    let _running = InFlight::enter(&in_flight);
+                    let _running = InFlight::enter(&runner.in_flight);
                     let permit = tokio::select! {
-                        permit = sem.acquire() => permit,
-                        _ = runner_cancel.cancelled() => break,
+                        permit = runner.semaphore.acquire() => permit,
+                        _ = runner.cancel.cancelled() => break,
                     };
                     let Ok(_permit) = permit else { break };
                     let prompt = expand_placeholders(&hook.prompt.text, None);
@@ -90,8 +87,9 @@ impl HookRunner {
                         prompt,
                         TriggerKind::Schedule,
                         None,
-                        db.as_deref(),
-                        &runner_cancel,
+                        runner.db.as_deref(),
+                        runner.executor.as_ref(),
+                        &runner.cancel,
                     )
                     .await;
                 }

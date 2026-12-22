@@ -1,0 +1,238 @@
+//! Tests of the runner's decisions (which hook fires, when, how many at
+//! once), with an injected executor and clock instead of real agents.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeZone, Utc};
+use tokio_util::sync::CancellationToken;
+
+use super::{Clock, HookExecutor, HookRunner};
+use crate::hooks::execute::HookExecResult;
+use crate::hooks::model::{ActiveWindow, Hook, Trigger, Weekday};
+use crate::models::Message;
+
+/// Records every execution; each one lasts `delay` (tokio time).
+#[derive(Default)]
+pub(super) struct RecordingExecutor {
+    pub calls: Mutex<Vec<(String, String)>>,
+    running: AtomicUsize,
+    pub max_running: AtomicUsize,
+    pub delay: Duration,
+}
+
+impl RecordingExecutor {
+    pub fn with_delay(delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            delay,
+            ..Default::default()
+        })
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl HookExecutor for RecordingExecutor {
+    async fn execute(
+        &self,
+        hook: &Hook,
+        prompt: &str,
+        _cancel: &CancellationToken,
+    ) -> anyhow::Result<HookExecResult> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((hook.name.clone(), prompt.to_string()));
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_running.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        Ok(HookExecResult {
+            input_prompt: prompt.to_string(),
+            raw_output: String::new(),
+            result_summary: "ok".into(),
+            success: true,
+            error: None,
+        })
+    }
+}
+
+/// Wall clock that follows tokio's (pausable) clock from `base`, plus a
+/// manual offset to simulate a suspended machine.
+pub(super) struct TestClock {
+    base: DateTime<Utc>,
+    start: tokio::time::Instant,
+    jump: Mutex<chrono::Duration>,
+}
+
+impl TestClock {
+    pub fn at(base: DateTime<Utc>) -> Arc<Self> {
+        Arc::new(Self {
+            base,
+            start: tokio::time::Instant::now(),
+            jump: Mutex::new(chrono::Duration::zero()),
+        })
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> DateTime<Utc> {
+        let elapsed = chrono::Duration::from_std(self.start.elapsed()).unwrap();
+        self.base + elapsed + *self.jump.lock().unwrap()
+    }
+}
+
+pub(super) fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
+}
+
+pub(super) fn message_hook(name: &str, connector: Option<&str>) -> Hook {
+    Hook::new(
+        name,
+        Trigger::NewMessage {
+            connector: connector.map(str::to_string),
+        },
+        "msg {message_id}",
+    )
+}
+
+pub(super) fn schedule_hook(name: &str, cron: &str) -> Hook {
+    Hook::new(name, Trigger::Schedule { cron: cron.into() }, "digest")
+}
+
+pub(super) fn message(id: &str, connector: &str, timestamp: i64) -> Message {
+    Message {
+        id: id.into(),
+        conversation_id: "c1".into(),
+        connection_id: format!("{connector}-1"),
+        connector: connector.into(),
+        external_id: format!("ext-{id}"),
+        sender: "alice@example.com".into(),
+        sender_name: None,
+        sender_avatar_url: None,
+        body: Some("hello".into()),
+        timestamp,
+        synced_at: None,
+        is_archived: false,
+        is_saved: false,
+        reply_to_id: None,
+        media_type: None,
+        metadata: None,
+        context_id: None,
+        context: None,
+    }
+}
+
+pub(super) fn runner(
+    hooks: Vec<Hook>,
+    exec: &Arc<RecordingExecutor>,
+    clock: &Arc<TestClock>,
+) -> Arc<HookRunner> {
+    Arc::new(
+        HookRunner::new(hooks)
+            .with_executor(Arc::clone(exec) as Arc<dyn HookExecutor>)
+            .with_clock(Arc::clone(clock) as Arc<dyn Clock>),
+    )
+}
+
+/// Let spawned tasks run to completion under paused time.
+pub(super) async fn settle(runner: &HookRunner) {
+    assert!(runner.in_flight_idle(Duration::from_secs(3600)).await);
+}
+
+const NOW: i64 = 1_766_400_000; // 2025-12-22 10:40:00 UTC, a Monday
+
+#[tokio::test(start_paused = true)]
+async fn new_message_fires_matching_hooks_only() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let mut disabled = message_hook("disabled", None);
+    disabled.enabled = false;
+    let r = runner(
+        vec![
+            message_hook("any", None),
+            message_hook("gmail-only", Some("gmail")),
+            message_hook("slack-only", Some("slack")),
+            schedule_hook("cron", "0 8 * * *"),
+            disabled,
+        ],
+        &exec,
+        &clock,
+    );
+
+    r.on_new_message(&message("m1", "gmail", NOW));
+    settle(&r).await;
+
+    let mut names = exec.names();
+    names.sort();
+    assert_eq!(names, ["any", "gmail-only"]);
+    let calls = exec.calls.lock().unwrap();
+    assert!(calls.iter().all(|(_, prompt)| prompt == "msg m1"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_message_outside_active_window_does_not_fire() {
+    // Monday 10:40 UTC; the window only allows weekends.
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let mut hook = message_hook("weekend", None);
+    hook.active_window = Some(ActiveWindow {
+        days: vec![Weekday::Sat, Weekday::Sun],
+        start: "00:00".into(),
+        end: "23:59".into(),
+        utc_offset_hours: Some(0),
+    });
+    let r = runner(vec![hook], &exec, &clock);
+
+    r.on_new_message(&message("m1", "gmail", NOW));
+    settle(&r).await;
+    assert!(exec.names().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_runs_are_bounded() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::from_secs(10));
+    let r = runner(vec![message_hook("slow", None)], &exec, &clock);
+
+    for i in 0..6 {
+        r.on_new_message(&message(&format!("m{i}"), "gmail", NOW));
+    }
+    settle(&r).await;
+
+    assert_eq!(exec.names().len(), 6);
+    assert_eq!(
+        exec.max_running.load(Ordering::SeqCst),
+        super::MAX_CONCURRENT_HOOKS
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn schedule_fires_at_cron_slot() {
+    // 10:59:30 UTC; the hook runs at minute 0 of every hour.
+    let clock = TestClock::at(utc(2025, 12, 22, 10, 59, 30));
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let mut hook = schedule_hook("hourly", "0 * * * *");
+    hook.active_window = None;
+    let r = runner(vec![hook], &exec, &clock);
+    let cancel = CancellationToken::new();
+    r.start_schedules(cancel.clone());
+
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert!(exec.names().is_empty(), "not before the slot");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(exec.names(), ["hourly"], "fires at 11:00");
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(exec.names().len(), 2, "and again at 12:00");
+    cancel.cancel();
+}

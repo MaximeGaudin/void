@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,17 +109,22 @@ fn current_minute_time(hour: u32, minute: u32) -> NaiveTime {
 impl ActiveWindow {
     /// Returns true if the current time falls within this active window.
     pub fn is_active_now(&self) -> bool {
+        self.is_active_at(Utc::now())
+    }
+
+    /// Returns true if `now` falls within this active window.
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
         let (current_weekday, current_time) = match self.utc_offset_hours {
             Some(offset_hours) => {
                 let offset_secs = offset_hours * 3600;
                 let offset = chrono::FixedOffset::east_opt(offset_secs).unwrap_or_else(|| {
                     chrono::FixedOffset::east_opt(0).expect("UTC offset is valid")
                 });
-                let now = Utc::now().with_timezone(&offset);
+                let now = now.with_timezone(&offset);
                 (now.weekday(), current_minute_time(now.hour(), now.minute()))
             }
             None => {
-                let now = Local::now();
+                let now = now.with_timezone(&Local);
                 (now.weekday(), current_minute_time(now.hour(), now.minute()))
             }
         };

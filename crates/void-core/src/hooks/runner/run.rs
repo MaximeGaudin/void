@@ -7,8 +7,9 @@ use crate::db::Database;
 
 use tokio_util::sync::CancellationToken;
 
-use super::super::execute::{execute_hook, HookExecOptions, HookExecResult};
+use super::super::execute::HookExecResult;
 use super::super::model::{Hook, HookLogInsert};
+use super::HookExecutor;
 
 /// What fired the hook, as stored in `hook_logs.trigger_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub(crate) async fn run_and_log(
     trigger: TriggerKind,
     message_id: Option<&str>,
     db: Option<&Database>,
+    executor: &dyn HookExecutor,
     cancel: &CancellationToken,
 ) {
     let hook_name = hook.name.as_str();
@@ -53,13 +55,7 @@ pub(crate) async fn run_and_log(
 
     let started_at = chrono::Utc::now().timestamp();
     let start = std::time::Instant::now();
-    let exec_opts = HookExecOptions {
-        extra_args: hook.extra_args.clone(),
-        hook_name: hook.name.clone(),
-        timeout: hook.timeout(),
-    };
-    let outcome = match execute_hook(&hook.agent, &prompt, hook.max_turns, &exec_opts, cancel).await
-    {
+    let outcome = match executor.execute(hook, &prompt, cancel).await {
         Ok(exec) => Outcome::Ran(exec),
         Err(e) => Outcome::Crashed(format!("crashed — {e}")),
     };
@@ -142,6 +138,7 @@ mod tests {
             TriggerKind::NewMessage,
             Some("m1"),
             Some(&db),
+            &super::super::AgentExecutor,
             &CancellationToken::new(),
         )
         .await;
