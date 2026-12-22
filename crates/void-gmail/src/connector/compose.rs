@@ -2,13 +2,43 @@ use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
+/// Bytes of UTF-8 per encoded-word: 39 bytes are 52 base64 characters, so a
+/// word is 64 characters and `Subject: ` plus the first word stays within the
+/// 76-character line limit of RFC 2047.
+const ENCODED_WORD_BYTES: usize = 39;
+
 /// RFC 2047 encode a header value if it contains non-ASCII characters.
+///
+/// Long values are split into several encoded-words, cut on character
+/// boundaries and folded onto continuation lines (RFC 2047 §2 caps a word at
+/// 75 characters); decoders join adjacent encoded-words back without spaces.
 pub fn encode_rfc2047(value: &str) -> String {
     if value.is_ascii() {
         return value.to_string();
     }
-    let encoded = STANDARD.encode(value.as_bytes());
-    format!("=?UTF-8?B?{encoded}?=")
+    let mut words = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    for (i, c) in value.char_indices() {
+        let next = i + c.len_utf8();
+        if next - start > ENCODED_WORD_BYTES && end > start {
+            words.push(&value[start..end]);
+            start = end;
+        }
+        end = next;
+    }
+    words.push(&value[start..]);
+    words
+        .into_iter()
+        .map(|w| format!("=?UTF-8?B?{}?=", STANDARD.encode(w.as_bytes())))
+        .collect::<Vec<_>>()
+        .join("\r\n ")
+}
+
+/// RFC 5322 "specials" that force a display name into a quoted string.
+fn needs_quoting(name: &str) -> bool {
+    name.chars()
+        .any(|c| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.'))
 }
 
 /// Addressing headers for an outgoing RFC 2822 message.
@@ -121,14 +151,26 @@ fn encode_address_entry(entry: &str) -> String {
     let entry = entry.trim();
     match entry.find('<') {
         Some(lt) => {
-            let name = entry[..lt].trim().trim_matches('"');
+            let raw_name = entry[..lt].trim();
+            let name = raw_name.trim_matches('"');
             let addr_and_rest = &entry[lt..];
-            if name.is_empty() || name.is_ascii() {
-                entry.to_string()
-            } else {
+            if name.is_empty() {
+                addr_and_rest.to_string()
+            } else if !name.is_ascii() {
+                // An encoded-word cannot sit inside quotes; it stands alone.
                 format!("{} {addr_and_rest}", encode_rfc2047(name))
+            } else if needs_quoting(name) && !raw_name.starts_with('"') {
+                // `J. Doe <j@x>` would not parse as one mailbox unquoted.
+                let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\" {addr_and_rest}")
+            } else {
+                entry.to_string()
             }
         }
+        // A bare internationalised address (EAI): encoding it as a display
+        // name would leave the header without any address. Gmail accepts
+        // UTF-8 addresses as they are.
+        None if entry.contains('@') => entry.to_string(),
         None if !entry.is_ascii() => encode_rfc2047(entry),
         None => entry.to_string(),
     }
@@ -305,13 +347,44 @@ pub fn compose_rfc2822_with_attachments(
             .map(|c| if c == '"' || c.is_control() { '_' } else { c })
             .collect();
         let mime = attachment_mime_type(&att.mime_type)?;
+        let (name_param, filename_param) = filename_params(&filename);
         raw.push_str(&format!(
-            "--{BOUNDARY}\r\nContent-Type: {mime}; name=\"{filename}\"\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            "--{BOUNDARY}\r\nContent-Type: {mime}; {name_param}\r\nContent-Disposition: attachment; {filename_param}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
             wrap_base64(&att.data)
         ));
     }
     raw.push_str(&format!("--{BOUNDARY}--"));
     Ok(raw)
+}
+
+/// `name=` / `filename=` parameters for an attachment. A non-ASCII name gets
+/// an ASCII fallback plus the RFC 2231 form (`filename*=UTF-8''caf%C3%A9.pdf`)
+/// instead of raw UTF-8 bytes in the header.
+fn filename_params(filename: &str) -> (String, String) {
+    if filename.is_ascii() {
+        return (
+            format!("name=\"{filename}\""),
+            format!("filename=\"{filename}\""),
+        );
+    }
+    let fallback: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    let encoded: String = filename
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    (
+        format!("name=\"{fallback}\"; name*=UTF-8''{encoded}"),
+        format!("filename=\"{fallback}\"; filename*=UTF-8''{encoded}"),
+    )
 }
 
 /// An attachment's MIME type, which comes from `--mime-type` or from Gmail:

@@ -661,3 +661,65 @@ async fn reply_all_draft_excludes_the_account_owner() {
     .unwrap();
     assert_eq!(raw.lines().next().unwrap(), "To: Ann <ann@x.example>");
 }
+
+/// Decode a header value made of RFC 2047 B-encoded words (folded or not).
+fn decode_encoded_words(value: &str) -> String {
+    use base64::engine::general_purpose::STANDARD;
+    let mut bytes = Vec::new();
+    for word in value.split_whitespace() {
+        let inner = word
+            .strip_prefix("=?UTF-8?B?")
+            .and_then(|w| w.strip_suffix("?="))
+            .expect("an encoded-word");
+        bytes.extend(STANDARD.decode(inner).unwrap());
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+// GML-20 (a): long non-ASCII subjects are split into short folded words.
+#[test]
+fn long_non_ascii_subject_is_folded_into_valid_encoded_words() {
+    use super::compose::compose_rfc2822;
+    let subject = "Réunion de planification trimestrielle – équipe produit et ingénierie";
+    let raw = compose_rfc2822("a@b.c", subject, "body", None, None).unwrap();
+    let head = raw.split("\r\n\r\n").next().unwrap();
+    for line in head.split("\r\n") {
+        assert!(line.len() <= 76, "line too long ({}): {line}", line.len());
+    }
+    // Unfold, then decode the Subject value.
+    let unfolded = head.replace("\r\n ", " ");
+    let value = unfolded
+        .lines()
+        .find_map(|l| l.strip_prefix("Subject: "))
+        .unwrap();
+    assert!(value.split_whitespace().count() > 1);
+    assert_eq!(decode_encoded_words(value), subject);
+}
+
+// GML-20 (b, c, d): RFC 2231 file names, quoted specials, bare EAI address.
+#[test]
+fn names_and_addresses_are_written_in_valid_header_syntax() {
+    use super::compose::{compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment};
+    let att = OutgoingAttachment {
+        filename: "café.pdf".into(),
+        mime_type: "application/pdf".into(),
+        data: b"x".to_vec(),
+    };
+    let raw = compose_rfc2822_with_attachments(
+        ComposeRecipients::to_only("a@b.c"),
+        "S",
+        "b",
+        &[att],
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(raw.contains("filename*=UTF-8''caf%C3%A9.pdf"), "{raw}");
+    assert!(!raw.contains("café"));
+
+    let raw = compose_rfc2822("J. Doe <j@x.example>", "S", "b", None, None).unwrap();
+    assert_eq!(raw.lines().next().unwrap(), "To: \"J. Doe\" <j@x.example>");
+
+    let raw = compose_rfc2822("renée@exemple.fr", "S", "b", None, None).unwrap();
+    assert_eq!(raw.lines().next().unwrap(), "To: renée@exemple.fr");
+}

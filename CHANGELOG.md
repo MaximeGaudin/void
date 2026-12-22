@@ -95,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — `void gmail thread` prints a body for HTML-only messages read from Gmail (`--live`, or when the stored thread is incomplete) instead of `"body": null`: the HTML is converted to Markdown, as for messages served from the store.
 - **Gmail** — reply-all drafts (`void gmail draft create --reply-to` without `--to`) no longer put you in `To` when the connection is not named after your address, and recipients whose quoted name contains a comma (`"Doe, Jane" <jane@x>`) are no longer split into broken entries.
 - **Gmail / Calendar** (security) — the Google sign-in flow of `void setup` now sends a random `state` and a PKCE challenge and rejects a redirect that does not echo it, so another local page cannot bind your setup to a different Google account. A browser favicon or preconnect request no longer aborts setup with "did you deny access?", and the wait gives up after three minutes instead of blocking forever. A refused token refresh (revoked or expired access) now says so and points at `void setup`.
+- **Gmail** — outgoing headers follow the MIME rules more closely, so mail is not mangled by stricter servers: long non-ASCII subjects are split into short folded encoded-words, non-ASCII attachment names use the RFC 2231 form, display names with specials such as `J. Doe` are quoted, and a bare internationalised address is no longer turned into a display name with no address.
 
 ### Changed
 
