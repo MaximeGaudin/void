@@ -164,6 +164,39 @@ fn find_checksum(checksums: &str, asset_name: &str) -> Option<String> {
     })
 }
 
+/// A private scratch directory for the download, removed on drop.
+///
+/// Created inside the install directory (which must be writable anyway, and
+/// keeps the final rename on one filesystem) with a random name, mode 0700,
+/// and `create_dir` rather than `create_dir_all`, so a directory planted in
+/// advance by another user can never be reused.
+struct WorkDir(std::path::PathBuf);
+
+impl WorkDir {
+    fn create_in(parent: &Path) -> std::io::Result<Self> {
+        let path = parent.join(format!(".void-update-{}", uuid::Uuid::new_v4().simple()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn extract_archive(archive: &Path, dest: &Path) -> anyhow::Result<()> {
     let status = std::process::Command::new("tar")
         .arg("-xf")
@@ -315,14 +348,22 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
         }
     }
 
-    let work_dir = std::env::temp_dir().join(format!("void-update-{}", std::process::id()));
-    std::fs::create_dir_all(&work_dir)?;
-    let archive_path = work_dir.join(asset_name);
+    let install_dir = current_exe_resolved()?
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve install directory"))?
+        .to_path_buf();
+    let work_dir = WorkDir::create_in(&install_dir).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot create a work directory in {}: {e}",
+            install_dir.display()
+        )
+    })?;
+    let archive_path = work_dir.path().join(asset_name);
     std::fs::write(&archive_path, &archive_bytes)?;
-    extract_archive(&archive_path, &work_dir)?;
+    extract_archive(&archive_path, work_dir.path())?;
 
     let bin_name = if cfg!(windows) { "void.exe" } else { "void" };
-    let extracted_bin = work_dir.join(bin_name);
+    let extracted_bin = work_dir.path().join(bin_name);
     if !extracted_bin.exists() {
         anyhow::bail!("extracted archive did not contain {bin_name}");
     }
@@ -333,7 +374,7 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
     }
 
     install_binary(&extracted_bin)?;
-    std::fs::remove_dir_all(&work_dir).ok();
+    drop(work_dir);
 
     eprintln!("Updated to void {latest}.");
 
@@ -418,6 +459,28 @@ mod tests {
 
         assert!(!is_homebrew_managed(&link));
         assert!(is_homebrew_managed(&resolve_exe(&link)));
+    }
+
+    #[test]
+    fn work_dir_is_private_random_and_removed_on_drop() {
+        let parent = tempfile::tempdir().unwrap();
+        let wd = WorkDir::create_in(parent.path()).unwrap();
+        let path = wd.path().to_path_buf();
+        assert!(path.starts_with(parent.path()));
+        assert_ne!(
+            path.file_name().unwrap().to_string_lossy(),
+            format!("void-update-{}", std::process::id())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let other = WorkDir::create_in(parent.path()).unwrap();
+        assert_ne!(other.path(), path.as_path());
+        drop(wd);
+        assert!(!path.exists());
     }
 
     #[test]
