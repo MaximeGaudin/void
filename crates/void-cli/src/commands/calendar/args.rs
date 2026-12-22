@@ -41,7 +41,10 @@ pub enum CalendarCommand {
     Availability(AvailabilityArgs),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+/// Events per page of `calendar list` unless `-n` says otherwise.
+pub const DEFAULT_LIST_LIMIT: i64 = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ListArgs {
     /// Events of one day (YYYY-MM-DD, today, tomorrow, yesterday)
     #[arg(long, short, value_parser = crate::commands::time_args::day_arg, conflicts_with_all = ["from", "to", "week"])]
@@ -58,6 +61,32 @@ pub struct ListArgs {
     /// Filter by calendar connection
     #[arg(long)]
     pub connection: Option<String>,
+    /// Maximum number of events to return (`pagination.has_more` says when
+    /// more are left)
+    #[arg(
+        short = 'n',
+        long = "limit",
+        default_value_t = DEFAULT_LIST_LIMIT,
+        value_parser = crate::commands::pagination::limit_arg
+    )]
+    pub size: i64,
+    /// Page number (1-based)
+    #[arg(long, default_value = "1", value_parser = crate::commands::pagination::page_arg)]
+    pub page: i64,
+}
+
+impl Default for ListArgs {
+    fn default() -> Self {
+        Self {
+            day: None,
+            from: None,
+            to: None,
+            week: false,
+            connection: None,
+            size: DEFAULT_LIST_LIMIT,
+            page: 1,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -90,6 +119,7 @@ impl CalendarArgs {
                 to: self.legacy.to.clone(),
                 week: false,
                 connection: self.legacy.connection.clone(),
+                ..Default::default()
             }),
             Some(_) => None,
         }

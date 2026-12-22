@@ -517,6 +517,28 @@ impl Database {
         )
     }
 
+    /// One page of [`Self::list_events`] and the total number of matching
+    /// events, so a caller can tell the list was cut.
+    pub fn list_events_paginated(
+        &self,
+        from: Option<i64>,
+        to: Option<i64>,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<CalendarEvent>, i64), DbError> {
+        events::list_page(
+            &*self.conn()?,
+            from,
+            to,
+            connection_filter,
+            connector_filter,
+            limit,
+            offset,
+        )
+    }
+
     // -- Contacts --
 
     /// Test shorthand; production code uses the paginated variant.

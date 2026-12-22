@@ -300,6 +300,15 @@ struct CalendarToolParams {
     to: Option<String>,
     connection: Option<String>,
     connector: Option<String>,
+    /// Events per page (default 200); `pagination.has_more` tells when more are left
+    #[serde(default = "default_calendar_size")]
+    size: i64,
+    #[serde(default = "default_page")]
+    page: i64,
+}
+
+fn default_calendar_size() -> i64 {
+    crate::commands::calendar::DEFAULT_LIST_LIMIT
 }
 
 fn default_size() -> i64 {
@@ -491,20 +500,20 @@ impl VoidMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
         let p = params.0;
-        let result = if p.week {
-            reads::calendar_week(&db)
-        } else {
-            reads::calendar_list(
-                &db,
-                &CalendarQuery {
-                    day: p.day.as_deref(),
-                    from: p.from.as_deref(),
-                    to: p.to.as_deref(),
-                    connection: p.connection.as_deref(),
-                    connector: p.connector.as_deref(),
-                },
-            )
-        };
+        // `week` honours the connection filters too (CLI-12).
+        let result = reads::calendar_list(
+            &db,
+            &CalendarQuery {
+                day: if p.week { None } else { p.day.as_deref() },
+                from: if p.week { None } else { p.from.as_deref() },
+                to: if p.week { None } else { p.to.as_deref() },
+                week: p.week,
+                connection: p.connection.as_deref(),
+                connector: p.connector.as_deref(),
+                size: p.size,
+                page: p.page,
+            },
+        );
         Ok(service_result(result))
     }
 

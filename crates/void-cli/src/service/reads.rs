@@ -71,8 +71,12 @@ pub struct CalendarQuery<'a> {
     pub day: Option<&'a str>,
     pub from: Option<&'a str>,
     pub to: Option<&'a str>,
+    /// This week, Monday to Sunday (instead of `day` / `from` / `to`).
+    pub week: bool,
     pub connection: Option<&'a str>,
     pub connector: Option<&'a str>,
+    pub size: i64,
+    pub page: i64,
 }
 
 pub fn inbox(db: &Database, query: &InboxQuery<'_>, enrich_context: bool) -> anyhow::Result<Value> {
@@ -282,35 +286,43 @@ pub fn slack_saved(db: &Database, query: &SlackSavedQuery<'_>) -> anyhow::Result
 
 pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result<Value> {
     let connector = resolve_connector_filter(query.connector)?;
+    let offset = parse_page(query.size, query.page)?;
 
-    let (start, end) =
-        time_args::calendar_window_at(query.day, query.from, query.to, &Local::now())?;
+    // `week`: Monday to Sunday of the current week, as whole days.
+    let week = query
+        .week
+        .then(|| week_days(Local::now().date_naive()));
+    let (from, to) = match &week {
+        Some((monday, sunday)) => (Some(monday.as_str()), Some(sunday.as_str())),
+        None => (query.from, query.to),
+    };
+    let (start, end) = time_args::calendar_window_at(query.day, from, to, &Local::now())?;
     // Both the window and the store's comparison are half-open
     // (`start_at < to`): pass the exclusive end as is.
-    let (from, to) = (Some(start), Some(end));
-
-    let events = db.list_events(from, to, query.connection, connector.as_deref(), 200)?;
-    Ok(json_wrap(&events))
+    let (events, total) = db.list_events_paginated(
+        Some(start),
+        Some(end),
+        query.connection,
+        connector.as_deref(),
+        query.size,
+        offset,
+    )?;
+    // CLI-12: a window with more events than the page says so
+    // (`pagination.has_more`) instead of being cut silently.
+    let meta = build_meta(query.page, query.size, total);
+    Ok(json_wrap_paginated(&events, meta))
 }
 
-pub fn calendar_week(db: &Database) -> anyhow::Result<Value> {
-    let today = Local::now().date_naive();
-    let weekday = today.weekday().num_days_from_monday();
-    let monday = today - chrono::Duration::days(weekday as i64);
-    let sunday = monday + chrono::Duration::days(7);
-
-    let events = db.list_events(
-        local_midnight(monday),
-        local_midnight(sunday),
-        None,
-        None,
-        200,
-    )?;
-    Ok(json_wrap(&events))
+/// Monday and Sunday (`YYYY-MM-DD`) of the week containing `today`.
+fn week_days(today: chrono::NaiveDate) -> (String, String) {
+    let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+    let sunday = monday + chrono::Duration::days(6);
+    (monday.to_string(), sunday.to_string())
 }
 
 /// Unix time of the first instant of `date` in the local time zone (also
 /// on a day whose DST change skips midnight).
+#[cfg(test)]
 fn local_midnight(date: chrono::NaiveDate) -> Option<i64> {
     void_core::time::start_of_local_day(&Local, date)
         .ok()
@@ -320,6 +332,58 @@ fn local_midnight(date: chrono::NaiveDate) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn calendar_query() -> CalendarQuery<'static> {
+        CalendarQuery {
+            day: None,
+            from: None,
+            to: None,
+            week: false,
+            connection: None,
+            connector: None,
+            size: 200,
+            page: 1,
+        }
+    }
+
+    /// CLI-12: more events than the page are reported (`has_more`), and the
+    /// next page returns the rest.
+    #[test]
+    fn calendar_list_reports_truncation() {
+        let db = test_db();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let start = local_midnight(date).unwrap() + 3600;
+        for i in 0..3 {
+            db.upsert_event(&event(&format!("e{i}"), start + i)).unwrap();
+        }
+        let page = |page| {
+            calendar_list(
+                &db,
+                &CalendarQuery {
+                    day: Some("2026-03-10"),
+                    size: 2,
+                    page,
+                    ..calendar_query()
+                },
+            )
+            .unwrap()
+        };
+        let first = page(1);
+        assert_eq!(first["data"].as_array().unwrap().len(), 2);
+        assert_eq!(first["pagination"]["has_more"], true);
+        assert_eq!(first["pagination"]["total_elements"], 3);
+        let second = page(2);
+        assert_eq!(second["data"].as_array().unwrap().len(), 1);
+        assert_eq!(second["pagination"]["has_more"], false);
+    }
+
+    #[test]
+    fn week_runs_monday_to_sunday() {
+        let wed = chrono::NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        assert_eq!(week_days(wed), ("2026-12-21".into(), "2026-12-27".into()));
+        let mon = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        assert_eq!(week_days(mon).0, "2026-12-21");
+    }
 
     /// CAL-07 / CMD-17: the day window is [midnight, next midnight); an
     /// event in the day's last second is in it, one at the next midnight is
@@ -335,10 +399,7 @@ mod tests {
             &db,
             &CalendarQuery {
                 day: Some("2026-03-10"),
-                from: None,
-                to: None,
-                connection: None,
-                connector: None,
+                ..calendar_query()
             },
         )
         .unwrap();
@@ -531,11 +592,9 @@ mod tests {
             .unwrap();
         let titles = |from: Option<&str>, to: Option<&str>| -> Vec<String> {
             let query = CalendarQuery {
-                day: None,
                 from,
                 to,
-                connection: None,
-                connector: None,
+                ..calendar_query()
             };
             calendar_list(&db, &query).unwrap()["data"]
                 .as_array()
@@ -557,11 +616,8 @@ mod tests {
     fn calendar_list_rejects_invalid_dates() {
         let db = test_db();
         let query = CalendarQuery {
-            day: None,
             from: Some("10/01/2027"),
-            to: None,
-            connection: None,
-            connector: None,
+            ..calendar_query()
         };
         assert!(calendar_list(&db, &query).is_err());
     }

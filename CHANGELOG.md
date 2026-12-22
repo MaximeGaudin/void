@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Calendar** — `void calendar list` (and the MCP `calendar` tool) no longer cut a range at 200 events silently: the output has a `pagination` block (`total_elements`, `has_more`), and `-n`/`--limit` (MCP `size`) and `--page` fetch the rest. The MCP tool's `week: true` now honours `connection` / `connector`.
 - **WhatsApp** — `void download <id> --out <file>` streams WhatsApp media to the file (through a private part file renamed once complete) instead of holding it in memory, base64-encoded, in both the daemon and the CLI. `--out -` still writes the bytes to stdout.
 - **Sync daemon** — while `void sync` runs, `void send`, `reply` and `forward` (and the MCP tools) go through the daemon's connection for every connector it runs, not only WhatsApp. Telegram no longer opens a second MTProto connection on the same session file for each command, and the daemon's own Telegram operations reuse its sync connection. A connection the daemon does not run is used directly, as before.
 - **MCP** — the `send` and `reply` tools return the same `data` as `void send` / `void reply` (`id`, `status`, `scheduled_at` as RFC 3339), and keep `message_id` for existing clients. `scheduled_at` was a Unix timestamp in the tools.

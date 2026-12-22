@@ -5,7 +5,7 @@ mod args;
 mod list;
 pub(crate) mod parsing;
 
-pub use args::{CalendarArgs, CalendarCommand};
+pub use args::{CalendarArgs, CalendarCommand, DEFAULT_LIST_LIMIT};
 
 use tracing::debug;
 

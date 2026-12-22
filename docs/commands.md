@@ -130,7 +130,7 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 
 ## Calendar
 
-`void calendar list` lists events from the synced calendar (`void calendar` alone lists today's). Flags: `-d`/`--day <date>` (`YYYY-MM-DD`, `today`, `tomorrow`, `yesterday`), `--from <date>`, `--to <date>` (both days included; `--from` alone lists that day, `--to` alone starts today), `--week` (Monday to Sunday), `--connection`. The former spellings `void calendar --day …` / `--from` / `--to` and `void calendar week` still work.
+`void calendar list` lists events from the synced calendar (`void calendar` alone lists today's). Flags: `-d`/`--day <date>` (`YYYY-MM-DD`, `today`, `tomorrow`, `yesterday`), `--from <date>`, `--to <date>` (both days included; `--from` alone lists that day, `--to` alone starts today), `--week` (Monday to Sunday), `--connection`, `-n`/`--limit` (default 200) and `--page`. The output carries `pagination` (`total_elements`, `has_more`), so a range with more events than the limit is reported instead of cut silently. The former spellings `void calendar --day …` / `--from` / `--to` and `void calendar week` still work.
 
 Times use the [common date/time formats](#dates-and-times): `2026-03-31T17:00:00`, `2026-03-31 17:00`, `tomorrow 14:00`, or `2026-03-31` (midnight local). Timezone offsets are accepted; without one, local time is assumed.
 

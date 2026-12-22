@@ -106,6 +106,20 @@ pub(super) fn list(
     connector_filter: Option<&str>,
     limit: i64,
 ) -> Result<Vec<CalendarEvent>, DbError> {
+    Ok(list_page(conn, from, to, connection_filter, connector_filter, limit, 0)?.0)
+}
+
+/// One page of the events overlapping `[from, to)`, and how many there are
+/// in all.
+pub(super) fn list_page(
+    conn: &Connection,
+    from: Option<i64>,
+    to: Option<i64>,
+    connection_filter: Option<&str>,
+    connector_filter: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<CalendarEvent>, i64), DbError> {
     let mut f = super::filter::Filter::new();
     // Half-open overlap with [from, to): an event ending exactly at `from`
     // (a 23:00-00:00 meeting seen from the next day) or starting exactly at
@@ -115,12 +129,18 @@ pub(super) fn list(
         .bind_opt(" AND start_at < ?", to)
         .connection(conn, "connection_id", connection_filter)?
         .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
-    let (tail, params) = f.page("start_at ASC", &limit, &0);
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM events WHERE 1=1{}", f.sql()),
+        f.params().as_slice(),
+        |row| row.get(0),
+    )?;
+    let (tail, params) = f.page("start_at ASC", &limit, &offset);
     let sql = format!(
         "SELECT id, connection_id, connector, external_id, title, description, location, start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata FROM events WHERE 1=1{}{tail}",
         f.sql()
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params.as_slice(), row::row_to_event)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    let events = rows.collect::<Result<Vec<_>, _>>()?;
+    Ok((events, total))
 }
