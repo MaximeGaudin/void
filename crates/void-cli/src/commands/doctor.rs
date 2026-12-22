@@ -58,9 +58,12 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         issues += 1;
     }
 
-    let db_path = cfg.db_path();
-    let db = match Database::open(&db_path) {
-        Ok(db) => {
+    // The store selected by `--store`/config, the same one the daemon and
+    // every other command use. A missing database is reported, not created:
+    // a health check must not materialise files.
+    let db_path = crate::context::get().db_path();
+    let db = match open_existing_db(&db_path) {
+        Ok(Some(db)) => {
             eprintln!("[OK] Database: {}", db_path.display());
             match run_one_time_legacy_mute_migration(&mut cfg, &db, &config_path) {
                 Ok(0) => {}
@@ -75,6 +78,13 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                 }
             }
             Some(db)
+        }
+        Ok(None) => {
+            eprintln!(
+                "[--] Database not created yet: {} (run `void sync`)",
+                db_path.display()
+            );
+            None
         }
         Err(e) => {
             eprintln!("[!!] Database error: {e}");
@@ -367,10 +377,40 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
     finish(args.non_interactive, *issues)
 }
 
+/// Open the database at `path` only if it already exists.
+fn open_existing_db(path: &std::path::Path) -> anyhow::Result<Option<Database>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(Database::open(path)?))
+}
+
 fn finish(non_interactive: bool, issues: usize) -> anyhow::Result<()> {
     eprintln!("\nDoctor check complete.");
     if non_interactive && issues > 0 {
         anyhow::bail!("doctor found {issues} issue(s)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_database_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store").join("void.db");
+        assert!(open_existing_db(&path).unwrap().is_none());
+        assert!(!path.exists());
+        assert!(!dir.path().join("store").exists());
+    }
+
+    #[test]
+    fn existing_database_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("void.db");
+        drop(Database::open(&path).unwrap());
+        assert!(open_existing_db(&path).unwrap().is_some());
+    }
 }
