@@ -58,10 +58,8 @@ impl ResolvedContext {
         let store_override = store_override.map(expand_tilde);
 
         if !client_config_path.exists() {
-            if let Some(parent) = client_config_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&client_config_path, default_config())?;
+            // Owner-only from the start: users paste tokens into this file.
+            crate::config::write_secure(&client_config_path, default_config())?;
             info!(
                 path = %client_config_path.display(),
                 "created default config file"
@@ -625,6 +623,30 @@ mod tests {
         relay_output(&mut out, &mut err, jpeg_head, stderr_bytes).unwrap();
         assert_eq!(out, jpeg_head);
         assert_eq!(err, stderr_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_config_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg").join("config.toml");
+        let store = dir.path().join("store");
+        ResolvedContext::load(
+            Some(&path),
+            Some(store.to_str().unwrap()),
+            RefreshPolicy::UseCache,
+            false,
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
     }
 
     #[test]
