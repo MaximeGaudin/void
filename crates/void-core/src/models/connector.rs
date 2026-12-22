@@ -9,10 +9,8 @@ static INTERN_POOL: LazyLock<Mutex<HashSet<&'static str>>> =
 
 fn intern(s: &str) -> &'static str {
     let mut pool = INTERN_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    for &existing in pool.iter() {
-        if existing == s {
-            return existing;
-        }
+    if let Some(&existing) = pool.get(s) {
+        return existing;
     }
     let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
     pool.insert(leaked);

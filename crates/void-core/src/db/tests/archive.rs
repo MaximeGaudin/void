@@ -6,7 +6,7 @@ fn with_synced_at(mut msg: crate::models::Message, synced_at: i64) -> crate::mod
 }
 
 #[test]
-fn mark_message_archived_updates_flag() {
+fn mark_message_archived_with_context_updates_single_message() {
     let db = test_db();
     let conv = make_conversation("c1", "test-slack", "C123");
     db.upsert_conversation(&conv).unwrap();
@@ -14,8 +14,8 @@ fn mark_message_archived_updates_flag() {
     let msg = make_message("m1", "c1", "test-slack", "hello", 1_000);
     db.upsert_message(&msg).unwrap();
 
-    let updated = db.mark_message_archived("m1").unwrap();
-    assert!(updated);
+    let archived = db.mark_message_archived_with_context("m1").unwrap();
+    assert_eq!(archived.len(), 1);
 
     let loaded = db.get_message("m1").unwrap().unwrap();
     assert!(loaded.is_archived);
@@ -158,7 +158,10 @@ fn upsert_preserves_user_archived_flag() {
 
     let msg = make_message("m1", "c1", "test-slack", "hello", 1_000);
     db.upsert_message(&msg).unwrap();
-    assert!(db.mark_message_archived("m1").unwrap());
+    assert_eq!(
+        db.mark_message_archived_with_context("m1").unwrap().len(),
+        1
+    );
 
     let mut resync = make_message("m1", "c1", "test-slack", "hello edited", 1_000);
     resync.is_archived = false;

@@ -52,15 +52,6 @@ pub fn bulk_archive_before(
     Ok(messages)
 }
 
-pub fn mark_archived(conn: &Connection, id: &str) -> Result<bool, DbError> {
-    debug!(message_id = %id, "marking message as archived");
-    let updated = conn.execute(
-        "UPDATE messages SET is_archived = 1 WHERE id = ?1",
-        params![id],
-    )?;
-    Ok(updated > 0)
-}
-
 /// Archive a message and every sibling sharing its `context_id` (Slack thread /
 /// time-window group, Gmail thread, …). Inbox dedup shows one row per context, so
 /// archiving only the visible id leaves older siblings to reappear as the next

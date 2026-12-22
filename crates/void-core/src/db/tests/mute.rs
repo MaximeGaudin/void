@@ -30,28 +30,6 @@ fn update_conversation_mute() {
 }
 
 #[test]
-fn set_mute_by_external_id() {
-    let db = test_db();
-    let conv = make_conversation("c1", "my-wa-jid", "chat@g.us");
-    db.upsert_conversation(&conv).unwrap();
-
-    let updated = db
-        .set_mute_by_external_id("my-wa-jid", "chat@g.us", true)
-        .unwrap();
-    assert!(updated);
-
-    let loaded = db.get_conversation("c1").unwrap().unwrap();
-    assert!(loaded.is_muted);
-}
-
-#[test]
-fn set_mute_by_external_id_nonexistent_returns_false() {
-    let db = test_db();
-    let updated = db.set_mute_by_external_id("nope", "nope", true).unwrap();
-    assert!(!updated);
-}
-
-#[test]
 fn upsert_does_not_reset_mute() {
     let db = test_db();
     let conv = make_conversation("c1", "test-slack", "C123");

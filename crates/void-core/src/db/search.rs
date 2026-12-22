@@ -57,6 +57,8 @@ fn conversation_name_match_sql(terms: &[&str], next_param: usize) -> (String, Ve
 }
 
 impl Database {
+    /// Test shorthand; production code uses the paginated variant.
+    #[cfg(test)]
     pub fn search_messages(
         &self,
         query: &str,

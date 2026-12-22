@@ -24,16 +24,13 @@ const DEDUP_CONTEXT_CLAUSE_UNARCHIVED: &str =
 pub(super) const DEDUP_CONTEXT_CLAUSE_ALIASED: &str =
     " AND (m.context_id IS NULL OR m.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = m.context_id ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))";
 
-pub use archive::{
-    bulk_archive_before, mark_archived, mark_archived_with_context, update_metadata,
-};
+pub use archive::{bulk_archive_before, mark_archived_with_context, update_metadata};
 pub use inbox::{
-    backfill_avatar_urls, enrich_with_context, messages_pending_file_download, reconcile_inbox,
+    backfill_avatar_urls, enrich_with_context, messages_pending_file_download,
     reconcile_inbox_conversations, senders_missing_avatar, set_conversation_archived,
 };
 pub use lookup::{
-    find_by_connector_external_id, find_by_external_id, find_by_slack_link,
-    find_slack_conversation_by_external_id, last_in_conversation,
+    find_by_connector_external_id, find_by_external_id, find_by_slack_link, last_in_conversation,
 };
 #[cfg(test)]
 pub(crate) use prune::CONVERSATION_DELETE_SQL;

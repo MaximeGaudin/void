@@ -245,10 +245,6 @@ impl Database {
         messages::bulk_archive_before(&*self.conn()?, before_ts, connector_filter)
     }
 
-    pub fn mark_message_archived(&self, id: &str) -> Result<bool, DbError> {
-        messages::mark_archived(&*self.conn()?, id)
-    }
-
     /// Archive a message and all siblings sharing its `context_id` (inbox thread/group).
     pub fn mark_message_archived_with_context(&self, id: &str) -> Result<Vec<Message>, DbError> {
         messages::mark_archived_with_context(&*self.conn()?, id)
@@ -260,17 +256,6 @@ impl Database {
         metadata: &serde_json::Value,
     ) -> Result<bool, DbError> {
         messages::update_metadata(&*self.conn()?, id, metadata)
-    }
-
-    /// Reconcile `is_archived` for all messages of a connection to match the given inbox set.
-    /// Returns (unarchived_count, archived_count).
-    pub fn reconcile_inbox(
-        &self,
-        connection_id: &str,
-        connector: &str,
-        inbox_external_ids: &std::collections::HashSet<String>,
-    ) -> Result<(usize, usize), DbError> {
-        messages::reconcile_inbox(&*self.conn()?, connection_id, connector, inbox_external_ids)
     }
 
     /// Reconcile `is_archived` per conversation: messages of conversations in
@@ -365,15 +350,6 @@ impl Database {
         message_ts: &str,
     ) -> Result<Option<Message>, DbError> {
         messages::find_by_slack_link(&*self.conn()?, channel_external_id, message_ts)
-    }
-
-    /// Resolve a Slack channel/DM from its native `external_id`, searching
-    /// across all Slack connections.
-    pub fn find_slack_conversation_by_link(
-        &self,
-        channel_external_id: &str,
-    ) -> Result<Option<Conversation>, DbError> {
-        messages::find_slack_conversation_by_external_id(&*self.conn()?, channel_external_id)
     }
 
     /// Populate the `context` field on each message by fetching all messages sharing the same `context_id`.
@@ -471,6 +447,8 @@ impl Database {
 
     // -- Contacts --
 
+    /// Test shorthand; production code uses the paginated variant.
+    #[cfg(test)]
     pub fn list_contacts(
         &self,
         connection_filter: Option<&str>,
@@ -569,17 +547,6 @@ impl Database {
         mute_sync::update_conversation_mute(&*self.conn()?, conversation_id, is_muted)
     }
 
-    /// Set mute state for a conversation identified by its external_id and connection_id.
-    /// Returns true if a row was updated.
-    pub fn set_mute_by_external_id(
-        &self,
-        connection_id: &str,
-        external_id: &str,
-        is_muted: bool,
-    ) -> Result<bool, DbError> {
-        mute_sync::set_mute_by_external_id(&*self.conn()?, connection_id, external_id, is_muted)
-    }
-
     /// Sync conversation mute flags from config ignore patterns for one connection.
     pub fn sync_ignore_conversations(
         &self,
@@ -591,17 +558,6 @@ impl Database {
 
     pub fn list_muted_conversations(&self) -> Result<Vec<crate::models::Conversation>, DbError> {
         conversations::list_muted(&*self.conn()?)
-    }
-
-    /// Auto-mute conversations matching the given patterns (case-insensitive
-    /// substring on name or external_id). Returns number of newly muted conversations.
-    #[allow(dead_code)]
-    pub fn auto_mute_matching_conversations(
-        &self,
-        connection_id: &str,
-        patterns: &[String],
-    ) -> Result<usize, DbError> {
-        mute_sync::auto_mute_matching_conversations(&*self.conn()?, connection_id, patterns)
     }
 
     // -- Sync state --

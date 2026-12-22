@@ -285,20 +285,6 @@ fn find_slack_message_by_link_skips_other_connectors() {
 }
 
 #[test]
-fn find_slack_conversation_by_link_resolves_across_connections() {
-    let db = test_db();
-    let conv = make_conversation("weird-name-C1", "weird-name", "C08UDH5JE57");
-    db.upsert_conversation(&conv).unwrap();
-
-    let found = db
-        .find_slack_conversation_by_link("C08UDH5JE57")
-        .unwrap()
-        .expect("should resolve channel by its Slack external_id");
-    assert_eq!(found.id, "weird-name-C1");
-    assert_eq!(found.connection_id, "weird-name");
-}
-
-#[test]
 fn update_message_metadata_merges_json() {
     let db = test_db();
     let conv = make_conversation("c1", "test-slack", "C123");

@@ -61,24 +61,6 @@ pub fn find_by_slack_link(
     .map_err(Into::into)
 }
 
-/// Find a Slack conversation by its native channel/DM `external_id`,
-/// searching across all Slack connections.
-pub fn find_slack_conversation_by_external_id(
-    conn: &Connection,
-    channel_external_id: &str,
-) -> Result<Option<crate::models::Conversation>, DbError> {
-    conn.query_row(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
-         FROM conversations
-         WHERE connector = 'slack' AND external_id = ?1
-         LIMIT 1",
-        params![channel_external_id],
-        row::row_to_conversation,
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
 pub fn last_in_conversation(
     conn: &Connection,
     conversation_id: &str,
