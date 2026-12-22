@@ -16,33 +16,20 @@ pub struct ConnectionHealth {
 
 pub async fn check_connections(cfg: &VoidConfig, store_path: &Path) -> Vec<ConnectionHealth> {
     let mut results = Vec::new();
-
     for conn_config in &cfg.connections {
-        let entry = match connector_factory::build_connector(conn_config, store_path) {
+        let (ok, message) = match connector_factory::build_connector(conn_config, store_path) {
             Ok(connector) => match connector.health_check().await {
-                Ok(status) => ConnectionHealth {
-                    connection_id: conn_config.id.clone(),
-                    connector_type: conn_config.connector_type.to_string(),
-                    ok: status.ok,
-                    message: status.message,
-                },
-                Err(e) => ConnectionHealth {
-                    connection_id: conn_config.id.clone(),
-                    connector_type: conn_config.connector_type.to_string(),
-                    ok: false,
-                    message: e.to_string(),
-                },
+                Ok(status) => (status.ok, status.message),
+                Err(e) => (false, e.to_string()),
             },
-            Err(e) => ConnectionHealth {
-                connection_id: conn_config.id.clone(),
-                connector_type: conn_config.connector_type.to_string(),
-                ok: false,
-                message: format!("ERROR BUILDING: {e}"),
-            },
+            Err(e) => (false, format!("ERROR BUILDING: {e}")),
         };
-
-        results.push(entry);
+        results.push(ConnectionHealth {
+            connection_id: conn_config.id.clone(),
+            connector_type: conn_config.connector_type.to_string(),
+            ok,
+            message,
+        });
     }
-
     results
 }

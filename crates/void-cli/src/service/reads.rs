@@ -298,22 +298,38 @@ pub fn calendar_week(db: &Database) -> anyhow::Result<Value> {
     let monday = today - chrono::Duration::days(weekday as i64);
     let sunday = monday + chrono::Duration::days(7);
 
-    let from = monday
-        .and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(Local).single())
-        .map(|dt| dt.timestamp());
-    let to = sunday
-        .and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(Local).single())
-        .map(|dt| dt.timestamp());
-
-    let events = db.list_events(from, to, None, None, 200)?;
+    let events = db.list_events(
+        local_midnight(monday),
+        local_midnight(sunday),
+        None,
+        None,
+        200,
+    )?;
     Ok(json_wrap(&events))
+}
+
+/// Unix time of the first instant of `date` in the local time zone (also
+/// on a day whose DST change skips midnight).
+fn local_midnight(date: chrono::NaiveDate) -> Option<i64> {
+    void_core::time::start_of_local_day(&Local, date)
+        .ok()
+        .map(|dt| dt.timestamp())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_midnight_is_the_start_of_the_local_day() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let ts = local_midnight(date).unwrap();
+        let local = chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(local.date_naive(), date);
+        assert_eq!(local.time(), chrono::NaiveTime::MIN);
+    }
     use void_core::models::ConversationKind;
     use void_core::test_fixtures::{make_conversation_named, make_message_with_sender};
 
