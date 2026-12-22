@@ -94,9 +94,10 @@ impl HookRunner {
             debug!(message_id = %msg.id, ?skip, "new message does not fire hooks");
             return;
         }
+        self.refresh();
         let now = self.clock.now();
         let names: Vec<String> = self
-            .hooks
+            .hooks()
             .iter()
             .filter(|h| hook_wants(h, msg, now))
             .map(|h| h.name.clone())
@@ -183,7 +184,7 @@ impl HookRunner {
         // just before the window closed must not run after it.
         let now = self.clock.now();
         let Some(hook) = self
-            .hooks
+            .hooks()
             .iter()
             .find(|h| h.name == item.hook_name && hook_wants(h, &item.msg, now))
             .cloned()

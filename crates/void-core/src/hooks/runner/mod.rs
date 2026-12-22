@@ -63,7 +63,15 @@ impl Clock for SystemClock {
 pub(crate) const MAX_CONCURRENT_HOOKS: usize = 2;
 
 pub struct HookRunner {
-    hooks: Vec<Hook>,
+    /// Current hook set; replaced as a whole when the directory changes.
+    hooks: std::sync::RwLock<Arc<Vec<Hook>>>,
+    /// Directory the hooks come from, when they are reloaded live.
+    dir: Option<std::path::PathBuf>,
+    fingerprint: std::sync::Mutex<reload::Fingerprint>,
+    /// Parent of the schedule tasks (the engine's token), set by
+    /// `start_schedules`; `schedule_token` is the current set's child token.
+    schedules_parent: std::sync::Mutex<Option<CancellationToken>>,
+    schedule_token: std::sync::Mutex<Option<CancellationToken>>,
     semaphore: Arc<Semaphore>,
     db: Option<Arc<Database>>,
     /// Cancelled by [`HookRunner::shutdown`]: kills running agents.
@@ -75,9 +83,14 @@ pub struct HookRunner {
 }
 
 impl HookRunner {
+    /// A runner with a fixed set of hooks.
     pub fn new(hooks: Vec<Hook>) -> Self {
         Self {
-            hooks,
+            hooks: std::sync::RwLock::new(Arc::new(hooks)),
+            dir: None,
+            fingerprint: Default::default(),
+            schedules_parent: Default::default(),
+            schedule_token: Default::default(),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HOOKS)),
             db: None,
             cancel: CancellationToken::new(),
@@ -86,6 +99,18 @@ impl HookRunner {
             clock: Arc::new(SystemClock),
             queue: on_message::Queue::default(),
         }
+    }
+
+    /// A runner that loads the hooks in `dir` and follows changes to them
+    /// (see [`refresh`](Self::refresh)). An empty or missing directory is
+    /// fine: hooks created later are picked up.
+    pub fn from_dir(dir: impl Into<std::path::PathBuf>) -> Self {
+        let dir = dir.into();
+        let fingerprint = reload::Fingerprint::of(&dir);
+        let mut runner = Self::new(super::hook_fs::load_hooks(&dir));
+        runner.fingerprint = std::sync::Mutex::new(fingerprint);
+        runner.dir = Some(dir);
+        runner
     }
 
     /// Replace the agent executor (tests, embedding).
@@ -105,8 +130,9 @@ impl HookRunner {
         self
     }
 
-    pub fn hooks(&self) -> &[Hook] {
-        &self.hooks
+    /// The hooks currently loaded.
+    pub fn hooks(&self) -> Arc<Vec<Hook>> {
+        Arc::clone(&self.hooks.read().expect("hooks lock"))
     }
 
     /// Stop accepting work, kill running agents and wait (at most `grace`)
@@ -164,6 +190,7 @@ impl Drop for InFlightGuard {
 }
 
 mod on_message;
+mod reload;
 mod run;
 mod schedule;
 #[cfg(test)]

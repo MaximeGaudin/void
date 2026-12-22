@@ -375,3 +375,69 @@ async fn active_window_is_rechecked_when_the_run_starts() {
         "the third run would start at 10:42:30"
     );
 }
+
+// ---- Hook changes apply without a restart (CORE-09) ----
+
+fn dir_runner(
+    dir: &std::path::Path,
+    exec: &Arc<RecordingExecutor>,
+    clock: &Arc<TestClock>,
+) -> Arc<HookRunner> {
+    Arc::new(
+        HookRunner::from_dir(dir)
+            .with_executor(Arc::clone(exec) as Arc<dyn HookExecutor>)
+            .with_clock(Arc::clone(clock) as Arc<dyn Clock>),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabling_a_hook_on_disk_stops_it_for_the_next_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    crate::hooks::create_hook(dir.path(), &message_hook("triage", None), false).unwrap();
+    let r = dir_runner(dir.path(), &exec, &clock);
+
+    r.on_new_message(&message("m1", "gmail", NOW));
+    settle(&r).await;
+    assert_eq!(exec.names(), ["triage"]);
+
+    assert!(crate::hooks::update_hook_enabled(dir.path(), "triage", false).unwrap());
+    r.on_new_message(&message("m2", "gmail", NOW));
+    settle(&r).await;
+    assert_eq!(exec.names().len(), 1, "disabled hook did not run again");
+
+    std::fs::remove_file(dir.path().join("triage.toml")).unwrap();
+    r.on_new_message(&message("m3", "gmail", NOW));
+    settle(&r).await;
+    assert_eq!(exec.names().len(), 1);
+    assert!(r.hooks().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn hooks_created_after_start_are_picked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at(utc(2025, 12, 22, 10, 58, 0));
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    // Started with no hook at all.
+    let r = dir_runner(dir.path(), &exec, &clock);
+    let cancel = CancellationToken::new();
+    r.start_schedules(cancel.clone());
+
+    crate::hooks::create_hook(dir.path(), &message_hook("triage", None), false).unwrap();
+    crate::hooks::create_hook(dir.path(), &schedule_hook("hourly", "0 * * * *"), false).unwrap();
+
+    r.on_new_message(&message("m1", "gmail", NOW));
+    settle(&r).await;
+    assert_eq!(exec.names(), ["triage"]);
+
+    // The new schedule fires at 11:00 without a restart.
+    tokio::time::sleep(Duration::from_secs(150)).await;
+    assert_eq!(exec.names(), ["triage", "hourly"]);
+
+    // Disabling it on disk stops the schedule at the next reload.
+    crate::hooks::update_hook_enabled(dir.path(), "hourly", false).unwrap();
+    tokio::time::sleep(Duration::from_secs(2 * 3600)).await;
+    assert_eq!(exec.names(), ["triage", "hourly"]);
+    cancel.cancel();
+}

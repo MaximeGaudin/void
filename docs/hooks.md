@@ -189,7 +189,9 @@ Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void
 
 ## Hook files
 
-Hooks are plain TOML files in `<config dir>/hooks/` (e.g. `~/.config/void/hooks/email-triage.toml`) — version them, edit them by hand, or copy them between machines. The file name does not matter: `void hook` commands find a hook by the `name` inside it, and `enable`, `disable` and `delete` change or remove that file. Files are written owner-only (`0600`):
+Hooks are plain TOML files in `<config dir>/hooks/` (e.g. `~/.config/void/hooks/email-triage.toml`) — version them, edit them by hand, or copy them between machines. The file name does not matter: `void hook` commands find a hook by the `name` inside it, and `enable`, `disable` and `delete` change or remove that file. Files are written owner-only (`0600`).
+
+The running sync daemon follows this directory: creating, editing, enabling, disabling or deleting a hook (with `void hook` or by hand) takes effect without a restart. Changes apply to the next new message immediately, and to schedules within about 10 seconds. Example:
 
 ```toml
 name = "email-triage"
@@ -224,7 +226,7 @@ With `store.mode = "remote"`, the sync daemon — and therefore every hook — r
 - If hook files exist in the client's hooks directory, every `void hook` command (and `void doctor`) warns that they are ignored.
 - `void hook push [<name>...]` copies client hook files (all `*.toml`, or the named ones) to the remote hooks directory.
 
-The daemon loads hooks at startup only: after pushing or creating hooks, restart it on the server (`void sync --stop && void sync --daemon`).
+The remote daemon picks up pushed or changed hooks without a restart, like a local one (see [Hook files](#hook-files)).
 
 ## Testing and logs
 

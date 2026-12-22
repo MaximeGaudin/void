@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::hooks::{self, HookRunner};
+use void_core::hooks::HookRunner;
 use void_core::sync::{supervise, Backoff, SyncEngine};
 use void_whatsapp::rpc::Server as WhatsAppRpcServer;
 
@@ -174,17 +174,13 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
         connectors.len()
     );
 
+    // Always attach a runner: it follows the hooks directory, so hooks
+    // created, edited or disabled later apply without a restart.
     let hooks_dir = crate::context::hooks_dir();
-    let loaded_hooks = hooks::load_hooks(&hooks_dir);
-    let hook_runner = if loaded_hooks.is_empty() {
-        None
-    } else {
-        let enabled = loaded_hooks.iter().filter(|h| h.enabled).count();
-        eprintln!("Loaded {enabled} hook(s) from {}", hooks_dir.display());
-        Some(Arc::new(
-            HookRunner::new(loaded_hooks).with_db(Arc::clone(&db)),
-        ))
-    };
+    let runner = HookRunner::from_dir(&hooks_dir).with_db(Arc::clone(&db));
+    let enabled = runner.hooks().iter().filter(|h| h.enabled).count();
+    eprintln!("Loaded {enabled} hook(s) from {}", hooks_dir.display());
+    let hook_runner = Some(Arc::new(runner));
 
     let cancel = CancellationToken::new();
 

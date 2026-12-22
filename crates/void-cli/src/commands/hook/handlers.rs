@@ -25,7 +25,7 @@ fn local_hooks_ignored_message(
     Some(format!(
         "[warn] store.mode = \"remote\": {} local hook(s) in {} are ignored ({names}).\n       \
          The remote sync daemon only loads hooks from the remote host. \
-         Copy them with `void hook push`, then restart the remote daemon.",
+         Copy them with `void hook push`.",
         files.len(),
         local_dir.display()
     ))
@@ -49,8 +49,8 @@ pub(crate) fn cmd_push(dir: &std::path::Path, names: &[String]) -> anyhow::Resul
         eprintln!("Pushed {} -> {remote_dir}/", file.display());
     }
     eprintln!(
-        "The remote daemon loads hooks at startup only: restart it on the remote host \
-         (`void sync --stop && void sync --daemon`), then check `void hook list`."
+        "The remote daemon picks up hook changes within seconds (a daemon running an \
+         older void release must be restarted). Check with `void hook list`."
     );
     Ok(())
 }
