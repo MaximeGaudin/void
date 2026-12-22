@@ -40,51 +40,106 @@ pub fn escape_applescript_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Builds the AppleScript snippet to send text or a file to an iMessage / SMS recipient.
-pub fn build_applescript(to: &str, content: &MessageContent) -> Result<String> {
-    let escaped_to = escape_applescript_string(to);
+/// Who a send is addressed to, in AppleScript terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendTarget {
+    /// A person, by handle (phone or email), on one Messages service.
+    Buddy {
+        /// AppleScript service type constant: `iMessage` or `SMS`, nothing else.
+        service: &'static str,
+        handle: String,
+    },
+    /// An existing chat, by its GUID. The only way to address a group.
+    Chat { guid: String },
+}
 
-    match content {
-        MessageContent::Text { body, .. } => {
-            let escaped_body = escape_applescript_string(body);
-            Ok(format!(
-                r#"tell application "Messages"
-    set targetService to 1st service whose service type = iMessage
-    set targetBuddy to buddy "{escaped_to}" of targetService
-    send "{escaped_body}" to targetBuddy
-end tell"#
-            ))
+/// Turn a recipient into a send target.
+///
+/// A chat GUID (`<service>;-;<handle>` for a 1:1 chat, `<service>;+;<id>` for
+/// a group) is what void stores as a conversation's external id, so `void
+/// send --conversation` and `void reply` pass one. Passing it as a buddy name
+/// addresses a buddy that does not exist. A 1:1 GUID becomes its handle on
+/// the GUID's service; a group GUID, or one whose service AppleScript has no
+/// constant for, addresses the chat itself. Anything else is a bare handle.
+pub fn parse_target(to: &str) -> SendTarget {
+    let mut parts = to.splitn(3, ';');
+    if let (Some(service), Some(kind), Some(id)) = (parts.next(), parts.next(), parts.next()) {
+        if !id.is_empty() {
+            let known_service = match service {
+                "iMessage" => Some("iMessage"),
+                "SMS" => Some("SMS"),
+                _ => None,
+            };
+            return match (kind, known_service) {
+                ("-", Some(service)) => SendTarget::Buddy {
+                    service,
+                    handle: id.to_string(),
+                },
+                _ => SendTarget::Chat {
+                    guid: to.to_string(),
+                },
+            };
         }
+    }
+    SendTarget::Buddy {
+        service: "iMessage",
+        handle: to.to_string(),
+    }
+}
+
+/// One `tell application "Messages"` block sending `payload` (an AppleScript
+/// expression) to `target`.
+fn tell_messages(target: &SendTarget, payload: &str) -> String {
+    match target {
+        SendTarget::Buddy { service, handle } => {
+            let handle = escape_applescript_string(handle);
+            format!(
+                r#"tell application "Messages"
+    set targetService to 1st service whose service type = {service}
+    set targetBuddy to buddy "{handle}" of targetService
+    send {payload} to targetBuddy
+end tell"#
+            )
+        }
+        SendTarget::Chat { guid } => {
+            let guid = escape_applescript_string(guid);
+            format!(
+                r#"tell application "Messages"
+    set targetChat to chat id "{guid}"
+    send {payload} to targetChat
+end tell"#
+            )
+        }
+    }
+}
+
+/// Builds the AppleScript snippet to send text or a file to an iMessage / SMS
+/// recipient: a handle, a 1:1 chat GUID or a group chat GUID.
+pub fn build_applescript(to: &str, content: &MessageContent) -> Result<String> {
+    let target = parse_target(to);
+    match content {
+        MessageContent::Text { body, .. } => Ok(tell_messages(
+            &target,
+            &format!("\"{}\"", escape_applescript_string(body)),
+        )),
         MessageContent::File { path, caption, .. } => {
             let posix_path = path
                 .to_str()
                 .ok_or_else(|| anyhow!("attachment path is not valid UTF-8"))?;
-            let escaped_path = escape_applescript_string(posix_path);
-
-            let send_file = format!(
-                r#"tell application "Messages"
-    set targetService to 1st service whose service type = iMessage
-    set targetBuddy to buddy "{escaped_to}" of targetService
-    send (POSIX file "{escaped_path}") to targetBuddy
-end tell"#
+            let send_file = tell_messages(
+                &target,
+                &format!("(POSIX file \"{}\")", escape_applescript_string(posix_path)),
             );
-
-            if let Some(caption_text) = caption {
-                if !caption_text.trim().is_empty() {
-                    let escaped_caption = escape_applescript_string(caption_text);
-                    return Ok(format!(
-                        r#"{send_file}
-delay 0.5
-tell application "Messages"
-    set targetService to 1st service whose service type = iMessage
-    set targetBuddy to buddy "{escaped_to}" of targetService
-    send "{escaped_caption}" to targetBuddy
-end tell"#
-                    ));
+            match caption {
+                Some(caption_text) if !caption_text.trim().is_empty() => {
+                    let send_caption = tell_messages(
+                        &target,
+                        &format!("\"{}\"", escape_applescript_string(caption_text)),
+                    );
+                    Ok(format!("{send_file}\ndelay 0.5\n{send_caption}"))
                 }
+                _ => Ok(send_file),
             }
-
-            Ok(send_file)
         }
     }
 }

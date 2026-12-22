@@ -189,3 +189,35 @@ fn access_denied_error_names_full_disk_access() {
     assert!(text.contains("Full Disk Access"), "got: {text}");
     assert!(text.contains("System Settings"), "got: {text}");
 }
+
+#[test]
+fn group_detection_uses_chat_style_then_guid() {
+    use super::store::is_group_chat;
+    assert!(is_group_chat(Some(43), "iMessage;-;whatever"));
+    assert!(!is_group_chat(Some(45), "iMessage;+;chat1"));
+    // Every chat GUID contains ';': the old check classified all of them as Dm.
+    assert!(is_group_chat(None, "iMessage;+;chat123456789012345678"));
+    assert!(!is_group_chat(None, "iMessage;-;+15551234567"));
+}
+
+#[test]
+fn fetch_since_reads_chat_style_and_display_name() {
+    use super::test_fixtures::{add_chat, add_handle, join_chat};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let conn = make_chat_db(&path);
+    let h = add_handle(&conn, "+15550000001");
+    let chat = add_chat(&conn, "iMessage;+;chat99", 43, "chat99", Some("Family"));
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, handle_id, service, date)
+         VALUES (1, 'g1', 'hi', ?1, 'iMessage', 0)",
+        [h],
+    )
+    .unwrap();
+    join_chat(&conn, chat, 1);
+    drop(conn);
+
+    let rows = fetch_since(&open_read_only(&path).unwrap(), 0, 10).unwrap();
+    assert_eq!(rows[0].chat_style, Some(43));
+    assert_eq!(rows[0].chat_display_name.as_deref(), Some("Family"));
+}

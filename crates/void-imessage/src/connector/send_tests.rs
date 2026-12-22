@@ -264,3 +264,83 @@ fn find_sent_message_still_matches_on_phone_number_suffix() {
     let found = find_sent_message(&conn, "+14155551212", target_apple_time).unwrap();
     assert_eq!(found.as_deref(), Some("guid-suffix-match"));
 }
+
+fn text(body: &str) -> MessageContent {
+    MessageContent::Text {
+        body: body.to_string(),
+        subject: None,
+        append_signature: false,
+        signature_from: None,
+        cc: None,
+        bcc: None,
+    }
+}
+
+/// `void send --conversation` passes the stored chat GUID. A 1:1 GUID must
+/// address the handle inside it, not a buddy named after the whole GUID.
+#[test]
+fn build_applescript_addresses_the_handle_of_a_one_to_one_chat_guid() {
+    let script = build_applescript("iMessage;-;+15551234567", &text("hi")).unwrap();
+    assert!(script.contains(r#"buddy "+15551234567" of targetService"#), "{script}");
+    assert!(script.contains("service type = iMessage"), "{script}");
+    assert!(!script.contains("iMessage;-;"), "{script}");
+}
+
+#[test]
+fn build_applescript_keeps_the_sms_service_of_an_sms_chat() {
+    let script = build_applescript("SMS;-;+15551234567", &text("hi")).unwrap();
+    assert!(script.contains("service type = SMS"), "{script}");
+    assert!(script.contains(r#"buddy "+15551234567""#), "{script}");
+}
+
+/// A group cannot be a buddy: it is addressed by chat id.
+#[test]
+fn build_applescript_addresses_a_group_by_chat_id() {
+    let script = build_applescript("iMessage;+;chat123456789012345678", &text("hi")).unwrap();
+    assert!(
+        script.contains(r#"set targetChat to chat id "iMessage;+;chat123456789012345678""#),
+        "{script}"
+    );
+    assert!(script.contains(r#"send "hi" to targetChat"#), "{script}");
+    assert!(!script.contains("buddy"), "{script}");
+}
+
+#[test]
+fn build_applescript_sends_file_and_caption_to_a_group() {
+    let content = MessageContent::File {
+        path: PathBuf::from("/tmp/photo.jpg"),
+        caption: Some("Look".to_string()),
+        mime_type: None,
+        subject: None,
+        append_signature: false,
+        signature_from: None,
+        cc: None,
+        bcc: None,
+    };
+    let script = build_applescript("iMessage;+;chat42", &content).unwrap();
+    assert_eq!(script.matches(r#"chat id "iMessage;+;chat42""#).count(), 2);
+    assert!(script.contains(r#"send (POSIX file "/tmp/photo.jpg") to targetChat"#));
+    assert!(script.contains(r#"send "Look" to targetChat"#));
+}
+
+#[test]
+fn parse_target_forms() {
+    use super::send::{parse_target, SendTarget};
+    assert_eq!(
+        parse_target("a@b.com"),
+        SendTarget::Buddy {
+            service: "iMessage",
+            handle: "a@b.com".into()
+        }
+    );
+    // A service AppleScript has no constant for is addressed by chat id
+    // rather than interpolated as a constant.
+    assert_eq!(
+        parse_target("any;-;+1555"),
+        SendTarget::Chat {
+            guid: "any;-;+1555".into()
+        }
+    );
+    // An empty identifier is not a GUID.
+    assert!(matches!(parse_target("iMessage;-;"), SendTarget::Buddy { .. }));
+}

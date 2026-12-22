@@ -153,11 +153,29 @@ pub struct ImessageRow {
     pub body: Option<String>,
     pub handle: Option<String>,
     pub chat_guid: Option<String>,
+    /// `chat.style`: 43 for a group, 45 for a 1:1 chat.
+    pub chat_style: Option<i64>,
+    pub chat_display_name: Option<String>,
     pub service: Option<String>,
     pub is_from_me: bool,
     pub date_unix: i64,
     pub date_delivered_unix: i64,
     pub date_read_unix: i64,
+}
+
+/// `chat.style` of a group chat.
+pub const CHAT_STYLE_GROUP: i64 = 43;
+/// `chat.style` of a 1:1 chat.
+pub const CHAT_STYLE_DIRECT: i64 = 45;
+
+/// Whether a chat is a group, from its style, else from its GUID
+/// (`<service>;+;<id>` for groups, `<service>;-;<handle>` for 1:1 chats).
+pub fn is_group_chat(style: Option<i64>, chat_guid: &str) -> bool {
+    match style {
+        Some(CHAT_STYLE_GROUP) => true,
+        Some(CHAT_STYLE_DIRECT) => false,
+        _ => chat_guid.contains(";+;"),
+    }
 }
 
 /// Fetch messages with `ROWID` greater than `after_rowid`, oldest first.
@@ -169,7 +187,8 @@ pub fn fetch_since(
     let mut stmt = conn
         .prepare(
             "SELECT m.ROWID, m.guid, m.text, m.attributedBody, h.id, c.guid,
-                    m.service, m.is_from_me, m.date, m.date_delivered, m.date_read
+                    m.service, m.is_from_me, m.date, m.date_delivered, m.date_read,
+                    c.style, c.display_name
              FROM message m
              LEFT JOIN handle h ON m.handle_id = h.ROWID
              LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
@@ -190,6 +209,8 @@ pub fn fetch_since(
                 body: resolve_body(text.as_deref(), blob.as_deref()),
                 handle: row.get(4)?,
                 chat_guid: row.get(5)?,
+                chat_style: row.get(11)?,
+                chat_display_name: row.get(12)?,
                 service: row.get(6)?,
                 is_from_me: row.get::<_, i64>(7)? != 0,
                 date_unix: apple_time_to_unix(row.get(8)?),

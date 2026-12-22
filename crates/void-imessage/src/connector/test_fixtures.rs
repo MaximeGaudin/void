@@ -61,3 +61,38 @@ pub(crate) fn make_chat_db(path: &Path) -> rusqlite::Connection {
     conn.execute_batch(CHAT_DB_SCHEMA).unwrap();
     conn
 }
+/// Insert a handle and return its ROWID.
+pub(crate) fn add_handle(conn: &rusqlite::Connection, id: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO handle (id, service) VALUES (?1, 'iMessage')",
+        [id],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+/// Insert a chat (`style` 45 = 1:1, 43 = group) and return its ROWID.
+pub(crate) fn add_chat(
+    conn: &rusqlite::Connection,
+    guid: &str,
+    style: i64,
+    identifier: &str,
+    display_name: Option<&str>,
+) -> i64 {
+    conn.execute(
+        "INSERT INTO chat (guid, style, chat_identifier, service_name, display_name)
+         VALUES (?1, ?2, ?3, 'iMessage', ?4)",
+        rusqlite::params![guid, style, identifier, display_name],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+/// Join a message to a chat.
+pub(crate) fn join_chat(conn: &rusqlite::Connection, chat_id: i64, message_id: i64) {
+    conn.execute(
+        "INSERT INTO chat_message_join (chat_id, message_id) VALUES (?1, ?2)",
+        [chat_id, message_id],
+    )
+    .unwrap();
+}

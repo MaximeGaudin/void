@@ -126,8 +126,7 @@ fn ingest_row(db: &Arc<Database>, connection_id: &str, row: &ImessageRow) -> any
         connector: CONNECTOR_ID.to_string(),
         external_id: conv_external.clone(),
         name: row.handle.clone(),
-        // A chat GUID carrying "chat" rather than a bare handle is a group.
-        kind: if conv_external.contains("chat") && !conv_external.contains(';') {
+        kind: if store::is_group_chat(row.chat_style, &conv_external) {
             ConversationKind::Group
         } else {
             ConversationKind::Dm
