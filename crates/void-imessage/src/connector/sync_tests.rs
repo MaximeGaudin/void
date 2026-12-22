@@ -219,3 +219,169 @@ async fn fresh_row_without_chat_join_is_retried_not_misfiled() {
         .unwrap();
     assert_eq!(msg.conversation_id, format!("im_{CONN}_iMessage;-;+15551234567"));
 }
+
+// -- tapbacks, attachments, edits (IMSG-06) --
+
+fn insert_row(f: &Fixture, rowid: i64, sql_cols: &str, sql_vals: &str) {
+    f.conn
+        .execute(
+            &format!(
+                "INSERT INTO message (ROWID, guid, handle_id, service, date, {sql_cols})
+                 VALUES (?1, ?2, ?3, 'iMessage', ?4, {sql_vals})"
+            ),
+            rusqlite::params![
+                rowid,
+                format!("g{rowid}"),
+                f.handle,
+                apple_ns(chrono::Utc::now().timestamp() - 60)
+            ],
+        )
+        .unwrap();
+    join_chat(&f.conn, f.chat, rowid);
+}
+
+fn message(db: &Database, rowid: i64) -> void_core::models::Message {
+    db.find_message_by_external_id(CONN, &format!("imessage_{CONN}_g{rowid}"))
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn tapback_is_folded_into_its_target_not_stored_as_a_message() {
+    let f = fixture();
+    f.add_message(1, chrono::Utc::now().timestamp() - 120, "see you at 8");
+    insert_row(
+        &f,
+        2,
+        "text, associated_message_type, associated_message_guid",
+        "'Loved “see you at 8”', 2000, 'p:0/g1'",
+    );
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    assert!(!stored(&db, 2), "a tapback is not a message");
+    let target = message(&db, 1);
+    let reactions = &target.metadata.unwrap()["reactions"];
+    assert_eq!(reactions[0]["emoji"], "❤️");
+    assert_eq!(reactions[0]["sender"], "+15551234567");
+
+    // Removing the tapback empties the list.
+    insert_row(
+        &f,
+        3,
+        "associated_message_type, associated_message_guid",
+        "3000, 'p:0/g1'",
+    );
+    poll(&db, &f.path, 15).await;
+    let target = message(&db, 1);
+    assert_eq!(target.metadata.unwrap()["reactions"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn attachment_row_gets_a_media_type_and_a_readable_body() {
+    let f = fixture();
+    insert_row(&f, 1, "text, cache_has_attachments", "'\u{FFFC}', 1");
+    f.conn
+        .execute(
+            "INSERT INTO attachment (ROWID, guid, filename, mime_type, transfer_name, total_bytes)
+             VALUES (1, 'a1', '~/Library/Messages/Attachments/IMG_1.HEIC', 'image/heic', 'IMG_1.HEIC', 1234)",
+            [],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (1, 1)",
+            [],
+        )
+        .unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    let msg = message(&db, 1);
+    assert_eq!(msg.media_type.as_deref(), Some("image"));
+    assert_eq!(msg.body.as_deref(), Some("📎 IMG_1.HEIC"));
+    assert_eq!(msg.metadata.unwrap()["attachments"][0]["mime_type"], "image/heic");
+}
+
+#[tokio::test]
+async fn inline_reply_records_its_target() {
+    let f = fixture();
+    insert_row(&f, 1, "text, thread_originator_guid", "'yes', 'g0'");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    assert_eq!(
+        message(&db, 1).reply_to_id.as_deref(),
+        Some(format!("imessage_{CONN}_g0").as_str())
+    );
+}
+
+/// The ROWID cursor reads a row once; an edit or an unsend afterwards must
+/// still reach the store.
+#[tokio::test]
+async fn edited_and_unsent_messages_are_refreshed() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 120, "original");
+    f.add_message(2, now - 110, "oops");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    // The first pass only sets the edit watermark.
+    let watermark: i64 = db
+        .get_sync_state(CONN, "imessage_edit_watermark")
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    f.conn
+        .execute(
+            "UPDATE message SET text = 'edited', date_edited = ?1 WHERE ROWID = 1",
+            [apple_ns(watermark + 5)],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE message SET date_retracted = ?1 WHERE ROWID = 2",
+            [apple_ns(watermark + 6)],
+        )
+        .unwrap();
+    poll(&db, &f.path, 15).await;
+
+    assert_eq!(message(&db, 1).body.as_deref(), Some("edited"));
+    let unsent = message(&db, 2);
+    assert_eq!(unsent.body, None);
+    assert_eq!(unsent.metadata.unwrap()["retracted"], true);
+}
+
+/// Stores from older macOS versions lack the newer columns: sync still works.
+#[tokio::test]
+async fn store_without_the_newer_columns_still_syncs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB,
+            handle_id INTEGER, service TEXT, is_from_me INTEGER, date INTEGER);
+         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, style INTEGER, display_name TEXT);
+         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES (1, 'g1', 'old mac', NULL, 0, 'SMS', 1, ?1)",
+        [apple_ns(chrono::Utc::now().timestamp())],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO chat VALUES (1, 'SMS;-;+1555', 45, NULL)", [])
+        .unwrap();
+    conn.execute("INSERT INTO chat_message_join VALUES (1, 1)", [])
+        .unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &path, 15).await;
+    poll(&db, &path, 15).await;
+
+    assert!(stored(&db, 1));
+}

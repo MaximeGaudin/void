@@ -145,8 +145,17 @@ fn is_access_denied(err: &rusqlite::Error) -> bool {
     }
 }
 
-/// One message as Void sees it.
+/// A file attached to a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub transfer_name: Option<String>,
+    pub total_bytes: i64,
+}
+
+/// One message as Void sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImessageRow {
     pub rowid: i64,
     pub guid: String,
@@ -159,8 +168,76 @@ pub struct ImessageRow {
     pub service: Option<String>,
     pub is_from_me: bool,
     pub date_unix: i64,
-    pub date_delivered_unix: i64,
-    pub date_read_unix: i64,
+    /// `associated_message_type`: 2000-2007 add a tapback, 3000-3007 remove one.
+    pub associated_type: i64,
+    /// Target of a tapback, as stored (`p:0/<guid>`, `bp:<guid>`).
+    pub associated_guid: Option<String>,
+    /// GUID of the message an inline reply answers.
+    pub thread_originator_guid: Option<String>,
+    /// Unix time of the last edit, 0 when never edited (or unknown).
+    pub date_edited_unix: i64,
+    /// Unix time the sender unsent the message, 0 when not unsent.
+    pub date_retracted_unix: i64,
+    /// `cache_has_attachments`.
+    pub has_attachments: bool,
+    pub attachments: Vec<Attachment>,
+}
+
+impl ImessageRow {
+    /// Whether this row is a tapback (reaction) rather than a message.
+    pub fn is_tapback(&self) -> bool {
+        (2000..=2007).contains(&self.associated_type)
+            || (3000..=3007).contains(&self.associated_type)
+    }
+}
+
+/// Columns of `message` that only some macOS versions have. A missing one
+/// is read as NULL, so an older store still syncs.
+const OPTIONAL_MESSAGE_COLUMNS: &[&str] = &[
+    "associated_message_type",
+    "associated_message_guid",
+    "thread_originator_guid",
+    "date_edited",
+    "date_retracted",
+    "cache_has_attachments",
+];
+
+fn message_select_list(conn: &rusqlite::Connection) -> Result<String> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('message')")?;
+    let present: std::collections::HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(OPTIONAL_MESSAGE_COLUMNS
+        .iter()
+        .map(|col| {
+            if present.contains(*col) {
+                format!("m.{col}")
+            } else {
+                "NULL".to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+
+/// Attachments of message `rowid`.
+pub fn fetch_attachments(conn: &rusqlite::Connection, rowid: i64) -> Result<Vec<Attachment>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.filename, a.mime_type, a.transfer_name, COALESCE(a.total_bytes, 0)
+         FROM message_attachment_join maj
+         JOIN attachment a ON a.ROWID = maj.attachment_id
+         WHERE maj.message_id = ?1
+         ORDER BY a.ROWID",
+    )?;
+    let rows = stmt.query_map([rowid], |row| {
+        Ok(Attachment {
+            filename: row.get(0)?,
+            mime_type: row.get(1)?,
+            transfer_name: row.get(2)?,
+            total_bytes: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// `chat.style` of a group chat.
@@ -213,47 +290,99 @@ pub fn initial_cursor(
 }
 
 /// Fetch messages with `ROWID` greater than `after_rowid`, oldest first.
+///
+/// A message joined to several chats comes back once.
 pub fn fetch_since(
     conn: &rusqlite::Connection,
     after_rowid: i64,
     limit: usize,
 ) -> Result<Vec<ImessageRow>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.ROWID, m.guid, m.text, m.attributedBody, h.id, c.guid,
-                    m.service, m.is_from_me, m.date, m.date_delivered, m.date_read,
-                    c.style, c.display_name
-             FROM message m
-             LEFT JOIN handle h ON m.handle_id = h.ROWID
-             LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-             LEFT JOIN chat c ON c.ROWID = cmj.chat_id
-             WHERE m.ROWID > ?1
-             ORDER BY m.ROWID ASC
-             LIMIT ?2",
-        )
-        .context("preparing the message query")?;
+    fetch_where(
+        conn,
+        "m.ROWID > ?1 ORDER BY m.ROWID ASC LIMIT ?2",
+        rusqlite::params![after_rowid, limit as i64],
+    )
+}
+
+/// Messages up to `max_rowid` edited or unsent after `after_unix`, so rows
+/// already synced pick up their new text. Empty on stores without the
+/// `date_edited` / `date_retracted` columns.
+pub fn fetch_changed_since(
+    conn: &rusqlite::Connection,
+    after_unix: i64,
+    max_rowid: i64,
+    limit: usize,
+) -> Result<Vec<ImessageRow>> {
+    let select = message_select_list(conn)?;
+    if !select.contains("m.date_edited") || !select.contains("m.date_retracted") {
+        return Ok(Vec::new());
+    }
+    let after_ns = after_unix
+        .saturating_sub(APPLE_EPOCH_OFFSET)
+        .saturating_mul(1_000_000_000);
+    fetch_where(
+        conn,
+        "m.ROWID <= ?1 AND (m.date_edited > ?2 OR m.date_retracted > ?2)
+         ORDER BY MAX(COALESCE(m.date_edited, 0), COALESCE(m.date_retracted, 0)) ASC LIMIT ?3",
+        rusqlite::params![max_rowid, after_ns, limit as i64],
+    )
+}
+
+fn fetch_where(
+    conn: &rusqlite::Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<ImessageRow>> {
+    let optional = message_select_list(conn)?;
+    let sql = format!(
+        "SELECT m.ROWID, m.guid, m.text, m.attributedBody, h.id, c.guid,
+                m.service, m.is_from_me, m.date, c.style, c.display_name, {optional}
+         FROM message m
+         LEFT JOIN handle h ON m.handle_id = h.ROWID
+         LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+         LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+         WHERE {}",
+        condition.replacen("ORDER BY", "GROUP BY m.ROWID ORDER BY", 1)
+    );
+    let mut stmt = conn.prepare(&sql).context("preparing the message query")?;
 
     let rows = stmt
-        .query_map(rusqlite::params![after_rowid, limit as i64], |row| {
+        .query_map(params, |row| {
             let text: Option<String> = row.get(2)?;
             let blob: Option<Vec<u8>> = row.get(3)?;
+            let opt_time = |idx: usize| -> rusqlite::Result<i64> {
+                Ok(apple_time_to_unix(row.get::<_, Option<i64>>(idx)?.unwrap_or(0)))
+            };
             Ok(ImessageRow {
                 rowid: row.get(0)?,
                 guid: row.get(1)?,
                 body: resolve_body(text.as_deref(), blob.as_deref()),
                 handle: row.get(4)?,
                 chat_guid: row.get(5)?,
-                chat_style: row.get(11)?,
-                chat_display_name: row.get(12)?,
                 service: row.get(6)?,
                 is_from_me: row.get::<_, i64>(7)? != 0,
-                date_unix: apple_time_to_unix(row.get(8)?),
-                date_delivered_unix: apple_time_to_unix(row.get::<_, Option<i64>>(9)?.unwrap_or(0)),
-                date_read_unix: apple_time_to_unix(row.get::<_, Option<i64>>(10)?.unwrap_or(0)),
+                date_unix: apple_time_to_unix(row.get::<_, Option<i64>>(8)?.unwrap_or(0)),
+                chat_style: row.get(9)?,
+                chat_display_name: row.get(10)?,
+                associated_type: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                associated_guid: row.get(12)?,
+                thread_originator_guid: row.get(13)?,
+                date_edited_unix: opt_time(14)?,
+                date_retracted_unix: opt_time(15)?,
+                has_attachments: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
+                // Filled below for the rows that have attachments.
+                attachments: Vec::new(),
             })
         })
         .context("running the message query")?;
 
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|err| anyhow!("reading message rows: {err}"))
+    let mut rows = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| anyhow!("reading message rows: {err}"))?;
+    for row in &mut rows {
+        if row.has_attachments {
+            row.attachments = fetch_attachments(conn, row.rowid)?;
+        }
+    }
+    Ok(rows)
 }

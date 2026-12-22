@@ -103,6 +103,15 @@ async fn poll_once(
         }
         total += read;
     }
+    if !cancel.is_cancelled() {
+        let (db, id, path) = (
+            Arc::clone(db),
+            connection_id.to_string(),
+            db_path.to_path_buf(),
+        );
+        let now = chrono::Utc::now().timestamp();
+        tokio::task::spawn_blocking(move || refresh_changed(&db, &id, &path, now)).await??;
+    }
     Ok(total)
 }
 
@@ -183,19 +192,19 @@ fn poll_batch_with(
 }
 
 /// Store one row as a Void message, creating its conversation if needed.
+/// A tapback is folded into the message it reacts to instead.
 fn ingest_row(db: &Database, connection_id: &str, row: &ImessageRow) -> anyhow::Result<()> {
+    if row.is_tapback() {
+        return apply_tapback(db, connection_id, row);
+    }
+
     // A message with neither a chat nor a handle cannot be addressed or
     // displayed; Messages keeps such rows for internal bookkeeping.
-    let Some(conv_external) = row
-        .chat_guid
-        .clone()
-        .or_else(|| row.handle.clone())
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(conv_external) = conversation_key(row) else {
         return Ok(());
     };
 
-    let external_id = format!("imessage_{connection_id}_{}", row.guid);
+    let external_id = external_id(connection_id, &row.guid);
     if db.message_exists(connection_id, &external_id)? {
         return Ok(());
     }
@@ -219,39 +228,245 @@ fn ingest_row(db: &Database, connection_id: &str, row: &ImessageRow) -> anyhow::
     };
     db.upsert_conversation(&conv)?;
 
+    db.upsert_message(&build_message(connection_id, &conv_id, &conv_external, row, None))?;
+    Ok(())
+}
+
+fn conversation_key(row: &ImessageRow) -> Option<String> {
+    row.chat_guid
+        .clone()
+        .or_else(|| row.handle.clone())
+        .filter(|s| !s.is_empty())
+}
+
+fn external_id(connection_id: &str, guid: &str) -> String {
+    format!("imessage_{connection_id}_{guid}")
+}
+
+/// The Void message for `row`. `previous` is the metadata already stored for
+/// it, whose folded-in reactions are kept when the row is refreshed.
+fn build_message(
+    connection_id: &str,
+    conv_id: &str,
+    conv_external: &str,
+    row: &ImessageRow,
+    previous: Option<&serde_json::Value>,
+) -> Message {
     let sender = if row.is_from_me {
         "me".to_string()
     } else {
-        row.handle.clone().unwrap_or_else(|| conv_external.clone())
+        row.handle.clone().unwrap_or_else(|| conv_external.to_string())
     };
 
-    let message = Message {
+    let mut metadata = serde_json::json!({
+        "service": row.service,
+        "is_from_me": row.is_from_me,
+    });
+    if !row.attachments.is_empty() {
+        metadata["attachments"] = row
+            .attachments
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "filename": a.filename,
+                    "transfer_name": a.transfer_name,
+                    "mime_type": a.mime_type,
+                    "total_bytes": a.total_bytes,
+                })
+            })
+            .collect();
+    }
+    if row.date_edited_unix > 0 {
+        metadata["edited_at"] = row.date_edited_unix.into();
+    }
+    if row.date_retracted_unix > 0 {
+        metadata["retracted"] = true.into();
+    }
+    if let Some(reactions) = previous.and_then(|m| m.get("reactions")) {
+        metadata["reactions"] = reactions.clone();
+    }
+
+    Message {
         id: format!("{conv_id}_{}", row.guid),
-        conversation_id: conv_id,
+        conversation_id: conv_id.to_string(),
         connection_id: connection_id.to_string(),
         connector: CONNECTOR_ID.to_string(),
-        external_id,
+        external_id: external_id(connection_id, &row.guid),
         sender,
         sender_name: row.handle.clone(),
         sender_avatar_url: None,
-        body: row.body.clone(),
+        body: message_body(row),
         timestamp: row.date_unix,
         synced_at: None,
         is_archived: false,
         is_saved: false,
-        reply_to_id: None,
-        media_type: None,
-        metadata: Some(serde_json::json!({
-            "service": row.service,
-            "is_from_me": row.is_from_me,
-            "date_delivered": row.date_delivered_unix,
-            "date_read": row.date_read_unix,
-        })),
+        reply_to_id: row
+            .thread_originator_guid
+            .as_deref()
+            .filter(|g| !g.is_empty())
+            .map(|g| external_id(connection_id, g)),
+        media_type: row
+            .attachments
+            .first()
+            .map(|a| media_kind(a.mime_type.as_deref()).to_string()),
+        metadata: Some(metadata),
         context_id: None,
         context: None,
+    }
+}
+
+/// Text of a message. Messages puts U+FFFC (object replacement) where an
+/// attachment sits; a photo-only message is nothing but that character.
+fn message_body(row: &ImessageRow) -> Option<String> {
+    if row.date_retracted_unix > 0 {
+        return None;
+    }
+    let text = row
+        .body
+        .as_deref()
+        .map(|b| b.replace('\u{FFFC}', "").trim().to_string())
+        .filter(|b| !b.is_empty());
+    text.or_else(|| {
+        row.attachments.first().map(|a| {
+            let name = a
+                .transfer_name
+                .as_deref()
+                .or(a.filename.as_deref())
+                .unwrap_or("attachment");
+            format!("📎 {name}")
+        })
+    })
+}
+
+fn media_kind(mime: Option<&str>) -> &'static str {
+    match mime.and_then(|m| m.split('/').next()) {
+        Some("image") => "image",
+        Some("video") => "video",
+        Some("audio") => "audio",
+        _ => "document",
+    }
+}
+
+/// Emoji for a tapback type (2000-2007 add, 3000-3007 remove the same kind).
+fn tapback_emoji(kind: i64) -> &'static str {
+    match kind % 1000 {
+        0 => "❤️",
+        1 => "👍",
+        2 => "👎",
+        3 => "😂",
+        4 => "‼️",
+        5 => "❓",
+        7 => "sticker",
+        _ => "emoji",
+    }
+}
+
+/// Fold a tapback into the reactions of the message it targets, as the
+/// WhatsApp connector does, instead of storing it as a message.
+fn apply_tapback(db: &Database, connection_id: &str, row: &ImessageRow) -> anyhow::Result<()> {
+    let Some(target) = row.associated_guid.as_deref().map(|g| {
+        // Stored as "p:<part>/<guid>" or "bp:<guid>".
+        g.rsplit_once('/')
+            .map(|(_, guid)| guid)
+            .or_else(|| g.strip_prefix("bp:"))
+            .unwrap_or(g)
+    }) else {
+        return Ok(());
     };
-    db.upsert_message(&message)?;
+    let Some(original) =
+        db.find_message_by_external_id(connection_id, &external_id(connection_id, target))?
+    else {
+        tracing::debug!(target, "tapback target not stored, skipping");
+        return Ok(());
+    };
+
+    let sender = if row.is_from_me {
+        "me".to_string()
+    } else {
+        row.handle.clone().unwrap_or_default()
+    };
+    let mut meta = original
+        .metadata
+        .clone()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let reactions = meta
+        .as_object_mut()
+        .expect("object checked above")
+        .entry("reactions")
+        .or_insert_with(|| serde_json::json!([]));
+    if !reactions.is_array() {
+        *reactions = serde_json::json!([]);
+    }
+    let list = reactions.as_array_mut().expect("array checked above");
+    list.retain(|r| r.get("sender").and_then(|s| s.as_str()) != Some(sender.as_str()));
+    if (2000..=2007).contains(&row.associated_type) {
+        list.push(serde_json::json!({
+            "emoji": tapback_emoji(row.associated_type),
+            "sender": sender,
+        }));
+    }
+    db.update_message_metadata(&original.id, &meta)?;
     Ok(())
+}
+
+fn edit_watermark_key() -> &'static str {
+    "imessage_edit_watermark"
+}
+
+/// Re-read rows already synced that were edited or unsent since the last
+/// pass, so Void shows the current text. The cursor alone reads a row once,
+/// seconds after it is written. Returns the rows refreshed.
+fn refresh_changed(
+    db: &Database,
+    connection_id: &str,
+    db_path: &std::path::Path,
+    now_unix: i64,
+) -> anyhow::Result<usize> {
+    let Some(cursor) = load_cursor(db, connection_id)? else {
+        return Ok(0);
+    };
+    let watermark = db
+        .get_sync_state(connection_id, edit_watermark_key())?
+        .and_then(|v| v.parse::<i64>().ok());
+    let Some(watermark) = watermark else {
+        // First run: only changes from now on matter.
+        db.set_sync_state(connection_id, edit_watermark_key(), &now_unix.to_string())?;
+        return Ok(0);
+    };
+
+    let conn = store::open_read_only(db_path)?;
+    let rows = store::fetch_changed_since(&conn, watermark, cursor, BATCH_SIZE)?;
+    let mut refreshed = 0;
+    let mut newest = watermark;
+    for row in &rows {
+        newest = newest.max(row.date_edited_unix).max(row.date_retracted_unix);
+        if row.is_tapback() {
+            continue;
+        }
+        let Some(existing) =
+            db.find_message_by_external_id(connection_id, &external_id(connection_id, &row.guid))?
+        else {
+            continue;
+        };
+        let conv_external = conversation_key(row).unwrap_or_default();
+        let message = build_message(
+            connection_id,
+            &existing.conversation_id,
+            &conv_external,
+            row,
+            existing.metadata.as_ref(),
+        );
+        db.upsert_message(&Message {
+            id: existing.id,
+            ..message
+        })?;
+        refreshed += 1;
+    }
+    if newest > watermark {
+        db.set_sync_state(connection_id, edit_watermark_key(), &newest.to_string())?;
+    }
+    Ok(refreshed)
 }
 
 fn cursor_key() -> &'static str {
