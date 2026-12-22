@@ -9,8 +9,8 @@ use void_core::models::MessageContent;
 
 use super::path::endpoint_path;
 use super::protocol::{
-    message_content_to_rpc, RpcDownloadParams, RpcMethod, RpcRequest, RpcResponse, RpcResponseBody,
-    RpcResult,
+    message_content_to_rpc, RpcDownloadParams, RpcEmailFields, RpcMethod, RpcRequest, RpcResponse,
+    RpcResponseBody, RpcResult,
 };
 
 pub async fn send_message(
@@ -50,6 +50,30 @@ pub async fn reply_message(
     match call(store_path, request).await? {
         RpcResult::MessageId { message_id } => Ok(message_id),
         other => anyhow::bail!("unexpected RPC result for reply: {other:?}"),
+    }
+}
+
+/// Forward a stored message through the daemon's connection.
+pub async fn forward_message(
+    store_path: &Path,
+    connection_id: &str,
+    external_id: &str,
+    conversation_external_id: &str,
+    to: &str,
+    options: void_core::connector::ForwardOptions<'_>,
+) -> anyhow::Result<String> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::Forward {
+            external_id: external_id.to_string(),
+            conversation_external_id: conversation_external_id.to_string(),
+            to: to.to_string(),
+            email: RpcEmailFields::from_forward_options(&options),
+        },
+    };
+    match call(store_path, request).await? {
+        RpcResult::MessageId { message_id } => Ok(message_id),
+        other => anyhow::bail!("unexpected RPC result for forward: {other:?}"),
     }
 }
 
@@ -112,7 +136,7 @@ pub(crate) async fn call_with_deadline(
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "the WhatsApp sync daemon did not answer within {}s. \
+                "the sync daemon did not answer within {}s. \
                  Delivery is unknown; check `void sync --status` and the daemon log.",
                 deadline.as_secs()
             )

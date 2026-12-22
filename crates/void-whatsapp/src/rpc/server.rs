@@ -90,8 +90,8 @@ impl Server {
             .insert(connection_id.to_string(), Handler::WhatsApp(connector));
     }
 
-    /// Serve `send` / `reply` for any connector through the daemon. Media
-    /// download stays WhatsApp-only.
+    /// Serve `send` / `reply` / `forward` for any connector through the
+    /// daemon. Media download stays WhatsApp-only.
     pub async fn register_connector(
         &self,
         connection_id: &str,
@@ -334,7 +334,7 @@ async fn dispatch(handlers: &RwLock<HashMap<String, Handler>>, request: RpcReque
     let handler = handlers.read().await.get(&connection_id).cloned();
     let Some(handler) = handler else {
         return RpcResponse::error(format!(
-            "no WhatsApp connection registered for '{connection_id}'"
+            "no connection registered for '{connection_id}' in the sync daemon"
         ));
     };
 
@@ -371,6 +371,21 @@ async fn dispatch_generic(
             check_rpc_content(&content)?;
             connector
                 .reply(&message_id, rpc_to_message_content(content), in_thread)
+                .await?
+        }
+        RpcMethod::Forward {
+            external_id,
+            conversation_external_id,
+            to,
+            email,
+        } => {
+            connector
+                .forward(
+                    &external_id,
+                    &conversation_external_id,
+                    &to,
+                    email.forward_options(),
+                )
                 .await?
         }
         RpcMethod::DownloadMedia { .. } | RpcMethod::DownloadMediaToFile { .. } => {
@@ -416,7 +431,7 @@ mod tests {
             connection_id: "test".into(),
             method: RpcMethod::Send {
                 to: "33612345678".into(),
-                content: RpcContent::Text { text: "hi".into() },
+                content: RpcContent::text("hi"),
             },
         };
 
@@ -459,7 +474,7 @@ mod tests {
             connection_id: "missing".into(),
             method: RpcMethod::Send {
                 to: "336".into(),
-                content: RpcContent::Text { text: "x".into() },
+                content: RpcContent::text("x"),
             },
         };
         let resp = rpc_round_trip(&dir, req).await.unwrap();
@@ -583,7 +598,7 @@ mod tests {
             connection_id: "c".into(),
             method: RpcMethod::Send {
                 to: "336".into(),
-                content: RpcContent::Text { text: "x".into() },
+                content: RpcContent::text("x"),
             },
         };
         rpc_round_trip(&dir, req)
@@ -631,7 +646,7 @@ mod tests {
             connection_id: "c".into(),
             method: RpcMethod::Send {
                 to: "336".into(),
-                content: RpcContent::Text { text: "x".into() },
+                content: RpcContent::text("x"),
             },
         };
         rpc_round_trip(&dir, req)
@@ -756,11 +771,23 @@ mod tests {
         ) -> anyhow::Result<String> {
             Ok(format!("reply-{message_id}-{in_thread}"))
         }
+        async fn forward(
+            &self,
+            external_id: &str,
+            conversation_external_id: &str,
+            to: &str,
+            options: void_core::connector::ForwardOptions<'_>,
+        ) -> anyhow::Result<String> {
+            Ok(format!(
+                "fwd-{conversation_external_id}-{external_id}-{to}-{}",
+                options.comment.unwrap_or("")
+            ))
+        }
     }
 
     /// Any connector can be served through the daemon endpoint (WA-16).
     #[tokio::test]
-    async fn generic_connector_handles_send_and_reply_but_not_download() {
+    async fn generic_connector_handles_send_reply_forward_but_not_download() {
         let handlers = RwLock::new(HashMap::new());
         handlers.write().await.insert(
             "echo".to_string(),
@@ -778,7 +805,7 @@ mod tests {
 
         let sent = call(RpcMethod::Send {
             to: "bob".into(),
-            content: RpcContent::Text { text: "x".into() },
+            content: RpcContent::text("x"),
         })
         .await;
         assert_eq!(
@@ -791,11 +818,29 @@ mod tests {
         );
         let replied = call(RpcMethod::Reply {
             message_id: "m1".into(),
-            content: RpcContent::Text { text: "x".into() },
+            content: RpcContent::text("x"),
             in_thread: true,
         })
         .await;
         assert!(matches!(replied.body, RpcResponseBody::Ok { .. }));
+        let forwarded = call(RpcMethod::Forward {
+            external_id: "m1".into(),
+            conversation_external_id: "c1".into(),
+            to: "bob".into(),
+            email: crate::rpc::RpcEmailFields {
+                comment: Some("fyi".into()),
+                ..Default::default()
+            },
+        })
+        .await;
+        assert_eq!(
+            forwarded.body,
+            RpcResponseBody::Ok {
+                result: crate::rpc::RpcResult::MessageId {
+                    message_id: "fwd-c1-m1-bob-fyi".into()
+                }
+            }
+        );
         let download = call(RpcMethod::DownloadMedia {
             params: crate::rpc::RpcDownloadParams {
                 direct_path: String::new(),

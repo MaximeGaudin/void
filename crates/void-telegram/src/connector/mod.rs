@@ -32,6 +32,10 @@ pub struct TelegramConnector {
     session_path: String,
     api_id: i32,
     api_hash: String,
+    /// The sync connection while `start_sync` runs. Operations (send,
+    /// reply, forward, mark read, download) use it instead of opening a
+    /// second connection on the same session file (TG-09).
+    live: std::sync::Mutex<Option<Client>>,
 }
 
 impl TelegramConnector {
@@ -46,6 +50,7 @@ impl TelegramConnector {
             session_path: session_path.to_string(),
             api_id: api_id.unwrap_or(DEFAULT_API_ID),
             api_hash: api_hash.unwrap_or(DEFAULT_API_HASH).to_string(),
+            live: std::sync::Mutex::new(None),
         }
     }
 
@@ -70,13 +75,44 @@ impl TelegramConnector {
         })
     }
 
+    /// Client for one operation: the live sync connection when this
+    /// connector is syncing (the daemon), else a short-lived one that is
+    /// closed when the returned value is dropped.
+    pub(crate) fn op_client(&self) -> anyhow::Result<OpClient> {
+        let live = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(client) = live {
+            return Ok(OpClient {
+                client,
+                _own: None,
+            });
+        }
+        let own = self.open()?;
+        Ok(OpClient {
+            client: own.client.clone(),
+            _own: Some(own),
+        })
+    }
+
+    /// Publish `client` as the live connection until the guard is dropped.
+    pub(crate) fn set_live(&self, client: Client) -> LiveGuard<'_> {
+        *self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client);
+        LiveGuard(&self.live)
+    }
+
     pub async fn download_media(
         &self,
         message_id: i32,
         chat_id: i64,
     ) -> Result<Vec<u8>, TelegramError> {
         let conn = self
-            .open()
+            .op_client()
             .map_err(|e| TelegramError::Connection(e.to_string()))?;
         let client = &conn.client;
 
@@ -135,6 +171,26 @@ impl Drop for Connected {
     fn drop(&mut self) {
         self.client.disconnect();
         self.runner.abort();
+    }
+}
+
+/// A client for one operation; see [`TelegramConnector::op_client`].
+pub(crate) struct OpClient {
+    pub client: Client,
+    /// Set when the operation opened its own connection: dropping it
+    /// disconnects.
+    pub(crate) _own: Option<Connected>,
+}
+
+/// Clears the live connection when the sync ends.
+pub(crate) struct LiveGuard<'a>(&'a std::sync::Mutex<Option<Client>>);
+
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

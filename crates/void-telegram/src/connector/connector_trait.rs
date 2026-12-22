@@ -81,6 +81,9 @@ impl Connector for TelegramConnector {
             .take()
             .ok_or_else(|| anyhow::anyhow!("telegram update channel already taken"))?;
         let client = conn.client.clone();
+        // Writes made while syncing reuse this connection (one session
+        // writer per connection).
+        let _live = self.set_live(client.clone());
 
         // If the connection runner stops (it re-raises panics of its
         // connection tasks), no update will ever arrive again: end the sync
@@ -139,7 +142,7 @@ impl Connector for TelegramConnector {
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
-        let conn = self.open()?;
+        let conn = self.op_client()?;
         let client = &conn.client;
         let limit = op_timeout(&content);
 
@@ -190,7 +193,7 @@ impl Connector for TelegramConnector {
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conv_ext_id}"))?;
 
-        let conn = self.open()?;
+        let conn = self.op_client()?;
         let client = &conn.client;
         let limit = op_timeout(&content);
 
@@ -238,7 +241,7 @@ impl Connector for TelegramConnector {
                     anyhow::anyhow!("invalid conversation ID: {conversation_external_id}")
                 })?;
 
-        let conn = self.open()?;
+        let conn = self.op_client()?;
         let client = &conn.client;
         within(OP_TIMEOUT, "mark as read", async {
             let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
@@ -268,7 +271,7 @@ impl Connector for TelegramConnector {
                     anyhow::anyhow!("invalid conversation ID: {conversation_external_id}")
                 })?;
 
-        let conn = self.open()?;
+        let conn = self.op_client()?;
         let client = &conn.client;
         within(OP_TIMEOUT, "the forward", async {
             let source = send::resolve_numeric_peer(client, raw_chat_id).await?;

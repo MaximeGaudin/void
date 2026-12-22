@@ -249,6 +249,8 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram) |
 | `void doctor` | Check configuration and connectivity. `--non-interactive` for scripts/CI |
 
+While the daemon runs, `send`, `reply` and `forward` go through its connection for every connector it syncs (one session per account: Telegram and WhatsApp no longer open a second connection on the same session file). A connection the daemon does not run (filtered out with `--connectors`, or skipped with `--allow-broken`) is used directly.
+
 The former flags still work: `void sync --daemon`, `--status`, `--stop`, `--restart`, `--clear`, `--clear-connector <type>`, `--connectors <list>`, `--allow-broken`. Contradictory combinations (`--status --stop`, `--stop --clear`, ...) and unknown connector names are now rejected instead of silently keeping one flag.
 
 ## MCP

@@ -63,7 +63,6 @@ inventory::submit! {
         default_poll_interval_secs: Some(3600),  // or None
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
-        uses_daemon_rpc: false,
         prompt_token_reauth: false,
         session_files: session_files,
         build: build,

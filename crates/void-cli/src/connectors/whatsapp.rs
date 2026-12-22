@@ -14,7 +14,6 @@ inventory::submit! {
         menu_label: "WhatsApp",
         badge: "WA",
         reply_id_style: ReplyIdStyle::ConvMsg,
-        uses_daemon_rpc: true,
         session_files,
         build,
         setup,

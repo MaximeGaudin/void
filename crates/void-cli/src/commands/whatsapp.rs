@@ -84,7 +84,7 @@ pub(crate) async fn download(
     let connection = connection.unwrap_or(&msg.connection_id);
     let connector = build_whatsapp_connector_for_cli(Some(connection), cfg)?;
     let store_path = crate::context::store_path();
-    let connection_id = connector.connection_id();
+    let connection_id = void_core::connector::Connector::connection_id(&connector);
 
     eprintln!(
         "Downloading {} ({} bytes) from WhatsApp...",

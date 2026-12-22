@@ -312,3 +312,49 @@ fn fingerprint_ignores_mute_patterns_only() {
         sync_fingerprint(&VoidConfig::parse("[[connections]]\nid = \"s\"\ntype = \"slack\"\napp_token = \"xapp\"\nuser_token = \"other\"\n").unwrap())
     );
 }
+
+/// TG-09 / WA-16: every running connection is served over the daemon's
+/// RPC endpoint, so CLI writes go through the daemon's connection; a broken
+/// (skipped) connection is not served and the CLI sends directly.
+#[tokio::test]
+async fn running_connections_are_served_over_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = VoidConfig::parse(&config_text(
+        &[("hn", "hackernews"), ("broken-hn", "hackernews")],
+        "",
+    ))
+    .unwrap();
+    let factory = MockFactory {
+        events: Events::default(),
+    };
+    let gen = build_generation(&cfg, None, &factory, dir.path()).await;
+    let listening = gen.rpc.listening();
+    let cancel = CancellationToken::new();
+    let task = spawn_rpc(gen.rpc, cancel.clone()).await.expect("rpc served");
+    listening.await;
+
+    let served = void_whatsapp::rpc::send_message(
+        dir.path(),
+        "hn",
+        "x",
+        MessageContent::from_text("hi"),
+    )
+    .await
+    .unwrap_err();
+    assert!(served.to_string().contains("not used"), "{served}");
+    let skipped = void_whatsapp::rpc::send_message(
+        dir.path(),
+        "broken-hn",
+        "x",
+        MessageContent::from_text("hi"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        skipped.to_string().contains("connection registered for"),
+        "{skipped}"
+    );
+
+    cancel.cancel();
+    task.await.unwrap();
+}

@@ -195,7 +195,7 @@ pub async fn send(
         }
     };
 
-    let use_daemon = plugin.uses_daemon_rpc && is_daemon_running(store_path);
+    let use_daemon = is_daemon_running(store_path);
     let msg_id = via_daemon_or_direct(
         use_daemon,
         || void_whatsapp::rpc::send_message(store_path, &connection.id, &to, content.clone()),
@@ -282,7 +282,7 @@ pub async fn reply(
         }
     };
 
-    let use_daemon = plugin.uses_daemon_rpc && is_daemon_running(store_path);
+    let use_daemon = is_daemon_running(store_path);
     let sent_id = via_daemon_or_direct(
         use_daemon,
         || {
@@ -305,11 +305,13 @@ pub async fn reply(
 }
 
 /// Send through the running daemon's connection when it has one, directly
-/// otherwise.
+/// otherwise. The daemon serves every connection it runs (TG-09 / WA-16),
+/// so a CLI write shares the daemon's session (WhatsApp, Telegram) instead
+/// of opening a second one.
 ///
-/// "A daemon holds the lock" does not mean "it serves this WhatsApp
-/// connection": it may have been started with `--connectors slack`, or the
-/// connection failed its start-up check under `--allow-broken`. When the
+/// "A daemon holds the lock" does not mean "it serves this connection": it
+/// may have been started with `--connectors slack`, or the connection failed
+/// its start-up check under `--allow-broken`. When the
 /// endpoint is missing, refuses the connection, or does not know the
 /// connection, the daemon is not using that session, so the direct route is
 /// safe and is taken instead of failing.
@@ -342,7 +344,8 @@ where
 fn daemon_does_not_serve(e: &anyhow::Error) -> bool {
     let msg = format!("{e:#}");
     msg.contains("failed to connect to WhatsApp RPC")
-        || msg.contains("no WhatsApp connection registered")
+        // "no WhatsApp connection registered for" from daemons before WA-16.
+        || msg.contains("connection registered for")
 }
 
 /// Who a reply reaches, for the agent allow-lists: the original sender for
@@ -455,23 +458,32 @@ pub async fn forward(
             )
         })?;
 
-    let conn = connector_factory::build_connector(connection, store_path)?;
-
-    let fwd_id = conn
-        .forward(
-            &msg.external_id,
-            &conv.external_id,
-            params.to,
-            void_core::connector::ForwardOptions {
-                comment: params.comment,
-                append_signature: params.signature,
-                signature_from: params.signature_from,
-                cc: params.cc,
-                bcc: params.bcc,
-            },
-        )
-        .await?;
-    Ok(fwd_id)
+    let options = void_core::connector::ForwardOptions {
+        comment: params.comment,
+        append_signature: params.signature,
+        signature_from: params.signature_from,
+        cc: params.cc,
+        bcc: params.bcc,
+    };
+    via_daemon_or_direct(
+        is_daemon_running(store_path),
+        || {
+            void_whatsapp::rpc::forward_message(
+                store_path,
+                &connection.id,
+                &msg.external_id,
+                &conv.external_id,
+                params.to,
+                options,
+            )
+        },
+        || async {
+            let conn = connector_factory::build_connector(connection, store_path)?;
+            conn.forward(&msg.external_id, &conv.external_id, params.to, options)
+                .await
+        },
+    )
+    .await
 }
 
 pub async fn archive(

@@ -178,7 +178,7 @@ impl ConnectorFactory for RealFactory {
                 ))
             };
             let plugin = connectors::by_id(connection.connector_type.as_str());
-            if plugin.is_some_and(|p| p.uses_daemon_rpc) {
+            if connection.connector_type.as_str() == void_whatsapp::CONNECTOR_ID {
                 let wa = connector_factory::build_whatsapp_connector(connection, store);
                 return match wa.health_check().await {
                     Ok(status) if status.ok => Built::ReadyWhatsApp(wa),
@@ -267,9 +267,15 @@ async fn build_generation(
     let mut broken = Vec::new();
     for connection in selected_connections(cfg, filter) {
         match factory.build(connection, cfg, store_path).await {
-            Built::Ready(conn) => connectors.push(conn),
-            // Only a connection the daemon syncs is served over RPC; a
+            // Every running connection is served over RPC, so CLI writes
+            // (send, reply, forward) go through the daemon's single
+            // connection. Only a connection the daemon syncs is served; a
             // skipped one stays usable directly by `void send`.
+            Built::Ready(conn) => {
+                rpc.register_connector(&connection.id, Arc::clone(&conn))
+                    .await;
+                connectors.push(conn);
+            }
             Built::ReadyWhatsApp(wa) => {
                 rpc.register(&connection.id, Arc::clone(&wa)).await;
                 connectors.push(wa);
@@ -438,7 +444,8 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     result
 }
 
-/// Serve WhatsApp sends over RPC while this generation runs.
+/// Serve CLI writes (every running connection; WhatsApp media too) over
+/// RPC while this generation runs.
 async fn spawn_rpc(
     rpc: WhatsAppRpcServer,
     cancel: CancellationToken,

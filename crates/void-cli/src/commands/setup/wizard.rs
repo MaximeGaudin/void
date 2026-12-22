@@ -145,7 +145,6 @@ mod tests {
             default_poll_interval_secs: base.default_poll_interval_secs,
             reply_id_style: base.reply_id_style,
             supports_scheduling: base.supports_scheduling,
-            uses_daemon_rpc: base.uses_daemon_rpc,
             reauth_prompt: base.reauth_prompt,
             session_files: base.session_files,
             build: base.build,

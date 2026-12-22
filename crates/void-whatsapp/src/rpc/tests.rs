@@ -145,9 +145,7 @@ async fn end_to_end_protocol_on_unix_socket() {
         connection_id: "wa".into(),
         method: RpcMethod::Send {
             to: "336".into(),
-            content: RpcContent::Text {
-                text: "ping".into(),
-            },
+            content: RpcContent::text("ping"),
         },
     };
 
@@ -188,7 +186,7 @@ async fn client_gives_up_on_a_daemon_that_never_answers() {
         connection_id: "c".into(),
         method: RpcMethod::Send {
             to: "33612345678".into(),
-            content: RpcContent::Text { text: "x".into() },
+            content: RpcContent::text("x"),
         },
     };
     let started = std::time::Instant::now();

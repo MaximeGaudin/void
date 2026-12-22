@@ -19,10 +19,6 @@ use crate::rpc::{RpcMethod, RpcResult};
 use void_core::models::parse_reply_id;
 
 impl WhatsAppConnector {
-    pub fn connection_id(&self) -> &str {
-        &self.config_id
-    }
-
     pub(crate) async fn require_sync_client(&self) -> anyhow::Result<Arc<Client>> {
         self.client.lock().await.clone().ok_or_else(|| {
             anyhow::anyhow!(
@@ -53,6 +49,22 @@ impl WhatsAppConnector {
                 Ok(RpcResult::MessageId {
                     message_id: sent_id,
                 })
+            }
+            RpcMethod::Forward {
+                external_id,
+                conversation_external_id,
+                to,
+                email,
+            } => {
+                let message_id = void_core::connector::Connector::forward(
+                    self,
+                    &external_id,
+                    &conversation_external_id,
+                    &to,
+                    email.forward_options(),
+                )
+                .await?;
+                Ok(RpcResult::MessageId { message_id })
             }
             RpcMethod::DownloadMedia { params } => {
                 let data = self

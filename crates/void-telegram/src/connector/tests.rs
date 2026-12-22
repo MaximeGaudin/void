@@ -76,3 +76,21 @@ fn configured_api_credentials_replace_builtin_ones() {
     assert_eq!(own.api_id, 12345);
     assert_eq!(own.api_hash, "0123456789abcdef");
 }
+
+/// TG-09: while the connector syncs (in the daemon), operations reuse the
+/// sync connection instead of opening a second one on the same session
+/// file; once the sync ends they open their own again.
+#[tokio::test]
+async fn operations_reuse_the_live_sync_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("tg.json");
+    let connector = TelegramConnector::new("c", &session.to_string_lossy(), None, None);
+    let sync_conn = connector.open().unwrap();
+    {
+        let _live = connector.set_live(sync_conn.client.clone());
+        let op = connector.op_client().unwrap();
+        assert!(op._own.is_none(), "must reuse the live connection");
+    }
+    let op = connector.op_client().unwrap();
+    assert!(op._own.is_some(), "no live connection: open one");
+}

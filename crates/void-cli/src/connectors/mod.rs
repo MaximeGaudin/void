@@ -48,7 +48,6 @@ pub struct ConnectorPlugin {
     pub default_poll_interval_secs: Option<u64>,
     pub reply_id_style: ReplyIdStyle,
     pub supports_scheduling: bool,
-    pub uses_daemon_rpc: bool,
     /// Asks the user for new credentials during "Re-authenticate a
     /// connection" and stores them in the connection's settings. `None`:
     /// the generic flow (OAuth, pairing) re-runs authentication.
@@ -74,7 +73,6 @@ impl ConnectorPlugin {
         default_poll_interval_secs: None,
         reply_id_style: ReplyIdStyle::MsgOnly,
         supports_scheduling: false,
-        uses_daemon_rpc: false,
         reauth_prompt: None,
         session_files: |_, _| Vec::new(),
         build: |connection, _, _| {
