@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine;
 use reqwest::{Client, Response};
@@ -128,7 +128,13 @@ pub struct OAuthTokens {
 
 struct CachedToken {
     access_token: String,
-    expires_at: Instant,
+    /// Unix seconds (wall clock). A monotonic `Instant` pauses while a Mac
+    /// sleeps, so a token Reddit had expired looked valid for hours.
+    expires_at: i64,
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
 pub struct RedditClient {
@@ -207,6 +213,26 @@ impl RedditClient {
         Ok(http::send_with_retry(req, &self.retry, &self.cancel).await?)
     }
 
+    /// Send the request built by `build` with the cached bearer token. A `401`
+    /// means the token died early (revoked, or expired while we were not
+    /// looking): drop it, fetch a fresh one and send once more. Reddit
+    /// rejected the first attempt, so even a `POST` is safe to repeat.
+    async fn send_authed(
+        &self,
+        build: impl Fn(&str) -> reqwest::RequestBuilder,
+    ) -> anyhow::Result<Response> {
+        let token = self.access_token().await?;
+        let resp = self.send(build(&token)).await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+        if let Ok(mut guard) = self.token.lock() {
+            *guard = None;
+        }
+        let token = self.fetch_token().await?;
+        self.send(build(&token)).await
+    }
+
     pub fn has_user_token(&self) -> bool {
         self.refresh_token.is_some()
     }
@@ -244,16 +270,15 @@ impl RedditClient {
         subreddit: &str,
         limit: u32,
     ) -> anyhow::Result<Vec<RedditPost>> {
-        let token = self.access_token().await?;
         let url = format!("{}/r/{}/hot", self.api_base, sanitize_subreddit(subreddit));
 
         let response = self
-            .send(
+            .send_authed(|token| {
                 self.http
                     .get(&url)
                     .query(&[("limit", limit.to_string())])
-                    .header("Authorization", format!("Bearer {token}")),
-            )
+                    .header("Authorization", format!("Bearer {token}"))
+            })
             .await?;
         let response = checked(response, "Reddit API error").await?;
 
@@ -276,11 +301,10 @@ impl RedditClient {
         limit: u32,
         depth: u32,
     ) -> anyhow::Result<(RedditPost, Vec<RedditComment>)> {
-        let token = self.access_token().await?;
         let url = format!("{}/comments/{}", self.api_base, post_id);
 
         let response = self
-            .send(
+            .send_authed(|token| {
                 self.http
                     .get(&url)
                     .query(&[
@@ -288,8 +312,8 @@ impl RedditClient {
                         ("limit", limit.to_string()),
                         ("depth", depth.to_string()),
                     ])
-                    .header("Authorization", format!("Bearer {token}")),
-            )
+                    .header("Authorization", format!("Bearer {token}"))
+            })
             .await?;
         let response = checked(response, "Reddit API error").await?;
 
@@ -319,7 +343,6 @@ impl RedditClient {
             );
         }
 
-        let token = self.access_token().await?;
         let url = format!("{}/api/comment", self.api_base);
         let body = format!(
             "thing_id={}&text={}&api_type=json",
@@ -328,13 +351,13 @@ impl RedditClient {
         );
 
         let response = self
-            .send(
+            .send_authed(|token| {
                 self.http
                     .post(&url)
                     .header("Authorization", format!("Bearer {token}"))
                     .header("Content-Type", "application/x-www-form-urlencoded")
-                    .body(body),
-            )
+                    .body(body.clone())
+            })
             .await?;
         let raw = checked(response, "Reddit API error")
             .await?
@@ -378,7 +401,7 @@ impl RedditClient {
             .lock()
             .map_err(|_| anyhow::anyhow!("token lock poisoned"))?;
         Ok(guard.as_ref().and_then(|cached| {
-            if cached.expires_at > Instant::now() {
+            if cached.expires_at > now_secs() {
                 Some(cached.access_token.clone())
             } else {
                 None
@@ -426,7 +449,8 @@ impl RedditClient {
     }
 
     fn store_access_token(&self, access_token: &str, expires_in: u64) {
-        let expires_at = Instant::now() + Duration::from_secs(expires_in) - TOKEN_REFRESH_MARGIN;
+        let lifetime = Duration::from_secs(expires_in).saturating_sub(TOKEN_REFRESH_MARGIN);
+        let expires_at = now_secs() + i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX / 2);
         if let Ok(mut guard) = self.token.lock() {
             *guard = Some(CachedToken {
                 access_token: access_token.to_string(),
@@ -440,7 +464,7 @@ impl RedditClient {
         let mut guard = self.token.lock().unwrap();
         *guard = Some(CachedToken {
             access_token: token.to_string(),
-            expires_at: Instant::now() - Duration::from_secs(1),
+            expires_at: now_secs() - 1,
         });
     }
 
@@ -824,6 +848,50 @@ mod tests {
             .to_string();
         assert!(err.contains("503"), "{err}");
         assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
+    }
+
+    /// POLL-11: a token Reddit rejects with 401 before its recorded expiry
+    /// is dropped, a fresh one is fetched and the call succeeds.
+    #[tokio::test]
+    async fn a_rejected_token_is_refreshed_and_the_call_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fresh", "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/r/rust/hot"))
+            .and(header("Authorization", "Bearer stale"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/r/rust/hot"))
+            .and(header("Authorization", "Bearer fresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "children": [] }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = RedditClient::with_bases("c", "s", None, &server.uri(), &server.uri());
+        client.store_access_token("stale", 3600);
+        assert!(client.subreddit_hot("rust", 10).await.unwrap().is_empty());
+        assert_eq!(client.access_token().await.unwrap(), "fresh");
+    }
+
+    #[test]
+    fn token_expiry_is_wall_clock() {
+        let client = RedditClient::new("c", "s");
+        client.store_access_token("t", 3600);
+        let expires_at = client.token.lock().unwrap().as_ref().unwrap().expires_at;
+        let expected = chrono::Utc::now().timestamp() + 3600 - 60;
+        assert!((expires_at - expected).abs() <= 2);
     }
 
     #[tokio::test]
