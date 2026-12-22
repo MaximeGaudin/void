@@ -7,9 +7,6 @@ use void_core::db::Database;
 use void_core::store::{RefreshPolicy, ResolvedContext};
 
 static CONTEXT: OnceLock<ResolvedContext> = OnceLock::new();
-/// The global `--store` exactly as the user gave it (remote mode reads it as
-/// the store path *on the remote host*).
-static STORE_OVERRIDE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 pub fn init(
     config: Option<&str>,
@@ -23,14 +20,14 @@ pub fn init(
     CONTEXT
         .set(ctx)
         .map_err(|_| anyhow::anyhow!("application context already initialized"))?;
-    let _ = STORE_OVERRIDE.set(store.map(PathBuf::from));
     let _ = LIVE.set(LiveContext::new(config_path, store, force_local_store));
     Ok(())
 }
 
-/// The `--store` the user passed, if any.
+/// The `--store` the user passed, if any (in remote mode: the store path on
+/// the remote host).
 pub fn store_override() -> Option<PathBuf> {
-    STORE_OVERRIDE.get().cloned().flatten()
+    get().store_override().map(Path::to_path_buf)
 }
 
 pub fn get() -> &'static ResolvedContext {

@@ -1,4 +1,6 @@
-//! Continuous sync daemon and one-shot sync runs.
+//! The sync daemon: `void sync` (foreground), `--daemon` (detached),
+//! `--stop` and `--status`. Both modes run the same supervised loop until
+//! stopped; there is no one-shot sync.
 
 mod args;
 mod daemon;

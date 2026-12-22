@@ -245,6 +245,12 @@ impl ResolvedContext {
         &self.config
     }
 
+    /// The `--store` override this context was loaded with (in remote mode,
+    /// the store path on the remote host).
+    pub fn store_override(&self) -> Option<&Path> {
+        self.store_override.as_deref()
+    }
+
     pub fn client_config_path(&self) -> &Path {
         &self.client_config_path
     }
@@ -281,20 +287,6 @@ impl ResolvedContext {
         } else {
             Database::open(&self.db_path())
         }
-    }
-
-    pub fn refresh_cache(&mut self) -> Result<(), ConfigError> {
-        let store_override = self
-            .store_override
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned());
-        *self = Self::load(
-            Some(&self.client_config_path),
-            store_override.as_deref(),
-            RefreshPolicy::Force,
-            false,
-        )?;
-        Ok(())
     }
 
     pub fn remote_status(&self) -> Result<serde_json::Value, ConfigError> {

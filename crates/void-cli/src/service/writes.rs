@@ -410,20 +410,13 @@ pub async fn edit(
 
     guard::check_recipients(cfg, &agent, "slack edit", &[conversation_recipient(&conv)])?;
 
-    let connection_filter = resolve_edit_connection_filter(params.connection, &msg.connection_id);
-    let connector = connector_factory::build_slack_connector(connection_filter, cfg)?;
+    // The message's own workspace unless told otherwise, so multi-workspace
+    // configs edit with the right token.
+    let connection = params.connection.unwrap_or(&msg.connection_id);
+    let connector = connector_factory::build_slack_connector(Some(connection), cfg)?;
     connector
         .edit_message(&conv.external_id, &msg.external_id, params.message)
         .await
-}
-
-/// Prefers an explicit connection filter; otherwise falls back to the
-/// message's own connection so multi-workspace configs edit with the right token.
-fn resolve_edit_connection_filter<'a>(
-    explicit: Option<&'a str>,
-    message_connection_id: &'a str,
-) -> Option<&'a str> {
-    explicit.or(Some(message_connection_id))
 }
 
 pub async fn forward(
@@ -1281,22 +1274,6 @@ mod tests {
         assert_eq!(
             reply_target_external_id(&msg, whatsapp, true),
             "1700000005.000200"
-        );
-    }
-
-    #[test]
-    fn resolve_edit_connection_filter_falls_back_to_message_connection() {
-        assert_eq!(
-            resolve_edit_connection_filter(None, "workspace-b"),
-            Some("workspace-b")
-        );
-    }
-
-    #[test]
-    fn resolve_edit_connection_filter_prefers_explicit_connection() {
-        assert_eq!(
-            resolve_edit_connection_filter(Some("workspace-a"), "workspace-b"),
-            Some("workspace-a")
         );
     }
 
