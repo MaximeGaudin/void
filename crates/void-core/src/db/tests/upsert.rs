@@ -117,3 +117,27 @@ fn fresh_local_keys_win_over_stored_ones() {
     let meta = db.get_message("m").unwrap().unwrap().metadata.unwrap();
     assert_eq!(meta["files"][0]["local_path"], "/new");
 }
+
+/// DB-03: an upsert never moves another conversation's message: a second
+/// message with the same native id in another conversation leaves the
+/// stored one (text, conversation) untouched.
+#[test]
+fn upsert_does_not_overwrite_a_message_of_another_conversation() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("a", "test-slack", "A"))
+        .unwrap();
+    db.upsert_conversation(&make_conversation("b", "test-slack", "B"))
+        .unwrap();
+    let first = make_message("m-a", "a", "test-slack", "in A", 1);
+    let mut second = make_message("m-b", "b", "test-slack", "in B", 2);
+    second.external_id = first.external_id.clone();
+
+    assert!(db.upsert_message(&first).unwrap());
+    assert!(!db.upsert_message(&second).unwrap());
+    let stored = db
+        .find_message_by_external_id("test-slack", &first.external_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.conversation_id, "a");
+    assert_eq!(stored.body.as_deref(), Some("in A"));
+}

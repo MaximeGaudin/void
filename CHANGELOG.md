@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Sync** — storing a message whose connector id is already used by a message of another conversation no longer overwrites that message's text and metadata (a silent merge that lost one of the two); the stored message is kept and a warning is logged.
 - **Slack** — `void send --file` / `void reply --file` stream the file from disk instead of reading it into memory first (up to Slack's 1 GB limit).
 - **Slack / Telegram** — the first Slack backfill (7 days), Slack saved-for-later sync and the Telegram dialog backfill no longer fire `new_message` hooks for the history they store, and messages you sent yourself are flagged `is_from_me` (Slack: your user from `auth.test`; Telegram: outgoing messages) so hooks skip them. Messages caught up after a disconnect still fire hooks, within each hook's `max_message_age_secs`.
 - **Setup** — renaming a connection in `void setup` moves its session and token files to the names the connector actually opens (`whatsapp-<new>.db`, `telegram-<new>.json`, `<new>-withings-token.json`, `<new>-token.json`), with their SQLite side files. Before, a string replace on the file name turned `whatsapp-whatsapp.db` into `perso-perso.db` and the pairing was lost. The new name is validated first (letters, digits and `. _ @ + -`, not already used by another connection), the rename is refused while the sync daemon runs or when a destination file exists, and a failed file move puts everything back.
