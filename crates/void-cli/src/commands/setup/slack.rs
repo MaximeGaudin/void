@@ -5,7 +5,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, pick_connector_action, ConnectorAction};
+use super::auth::{authenticate_connection, begin_setup, finish_setup};
 use super::prompt::{confirm_default_yes, confirm_typed, prompt, prompt_default, separator};
 
 pub(crate) async fn setup_slack(
@@ -19,25 +19,9 @@ pub(crate) async fn setup_slack(
     eprintln!("and lets you search and reply from the CLI.");
 
     let slack_type = ConnectorType::from_static(void_slack::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == slack_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("Slack", &existing, cfg)?;
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, slack_type, "Slack", add_only)? else {
+        return Ok(());
+    };
 
     // ── Critical warning: User mode, not Bot mode ───────────────────────
     eprintln!();
@@ -235,6 +219,6 @@ pub(crate) async fn setup_slack(
         eprintln!("  Skipped. You can configure this later in config.toml.");
     }
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     Ok(())
 }

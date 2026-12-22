@@ -5,7 +5,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, pick_connector_action, ConnectorAction};
+use super::auth::{authenticate_connection, begin_setup, finish_setup};
 use super::prompt::{confirm, confirm_default_yes, prompt, prompt_default};
 
 pub(crate) async fn setup_gmail(
@@ -19,25 +19,9 @@ pub(crate) async fn setup_gmail(
     eprintln!("lets you search, read, reply, and archive from the CLI.");
 
     let gmail_type = ConnectorType::from_static(void_gmail::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == gmail_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("Gmail", &existing, cfg)?;
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, gmail_type, "Gmail", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
     eprintln!("Void includes built-in Google OAuth credentials.");
@@ -86,6 +70,6 @@ pub(crate) async fn setup_gmail(
         eprintln!("  You can authenticate later with: void setup");
     }
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     Ok(())
 }

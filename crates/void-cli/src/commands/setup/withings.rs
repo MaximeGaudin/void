@@ -9,7 +9,7 @@ use void_core::models::ConnectorType;
 use void_withings::auth::{token_cache_path, OAUTH_REDIRECT_URI};
 use void_withings::{parse_streams, Stream, ALL_STREAMS, DEFAULT_BACKFILL_DAYS};
 
-use super::auth::{pick_connector_action, ConnectorAction};
+use super::auth::{begin_setup, finish_setup};
 use super::prompt::{prompt, prompt_default};
 
 pub(crate) async fn setup_withings(
@@ -39,23 +39,9 @@ pub(crate) async fn setup_withings(
     eprintln!("Then copy the Client ID and Client Secret it gives you.");
 
     let withings_type = ConnectorType::from_static(void_withings::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == withings_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        match pick_connector_action("Withings", &existing, cfg)? {
-            ConnectorAction::Skip | ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, withings_type, "Withings", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
     let client_id = prompt("Withings client ID: ")?;
@@ -111,12 +97,13 @@ pub(crate) async fn setup_withings(
     settings_set_string_list(&mut settings, "streams", &stream_ids(&streams));
     settings_set_u32(&mut settings, "backfill_days", backfill_days);
 
-    cfg.connections.push(ConnectionConfig {
+    let connection = ConnectionConfig {
         id: connection_id,
         connector_type: withings_type,
         ignore_conversations: vec![],
         settings,
-    });
+    };
+    finish_setup(cfg, slot, connection);
     eprintln!("  ✓ Withings configured.");
     Ok(())
 }

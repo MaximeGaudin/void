@@ -1,7 +1,7 @@
 use void_core::config::{empty_settings, settings_set_string, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{pick_connector_action, ConnectorAction};
+use super::auth::{begin_setup, finish_setup};
 use super::prompt::prompt_default;
 
 pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -18,23 +18,9 @@ pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Re
     }
 
     let im_type = ConnectorType::from_static(void_imessage::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == im_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        match pick_connector_action("iMessage", &existing, cfg)? {
-            ConnectorAction::Skip | ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, im_type, "iMessage", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
     eprintln!("Reading the Messages database requires Full Disk Access.");
@@ -67,6 +53,6 @@ pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Re
         ignore_conversations: Vec::new(),
         settings,
     };
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     Ok(())
 }

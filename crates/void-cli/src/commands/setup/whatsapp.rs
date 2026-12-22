@@ -3,7 +3,7 @@ use std::path::Path;
 use void_core::config::{empty_settings, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, pick_connector_action, ConnectorAction};
+use super::auth::{authenticate_connection, begin_setup, finish_setup};
 use super::prompt::{confirm_default_yes, prompt_default};
 
 pub(crate) async fn setup_whatsapp(
@@ -17,25 +17,9 @@ pub(crate) async fn setup_whatsapp(
     eprintln!("No credentials or API keys needed.");
 
     let wa_type = ConnectorType::from_static(void_whatsapp::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == wa_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("WhatsApp", &existing, cfg)?;
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, wa_type, "WhatsApp", add_only)? else {
+        return Ok(());
+    };
 
     let connection_id = prompt_default("\nAccount name", "whatsapp")?;
 
@@ -65,6 +49,6 @@ pub(crate) async fn setup_whatsapp(
         eprintln!("  You can pair later with: void setup");
     }
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     Ok(())
 }

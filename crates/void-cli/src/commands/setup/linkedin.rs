@@ -3,7 +3,7 @@ use std::path::Path;
 use void_core::config::{empty_settings, settings_set_string, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, pick_connector_action, ConnectorAction};
+use super::auth::{authenticate_connection, begin_setup, finish_setup};
 use super::prompt::{prompt, prompt_default};
 
 pub(crate) async fn setup_linkedin(
@@ -20,25 +20,9 @@ pub(crate) async fn setup_linkedin(
     eprintln!();
 
     let li_type = ConnectorType::from_static(void_linkedin::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == li_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("LinkedIn", &existing, cfg)?;
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, li_type, "LinkedIn", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
     let api_key = prompt("Unipile API key: ")?;
@@ -78,6 +62,6 @@ pub(crate) async fn setup_linkedin(
         Err(e) => eprintln!("  ✗ Verification failed: {e}"),
     }
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     Ok(())
 }

@@ -3,7 +3,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{pick_connector_action, ConnectorAction};
+use super::auth::{begin_setup, finish_setup};
 use super::prompt::{confirm_default_yes, prompt, prompt_default};
 use void_circleback::DEFAULT_BACKFILL_DAYS;
 
@@ -19,25 +19,9 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
     );
 
     let cb_type = ConnectorType::from_static(void_circleback::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == cb_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("Circleback", &existing, cfg)?;
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, cb_type, "Circleback", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
     let api_key = prompt("Circleback API key: ")?;
@@ -79,7 +63,7 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
         settings,
     };
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     eprintln!("  ✓ Circleback configured.");
     Ok(())
 }

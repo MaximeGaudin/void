@@ -2,18 +2,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use void_core::config::{ConnectionConfig, VoidConfig};
+use void_core::models::ConnectorType;
 
 use super::prompt::{confirm_default_yes, select};
 use crate::commands::connector_factory;
 
-pub(crate) enum ConnectorAction {
+enum ConnectorAction {
     Skip,
     Keep,
     Replace(usize),
     Add,
 }
 
-pub(crate) fn pick_connector_action(
+fn pick_connector_action(
     name: &str,
     existing_indices: &[usize],
     cfg: &VoidConfig,
@@ -70,6 +71,48 @@ pub(crate) fn pick_connector_action(
             _ => ConnectorAction::Skip,
         }
     })
+}
+
+/// Where a connector setup puts the connection it builds.
+pub(crate) enum SetupSlot {
+    /// Append a new connection.
+    New,
+}
+
+/// Shared start of every connector setup: unless `add_only`, show the
+/// existing connections of `connector_type` and ask what to do. `None` means
+/// the user keeps or skips; the setup function then returns without changes.
+pub(crate) fn begin_setup(
+    cfg: &mut VoidConfig,
+    connector_type: ConnectorType,
+    label: &str,
+    add_only: bool,
+) -> anyhow::Result<Option<SetupSlot>> {
+    if add_only {
+        return Ok(Some(SetupSlot::New));
+    }
+    let existing: Vec<usize> = cfg
+        .connections
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.connector_type == connector_type)
+        .map(|(i, _)| i)
+        .collect();
+    Ok(match pick_connector_action(label, &existing, cfg)? {
+        ConnectorAction::Skip | ConnectorAction::Keep => None,
+        ConnectorAction::Replace(idx) => {
+            cfg.connections.remove(idx);
+            Some(SetupSlot::New)
+        }
+        ConnectorAction::Add => Some(SetupSlot::New),
+    })
+}
+
+/// Shared end of every connector setup: store the finished connection.
+pub(crate) fn finish_setup(cfg: &mut VoidConfig, slot: SetupSlot, connection: ConnectionConfig) {
+    match slot {
+        SetupSlot::New => cfg.connections.push(connection),
+    }
 }
 
 pub(crate) async fn authenticate_connection(
