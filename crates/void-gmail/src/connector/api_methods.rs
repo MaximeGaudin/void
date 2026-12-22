@@ -15,29 +15,13 @@ impl GmailConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(GmailApiClient::with_base_url("test-token", base_url));
         }
-        let token_path = self.token_path();
-        let mut cache = auth::TokenCache::load(&token_path)?;
-
-        let is_expired = cache
-            .expires_at
-            .map(|exp| chrono::Utc::now().timestamp() >= exp - 60)
-            .unwrap_or(true);
-
-        if is_expired {
-            debug!(config_id = %self.config_id, "refreshing access token");
-            if let Some(ref refresh_token) = cache.refresh_token {
-                let creds = auth::load_client_credentials(self.credentials_file.as_deref())?;
-                let http = crate::api::build_http_client();
-                cache = auth::refresh_access_token(&http, &creds, refresh_token).await?;
-                cache.save(&token_path)?;
-            } else {
-                anyhow::bail!("token expired and no refresh token available. Run `void setup`");
-            }
-        } else {
-            debug!(config_id = %self.config_id, "token fresh, reusing");
-        }
-
-        Ok(GmailApiClient::new(&cache.access_token)
+        let access_token = auth::fresh_access_token(
+            &self.store_path,
+            &self.config_id,
+            self.credentials_file.as_deref(),
+        )
+        .await?;
+        Ok(GmailApiClient::new(&access_token)
             .with_store_limiter(&self.store_path, &self.config_id))
     }
 

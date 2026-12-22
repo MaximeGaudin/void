@@ -4,6 +4,7 @@ use crate::api::types::{
 };
 use crate::error::CalendarError;
 use tracing::debug;
+use void_gmail::api::{RetryPolicy, SendRetrying, SendRetryingNonIdempotent};
 
 const DEFAULT_BASE_URL: &str = "https://www.googleapis.com";
 
@@ -12,6 +13,9 @@ pub struct CalendarApiClient {
     http: reqwest::Client,
     access_token: String,
     base_url: String,
+    /// The Gmail retry policy: 429, 5xx, quota 403 and timeouts are retried
+    /// with backoff (one 503 used to abort a whole calendar sync).
+    retry: RetryPolicy,
 }
 
 impl CalendarApiClient {
@@ -20,6 +24,7 @@ impl CalendarApiClient {
             http: void_gmail::api::build_http_client(),
             access_token: access_token.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
+            retry: RetryPolicy::default(),
         }
     }
 
@@ -29,6 +34,7 @@ impl CalendarApiClient {
             http: void_gmail::api::build_http_client(),
             access_token: access_token.to_string(),
             base_url: base_url.to_string(),
+            retry: RetryPolicy::fast(),
         }
     }
 
@@ -54,7 +60,28 @@ impl CalendarApiClient {
     /// and every response type is all-`Option`, so decoding without a status
     /// check turns `{"error":…}` into an empty, "successful" value.
     async fn send_ok(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, CalendarError> {
-        let resp = req.bearer_auth(&self.access_token).send().await?;
+        let resp = req
+            .bearer_auth(&self.access_token)
+            .send_retrying(&self.retry, None)
+            .await?;
+        Self::check(resp).await
+    }
+
+    /// [`Self::send_ok`] for `events.insert`, which Google cannot de-duplicate
+    /// (it sends invitations): retried only when the failure proves the
+    /// request was not processed (refused connection, 429, quota 403).
+    async fn send_ok_once(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, CalendarError> {
+        let resp = req
+            .bearer_auth(&self.access_token)
+            .send_retrying_non_idempotent(&self.retry, None)
+            .await?;
+        Self::check(resp).await
+    }
+
+    async fn check(resp: reqwest::Response) -> Result<reqwest::Response, CalendarError> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -207,7 +234,7 @@ impl CalendarApiClient {
         if let Some(su) = send_updates {
             req = req.query(&[("sendUpdates", su)]);
         }
-        let resp: GoogleCalendarEvent = self.send_json(req).await?;
+        let resp: GoogleCalendarEvent = self.send_ok_once(req).await?.json().await?;
         let event_id = resp.id.as_deref().unwrap_or("(none)");
         debug!(event_id, "calendar: insert_event ok");
         Ok(resp)

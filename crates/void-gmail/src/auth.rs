@@ -262,6 +262,38 @@ async fn exchange_code_for_tokens(
     })
 }
 
+/// A usable access token for `connection_id`: the cached one, or a refreshed
+/// one (written back to the cache) when it expires within a minute.
+///
+/// The one place Gmail and Calendar refresh Google tokens.
+pub async fn fresh_access_token(
+    store_path: &Path,
+    connection_id: &str,
+    credentials_file: Option<&str>,
+) -> Result<String, GmailError> {
+    let token_path = token_cache_path(store_path, connection_id);
+    let mut cache = TokenCache::load(&token_path)?;
+    let is_expired = cache
+        .expires_at
+        .map(|exp| chrono::Utc::now().timestamp() >= exp - 60)
+        .unwrap_or(true);
+    if !is_expired {
+        debug!(connection_id, "token fresh, reusing");
+        return Ok(cache.access_token);
+    }
+    debug!(connection_id, "refreshing access token");
+    let Some(refresh_token) = cache.refresh_token.clone() else {
+        return Err(GmailError::Auth(
+            "token expired and no refresh token available. Run `void setup`".into(),
+        ));
+    };
+    let creds = load_client_credentials(credentials_file)?;
+    let http = crate::api::build_http_client();
+    cache = refresh_access_token(&http, &creds, &refresh_token).await?;
+    cache.save(&token_path)?;
+    Ok(cache.access_token)
+}
+
 /// Refresh the access token using the refresh token.
 pub async fn refresh_access_token(
     http: &reqwest::Client,

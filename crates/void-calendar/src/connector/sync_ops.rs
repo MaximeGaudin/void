@@ -25,29 +25,13 @@ impl CalendarConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(CalendarApiClient::with_base_url("test-token", base_url));
         }
-        let token_path = void_gmail::auth::token_cache_path(&self.store_path, &self.connection_id);
-        let mut cache = void_gmail::auth::TokenCache::load(&token_path)?;
-
-        let is_expired = cache
-            .expires_at
-            .map(|exp| chrono::Utc::now().timestamp() >= exp - 60)
-            .unwrap_or(true);
-
-        if is_expired {
-            debug!(connection_id = %self.connection_id, "refreshing Calendar access token");
-            if let Some(ref refresh_token) = cache.refresh_token {
-                let creds =
-                    void_gmail::auth::load_client_credentials(self.credentials_file.as_deref())?;
-                let http = void_gmail::api::build_http_client();
-                cache =
-                    void_gmail::auth::refresh_access_token(&http, &creds, refresh_token).await?;
-                cache.save(&token_path)?;
-            } else {
-                anyhow::bail!("token expired and no refresh token. Run `void setup`");
-            }
-        }
-
-        Ok(CalendarApiClient::new(&cache.access_token))
+        let access_token = void_gmail::auth::fresh_access_token(
+            &self.store_path,
+            &self.connection_id,
+            self.credentials_file.as_deref(),
+        )
+        .await?;
+        Ok(CalendarApiClient::new(&access_token))
     }
 
     fn sync_token_key(cal_id: &str) -> String {

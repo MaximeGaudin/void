@@ -27,9 +27,7 @@ impl Connector for CalendarConnector {
         let creds = void_gmail::auth::load_client_credentials(self.credentials_file.as_deref())?;
         let token_path = void_gmail::auth::token_cache_path(&self.store_path, &self.connection_id);
 
-        let scopes = "https://www.googleapis.com/auth/calendar.readonly \
-                      https://www.googleapis.com/auth/calendar.events";
-        let cache = void_gmail::auth::authorize_interactive(&creds, Some(scopes)).await?;
+        let cache = void_gmail::auth::authorize_interactive(&creds, Some(super::SCOPES)).await?;
         cache.save(&token_path)?;
 
         let api = CalendarApiClient::new(&cache.access_token);

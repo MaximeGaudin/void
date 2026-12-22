@@ -1,7 +1,7 @@
 mod client;
 mod message;
 mod rate_limit;
-mod retry;
+pub mod retry;
 mod types;
 
 #[cfg(test)]
@@ -9,5 +9,6 @@ mod tests;
 
 pub use client::{build_http_client, GmailApiClient};
 pub use message::decode_attachment_data;
-pub use retry::RetryPolicy;
+pub use rate_limit::StoreRateLimiter;
+pub use retry::{Idempotency, RetryPolicy, SendRetrying, SendRetryingNonIdempotent};
 pub use types::*;

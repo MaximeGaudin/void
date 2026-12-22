@@ -1,4 +1,5 @@
-//! Retry policy for transient Gmail API failures.
+//! Retry policy for transient Google API failures (Gmail and Calendar share it:
+//! same front-end, same error envelope, same 403 `rateLimitExceeded`).
 //!
 //! Gmail enforces a per-user quota (`Total Query Cost`, units per minute). It is
 //! shared by every process authenticated as that user, so a burst from one client
@@ -49,7 +50,6 @@ impl Default for RetryPolicy {
 
 impl RetryPolicy {
     /// Near-zero delays, for tests that assert retry behaviour without sleeping.
-    #[cfg(test)]
     pub fn fast() -> Self {
         Self {
             max_attempts: 4,
@@ -252,7 +252,7 @@ pub async fn send_with_retry_as(
                     attempt,
                     max_attempts = policy.max_attempts,
                     wait_ms = wait.as_millis() as u64,
-                    "gmail: transient API failure, backing off"
+                    "google api: transient failure, backing off"
                 );
                 tokio::time::sleep(wait).await;
             }
@@ -274,7 +274,7 @@ pub async fn send_with_retry_as(
                     attempt,
                     max_attempts = policy.max_attempts,
                     wait_ms = wait.as_millis() as u64,
-                    "gmail: quota exceeded (403 rateLimitExceeded), backing off"
+                    "google api: quota exceeded (403 rateLimitExceeded), backing off"
                 );
                 tokio::time::sleep(wait).await;
             }
@@ -285,7 +285,7 @@ pub async fn send_with_retry_as(
                     attempt,
                     max_attempts = policy.max_attempts,
                     wait_ms = wait.as_millis() as u64,
-                    "gmail: transport error, backing off: {e}"
+                    "google api: transport error, backing off: {e}"
                 );
                 tokio::time::sleep(wait).await;
             }
