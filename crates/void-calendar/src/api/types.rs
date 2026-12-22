@@ -41,6 +41,20 @@ pub struct GoogleCalendarEvent {
     pub visibility: Option<String>,
     #[serde(default)]
     pub transparency: Option<String>,
+    /// RRULE/EXDATE lines: set only on the master event of a recurring series.
+    #[serde(default)]
+    pub recurrence: Option<Vec<String>>,
+    /// On an instance of a recurring series: the id of its master event.
+    #[serde(default)]
+    pub recurring_event_id: Option<String>,
+}
+
+impl GoogleCalendarEvent {
+    /// Whether this is the master of a recurring series rather than one
+    /// occurrence. The store only holds occurrences.
+    pub fn is_recurring_master(&self) -> bool {
+        self.recurrence.as_ref().is_some_and(|r| !r.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize)]

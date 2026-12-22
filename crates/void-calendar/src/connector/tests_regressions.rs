@@ -236,3 +236,80 @@ async fn window_is_rolled_forward_when_it_runs_out() {
     assert_eq!(before, 1);
     assert_eq!(after, 1);
 }
+
+fn store_instance(db: &Database, id: &str, title: &str, day: &str) {
+    let ev: crate::api::GoogleCalendarEvent =
+        serde_json::from_value(timed_event(id, title, day)).unwrap();
+    db.upsert_event(&super::mapping::map_event(&ev, "cal", "primary").unwrap())
+        .unwrap();
+}
+
+fn stored_ids(db: &Database) -> Vec<String> {
+    let mut ids: Vec<String> = all_events(db).into_iter().map(|e| e.external_id).collect();
+    ids.sort();
+    ids
+}
+
+// CAL-03: a series edit arriving as a master replaces its stored occurrences,
+// and a cancelled master removes them.
+#[tokio::test]
+async fn recurring_master_replaces_and_deletes_its_occurrences() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let db = Database::open_in_memory().unwrap();
+    store_instance(&db, "abc_20261221T090000Z", "Weekly sync", "2026-12-21");
+    store_instance(&db, "abc_20261228T090000Z", "Weekly sync", "2026-12-28");
+    store_instance(&db, "other", "Unrelated", "2026-12-22");
+    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap();
+    let far = (chrono::Utc::now() + chrono::Duration::days(85)).timestamp();
+    db.set_sync_state("cal", "window_end:primary", &far.to_string())
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("syncToken", "tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [{
+                "id": "abc", "summary": "Weekly sync (moved)",
+                "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO"],
+                "start": {"dateTime": "2024-01-08T10:00:00Z"},
+                "end": {"dateTime": "2024-01-08T10:30:00Z"}
+            }],
+            "nextSyncToken": "tok2"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{EVENTS}/abc/instances")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [
+                timed_event("abc_20261221T100000Z", "Weekly sync (moved)", "2026-12-21"),
+                timed_event("abc_20261228T100000Z", "Weekly sync (moved)", "2026-12-28")
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("syncToken", "tok2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [{"id": "abc", "status": "cancelled"}],
+            "nextSyncToken": "tok3"
+        })))
+        .mount(&server)
+        .await;
+
+    let c = conn(&server, &["primary"]);
+    c.incremental_sync(&db).await.unwrap();
+    assert_eq!(
+        stored_ids(&db),
+        ["abc_20261221T100000Z", "abc_20261228T100000Z", "other"]
+    );
+    assert!(all_events(&db)
+        .iter()
+        .filter(|e| e.external_id.starts_with("abc_"))
+        .all(|e| e.title == "Weekly sync (moved)"));
+
+    c.incremental_sync(&db).await.unwrap();
+    assert_eq!(stored_ids(&db), ["other"]);
+}

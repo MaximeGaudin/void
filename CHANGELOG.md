@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Calendar** — `void calendar create` (and `update` / `respond`) report an error when Google rejects the request, instead of printing and storing a fake event (`<connection>-new`, start 0). Event creation and the calendar list skipped the HTTP status check; the health check also reported OK on a 401. Errors now carry Google's reason.
 - **Calendar** — sync recovers when Google invalidates a sync token (HTTP 410, typically after a few weeks offline). The re-sync was skipped because a token still existed, so every poll hit the same 410 and the local calendar silently stopped updating. The calendar is now rebuilt from a fresh listing and a new token. A server error whose URL happened to contain `410` is no longer swallowed.
 - **Calendar** — the synced window (30 days back, 90 days ahead) now rolls forward. It was fetched once per store, so about three months after setup unchanged recurring meetings (and events planned far ahead) disappeared from `void calendar`. The window is extended when less than 60 days are left; existing stores catch up on the next poll.
+- **Calendar** — editing, moving or deleting a whole recurring series is now reflected locally. When the change feed delivers the series itself rather than its occurrences, the stored occurrences are replaced by a fresh listing of the series (or removed when it is deleted) instead of the series being stored as one event at its first date and old occurrences lingering as phantom meetings.
 
 ## [0.16.0] - 2026-11-15
 

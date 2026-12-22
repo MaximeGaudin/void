@@ -279,6 +279,117 @@ impl CalendarConnector {
         }
     }
 
+    /// Apply one item of the sync-token feed to the store.
+    ///
+    /// The store holds occurrences (instances), as listed with
+    /// `singleEvents=true`. The feed may instead carry the master of a
+    /// recurring series (`recurrence` set, id `abc` while its occurrences are
+    /// `abc_20261221T090000Z`): a master is never stored as one event; its
+    /// stored occurrences are replaced by a fresh `events.instances` listing,
+    /// or dropped when the series is cancelled.
+    async fn apply_change(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+        event: &crate::api::GoogleCalendarEvent,
+    ) -> anyhow::Result<()> {
+        let Some(event_id) = event.id.as_deref().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        if event.status.as_deref() == Some("cancelled") {
+            let mut deleted = db.delete_event(&self.connection_id, event_id)? as usize;
+            // A cancelled master takes all its occurrences with it.
+            deleted += self.delete_instances(db, cal_id, event_id)?;
+            if deleted > 0 {
+                eprintln!("[calendar:{}] deleted: {}", self.connection_id, event_id);
+            }
+            return Ok(());
+        }
+        if event.is_recurring_master() {
+            // A row stored under the master id by older versions is stale.
+            db.delete_event(&self.connection_id, event_id)?;
+            self.delete_instances(db, cal_id, event_id)?;
+            let stored = self.store_instances(api, db, cal_id, event_id).await?;
+            eprintln!(
+                "[calendar:{}] series updated: {} ({stored} occurrence(s))",
+                self.connection_id,
+                event.summary.as_deref().unwrap_or(event_id)
+            );
+            return Ok(());
+        }
+        if let Some(cal_event) = map_event(event, &self.connection_id, cal_id) {
+            eprintln!("[calendar:{}] new: {}", self.connection_id, cal_event.title);
+            db.upsert_event(&cal_event)?;
+        }
+        Ok(())
+    }
+
+    /// Delete the stored occurrences (`<master>_<start>`) of `master_id`.
+    fn delete_instances(
+        &self,
+        db: &Database,
+        cal_id: &str,
+        master_id: &str,
+    ) -> anyhow::Result<usize> {
+        let prefix = format!("{master_id}_");
+        let mut deleted = 0;
+        for event in db.list_events(
+            None,
+            None,
+            Some(&self.connection_id),
+            Some(crate::CONNECTOR_ID),
+            i64::MAX,
+        )? {
+            if event.connection_id == self.connection_id
+                && event.calendar_name.as_deref() == Some(cal_id)
+                && event.external_id.starts_with(&prefix)
+                && db.delete_event(&self.connection_id, &event.external_id)?
+            {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Store the occurrences of `master_id` inside the materialised window.
+    async fn store_instances(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+        master_id: &str,
+    ) -> anyhow::Result<u64> {
+        let now = chrono::Utc::now();
+        let from = (now - chrono::Duration::days(BACKFILL_PAST_DAYS)).to_rfc3339();
+        let to = self
+            .window_end(db, cal_id)?
+            .and_then(|end| chrono::DateTime::from_timestamp(end, 0))
+            .unwrap_or(now + chrono::Duration::days(BACKFILL_FUTURE_DAYS))
+            .to_rfc3339();
+        let mut stored = 0;
+        let mut page_token: Option<String> = None;
+        loop {
+            let resp = api
+                .list_instances(cal_id, master_id, &from, &to, page_token.as_deref())
+                .await?;
+            for instance in resp.items.iter().flatten() {
+                if instance.status.as_deref() == Some("cancelled") {
+                    continue;
+                }
+                if let Some(cal_event) = map_event(instance, &self.connection_id, cal_id) {
+                    db.upsert_event(&cal_event)?;
+                    stored += 1;
+                }
+            }
+            page_token = resp.next_page_token;
+            if page_token.is_none() {
+                break;
+            }
+        }
+        Ok(stored)
+    }
+
     pub(crate) async fn incremental_sync(&self, db: &Database) -> anyhow::Result<()> {
         let api = self.get_client().await?;
 
@@ -296,26 +407,8 @@ impl CalendarConnector {
                 .await
             {
                 Ok(resp) => {
-                    if let Some(events) = &resp.items {
-                        for event in events {
-                            let event_id = event.id.as_deref().unwrap_or("");
-                            if event.status.as_deref() == Some("cancelled") {
-                                if db.delete_event(&self.connection_id, event_id)? {
-                                    eprintln!(
-                                        "[calendar:{}] deleted: {}",
-                                        self.connection_id, event_id
-                                    );
-                                }
-                                continue;
-                            }
-                            if let Some(cal_event) = map_event(event, &self.connection_id, cal_id) {
-                                eprintln!(
-                                    "[calendar:{}] new: {}",
-                                    self.connection_id, cal_event.title
-                                );
-                                db.upsert_event(&cal_event)?;
-                            }
-                        }
+                    for event in resp.items.iter().flatten() {
+                        self.apply_change(&api, db, cal_id, event).await?;
                     }
                     if let Some(token) = &resp.next_sync_token {
                         db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), token)?;

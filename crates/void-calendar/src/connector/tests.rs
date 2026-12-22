@@ -129,6 +129,8 @@ fn map_event_basic() {
         html_link: None,
         visibility: None,
         transparency: None,
+        recurrence: None,
+        recurring_event_id: None,
     };
 
     let result = map_event(&event, "my-cal", "primary").unwrap();
@@ -158,6 +160,8 @@ fn map_event_all_day() {
         html_link: None,
         visibility: None,
         transparency: None,
+        recurrence: None,
+        recurring_event_id: None,
     };
 
     let result = map_event(&event, "my-cal", "primary").unwrap();
@@ -194,6 +198,8 @@ fn map_event_with_meet() {
         html_link: None,
         visibility: None,
         transparency: None,
+        recurrence: None,
+        recurring_event_id: None,
     };
 
     let result = map_event(&event, "my-cal", "primary").unwrap();

@@ -165,6 +165,29 @@ impl CalendarApiClient {
         Ok(resp)
     }
 
+    /// One page of `events.instances`: the occurrences of the recurring
+    /// series `event_id` between `time_min` and `time_max`.
+    pub async fn list_instances(
+        &self,
+        calendar_id: &str,
+        event_id: &str,
+        time_min: &str,
+        time_max: &str,
+        page_token: Option<&str>,
+    ) -> Result<EventListResponse, CalendarError> {
+        debug!(calendar_id, event_id, "calendar: list_instances");
+        let mut params: Vec<(&str, String)> = vec![
+            ("maxResults", "2500".into()),
+            ("timeMin", time_min.into()),
+            ("timeMax", time_max.into()),
+        ];
+        if let Some(pt) = page_token {
+            params.push(("pageToken", pt.into()));
+        }
+        let url = format!("{}/instances", self.event_url(calendar_id, event_id));
+        self.send_json(self.http.get(url).query(&params)).await
+    }
+
     pub async fn insert_event(
         &self,
         calendar_id: &str,
