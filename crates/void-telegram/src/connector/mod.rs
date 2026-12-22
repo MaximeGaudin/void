@@ -11,10 +11,12 @@ mod update_loop;
 mod tests;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::session::JsonFileSession;
 use grammers_client::client::Client;
-use grammers_mtsender::SenderPool;
+use grammers_mtsender::{SenderPool, SenderPoolFatHandle};
+use grammers_session::updates::UpdatesLike;
 use tracing::info;
 
 use crate::error::TelegramError;
@@ -44,12 +46,20 @@ impl TelegramConnector {
         }
     }
 
-    fn connect(&self) -> anyhow::Result<(Client, SenderPool)> {
+    /// Open a client on this connection's session and start its connection
+    /// runner. Dropping the returned guard disconnects and stops the runner,
+    /// on every return path (errors included).
+    pub(crate) fn open(&self) -> anyhow::Result<Connected> {
         let session = Arc::new(JsonFileSession::load_or_create(&self.session_path)?);
         let pool = SenderPool::new(Arc::clone(&session), self.api_id);
         let client = Client::new(pool.handle.clone());
-
-        Ok((client, pool))
+        let runner = tokio::spawn(pool.runner.run());
+        Ok(Connected {
+            client,
+            handle: pool.handle,
+            updates: Some(pool.updates),
+            runner,
+        })
     }
 
     pub async fn download_media(
@@ -57,47 +67,82 @@ impl TelegramConnector {
         message_id: i32,
         chat_id: i64,
     ) -> Result<Vec<u8>, TelegramError> {
-        let (client, pool) = self
-            .connect()
+        let conn = self
+            .open()
             .map_err(|e| TelegramError::Connection(e.to_string()))?;
+        let client = &conn.client;
 
-        let runner = tokio::spawn(pool.runner.run());
+        let work = async {
+            let peer = send::resolve_numeric_peer(client, chat_id)
+                .await
+                .map_err(|e| TelegramError::Connection(e.to_string()))?;
 
-        let peer = send::resolve_numeric_peer(&client, chat_id)
-            .await
-            .map_err(|e| TelegramError::Connection(e.to_string()))?;
+            let peer_ref = send::peer_ref(&peer)
+                .await
+                .map_err(|e| TelegramError::Media(e.to_string()))?;
 
-        let peer_ref = send::peer_ref(&peer)
-            .await
-            .map_err(|e| TelegramError::Media(e.to_string()))?;
+            let messages = client
+                .get_messages_by_id(peer_ref, &[message_id])
+                .await
+                .map_err(|e| TelegramError::Media(e.to_string()))?;
 
-        let messages = client
-            .get_messages_by_id(peer_ref, &[message_id])
-            .await
-            .map_err(|e| TelegramError::Media(e.to_string()))?;
+            let msg =
+                messages.into_iter().flatten().next().ok_or_else(|| {
+                    TelegramError::Media(format!("message not found: {message_id}"))
+                })?;
 
-        let msg = messages
-            .into_iter()
-            .flatten()
-            .next()
-            .ok_or_else(|| TelegramError::Media(format!("message not found: {message_id}")))?;
+            let downloadable = msg
+                .media()
+                .ok_or_else(|| TelegramError::Media("message has no media".into()))?;
 
-        let downloadable = msg
-            .media()
-            .ok_or_else(|| TelegramError::Media("message has no media".into()))?;
+            info!(
+                connection_id = %self.config_id,
+                message_id,
+                chat_id,
+                "downloading Telegram media"
+            );
 
-        info!(
-            connection_id = %self.config_id,
-            message_id,
-            chat_id,
-            "downloading Telegram media"
-        );
-
-        let bytes = media::download_media_to_bytes(&client, &downloadable).await?;
-
-        client.disconnect();
-        runner.abort();
-
-        Ok(bytes)
+            media::download_media_to_bytes(client, &downloadable).await
+        };
+        match tokio::time::timeout(TRANSFER_TIMEOUT, work).await {
+            Ok(result) => result,
+            Err(_) => Err(TelegramError::Connection(format!(
+                "Telegram did not finish the download within {}s",
+                TRANSFER_TIMEOUT.as_secs()
+            ))),
+        }
     }
+}
+
+/// A connected client. Dropping it disconnects and stops the connection
+/// runner, so an early `?` can never leak the runner task and its socket.
+pub(crate) struct Connected {
+    pub client: Client,
+    pub handle: SenderPoolFatHandle,
+    pub updates: Option<tokio::sync::mpsc::Receiver<UpdatesLike>>,
+    pub runner: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.client.disconnect();
+        self.runner.abort();
+    }
+}
+
+/// Limit for one request/response operation (send, reply, mark read…).
+pub(crate) const OP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Limit for operations that move a file.
+pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Run `fut` with a time limit, so a black-holed network cannot hang a
+/// command until the OS TCP timeout.
+pub(crate) async fn within<T>(
+    limit: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(limit, fut).await.map_err(|_| {
+        anyhow::anyhow!("Telegram did not answer {what} within {}s", limit.as_secs())
+    })?
 }

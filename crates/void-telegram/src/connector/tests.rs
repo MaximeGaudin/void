@@ -28,3 +28,39 @@ async fn health_check_missing_session_file_reports_not_found() {
         ConnectorType::from_static(CONNECTOR_ID)
     );
 }
+
+/// An operation that fails after connecting, like a send to an unknown
+/// recipient.
+async fn failing_op(
+    connector: &TelegramConnector,
+    probe: &mut Option<tokio::task::AbortHandle>,
+) -> anyhow::Result<()> {
+    let conn = connector.open()?;
+    *probe = Some(conn.runner.abort_handle());
+    anyhow::bail!("could not resolve peer: @nobody")
+}
+
+/// TG-09: an early error return still stops the runner task instead of
+/// leaking it with its connection.
+#[tokio::test]
+async fn failed_operation_stops_the_runner() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("tg.json");
+    let connector = TelegramConnector::new("c", &session.to_string_lossy(), None, None);
+    let mut probe = None;
+    assert!(failing_op(&connector, &mut probe).await.is_err());
+    tokio::task::yield_now().await;
+    assert!(probe.unwrap().is_finished(), "runner must be stopped");
+}
+
+/// TG-09: an operation that never answers fails with a timeout.
+#[tokio::test]
+async fn operations_time_out() {
+    let result: anyhow::Result<()> = super::within(
+        std::time::Duration::from_millis(50),
+        "the test",
+        std::future::pending(),
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("within"));
+}

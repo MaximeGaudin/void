@@ -19,7 +19,7 @@ use crate::CONNECTOR_ID;
 use super::media;
 use super::send;
 use super::sync;
-use super::TelegramConnector;
+use super::{within, TelegramConnector, OP_TIMEOUT, TRANSFER_TIMEOUT};
 
 #[async_trait]
 impl Connector for TelegramConnector {
@@ -32,33 +32,31 @@ impl Connector for TelegramConnector {
     }
 
     async fn authenticate(&mut self) -> anyhow::Result<()> {
-        let (client, pool) = self.connect()?;
-        let handle = pool.handle.clone();
-        let runner = tokio::spawn(pool.runner.run());
+        let conn = self.open()?;
 
-        if client.is_authorized().await? {
+        if within(OP_TIMEOUT, "the authorization check", async {
+            Ok(conn.client.is_authorized().await?)
+        })
+        .await?
+        {
             info!(connection_id = %self.config_id, "already authenticated");
-            client.disconnect();
-            runner.abort();
             return Ok(());
         }
 
         eprintln!("Scan this QR code with Telegram on your phone:");
         eprintln!("  Open Telegram > Settings > Devices > Link Desktop Device\n");
 
-        let result = qr_login_loop(&client, &handle, &self.api_hash, self.api_id).await;
-
-        client.disconnect();
-        runner.abort();
-
-        result
+        qr_login_loop(&conn.client, &conn.handle, &self.api_hash, self.api_id).await
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
-        let (client, pool) = self.connect()?;
-        let mut runner = tokio::spawn(pool.runner.run());
+        let mut conn = self.open()?;
 
-        if !client.is_authorized().await? {
+        let authorized = within(OP_TIMEOUT, "the authorization check", async {
+            Ok(conn.client.is_authorized().await?)
+        })
+        .await?;
+        if !authorized {
             anyhow::bail!(
                 "Telegram connection '{}' is not authenticated. Run `void setup` first.",
                 self.config_id
@@ -71,24 +69,25 @@ impl Connector for TelegramConnector {
             warn!(connection_id = %self.config_id, error = %e, "telegram message id migration failed");
         }
 
+        let updates = conn
+            .updates
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("telegram update channel already taken"))?;
+        let client = conn.client.clone();
+
         // If the connection runner stops (it re-raises panics of its
         // connection tasks), no update will ever arrive again: end the sync
         // with an error so the engine restarts it.
-        let result = tokio::select! {
-            result = sync::run_sync(&client, pool.updates, &db, &self.config_id, &cancel) => result,
-            ended = &mut runner => Err(anyhow::anyhow!(
+        tokio::select! {
+            result = sync::run_sync(&client, updates, &db, &self.config_id, &cancel) => result,
+            ended = &mut conn.runner => Err(anyhow::anyhow!(
                 "telegram connection runner stopped: {}",
                 match ended {
                     Ok(()) => "exited".to_string(),
                     Err(e) => e.to_string(),
                 }
             )),
-        };
-
-        client.disconnect();
-        runner.abort();
-
-        result
+        }
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
@@ -105,77 +104,66 @@ impl Connector for TelegramConnector {
             });
         }
 
-        match self.connect() {
-            Ok((client, pool)) => {
-                let runner = tokio::spawn(pool.runner.run());
-                let authorized = client.is_authorized().await.unwrap_or(false);
-                client.disconnect();
-                runner.abort();
+        let status = |ok: bool, message: String| HealthStatus {
+            connection_id: self.config_id.clone(),
+            connector_type: ConnectorType::from_static(CONNECTOR_ID),
+            ok,
+            message,
+            last_sync: None,
+            message_count: None,
+        };
 
-                if authorized {
-                    Ok(HealthStatus {
-                        connection_id: self.config_id.clone(),
-                        connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                        ok: true,
-                        message: "Connected and authenticated".to_string(),
-                        last_sync: None,
-                        message_count: None,
-                    })
-                } else {
-                    Ok(HealthStatus {
-                        connection_id: self.config_id.clone(),
-                        connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                        ok: false,
-                        message: "Session exists but not authorized. Run `void setup`.".to_string(),
-                        last_sync: None,
-                        message_count: None,
-                    })
-                }
-            }
-            Err(e) => Ok(HealthStatus {
-                connection_id: self.config_id.clone(),
-                connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                ok: false,
-                message: format!("Connection failed: {e}"),
-                last_sync: None,
-                message_count: None,
-            }),
-        }
+        let conn = match self.open() {
+            Ok(c) => c,
+            Err(e) => return Ok(status(false, format!("Connection failed: {e}"))),
+        };
+        let authorized = within(HEALTH_TIMEOUT, "the authorization check", async {
+            Ok(conn.client.is_authorized().await?)
+        })
+        .await;
+        Ok(match authorized {
+            Ok(true) => status(true, "Connected and authenticated".to_string()),
+            Ok(false) => status(
+                false,
+                "Session exists but not authorized. Run `void setup`.".to_string(),
+            ),
+            Err(e) => status(false, format!("Connection failed: {e}")),
+        })
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
-        let (client, pool) = self.connect()?;
-        let runner = tokio::spawn(pool.runner.run());
+        let conn = self.open()?;
+        let client = &conn.client;
+        let limit = op_timeout(&content);
 
-        let peer = send::resolve_peer(&client, to).await?;
-        let peer_ref = send::peer_ref(&peer).await?;
+        let msg_id = within(limit, "the send", async {
+            let peer = send::resolve_peer(client, to).await?;
+            let peer_ref = send::peer_ref(&peer).await?;
 
-        let msg = match &content {
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
-                media::upload_and_build_media_message(
-                    &client,
+            let msg = match &content {
+                MessageContent::File {
                     path,
-                    caption.as_deref(),
-                    mime_type.as_deref(),
-                )
-                .await?
-            }
-            _ => send::build_input_message(&content),
-        };
+                    caption,
+                    mime_type,
+                    ..
+                } => {
+                    media::upload_and_build_media_message(
+                        client,
+                        path,
+                        caption.as_deref(),
+                        mime_type.as_deref(),
+                    )
+                    .await?
+                }
+                _ => send::build_input_message(&content),
+            };
 
-        let sent: TgMessage = client.send_message(peer_ref, msg).await?;
-        let msg_id = sent.id().to_string();
+            let sent: TgMessage = client.send_message(peer_ref, msg).await?;
+            Ok(sent.id().to_string())
+        })
+        .await?;
 
         debug!(msg_id, to, "telegram message sent");
-
-        client.disconnect();
-        runner.abort();
-
         Ok(msg_id)
     }
 
@@ -195,39 +183,39 @@ impl Connector for TelegramConnector {
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conv_ext_id}"))?;
 
-        let (client, pool) = self.connect()?;
-        let runner = tokio::spawn(pool.runner.run());
+        let conn = self.open()?;
+        let client = &conn.client;
+        let limit = op_timeout(&content);
 
-        let peer = send::resolve_numeric_peer(&client, raw_chat_id).await?;
-        let peer_ref = send::peer_ref(&peer).await?;
+        let sent_id = within(limit, "the reply", async {
+            let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
+            let peer_ref = send::peer_ref(&peer).await?;
 
-        let mut msg = match &content {
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
-                media::upload_and_build_media_message(
-                    &client,
+            let mut msg = match &content {
+                MessageContent::File {
                     path,
-                    caption.as_deref(),
-                    mime_type.as_deref(),
-                )
-                .await?
-            }
-            _ => send::build_input_message(&content),
-        };
-        msg = msg.reply_to(Some(raw_msg_id));
+                    caption,
+                    mime_type,
+                    ..
+                } => {
+                    media::upload_and_build_media_message(
+                        client,
+                        path,
+                        caption.as_deref(),
+                        mime_type.as_deref(),
+                    )
+                    .await?
+                }
+                _ => send::build_input_message(&content),
+            };
+            msg = msg.reply_to(Some(raw_msg_id));
 
-        let sent: TgMessage = client.send_message(peer_ref, msg).await?;
-        let sent_id = sent.id().to_string();
+            let sent: TgMessage = client.send_message(peer_ref, msg).await?;
+            Ok(sent.id().to_string())
+        })
+        .await?;
 
         debug!(sent_id, reply_to = raw_msg_id, "telegram reply sent");
-
-        client.disconnect();
-        runner.abort();
-
         Ok(sent_id)
     }
 
@@ -243,18 +231,16 @@ impl Connector for TelegramConnector {
                     anyhow::anyhow!("invalid conversation ID: {conversation_external_id}")
                 })?;
 
-        let (client, pool) = self.connect()?;
-        let runner = tokio::spawn(pool.runner.run());
-
-        let peer = send::resolve_numeric_peer(&client, raw_chat_id).await?;
-        if let Ok(peer_ref) = send::peer_ref(&peer).await {
-            client.mark_as_read(peer_ref).await?;
-        }
-
-        client.disconnect();
-        runner.abort();
-
-        Ok(())
+        let conn = self.open()?;
+        let client = &conn.client;
+        within(OP_TIMEOUT, "mark as read", async {
+            let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
+            if let Ok(peer_ref) = send::peer_ref(&peer).await {
+                client.mark_as_read(peer_ref).await?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn forward(
@@ -275,30 +261,38 @@ impl Connector for TelegramConnector {
                     anyhow::anyhow!("invalid conversation ID: {conversation_external_id}")
                 })?;
 
-        let (client, pool) = self.connect()?;
-        let runner = tokio::spawn(pool.runner.run());
+        let conn = self.open()?;
+        let client = &conn.client;
+        within(OP_TIMEOUT, "the forward", async {
+            let source = send::resolve_numeric_peer(client, raw_chat_id).await?;
+            let source_ref = send::peer_ref(&source).await?;
 
-        let source = send::resolve_numeric_peer(&client, raw_chat_id).await?;
-        let source_ref = send::peer_ref(&source).await?;
+            let dest = send::resolve_peer(client, to).await?;
+            let dest_ref = send::peer_ref(&dest).await?;
 
-        let dest = send::resolve_peer(&client, to).await?;
-        let dest_ref = send::peer_ref(&dest).await?;
+            let forwarded: Vec<Option<TgMessage>> = client
+                .forward_messages(dest_ref, &[raw_msg_id], source_ref)
+                .await?;
 
-        let forwarded: Vec<Option<TgMessage>> = client
-            .forward_messages(dest_ref, &[raw_msg_id], source_ref)
-            .await?;
+            Ok(forwarded
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|m| m.id().to_string())
+                .unwrap_or_else(|| "forwarded".to_string()))
+        })
+        .await
+    }
+}
 
-        let fwd_id = forwarded
-            .into_iter()
-            .flatten()
-            .next()
-            .map(|m| m.id().to_string())
-            .unwrap_or_else(|| "forwarded".to_string());
+/// Health checks must answer quickly, even with the network down.
+const HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-        client.disconnect();
-        runner.abort();
-
-        Ok(fwd_id)
+/// Sending a file uploads it first: give it the transfer limit.
+fn op_timeout(content: &MessageContent) -> std::time::Duration {
+    match content {
+        MessageContent::File { .. } => TRANSFER_TIMEOUT,
+        _ => OP_TIMEOUT,
     }
 }
 
