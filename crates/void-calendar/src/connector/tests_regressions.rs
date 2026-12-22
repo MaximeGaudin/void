@@ -537,3 +537,55 @@ async fn rsvp_round_trips_other_guests_fields() {
     assert_eq!(atts[2]["responseStatus"], "declined");
     assert_eq!(atts[2]["comment"], "sorry");
 }
+
+// CAL-11: mutations target the calendar the event was synced from, and a
+// delete drops the local row.
+#[tokio::test]
+async fn update_and_delete_target_the_events_own_calendar() {
+    use super::types::UpdateEventParams;
+    let server = MockServer::start().await;
+    let team_event = "/calendar/v3/calendars/team/events/t1";
+    Mock::given(method("PATCH"))
+        .and(path(team_event))
+        .respond_with(ResponseTemplate::new(200).set_body_json(timed_event("t1", "Offsite v2", "2026-12-23")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(team_event))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("void.db")).unwrap();
+    let ev: crate::api::GoogleCalendarEvent =
+        serde_json::from_value(timed_event("t1", "Offsite", "2026-12-23")).unwrap();
+    db.upsert_event(&super::mapping::map_event(&ev, "cal", "team").unwrap())
+        .unwrap();
+
+    let c = CalendarConnector::new(
+        "cal",
+        None,
+        vec!["primary".into(), "team".into()],
+        dir.path(),
+        60,
+    )
+    .with_api_base_url(&server.uri());
+    let params = UpdateEventParams {
+        event_id: "cal-t1",
+        title: Some("Offsite v2"),
+        description: None,
+        start: None,
+        end: None,
+        send_updates: None,
+        visibility: None,
+        transparency: None,
+    };
+    let updated = c.update_event(&params, &db).await.unwrap();
+    assert_eq!(updated.calendar_name.as_deref(), Some("team"));
+
+    c.delete_event("cal-t1", None).await.unwrap();
+    assert!(all_events(&db).is_empty(), "deleted event must leave the store");
+}

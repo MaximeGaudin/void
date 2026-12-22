@@ -20,11 +20,7 @@ impl CalendarConnector {
     ) -> anyhow::Result<CalendarEvent> {
         let api = self.get_client().await?;
 
-        let cal_id = self
-            .calendar_ids
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("primary");
+        let cal_id = self.default_calendar();
         info!(connection_id = %self.connection_id, title = %params.title, calendar_id = %cal_id, "creating Calendar event");
 
         let attendee_list = build_attendee_list(&self.connection_id, params.attendees);
@@ -54,12 +50,9 @@ impl CalendarConnector {
         db: &Database,
     ) -> anyhow::Result<CalendarEvent> {
         let api = self.get_client().await?;
-        let cal_id = self
-            .calendar_ids
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("primary");
         let event_id = external_event_id(&self.connection_id, params.event_id);
+        let cal_id = self.calendar_of(db, event_id);
+        let cal_id = cal_id.as_str();
         info!(connection_id = %self.connection_id, event_id, "updating Calendar event");
 
         let update = update_request(params);
@@ -78,16 +71,56 @@ impl CalendarConnector {
         send_updates: Option<&str>,
     ) -> anyhow::Result<()> {
         let api = self.get_client().await?;
-        let cal_id = self
-            .calendar_ids
+        let event_id = external_event_id(&self.connection_id, event_id);
+        let store = self.open_store();
+        let cal_id = match &store {
+            Some(db) => self.calendar_of(db, event_id),
+            None => self.default_calendar().to_string(),
+        };
+        info!(connection_id = %self.connection_id, event_id, calendar_id = %cal_id, "deleting Calendar event");
+        api.delete_event(&cal_id, event_id, send_updates).await?;
+        // Drop the local row now instead of waiting for the next poll.
+        if let Some(db) = store {
+            db.delete_event(&self.connection_id, event_id)?;
+        }
+        Ok(())
+    }
+
+    /// The first configured calendar: where new events go.
+    fn default_calendar(&self) -> &str {
+        self.calendar_ids
             .first()
             .map(|s| s.as_str())
-            .unwrap_or("primary");
-        let event_id = external_event_id(&self.connection_id, event_id);
-        info!(connection_id = %self.connection_id, event_id, "deleting Calendar event");
-        api.delete_event(cal_id, event_id, send_updates)
-            .await
-            .map_err(Into::into)
+            .unwrap_or("primary")
+    }
+
+    /// The calendar a stored event was synced from (its `calendar_name`),
+    /// else the default calendar. Updating or deleting an event of a second
+    /// calendar through the first one answers 404.
+    pub(crate) fn calendar_of(&self, db: &Database, event_id: &str) -> String {
+        db.list_events(
+            None,
+            None,
+            Some(&self.connection_id),
+            Some(crate::CONNECTOR_ID),
+            i64::MAX,
+        )
+        .ok()
+        .and_then(|events| {
+            events.into_iter().find(|e| {
+                e.connection_id == self.connection_id && e.external_id == event_id
+            })
+        })
+        .and_then(|e| e.calendar_name)
+        .filter(|c| self.calendar_ids.iter().any(|id| id == c))
+        .unwrap_or_else(|| self.default_calendar().to_string())
+    }
+
+    fn open_store(&self) -> Option<Database> {
+        let path = self.store_path.join("void.db");
+        path.exists()
+            .then(|| Database::open(&path).ok())
+            .flatten()
     }
 
     /// RSVP to an event as the calendar owner.
@@ -104,12 +137,9 @@ impl CalendarConnector {
         db: &Database,
     ) -> anyhow::Result<CalendarEvent> {
         let api = self.get_client().await?;
-        let cal_id = self
-            .calendar_ids
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("primary");
         let event_id = external_event_id(&self.connection_id, event_id);
+        let cal_id = self.calendar_of(db, event_id);
+        let cal_id = cal_id.as_str();
         info!(connection_id = %self.connection_id, event_id, status, "responding to Calendar event");
 
         let (_event, resp) =
