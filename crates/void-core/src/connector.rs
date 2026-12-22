@@ -35,8 +35,11 @@ pub trait Connector: Send + Sync {
     fn connector_type(&self) -> ConnectorType;
     fn connection_id(&self) -> &str;
 
-    /// Run the interactive authentication flow.
-    async fn authenticate(&mut self) -> anyhow::Result<()>;
+    /// Run the interactive authentication flow. Default: nothing to do
+    /// (public feeds, or credentials taken from the config as they are).
+    async fn authenticate(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Start continuous sync. Runs until the cancellation token is triggered.
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()>;
@@ -44,17 +47,23 @@ pub trait Connector: Send + Sync {
     /// Check connectivity and auth status.
     async fn health_check(&self) -> anyhow::Result<HealthStatus>;
 
-    /// Send a new message to a recipient.
-    async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String>;
+    /// Send a new message to a recipient. Default: refused, for read-only
+    /// (feed) connectors.
+    async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
+        anyhow::bail!("{} is a read-only connector", self.connector_type())
+    }
 
     /// Reply to an existing message. If `in_thread` is true, reply in-thread
-    /// (Slack thread, WhatsApp quote).
+    /// (Slack thread, WhatsApp quote). Default: refused, for read-only
+    /// (feed) connectors.
     async fn reply(
         &self,
-        message_id: &str,
-        content: MessageContent,
-        in_thread: bool,
-    ) -> anyhow::Result<String>;
+        _message_id: &str,
+        _content: MessageContent,
+        _in_thread: bool,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("{} is a read-only connector", self.connector_type())
+    }
 
     /// Mark a message as read on the remote service.
     /// `external_id` is the platform-specific message identifier.
@@ -131,5 +140,62 @@ pub trait Connector: Send + Sync {
         _options: ForwardOptions<'_>,
     ) -> anyhow::Result<String> {
         anyhow::bail!("Forward is not supported for {}", self.connector_type())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A feed connector implementing only what it must.
+    struct Feed;
+
+    #[async_trait]
+    impl Connector for Feed {
+        fn connector_type(&self) -> ConnectorType {
+            ConnectorType::from_static("feed")
+        }
+        fn connection_id(&self) -> &str {
+            "f"
+        }
+        async fn start_sync(
+            &self,
+            _db: Arc<Database>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn health_check(&self) -> anyhow::Result<HealthStatus> {
+            Ok(HealthStatus {
+                connection_id: "f".into(),
+                connector_type: self.connector_type(),
+                ok: true,
+                message: String::new(),
+                last_sync: None,
+                message_count: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_defaults_refuse_writes() {
+        let mut feed = Feed;
+        feed.authenticate().await.unwrap();
+        let send = feed
+            .send_message("x", MessageContent::from_text("hi"))
+            .await
+            .unwrap_err();
+        assert_eq!(send.to_string(), "feed is a read-only connector");
+        let reply = feed
+            .reply("c:m", MessageContent::from_text("hi"), false)
+            .await
+            .unwrap_err();
+        assert_eq!(reply.to_string(), "feed is a read-only connector");
+        assert!(feed
+            .forward("m", "c", "to", ForwardOptions::default())
+            .await
+            .is_err());
+        feed.mark_read("m", "c").await.unwrap();
+        feed.archive("m", "c").await.unwrap();
     }
 }

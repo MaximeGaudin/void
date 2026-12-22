@@ -43,6 +43,8 @@ pub const CONNECTOR_ID: &str = "acme";
 
 Return `ConnectorType::from_static(CONNECTOR_ID)` from `connector_type()`.
 
+A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector").
+
 Add the crate to the workspace `Cargo.toml` and `void-cli` dependencies.
 
 ---

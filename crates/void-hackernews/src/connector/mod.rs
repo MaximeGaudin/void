@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::models::{ConnectorType, HealthStatus};
 use void_core::poll::PollHealth;
 
 use crate::api::HnClient;
@@ -47,10 +47,6 @@ impl Connector for HackerNewsConnector {
         &self.config_id
     }
 
-    async fn authenticate(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         let feed = sync::Feed {
             connection_id: &self.config_id,
@@ -75,18 +71,5 @@ impl Connector for HackerNewsConnector {
             &self.health,
             "HN API is public, no auth required",
         ))
-    }
-
-    async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
-        anyhow::bail!("Hacker News is a read-only connector")
-    }
-
-    async fn reply(
-        &self,
-        _message_id: &str,
-        _content: MessageContent,
-        _in_thread: bool,
-    ) -> anyhow::Result<String> {
-        anyhow::bail!("Hacker News is a read-only connector")
     }
 }

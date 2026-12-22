@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::models::{ConnectorType, HealthStatus};
 use void_core::poll::PollHealth;
 
 use crate::api::CirclebackClient;
@@ -108,18 +108,5 @@ impl Connector for CirclebackConnector {
             status.message = message;
         }
         Ok(status)
-    }
-
-    async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
-        anyhow::bail!("Circleback is a read-only connector")
-    }
-
-    async fn reply(
-        &self,
-        _message_id: &str,
-        _content: MessageContent,
-        _in_thread: bool,
-    ) -> anyhow::Result<String> {
-        anyhow::bail!("Circleback is a read-only connector")
     }
 }

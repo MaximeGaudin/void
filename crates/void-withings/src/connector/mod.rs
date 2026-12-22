@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::models::{ConnectorType, HealthStatus};
 use void_core::poll::PollHealth;
 
 use crate::api::WithingsClient;
@@ -121,19 +121,6 @@ impl Connector for WithingsConnector {
         }
         Ok(status)
     }
-
-    async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
-        anyhow::bail!("Withings is a read-only connector")
-    }
-
-    async fn reply(
-        &self,
-        _message_id: &str,
-        _content: MessageContent,
-        _in_thread: bool,
-    ) -> anyhow::Result<String> {
-        anyhow::bail!("Withings is a read-only connector")
-    }
 }
 
 #[cfg(test)]
@@ -169,7 +156,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let connector = connector(dir.path());
         let err = connector
-            .send_message("anyone", MessageContent::from_text("hi"))
+            .send_message("anyone", void_core::models::MessageContent::from_text("hi"))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("read-only"));
