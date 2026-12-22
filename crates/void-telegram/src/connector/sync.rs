@@ -76,19 +76,105 @@ async fn handle_update(
 ) -> anyhow::Result<()> {
     match update {
         Update::NewMessage(msg) => {
-            handle_new_message(client, db, connection_id, msg).await?;
+            handle_new_message(client, db, connection_id, msg, false).await?;
         }
         Update::MessageEdited(msg) => {
-            handle_new_message(client, db, connection_id, msg).await?;
+            handle_new_message(client, db, connection_id, msg, true).await?;
         }
         Update::MessageDeleted(deletion) => {
-            for msg_id in deletion.messages() {
-                debug!(msg_id, channel_id = ?deletion.channel_id(), "telegram message deleted (no-op in DB)");
-            }
+            let removed = apply_deletion(
+                db,
+                connection_id,
+                deletion.channel_id(),
+                deletion.messages(),
+            )?;
+            debug!(removed, channel_id = ?deletion.channel_id(), "telegram messages deleted");
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Remove deleted messages. A channel/supergroup deletion names its chat; a
+/// deletion elsewhere carries only ids from the account-wide counter shared
+/// by private chats and basic groups, so it is looked up in those chats.
+/// Returns the number of rows removed.
+pub(crate) fn apply_deletion(
+    db: &Database,
+    connection_id: &str,
+    channel_id: Option<i64>,
+    msg_ids: &[i32],
+) -> anyhow::Result<usize> {
+    let chats: Vec<String> = match channel_id {
+        Some(id) => vec![grammers_session::types::PeerId::channel_unchecked(id).to_string()],
+        None => {
+            let prefix = format!("telegram_{connection_id}_");
+            db.list_conversations(Some(connection_id), Some("telegram"), i64::MAX, true)?
+                .into_iter()
+                .filter_map(|c| c.external_id.strip_prefix(&prefix).map(str::to_string))
+                .filter(|chat| !is_channel_chat_id(chat))
+                .collect()
+        }
+    };
+    let mut removed = 0;
+    for msg_id in msg_ids {
+        for chat in &chats {
+            let external_id = ids::message_external_id(connection_id, chat, *msg_id);
+            if db.delete_message_by_external_id(connection_id, &external_id)? {
+                removed += 1;
+                break;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Channels and supergroups have Bot API ids of the form `-100…`.
+fn is_channel_chat_id(chat_id: &str) -> bool {
+    chat_id.starts_with("-100")
+}
+
+/// The conversation row for a live message. Only a new message moves
+/// `last_message_at` and the unread count (an edit of an old message does
+/// not); an unknown name keeps the stored one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn live_conversation(
+    existing: Option<&Conversation>,
+    connection_id: &str,
+    chat_id: &str,
+    name: Option<&str>,
+    kind: ConversationKind,
+    date: i64,
+    outgoing: bool,
+    edited: bool,
+) -> Conversation {
+    let stored_unread = existing.map(|c| c.unread_count).unwrap_or(0);
+    let unread_count = match (edited, outgoing) {
+        (true, _) => stored_unread,
+        // Replying means the chat was read.
+        (false, true) => 0,
+        (false, false) => stored_unread + 1,
+    };
+    let stored_last = existing.and_then(|c| c.last_message_at);
+    let last_message_at = if edited {
+        stored_last
+    } else {
+        Some(stored_last.map_or(date, |t| t.max(date)))
+    };
+    Conversation {
+        id: ids::conversation_row_id(connection_id, chat_id),
+        connection_id: connection_id.to_string(),
+        connector: "telegram".to_string(),
+        external_id: ids::conversation_external_id(connection_id, chat_id),
+        name: name
+            .map(str::to_string)
+            .or_else(|| existing.and_then(|c| c.name.clone())),
+        kind,
+        last_message_at,
+        unread_count,
+        is_muted: existing.is_some_and(|c| c.is_muted),
+        metadata: existing.and_then(|c| c.metadata.clone()),
+    }
 }
 
 async fn handle_new_message(
@@ -96,6 +182,7 @@ async fn handle_new_message(
     db: &Arc<Database>,
     connection_id: &str,
     msg: &TgMessage,
+    edited: bool,
 ) -> anyhow::Result<()> {
     let peer = match msg.peer() {
         Some(p) => p,
@@ -103,25 +190,20 @@ async fn handle_new_message(
     };
 
     let chat_id = peer.id().to_string();
-    let conv_external_id = ids::conversation_external_id(connection_id, &chat_id);
-    let conv_name = peer.name().unwrap_or("?").to_string();
-
-    let kind = conversation_kind(peer);
-
     let conv_id = ids::conversation_row_id(connection_id, &chat_id);
-    let conv = Conversation {
-        id: conv_id.clone(),
-        connection_id: connection_id.to_string(),
-        connector: "telegram".to_string(),
-        external_id: conv_external_id.clone(),
-        name: Some(conv_name.clone()),
-        kind,
-        last_message_at: Some(msg.date().as_second()),
-        unread_count: if msg.outgoing() { 0 } else { 1 },
-        is_muted: false,
-        metadata: None,
-    };
+    let existing = db.get_conversation(&conv_id)?;
+    let conv = live_conversation(
+        existing.as_ref(),
+        connection_id,
+        &chat_id,
+        peer.name(),
+        conversation_kind(peer),
+        msg.date().as_second(),
+        msg.outgoing(),
+        edited,
+    );
     db.upsert_conversation(&conv)?;
+    let conv_name = conv.name.clone().unwrap_or_else(|| "?".to_string());
 
     let void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
     db.upsert_message(&void_msg)?;
@@ -140,7 +222,11 @@ async fn handle_new_message(
         .with_timezone(&chrono::Local)
         .format("%Y-%m-%d %H:%M:%S %Z")
         .to_string();
-    let direction = if msg.outgoing() { "sent" } else { "new" };
+    let direction = match (edited, msg.outgoing()) {
+        (true, _) => "edited",
+        (false, true) => "sent",
+        (false, false) => "new",
+    };
     void_core::status!(
         "[telegram:{connection_id}] {time} ({direction}) {conv_name} — {sender_name}: {preview}"
     );
@@ -236,6 +322,117 @@ pub(crate) fn build_void_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn group(db: &Database, chat: &str) -> String {
+        let c = Conversation {
+            id: ids::conversation_row_id("tg", chat),
+            connection_id: "tg".into(),
+            connector: "telegram".into(),
+            external_id: ids::conversation_external_id("tg", chat),
+            name: Some(format!("chat {chat}")),
+            kind: ConversationKind::Group,
+            last_message_at: Some(100),
+            unread_count: 2,
+            is_muted: false,
+            metadata: None,
+        };
+        db.upsert_conversation(&c).unwrap();
+        c.id
+    }
+
+    fn store(db: &Database, chat: &str, id: i32) -> String {
+        let conv = ids::conversation_row_id("tg", chat);
+        let m = build_void_message(
+            &TgMessageFields {
+                id,
+                date: id as i64,
+                ..Default::default()
+            },
+            "tg",
+            chat,
+            &conv,
+        );
+        db.upsert_message(&m).unwrap();
+        m.id
+    }
+
+    /// TG-08: a channel deletion removes the message of that channel only.
+    #[test]
+    fn channel_deletion_removes_only_that_chat() {
+        let db = Database::open_in_memory().unwrap();
+        group(&db, "-1001234567890");
+        group(&db, "-1009999999999");
+        let a = store(&db, "-1001234567890", 5);
+        let b = store(&db, "-1009999999999", 5);
+        assert_eq!(
+            apply_deletion(&db, "tg", Some(1234567890), &[5]).unwrap(),
+            1
+        );
+        assert!(db.get_message(&a).unwrap().is_none());
+        assert!(db.get_message(&b).unwrap().is_some());
+    }
+
+    /// TG-08: a non-channel deletion is found among private chats and basic
+    /// groups, never in channels.
+    #[test]
+    fn private_deletion_searches_non_channel_chats() {
+        let db = Database::open_in_memory().unwrap();
+        group(&db, "42");
+        group(&db, "-1001234567890");
+        let private = store(&db, "42", 7);
+        let channel = store(&db, "-1001234567890", 7);
+        assert_eq!(apply_deletion(&db, "tg", None, &[7]).unwrap(), 1);
+        assert!(db.get_message(&private).unwrap().is_none());
+        assert!(db.get_message(&channel).unwrap().is_some());
+    }
+
+    /// TG-08: an edit keeps the conversation's last activity and unread
+    /// count; an unknown name keeps the stored name.
+    #[test]
+    fn edit_does_not_move_conversation_and_keeps_name() {
+        let db = Database::open_in_memory().unwrap();
+        let conv = group(&db, "42");
+        let existing = db.get_conversation(&conv).unwrap().unwrap();
+        let c = live_conversation(
+            Some(&existing),
+            "tg",
+            "42",
+            None,
+            ConversationKind::Group,
+            50,
+            false,
+            true,
+        );
+        assert_eq!(c.last_message_at, Some(100));
+        assert_eq!(c.unread_count, 2);
+        assert_eq!(c.name.as_deref(), Some("chat 42"));
+
+        let c = live_conversation(
+            Some(&existing),
+            "tg",
+            "42",
+            None,
+            ConversationKind::Group,
+            150,
+            false,
+            false,
+        );
+        assert_eq!(c.last_message_at, Some(150));
+        assert_eq!(c.unread_count, 3, "unread is counted, not reset to 1");
+
+        let c = live_conversation(
+            Some(&existing),
+            "tg",
+            "42",
+            Some("renamed"),
+            ConversationKind::Group,
+            150,
+            true,
+            false,
+        );
+        assert_eq!(c.unread_count, 0);
+        assert_eq!(c.name.as_deref(), Some("renamed"));
+    }
 
     /// TG-01 / DB-03: two chats with the same message id are two rows, and
     /// both inserts are reported as new (so both fire hooks).
