@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::hooks::{self, HookRunner};
-use void_core::sync::SyncEngine;
+use void_core::sync::{supervise, Backoff, SyncEngine};
 use void_whatsapp::rpc::Server as WhatsAppRpcServer;
 
 use crate::commands::connector_factory;
@@ -14,10 +13,6 @@ use crate::connectors;
 use crate::output::{resolve_connector_filter, resolve_connector_list};
 
 use super::SyncArgs;
-
-const MAX_CONSECUTIVE_FAILURES: u32 = 10;
-const STABLE_THRESHOLD: Duration = Duration::from_secs(60);
-const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     let cfg = crate::context::config();
@@ -195,8 +190,17 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
 
     if wa_rpc.has_handlers().await {
         let cancel_rpc = cancel.clone();
+        let wa_rpc = Arc::new(wa_rpc);
         tokio::spawn(async move {
-            supervise_rpc(&wa_rpc, cancel_rpc).await;
+            let task = {
+                let cancel = cancel_rpc.clone();
+                move || {
+                    let server = Arc::clone(&wa_rpc);
+                    let cancel = cancel.clone();
+                    async move { server.run(cancel).await }
+                }
+            };
+            supervise("whatsapp-rpc", cancel_rpc, Backoff::default(), task, |_| {}).await;
         });
     }
 
@@ -234,46 +238,6 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
 
     let engine = SyncEngine::new(connectors, db, &store_path, hook_runner);
     engine.run_supervised_with_lock(cancel, lock).await
-}
-
-async fn supervise_rpc(server: &WhatsAppRpcServer, cancel: CancellationToken) {
-    let mut failures = 0u32;
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let started = Instant::now();
-        match server.run(cancel.clone()).await {
-            Ok(()) => break,
-            Err(e) => {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                if started.elapsed() > STABLE_THRESHOLD {
-                    failures = 0;
-                }
-                failures += 1;
-                if failures >= MAX_CONSECUTIVE_FAILURES {
-                    error!("WhatsApp RPC server failed {failures} times, giving up: {e}");
-                    break;
-                }
-                let delay = backoff_delay(failures);
-                error!(
-                    attempt = failures,
-                    "WhatsApp RPC server crashed: {e} — restarting in {delay:?}"
-                );
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {},
-                }
-            }
-        }
-    }
-}
-
-fn backoff_delay(attempt: u32) -> Duration {
-    Duration::from_secs(5u64.saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1).min(6))))
-        .min(MAX_BACKOFF)
 }
 
 fn apply_retention(db: &Database, retention_days: u64, vacuum: bool) {

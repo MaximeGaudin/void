@@ -22,6 +22,8 @@ enum SyncBehavior {
     FailImmediately,
     /// Block until the cancellation token fires, then return `Ok(())`.
     BlockUntilCancelled,
+    /// Fail on the first `n` calls, then block until cancelled.
+    FailThenBlock(usize),
 }
 
 struct MockConnector {
@@ -66,7 +68,13 @@ impl Connector for MockConnector {
         cancel: CancellationToken,
     ) -> anyhow::Result<()> {
         self.start_sync_calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.start_sync_calls.load(Ordering::SeqCst);
         let result = match self.behavior {
+            SyncBehavior::FailThenBlock(n) if call <= n => Err(anyhow::anyhow!("offline")),
+            SyncBehavior::FailThenBlock(_) => {
+                cancel.cancelled().await;
+                Ok(())
+            }
             SyncBehavior::SucceedImmediately => Ok(()),
             SyncBehavior::FailImmediately => Err(anyhow::anyhow!("boom")),
             SyncBehavior::BlockUntilCancelled => {
@@ -356,5 +364,45 @@ async fn run_supervised_with_lock_reuses_the_caller_lock() {
         .unwrap();
 
     assert!(!lock_path.exists(), "lock released when the run ends");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervised_connector_is_never_given_up_and_reports_its_state() {
+    let dir = temp_store_dir("never-give-up");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let conn = Arc::new(MockConnector::new("flaky", SyncBehavior::FailThenBlock(11)));
+    let calls = Arc::clone(&conn.start_sync_calls);
+    let engine = SyncEngine::new(
+        vec![conn as Arc<dyn Connector>],
+        Arc::clone(&db),
+        &dir,
+        None,
+    );
+
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { engine.run_supervised(cancel).await }
+    });
+    let status = || {
+        db.get_sync_state("flaky", super::engine::SUPERVISOR_STATUS_KEY)
+            .unwrap()
+            .unwrap_or_default()
+    };
+
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    assert!(status().starts_with("failing since"), "{}", status());
+    assert!(status().contains("offline"), "{}", status());
+
+    // 11 failures take at most ~2 000 s of back-off; the old supervisor gave
+    // up after the 10th.
+    tokio::time::sleep(Duration::from_secs(2_400)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 12, "12th attempt is running");
+    assert!(status().starts_with("running since"), "{}", status());
+
+    cancel.cancel();
+    run.await.unwrap().unwrap();
+    assert!(status().starts_with("stopped at"), "{}", status());
     std::fs::remove_dir_all(&dir).ok();
 }

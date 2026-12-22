@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -11,10 +10,8 @@ use crate::db::Database;
 use crate::hooks::HookRunner;
 
 use super::lock::FileLock;
+use super::supervise::{supervise, Backoff, SuperviseEvent};
 
-const MAX_CONSECUTIVE_FAILURES: u32 = 10;
-const STABLE_THRESHOLD: Duration = Duration::from_secs(60);
-const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// How long shutdown waits for killed hook agents to be logged. Shorter
 /// than the 30 s forced exit after a signal.
 const HOOK_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
@@ -48,9 +45,10 @@ impl SyncEngine {
         self.run_inner(cancel, false, None).await
     }
 
-    /// Like [`run`], but each connector is automatically restarted on failure
-    /// with exponential backoff (5 s → 300 s, reset after 60 s of stable
-    /// uptime, give up after 10 consecutive failures).
+    /// Like [`run`], but each connector is restarted on failure, on panic and
+    /// when it stops on its own, with exponential backoff (5 s → 300 s, reset
+    /// after 60 s of stable uptime). It is never given up while the daemon
+    /// runs; its state is kept in the `supervisor_status` sync state.
     pub async fn run_supervised(&self, cancel: CancellationToken) -> anyhow::Result<()> {
         self.run_inner(cancel, true, None).await
     }
@@ -175,6 +173,10 @@ impl SyncEngine {
     }
 }
 
+/// sync_state key holding the supervisor's view of a connector, shown by
+/// `void sync --status`.
+pub const SUPERVISOR_STATUS_KEY: &str = "supervisor_status";
+
 async fn supervise_connector(
     conn: Arc<dyn Connector>,
     db: Arc<Database>,
@@ -182,60 +184,51 @@ async fn supervise_connector(
 ) {
     let connection_id = conn.connection_id().to_string();
     let connector_type = conn.connector_type();
-    let mut failures = 0u32;
-
-    loop {
-        if cancel.is_cancelled() {
-            break;
+    let name = format!("{connector_type}:{connection_id}");
+    let status_db = Arc::clone(&db);
+    let status_id = connection_id.clone();
+    let mut failing_since: Option<i64> = None;
+    let task = {
+        let cancel = cancel.clone();
+        move || {
+            let conn = Arc::clone(&conn);
+            let db = Arc::clone(&db);
+            let cancel = cancel.clone();
+            async move { conn.start_sync(db, cancel).await }
         }
-
-        info!(%connection_id, %connector_type, attempt = failures + 1, "starting sync");
-        let started = Instant::now();
-        match conn.start_sync(Arc::clone(&db), cancel.clone()).await {
-            Ok(()) => {
-                info!(%connection_id, %connector_type, "sync stopped cleanly");
-                break;
+    };
+    supervise(&name, cancel, Backoff::default(), task, |event| {
+        let now = chrono::Utc::now();
+        let status = match event {
+            SuperviseEvent::Started { failures: 0, .. } => {
+                format!("starting at {}", now.to_rfc3339())
             }
-            Err(e) => {
-                if cancel.is_cancelled() {
-                    info!(%connection_id, %connector_type, "sync cancelled");
-                    break;
-                }
-
-                if started.elapsed() > STABLE_THRESHOLD {
-                    failures = 0;
-                }
-                failures += 1;
-
-                if failures >= MAX_CONSECUTIVE_FAILURES {
-                    error!(
-                        %connection_id, %connector_type,
-                        "sync failed {failures} consecutive times, giving up: {e}"
-                    );
-                    break;
-                }
-
-                let delay = backoff_delay(failures);
-                warn!(
-                    %connection_id, %connector_type, attempt = failures,
-                    "sync error: {e} — restarting in {delay:?}"
-                );
-                eprintln!(
-                    "[{connector_type}:{connection_id}] sync error, restarting in {delay:?}: {e}"
-                );
-
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {},
-                }
+            SuperviseEvent::Started { .. } => return,
+            SuperviseEvent::Stable => {
+                failing_since = None;
+                format!("running since {}", now.to_rfc3339())
             }
+            SuperviseEvent::Failed {
+                failures,
+                error,
+                retry_in,
+            } => {
+                eprintln!("[{name}] sync error, restarting in {retry_in:?}: {error}");
+                let since = *failing_since.get_or_insert(now.timestamp());
+                let since = chrono::DateTime::from_timestamp(since, 0).unwrap_or(now);
+                format!(
+                    "failing since {} ({failures} consecutive failure(s), retry in {}s): {error}",
+                    since.to_rfc3339(),
+                    retry_in.as_secs()
+                )
+            }
+            SuperviseEvent::Stopped => format!("stopped at {}", now.to_rfc3339()),
+        };
+        if let Err(e) = status_db.set_sync_state(&status_id, SUPERVISOR_STATUS_KEY, &status) {
+            warn!(connection_id = %status_id, error = %e, "cannot record connector status");
         }
-    }
-}
-
-fn backoff_delay(attempt: u32) -> Duration {
-    Duration::from_secs(5u64.saturating_mul(2u64.saturating_pow(attempt.saturating_sub(1).min(6))))
-        .min(MAX_BACKOFF)
+    })
+    .await;
 }
 
 /// Wait for either SIGINT (Ctrl+C) or SIGTERM and return which signal fired.
@@ -256,24 +249,5 @@ async fn wait_for_shutdown_signal() -> &'static str {
             .await
             .expect("failed to listen for ctrl_c");
         "SIGINT (Ctrl+C)"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backoff_delay_grows_exponentially() {
-        assert_eq!(backoff_delay(1), Duration::from_secs(5));
-        assert_eq!(backoff_delay(2), Duration::from_secs(10));
-        assert_eq!(backoff_delay(3), Duration::from_secs(20));
-        assert_eq!(backoff_delay(4), Duration::from_secs(40));
-    }
-
-    #[test]
-    fn backoff_delay_caps_at_max() {
-        assert!(backoff_delay(10) <= MAX_BACKOFF);
-        assert!(backoff_delay(20) <= MAX_BACKOFF);
     }
 }
