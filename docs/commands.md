@@ -27,7 +27,7 @@ Available on every command:
 | `--store <path>` | Override store directory |
 | `--config <path>` | Override config file path |
 | `-v`, `--verbose` | Enable debug logging |
-| `--no-context` | Disable context enrichment (related messages) |
+| `--no-context` | `inbox`, `messages`, `search`: leave out the related messages (thread / context group) added to each result. Accepted anywhere, listed only in those commands' help |
 
 ## Common read flags
 

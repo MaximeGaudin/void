@@ -23,8 +23,11 @@ pub(crate) struct Cli {
     #[arg(long, short, global = true)]
     pub(crate) verbose: bool,
 
-    /// Disable context enrichment (related messages) on output
-    #[arg(long, global = true)]
+    /// Disable context enrichment (related messages) on output. Read by
+    /// `inbox`, `messages` and `search` only, so it is hidden from the
+    /// help of every command (it stays global: `void --no-context inbox`
+    /// and the MCP `run` tool pass it before the subcommand).
+    #[arg(long, global = true, hide = true)]
     pub(crate) no_context: bool,
 
     /// Force local store (set by SSH proxy on the server; hidden)
@@ -40,17 +43,17 @@ pub(crate) enum Command {
     Sync(commands::sync::SyncCli),
     /// Check configuration and connectivity
     Doctor(commands::doctor::DoctorArgs),
-    /// Show recent messages across all connectors
+    /// Show recent messages across all connectors (--no-context: without related messages)
     Inbox(commands::inbox::InboxArgs),
     /// List conversations
     Conversations(commands::inbox::InboxArgs),
-    /// Show messages in a conversation
+    /// Show messages in a conversation (--no-context: without related messages)
     Messages(commands::messages::MessagesArgs),
     /// List contacts across all connectors
     Contacts(commands::contacts::ContactsArgs),
     /// List channels and groups (excluding DMs)
     Channels(commands::channels::ChannelsArgs),
-    /// Full-text search across messages
+    /// Full-text search across messages (--no-context: without related messages)
     Search(commands::search::SearchArgs),
     /// Send a new message
     Send(commands::send::SendArgs),
@@ -555,6 +558,17 @@ mod tests {
                 .as_ref()
                 .unwrap()
         ));
+    }
+
+    #[test]
+    fn no_context_is_hidden_but_still_accepted_anywhere() {
+        let help = Cli::try_parse_from(["void", "hook", "list", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(!help.contains("--no-context"), "{help}");
+        assert!(parse(&["void", "--no-context", "inbox"]).no_context);
+        assert!(parse(&["void", "inbox", "--no-context"]).no_context);
+        assert!(parse(&["void", "--no-context", "hook", "list"]).no_context);
     }
 
     #[test]
