@@ -107,9 +107,9 @@ impl CalendarConnector {
         )
         .ok()
         .and_then(|events| {
-            events.into_iter().find(|e| {
-                e.connection_id == self.connection_id && e.external_id == event_id
-            })
+            events
+                .into_iter()
+                .find(|e| e.connection_id == self.connection_id && e.external_id == event_id)
         })
         .and_then(|e| e.calendar_name)
         .filter(|c| self.calendar_ids.iter().any(|id| id == c))
@@ -118,9 +118,7 @@ impl CalendarConnector {
 
     fn open_store(&self) -> Option<Database> {
         let path = self.store_path.join("void.db");
-        path.exists()
-            .then(|| Database::open(&path).ok())
-            .flatten()
+        path.exists().then(|| Database::open(&path).ok()).flatten()
     }
 
     /// RSVP to an event as the calendar owner.

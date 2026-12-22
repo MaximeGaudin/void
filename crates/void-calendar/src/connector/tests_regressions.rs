@@ -547,7 +547,11 @@ async fn update_and_delete_target_the_events_own_calendar() {
     let team_event = "/calendar/v3/calendars/team/events/t1";
     Mock::given(method("PATCH"))
         .and(path(team_event))
-        .respond_with(ResponseTemplate::new(200).set_body_json(timed_event("t1", "Offsite v2", "2026-12-23")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(timed_event(
+            "t1",
+            "Offsite v2",
+            "2026-12-23",
+        )))
         .expect(1)
         .mount(&server)
         .await;
@@ -587,7 +591,10 @@ async fn update_and_delete_target_the_events_own_calendar() {
     assert_eq!(updated.calendar_name.as_deref(), Some("team"));
 
     c.delete_event("cal-t1", None).await.unwrap();
-    assert!(all_events(&db).is_empty(), "deleted event must leave the store");
+    assert!(
+        all_events(&db).is_empty(),
+        "deleted event must leave the store"
+    );
 }
 
 // CAL-13: event and calendar ids are percent-encoded as one path segment.

@@ -282,9 +282,11 @@ pub async fn fresh_access_token(
     credentials_file: Option<&str>,
 ) -> Result<String, GmailError> {
     let http = crate::api::build_http_client();
-    Ok(fresh_token(&http, store_path, connection_id, credentials_file)
-        .await?
-        .access_token)
+    Ok(
+        fresh_token(&http, store_path, connection_id, credentials_file)
+            .await?
+            .access_token,
+    )
 }
 
 /// [`fresh_access_token`], returning the whole cache entry (with its
@@ -433,11 +435,18 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let err = refresh_access_token(&crate::api::build_http_client(), &creds(&server.uri()), "1//rt")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("invalid_grant: Token has been expired or revoked."), "{err}");
+        let err = refresh_access_token(
+            &crate::api::build_http_client(),
+            &creds(&server.uri()),
+            "1//rt",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("invalid_grant: Token has been expired or revoked."),
+            "{err}"
+        );
         assert!(err.contains("void setup"), "{err}");
     }
 
@@ -495,13 +504,17 @@ mod tests {
         .save(&token_path)
         .unwrap();
         let http = crate::api::build_http_client();
-        let fresh = fresh_token(&http, dir.path(), "g", Some(&creds)).await.unwrap();
+        let fresh = fresh_token(&http, dir.path(), "g", Some(&creds))
+            .await
+            .unwrap();
         assert_eq!(fresh.access_token, "ya29.new");
         let on_disk = TokenCache::load(&token_path).unwrap();
         assert_eq!(on_disk.access_token, "ya29.new");
         assert_eq!(on_disk.refresh_token.as_deref(), Some("1//r"));
         // Now fresh: served from the file, no second request (expect(1)).
-        fresh_token(&http, dir.path(), "g", Some(&creds)).await.unwrap();
+        fresh_token(&http, dir.path(), "g", Some(&creds))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -533,7 +546,8 @@ mod tests {
         let browser = std::thread::spawn(move || {
             let send = |path: &str| {
                 let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-                s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+                s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+                    .unwrap();
                 let mut out = String::new();
                 s.read_to_string(&mut out).ok();
                 out

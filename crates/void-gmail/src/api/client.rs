@@ -538,8 +538,11 @@ impl GmailApiClient {
 
     pub async fn delete_draft(&self, draft_id: &str) -> Result<(), GmailError> {
         debug!(draft_id, "gmail: delete_draft");
-        self.send_ok(self.http.delete(self.url(&format!("drafts/{}", seg(draft_id)))))
-            .await?;
+        self.send_ok(
+            self.http
+                .delete(self.url(&format!("drafts/{}", seg(draft_id)))),
+        )
+        .await?;
         debug!(draft_id, "gmail: delete_draft ok");
         Ok(())
     }

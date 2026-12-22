@@ -676,21 +676,20 @@ pub(super) fn build_reply_all_recipients(
         .get_header("Reply-To")
         .filter(|v| !v.trim().is_empty())
         .or_else(|| msg.get_header("From"));
-    for val in [sender, msg.get_header("To"), msg.get_header("Cc")] {
-        if let Some(val) = val {
-            // Quoted display names may contain commas ("Doe, John" <j@x>).
-            for raw_addr in super::compose::split_address_list(&val) {
-                let raw_addr = raw_addr.trim();
-                if raw_addr.is_empty() {
-                    continue;
-                }
-                let email = super::compose::parse_email_address(raw_addr).to_lowercase();
-                if email == own || seen.contains(&email) {
-                    continue;
-                }
-                seen.push(email);
-                recipients.push(raw_addr.to_string());
+    let headers = [sender, msg.get_header("To"), msg.get_header("Cc")];
+    for val in headers.into_iter().flatten() {
+        // Quoted display names may contain commas ("Doe, John" <j@x>).
+        for raw_addr in super::compose::split_address_list(&val) {
+            let raw_addr = raw_addr.trim();
+            if raw_addr.is_empty() {
+                continue;
             }
+            let email = super::compose::parse_email_address(raw_addr).to_lowercase();
+            if email == own || seen.contains(&email) {
+                continue;
+            }
+            seen.push(email);
+            recipients.push(raw_addr.to_string());
         }
     }
 
@@ -741,16 +740,23 @@ async fn complete_stored_thread(
     let remote = match api.get_thread_minimal(thread_id).await {
         Ok(remote) => remote,
         Err(e) => {
-            debug!(thread_id, "gmail: cannot check stored thread, reading it live: {e}");
+            debug!(
+                thread_id,
+                "gmail: cannot check stored thread, reading it live: {e}"
+            );
             return None;
         }
     };
     let remote_messages = remote.messages.unwrap_or_default();
-    let remote_ids: std::collections::HashSet<&str> =
-        remote_messages.iter().filter_map(|m| m.id.as_deref()).collect();
+    let remote_ids: std::collections::HashSet<&str> = remote_messages
+        .iter()
+        .filter_map(|m| m.id.as_deref())
+        .collect();
     let stored_messages = stored.messages.as_mut()?;
-    let stored_ids: std::collections::HashSet<&str> =
-        stored_messages.iter().filter_map(|m| m.id.as_deref()).collect();
+    let stored_ids: std::collections::HashSet<&str> = stored_messages
+        .iter()
+        .filter_map(|m| m.id.as_deref())
+        .collect();
     if remote_ids != stored_ids {
         debug!(
             thread_id,

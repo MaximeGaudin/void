@@ -243,7 +243,10 @@ async fn inbox_refresh_stops_at_the_page_cap_without_archiving() {
     seed_gmail_message_in(&db, "old", "t-old", false);
     let c = wired_connector(&server);
     c.refresh_inbox(&db).await.unwrap();
-    assert!(!archived(&db, "test-gmail-old"), "truncated listing must not archive");
+    assert!(
+        !archived(&db, "test-gmail-old"),
+        "truncated listing must not archive"
+    );
     drop(server);
 }
 
@@ -1662,7 +1665,9 @@ async fn search_live_skips_store() {
     let db = Database::open_in_memory().unwrap();
     seed_gmail_store(&db, &"x".repeat(200));
 
-    let msgs = search_with_api(&api, None, &[], "in:inbox", 10).await.unwrap();
+    let msgs = search_with_api(&api, None, &[], "in:inbox", 10)
+        .await
+        .unwrap();
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].get_header("Subject").as_deref(), Some("Live"));
 }

@@ -82,7 +82,11 @@ impl GmailMessage {
         if root.mime_type == Some(mime) {
             return Some(root);
         }
-        payload.parts.as_deref()?.iter().find_map(|p| find_part(p, mime))
+        payload
+            .parts
+            .as_deref()?
+            .iter()
+            .find_map(|p| find_part(p, mime))
     }
 
     /// Extract all file attachments (parts with a non-empty filename and an attachment_id).
@@ -152,7 +156,10 @@ fn find_part<'a>(part: &'a MessagePart, mime: &str) -> Option<PartView<'a>> {
             body: part.body.as_ref(),
         });
     }
-    part.parts.as_deref()?.iter().find_map(|p| find_part(p, mime))
+    part.parts
+        .as_deref()?
+        .iter()
+        .find_map(|p| find_part(p, mime))
 }
 
 /// The `charset` parameter of a `Content-Type` value, unquoted.

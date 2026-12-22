@@ -151,7 +151,11 @@ async fn list_events_401_preserves_status() {
         .list_events("primary", None, None, None, None)
         .await
         .expect_err("expected error");
-    assert_eq!(err.status(), Some(reqwest::StatusCode::UNAUTHORIZED), "got {err:?}");
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::UNAUTHORIZED),
+        "got {err:?}"
+    );
 }
 
 /// `get_event` 429 is preserved via `.error_for_status()`.
@@ -169,7 +173,11 @@ async fn get_event_429_preserves_status() {
         .get_event("primary", "ev1")
         .await
         .expect_err("expected error");
-    assert_eq!(err.status(), Some(reqwest::StatusCode::TOO_MANY_REQUESTS), "got {err:?}");
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        "got {err:?}"
+    );
 }
 
 /// `search_events` 5xx is preserved via `.error_for_status()`.
@@ -187,7 +195,11 @@ async fn search_events_500_preserves_status() {
         .search_events("primary", "lunch", None, None)
         .await
         .expect_err("expected error");
-    assert_eq!(err.status(), Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR), "got {err:?}");
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+        "got {err:?}"
+    );
 }
 
 /// `list_calendars` checks the status: a non-JSON 500 is an error with its status.
@@ -202,7 +214,10 @@ async fn list_calendars_5xx_surfaces_http_error() {
 
     let api = CalendarApiClient::with_base_url("test-token", &server.uri());
     let err = api.list_calendars().await.expect_err("expected error");
-    assert_eq!(err.status(), Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+    );
 }
 
 /// Malformed JSON: a CalendarListEntry missing required `id` -> clean Err.
@@ -238,9 +253,7 @@ async fn list_events_retries_503_then_succeeds() {
         .await;
     Mock::given(method("GET"))
         .and(path("/calendar/v3/calendars/primary/events"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})))
         .mount(&server)
         .await;
     let api = CalendarApiClient::with_base_url("test-token", &server.uri());

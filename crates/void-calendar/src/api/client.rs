@@ -67,7 +67,10 @@ impl CalendarApiClient {
     /// Every request goes through here: Google error bodies are JSON objects
     /// and every response type is all-`Option`, so decoding without a status
     /// check turns `{"error":…}` into an empty, "successful" value.
-    async fn send_ok(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, CalendarError> {
+    async fn send_ok(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, CalendarError> {
         let resp = req
             .bearer_auth(&self.access_token)
             .send_retrying(&self.retry, None)

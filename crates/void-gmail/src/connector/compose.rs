@@ -37,8 +37,12 @@ pub fn encode_rfc2047(value: &str) -> String {
 
 /// RFC 5322 "specials" that force a display name into a quoted string.
 fn needs_quoting(name: &str) -> bool {
-    name.chars()
-        .any(|c| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.'))
+    name.chars().any(|c| {
+        matches!(
+            c,
+            '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.'
+        )
+    })
 }
 
 /// Addressing headers for an outgoing RFC 2822 message.
@@ -105,10 +109,16 @@ fn push_threading_headers(
     references: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(irt) = in_reply_to {
-        headers.push_str(&format!("In-Reply-To: {}\r\n", header_value("In-Reply-To", irt)?));
+        headers.push_str(&format!(
+            "In-Reply-To: {}\r\n",
+            header_value("In-Reply-To", irt)?
+        ));
     }
     if let Some(refs) = references {
-        headers.push_str(&format!("References: {}\r\n", header_value("References", refs)?));
+        headers.push_str(&format!(
+            "References: {}\r\n",
+            header_value("References", refs)?
+        ));
     }
     Ok(())
 }
@@ -364,7 +374,10 @@ pub(super) fn compose_with_attachments_ex(
     headers.push_str("\r\n");
 
     let is_html = body_is_html.unwrap_or_else(|| looks_like_html_for_compose(body));
-    let mut raw = format!("{headers}--{BOUNDARY}\r\n{}\r\n", body_entity(body, is_html));
+    let mut raw = format!(
+        "{headers}--{BOUNDARY}\r\n{}\r\n",
+        body_entity(body, is_html)
+    );
     for att in attachments {
         // Filenames can come from an existing Gmail draft: keep them out of
         // the header syntax.

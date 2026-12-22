@@ -44,7 +44,10 @@ async fn send_rejected_by_google_is_an_error_with_its_reason() {
         .await;
 
     let api = GmailApiClient::with_base_url("t", &server.uri());
-    let err = api.send_message("AAAA").await.expect_err("400 is not a send");
+    let err = api
+        .send_message("AAAA")
+        .await
+        .expect_err("400 is not a send");
     assert_eq!(err.status(), Some(reqwest::StatusCode::BAD_REQUEST));
     assert!(err.to_string().contains("Invalid To header"), "{err}");
 
@@ -94,7 +97,11 @@ async fn profile_401_and_modify_403_are_errors() {
 
     let c = connector(&server, no_store());
     let health = c.health_check().await.unwrap();
-    assert!(!health.ok, "health check must fail on 401: {}", health.message);
+    assert!(
+        !health.ok,
+        "health check must fail on 401: {}",
+        health.message
+    );
     assert!(health.message.contains("Invalid Credentials"));
 
     assert!(c.mark_read("m1", "t1").await.is_err());
@@ -196,7 +203,12 @@ fn long_body() -> String {
     URL_SAFE_NO_PAD.encode("x".repeat(300))
 }
 
-fn msg_json(id: &str, labels: &[&str], from: &str, extra_headers: serde_json::Value) -> serde_json::Value {
+fn msg_json(
+    id: &str,
+    labels: &[&str],
+    from: &str,
+    extra_headers: serde_json::Value,
+) -> serde_json::Value {
     let mut headers = vec![
         serde_json::json!({"name": "From", "value": from}),
         serde_json::json!({"name": "To", "value": "me@example.com"}),
@@ -240,7 +252,12 @@ async fn stored_thread_missing_own_reply_is_read_live() {
         .await;
     let client = "Client <client@example.com>";
     let m1 = msg_json("m1", &["INBOX"], client, serde_json::json!([]));
-    let m2 = msg_json("m2", &["SENT"], "Me <me@example.com>", serde_json::json!([]));
+    let m2 = msg_json(
+        "m2",
+        &["SENT"],
+        "Me <me@example.com>",
+        serde_json::json!([]),
+    );
     let m3 = msg_json("m3", &["INBOX", "IMPORTANT"], client, serde_json::json!([]));
     mount_message(&server, "m1", m1.clone()).await;
     mount_message(&server, "m2", m2.clone()).await;
@@ -311,11 +328,20 @@ async fn complete_stored_thread_keeps_real_labels() {
 // GML-05: a line break in Subject / In-Reply-To / References cannot add headers.
 #[test]
 fn header_values_with_line_breaks_are_rejected() {
-    use super::compose::{compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment};
+    use super::compose::{
+        compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment,
+    };
     let inject = "Hello\r\nBcc: evil@evil.com";
     let err = compose_rfc2822("alice@example.com", inject, "body", None, None).unwrap_err();
     assert!(err.to_string().contains("Subject"), "{err}");
-    assert!(compose_rfc2822("alice@example.com", "S", "b", Some("<a@b>\r\nBcc: e@e"), None).is_err());
+    assert!(compose_rfc2822(
+        "alice@example.com",
+        "S",
+        "b",
+        Some("<a@b>\r\nBcc: e@e"),
+        None
+    )
+    .is_err());
     assert!(compose_rfc2822("alice@example.com", "S", "b", None, Some("<a@b>\nBcc: e@e")).is_err());
 
     let att = |mime: &str, name: &str| OutgoingAttachment {
@@ -324,18 +350,43 @@ fn header_values_with_line_breaks_are_rejected() {
         data: b"x".to_vec(),
     };
     let to = ComposeRecipients::to_only("alice@example.com");
-    assert!(compose_rfc2822_with_attachments(to, inject, "b", &[att("text/plain", "a.txt")], None, None).is_err());
     assert!(compose_rfc2822_with_attachments(
-        to, "S", "b", &[att("text/plain\r\nBcc: e@e", "a.txt")], None, None
+        to,
+        inject,
+        "b",
+        &[att("text/plain", "a.txt")],
+        None,
+        None
+    )
+    .is_err());
+    assert!(compose_rfc2822_with_attachments(
+        to,
+        "S",
+        "b",
+        &[att("text/plain\r\nBcc: e@e", "a.txt")],
+        None,
+        None
     )
     .is_err());
     let raw = compose_rfc2822_with_attachments(
-        to, "S", "b", &[att("text/plain", "a\r\nBcc: e@e\t.txt")], None, None,
+        to,
+        "S",
+        "b",
+        &[att("text/plain", "a\r\nBcc: e@e\t.txt")],
+        None,
+        None,
     )
     .unwrap();
     assert!(!raw.contains("\r\nBcc:"), "{raw}");
     // Ordinary values still pass, non-ASCII subjects are encoded.
-    let raw = compose_rfc2822("alice@example.com", "Réunion", "b", Some("<a@b>"), Some("<z@y> <a@b>")).unwrap();
+    let raw = compose_rfc2822(
+        "alice@example.com",
+        "Réunion",
+        "b",
+        Some("<a@b>"),
+        Some("<z@y> <a@b>"),
+    )
+    .unwrap();
     assert!(raw.contains("Subject: =?UTF-8?B?"));
     assert!(raw.contains("In-Reply-To: <a@b>\r\n"));
 }
@@ -349,10 +400,7 @@ fn mime_parts(raw: &str, ctype: &str) -> Vec<String> {
             if !head.contains(ctype) || !head.contains("base64") {
                 return None;
             }
-            let b64: String = body
-                .lines()
-                .take_while(|l| !l.starts_with("--"))
-                .collect();
+            let b64: String = body.lines().take_while(|l| !l.starts_with("--")).collect();
             String::from_utf8(STANDARD.decode(b64.trim()).ok()?).ok()
         })
         .collect()
@@ -374,13 +422,19 @@ fn plain_text_body_is_sent_as_text_and_escaped_html() {
     let html = mime_parts(&raw, "text/html");
     assert_eq!(html.len(), 1);
     assert!(html[0].contains("&lt;jean@example.com&gt;"), "{}", html[0]);
-    assert!(html[0].contains("a &lt; b &amp;&amp; c &gt; d<br>"), "{}", html[0]);
+    assert!(
+        html[0].contains("a &lt; b &amp;&amp; c &gt; d<br>"),
+        "{}",
+        html[0]
+    );
 }
 
 // GML-06: HTML bodies stay single-part HTML; attachments keep the alternative.
 #[test]
 fn html_body_and_attachments_keep_their_shape() {
-    use super::compose::{compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment};
+    use super::compose::{
+        compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment,
+    };
     let raw = compose_rfc2822("a@b.c", "S", "<div>Hi</div>", None, None).unwrap();
     assert!(raw.contains("MIME-Version: 1.0"));
     assert!(!raw.contains("multipart/alternative"));
@@ -449,7 +503,12 @@ async fn reply_uses_reply_to_header() {
 // GML-07: without Reply-To the reply goes to From; "RE:" is not doubled.
 #[tokio::test]
 async fn reply_falls_back_to_from_and_keeps_existing_re_prefix() {
-    let mut orig = msg_json("m1", &["INBOX"], "Ann <ann@x.example>", serde_json::json!([]));
+    let mut orig = msg_json(
+        "m1",
+        &["INBOX"],
+        "Ann <ann@x.example>",
+        serde_json::json!([]),
+    );
     orig["payload"]["headers"][2]["value"] = serde_json::json!("RE: Quote");
     let raw = reply_to_raw(orig, Some("RE: Quote")).await;
     assert_eq!(raw.lines().next().unwrap(), "To: Ann <ann@x.example>");
@@ -458,7 +517,12 @@ async fn reply_falls_back_to_from_and_keeps_existing_re_prefix() {
 // GML-07: replying to one's own sent message addresses its recipients.
 #[tokio::test]
 async fn reply_to_own_sent_message_goes_to_its_recipients() {
-    let orig = msg_json("m1", &["SENT"], "Me <me@example.com>", serde_json::json!([]));
+    let orig = msg_json(
+        "m1",
+        &["SENT"],
+        "Me <me@example.com>",
+        serde_json::json!([]),
+    );
     let raw = reply_to_raw(orig, None).await;
     assert_eq!(raw.lines().next().unwrap(), "To: me@example.com");
 }
@@ -562,7 +626,11 @@ async fn deleted_message_is_skipped_and_cursor_advances() {
     history_with_m1(&server).await;
     Mock::given(method("GET"))
         .and(path("/gmail/v1/users/me/messages/m1"))
-        .respond_with(google_error(404, "notFound", "Requested entity was not found."))
+        .respond_with(google_error(
+            404,
+            "notFound",
+            "Requested entity was not found.",
+        ))
         .mount(&server)
         .await;
     let c = connector(&server, no_store());
@@ -631,7 +699,12 @@ async fn reply_all_draft_excludes_the_account_owner() {
     mount_message(
         &server,
         "m1",
-        msg_json("m1", &["INBOX"], "Ann <ann@x.example>", serde_json::json!([])),
+        msg_json(
+            "m1",
+            &["INBOX"],
+            "Ann <ann@x.example>",
+            serde_json::json!([]),
+        ),
     )
     .await;
     Mock::given(method("POST"))
@@ -699,7 +772,9 @@ fn long_non_ascii_subject_is_folded_into_valid_encoded_words() {
 // GML-20 (b, c, d): RFC 2231 file names, quoted specials, bare EAI address.
 #[test]
 fn names_and_addresses_are_written_in_valid_header_syntax() {
-    use super::compose::{compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment};
+    use super::compose::{
+        compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment,
+    };
     let att = OutgoingAttachment {
         filename: "café.pdf".into(),
         mime_type: "application/pdf".into(),
@@ -742,8 +817,14 @@ async fn ids_cannot_change_the_endpoint() {
         .iter()
         .map(|r| r.url.path().to_string())
         .collect();
-    assert!(paths.contains(&"/gmail/v1/users/me/threads/abc%2F..%2F..%2Flabels".to_string()), "{paths:?}");
-    assert!(paths.contains(&"/gmail/v1/users/me/messages/m1%3Fformat%3Draw".to_string()), "{paths:?}");
+    assert!(
+        paths.contains(&"/gmail/v1/users/me/threads/abc%2F..%2F..%2Flabels".to_string()),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"/gmail/v1/users/me/messages/m1%3Fformat%3Draw".to_string()),
+        "{paths:?}"
+    );
 }
 
 // GML-22: In-Reply-To is not turned into a row id that can never match.
@@ -769,7 +850,12 @@ fn in_reply_to_does_not_become_a_bogus_reply_to_id() {
 fn message_without_id_is_skipped() {
     let c = GmailConnector::new("gmail", None, no_store(), 30);
     let db = Database::open_in_memory().unwrap();
-    let mut json = msg_json("x", &["INBOX"], "Ann <ann@x.example>", serde_json::json!([]));
+    let mut json = msg_json(
+        "x",
+        &["INBOX"],
+        "Ann <ann@x.example>",
+        serde_json::json!([]),
+    );
     json.as_object_mut().unwrap().remove("id");
     let msg: crate::api::GmailMessage = serde_json::from_value(json).unwrap();
     c.store_message(&db, &msg).unwrap();
@@ -802,7 +888,12 @@ async fn forward_carries_the_original_attachments() {
         .await;
     let c = connector(&server, no_store());
     let id = c
-        .forward("m1", "t1", "bob@example.com", void_core::connector::ForwardOptions::default())
+        .forward(
+            "m1",
+            "t1",
+            "bob@example.com",
+            void_core::connector::ForwardOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(id, "f1");
@@ -847,14 +938,18 @@ async fn archive_and_unarchive_reach_gmail() {
         .await;
     Mock::given(method("POST"))
         .and(path("/gmail/v1/users/me/messages/batchModify"))
-        .and(body_partial_json(serde_json::json!({"ids": ["m1"], "removeLabelIds": ["INBOX"]})))
+        .and(body_partial_json(
+            serde_json::json!({"ids": ["m1"], "removeLabelIds": ["INBOX"]}),
+        ))
         .respond_with(ResponseTemplate::new(204))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
         .and(path("/gmail/v1/users/me/threads/t1/modify"))
-        .and(body_partial_json(serde_json::json!({"addLabelIds": ["INBOX"]})))
+        .and(body_partial_json(
+            serde_json::json!({"addLabelIds": ["INBOX"]}),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "t1"})))
         .expect(1)
         .mount(&server)
@@ -881,7 +976,9 @@ async fn start_sync_stops_when_cancelled() {
         .await;
     Mock::given(method("GET"))
         .and(path("/gmail/v1/users/me/history"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId": "5"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId": "5"})),
+        )
         .mount(&server)
         .await;
     let db = std::sync::Arc::new(Database::open_in_memory().unwrap());
@@ -892,10 +989,13 @@ async fn start_sync_stops_when_cancelled() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         stopper.cancel();
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), c.start_sync(db.clone(), cancel))
-        .await
-        .expect("loop must stop on cancel")
-        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        c.start_sync(db.clone(), cancel),
+    )
+    .await
+    .expect("loop must stop on cancel")
+    .unwrap();
     assert_eq!(
         db.get_sync_state("gmail", "history_id").unwrap().as_deref(),
         Some("5")
@@ -921,7 +1021,12 @@ async fn refresh_renews_the_token_after_a_401() {
     mount_message(
         &server,
         "m1",
-        msg_json("m1", &["INBOX"], "Ann <ann@x.example>", serde_json::json!([])),
+        msg_json(
+            "m1",
+            &["INBOX"],
+            "Ann <ann@x.example>",
+            serde_json::json!([]),
+        ),
     )
     .await;
     let db = Database::open_in_memory().unwrap();

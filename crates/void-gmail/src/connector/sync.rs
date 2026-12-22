@@ -352,12 +352,18 @@ impl GmailConnector {
         let fetch = |inline, attachment_id, mime: &'static str| {
             let charset = msg.body_charset(mime);
             async move {
-                super::api_methods::resolve_body_part(api, id, inline, attachment_id, charset.as_deref())
-                    .await
-                    .unwrap_or_else(|e| {
-                        warn!(message_id = %id, "gmail: {mime} body not fetched: {e}");
-                        None
-                    })
+                super::api_methods::resolve_body_part(
+                    api,
+                    id,
+                    inline,
+                    attachment_id,
+                    charset.as_deref(),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(message_id = %id, "gmail: {mime} body not fetched: {e}");
+                    None
+                })
             }
         };
         let text = fetch(msg.text_body(), msg.text_body_attachment_id(), "text/plain").await;

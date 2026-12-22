@@ -261,9 +261,10 @@ async fn initial_sync_stores_all_pages_in_db() {
     Mock::given(method("GET"))
         .and(path("/calendar/v3/calendars/primary/events"))
         .and(query_param_is_missing("singleEvents"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r#"{"items": [], "nextSyncToken": "sync123"}"#,
-        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"items": [], "nextSyncToken": "sync123"}"#),
+        )
         .mount(&mock_server)
         .await;
 

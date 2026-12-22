@@ -52,7 +52,10 @@ pub struct RedirectWait<'a> {
 /// ends at `timeout` even if nothing ever connects.
 ///
 /// Blocking: call it from `tokio::task::spawn_blocking` in async code.
-pub fn wait_for_redirect(listener: &TcpListener, wait: RedirectWait<'_>) -> Result<String, OAuthError> {
+pub fn wait_for_redirect(
+    listener: &TcpListener,
+    wait: RedirectWait<'_>,
+) -> Result<String, OAuthError> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + wait.timeout;
     let timed_out = || {
@@ -82,7 +85,9 @@ pub fn wait_for_redirect(listener: &TcpListener, wait: RedirectWait<'_>) -> Resu
         stream.set_nonblocking(false).ok();
         let remaining = deadline.saturating_duration_since(Instant::now());
         stream
-            .set_read_timeout(Some(remaining.clamp(Duration::from_millis(100), Duration::from_secs(10))))
+            .set_read_timeout(Some(
+                remaining.clamp(Duration::from_millis(100), Duration::from_secs(10)),
+            ))
             .ok();
 
         let mut request_line = String::new();
@@ -103,13 +108,21 @@ pub fn wait_for_redirect(listener: &TcpListener, wait: RedirectWait<'_>) -> Resu
 
         if !is_callback_request(&path) {
             debug!(path = %path, "oauth: ignoring a request that is not the redirect");
-            respond(&mut stream, "HTTP/1.1 404 Not Found", &page(wait.provider, Page::Waiting));
+            respond(
+                &mut stream,
+                "HTTP/1.1 404 Not Found",
+                &page(wait.provider, Page::Waiting),
+            );
             continue;
         }
 
         let outcome = parse_callback_path(&path, wait.expected_state, wait.provider);
         match &outcome {
-            Ok(_) => respond(&mut stream, "HTTP/1.1 200 OK", &page(wait.provider, Page::Done)),
+            Ok(_) => respond(
+                &mut stream,
+                "HTTP/1.1 200 OK",
+                &page(wait.provider, Page::Done),
+            ),
             Err(_) => respond(
                 &mut stream,
                 "HTTP/1.1 400 Bad Request",
@@ -351,7 +364,10 @@ mod tests {
             let redirect = get(port, "/callback?code=the-code&state=st");
             (favicon, redirect)
         });
-        assert_eq!(wait_for_redirect(&listener, wait("st")).unwrap(), "the-code");
+        assert_eq!(
+            wait_for_redirect(&listener, wait("st")).unwrap(),
+            "the-code"
+        );
         let (favicon, redirect) = browser.join().unwrap();
         assert!(favicon.contains("404 Not Found"));
         assert!(redirect.contains("200 OK"));
@@ -447,8 +463,8 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        let err = load_json::<serde_json::Value>(&dir.path().join("none"), "test token")
-            .unwrap_err();
+        let err =
+            load_json::<serde_json::Value>(&dir.path().join("none"), "test token").unwrap_err();
         assert!(err.to_string().contains("void setup"));
     }
 }
