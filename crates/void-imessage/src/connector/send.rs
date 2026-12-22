@@ -4,9 +4,11 @@
 //! is the only supported, non-SIP-violating automation mechanism provided by macOS.
 //!
 //! In accordance with the Void golden rule (never report a send as sent without
-//! server confirmation), sending does not return immediately after `osascript`
-//! completes. Instead, it waits for the sent row to be committed to `chat.db`
-//! with `is_from_me = 1`, and extracts the real message GUID.
+//! confirmation), sending does not return immediately after `osascript`
+//! completes. It waits until Messages writes a new outgoing row for the exact
+//! target in `chat.db` (a ROWID above the one recorded before the send) and
+//! marks it sent (`is_sent = 1`, `error = 0`). That proves Messages accepted
+//! and sent the message; it does not prove delivery to the recipient.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -218,70 +220,120 @@ pub async fn execute_applescript(script: &str) -> Result<()> {
     Ok(())
 }
 
-/// Query `chat.db` for the most recent outgoing message to `to` sent after `sent_after_apple_time`.
+/// Highest `message.ROWID` in the store; rows written by a send come after it.
+pub fn max_rowid(conn: &rusqlite::Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| {
+        r.get(0)
+    })?)
+}
+
+/// State of a send in `chat.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SentCheck {
+    /// Not (all) written or not marked sent yet.
+    Pending,
+    /// Every expected row is written and sent; the GUID of the last one.
+    Sent(String),
+    /// Messages wrote the row with an error code: the send failed.
+    Failed(i64),
+}
+
+/// Look for the outgoing rows a send to `target` wrote after `after_rowid`.
 ///
-/// Matching deliberately avoids `LIKE`. The recipient is caller data, and in a
-/// `LIKE` pattern `%` and `_` are wildcards: the address `a_b@example.com`
-/// would match the unrelated handle `axb@example.com` and confirm a send that
-/// never happened, returning the GUID of somebody else's conversation.
-/// `INSTR` and `SUBSTR` compare literal text, so no escaping is needed and no
-/// input is special.
+/// Only rows newer than the snapshot taken before the send count, so an older
+/// message (an earlier send to the same person, a message typed by the user)
+/// cannot confirm this one. The chat must match exactly: the group GUID for a
+/// chat target, the handle (or a phone number differing only by country
+/// code, in a 1:1 chat) for a buddy. `expected` is the number of messages the
+/// script sends (2 for a file with a caption).
 ///
-/// The empty-string guards matter for the same reason: `INSTR(x, '')` is 1 and
-/// a zero-length suffix comparison is trivially true, so an empty handle or an
-/// empty recipient would match every outgoing row.
+/// Matching deliberately avoids `LIKE`: in a pattern `%` and `_` are
+/// wildcards, so `a_b@example.com` would match `axb@example.com`. `SUBSTR`
+/// compares literal text.
 pub fn find_sent_message(
     conn: &rusqlite::Connection,
-    to: &str,
-    sent_after_apple_time: i64,
-) -> Result<Option<String>> {
-    // `chat.db` normalizes handles, so the stored form may omit the country
-    // code the caller passed (or carry one the caller omitted). Compare in both
-    // directions by literal suffix.
+    target: &SendTarget,
+    after_rowid: i64,
+    expected: usize,
+) -> Result<SentCheck> {
+    let (chat_guid, handle) = match target {
+        SendTarget::Chat { guid } => (Some(guid.as_str()), None),
+        SendTarget::Buddy { handle, .. } => (None, Some(handle.as_str())),
+    };
+    // `chat.db` normalizes phone handles, so the stored form may omit the
+    // country code the caller passed (or carry one the caller omitted).
+    // The suffix rules only apply to phone-like values of 7+ characters and
+    // never to group chats.
     let mut stmt = conn.prepare(
-        "SELECT m.guid
+        "SELECT m.guid, COALESCE(m.error, 0), COALESCE(m.is_sent, 0)
          FROM message m
          LEFT JOIN handle h ON m.handle_id = h.ROWID
          LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
          LEFT JOIN chat c ON c.ROWID = cmj.chat_id
          WHERE m.is_from_me = 1
-           AND m.date >= ?1
-           AND LENGTH(?2) > 0
+           AND m.ROWID > ?1
            AND (
-                h.id = ?2
-                OR c.chat_identifier = ?2
-                OR INSTR(c.guid, ?2) > 0
-                OR (LENGTH(h.id) > 0 AND SUBSTR(?2, -LENGTH(h.id)) = h.id)
-                OR (LENGTH(h.id) > 0 AND SUBSTR(h.id, -LENGTH(?2)) = ?2)
+                (?2 IS NOT NULL AND c.guid = ?2)
+                OR (?3 IS NOT NULL AND LENGTH(?3) > 0 AND COALESCE(c.style, 45) <> 43 AND (
+                     h.id = ?3
+                     OR c.chat_identifier = ?3
+                     OR (LENGTH(h.id) >= 7 AND LENGTH(?3) >= 7 AND (
+                         SUBSTR(?3, -LENGTH(h.id)) = h.id
+                         OR SUBSTR(h.id, -LENGTH(?3)) = ?3))
+                ))
            )
-         ORDER BY m.date DESC
-         LIMIT 1",
+         ORDER BY m.ROWID ASC",
     )?;
+    let rows = stmt
+        .query_map(rusqlite::params![after_rowid, chat_guid, handle], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let mut rows = stmt.query(rusqlite::params![sent_after_apple_time, to])?;
+    if let Some((_, error, _)) = rows.iter().find(|(_, error, _)| *error != 0) {
+        return Ok(SentCheck::Failed(*error));
+    }
+    if rows.len() < expected.max(1) || rows.iter().any(|(_, _, sent)| *sent == 0) {
+        return Ok(SentCheck::Pending);
+    }
+    Ok(rows
+        .last()
+        .map(|(guid, _, _)| SentCheck::Sent(guid.clone()))
+        .unwrap_or(SentCheck::Pending))
+}
 
-    if let Some(row) = rows.next()? {
-        let guid: String = row.get(0)?;
-        Ok(Some(guid))
-    } else {
-        Ok(None)
+/// Number of messages the script for `content` sends.
+fn expected_rows(content: &MessageContent) -> usize {
+    match content {
+        MessageContent::File {
+            caption: Some(caption),
+            ..
+        } if !caption.trim().is_empty() => 2,
+        _ => 1,
     }
 }
 
-/// Sends an iMessage and waits until `chat.db` records it, returning the confirmed message GUID.
+/// Sends an iMessage and waits until `chat.db` records it as sent. Returns
+/// the id sync stores the message under (`imessage_<connection>_<guid>`).
 pub async fn send_and_confirm(
     db_path: &Path,
+    connection_id: &str,
     to: &str,
     content: &MessageContent,
     timeout: Duration,
 ) -> Result<String> {
     let script = build_applescript(to, content)?;
+    let target = parse_target(to);
+    let expected = expected_rows(content);
 
-    // Record the current timestamp in Apple's epoch (seconds or nanoseconds since 2001).
-    // In chat.db modern macOS stores nanoseconds since 2001-01-01.
-    // 1 second buffer before sending to avoid missing fast inserts.
-    let now_unix = chrono::Utc::now().timestamp();
-    let sent_after_apple_time = (now_unix - store::APPLE_EPOCH_OFFSET - 2) * 1_000_000_000;
+    let baseline = {
+        let conn = store::open_read_only(db_path)?;
+        max_rowid(&conn)?
+    };
 
     execute_applescript(&script).await?;
 
@@ -291,16 +343,23 @@ pub async fn send_and_confirm(
     while Instant::now() < deadline {
         tokio::time::sleep(poll_interval).await;
 
-        if let Ok(conn) = store::open_read_only(db_path) {
-            if let Ok(Some(guid)) = find_sent_message(&conn, to, sent_after_apple_time) {
-                return Ok(guid);
-            }
+        let Ok(conn) = store::open_read_only(db_path) else {
+            continue;
+        };
+        match find_sent_message(&conn, &target, baseline, expected) {
+            Ok(SentCheck::Sent(guid)) => return Ok(format!("imessage_{connection_id}_{guid}")),
+            Ok(SentCheck::Failed(code)) => anyhow::bail!(
+                "Messages.app reported the send to {to} as failed (error {code}); \
+                 the message was not sent"
+            ),
+            Ok(SentCheck::Pending) | Err(_) => {}
         }
     }
 
     // If confirmation times out, don't pretend success.
     anyhow::bail!(
-        "message was dispatched to Messages.app but not confirmed in chat.db within {:?}",
+        "message was handed to Messages.app but chat.db did not record it as sent within {:?}; \
+         do not assume it was sent",
         timeout
     )
 }

@@ -149,6 +149,7 @@ impl Connector for ImessageConnector {
         {
             send::send_and_confirm(
                 &self.db_path,
+                &self.config_id,
                 to,
                 &content,
                 std::time::Duration::from_secs(15),
@@ -178,6 +179,7 @@ impl Connector for ImessageConnector {
             };
             send::send_and_confirm(
                 &self.db_path,
+                &self.config_id,
                 &to,
                 &content,
                 std::time::Duration::from_secs(15),
