@@ -65,7 +65,8 @@ fn build(
             backfill_days,
             include_transcript(&connection.settings),
             poll_secs,
-        ),
+        )
+        .with_retention_days(sync.retention_days()),
     ))
 }
 

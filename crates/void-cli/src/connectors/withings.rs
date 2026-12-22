@@ -61,15 +61,18 @@ fn build(
     let poll_secs =
         sync.poll_interval_secs(void_withings::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS);
 
-    Ok(Arc::new(void_withings::connector::WithingsConnector::new(
-        &connection.id,
-        client_id,
-        client_secret,
-        store_path,
-        streams,
-        backfill_days,
-        poll_secs,
-    )))
+    Ok(Arc::new(
+        void_withings::connector::WithingsConnector::new(
+            &connection.id,
+            client_id,
+            client_secret,
+            store_path,
+            streams,
+            backfill_days,
+            poll_secs,
+        )
+        .with_retention_days(sync.retention_days()),
+    ))
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {

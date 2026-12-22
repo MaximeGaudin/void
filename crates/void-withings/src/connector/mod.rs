@@ -26,6 +26,13 @@ pub struct WithingsConnector {
 }
 
 impl WithingsConnector {
+    /// Clamp the first sync to the database's retention window
+    /// ([`crate::effective_backfill_days`]).
+    pub fn with_retention_days(mut self, retention_days: u64) -> Self {
+        self.backfill_days = crate::effective_backfill_days(self.backfill_days, retention_days);
+        self
+    }
+
     pub fn new(
         connection_id: &str,
         client_id: String,

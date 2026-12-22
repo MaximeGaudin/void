@@ -223,7 +223,7 @@ include_transcript = true
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `api_key` | — | required; the key from Circleback → Settings → API |
-| `backfill_days` | 365 | how far back the first sync reaches |
+| `backfill_days` | 365 | how far back the first sync reaches, capped at `[sync] retention_days` (default 15) unless retention is off (`0`): older items would be deleted within a day |
 | `include_transcript` | `true` | import the transcript (in five-minute chunks); set to `false` to keep only notes and action items |
 
 Each meeting yields one conversation named after the meeting, with:
@@ -331,7 +331,7 @@ backfill_days = 365
 | `client_id` | — | required; from the Withings developer dashboard |
 | `client_secret` | — | required; from the same place |
 | `streams` | all six | any of `measures`, `activity`, `sleep`, `workouts`, `heart`, `devices` — omit the key for all of them |
-| `backfill_days` | 365 | how far back the first sync reaches |
+| `backfill_days` | 365 | how far back the first sync reaches, capped at `[sync] retention_days` (default 15) unless retention is off (`0`): older items would be deleted within a day |
 
 ### What lands in the inbox
 
