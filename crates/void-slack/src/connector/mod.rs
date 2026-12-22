@@ -58,6 +58,8 @@ pub struct SlackConnector {
     /// Last error that makes event-subscription auto-repair impossible
     /// (rejected refresh token), reported by `health_check`.
     pub(crate) config_token_error: Mutex<Option<String>>,
+    /// The authorizing user's id (from `auth.test`), to flag own messages.
+    pub(crate) self_user_id: std::sync::OnceLock<String>,
     /// Workspace users, shared by every sync path.
     pub(crate) users: users::UserDirectory,
     pub(crate) socket_timing: socket_mode::SocketTiming,
@@ -123,6 +125,7 @@ impl SlackConnector {
             config_token_error: Mutex::new(None),
             users: users::UserDirectory::default(),
             socket_timing: socket_mode::SocketTiming::default(),
+            self_user_id: std::sync::OnceLock::new(),
             downloads_wanted: tokio::sync::Notify::new(),
             download_lock: tokio::sync::Mutex::new(()),
             files_host_override: None,

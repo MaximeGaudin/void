@@ -657,7 +657,42 @@ impl SlackConnector {
                 return Ok(false);
             }
         }
-        Ok(db.upsert_message(message)?)
+        Ok(db.upsert_message(&self.flag_own(message))?)
+    }
+
+    /// Mark a message sent by the authorizing user (`is_from_me`), so
+    /// `new_message` hooks skip the user's own messages.
+    pub(crate) fn flag_own(&self, message: &Message) -> Message {
+        let mut message = message.clone();
+        if self.self_user_id.get() == Some(&message.sender) {
+            let meta = message
+                .metadata
+                .get_or_insert_with(|| serde_json::json!({}));
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("is_from_me".into(), serde_json::Value::Bool(true));
+            }
+        }
+        message
+    }
+
+    /// Learn the authorizing user's id once (best effort).
+    pub(crate) async fn load_self_user_id(&self) {
+        if self.self_user_id.get().is_some() {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(15), self.api.auth_test()).await {
+            Ok(Ok(resp)) => {
+                if let Some(id) = resp.user_id {
+                    let _ = self.self_user_id.set(id);
+                }
+            }
+            Ok(Err(e)) => {
+                warn!(connection_id = %self.connection_id, error = %e, "auth.test failed; own messages are not flagged")
+            }
+            Err(_) => {
+                warn!(connection_id = %self.connection_id, "auth.test timed out; own messages are not flagged")
+            }
+        }
     }
 }
 

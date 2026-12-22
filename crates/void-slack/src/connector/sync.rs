@@ -90,7 +90,8 @@ impl SlackConnector {
         let oldest_ts = backfill_window_start().to_string();
 
         info!(connection_id = %self.connection_id, since = %oldest_ts, "starting Slack backfill (last 7 days)");
-        self.fetch_history(db, &oldest_ts, "backfill").await
+        // A week of history is not news: no `new_message` hooks for it.
+        void_core::hooks::without_hooks(self.fetch_history(db, &oldest_ts, "backfill")).await
     }
 
     /// Fetch what was missed since the last sync.
@@ -322,7 +323,13 @@ impl SlackConnector {
         Ok(failed)
     }
 
+    /// Sync saved-for-later items. Saved items are old messages: storing
+    /// them fires no `new_message` hook.
     pub(crate) async fn sync_saved(&self, db: &Database) -> anyhow::Result<()> {
+        void_core::hooks::without_hooks(self.sync_saved_inner(db)).await
+    }
+
+    async fn sync_saved_inner(&self, db: &Database) -> anyhow::Result<()> {
         use std::collections::HashSet;
 
         use tracing::warn;

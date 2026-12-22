@@ -37,6 +37,11 @@ impl Connector for SlackConnector {
         db: Arc<Database>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = self.load_self_user_id() => {}
+        }
+
         let needs_backfill = db
             .get_sync_state(&self.connection_id, "backfill_done")?
             .is_none();

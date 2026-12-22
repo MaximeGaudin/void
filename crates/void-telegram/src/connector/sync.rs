@@ -34,7 +34,14 @@ pub(super) async fn run_sync(
 
     let backfill_task = async {
         let mut source = super::backfill::ClientHistory { client };
-        match super::backfill::backfill_dialogs(&mut source, db, connection_id).await {
+        // History is not news: the backfill fires no `new_message` hooks.
+        match void_core::hooks::without_hooks(super::backfill::backfill_dialogs(
+            &mut source,
+            db,
+            connection_id,
+        ))
+        .await
+        {
             Ok(0) => {}
             Ok(failed) => {
                 warn!(
@@ -250,6 +257,8 @@ pub(crate) fn conversation_kind(peer: &Peer) -> ConversationKind {
 pub(crate) struct TgMessageFields {
     pub id: i32,
     pub date: i64,
+    /// Sent by this account.
+    pub outgoing: bool,
     pub sender_id: Option<String>,
     pub sender_name: Option<String>,
     pub reply_to: Option<i32>,
@@ -263,6 +272,7 @@ impl TgMessageFields {
         Self {
             id: msg.id(),
             date: msg.date().as_second(),
+            outgoing: msg.outgoing(),
             sender_id: msg.sender().map(|s| s.id().to_string()),
             sender_name: msg.sender().and_then(|s| s.name().map(|n| n.to_string())),
             reply_to: msg.reply_to_message_id(),
@@ -285,6 +295,19 @@ fn tg_message_to_void(
         chat_id,
         conv_id,
     )
+}
+
+/// Add `is_from_me: true` to an outgoing message's metadata, so
+/// `new_message` hooks skip messages this account sent.
+fn own_flag(metadata: Option<serde_json::Value>, outgoing: bool) -> Option<serde_json::Value> {
+    if !outgoing {
+        return metadata;
+    }
+    let mut meta = metadata.unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("is_from_me".into(), serde_json::Value::Bool(true));
+    }
+    Some(meta)
 }
 
 /// Map a Telegram message of chat `chat_id` to a stored message. The chat id
@@ -313,7 +336,7 @@ pub(crate) fn build_void_message(
             .reply_to
             .map(|id| ids::message_external_id(connection_id, chat_id, id)),
         media_type: f.media_type.clone(),
-        metadata: f.metadata.clone(),
+        metadata: own_flag(f.metadata.clone(), f.outgoing),
         context_id: Some(ids::conversation_external_id(connection_id, chat_id)),
         context: None,
     }
@@ -354,6 +377,32 @@ mod tests {
         );
         db.upsert_message(&m).unwrap();
         m.id
+    }
+
+    /// CORE-04: an outgoing message is flagged so hooks skip it.
+    #[test]
+    fn outgoing_messages_are_flagged_as_own() {
+        let own = build_void_message(
+            &TgMessageFields {
+                id: 1,
+                outgoing: true,
+                ..Default::default()
+            },
+            "tg",
+            "42",
+            "tg-42",
+        );
+        assert_eq!(own.metadata.unwrap()["is_from_me"], true);
+        let other = build_void_message(
+            &TgMessageFields {
+                id: 2,
+                ..Default::default()
+            },
+            "tg",
+            "42",
+            "tg-42",
+        );
+        assert!(other.metadata.is_none());
     }
 
     /// TG-08: a channel deletion removes the message of that channel only.

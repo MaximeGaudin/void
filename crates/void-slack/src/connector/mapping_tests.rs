@@ -207,3 +207,32 @@ async fn ts_collision_across_channels_does_not_overwrite() {
     assert_eq!(stored.body.as_deref(), Some("first"));
     assert_eq!(stored.conversation_id, "test-slack-G1");
 }
+
+/// CORE-04: messages sent by the authorizing user are flagged `is_from_me`
+/// so `new_message` hooks skip them.
+#[tokio::test]
+async fn own_messages_are_flagged() {
+    let connector = test_connector("http://127.0.0.1:9");
+    connector.self_user_id.set("UME".into()).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    db.upsert_conversation(&map_conversation(
+        &private_channel(),
+        "test-slack",
+        &Default::default(),
+    ))
+    .unwrap();
+    for (ts, user) in [("1741700000.000100", "UME"), ("1741700001.000100", "")] {
+        let ev = serde_json::json!({"event": {"type": "message", "channel": "G1", "ts": ts, "user": user, "text": "x"}});
+        connector.handle_socket_event(&ev, &db).await;
+    }
+    let mine = db
+        .get_message("test-slack-1741700000.000100")
+        .unwrap()
+        .unwrap();
+    assert_eq!(mine.metadata.unwrap()["is_from_me"], true);
+    let other = db
+        .get_message("test-slack-1741700001.000100")
+        .unwrap()
+        .unwrap();
+    assert!(other.metadata.unwrap().get("is_from_me").is_none());
+}
