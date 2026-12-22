@@ -298,6 +298,33 @@ async fn sync_measures(
     Ok(stats)
 }
 
+/// Store the messages of one stream in one transaction and count them.
+/// `to_message` returns `None` for an item that is not worth a row.
+fn write_stream<T>(
+    db: &Database,
+    connection_id: &str,
+    stream: Stream,
+    items: &[T],
+    progress: &mut Option<BackfillProgress>,
+    to_message: impl Fn(&T, &str, &str) -> Option<Message>,
+) -> anyhow::Result<SyncStats> {
+    let conv_id = conversation_id(connection_id, stream);
+    let messages: Vec<Message> = items
+        .iter()
+        .filter_map(|item| to_message(item, connection_id, &conv_id))
+        .collect();
+    db.upsert_messages(&messages)?;
+    let stats = SyncStats {
+        seen: items.len() as u64,
+        imported: messages.len() as u64,
+    };
+    if let Some(p) = progress.as_mut() {
+        p.inc(stats.seen);
+        p.inc_secondary(stats.imported);
+    }
+    Ok(stats)
+}
+
 async fn sync_activity(
     client: &WithingsClient,
     db: &Arc<Database>,
@@ -309,26 +336,18 @@ async fn sync_activity(
     let activities = client
         .activities(&to_ymd(start), &window_end_ymd(now))
         .await?;
-    let conv_id = conversation_id(connection_id, Stream::Activity);
-    let mut stats = SyncStats::default();
-
-    for activity in &activities {
-        stats.seen += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc(1);
-        }
-        // A day with no steps at all is a day the watch was not worn.
-        if activity.steps.unwrap_or(0) == 0 && activity.totalcalories.is_none() {
-            continue;
-        }
-        db.upsert_message(&activity_message(activity, connection_id, &conv_id))?;
-        stats.imported += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc_secondary(1);
-        }
-    }
-
-    Ok(stats)
+    write_stream(
+        db,
+        connection_id,
+        Stream::Activity,
+        &activities,
+        progress,
+        |activity, connection_id, conv_id| {
+            // A day with no steps at all is a day the watch was not worn.
+            let worn = activity.steps.unwrap_or(0) != 0 || activity.totalcalories.is_some();
+            worn.then(|| activity_message(activity, connection_id, conv_id))
+        },
+    )
 }
 
 async fn sync_sleep(
@@ -342,22 +361,14 @@ async fn sync_sleep(
     let series = client
         .sleep_summaries(&to_ymd(start), &window_end_ymd(now))
         .await?;
-    let conv_id = conversation_id(connection_id, Stream::Sleep);
-    let mut stats = SyncStats::default();
-
-    for night in &series {
-        stats.seen += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc(1);
-        }
-        db.upsert_message(&sleep_message(night, connection_id, &conv_id))?;
-        stats.imported += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc_secondary(1);
-        }
-    }
-
-    Ok(stats)
+    write_stream(
+        db,
+        connection_id,
+        Stream::Sleep,
+        &series,
+        progress,
+        |n, c, v| Some(sleep_message(n, c, v)),
+    )
 }
 
 async fn sync_workouts(
@@ -371,22 +382,14 @@ async fn sync_workouts(
     let workouts = client
         .workouts(&to_ymd(start), &window_end_ymd(now))
         .await?;
-    let conv_id = conversation_id(connection_id, Stream::Workouts);
-    let mut stats = SyncStats::default();
-
-    for workout in &workouts {
-        stats.seen += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc(1);
-        }
-        db.upsert_message(&workout_message(workout, connection_id, &conv_id))?;
-        stats.imported += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc_secondary(1);
-        }
-    }
-
-    Ok(stats)
+    write_stream(
+        db,
+        connection_id,
+        Stream::Workouts,
+        &workouts,
+        progress,
+        |w, c, v| Some(workout_message(w, c, v)),
+    )
 }
 
 async fn sync_heart(
@@ -398,22 +401,14 @@ async fn sync_heart(
     progress: &mut Option<BackfillProgress>,
 ) -> anyhow::Result<SyncStats> {
     let measures = client.heart_measures(start, now).await?;
-    let conv_id = conversation_id(connection_id, Stream::Heart);
-    let mut stats = SyncStats::default();
-
-    for measure in &measures {
-        stats.seen += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc(1);
-        }
-        db.upsert_message(&heart_message(measure, connection_id, &conv_id))?;
-        stats.imported += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc_secondary(1);
-        }
-    }
-
-    Ok(stats)
+    write_stream(
+        db,
+        connection_id,
+        Stream::Heart,
+        &measures,
+        progress,
+        |m, c, v| Some(heart_message(m, c, v)),
+    )
 }
 
 async fn sync_devices(
@@ -1044,6 +1039,38 @@ mod poll_tests {
             .await
             .unwrap();
         // The `expect(1)` above checks the second sleep request.
+    }
+
+    /// POLL-27: the shared stream writer stores worn days only, in one go.
+    #[tokio::test]
+    async fn activity_days_without_wear_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/measure"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"status":0,"body":{"activities":[
+                    {"date":"2026-09-01","steps":5000},
+                    {"date":"2026-09-02","steps":0}]}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let stats = sync_once(
+            &client(&server, &token),
+            &db,
+            "w",
+            &[Stream::Activity],
+            30,
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!((stats.seen, stats.imported), (2, 1));
+        assert!(db.message_exists("w", "withings_w_activity_2026-09-01").unwrap());
+        assert!(!db.message_exists("w", "withings_w_activity_2026-09-02").unwrap());
     }
 
     /// POLL-03: an idle device (last session 100 days ago) is stored dated
