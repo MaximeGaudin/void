@@ -70,6 +70,28 @@ fn patch_event_subscriptions_replaces_incomplete() {
     assert!(has_expected_events(&manifest));
 }
 
+/// SLK-17: events the app subscribes to besides void's are kept.
+#[test]
+fn patch_event_subscriptions_keeps_other_events() {
+    let mut manifest = serde_json::json!({
+        "settings": {
+            "event_subscriptions": {
+                "user_events": ["reaction_added", "message.im"]
+            }
+        }
+    });
+    patch_event_subscriptions(&mut manifest);
+    let events: Vec<&str> = manifest["settings"]["event_subscriptions"]["user_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    assert!(has_expected_events(&manifest));
+    assert!(events.contains(&"reaction_added"));
+    assert_eq!(events.len(), 5, "{events:?}");
+}
+
 #[test]
 fn patch_preserves_other_manifest_fields() {
     let mut manifest = serde_json::json!({

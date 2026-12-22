@@ -156,7 +156,8 @@ pub(crate) fn has_expected_events(manifest: &serde_json::Value) -> bool {
         .all(|expected| events.iter().any(|e| e.as_str() == Some(expected)))
 }
 
-/// Patch the manifest in-place to include the expected user events.
+/// Patch the manifest in-place to include the expected user events, keeping
+/// any other subscribed event.
 pub(crate) fn patch_event_subscriptions(manifest: &mut serde_json::Value) {
     let settings = manifest.as_object_mut().and_then(|m| {
         m.entry("settings")
@@ -171,10 +172,18 @@ pub(crate) fn patch_event_subscriptions(manifest: &mut serde_json::Value) {
         .or_insert_with(|| serde_json::json!({}));
 
     if let Some(obj) = event_subs.as_object_mut() {
-        let events: Vec<serde_json::Value> = EXPECTED_USER_EVENTS
-            .iter()
-            .map(|e| serde_json::Value::String(e.to_string()))
-            .collect();
+        // Add the events void needs to whatever the app already subscribes
+        // to; never drop the others.
+        let mut events: Vec<serde_json::Value> = obj
+            .get("user_events")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for expected in EXPECTED_USER_EVENTS {
+            if !events.iter().any(|e| e.as_str() == Some(expected)) {
+                events.push(serde_json::Value::String(expected.to_string()));
+            }
+        }
         obj.insert("user_events".to_string(), serde_json::Value::Array(events));
     }
 }
