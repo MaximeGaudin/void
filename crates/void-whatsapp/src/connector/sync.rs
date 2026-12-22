@@ -72,13 +72,7 @@ pub(super) fn store_conversation(
         } else {
             conv_name
         }),
-        kind: if is_group {
-            ConversationKind::Group
-        } else if is_self {
-            ConversationKind::SelfChat
-        } else {
-            ConversationKind::Dm
-        },
+        kind: conversation_kind(is_group, is_self),
         last_message_at: last_ts,
         unread_count: conv.unread_count.unwrap_or(0) as i64,
         is_muted: false,
@@ -134,15 +128,8 @@ pub(super) fn store_conversation(
 
         let sender_name = wmi.push_name.clone();
 
-        let context_id = if let (Some(prev_cid), Some(pt)) = (&prev_context_id, prev_ts) {
-            if (*msg_ts - pt).abs() <= 3600 {
-                prev_cid.clone()
-            } else {
-                format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}")
-            }
-        } else {
-            format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}")
-        };
+        let previous = prev_context_id.as_deref().zip(prev_ts);
+        let context_id = next_context_id(connection_id, chat_jid, previous, *msg_ts);
 
         prev_context_id = Some(context_id.clone());
         prev_ts = Some(*msg_ts);
@@ -334,13 +321,7 @@ pub(super) fn live_conversation(
     existing: Option<Conversation>,
     input: LiveConversationInput<'_>,
 ) -> Conversation {
-    let kind = if input.is_group {
-        ConversationKind::Group
-    } else if input.is_self {
-        ConversationKind::SelfChat
-    } else {
-        ConversationKind::Dm
-    };
+    let kind = conversation_kind(input.is_group, input.is_self);
     let inbound_dm_name = (!input.is_group
         && !input.is_self
         && !input.is_from_me
@@ -392,11 +373,44 @@ fn context_id_for(
     msg_ts: i64,
 ) -> String {
     let last = db.last_message_in_conversation(conv_id).ok().flatten();
-    match last {
-        Some(prev) if (msg_ts - prev.timestamp).abs() <= 3600 => prev
-            .context_id
-            .unwrap_or_else(|| format!("wa_{connection_id}-group-{chat_jid}-{}", prev.timestamp)),
-        _ => format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}"),
+    let previous_id = last.as_ref().map(|prev| {
+        prev.context_id
+            .clone()
+            .unwrap_or_else(|| new_context_id(connection_id, chat_jid, prev.timestamp))
+    });
+    let previous = previous_id.as_deref().zip(last.map(|prev| prev.timestamp));
+    next_context_id(connection_id, chat_jid, previous, msg_ts)
+}
+
+/// Messages less than this far apart share a context group.
+const CONTEXT_WINDOW_SECS: i64 = 3600;
+
+fn new_context_id(connection_id: &str, chat_jid: &str, ts: i64) -> String {
+    format!("wa_{connection_id}-group-{chat_jid}-{ts}")
+}
+
+/// Context group of a message at `msg_ts`: the previous message's group
+/// (`(id, timestamp)`) when it is within the window, else a new one.
+fn next_context_id(
+    connection_id: &str,
+    chat_jid: &str,
+    previous: Option<(&str, i64)>,
+    msg_ts: i64,
+) -> String {
+    match previous {
+        Some((id, ts)) if (msg_ts - ts).abs() <= CONTEXT_WINDOW_SECS => id.to_string(),
+        _ => new_context_id(connection_id, chat_jid, msg_ts),
+    }
+}
+
+/// Kind of a conversation, the same way on every path.
+fn conversation_kind(is_group: bool, is_self: bool) -> ConversationKind {
+    if is_group {
+        ConversationKind::Group
+    } else if is_self {
+        ConversationKind::SelfChat
+    } else {
+        ConversationKind::Dm
     }
 }
 
@@ -443,13 +457,7 @@ pub(super) fn store_sent_message(
                 } else {
                     chat_jid.to_string()
                 }),
-                kind: if chat_jid.ends_with("@g.us") {
-                    ConversationKind::Group
-                } else if is_self {
-                    ConversationKind::SelfChat
-                } else {
-                    ConversationKind::Dm
-                },
+                kind: conversation_kind(chat_jid.ends_with("@g.us"), is_self),
                 last_message_at: Some(timestamp),
                 unread_count: 0,
                 is_muted: false,

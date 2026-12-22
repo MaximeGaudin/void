@@ -1806,3 +1806,23 @@ fn inbound_sender_is_stored_without_its_device_suffix() {
     assert_eq!(msg.sender, "33611111111@s.whatsapp.net");
     assert!(msg.metadata.is_none());
 }
+
+#[test]
+fn context_window_joins_within_an_hour_and_splits_after() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    let chat = "33622222222@s.whatsapp.net";
+    for (id, ts) in [("A", 1_000), ("B", 1_000 + 3_600), ("C", 1_000 + 3_600 + 3_601)] {
+        sync::store_sent_message(&db, "c", &identity, chat, id, &text_msg(id), ts).unwrap();
+    }
+    let ctx = |id| {
+        db.find_message_by_external_id("c", id)
+            .unwrap()
+            .unwrap()
+            .context_id
+            .unwrap()
+    };
+    assert_eq!(ctx("A"), ctx("B"));
+    assert_ne!(ctx("B"), ctx("C"));
+    assert_eq!(ctx("C"), format!("wa_c-group-{chat}-{}", 1_000 + 3_600 + 3_601));
+}
