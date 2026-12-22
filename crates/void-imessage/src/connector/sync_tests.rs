@@ -366,7 +366,8 @@ async fn store_without_the_newer_columns_still_syncs() {
             handle_id INTEGER, service TEXT, is_from_me INTEGER, date INTEGER);
          CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
          CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, style INTEGER, display_name TEXT);
-         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);",
+         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+         CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);",
     )
     .unwrap();
     conn.execute(
@@ -444,4 +445,74 @@ async fn new_row_is_synced_without_waiting_for_the_interval() {
     cancel.cancel();
     task.await.unwrap().unwrap();
     assert!(stored(&db, 1), "row not synced by the watcher");
+}
+
+// -- conversation names (IMSG-08) --
+
+#[tokio::test]
+async fn group_name_stays_stable_across_senders() {
+    let f = fixture();
+    let alice = add_handle(&f.conn, "+15550000001");
+    let bob = add_handle(&f.conn, "+15550000002");
+    let group = add_chat(&f.conn, "iMessage;+;chat7", 43, "chat7", None);
+    for h in [alice, bob] {
+        f.conn
+            .execute(
+                "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (?1, ?2)",
+                [group, h],
+            )
+            .unwrap();
+    }
+    let now = chrono::Utc::now().timestamp() - 60;
+    for (rowid, handle, from_me) in [(1, alice, 0), (2, bob, 0), (3, 0, 1)] {
+        f.conn
+            .execute(
+                "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                 VALUES (?1, ?2, 'x', ?3, ?4, ?5)",
+                rusqlite::params![rowid, format!("g{rowid}"), handle, from_me, apple_ns(now)],
+            )
+            .unwrap();
+        join_chat(&f.conn, group, rowid);
+    }
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    let conv = db
+        .get_conversation(&format!("im_{CONN}_iMessage;+;chat7"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.name.as_deref(), Some("+15550000001, +15550000002"));
+    assert_eq!(conv.kind, void_core::models::ConversationKind::Group);
+}
+
+#[tokio::test]
+async fn chat_display_name_wins_and_follows_renames() {
+    let f = fixture();
+    let group = add_chat(&f.conn, "iMessage;+;chat8", 43, "chat8", Some("Family"));
+    let now = chrono::Utc::now().timestamp() - 60;
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, date) VALUES (1, 'g1', 'x', ?1, ?2)",
+            rusqlite::params![f.handle, apple_ns(now)],
+        )
+        .unwrap();
+    join_chat(&f.conn, group, 1);
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    let id = format!("im_{CONN}_iMessage;+;chat8");
+    assert_eq!(db.get_conversation(&id).unwrap().unwrap().name.as_deref(), Some("Family"));
+
+    f.conn
+        .execute("UPDATE chat SET display_name = 'Famille' WHERE ROWID = ?1", [group])
+        .unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, date) VALUES (2, 'g2', 'y', ?1, ?2)",
+            rusqlite::params![f.handle, apple_ns(now)],
+        )
+        .unwrap();
+    join_chat(&f.conn, group, 2);
+    poll(&db, &f.path, 15).await;
+    assert_eq!(db.get_conversation(&id).unwrap().unwrap().name.as_deref(), Some("Famille"));
 }

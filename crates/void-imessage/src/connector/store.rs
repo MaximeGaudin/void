@@ -165,6 +165,8 @@ pub struct ImessageRow {
     /// `chat.style`: 43 for a group, 45 for a 1:1 chat.
     pub chat_style: Option<i64>,
     pub chat_display_name: Option<String>,
+    /// Handles of the chat's participants, comma-separated.
+    pub chat_participants: Option<String>,
     pub service: Option<String>,
     pub is_from_me: bool,
     pub date_unix: i64,
@@ -336,7 +338,10 @@ fn fetch_where(
     let optional = message_select_list(conn)?;
     let sql = format!(
         "SELECT m.ROWID, m.guid, m.text, m.attributedBody, h.id, c.guid,
-                m.service, m.is_from_me, m.date, c.style, c.display_name, {optional}
+                m.service, m.is_from_me, m.date, c.style, c.display_name, {optional},
+                (SELECT group_concat(ph.id, ', ')
+                   FROM chat_handle_join chj JOIN handle ph ON ph.ROWID = chj.handle_id
+                  WHERE chj.chat_id = c.ROWID)
          FROM message m
          LEFT JOIN handle h ON m.handle_id = h.ROWID
          LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
@@ -370,6 +375,7 @@ fn fetch_where(
                 date_edited_unix: opt_time(14)?,
                 date_retracted_unix: opt_time(15)?,
                 has_attachments: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
+                chat_participants: row.get(17)?,
                 // Filled below for the rows that have attachments.
                 attachments: Vec::new(),
             })

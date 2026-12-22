@@ -305,26 +305,64 @@ fn ingest_row(db: &Database, connection_id: &str, row: &ImessageRow) -> anyhow::
     }
 
     let conv_id = format!("im_{connection_id}_{conv_external}");
-    let conv = Conversation {
-        id: conv_id.clone(),
-        connection_id: connection_id.to_string(),
-        connector: CONNECTOR_ID.to_string(),
-        external_id: conv_external.clone(),
-        name: row.handle.clone(),
-        kind: if store::is_group_chat(row.chat_style, &conv_external) {
-            ConversationKind::Group
-        } else {
-            ConversationKind::Dm
-        },
-        last_message_at: Some(row.date_unix),
-        unread_count: 0,
-        is_muted: false,
-        metadata: None,
-    };
+    let conv = conversation_for(db.get_conversation(&conv_id)?, connection_id, &conv_id, &conv_external, row);
     db.upsert_conversation(&conv)?;
 
     db.upsert_message(&build_message(connection_id, &conv_id, &conv_external, row, None))?;
     Ok(())
+}
+
+/// The conversation row to write for `row`.
+///
+/// The upsert replaces the name, so writing the row's handle each time made
+/// a group take the name of whoever wrote last (NULL for my own messages).
+/// An existing conversation keeps its name, unread count and mute state; the
+/// name only follows a change of the chat's display name.
+fn conversation_for(
+    existing: Option<Conversation>,
+    connection_id: &str,
+    conv_id: &str,
+    conv_external: &str,
+    row: &ImessageRow,
+) -> Conversation {
+    let display_name = row
+        .chat_display_name
+        .clone()
+        .filter(|n| !n.trim().is_empty());
+    let is_group = store::is_group_chat(row.chat_style, conv_external);
+    match existing {
+        Some(mut conv) => {
+            conv.last_message_at = conv.last_message_at.max(Some(row.date_unix));
+            if let Some(name) = display_name {
+                conv.name = Some(name);
+            }
+            conv
+        }
+        None => Conversation {
+            id: conv_id.to_string(),
+            connection_id: connection_id.to_string(),
+            connector: CONNECTOR_ID.to_string(),
+            external_id: conv_external.to_string(),
+            name: display_name
+                .or_else(|| {
+                    if is_group {
+                        row.chat_participants.clone().filter(|p| !p.is_empty())
+                    } else {
+                        row.handle.clone().filter(|h| !h.is_empty())
+                    }
+                })
+                .or_else(|| Some(conv_external.to_string())),
+            kind: if is_group {
+                ConversationKind::Group
+            } else {
+                ConversationKind::Dm
+            },
+            last_message_at: Some(row.date_unix),
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        },
+    }
 }
 
 fn conversation_key(row: &ImessageRow) -> Option<String> {
