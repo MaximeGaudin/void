@@ -313,7 +313,9 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(unix)]
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
     use uuid::Uuid;
 
     use super::*;
@@ -633,27 +635,7 @@ mod tests {
         assert_eq!(line.trim(), "{\"a\":1}");
     }
 
-    #[cfg(unix)]
     async fn rpc_round_trip(dir: &Path, request: RpcRequest) -> anyhow::Result<RpcResponse> {
-        use tokio::net::UnixStream;
-        let path = endpoint_path(dir);
-        let mut stream = UnixStream::connect(&path).await?;
-        stream.write_all(request.encode_line()?.as_bytes()).await?;
-        stream.shutdown().await.ok();
-        let mut buf = String::new();
-        stream.read_to_string(&mut buf).await?;
-        RpcResponse::decode_line(&buf)
-    }
-
-    #[cfg(windows)]
-    async fn rpc_round_trip(dir: &Path, request: RpcRequest) -> anyhow::Result<RpcResponse> {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        let pipe = endpoint_path(dir);
-        let mut client = ClientOptions::new().open(&pipe)?;
-        client.write_all(request.encode_line()?.as_bytes()).await?;
-        client.flush().await?;
-        let mut buf = String::new();
-        client.read_to_string(&mut buf).await?;
-        RpcResponse::decode_line(&buf)
+        crate::rpc::client::transport_round_trip(dir, request).await
     }
 }

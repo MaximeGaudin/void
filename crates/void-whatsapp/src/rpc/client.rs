@@ -102,7 +102,7 @@ pub(crate) async fn call_with_deadline(
 }
 
 #[cfg(unix)]
-async fn transport_round_trip(
+pub(crate) async fn transport_round_trip(
     store_path: &Path,
     request: RpcRequest,
 ) -> anyhow::Result<RpcResponse> {
@@ -128,7 +128,7 @@ async fn transport_round_trip(
 }
 
 #[cfg(windows)]
-async fn transport_round_trip(
+pub(crate) async fn transport_round_trip(
     store_path: &Path,
     request: RpcRequest,
 ) -> anyhow::Result<RpcResponse> {
