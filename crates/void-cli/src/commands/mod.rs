@@ -24,6 +24,7 @@ pub mod search;
 pub mod send;
 pub mod setup;
 pub mod slack;
+pub mod snooze;
 pub mod status;
 pub mod sync;
 pub mod telegram;

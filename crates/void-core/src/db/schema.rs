@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 14;
+pub const SCHEMA_VERSION: i32 = 15;
 
 /// Run all pending migrations on the database connection.
 pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
@@ -66,6 +66,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     }
     if version < 14 {
         migrate_v14(conn)?;
+    }
+    if version < 15 {
+        migrate_v15(conn)?;
     }
     Ok(())
 }
@@ -332,6 +335,31 @@ fn migrate_v14(conn: &Connection) -> Result<(), DbError> {
             ON messages(connector, external_id);
 
         INSERT OR REPLACE INTO schema_version (version) VALUES (14);
+    ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v15(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v15: create snoozes table");
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS snoozes (
+            group_key       TEXT PRIMARY KEY,
+            message_id      TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            connection_id   TEXT NOT NULL,
+            connector       TEXT NOT NULL,
+            context_id      TEXT,
+            snoozed_at      INTEGER NOT NULL,
+            snoozed_until   INTEGER NOT NULL,
+            resurfaced_at   INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_snoozes_due
+            ON snoozes(resurfaced_at, snoozed_until);
+
+        INSERT OR REPLACE INTO schema_version (version) VALUES (15);
     ",
     )?;
     Ok(())

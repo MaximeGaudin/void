@@ -253,6 +253,16 @@ impl Connector for GmailConnector {
         Ok(())
     }
 
+    async fn unarchive(
+        &self,
+        _external_id: &str,
+        conversation_external_id: &str,
+    ) -> anyhow::Result<()> {
+        info!(thread_id = %conversation_external_id, "moving Gmail thread back to inbox");
+        let api = self.get_client().await?;
+        super::api_methods::move_thread_to_inbox(&api, conversation_external_id).await
+    }
+
     async fn reply(
         &self,
         message_id: &str,

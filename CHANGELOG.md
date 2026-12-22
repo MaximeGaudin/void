@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Inbox** — `void snooze <ids...> --until <time>` hides messages from the inbox until a given time, and `void unsnooze <ids...>` brings them back now (#151). Snoozing archives the message with its context group, as `void archive` does (Gmail: the `INBOX` label is removed). The sync daemon brings it back when the time passes, putting the Gmail `INBOX` label back, or earlier when a new message arrives in the group. `--until` takes `HH:MM`, `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, a Unix timestamp, `tomorrow`, weekday names and durations (`30m`, `3h`, `2d`, `1w`) in local time; in remote store mode the client resolves it before proxying. `void snooze --list` prints active snoozes. `void inbox` rows now carry `snoozed_until` and `resurfaced_at` (null unless set).
+
 ### Fixed
 
 - **WhatsApp** — messages sent with `void send` / `void reply` are now stored (#153). WhatsApp never echoes a device's own sends back to it, so they never came back through sync and vanished from `void messages`, `void search` and `void inbox`. After a confirmed send the connector stores the message under its conversation, with the send's id, the account's own LID as sender and `reply_to_id` for a quote reply. Both the sync daemon and a send without the daemon record it; notes-to-self land in the "Message yourself" thread.

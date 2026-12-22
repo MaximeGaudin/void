@@ -671,3 +671,13 @@ pub(crate) async fn get_thread_resolving_message_id(
         other => other.map_err(Into::into),
     }
 }
+
+/// Add the `INBOX` label back to a thread (end of a snooze). Labelling the
+/// thread, not one message, matches what Gmail does when a snooze ends.
+pub(crate) async fn move_thread_to_inbox(
+    api: &GmailApiClient,
+    thread_id: &str,
+) -> anyhow::Result<()> {
+    api.modify_thread(thread_id, &["INBOX"], &[]).await?;
+    Ok(())
+}

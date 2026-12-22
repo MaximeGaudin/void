@@ -14,6 +14,7 @@ mod rate_limit;
 mod row;
 mod schema;
 mod search;
+mod snooze;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -26,6 +27,7 @@ use crate::error::DbError;
 pub use messages::PruneResult;
 pub use schema::SCHEMA_VERSION;
 pub use search::fts5_escape;
+pub use snooze::WakeReason;
 
 pub struct Database {
     // `Mutex<Connection>` is already `Send + Sync` (rusqlite's `Connection` is
