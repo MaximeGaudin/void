@@ -235,34 +235,21 @@ pub(super) fn handle_message(
     let is_self = own_identity.is_self_chat(&chat_jid);
 
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
-    let conversation = Conversation {
-        id: conv_id.clone(),
-        connection_id: connection_id.to_string(),
-        connector: "whatsapp".into(),
-        external_id: chat_jid.clone(),
-        name: if is_group {
-            Some(chat_jid.clone())
-        } else if is_self {
-            Some(SELF_CHAT_DISPLAY_NAME.to_string())
-        } else {
-            Some(if info.push_name.is_empty() {
-                sender_jid.clone()
-            } else {
-                info.push_name.clone()
-            })
+    let msg_ts = info.timestamp.timestamp();
+    let conversation = live_conversation(
+        db.get_conversation(&conv_id)?,
+        LiveConversationInput {
+            conv_id: &conv_id,
+            connection_id,
+            chat_jid: &chat_jid,
+            sender_jid: &sender_jid,
+            push_name: &info.push_name,
+            is_group,
+            is_self,
+            is_from_me: info.source.is_from_me,
+            timestamp: msg_ts,
         },
-        kind: if is_group {
-            ConversationKind::Group
-        } else if is_self {
-            ConversationKind::SelfChat
-        } else {
-            ConversationKind::Dm
-        },
-        last_message_at: Some(info.timestamp.timestamp()),
-        unread_count: 0,
-        is_muted: false,
-        metadata: None,
-    };
+    );
     db.upsert_conversation(&conversation)?;
 
     let body = extract_text(msg);
@@ -274,7 +261,6 @@ pub(super) fn handle_message(
         return Ok(None);
     }
 
-    let msg_ts = info.timestamp.timestamp();
     let context_id = context_id_for(db, connection_id, &conv_id, &chat_jid, msg_ts);
 
     let message = void_core::models::Message {
@@ -318,6 +304,78 @@ pub(super) fn handle_message(
         body_preview,
         timestamp: msg_ts,
     }))
+}
+
+pub(super) struct LiveConversationInput<'a> {
+    pub conv_id: &'a str,
+    pub connection_id: &'a str,
+    pub chat_jid: &'a str,
+    pub sender_jid: &'a str,
+    pub push_name: &'a str,
+    pub is_group: bool,
+    pub is_self: bool,
+    pub is_from_me: bool,
+    pub timestamp: i64,
+}
+
+/// The conversation row to write for a live message.
+///
+/// The upsert replaces name, kind, unread count and metadata, while a live
+/// message only says who sent this one message. So an existing conversation
+/// keeps what history sync (or an earlier message) stored, and the name only
+/// changes for an inbound 1:1 message carrying the contact's push name: a
+/// group is never renamed to its JID, and my own message from the phone
+/// never renames a chat after me.
+pub(super) fn live_conversation(
+    existing: Option<Conversation>,
+    input: LiveConversationInput<'_>,
+) -> Conversation {
+    let kind = if input.is_group {
+        ConversationKind::Group
+    } else if input.is_self {
+        ConversationKind::SelfChat
+    } else {
+        ConversationKind::Dm
+    };
+    let inbound_dm_name = (!input.is_group
+        && !input.is_self
+        && !input.is_from_me
+        && !input.push_name.is_empty())
+    .then(|| input.push_name.to_string());
+
+    match existing {
+        Some(mut conv) => {
+            conv.last_message_at = conv.last_message_at.max(Some(input.timestamp));
+            if input.is_self {
+                conv.name = Some(SELF_CHAT_DISPLAY_NAME.to_string());
+                conv.kind = ConversationKind::SelfChat;
+            } else if let Some(name) = inbound_dm_name {
+                conv.name = Some(name);
+            }
+            conv
+        }
+        None => Conversation {
+            id: input.conv_id.to_string(),
+            connection_id: input.connection_id.to_string(),
+            connector: "whatsapp".into(),
+            external_id: input.chat_jid.to_string(),
+            name: Some(if input.is_self {
+                SELF_CHAT_DISPLAY_NAME.to_string()
+            } else if let Some(name) = inbound_dm_name {
+                name
+            } else if input.is_group || input.is_from_me {
+                // Placeholder until history sync brings the real name.
+                input.chat_jid.to_string()
+            } else {
+                input.sender_jid.to_string()
+            }),
+            kind,
+            last_message_at: Some(input.timestamp),
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        },
+    }
 }
 
 /// Context window id for a new message: joins the previous message's context

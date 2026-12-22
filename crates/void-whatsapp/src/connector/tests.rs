@@ -1469,3 +1469,113 @@ fn sent_notes_to_self_is_filed_under_own_lid() {
     assert_eq!(conv.kind, void_core::models::ConversationKind::SelfChat);
     assert_eq!(conv.name.as_deref(), Some(SELF_CHAT_DISPLAY_NAME));
 }
+
+// -- handle_message (live messages) --
+
+pub(super) fn live_info(
+    id: &str,
+    chat: &str,
+    sender: &str,
+    is_from_me: bool,
+    push_name: &str,
+) -> wa_rs::types::message::MessageInfo {
+    let chat = parse_jid(chat).unwrap();
+    wa_rs::types::message::MessageInfo {
+        id: id.into(),
+        push_name: push_name.into(),
+        timestamp: chrono::Utc::now(),
+        source: wa_rs::types::message::MessageSource {
+            is_group: chat.server == "g.us",
+            chat,
+            sender: parse_jid(sender).unwrap(),
+            is_from_me,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub(super) fn text_msg(body: &str) -> WaMessage {
+    WaMessage {
+        conversation: Some(body.into()),
+        ..Default::default()
+    }
+}
+
+fn seed_conversation(db: &void_core::db::Database, jid: &str, name: &str, unread: i64) {
+    db.upsert_conversation(&void_core::models::Conversation {
+        id: format!("wa_c_{jid}"),
+        connection_id: "c".into(),
+        connector: "whatsapp".into(),
+        external_id: jid.into(),
+        name: Some(name.into()),
+        kind: if jid.ends_with("@g.us") {
+            void_core::models::ConversationKind::Group
+        } else {
+            void_core::models::ConversationKind::Dm
+        },
+        last_message_at: Some(1),
+        unread_count: unread,
+        is_muted: false,
+        metadata: None,
+    })
+    .unwrap();
+}
+
+/// A live group message must not rename the group to its JID (WA-04).
+#[test]
+fn live_group_message_keeps_the_history_name_and_unread_count() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    seed_conversation(&db, "120363@g.us", "Family", 4);
+    let info = live_info("M1", "120363@g.us", "33611111111@s.whatsapp.net", false, "Bob");
+
+    sync::handle_message(&db, "c", &text_msg("hi"), &info, &OwnIdentity::default()).unwrap();
+
+    let conv = db.get_conversation("wa_c_120363@g.us").unwrap().unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Family"));
+    assert_eq!(conv.unread_count, 4);
+    assert_eq!(conv.kind, void_core::models::ConversationKind::Group);
+}
+
+/// My own message from the phone must not rename the chat after me.
+#[test]
+fn own_message_in_a_dm_does_not_rename_it() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    seed_conversation(&db, "33622222222@s.whatsapp.net", "Alice", 0);
+    let info = live_info(
+        "M2",
+        "33622222222@s.whatsapp.net",
+        "33600000000@s.whatsapp.net",
+        true,
+        "Me Myself",
+    );
+
+    sync::handle_message(&db, "c", &text_msg("yo"), &info, &OwnIdentity::default()).unwrap();
+
+    let conv = db
+        .get_conversation("wa_c_33622222222@s.whatsapp.net")
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Alice"));
+}
+
+#[test]
+fn inbound_dm_names_a_new_conversation_after_the_contact() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let info = live_info(
+        "M3",
+        "33622222222@s.whatsapp.net",
+        "33622222222@s.whatsapp.net",
+        false,
+        "Alice",
+    );
+
+    sync::handle_message(&db, "c", &text_msg("hello"), &info, &OwnIdentity::default()).unwrap();
+
+    let conv = db
+        .get_conversation("wa_c_33622222222@s.whatsapp.net")
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Alice"));
+    assert!(db.find_message_by_external_id("c", "M3").unwrap().is_some());
+}
