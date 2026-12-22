@@ -32,6 +32,8 @@ mod tests;
 #[cfg(test)]
 mod users_tests;
 
+pub use files::safe_file_name;
+
 #[allow(unused_imports)] // used by tests
 pub(crate) use mapping::{build_metadata, map_conversation, parse_ts};
 
@@ -342,8 +344,10 @@ impl SlackConnector {
                     None => continue,
                 };
                 let file_name = file.get("name").and_then(|v| v.as_str()).unwrap_or("file");
-                let local_name = format!("{file_id}_{file_name}");
-                let dest = dir.join(&local_name);
+                let Some(dest) = files::cache_destination(&dir, file_id, file_name) else {
+                    files::mark_download_skipped(file, "unsafe_name");
+                    continue;
+                };
 
                 if dest.exists() {
                     file["local_path"] =
