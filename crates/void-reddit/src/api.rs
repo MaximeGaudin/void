@@ -2,8 +2,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+use void_core::http::{self, HttpError, RetryPolicy};
 
 pub const OAUTH_REDIRECT_URI: &str = "http://localhost:8765";
 pub const OAUTH_SCOPES: &str = "read submit identity";
@@ -137,6 +139,17 @@ pub struct RedditClient {
     oauth_base: String,
     api_base: String,
     token: Mutex<Option<CachedToken>>,
+    retry: RetryPolicy,
+    cancel: CancellationToken,
+}
+
+/// Turn a non-2xx response into an error carrying the status and a truncated body.
+async fn checked(resp: Response, what: &str) -> anyhow::Result<Response> {
+    match http::ensure_success(resp).await {
+        Ok(resp) => Ok(resp),
+        Err(HttpError::Status { status, body }) => anyhow::bail!("{what} {status}: {body}"),
+        Err(e) => Err(e.into()),
+    }
 }
 
 impl RedditClient {
@@ -166,14 +179,32 @@ impl RedditClient {
         api_base: &str,
     ) -> Self {
         Self {
-            http: Client::new(),
+            // Timeouts from `void_core::http`; Reddit asks for a descriptive
+            // agent of its own, so the historical one is kept.
+            http: http::client_builder()
+                .user_agent(USER_AGENT)
+                .build()
+                .expect("HTTP client (TLS backend) initialises"),
             client_id: client_id.to_string(),
             client_secret: client_secret.to_string(),
             refresh_token,
             oauth_base: oauth_base.trim_end_matches('/').to_string(),
             api_base: api_base.trim_end_matches('/').to_string(),
             token: Mutex::new(None),
+            retry: RetryPolicy::default(),
+            cancel: CancellationToken::new(),
         }
+    }
+
+    /// Replace the retry policy (tests use a fast one).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Send with `void_core::http` retries (GETs only: a comment is posted once).
+    async fn send(&self, req: reqwest::RequestBuilder) -> anyhow::Result<Response> {
+        Ok(http::send_with_retry(req, &self.retry, &self.cancel).await?)
     }
 
     pub fn has_user_token(&self) -> bool {
@@ -217,19 +248,14 @@ impl RedditClient {
         let url = format!("{}/r/{}/hot", self.api_base, sanitize_subreddit(subreddit));
 
         let response = self
-            .http
-            .get(&url)
-            .query(&[("limit", limit.to_string())])
-            .header("Authorization", format!("Bearer {token}"))
-            .header("User-Agent", USER_AGENT)
-            .send()
+            .send(
+                self.http
+                    .get(&url)
+                    .query(&[("limit", limit.to_string())])
+                    .header("Authorization", format!("Bearer {token}")),
+            )
             .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("Reddit API error {status}: {body}");
-        }
+        let response = checked(response, "Reddit API error").await?;
 
         let listing: RedditListing = response.json().await?;
         Ok(listing
@@ -254,23 +280,18 @@ impl RedditClient {
         let url = format!("{}/comments/{}", self.api_base, post_id);
 
         let response = self
-            .http
-            .get(&url)
-            .query(&[
-                ("sort", sort.to_string()),
-                ("limit", limit.to_string()),
-                ("depth", depth.to_string()),
-            ])
-            .header("Authorization", format!("Bearer {token}"))
-            .header("User-Agent", USER_AGENT)
-            .send()
+            .send(
+                self.http
+                    .get(&url)
+                    .query(&[
+                        ("sort", sort.to_string()),
+                        ("limit", limit.to_string()),
+                        ("depth", depth.to_string()),
+                    ])
+                    .header("Authorization", format!("Bearer {token}")),
+            )
             .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("Reddit API error {status}: {body}");
-        }
+        let response = checked(response, "Reddit API error").await?;
 
         let listings: Vec<RedditListing> = response.json().await?;
         let post = listings
@@ -307,23 +328,26 @@ impl RedditClient {
         );
 
         let response = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("User-Agent", USER_AGENT)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
+            .send(
+                self.http
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body),
+            )
             .await?;
+        let raw = checked(response, "Reddit API error")
+            .await?
+            .text()
+            .await
+            .unwrap_or_default();
 
-        let status = response.status();
-        let raw = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            anyhow::bail!("Reddit API error {status}: {raw}");
-        }
-
-        let parsed: CommentResponse = serde_json::from_str(&raw)
-            .map_err(|e| anyhow::anyhow!("Failed to parse Reddit comment response: {e}: {raw}"))?;
+        let parsed: CommentResponse = serde_json::from_str(&raw).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to parse Reddit comment response: {e}: {}",
+                http::truncate_chars(&raw, http::MAX_ERROR_BODY_CHARS)
+            )
+        })?;
 
         if let Some(errors) = parsed.json.errors {
             if !errors.is_empty() {
@@ -383,20 +407,15 @@ impl RedditClient {
             .encode(format!("{}:{}", self.client_id, self.client_secret));
 
         let response = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Basic {auth}"))
-            .header("User-Agent", USER_AGENT)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body.to_string())
-            .send()
+            .send(
+                self.http
+                    .post(&url)
+                    .header("Authorization", format!("Basic {auth}"))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body.to_string()),
+            )
             .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("Reddit OAuth error {status}: {body}");
-        }
+        let response = checked(response, "Reddit OAuth error").await?;
 
         let token_response: TokenResponse = response.json().await?;
         Ok(OAuthTokens {
@@ -753,6 +772,58 @@ mod tests {
         );
         let posts = client.subreddit_hot("rust", 100).await.unwrap();
         assert!(posts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn listing_retries_transient_errors_but_posting_a_comment_does_not() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok", "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/r/rust/hot"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/r/rust/hot"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "children": [] }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/comment"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("x".repeat(5_000)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = RedditClient::with_bases_for_test(
+            "client",
+            "secret",
+            Some("refresh".into()),
+            &server.uri(),
+            &server.uri(),
+        )
+        .with_retry_policy(RetryPolicy {
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        });
+        assert!(client.subreddit_hot("rust", 10).await.unwrap().is_empty());
+        let err = client
+            .post_comment("t3_x", "hi")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("503"), "{err}");
+        assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
     }
 
     #[tokio::test]

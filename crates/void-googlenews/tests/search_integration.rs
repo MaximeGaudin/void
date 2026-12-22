@@ -57,7 +57,43 @@ async fn search_errors_on_http_failure() {
         .mount(&server)
         .await;
 
-    let client = GoogleNewsClient::with_base_url(format!("{}/rss/search", server.uri()));
+    let client = GoogleNewsClient::with_base_url(format!("{}/rss/search", server.uri()))
+        .with_retry_policy(fast());
     let result = client.search("ai", "", "fr", "FR").await;
     assert!(result.is_err());
+}
+
+fn fast() -> void_core::http::RetryPolicy {
+    void_core::http::RetryPolicy {
+        initial_backoff: std::time::Duration::from_millis(1),
+        max_backoff: std::time::Duration::from_millis(2),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn search_retries_a_transient_failure_and_sends_the_browser_agent() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rss/search"))
+        .respond_with(ResponseTemplate::new(502))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rss/search"))
+        .and(wiremock::matchers::header_regex(
+            "user-agent",
+            "^Mozilla/5.0",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(SAMPLE_RSS, "application/xml; charset=UTF-8"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = GoogleNewsClient::with_base_url(format!("{}/rss/search", server.uri()))
+        .with_retry_policy(fast());
+    let items = client.search("ai", "", "fr", "FR").await.unwrap();
+    assert_eq!(items.len(), 2);
 }

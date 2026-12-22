@@ -1,9 +1,16 @@
-use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
-use reqwest::{Client, StatusCode};
+use reqwest::header::{ACCEPT, AUTHORIZATION};
+use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+use void_core::http::{self, HttpError, RetryPolicy};
 
 const DEFAULT_BASE_URL: &str = "https://api.github.com";
-const GITHUB_USER_AGENT: &str = "void-cli-github-connector";
+
+/// The token was refused (`401`): retrying cannot help until the user
+/// replaces it.
+#[derive(Debug, thiserror::Error)]
+#[error("GitHub token is invalid or expired")]
+pub struct InvalidToken;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhUser {
@@ -57,24 +64,35 @@ pub struct GitHubClient {
     http: Client,
     base_url: String,
     token: String,
+    retry: RetryPolicy,
+    cancel: CancellationToken,
 }
 
 impl GitHubClient {
     pub fn new(token: impl Into<String>) -> Self {
-        Self {
-            http: Client::new(),
-            base_url: DEFAULT_BASE_URL.to_string(),
-            token: token.into(),
-        }
+        Self::with_base_url(DEFAULT_BASE_URL, token)
     }
 
     /// Override the API base URL (used by tests to point at a mock server).
+    ///
+    /// The client has a connect and a request timeout and retries transient
+    /// failures (`void_core::http`).
     pub fn with_base_url(base_url: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            http: http::client_builder()
+                .build()
+                .expect("HTTP client (TLS backend) initialises"),
             base_url: base_url.into(),
             token: token.into(),
+            retry: RetryPolicy::default(),
+            cancel: CancellationToken::new(),
         }
+    }
+
+    /// Replace the retry policy (tests use a fast one).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     fn auth_request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
@@ -82,19 +100,26 @@ impl GitHubClient {
             .request(method, url)
             .header(AUTHORIZATION, format!("Bearer {}", self.token))
             .header(ACCEPT, "application/vnd.github+json")
-            .header(USER_AGENT, GITHUB_USER_AGENT)
+    }
+
+    /// Send a GET, retrying transient failures; `401` becomes [`InvalidToken`]
+    /// and any other non-2xx an error with a truncated body.
+    async fn get(&self, url: &str, what: &str) -> anyhow::Result<Response> {
+        let req = self.auth_request(reqwest::Method::GET, url);
+        let resp = http::send_with_retry(req, &self.retry, &self.cancel).await?;
+        match http::ensure_success(resp).await {
+            Ok(resp) => Ok(resp),
+            Err(HttpError::Status {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }) => Err(InvalidToken.into()),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("GitHub {what} failed"))),
+        }
     }
 
     pub async fn current_user(&self) -> anyhow::Result<GhUser> {
         let url = format!("{}/user", self.base_url);
-        let resp = self.auth_request(reqwest::Method::GET, &url).send().await?;
-        if resp.status() == StatusCode::UNAUTHORIZED {
-            anyhow::bail!("GitHub token is invalid or expired");
-        }
-        if !resp.status().is_success() {
-            anyhow::bail!("GitHub /user failed with status {}", resp.status());
-        }
-        Ok(resp.json().await?)
+        Ok(self.get(&url, "/user").await?.json().await?)
     }
 
     pub async fn review_requested_prs(&self) -> anyhow::Result<Vec<GhSearchIssue>> {
@@ -106,18 +131,7 @@ impl GitHubClient {
                 "{}/search/issues?q=is:pr+is:open+review-requested:@me&per_page=100&page={page}",
                 self.base_url
             );
-            let resp = self.auth_request(reqwest::Method::GET, &url).send().await?;
-            if resp.status() == StatusCode::UNAUTHORIZED {
-                anyhow::bail!("GitHub token is invalid or expired");
-            }
-            if !resp.status().is_success() {
-                anyhow::bail!(
-                    "GitHub search failed with status {}: {}",
-                    resp.status(),
-                    resp.text().await.unwrap_or_default()
-                );
-            }
-
+            let resp = self.get(&url, "search").await?;
             let body: GhSearchResponse = resp.json().await?;
             if body.items.is_empty() {
                 break;
@@ -147,18 +161,7 @@ impl GitHubClient {
                 url.push_str(since);
             }
 
-            let resp = self.auth_request(reqwest::Method::GET, &url).send().await?;
-            if resp.status() == StatusCode::UNAUTHORIZED {
-                anyhow::bail!("GitHub token is invalid or expired");
-            }
-            if !resp.status().is_success() {
-                anyhow::bail!(
-                    "GitHub notifications failed with status {}: {}",
-                    resp.status(),
-                    resp.text().await.unwrap_or_default()
-                );
-            }
-
+            let resp = self.get(&url, "notifications").await?;
             let body: Vec<GhNotification> = resp.json().await?;
             if body.is_empty() {
                 break;
@@ -185,8 +188,54 @@ pub fn repo_full_name_from_url(repository_url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn fast() -> RetryPolicy {
+        RetryPolicy {
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_failure_is_retried_and_a_user_agent_is_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .and(wiremock::matchers::header_regex("user-agent", "^void/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"login": "octo"})),
+            )
+            .mount(&server)
+            .await;
+
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        assert_eq!(client.current_user().await.unwrap().login, "octo");
+    }
+
+    #[tokio::test]
+    async fn error_body_is_truncated() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .respond_with(ResponseTemplate::new(422).set_body_string("e".repeat(20_000)))
+            .mount(&server)
+            .await;
+
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        let err = format!("{:#}", client.notifications(None).await.unwrap_err());
+        assert!(err.contains("422"), "{err}");
+        assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
+    }
 
     #[test]
     fn repo_full_name_from_url_parses_owner_repo() {
@@ -207,7 +256,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "test-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "test-token").with_retry_policy(fast());
         let user = client.current_user().await.unwrap();
         assert_eq!(user.login, "octocat");
     }
@@ -232,7 +282,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "test-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "test-token").with_retry_policy(fast());
         let prs = client.review_requested_prs().await.unwrap();
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 42);
@@ -248,7 +299,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "test-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "test-token").with_retry_policy(fast());
         let notifs = client.notifications(None).await.unwrap();
         assert!(notifs.is_empty());
     }
@@ -262,7 +314,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "bad-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "bad-token").with_retry_policy(fast());
         let err = client.current_user().await.unwrap_err();
         assert!(err.to_string().contains("invalid or expired"));
     }
@@ -276,9 +329,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "test-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "test-token").with_retry_policy(fast());
         let err = client.current_user().await.unwrap_err();
-        assert!(err.to_string().contains("500"));
+        assert!(format!("{err:#}").contains("500"));
     }
 
     #[tokio::test]
@@ -290,7 +344,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "bad-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "bad-token").with_retry_policy(fast());
         let err = client.review_requested_prs().await.unwrap_err();
         assert!(err.to_string().contains("invalid or expired"));
     }
@@ -304,9 +359,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "test-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "test-token").with_retry_policy(fast());
         let err = client.review_requested_prs().await.unwrap_err();
-        assert!(err.to_string().contains("403"));
+        assert!(format!("{err:#}").contains("403"));
     }
 
     #[tokio::test]
@@ -318,9 +374,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "test-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "test-token").with_retry_policy(fast());
         let err = client.notifications(None).await.unwrap_err();
-        assert!(err.to_string().contains("500"));
+        assert!(format!("{err:#}").contains("500"));
     }
 
     #[tokio::test]
@@ -332,7 +389,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = GitHubClient::with_base_url(server.uri(), "test-token");
+        let client =
+            GitHubClient::with_base_url(server.uri(), "test-token").with_retry_policy(fast());
         assert!(client.current_user().await.is_err());
     }
 }

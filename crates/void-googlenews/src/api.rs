@@ -1,5 +1,7 @@
 use reqwest::Client;
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+use void_core::http::{self, RetryPolicy};
 
 const RSS_BASE: &str = "https://news.google.com/rss/search";
 /// Google News' RSS endpoint returns an empty body for non-browser clients,
@@ -95,6 +97,8 @@ pub fn strip_html(text: &str) -> String {
 pub struct GoogleNewsClient {
     http: Client,
     base_url: String,
+    retry: RetryPolicy,
+    cancel: CancellationToken,
 }
 
 impl Default for GoogleNewsClient {
@@ -105,18 +109,29 @@ impl Default for GoogleNewsClient {
 
 impl GoogleNewsClient {
     pub fn new() -> Self {
-        Self {
-            http: Client::new(),
-            base_url: RSS_BASE.to_string(),
-        }
+        Self::with_base_url(RSS_BASE)
     }
 
     /// Override the RSS base URL (used by tests to point at a mock server).
+    ///
+    /// The client has a connect and a request timeout and retries transient
+    /// failures (`void_core::http`).
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            http: http::client_builder()
+                .user_agent(USER_AGENT)
+                .build()
+                .expect("HTTP client (TLS backend) initialises"),
             base_url: base_url.into(),
+            retry: RetryPolicy::default(),
+            cancel: CancellationToken::new(),
         }
+    }
+
+    /// Replace the retry policy (tests use a fast one).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// Build a Google News RSS search URL for a single keyword.
@@ -143,15 +158,8 @@ impl GoogleNewsClient {
         country: &str,
     ) -> anyhow::Result<Vec<RssItem>> {
         let url = self.build_url(keyword, when, language, country);
-        let body = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
+        let resp = http::send_with_retry(self.http.get(&url), &self.retry, &self.cancel).await?;
+        let body = http::ensure_success(resp).await?.text().await?;
         let feed: RssFeed = quick_xml::de::from_str(&body)?;
         Ok(feed.channel.items)
     }

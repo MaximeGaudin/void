@@ -14,7 +14,9 @@ use std::time::Duration;
 use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+use void_core::http::{self, HttpError, RetryPolicy};
 
 use crate::auth::{self, TokenCache};
 use crate::envelope::decode_body;
@@ -482,6 +484,18 @@ pub struct WithingsClient {
     token_path: PathBuf,
     api_base: String,
     token: Mutex<Option<TokenCache>>,
+    retry: RetryPolicy,
+    cancel: CancellationToken,
+}
+
+/// Retries for data calls. Every data action is a read sent as a `POST`
+/// form, so repeating one after a timeout is harmless. (The token refresh
+/// in `auth.rs` is not retried: Withings rotates the refresh token.)
+fn default_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        retry_non_idempotent: true,
+        ..RetryPolicy::default()
+    }
 }
 
 impl WithingsClient {
@@ -497,13 +511,23 @@ impl WithingsClient {
         api_base: &str,
     ) -> Self {
         Self {
-            http: Client::new(),
+            http: http::client_builder()
+                .build()
+                .expect("HTTP client (TLS backend) initialises"),
             client_id: client_id.to_string(),
             client_secret: client_secret.to_string(),
             token_path: token_path.to_path_buf(),
             api_base: api_base.trim_end_matches('/').to_string(),
             token: Mutex::new(None),
+            retry: default_retry_policy(),
+            cancel: CancellationToken::new(),
         }
+    }
+
+    /// Replace the retry policy (tests use a fast one).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     pub fn token_path(&self) -> &Path {
@@ -670,15 +694,26 @@ impl WithingsClient {
         loop {
             tokio::time::sleep(REQUEST_PACE).await;
             let token = self.access_token().await?;
-            let raw = self
+            let req = self
                 .http
                 .post(&url)
                 .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-                .form(params)
-                .send()
-                .await?
-                .text()
-                .await?;
+                .form(params);
+            let resp = match http::send_with_retry(req, &self.retry, &self.cancel).await {
+                Ok(resp) => resp,
+                Err(HttpError::Transport(e)) => return Err(e.into()),
+                Err(e) => return Err(WithingsError::Decode(e.to_string())),
+            };
+            let raw = match http::ensure_success(resp).await {
+                Ok(resp) => resp.text().await?,
+                Err(HttpError::Transport(e)) => return Err(e.into()),
+                Err(e) => {
+                    return Err(WithingsError::Api {
+                        status: e.status().map_or(0, |s| i64::from(s.as_u16())),
+                        message: e.to_string(),
+                    })
+                }
+            };
 
             match crate::envelope::unwrap_body(&raw) {
                 Ok(_) => return Ok(raw),
@@ -925,7 +960,48 @@ mod tests {
     }
 
     fn client(server: &MockServer, token_path: &Path) -> WithingsClient {
-        WithingsClient::with_api_base("cid", "secret", token_path, &server.uri())
+        WithingsClient::with_api_base("cid", "secret", token_path, &server.uri()).with_retry_policy(
+            RetryPolicy {
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+                ..default_retry_policy()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn an_http_failure_is_retried_and_a_final_error_page_is_truncated() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = token_file(dir.path(), chrono::Utc::now().timestamp() + 3_600);
+        Mock::given(method("POST"))
+            .and(path("/v2/user"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"status":0,"body":{"devices":[]}}"#),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/sleep"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("<p>".repeat(5_000)))
+            .mount(&server)
+            .await;
+
+        let c = client(&server, &token_path);
+        assert!(c.devices().await.unwrap().is_empty());
+        let err = c
+            .sleep_summaries("2026-01-01", "2026-01-02")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("500"), "{err}");
+        assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
     }
 
     #[test]
