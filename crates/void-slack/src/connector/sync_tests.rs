@@ -4,7 +4,7 @@ use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::models::Message;
 
 use super::sync::history_cursor_key;
 use super::SlackConnector;
@@ -65,20 +65,16 @@ fn history(messages: Vec<(&str, &str)>) -> serde_json::Value {
     serde_json::json!({"ok": true, "messages": msgs})
 }
 
-/// Seed one stored message so `catch_up` has a watermark.
+/// Seed one stored message so `catch_up` has a watermark. The conversation
+/// is stored as sync stores it (with its Slack flags).
 pub(crate) fn seed_message(db: &Database, channel: &str, ts: &str) {
-    db.upsert_conversation(&Conversation {
-        id: format!("test-slack-{channel}"),
-        connection_id: "test-slack".into(),
-        connector: "slack".into(),
-        external_id: channel.into(),
-        name: Some(channel.into()),
-        kind: ConversationKind::Channel,
-        last_message_at: None,
-        unread_count: 0,
-        is_muted: false,
-        metadata: None,
-    })
+    let flags: crate::api::SlackConversation =
+        serde_json::from_value(channel_json(channel, channel)).unwrap();
+    db.upsert_conversation(&super::map_conversation(
+        &flags,
+        "test-slack",
+        &Default::default(),
+    ))
     .unwrap();
     db.upsert_message(&Message {
         id: format!("test-slack-{ts}"),

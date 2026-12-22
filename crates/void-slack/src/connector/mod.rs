@@ -20,6 +20,8 @@ mod sync;
 mod users;
 
 #[cfg(test)]
+mod coverage_tests;
+#[cfg(test)]
 mod download_tests;
 #[cfg(test)]
 mod mapping_tests;
@@ -311,7 +313,7 @@ impl SlackConnector {
 
     /// Resolve a target to a proper channel ID for file uploads.
     /// `files.completeUploadExternal` requires a channel/DM ID, not a user ID.
-    async fn resolve_channel_for_file(&self, to: &str) -> anyhow::Result<String> {
+    pub(crate) async fn resolve_channel_for_file(&self, to: &str) -> anyhow::Result<String> {
         if to.contains(',') {
             let users: Vec<&str> = to.split(',').map(|s| s.trim()).collect();
             self.open_conversation(&users).await
