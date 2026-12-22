@@ -802,13 +802,20 @@ mod tests {
 
     #[test]
     fn effective_after_uses_the_watermark_but_never_the_cutoff_s_past() {
+        // The cutoff moves with the clock: check it against bounds taken
+        // just before and just after the call.
+        let is_cutoff = |db: &Database| {
+            let before = backfill_cutoff_iso(15);
+            let value = effective_after_iso(db, "li", 15).unwrap();
+            let after = backfill_cutoff_iso(15);
+            before <= value && value <= after
+        };
         let db = Database::open_in_memory().unwrap();
-        let cutoff = backfill_cutoff_iso(15);
-        assert_eq!(effective_after_iso(&db, "li", 15), Some(cutoff.clone()));
+        assert!(is_cutoff(&db), "no watermark yet");
 
         let old = to_iso(chrono::Utc::now() - chrono::Duration::days(400));
         db.set_sync_state("li", CHATS_WATERMARK_KEY, &old).unwrap();
-        assert_eq!(effective_after_iso(&db, "li", 15), Some(cutoff));
+        assert!(is_cutoff(&db), "a watermark older than the cutoff");
 
         let started = chrono::Utc::now();
         advance_watermark(&db, "li", started).unwrap();
