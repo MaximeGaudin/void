@@ -24,8 +24,19 @@ use super::protocol::{RpcRequest, RpcResponse};
 #[cfg(unix)]
 const DEFAULT_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What a connection id is served by.
+#[derive(Clone)]
+enum Handler {
+    /// The daemon's live WhatsApp connection: send, reply and media download.
+    WhatsApp(Arc<WhatsAppConnector>),
+    /// Any other connector: send and reply through the `Connector` trait, so
+    /// a CLI write can go through the daemon's single writer for every
+    /// connector, not only WhatsApp.
+    Generic(Arc<dyn void_core::connector::Connector>),
+}
+
 pub struct Server {
-    handlers: Arc<RwLock<HashMap<String, Arc<WhatsAppConnector>>>>,
+    handlers: Arc<RwLock<HashMap<String, Handler>>>,
     store_path: PathBuf,
     /// Becomes `true` once the endpoint accepts connections.
     listening: tokio::sync::watch::Sender<bool>,
@@ -76,7 +87,20 @@ impl Server {
         self.handlers
             .write()
             .await
-            .insert(connection_id.to_string(), connector);
+            .insert(connection_id.to_string(), Handler::WhatsApp(connector));
+    }
+
+    /// Serve `send` / `reply` for any connector through the daemon. Media
+    /// download stays WhatsApp-only.
+    pub async fn register_connector(
+        &self,
+        connection_id: &str,
+        connector: Arc<dyn void_core::connector::Connector>,
+    ) {
+        self.handlers
+            .write()
+            .await
+            .insert(connection_id.to_string(), Handler::Generic(connector));
     }
 
     /// Resolves once the endpoint is bound, so a caller (or a test) can
@@ -287,7 +311,7 @@ async fn read_request_line<R: tokio::io::AsyncRead + Unpin>(
 
 async fn handle_connection(
     stream: RpcStream,
-    handlers: Arc<RwLock<HashMap<String, Arc<WhatsAppConnector>>>>,
+    handlers: Arc<RwLock<HashMap<String, Handler>>>,
 ) -> anyhow::Result<()> {
     // `tokio::io::split` works for any AsyncRead+AsyncWrite, including the
     // Windows `NamedPipeServer` (which has no `into_split`). The halves are used
@@ -305,25 +329,57 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn dispatch(
-    handlers: &RwLock<HashMap<String, Arc<WhatsAppConnector>>>,
-    request: RpcRequest,
-) -> RpcResponse {
+async fn dispatch(handlers: &RwLock<HashMap<String, Handler>>, request: RpcRequest) -> RpcResponse {
     let connection_id = request.connection_id.clone();
     let handler = handlers.read().await.get(&connection_id).cloned();
-    let Some(connector) = handler else {
+    let Some(handler) = handler else {
         return RpcResponse::error(format!(
             "no WhatsApp connection registered for '{connection_id}'"
         ));
     };
 
-    match connector.dispatch_rpc(request.method).await {
+    let result = match handler {
+        Handler::WhatsApp(connector) => connector.dispatch_rpc(request.method).await,
+        Handler::Generic(connector) => dispatch_generic(connector.as_ref(), request.method).await,
+    };
+    match result {
         Ok(result) => RpcResponse::ok(result),
         Err(e) => {
             error!(connection_id = %connection_id, error = %e, "WhatsApp RPC handler failed");
             RpcResponse::error(e.to_string())
         }
     }
+}
+
+async fn dispatch_generic(
+    connector: &dyn void_core::connector::Connector,
+    method: super::protocol::RpcMethod,
+) -> anyhow::Result<super::protocol::RpcResult> {
+    use super::protocol::{check_rpc_content, rpc_to_message_content, RpcMethod, RpcResult};
+    let message_id = match method {
+        RpcMethod::Send { to, content } => {
+            check_rpc_content(&content)?;
+            connector
+                .send_message(&to, rpc_to_message_content(content))
+                .await?
+        }
+        RpcMethod::Reply {
+            message_id,
+            content,
+            in_thread,
+        } => {
+            check_rpc_content(&content)?;
+            connector
+                .reply(&message_id, rpc_to_message_content(content), in_thread)
+                .await?
+        }
+        RpcMethod::DownloadMedia { .. } | RpcMethod::DownloadMediaToFile { .. } => {
+            anyhow::bail!(
+                "media download through the daemon is only available for WhatsApp connections"
+            )
+        }
+    };
+    Ok(RpcResult::MessageId { message_id })
 }
 
 #[cfg(test)]
@@ -660,5 +716,97 @@ mod tests {
 
     async fn rpc_round_trip(dir: &Path, request: RpcRequest) -> anyhow::Result<RpcResponse> {
         crate::rpc::client::transport_round_trip(dir, request).await
+    }
+
+    struct EchoConnector;
+
+    #[async_trait::async_trait]
+    impl void_core::connector::Connector for EchoConnector {
+        fn connector_type(&self) -> void_core::models::ConnectorType {
+            void_core::models::ConnectorType::from_static("echo")
+        }
+        fn connection_id(&self) -> &str {
+            "echo"
+        }
+        async fn authenticate(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn start_sync(
+            &self,
+            _db: Arc<void_core::db::Database>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn health_check(&self) -> anyhow::Result<void_core::models::HealthStatus> {
+            anyhow::bail!("unused")
+        }
+        async fn send_message(
+            &self,
+            to: &str,
+            _content: void_core::models::MessageContent,
+        ) -> anyhow::Result<String> {
+            Ok(format!("sent-to-{to}"))
+        }
+        async fn reply(
+            &self,
+            message_id: &str,
+            _content: void_core::models::MessageContent,
+            in_thread: bool,
+        ) -> anyhow::Result<String> {
+            Ok(format!("reply-{message_id}-{in_thread}"))
+        }
+    }
+
+    /// Any connector can be served through the daemon endpoint (WA-16).
+    #[tokio::test]
+    async fn generic_connector_handles_send_and_reply_but_not_download() {
+        let handlers = RwLock::new(HashMap::new());
+        handlers.write().await.insert(
+            "echo".to_string(),
+            Handler::Generic(Arc::new(EchoConnector)),
+        );
+        let call = |method| {
+            dispatch(
+                &handlers,
+                RpcRequest {
+                    connection_id: "echo".into(),
+                    method,
+                },
+            )
+        };
+
+        let sent = call(RpcMethod::Send {
+            to: "bob".into(),
+            content: RpcContent::Text { text: "x".into() },
+        })
+        .await;
+        assert_eq!(
+            sent.body,
+            RpcResponseBody::Ok {
+                result: crate::rpc::RpcResult::MessageId {
+                    message_id: "sent-to-bob".into()
+                }
+            }
+        );
+        let replied = call(RpcMethod::Reply {
+            message_id: "m1".into(),
+            content: RpcContent::Text { text: "x".into() },
+            in_thread: true,
+        })
+        .await;
+        assert!(matches!(replied.body, RpcResponseBody::Ok { .. }));
+        let download = call(RpcMethod::DownloadMedia {
+            params: crate::rpc::RpcDownloadParams {
+                direct_path: String::new(),
+                media_key: String::new(),
+                file_sha256: String::new(),
+                file_enc_sha256: String::new(),
+                file_length: 0,
+                media_type: "image".into(),
+            },
+        })
+        .await;
+        assert!(matches!(download.body, RpcResponseBody::Error { .. }));
     }
 }
