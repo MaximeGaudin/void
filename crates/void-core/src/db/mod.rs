@@ -9,6 +9,7 @@ mod directory;
 mod events;
 mod filter;
 mod hook_logs;
+mod message_identity;
 mod messages;
 mod mute_sync;
 mod rate_limit;
