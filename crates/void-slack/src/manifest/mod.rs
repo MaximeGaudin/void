@@ -17,6 +17,16 @@ const EXPECTED_USER_EVENTS: &[&str] = &[
     "message.mpim",
 ];
 
+/// Events that keep the live user directory current (SLK-12). Slack only
+/// accepts them when the app holds the `users:read` user scope, which `void
+/// setup` asks for (and `users.list` needs anyway); they are added only when
+/// the exported manifest shows that scope, and dropped again if Slack still
+/// refuses the update, so they can never block the message-event repair.
+const DIRECTORY_USER_EVENTS: &[&str] = &["user_change", "team_join"];
+
+/// User scope required by [`DIRECTORY_USER_EVENTS`].
+const DIRECTORY_EVENTS_SCOPE: &str = "users:read";
+
 // ---------------------------------------------------------------------------
 // Low-level Slack API calls
 // ---------------------------------------------------------------------------
@@ -187,6 +197,37 @@ pub(crate) fn patch_event_subscriptions(manifest: &mut serde_json::Value) {
     }
 }
 
+/// Whether the manifest grants `scope` to user tokens
+/// (`oauth_config.scopes.user`).
+pub(crate) fn grants_user_scope(manifest: &serde_json::Value, scope: &str) -> bool {
+    manifest
+        .pointer("/oauth_config/scopes/user")
+        .and_then(|v| v.as_array())
+        .is_some_and(|scopes| scopes.iter().any(|s| s.as_str() == Some(scope)))
+}
+
+/// Add [`DIRECTORY_USER_EVENTS`] to the user events when the app holds
+/// `users:read`. Returns whether the manifest changed.
+pub(crate) fn add_directory_events(manifest: &mut serde_json::Value) -> bool {
+    if !grants_user_scope(manifest, DIRECTORY_EVENTS_SCOPE) {
+        return false;
+    }
+    let Some(events) = manifest
+        .pointer_mut("/settings/event_subscriptions/user_events")
+        .and_then(|v| v.as_array_mut())
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for event in DIRECTORY_USER_EVENTS {
+        if !events.iter().any(|e| e.as_str() == Some(event)) {
+            events.push(serde_json::Value::String(event.to_string()));
+            changed = true;
+        }
+    }
+    changed
+}
+
 // ---------------------------------------------------------------------------
 // High-level orchestrator
 // ---------------------------------------------------------------------------
@@ -260,7 +301,21 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
 
     let events_present = has_expected_events(&manifest);
     patch_event_subscriptions(&mut manifest);
-    update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await?;
+    let required_only = manifest.clone();
+    if add_directory_events(&mut manifest) {
+        if let Err(e) =
+            update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await
+        {
+            info!(
+                connection_id,
+                "manifest update with user directory events refused ({e:#}); retrying without them"
+            );
+            update_manifest_with_url(&http, base_url, &rotated.token, app_id, &required_only)
+                .await?;
+        }
+    } else {
+        update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await?;
+    }
 
     if events_present {
         void_core::status!(

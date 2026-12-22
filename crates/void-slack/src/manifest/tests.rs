@@ -266,3 +266,86 @@ async fn update_manifest_sends_request() {
 
     result.unwrap();
 }
+
+// ── SLK-12: user directory events ─────────────────────────────────────────
+
+fn manifest_with_user_scopes(scopes: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "oauth_config": { "scopes": { "user": scopes } },
+        "settings": { "event_subscriptions": { "user_events": ["message.im"] } }
+    })
+}
+
+#[test]
+fn directory_events_are_added_only_with_users_read() {
+    let mut granted = manifest_with_user_scopes(&["channels:history", "users:read"]);
+    patch_event_subscriptions(&mut granted);
+    assert!(add_directory_events(&mut granted));
+    let events = granted
+        .pointer("/settings/event_subscriptions/user_events")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    for e in ["message.channels", "message.im", "user_change", "team_join"] {
+        assert!(events.iter().any(|v| v == e), "{e}");
+    }
+    assert!(!add_directory_events(&mut granted), "idempotent");
+
+    let mut missing = manifest_with_user_scopes(&["channels:history"]);
+    patch_event_subscriptions(&mut missing);
+    assert!(!add_directory_events(&mut missing));
+    let events = missing
+        .pointer("/settings/event_subscriptions/user_events")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(!events.iter().any(|v| v == "user_change"));
+}
+
+#[tokio::test]
+async fn refused_directory_events_fall_back_to_the_message_events() {
+    use wiremock::matchers::body_string_contains;
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/tooling.tokens.rotate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "token": "xoxe.xoxp-a", "refresh_token": "xoxe-r"
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/apps.manifest.export"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "manifest": manifest_with_user_scopes(&["users:read"])
+        })))
+        .mount(&mock_server)
+        .await;
+    // With the directory events: refused. Without: accepted.
+    Mock::given(method("POST"))
+        .and(path("/apps.manifest.update"))
+        .and(body_string_contains("user_change"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": false, "error": "invalid_manifest"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/apps.manifest.update"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let mut token = Some("xoxe-old".to_string());
+    ensure_event_subscriptions_with_url(
+        &mut token,
+        "A1",
+        "work",
+        &mock_server.uri(),
+        &mut |_: &str| {},
+    )
+    .await
+    .unwrap();
+}
