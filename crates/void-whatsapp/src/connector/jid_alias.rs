@@ -36,6 +36,81 @@ pub(super) fn remember(db: &Database, connection_id: &str, a: &str, b: &str) {
             tracing::debug!(error = %e, "could not record WhatsApp JID alias");
         }
     }
+    merge_pair(db, connection_id, a, b);
+}
+
+/// Key, in the alias namespace, marking that the one-off sweep ran.
+const SWEEP_DONE_KEY: &str = "merge-sweep-v1";
+
+/// If both forms of a contact already have a conversation (created before
+/// the pair was known), fold the LID one into the phone-number one: the
+/// messages, snoozes and unread count move, the LID conversation goes.
+/// Idempotent: after a merge only one conversation is left.
+pub(super) fn merge_pair(db: &Database, connection_id: &str, a: &str, b: &str) -> bool {
+    let (pn, lid) = match (a.ends_with("@lid"), b.ends_with("@lid")) {
+        (false, true) => (a, b),
+        (true, false) => (b, a),
+        _ => return false,
+    };
+    let into_id = format!("wa_{connection_id}_{pn}");
+    let from_id = format!("wa_{connection_id}_{lid}");
+    let (Ok(Some(mut into)), Ok(Some(from))) =
+        (db.get_conversation(&into_id), db.get_conversation(&from_id))
+    else {
+        return false;
+    };
+    // Keep a real name over a JID placeholder.
+    if into.name.as_deref().is_none_or(|n| n == pn) {
+        if let Some(name) = from.name.filter(|n| n != lid) {
+            into.name = Some(name);
+            if let Err(e) = db.upsert_conversation(&into) {
+                tracing::debug!(error = %e, "could not keep the merged conversation name");
+            }
+        }
+    }
+    match db.merge_conversation(&from_id, &into_id) {
+        Ok(merged) => {
+            if merged {
+                tracing::info!(connection_id, %pn, %lid, "merged duplicate WhatsApp conversations");
+            }
+            merged
+        }
+        Err(e) => {
+            tracing::warn!(connection_id, error = %e, "could not merge duplicate WhatsApp conversations");
+            false
+        }
+    }
+}
+
+/// One-off sweep over every PN <-> LID pair already recorded, merging the
+/// duplicates created before pairs were tracked. Runs once per connection;
+/// later pairs are merged as they are learnt ([`remember`]). Returns the
+/// number of merges.
+pub(super) fn merge_known_duplicates(db: &Database, connection_id: &str) -> usize {
+    let namespace = alias_namespace(connection_id);
+    if db
+        .get_sync_state(&namespace, SWEEP_DONE_KEY)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return 0;
+    }
+    let pairs: Vec<(String, String)> = db
+        .list_sync_states()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(ns, key, _)| *ns == namespace && key.ends_with("@lid"))
+        .map(|(_, lid, pn)| (pn, lid))
+        .collect();
+    let merged = pairs
+        .iter()
+        .filter(|(pn, lid)| merge_pair(db, connection_id, pn, lid))
+        .count();
+    if let Err(e) = db.set_sync_state(&namespace, SWEEP_DONE_KEY, &merged.to_string()) {
+        tracing::debug!(error = %e, "could not record the WhatsApp duplicate sweep");
+    }
+    merged
 }
 
 /// The other JID known for `jid`, if any.

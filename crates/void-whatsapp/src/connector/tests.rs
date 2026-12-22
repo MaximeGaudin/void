@@ -2250,3 +2250,53 @@ async fn history_and_own_sends_fire_no_hook_but_a_live_message_does() {
     sync::handle_message(&db, "c", &text_msg("news"), &info, &OwnIdentity::default()).unwrap();
     assert_eq!(hook_runs_after_settling(&exec).await, 1);
 }
+
+// -- merging conversations duplicated before PN/LID pairs were known (WA-06) --
+
+fn seed_dm(db: &void_core::db::Database, jid: &str, name: &str, unread: i64, msg: &str, ts: i64) {
+    seed_conversation(db, jid, name, unread);
+    let mut info = live_info(msg, jid, jid, false, "");
+    info.timestamp = chrono::DateTime::from_timestamp(ts, 0).unwrap();
+    sync::handle_message(db, "c", &text_msg(msg), &info, &OwnIdentity::default()).unwrap();
+}
+
+#[test]
+fn learning_a_pair_merges_the_two_existing_conversations() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    seed_dm(&db, PN, PN, 1, "TO_PN", 100);
+    seed_dm(&db, LID, "Alice", 2, "FROM_LID", 200);
+
+    // WhatsApp now reports the pair: the LID conversation folds into the PN one.
+    let mut info = live_info("NEW", LID, LID, false, "Alice");
+    info.source.sender_alt = Some(parse_jid(PN).unwrap());
+    sync::handle_message(&db, "c", &text_msg("again"), &info, &OwnIdentity::default()).unwrap();
+
+    assert!(db.get_conversation(&format!("wa_c_{LID}")).unwrap().is_none());
+    let conv = db.get_conversation(&format!("wa_c_{PN}")).unwrap().unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Alice"));
+    assert_eq!(conv.unread_count, 3);
+    for id in ["TO_PN", "FROM_LID", "NEW"] {
+        let msg = db.find_message_by_external_id("c", id).unwrap().unwrap();
+        assert_eq!(msg.conversation_id, format!("wa_c_{PN}"), "{id}");
+    }
+}
+
+#[test]
+fn startup_sweep_merges_recorded_pairs_once() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    // The pair was recorded before both conversations existed.
+    jid_alias::remember(&db, "c", PN, LID);
+    seed_dm(&db, PN, PN, 0, "A", 100);
+    seed_dm(&db, LID, LID, 0, "B", 200);
+
+    assert_eq!(jid_alias::merge_known_duplicates(&db, "c"), 1);
+    assert!(db.get_conversation(&format!("wa_c_{LID}")).unwrap().is_none());
+    let b = db.find_message_by_external_id("c", "B").unwrap().unwrap();
+    assert_eq!(b.conversation_id, format!("wa_c_{PN}"));
+
+    // Recorded in sync_state: a second run does nothing.
+    seed_dm(&db, LID, LID, 0, "C", 300);
+    assert_eq!(jid_alias::merge_known_duplicates(&db, "c"), 0);
+    // And a single remaining conversation is left alone by a direct merge.
+    assert!(!jid_alias::merge_pair(&db, "c", "33699999999@s.whatsapp.net", LID));
+}

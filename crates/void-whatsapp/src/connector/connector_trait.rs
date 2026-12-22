@@ -39,6 +39,7 @@ impl Connector for WhatsAppConnector {
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         info!(config_id = %self.config_id, "starting WhatsApp sync");
         self.attach_store(Arc::clone(&db));
+        super::jid_alias::merge_known_duplicates(&db, &self.config_id);
         *self.terminal.lock().expect("mutex") = None;
 
         // build_bot publishes this run's client: a restarted sync must not

@@ -94,6 +94,12 @@ impl Database {
         conversations::find_by_name_contains(&*self.conn()?, name_substring, connector_filter)
     }
 
+    /// Merge conversation `from` into `into` (messages, snoozes, unread
+    /// count), then delete `from`. Returns whether anything was merged.
+    pub fn merge_conversation(&self, from: &str, into: &str) -> Result<bool, DbError> {
+        conversations::merge_into(&*self.conn()?, from, into)
+    }
+
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, DbError> {
         conversations::get(&*self.conn()?, id)
     }

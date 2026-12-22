@@ -155,3 +155,33 @@ pub(super) fn list_muted(conn: &Connection) -> Result<Vec<Conversation>, DbError
     let rows = stmt.query_map([], row::row_to_conversation)?;
     rows.collect::<Result<_, _>>().map_err(Into::into)
 }
+
+/// Move every message (and snooze) of conversation `from` into `into`, fold
+/// its unread count and last activity into `into`, then delete `from`. One
+/// transaction. A no-op when `from` does not exist.
+pub(super) fn merge_into(conn: &Connection, from: &str, into: &str) -> Result<bool, DbError> {
+    if from == into || get(conn, from)?.is_none() || get(conn, into)?.is_none() {
+        return Ok(false);
+    }
+    super::in_immediate_tx(conn, |conn| {
+        conn.execute(
+            "UPDATE messages SET conversation_id = ?2 WHERE conversation_id = ?1",
+            params![from, into],
+        )?;
+        conn.execute(
+            "UPDATE snoozes SET conversation_id = ?2 WHERE conversation_id = ?1",
+            params![from, into],
+        )?;
+        conn.execute(
+            "UPDATE conversations SET
+                unread_count = unread_count + (SELECT unread_count FROM conversations WHERE id = ?1),
+                last_message_at = MAX(COALESCE(last_message_at, 0),
+                    COALESCE((SELECT last_message_at FROM conversations WHERE id = ?1), 0))
+             WHERE id = ?2",
+            params![from, into],
+        )?;
+        conn.execute("DELETE FROM conversations WHERE id = ?1", params![from])?;
+        Ok(true)
+    })
+}
+

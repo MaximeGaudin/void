@@ -135,6 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — `new_message` hooks no longer fire for the inbox backfill of a new connection or for the periodic full inbox refresh, only for mail delivered through the change feed. Mail you sent yourself (a reply sitting in an inbox thread) is flagged as your own and does not wake hooks either.
 - **Gmail** — read state now comes back from Gmail: each synced message records whether Gmail marks it unread, and a thread's `unread_count` follows it, including when you read or mark mail unread elsewhere. It was always 0.
 - **WhatsApp / iMessage** — `new_message` hooks no longer run for WhatsApp history sync, for messages void itself sent, or for the messages imported by the first iMessage sync.
+- **WhatsApp** — conversations already split between a contact's phone number and their LID are merged into the phone-number conversation (messages, snoozes and unread count move over), once at sync start for the pairs already known and whenever WhatsApp reports a new pair.
 
 ### Changed
 
