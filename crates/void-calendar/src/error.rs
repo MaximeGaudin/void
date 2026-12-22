@@ -10,6 +10,10 @@ pub enum CalendarError {
         status: reqwest::StatusCode,
         message: String,
     },
+    /// HTTP 410 on a `syncToken` request: Google invalidated the token and a
+    /// full sync of that calendar is required.
+    #[error("calendar sync token expired; full sync required")]
+    SyncTokenExpired,
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("{0}")]
@@ -21,6 +25,7 @@ impl CalendarError {
     pub fn status(&self) -> Option<reqwest::StatusCode> {
         match self {
             Self::Status { status, .. } => Some(*status),
+            Self::SyncTokenExpired => Some(reqwest::StatusCode::GONE),
             Self::Http(e) => e.status(),
             _ => None,
         }

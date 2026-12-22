@@ -390,56 +390,6 @@ async fn incremental_sync_uses_sync_token() {
 }
 
 #[tokio::test]
-async fn incremental_sync_410_triggers_resync() {
-    let mock_server = MockServer::start().await;
-
-    // 410 when syncToken is provided
-    Mock::given(method("GET"))
-        .and(path("/calendar/v3/calendars/primary/events"))
-        .and(query_param("syncToken", "invalid-old-token"))
-        .respond_with(ResponseTemplate::new(410))
-        .mount(&mock_server)
-        .await;
-
-    // Full resync (timeMin/timeMax, no syncToken)
-    let full_sync_body = r#"{
-            "items": [
-                {"id": "ev1", "summary": "Resynced Event", "start": {"dateTime": "2026-03-11T10:00:00Z"}, "end": {"dateTime": "2026-03-11T11:00:00Z"}, "status": "confirmed"}
-            ],
-            "nextSyncToken": "fresh-sync-token"
-        }"#;
-
-    Mock::given(method("GET"))
-        .and(path("/calendar/v3/calendars/primary/events"))
-        .and(query_param_is_missing("syncToken"))
-        .and(query_param_is_missing("pageToken"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(full_sync_body))
-        .mount(&mock_server)
-        .await;
-
-    let api = CalendarApiClient::with_base_url("test-token", &mock_server.uri());
-    let db = Database::open_in_memory().unwrap();
-    db.set_sync_state("test-cal", "sync_token:primary", "invalid-old-token")
-        .unwrap();
-
-    let calendar_ids = vec!["primary".to_string()];
-    let now = chrono::Utc::now();
-    let time_min = (now - chrono::Duration::days(30)).to_rfc3339();
-    let time_max = (now + chrono::Duration::days(90)).to_rfc3339();
-
-    run_incremental_sync_with_client(&api, &db, "test-cal", &calendar_ids, &time_min, &time_max)
-        .await
-        .unwrap();
-
-    let events = db.list_events(None, None, None, None, 100).unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].title, "Resynced Event");
-
-    let stored_token = db.get_sync_state("test-cal", "sync_token:primary").unwrap();
-    assert_eq!(stored_token.as_deref(), Some("fresh-sync-token"));
-}
-
-#[tokio::test]
 async fn incremental_sync_deletes_cancelled_events() {
     let mock_server = MockServer::start().await;
 

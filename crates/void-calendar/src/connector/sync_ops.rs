@@ -1,10 +1,16 @@
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use void_core::db::Database;
 
 use super::mapping::map_event;
 use super::types::CalendarConnector;
 use crate::api::CalendarApiClient;
+use crate::error::CalendarError;
+
+/// Days of history materialised by a backfill.
+const BACKFILL_PAST_DAYS: i64 = 30;
+/// Days ahead materialised by a backfill.
+const BACKFILL_FUTURE_DAYS: i64 = 90;
 
 impl CalendarConnector {
     pub(crate) async fn get_client(&self) -> anyhow::Result<CalendarApiClient> {
@@ -37,13 +43,28 @@ impl CalendarConnector {
         Ok(CalendarApiClient::new(&cache.access_token))
     }
 
+    fn sync_token_key(cal_id: &str) -> String {
+        format!("sync_token:{cal_id}")
+    }
+
+    /// The stored sync token of `cal_id`. An empty value is a cleared token
+    /// (the store has no delete for sync state).
+    fn sync_token(&self, db: &Database, cal_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(db
+            .get_sync_state(&self.connection_id, &Self::sync_token_key(cal_id))?
+            .filter(|t| !t.is_empty()))
+    }
+
+    fn clear_sync_token(&self, db: &Database, cal_id: &str) -> anyhow::Result<()> {
+        db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), "")?;
+        Ok(())
+    }
+
     pub(crate) async fn initial_sync(&self, db: &Database) -> anyhow::Result<()> {
-        let has_sync_tokens = self.calendar_ids.iter().any(|cal_id| {
-            db.get_sync_state(&self.connection_id, &format!("sync_token:{cal_id}"))
-                .ok()
-                .flatten()
-                .is_some()
-        });
+        let has_sync_tokens = self
+            .calendar_ids
+            .iter()
+            .any(|cal_id| self.sync_token(db, cal_id).ok().flatten().is_some());
 
         if has_sync_tokens {
             debug!(connection_id = %self.connection_id, "skipping initial sync — sync tokens exist, incremental will catch up");
@@ -53,10 +74,6 @@ impl CalendarConnector {
         let api = self.get_client().await?;
         info!(connection_id = %self.connection_id, "starting Calendar initial sync");
 
-        let now = chrono::Utc::now();
-        let time_min = (now - chrono::Duration::days(30)).to_rfc3339();
-        let time_max = (now + chrono::Duration::days(90)).to_rfc3339();
-
         let mut progress = void_core::progress::BackfillProgress::new(
             &format!("calendar:{}", self.connection_id),
             "events",
@@ -64,33 +81,8 @@ impl CalendarConnector {
         progress.set_pages(self.calendar_ids.len() as u64);
 
         for cal_id in &self.calendar_ids {
-            let mut page_token: Option<String> = None;
-            loop {
-                let resp = api
-                    .list_events(
-                        cal_id,
-                        Some(&time_min),
-                        Some(&time_max),
-                        None,
-                        page_token.as_deref(),
-                    )
-                    .await?;
-
-                if let Some(events) = &resp.items {
-                    for event in events {
-                        if let Some(cal_event) = map_event(event, &self.connection_id, cal_id) {
-                            db.upsert_event(&cal_event)?;
-                            progress.inc(1);
-                        }
-                    }
-                }
-
-                page_token = resp.next_page_token;
-                if page_token.is_none() {
-                    break;
-                }
-            }
-
+            let stored = self.backfill_calendar(&api, db, cal_id).await?;
+            progress.inc(stored);
             // timeMin/timeMax/singleEvents backfill does not yield a sync token; paginate
             // without filters to obtain one for incremental sync (Google Calendar API guide).
             self.acquire_sync_token(&api, db, cal_id).await?;
@@ -102,6 +94,86 @@ impl CalendarConnector {
         Ok(())
     }
 
+    /// List the backfill window of `cal_id` with recurring events expanded
+    /// into instances, and store every event. Returns how many were stored.
+    async fn backfill_calendar(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+    ) -> anyhow::Result<u64> {
+        let now = chrono::Utc::now();
+        let time_min = (now - chrono::Duration::days(BACKFILL_PAST_DAYS)).to_rfc3339();
+        let time_max = (now + chrono::Duration::days(BACKFILL_FUTURE_DAYS)).to_rfc3339();
+
+        let mut stored = 0u64;
+        let mut page_token: Option<String> = None;
+        loop {
+            let resp = api
+                .list_events(
+                    cal_id,
+                    Some(&time_min),
+                    Some(&time_max),
+                    None,
+                    page_token.as_deref(),
+                )
+                .await?;
+
+            for event in resp.items.iter().flatten() {
+                if let Some(cal_event) = map_event(event, &self.connection_id, cal_id) {
+                    db.upsert_event(&cal_event)?;
+                    stored += 1;
+                }
+            }
+
+            page_token = resp.next_page_token;
+            if page_token.is_none() {
+                break;
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Delete every stored event of `cal_id` for this connection.
+    fn delete_calendar_events(&self, db: &Database, cal_id: &str) -> anyhow::Result<usize> {
+        let mut deleted = 0;
+        for event in db.list_events(
+            None,
+            None,
+            Some(&self.connection_id),
+            Some(crate::CONNECTOR_ID),
+            i64::MAX,
+        )? {
+            // The connection filter is a substring match: compare exactly.
+            if event.connection_id == self.connection_id
+                && event.calendar_name.as_deref() == Some(cal_id)
+                && db.delete_event(&self.connection_id, &event.external_id)?
+            {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Rebuild `cal_id` from scratch after Google invalidated its sync token.
+    ///
+    /// A full listing cannot tell which events were deleted remotely while the
+    /// token was dead, so the local copy of that calendar is dropped first.
+    async fn resync_calendar(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+    ) -> anyhow::Result<()> {
+        warn!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar sync token expired, re-syncing calendar");
+        self.clear_sync_token(db, cal_id)?;
+        let dropped = self.delete_calendar_events(db, cal_id)?;
+        let stored = self.backfill_calendar(api, db, cal_id).await?;
+        self.acquire_sync_token(api, db, cal_id).await?;
+        info!(connection_id = %self.connection_id, calendar = %cal_id, dropped, stored, "Calendar re-sync complete");
+        Ok(())
+    }
+
     /// Paginate an unfiltered events.list until Google returns nextSyncToken.
     async fn acquire_sync_token(
         &self,
@@ -109,12 +181,12 @@ impl CalendarConnector {
         db: &Database,
         cal_id: &str,
     ) -> anyhow::Result<()> {
-        let key = format!("sync_token:{cal_id}");
-        if db.get_sync_state(&self.connection_id, &key)?.is_some() {
+        if self.sync_token(db, cal_id)?.is_some() {
             return Ok(());
         }
 
         info!(connection_id = %self.connection_id, calendar = %cal_id, "acquiring Calendar sync token");
+        let key = Self::sync_token_key(cal_id);
         let mut page_token: Option<String> = None;
         loop {
             let resp = api
@@ -142,12 +214,11 @@ impl CalendarConnector {
         let api = self.get_client().await?;
 
         for cal_id in &self.calendar_ids {
-            let key = format!("sync_token:{cal_id}");
-            if db.get_sync_state(&self.connection_id, &key)?.is_none() {
+            if self.sync_token(db, cal_id)?.is_none() {
                 debug!(calendar = %cal_id, "no sync_token, bootstrapping");
                 self.acquire_sync_token(&api, db, cal_id).await?;
             }
-            let Some(sync_token) = db.get_sync_state(&self.connection_id, &key)? else {
+            let Some(sync_token) = self.sync_token(db, cal_id)? else {
                 continue;
             };
 
@@ -178,17 +249,13 @@ impl CalendarConnector {
                         }
                     }
                     if let Some(token) = &resp.next_sync_token {
-                        db.set_sync_state(&self.connection_id, &key, token)?;
+                        db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), token)?;
                     }
                 }
-                Err(e) => {
-                    if e.to_string().contains("410") {
-                        info!(calendar = %cal_id, "syncToken invalidated, re-syncing");
-                        self.initial_sync(db).await?;
-                    } else {
-                        return Err(e.into());
-                    }
+                Err(CalendarError::SyncTokenExpired) => {
+                    self.resync_calendar(&api, db, cal_id).await?;
                 }
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())

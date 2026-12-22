@@ -82,3 +82,100 @@ async fn health_check_fails_on_401() {
     assert!(!health.ok);
     assert!(health.message.contains("Invalid Credentials"), "{}", health.message);
 }
+
+fn timed_event(id: &str, title: &str, day: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "summary": title,
+        "start": {"dateTime": format!("{day}T10:00:00Z")},
+        "end": {"dateTime": format!("{day}T11:00:00Z")}
+    })
+}
+
+fn stored_titles(db: &Database) -> Vec<String> {
+    let mut titles: Vec<String> = all_events(db).into_iter().map(|e| e.title).collect();
+    titles.sort();
+    titles
+}
+
+// CAL-01: a 410 on the sync token rebuilds the calendar and replaces the token.
+#[tokio::test]
+async fn expired_sync_token_resyncs_the_calendar() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+    let server = MockServer::start().await;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("syncToken", "stale"))
+        .respond_with(google_error(410, "Sync token is no longer valid"))
+        .mount(&server)
+        .await;
+    // Windowed backfill (singleEvents=true).
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("singleEvents", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [timed_event("ev1", "Resynced", &today)]
+        })))
+        .mount(&server)
+        .await;
+    // Token bootstrap (no filters).
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param_is_missing("singleEvents"))
+        .and(query_param_is_missing("syncToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [], "nextSyncToken": "fresh"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .and(query_param("syncToken", "fresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [], "nextSyncToken": "fresh"
+        })))
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "stale").unwrap();
+    // An event deleted remotely while the token was dead must not survive.
+    let ghost: crate::api::GoogleCalendarEvent =
+        serde_json::from_value(timed_event("ghost", "Deleted remotely", &today)).unwrap();
+    db.upsert_event(&super::mapping::map_event(&ghost, "cal", "primary").unwrap())
+        .unwrap();
+
+    let c = conn(&server, &["primary"]);
+    c.incremental_sync(&db).await.unwrap();
+    assert_eq!(
+        db.get_sync_state("cal", "sync_token:primary").unwrap().as_deref(),
+        Some("fresh")
+    );
+    assert_eq!(stored_titles(&db), ["Resynced"]);
+
+    // The next poll uses the fresh token: no more 410.
+    c.incremental_sync(&db).await.unwrap();
+    let stale = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.query().unwrap_or("").contains("syncToken=stale"))
+        .count();
+    assert_eq!(stale, 1);
+}
+
+// CAL-01: an error whose URL happens to contain "410" is not a 410.
+#[tokio::test]
+async fn server_error_with_410_in_the_url_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(EVENTS))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "CPj410abc").unwrap();
+    let c = conn(&server, &["primary"]);
+    assert!(c.incremental_sync(&db).await.is_err());
+}

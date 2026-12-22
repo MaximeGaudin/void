@@ -119,9 +119,19 @@ impl CalendarApiClient {
             params.push(("pageToken", pt.into()));
         }
 
-        let resp: EventListResponse = self
-            .send_json(self.http.get(self.events_url(calendar_id)).query(&params))
-            .await?;
+        let result = self
+            .send_json::<EventListResponse>(
+                self.http.get(self.events_url(calendar_id)).query(&params),
+            )
+            .await;
+        let resp = match result {
+            // 410 Gone on a token request: the token is dead, a full sync is
+            // needed. Typed, so callers never match on display strings.
+            Err(e) if sync_token.is_some() && e.status() == Some(reqwest::StatusCode::GONE) => {
+                return Err(CalendarError::SyncTokenExpired)
+            }
+            other => other?,
+        };
         let count = resp.items.as_ref().map(|i| i.len()).unwrap_or(0);
         let has_sync_token = resp.next_sync_token.is_some();
         let has_page_token = resp.next_page_token.is_some();
