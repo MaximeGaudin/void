@@ -44,7 +44,8 @@ pub(super) async fn run_sync(
     let spec = PollSpec::new(
         format!("circleback:{connection_id}"),
         Duration::from_secs(poll_interval_secs),
-    );
+    )
+    .persist_in(Arc::clone(db), connection_id);
     run_polling(spec, cancel, health, |ctx: PollContext| async move {
         sync_once(client, db, import, &ctx.cancel, ctx.catching_up)
             .await

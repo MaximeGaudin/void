@@ -54,7 +54,8 @@ pub(super) async fn run_sync(
     let spec = PollSpec::new(
         format!("linkedin:{connection_id}"),
         Duration::from_secs(poll_interval_secs),
-    );
+    )
+    .persist_in(Arc::clone(db), connection_id);
     run_polling(spec, cancel, health, |ctx: PollContext| async move {
         let mut profile_cache = profile_cache.lock().await;
         poll_once(

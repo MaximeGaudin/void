@@ -42,7 +42,8 @@ pub(super) async fn run_sync(
     let spec = PollSpec::new(
         format!("reddit:{connection_id}"),
         Duration::from_secs(poll_interval_secs),
-    );
+    )
+    .persist_in(Arc::clone(db), connection_id);
     run_polling(spec, cancel, health, |ctx: PollContext| async move {
         if ctx.catching_up {
             info!(connection_id, "Reddit sync catching up");

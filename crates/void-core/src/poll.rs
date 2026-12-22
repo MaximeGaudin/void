@@ -13,7 +13,9 @@
 //! - consecutive failures back off exponentially (capped), and a
 //!   [`fatal`] error ends the loop so the supervisor sees it;
 //! - [`PollHealth`] records the last success, the last error and the failure
-//!   count, for `health_check` and `void doctor`;
+//!   count, for `health_check` and `void doctor`; with [`PollSpec::persist_in`]
+//!   the same record is written to `sync_state` under [`POLL_STATUS_KEY`] so
+//!   other processes (`void sync --status`) can read it ([`load_poll_status`]);
 //! - a poll may ask for a different delay before the next one
 //!   ([`PollOutcome::NextIn`], e.g. GitHub's `X-Poll-Interval`);
 //! - waits are measured on both the monotonic and the wall clock, so a poll
@@ -24,8 +26,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
+
+use crate::db::Database;
+
+/// `sync_state` key (per connection) holding the JSON of the connection's
+/// last [`PollStatus`], written after every poll by loops whose spec has
+/// [`PollSpec::persist_in`]. Shape:
+/// `{"last_success": RFC 3339 | null, "last_error_at": RFC 3339 | null,
+///   "last_error": string | null, "consecutive_failures": n}`.
+pub const POLL_STATUS_KEY: &str = "poll_status";
 
 /// Smallest accepted poll interval. Shorter configured values are raised to it.
 pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -45,6 +57,43 @@ pub fn clamp_interval(interval: Duration) -> Duration {
     interval.max(MIN_POLL_INTERVAL)
 }
 
+/// Where a loop persists its [`PollStatus`].
+#[derive(Clone)]
+pub struct PollStatusStore {
+    db: Arc<Database>,
+    connection_id: String,
+}
+
+impl std::fmt::Debug for PollStatusStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollStatusStore")
+            .field("connection_id", &self.connection_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PollStatusStore {
+    fn save(&self, status: &PollStatus) {
+        let written = serde_json::to_string(status)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                self.db
+                    .set_sync_state(&self.connection_id, POLL_STATUS_KEY, &json)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            warn!(connection_id = %self.connection_id, "could not save poll status: {e}");
+        }
+    }
+}
+
+/// The [`PollStatus`] a polling loop last persisted for `connection_id`
+/// (see [`POLL_STATUS_KEY`]), `None` if it never did or the row is unreadable.
+pub fn load_poll_status(db: &Database, connection_id: &str) -> Option<PollStatus> {
+    let json = db.get_sync_state(connection_id, POLL_STATUS_KEY).ok()??;
+    serde_json::from_str(&json).ok()
+}
+
 /// Static description of one polling loop.
 #[derive(Debug, Clone)]
 pub struct PollSpec {
@@ -57,6 +106,8 @@ pub struct PollSpec {
     /// Upper bound of the error backoff. The effective cap is
     /// `max(interval, max_error_backoff)`.
     pub max_error_backoff: Duration,
+    /// Persist the loop's health after every poll ([`PollSpec::persist_in`]).
+    pub status_store: Option<PollStatusStore>,
 }
 
 impl PollSpec {
@@ -68,7 +119,18 @@ impl PollSpec {
             interval,
             poll_immediately: true,
             max_error_backoff: DEFAULT_MAX_ERROR_BACKOFF,
+            status_store: None,
         }
+    }
+
+    /// Write the loop's [`PollStatus`] to `sync_state` (`connection_id`,
+    /// [`POLL_STATUS_KEY`]) after every poll, so other processes can read it.
+    pub fn persist_in(mut self, db: Arc<Database>, connection_id: impl Into<String>) -> Self {
+        self.status_store = Some(PollStatusStore {
+            db,
+            connection_id: connection_id.into(),
+        });
+        self
     }
 
     /// Delay after `failures` consecutive failed polls (`failures >= 1`):
@@ -106,7 +168,7 @@ pub struct PollContext {
 }
 
 /// A snapshot of a loop's health.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollStatus {
     /// End of the last successful poll.
     pub last_success: Option<DateTime<Utc>>,
@@ -220,6 +282,9 @@ where
             }
             Err(e) if e.is::<FatalPollError>() => {
                 health.record_failure(Utc::now(), format!("{e:#}"));
+                if let Some(store) = &spec.status_store {
+                    store.save(&health.status());
+                }
                 error!(label = %spec.label, "poll failed permanently: {e:#}");
                 return Err(e);
             }
@@ -235,6 +300,9 @@ where
                 delay
             }
         };
+        if let Some(store) = &spec.status_store {
+            store.save(&health.status());
+        }
 
         if !sleep_until_due(next, &cancel).await {
             return Ok(());
@@ -533,5 +601,62 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![true, false]);
         cancel.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persisted_status_is_readable_from_sync_state() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        assert!(load_poll_status(&db, "gh").is_none());
+        let cancel = CancellationToken::new();
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let task = tokio::spawn(run_polling(
+            spec(60).persist_in(Arc::clone(&db), "gh"),
+            cancel.clone(),
+            PollHealth::new(),
+            move |_| {
+                let n = c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(PollOutcome::Continue)
+                    } else {
+                        Err(anyhow::anyhow!("HTTP 401: bad credentials"))
+                    }
+                }
+            },
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ok = load_poll_status(&db, "gh").expect("written after a success");
+        assert!(ok.last_success.is_some());
+        assert_eq!(ok.consecutive_failures, 0);
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let failed = load_poll_status(&db, "gh").expect("written after a failure");
+        assert_eq!(failed.consecutive_failures, 1);
+        assert_eq!(
+            failed.last_error.as_deref(),
+            Some("HTTP 401: bad credentials")
+        );
+        assert!(failed.last_error_at.is_some());
+        assert_eq!(failed.last_success, ok.last_success);
+        let raw = db.get_sync_state("gh", POLL_STATUS_KEY).unwrap().unwrap();
+        assert!(raw.contains("\"consecutive_failures\":1"), "{raw}");
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fatal_error_is_persisted() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        run_polling(
+            spec(60).persist_in(Arc::clone(&db), "wi"),
+            CancellationToken::new(),
+            PollHealth::new(),
+            |_| async { Err(fatal(anyhow::anyhow!("token revoked"))) },
+        )
+        .await
+        .unwrap_err();
+        let status = load_poll_status(&db, "wi").unwrap();
+        assert_eq!(status.last_error.as_deref(), Some("token revoked"));
     }
 }
