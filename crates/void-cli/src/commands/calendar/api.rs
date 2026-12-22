@@ -125,6 +125,13 @@ pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
 }
 
 pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
+    // Google mails the response, with its comment, to every guest.
+    if args.comment.is_some() {
+        crate::service::guard::check_unknown_recipients(
+            crate::context::void_config(),
+            "calendar respond",
+        )?;
+    }
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 

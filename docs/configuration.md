@@ -146,7 +146,7 @@ and `void doctor` shows each connection's last successful poll and last error.
 
 ## `[hooks]`
 
-What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void calendar create --attendees` and `void calendar update` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` always works. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` always works. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 | Field | Default | Description |
 |-------|---------|-------------|

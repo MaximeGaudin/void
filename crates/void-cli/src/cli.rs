@@ -165,6 +165,7 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
                 Some("calendar create")
             }
             Some(CalendarCommand::Update(_)) => Some("calendar update"),
+            Some(CalendarCommand::Respond(a)) if a.comment.is_some() => Some("calendar respond"),
             _ => None,
         },
         _ => None,
@@ -393,6 +394,16 @@ mod tests {
             Some("calendar update")
         );
         assert_eq!(action(&["void", "calendar", "week"]), None);
+        assert_eq!(
+            action(&["void", "calendar", "respond", "ev1", "--status", "accepted"]),
+            None
+        );
+        assert_eq!(
+            action(&[
+                "void", "calendar", "respond", "ev1", "--status", "declined", "--comment", "x"
+            ]),
+            Some("calendar respond")
+        );
     }
 
     #[test]

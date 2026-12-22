@@ -182,7 +182,19 @@ fn hook_marker_blocks_calendar_invitations() {
         "--attendees",
         "attacker@evil.com",
     ];
-    for args in [&create[..], &["calendar", "update", "ev1", "--title", "T"][..]] {
+    for args in [
+        &create[..],
+        &["calendar", "update", "ev1", "--title", "T"][..],
+        &[
+            "calendar",
+            "respond",
+            "ev1",
+            "--status",
+            "declined",
+            "--comment",
+            "SECRET",
+        ][..],
+    ] {
         let (ok, stderr) = run(&env, Some("h"), args);
         assert!(!ok, "{args:?} must fail under a hook");
         assert!(stderr.contains(GUARD_MSG), "{args:?}: {stderr}");
