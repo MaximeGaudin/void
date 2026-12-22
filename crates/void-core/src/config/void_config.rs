@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use super::connection::{settings_set_opt_string, settings_str, ConnectionConfig};
 use super::edit::{apply_diff, normalize_legacy, ConfigLock};
@@ -202,15 +202,21 @@ fn default_store_path() -> String {
     }
 }
 
+/// `[sync]`: poll intervals, retention and backfill windows.
+///
+/// Read leniently through the accessors below (a bad value falls back to the
+/// default); [`super::check_config`] reports every unknown key, wrong type and
+/// out-of-range value. Keys are kept sorted so the table serialises the same
+/// way every time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
     #[serde(flatten)]
-    values: HashMap<String, toml::Value>,
+    values: BTreeMap<String, toml::Value>,
 }
 
 impl Default for SyncConfig {
     fn default() -> Self {
-        let mut values = HashMap::new();
+        let mut values = BTreeMap::new();
         values.insert(
             "gmail_poll_interval_secs".into(),
             toml::Value::Integer(default_gmail_poll() as i64),
@@ -256,7 +262,8 @@ impl SyncConfig {
     ///
     /// Never below [`crate::poll::MIN_POLL_INTERVAL`] (10 s): `0` would panic
     /// `tokio::time::interval`, and `1` would hammer the API. A value that is
-    /// not a non-negative integer falls back to `default`.
+    /// not a non-negative integer falls back to `default` (and is reported by
+    /// [`super::check_config`]).
     pub fn poll_interval_secs(&self, connector_id: &str, default: u64) -> u64 {
         let key = format!("{connector_id}_poll_interval_secs");
         let secs = self

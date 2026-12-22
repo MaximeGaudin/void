@@ -1,3 +1,4 @@
+mod check;
 mod connection;
 mod edit;
 mod ignore;
@@ -8,6 +9,7 @@ mod void_config;
 #[cfg(test)]
 mod tests;
 
+pub use check::{check_config, check_config_file, ConfigDiagnostic};
 pub use connection::{
     empty_settings, settings_i64, settings_set_opt_string, settings_set_string,
     settings_set_string_list, settings_set_u32, settings_str, settings_string,

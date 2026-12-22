@@ -123,7 +123,11 @@ hackernews_poll_interval_secs = 3600
     .unwrap();
     assert_eq!(cfg.sync.gmail_poll_interval_secs(), 10);
     assert_eq!(cfg.sync.github_poll_interval_secs(), 10);
-    assert_eq!(cfg.sync.reddit_poll_interval_secs(), 3600, "invalid -> default");
+    assert_eq!(
+        cfg.sync.reddit_poll_interval_secs(),
+        3600,
+        "invalid -> default"
+    );
     assert_eq!(cfg.sync.hackernews_poll_interval_secs(), 3600);
     assert_eq!(cfg.sync.poll_interval_secs("circleback", 0), 10);
 }
