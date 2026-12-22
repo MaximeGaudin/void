@@ -138,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **iMessage** — the first sync imports only the last `backfill_days` days of Messages history (connection setting, default 15) instead of the whole store in one uninterruptible pass. Each batch of 500 rows runs off the async runtime and `void sync --stop` / Ctrl+C is honoured between batches.
 - **WhatsApp** — a live message no longer overwrites the conversation it belongs to: groups keep their name instead of being renamed to their JID, a 1:1 chat is no longer renamed after you when you write from your phone, and the unread count stored by history sync is kept. A 1:1 chat is renamed only by an inbound message carrying the contact's name.
 - **WhatsApp** — recipients are normalised before sending: `+33 6 12 34 56 78` and `+33612345678` are sent to `33612345678@s.whatsapp.net` instead of a JID with a literal `+` and spaces. An unresolved `#name` fails with "no WhatsApp conversation named …" instead of being sent to `#name@s.whatsapp.net`, and empty or unknown JIDs are refused.
+- **WhatsApp** — a contact addressed sometimes by phone number and sometimes by LID no longer ends up in two conversations: the phone/LID pairs WhatsApp reports are remembered and a 1:1 message is filed under the form that already has a conversation, so the answer to a `void send --to <phone>` lands next to the sent message. Existing duplicates are not merged.
 
 ## [0.16.0] - 2026-11-15
 

@@ -1620,3 +1620,42 @@ fn normalize_recipient_keeps_valid_jids() {
         assert_eq!(normalize_recipient(jid).unwrap().to_string(), jid);
     }
 }
+
+// -- one conversation per contact, PN or LID (WA-06) --
+
+const PN: &str = "33612345678@s.whatsapp.net";
+const LID: &str = "123456789012345@lid";
+
+/// `void send --to <phone>` files the sent message under the PN; the answer
+/// arrives addressed by LID with the PN as `sender_alt`, and must land in the
+/// same conversation.
+#[test]
+fn inbound_lid_message_lands_in_the_conversation_of_a_send_to_the_phone() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    sync::store_sent_message(&db, "c", &identity, PN, "SENT1", &text_msg("hi"), 100).unwrap();
+
+    let mut info = live_info("REPLY1", LID, LID, false, "Alice");
+    info.source.sender_alt = Some(parse_jid(PN).unwrap());
+    sync::handle_message(&db, "c", &text_msg("hello back"), &info, &identity).unwrap();
+
+    let reply = db.find_message_by_external_id("c", "REPLY1").unwrap().unwrap();
+    assert_eq!(reply.conversation_id, format!("wa_c_{PN}"));
+    assert!(db.get_conversation(&format!("wa_c_{LID}")).unwrap().is_none());
+
+    // Once the pair is known, a later send to the LID joins it too.
+    sync::store_sent_message(&db, "c", &identity, LID, "SENT2", &text_msg("again"), 200).unwrap();
+    let sent = db.find_message_by_external_id("c", "SENT2").unwrap().unwrap();
+    assert_eq!(sent.conversation_id, format!("wa_c_{PN}"));
+}
+
+#[test]
+fn unrelated_jids_are_not_merged() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    sync::store_sent_message(&db, "c", &identity, PN, "S1", &text_msg("hi"), 100).unwrap();
+    let info = live_info("R1", LID, LID, false, "Someone else");
+    sync::handle_message(&db, "c", &text_msg("hey"), &info, &identity).unwrap();
+    let msg = db.find_message_by_external_id("c", "R1").unwrap().unwrap();
+    assert_eq!(msg.conversation_id, format!("wa_c_{LID}"));
+}

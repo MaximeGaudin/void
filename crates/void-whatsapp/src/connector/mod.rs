@@ -4,6 +4,7 @@ mod connector_trait;
 mod delivery;
 mod events;
 mod extract;
+mod jid_alias;
 mod lifecycle;
 mod media;
 mod ops;
@@ -111,6 +112,16 @@ impl WhatsAppConnector {
         let identity = self.own_identity.lock().expect("mutex").clone();
         let identity = identity.enrich_from_client(client).await;
         let chat_jid = to.chat_jid(&identity);
+        if let Some(lid_user) = chat_jid.strip_suffix("@lid") {
+            if let Some(pn) = client.get_phone_number_from_lid(lid_user).await {
+                jid_alias::remember(
+                    &db,
+                    &self.config_id,
+                    &chat_jid,
+                    &format!("{pn}@s.whatsapp.net"),
+                );
+            }
+        }
         self.store_sent(&db, &identity, &chat_jid, msg_id, msg);
     }
 

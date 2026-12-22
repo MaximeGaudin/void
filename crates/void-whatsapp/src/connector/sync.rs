@@ -9,6 +9,7 @@ use wa_rs_proto::whatsapp::{Conversation as WaConversation, HistorySync, Message
 use void_core::db::Database;
 use void_core::models::*;
 
+use super::jid_alias;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 
@@ -64,10 +65,14 @@ pub(super) fn store_conversation(
     conv: &WaConversation,
 ) -> anyhow::Result<u64> {
     let mut total_stored = 0u64;
-    let chat_jid = &conv.id;
-    if chat_jid.is_empty() {
+    if conv.id.is_empty() {
         return Ok(0);
     }
+    let chat_jid = &if own_identity.is_self_chat(&conv.id) {
+        conv.id.clone()
+    } else {
+        jid_alias::canonical_chat_jid(db, connection_id, &conv.id, None)
+    };
     let is_group = chat_jid.ends_with("@g.us");
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
 
@@ -229,10 +234,23 @@ pub(super) fn handle_message(
         return Ok(None);
     }
 
-    let chat_jid = info.source.chat.to_string();
+    let raw_chat_jid = info.source.chat.to_string();
     let sender_jid = info.source.sender.to_string();
     let is_group = info.source.is_group;
-    let is_self = own_identity.is_self_chat(&chat_jid);
+    let is_self = own_identity.is_self_chat(&raw_chat_jid);
+    let chat_jid = if is_group || is_self {
+        raw_chat_jid
+    } else {
+        // The other identity of the chat: the sender's for an inbound DM,
+        // the recipient's for my own.
+        let alt = if info.source.is_from_me {
+            info.source.recipient_alt.as_ref()
+        } else {
+            info.source.sender_alt.as_ref()
+        }
+        .map(|j| j.to_non_ad().to_string());
+        jid_alias::canonical_chat_jid(db, connection_id, &raw_chat_jid, alt.as_deref())
+    };
 
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
     let msg_ts = info.timestamp.timestamp();
@@ -415,6 +433,12 @@ pub(super) fn store_sent_message(
     msg: &WaMessage,
     timestamp: i64,
 ) -> anyhow::Result<()> {
+    let chat_jid = &if own_identity.is_self_chat(chat_jid) {
+        chat_jid.to_string()
+    } else {
+        jid_alias::canonical_chat_jid(db, connection_id, chat_jid, None)
+    };
+    let chat_jid = chat_jid.as_str();
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
     let conversation = match db.get_conversation(&conv_id)? {
         Some(mut existing) => {
