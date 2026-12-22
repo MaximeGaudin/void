@@ -760,3 +760,28 @@ pub(crate) async fn move_thread_to_inbox(
     api.modify_thread(thread_id, &["INBOX"], &[]).await?;
     Ok(())
 }
+
+/// A body part's text: the inline data when present, else the separately
+/// stored part (`messages.attachments.get`), decoded in `charset`.
+pub(crate) async fn resolve_body_part(
+    api: &GmailApiClient,
+    message_id: &str,
+    inline: Option<String>,
+    attachment_id: Option<String>,
+    charset: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(body) = inline.filter(|s| !s.is_empty()) {
+        return Ok(Some(body));
+    }
+    let Some(attachment_id) = attachment_id else {
+        return Ok(None);
+    };
+    let resp = api
+        .get_attachment(message_id, &attachment_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
+    let data = resp
+        .data
+        .ok_or_else(|| anyhow::anyhow!("message body attachment has no data"))?;
+    Ok(crate::api::decode_attachment_data(&data, charset))
+}

@@ -572,3 +572,32 @@ async fn deleted_message_is_skipped_and_cursor_advances() {
         Some("200")
     );
 }
+
+// GML-13: a body Gmail moved out of line is downloaded and stored in full.
+#[tokio::test]
+async fn large_body_is_fetched_and_stored_in_full() {
+    let server = MockServer::start().await;
+    let db = Database::open_in_memory().unwrap();
+    let full = "Full report line. ".repeat(50);
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m1/attachments/ATT1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": URL_SAFE_NO_PAD.encode(&full), "size": full.len()})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let msg: crate::api::GmailMessage = serde_json::from_value(serde_json::json!({
+        "id": "m1", "threadId": "t1", "snippet": "First 100 chars only...",
+        "internalDate": "1741700000000", "labelIds": ["INBOX"],
+        "payload": {"mimeType": "multipart/alternative",
+            "headers": [{"name": "From", "value": "a@b.c"}, {"name": "Subject", "value": "Big"}],
+            "parts": [
+              {"mimeType": "text/plain", "filename": "", "body": {"attachmentId": "ATT1", "size": 900}},
+              {"mimeType": "text/html", "filename": "", "body": {"attachmentId": "ATT2", "size": 1900}}]}}))
+    .unwrap();
+    let c = connector(&server, no_store());
+    let api = GmailApiClient::with_base_url("t", &server.uri());
+    c.store_fetched(&db, &api, &msg).await.unwrap();
+    let stored = db.get_message("gmail-m1").unwrap().unwrap();
+    assert_eq!(stored.body.as_deref(), Some(full.as_str()));
+}

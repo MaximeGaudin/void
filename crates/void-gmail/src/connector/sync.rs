@@ -148,7 +148,8 @@ impl GmailConnector {
             }
             match result {
                 Ok(msg) => {
-                    self.store_message(db, &msg)?;
+                    self.store_fetched(db, renewed.as_ref().unwrap_or(api), &msg)
+                        .await?;
                 }
                 Err(e) => {
                     warn!(message_id = %msg_id, "failed to fetch new message: {e}");
@@ -262,7 +263,7 @@ impl GmailConnector {
                                     self.display_connection_id(),
                                     time,
                                 );
-                                self.store_message(db, &msg)?;
+                                self.store_fetched(db, api, &msg).await?;
                                 arrived += 1;
                             }
                             Err(e) => {
@@ -290,7 +291,7 @@ impl GmailConnector {
                         if item.label_ids.iter().any(|l| l == "INBOX") {
                             match api.get_message(&item.message.id).await {
                                 Ok(msg) => {
-                                    self.store_message(db, &msg)?;
+                                    self.store_fetched(db, api, &msg).await?;
                                     debug!(message_id = %item.message.id, "stored (INBOX label added)");
                                 }
                                 Err(e) => {
@@ -337,7 +338,55 @@ impl GmailConnector {
         Ok(arrived)
     }
 
+    /// Store a message fetched from the API, first downloading body parts
+    /// that Gmail moved out of line (large bodies carry an `attachmentId`
+    /// instead of `data`). Without this, long mail was stored as its
+    /// ~100-character snippet.
+    pub(crate) async fn store_fetched(
+        &self,
+        db: &Database,
+        api: &GmailApiClient,
+        msg: &GmailMessage,
+    ) -> anyhow::Result<()> {
+        let id = msg.id.as_deref().unwrap_or_default();
+        let fetch = |inline, attachment_id, mime: &'static str| {
+            let charset = msg.body_charset(mime);
+            async move {
+                super::api_methods::resolve_body_part(api, id, inline, attachment_id, charset.as_deref())
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(message_id = %id, "gmail: {mime} body not fetched: {e}");
+                        None
+                    })
+            }
+        };
+        let text = fetch(msg.text_body(), msg.text_body_attachment_id(), "text/plain").await;
+        // The HTML part is only needed when there is no text part.
+        let html = match msg.html_body() {
+            Some(inline) => Some(inline),
+            None if text.is_none() => fetch(None, msg.html_body_attachment_id(), "text/html").await,
+            None => None,
+        };
+        let has_html = html.is_some() || msg.html_body_attachment_id().is_some();
+        self.store_message_with_bodies(db, msg, text, html, has_html)
+    }
+
+    /// Store a message using only its inline body parts.
+    #[cfg(test)]
     pub(crate) fn store_message(&self, db: &Database, msg: &GmailMessage) -> anyhow::Result<()> {
+        let html = msg.html_body();
+        let has_html = html.is_some();
+        self.store_message_with_bodies(db, msg, msg.text_body(), html, has_html)
+    }
+
+    fn store_message_with_bodies(
+        &self,
+        db: &Database,
+        msg: &GmailMessage,
+        text_body: Option<String>,
+        html_body: Option<String>,
+        has_html: bool,
+    ) -> anyhow::Result<()> {
         let msg_id = msg.id.as_deref().unwrap_or("");
         let thread_id = msg.thread_id.as_deref().unwrap_or(msg_id);
         let from = msg.get_header("From").unwrap_or_default();
@@ -370,9 +419,6 @@ impl GmailConnector {
         let sender_email = parse_email_address(&from);
         let sender_name = parse_email_name(&from);
 
-        let text_body = msg.text_body();
-        let html_body = msg.html_body();
-
         let body = match (text_body, &html_body) {
             (Some(text), _) if !looks_like_html(&text) => Some(text),
             (Some(text), _) => Some(html_to_markdown(&text)),
@@ -399,7 +445,7 @@ impl GmailConnector {
                 metadata.insert(key.into(), serde_json::json!(v));
             }
         }
-        if html_body.is_some() {
+        if has_html {
             metadata.insert("has_html".into(), serde_json::json!(true));
             metadata.insert("snippet".into(), serde_json::json!(msg.snippet));
         }

@@ -392,7 +392,7 @@ impl Connector for GmailConnector {
             format!("Fwd: {orig_subject}")
         };
 
-        let html_body = resolve_body_part(
+        let html_body = super::api_methods::resolve_body_part(
             &api,
             external_id,
             orig.html_body(),
@@ -400,7 +400,7 @@ impl Connector for GmailConnector {
             orig.body_charset("text/html").as_deref(),
         )
         .await?;
-        let text_body = resolve_body_part(
+        let text_body = super::api_methods::resolve_body_part(
             &api,
             external_id,
             orig.text_body(),
@@ -517,27 +517,4 @@ mod idle_tests {
         let fast = Duration::from_secs(5);
         assert_eq!(poll_period(fast, Some(now + ACTIVE_WINDOW), now), fast);
     }
-}
-
-async fn resolve_body_part(
-    api: &GmailApiClient,
-    message_id: &str,
-    inline: Option<String>,
-    attachment_id: Option<String>,
-    charset: Option<&str>,
-) -> anyhow::Result<Option<String>> {
-    if let Some(body) = inline.filter(|s| !s.is_empty()) {
-        return Ok(Some(body));
-    }
-    let Some(attachment_id) = attachment_id else {
-        return Ok(None);
-    };
-    let resp = api
-        .get_attachment(message_id, &attachment_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
-    let data = resp
-        .data
-        .ok_or_else(|| anyhow::anyhow!("message body attachment has no data"))?;
-    Ok(crate::api::decode_attachment_data(&data, charset))
 }
