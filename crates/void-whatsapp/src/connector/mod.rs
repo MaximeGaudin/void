@@ -17,7 +17,7 @@ mod tests;
 
 // Re-export public API for external crates
 pub use self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
-pub use send::{normalize_phone, parse_jid};
+pub use send::{normalize_phone, normalize_recipient, parse_jid};
 
 use std::sync::Arc;
 

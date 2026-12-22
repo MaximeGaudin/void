@@ -1579,3 +1579,44 @@ fn inbound_dm_names_a_new_conversation_after_the_contact() {
     assert_eq!(conv.name.as_deref(), Some("Alice"));
     assert!(db.find_message_by_external_id("c", "M3").unwrap().is_some());
 }
+
+// -- recipient normalisation (WA-05) --
+
+#[test]
+fn normalize_recipient_strips_phone_formatting() {
+    assert_eq!(
+        normalize_recipient("+33612345678").unwrap().to_string(),
+        "33612345678@s.whatsapp.net"
+    );
+    assert_eq!(
+        normalize_recipient("+33 6 12 34 56 78").unwrap().to_string(),
+        "33612345678@s.whatsapp.net"
+    );
+    assert_eq!(
+        normalize_recipient("+33612345678@s.whatsapp.net")
+            .unwrap()
+            .to_string(),
+        "33612345678@s.whatsapp.net"
+    );
+}
+
+#[test]
+fn normalize_recipient_refuses_an_unresolved_name() {
+    let err = normalize_recipient("#Family").unwrap_err();
+    assert!(err.to_string().contains("no WhatsApp conversation named 'Family'"));
+}
+
+#[test]
+fn normalize_recipient_refuses_bogus_jids() {
+    assert!(normalize_recipient("@g.us").is_err());
+    assert!(normalize_recipient("alice").is_err());
+    assert!(normalize_recipient("123").is_err());
+    assert!(normalize_recipient("x@example.com").is_err());
+}
+
+#[test]
+fn normalize_recipient_keeps_valid_jids() {
+    for jid in ["120363@g.us", "94004066660357@lid", "33612345678@s.whatsapp.net"] {
+        assert_eq!(normalize_recipient(jid).unwrap().to_string(), jid);
+    }
+}

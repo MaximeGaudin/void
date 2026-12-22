@@ -13,7 +13,7 @@ use wa_rs_proto::whatsapp::ContextInfo;
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, upload_and_build_media_message};
 use super::self_chat::send_self_chat_message;
-use super::send::{build_wa_message, parse_jid};
+use super::send::{build_wa_message, normalize_recipient};
 use super::{SentTo, WhatsAppConnector};
 use crate::rpc::rpc_to_message_content;
 use crate::rpc::{RpcMethod, RpcResult};
@@ -89,7 +89,7 @@ impl WhatsAppConnector {
             return Ok(msg_id);
         }
 
-        let jid = parse_jid(to)?;
+        let jid = normalize_recipient(to)?;
         info!(connection_id = %self.config_id, recipient_jid = %jid, "sending WhatsApp message via sync");
 
         let msg = match &content {
@@ -170,7 +170,7 @@ impl WhatsAppConnector {
             return Ok(msg_id);
         }
 
-        let jid = parse_jid(&chat_jid_str)?;
+        let jid = normalize_recipient(&chat_jid_str)?;
 
         let context_info = if in_thread {
             Some(ContextInfo {
