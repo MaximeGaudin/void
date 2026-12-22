@@ -9,10 +9,16 @@ pub struct SavedArgs {
     #[arg(long)]
     pub connection: Option<String>,
     /// Maximum number of results to return
-    #[arg(short = 'n', long = "limit", alias = "size", default_value = "50")]
+    #[arg(
+        short = 'n',
+        long = "limit",
+        alias = "size",
+        default_value = "50",
+        value_parser = crate::commands::pagination::limit_arg
+    )]
     pub size: i64,
     /// Page number (1-based)
-    #[arg(long, default_value = "1")]
+    #[arg(long, default_value = "1", value_parser = crate::commands::pagination::page_arg)]
     pub page: i64,
 }
 

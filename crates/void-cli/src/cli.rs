@@ -572,6 +572,20 @@ mod tests {
     }
 
     #[test]
+    fn huge_or_non_positive_limits_are_rejected_by_the_parser() {
+        for args in [
+            &["void", "conversations", "-n", "9223372036854775807"][..],
+            &["void", "inbox", "-n", "0"][..],
+            &["void", "messages", "c1", "--limit", "10001"][..],
+            &["void", "search", "q", "--page", "0"][..],
+            &["void", "slack", "saved", "-n", "-1"][..],
+        ] {
+            assert_eq!(parse_err(args).exit_code(), 2, "{args:?}");
+        }
+        parse(&["void", "inbox", "-n", "10000", "--page", "3"]);
+    }
+
+    #[test]
     fn snooze_requires_until_and_ids_unless_listing() {
         parse_err(&["void", "snooze", "m1"]);
         parse_err(&["void", "snooze", "--until", "3h"]);

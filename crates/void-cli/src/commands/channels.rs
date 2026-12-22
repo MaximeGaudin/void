@@ -14,10 +14,16 @@ pub struct ChannelsArgs {
     #[arg(long, help = crate::output::CONNECTOR_FILTER_HELP, value_parser = crate::output::connector_arg)]
     pub connector: Option<String>,
     /// Maximum number of results to return
-    #[arg(short = 'n', long = "limit", alias = "size", default_value = "100")]
+    #[arg(
+        short = 'n',
+        long = "limit",
+        alias = "size",
+        default_value = "100",
+        value_parser = crate::commands::pagination::limit_arg
+    )]
     pub size: i64,
     /// Page number (1-based)
-    #[arg(long, default_value = "1")]
+    #[arg(long, default_value = "1", value_parser = crate::commands::pagination::page_arg)]
     pub page: i64,
     /// Include muted channels/groups
     #[arg(long)]

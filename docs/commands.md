@@ -37,7 +37,7 @@ Most read commands accept:
 |------|-------------|
 | `--connector <type>` | Filter by connector: `slack`, `gmail`, `whatsapp`, `telegram`, `calendar`, `linkedin` (alias: `li`), `hackernews` (alias: `hn`), `googlenews` (alias: `gn`), `reddit` (alias: `rd`), `circleback` (alias: `cb`) |
 | `--connection <id>` | Filter by connection ID (when you have several accounts of one type). A connection ID matches that connection only; any other value matches connection IDs that contain it |
-| `-n`, `--limit <N>` | Limit number of results (default: 50; `--size` still works) |
+| `-n`, `--limit <N>` | Limit number of results, 1 to 10000 (default: 50; `--size` still works) |
 | `--page <N>` | Page through results |
 | `--include-muted` | Include muted conversations |
 
