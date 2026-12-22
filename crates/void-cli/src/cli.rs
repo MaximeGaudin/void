@@ -650,7 +650,15 @@ mod tests {
     fn hook_trigger_is_a_value_enum_with_the_old_spellings() {
         use commands::hook::{HookCommand, TriggerKind};
         let trigger = |t: &str| match parse(&[
-            "void", "hook", "create", "--name", "h", "--prompt", "p", "--trigger", t,
+            "void",
+            "hook",
+            "create",
+            "--name",
+            "h",
+            "--prompt",
+            "p",
+            "--trigger",
+            t,
         ])
         .command
         {
@@ -667,7 +675,15 @@ mod tests {
             assert_eq!(trigger(t), TriggerKind::Schedule, "{t}");
         }
         let err = parse_err(&[
-            "void", "hook", "create", "--name", "h", "--prompt", "p", "--trigger", "daily",
+            "void",
+            "hook",
+            "create",
+            "--name",
+            "h",
+            "--prompt",
+            "p",
+            "--trigger",
+            "daily",
         ]);
         assert_eq!(err.exit_code(), 2);
     }

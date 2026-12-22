@@ -166,7 +166,10 @@ impl Connector for SlackConnector {
     ) -> anyhow::Result<()> {
         info!(connection_id = %self.connection_id, ts = %external_id, channel = %conversation_external_id, "marking Slack message as read");
         self.api
-            .conversations_mark(conversation_external_id, super::ids::message_ts(external_id))
+            .conversations_mark(
+                conversation_external_id,
+                super::ids::message_ts(external_id),
+            )
             .await?;
         Ok(())
     }
@@ -247,7 +250,10 @@ impl Connector for SlackConnector {
 
         let orig = self
             .api
-            .get_single_message(conversation_external_id, super::ids::message_ts(external_id))
+            .get_single_message(
+                conversation_external_id,
+                super::ids::message_ts(external_id),
+            )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Original message not found (ts={external_id})"))?;
 

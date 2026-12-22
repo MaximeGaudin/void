@@ -289,9 +289,7 @@ pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result
     let offset = parse_page(query.size, query.page)?;
 
     // `week`: Monday to Sunday of the current week, as whole days.
-    let week = query
-        .week
-        .then(|| week_days(Local::now().date_naive()));
+    let week = query.week.then(|| week_days(Local::now().date_naive()));
     let (day, from, to) = match &week {
         Some((monday, sunday)) => (None, Some(monday.as_str()), Some(sunday.as_str())),
         None => (query.day, query.from, query.to),
@@ -404,7 +402,8 @@ mod tests {
         let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
         let start = local_midnight(date).unwrap() + 3600;
         for i in 0..3 {
-            db.upsert_event(&event(&format!("e{i}"), start + i)).unwrap();
+            db.upsert_event(&event(&format!("e{i}"), start + i))
+                .unwrap();
         }
         let page = |page| {
             calendar_list(

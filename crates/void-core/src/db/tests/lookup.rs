@@ -102,12 +102,21 @@ fn slack_link_matches_channel_ts_and_legacy_ids() {
     db.upsert_message(&legacy).unwrap();
 
     assert_eq!(
-        db.find_slack_message_by_link("C1", "1.5").unwrap().unwrap().id,
+        db.find_slack_message_by_link("C1", "1.5")
+            .unwrap()
+            .unwrap()
+            .id,
         "sl-C1-1.5"
     );
     assert_eq!(
-        db.find_slack_message_by_link("C2", "2.5").unwrap().unwrap().id,
+        db.find_slack_message_by_link("C2", "2.5")
+            .unwrap()
+            .unwrap()
+            .id,
         "sl-2.5"
     );
-    assert!(db.find_slack_message_by_link("C2", "1.5").unwrap().is_none());
+    assert!(db
+        .find_slack_message_by_link("C2", "1.5")
+        .unwrap()
+        .is_none());
 }

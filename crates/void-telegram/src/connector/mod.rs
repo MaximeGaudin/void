@@ -85,10 +85,7 @@ impl TelegramConnector {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(client) = live {
-            return Ok(OpClient {
-                client,
-                _own: None,
-            });
+            return Ok(OpClient { client, _own: None });
         }
         let own = self.open()?;
         Ok(OpClient {

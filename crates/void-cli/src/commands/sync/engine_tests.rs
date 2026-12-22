@@ -330,17 +330,15 @@ async fn running_connections_are_served_over_rpc() {
     let gen = build_generation(&cfg, None, &factory, dir.path()).await;
     let listening = gen.rpc.listening();
     let cancel = CancellationToken::new();
-    let task = spawn_rpc(gen.rpc, cancel.clone()).await.expect("rpc served");
+    let task = spawn_rpc(gen.rpc, cancel.clone())
+        .await
+        .expect("rpc served");
     listening.await;
 
-    let served = void_whatsapp::rpc::send_message(
-        dir.path(),
-        "hn",
-        "x",
-        MessageContent::from_text("hi"),
-    )
-    .await
-    .unwrap_err();
+    let served =
+        void_whatsapp::rpc::send_message(dir.path(), "hn", "x", MessageContent::from_text("hi"))
+            .await
+            .unwrap_err();
     assert!(served.to_string().contains("not used"), "{served}");
     let skipped = void_whatsapp::rpc::send_message(
         dir.path(),

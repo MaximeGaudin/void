@@ -8,14 +8,14 @@ use rmcp::{
     tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt,
 };
 
-use crate::service::exec::{self, ExecParams};
-use crate::service::health;
 use crate::commands::calendar::ListArgs;
 use crate::commands::channels::ChannelsArgs;
 use crate::commands::contacts::ContactsArgs;
 use crate::commands::inbox::{ConversationsArgs, InboxArgs};
 use crate::commands::messages::MessagesArgs;
 use crate::commands::search::SearchArgs;
+use crate::service::exec::{self, ExecParams};
+use crate::service::health;
 use crate::service::reads::{self, SlackSavedQuery};
 use crate::service::writes::{
     self, ArchiveParams, EditParams, ForwardParams, MuteParams, ReplyParams, SendParams,
@@ -342,10 +342,7 @@ impl VoidMcpServer {
         description = "List contacts across all connectors",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn contacts(
-        &self,
-        params: Parameters<ContactsArgs>,
-    ) -> Result<CallToolResult, McpError> {
+    async fn contacts(&self, params: Parameters<ContactsArgs>) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
         Ok(service_result(reads::contacts(&db, &params.0.query())))
     }
@@ -354,10 +351,7 @@ impl VoidMcpServer {
         description = "List channels and groups (excluding DMs)",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn channels(
-        &self,
-        params: Parameters<ChannelsArgs>,
-    ) -> Result<CallToolResult, McpError> {
+    async fn channels(&self, params: Parameters<ChannelsArgs>) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
         Ok(service_result(reads::channels(&db, &params.0.query())))
     }
@@ -366,10 +360,7 @@ impl VoidMcpServer {
         description = "List calendar events from the local sync cache",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn calendar(
-        &self,
-        params: Parameters<ListArgs>,
-    ) -> Result<CallToolResult, McpError> {
+    async fn calendar(&self, params: Parameters<ListArgs>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         let db = if p.refresh {
             let ctx = tool_try!(live());
@@ -766,7 +757,15 @@ mod tests {
         for (tool, params, required) in [
             (
                 "inbox",
-                &["connection", "connector", "size", "page", "all", "include_muted", "enrich_context"][..],
+                &[
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "all",
+                    "include_muted",
+                    "enrich_context",
+                ][..],
                 &[][..],
             ),
             (
@@ -781,23 +780,54 @@ mod tests {
             ),
             (
                 "search",
-                &["query", "connection", "connector", "size", "page", "include_muted", "enrich_context"][..],
+                &[
+                    "query",
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "include_muted",
+                    "enrich_context",
+                ][..],
                 &["query"][..],
             ),
-            ("contacts", &["search", "connection", "connector", "size", "page"][..], &[][..]),
+            (
+                "contacts",
+                &["search", "connection", "connector", "size", "page"][..],
+                &[][..],
+            ),
             (
                 "channels",
-                &["search", "connection", "connector", "size", "page", "include_muted"][..],
+                &[
+                    "search",
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "include_muted",
+                ][..],
                 &[][..],
             ),
             (
                 "calendar",
-                &["week", "day", "from", "to", "connection", "connector", "size", "page", "refresh"][..],
+                &[
+                    "week",
+                    "day",
+                    "from",
+                    "to",
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "refresh",
+                ][..],
                 &[][..],
             ),
         ] {
             let s = schema(tool);
-            let props = s["properties"].as_object().unwrap_or_else(|| panic!("{tool}: {s}"));
+            let props = s["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{tool}: {s}"));
             for p in params {
                 assert!(props.contains_key(*p), "{tool} lost parameter {p}: {s}");
             }
@@ -839,7 +869,12 @@ mod tests {
     #[test]
     fn cli_and_mcp_defaults_agree() {
         use clap::Parser;
-        let cli = |args: &[&str]| crate::cli::Cli::try_parse_from(args).unwrap().command.unwrap();
+        let cli = |args: &[&str]| {
+            crate::cli::Cli::try_parse_from(args)
+                .unwrap()
+                .command
+                .unwrap()
+        };
         match cli(&["void", "inbox"]) {
             crate::Command::Inbox(a) => {
                 let m: InboxToolParams = serde_json::from_value(serde_json::json!({})).unwrap();

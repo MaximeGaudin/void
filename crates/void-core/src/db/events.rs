@@ -106,7 +106,16 @@ pub(super) fn list(
     connector_filter: Option<&str>,
     limit: i64,
 ) -> Result<Vec<CalendarEvent>, DbError> {
-    Ok(list_page(conn, from, to, connection_filter, connector_filter, limit, 0)?.0)
+    Ok(list_page(
+        conn,
+        from,
+        to,
+        connection_filter,
+        connector_filter,
+        limit,
+        0,
+    )?
+    .0)
 }
 
 /// One page of the events overlapping `[from, to)`, and how many there are

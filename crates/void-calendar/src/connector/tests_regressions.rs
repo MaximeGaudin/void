@@ -724,7 +724,9 @@ async fn calendar_token_moves_to_its_own_file() {
     let own = super::calendar_token_path(dir.path(), "work");
     assert!(own.ends_with("work-calendar-token.json"));
     assert_eq!(
-        void_gmail::auth::TokenCache::load(&own).unwrap().access_token,
+        void_gmail::auth::TokenCache::load(&own)
+            .unwrap()
+            .access_token,
         "ya29.shared"
     );
     assert!(legacy.exists(), "the Gmail-named file is not touched");
@@ -740,7 +742,9 @@ async fn calendar_token_moves_to_its_own_file() {
     let c = CalendarConnector::new("work", None, vec![], dir.path(), 60);
     c.get_client().await.unwrap();
     assert_eq!(
-        void_gmail::auth::TokenCache::load(&own).unwrap().access_token,
+        void_gmail::auth::TokenCache::load(&own)
+            .unwrap()
+            .access_token,
         "ya29.shared"
     );
 }

@@ -100,8 +100,18 @@ mod tests {
         assert_eq!(
             keys(&summary),
             [
-                "attachments", "bcc", "cc", "date", "from", "id", "labels", "snippet", "subject",
-                "threadId", "timestamp", "to"
+                "attachments",
+                "bcc",
+                "cc",
+                "date",
+                "from",
+                "id",
+                "labels",
+                "snippet",
+                "subject",
+                "threadId",
+                "timestamp",
+                "to"
             ]
         );
         let full = MessageView::full(&message());
