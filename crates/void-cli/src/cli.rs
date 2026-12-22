@@ -634,6 +634,14 @@ mod tests {
                 .as_ref()
                 .unwrap()
         ));
+        // CAL-09: `--refresh` updates the store, so a remote store runs it.
+        assert!(list(&["void", "calendar", "list", "--refresh"]).refresh);
+        assert!(!context::runs_with_local_cache(
+            parse(&["void", "calendar", "list", "--refresh"])
+                .command
+                .as_ref()
+                .unwrap()
+        ));
     }
 
     #[test]

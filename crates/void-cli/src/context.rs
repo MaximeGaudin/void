@@ -279,10 +279,13 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
 fn calendar_reads_local_cache(args: &crate::commands::calendar::CalendarArgs) -> bool {
     use crate::commands::calendar::CalendarCommand;
 
-    matches!(
-        args.command,
-        None | Some(CalendarCommand::Week) | Some(CalendarCommand::List(_))
-    )
+    match &args.command {
+        None | Some(CalendarCommand::Week) => true,
+        // `--refresh` writes what Google returns into the store: in remote
+        // mode the server does it (CAL-09).
+        Some(CalendarCommand::List(list)) => !list.refresh,
+        Some(_) => false,
+    }
 }
 
 /// `hook push` copies client files to the remote host itself; every other

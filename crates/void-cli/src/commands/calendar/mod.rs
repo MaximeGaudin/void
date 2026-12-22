@@ -13,7 +13,7 @@ use tracing::debug;
 pub async fn run(args: &CalendarArgs) -> anyhow::Result<()> {
     if let Some(list) = args.list_args() {
         debug!(?list, "calendar list");
-        return list::run_list(&list);
+        return list::run_list(&list).await;
     }
     match &args.command {
         Some(CalendarCommand::Create(create_args)) => api::run_create(create_args).await,

@@ -313,6 +313,56 @@ pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result
     Ok(json_wrap_paginated(&events, meta))
 }
 
+/// Calendar connections a `--refresh` asks Google about: the one(s)
+/// matching `filter` (exact id, else substring), or all of them.
+fn calendar_connections<'c>(
+    cfg: &'c void_core::config::VoidConfig,
+    filter: Option<&str>,
+) -> Vec<&'c void_core::config::ConnectionConfig> {
+    let calendars = cfg
+        .connections
+        .iter()
+        .filter(|c| c.connector_type.as_str() == void_calendar::CONNECTOR_ID);
+    match filter {
+        None => calendars.collect(),
+        Some(f) => {
+            let all: Vec<_> = calendars.collect();
+            let exact: Vec<_> = all.iter().copied().filter(|c| c.id == f).collect();
+            if exact.is_empty() {
+                all.into_iter().filter(|c| c.id.contains(f)).collect()
+            } else {
+                exact
+            }
+        }
+    }
+}
+
+/// CAL-09: bring the stored events up to date before a read (`calendar
+/// list --refresh`): one `events.list?syncToken=` per calendar of each
+/// selected connection. A failure is returned as a warning; the read then
+/// shows what the store has.
+pub async fn refresh_calendars(
+    cfg: &void_core::config::VoidConfig,
+    store_path: &std::path::Path,
+    db: &Database,
+    connection: Option<&str>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for conn in calendar_connections(cfg, connection) {
+        let refreshed = match crate::connectors::build_calendar(conn, store_path, &cfg.sync) {
+            Ok(connector) => connector.refresh(db).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = refreshed {
+            warnings.push(format!(
+                "calendar refresh failed for '{}', showing stored events: {e:#}",
+                conn.id
+            ));
+        }
+    }
+    warnings
+}
+
 /// Monday and Sunday (`YYYY-MM-DD`) of the week containing `today`.
 fn week_days(today: chrono::NaiveDate) -> (String, String) {
     let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
@@ -375,6 +425,27 @@ mod tests {
         let second = page(2);
         assert_eq!(second["data"].as_array().unwrap().len(), 1);
         assert_eq!(second["pagination"]["has_more"], false);
+    }
+
+    /// CAL-09: `--refresh` asks only the selected calendar connections.
+    #[test]
+    fn refresh_selects_calendar_connections() {
+        let cfg = void_core::config::VoidConfig::parse(
+            "[[connections]]\nid = \"work-cal\"\ntype = \"calendar\"\n\n\
+             [[connections]]\nid = \"home-cal\"\ntype = \"calendar\"\n\n\
+             [[connections]]\nid = \"work\"\ntype = \"gmail\"\n",
+        )
+        .unwrap();
+        let ids = |f| -> Vec<String> {
+            calendar_connections(&cfg, f)
+                .into_iter()
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(None), ["work-cal", "home-cal"]);
+        assert_eq!(ids(Some("home-cal")), ["home-cal"]);
+        assert_eq!(ids(Some("work")), ["work-cal"]);
+        assert!(ids(Some("nope")).is_empty());
     }
 
     #[test]

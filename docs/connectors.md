@@ -57,7 +57,7 @@ Built-in OAuth2 credentials are included — **no Google Cloud setup required**:
 2. Accept the default built-in credentials (or provide your own Google Cloud credentials file via `credentials_file`)
 3. Complete the OAuth flow in your browser
 
-Gmail and Calendar share the same OAuth credentials, so adding the second one after the first is instant. By default Calendar syncs your primary calendar; list more with `calendar_ids`.
+Gmail and Calendar share the same OAuth credentials, so adding the second one after the first is instant. By default Calendar syncs your primary calendar; list more with `calendar_ids`. The daemon polls Calendar every `calendar_poll_interval_secs` (default 60 s); `void calendar list --refresh` asks for changes right before reading.
 
 Calendar keeps a window of events from 30 days ago to 90 days ahead, with recurring meetings expanded into one event per occurrence. Changes are picked up with `syncToken` polling, and the window rolls forward automatically when less than 60 days are left, so unchanged recurring meetings keep appearing.
 

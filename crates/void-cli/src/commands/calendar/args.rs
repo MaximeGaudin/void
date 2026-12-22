@@ -73,6 +73,10 @@ pub struct ListArgs {
     /// Page number (1-based)
     #[arg(long, default_value = "1", value_parser = crate::commands::pagination::page_arg)]
     pub page: i64,
+    /// Ask Google Calendar for changes first (one request per calendar)
+    /// instead of reading only what the last background sync stored
+    #[arg(long)]
+    pub refresh: bool,
 }
 
 impl Default for ListArgs {
@@ -85,6 +89,7 @@ impl Default for ListArgs {
             connection: None,
             size: DEFAULT_LIST_LIMIT,
             page: 1,
+            refresh: false,
         }
     }
 }

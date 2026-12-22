@@ -305,6 +305,10 @@ struct CalendarToolParams {
     size: i64,
     #[serde(default = "default_page")]
     page: i64,
+    /// Ask Google Calendar for changes before reading (one request per
+    /// calendar); otherwise the last background sync is shown
+    #[serde(default)]
+    refresh: bool,
 }
 
 fn default_calendar_size() -> i64 {
@@ -498,8 +502,29 @@ impl VoidMcpServer {
         &self,
         params: Parameters<CalendarToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = tool_try!(open_db());
         let p = params.0;
+        let db = if p.refresh {
+            let ctx = tool_try!(live());
+            if ctx.is_remote() {
+                return Ok(tool_err(
+                    "calendar refresh requires local store mode; the remote daemon keeps the calendar in sync",
+                ));
+            }
+            let db = tool_try!(ctx.open_database_writable().map_err(tool_err));
+            for warning in reads::refresh_calendars(
+                ctx.config(),
+                &ctx.store_path(),
+                &db,
+                p.connection.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!("{warning}");
+            }
+            db
+        } else {
+            tool_try!(open_db())
+        };
         // `week` honours the connection filters too (CLI-12).
         let result = reads::calendar_list(
             &db,
