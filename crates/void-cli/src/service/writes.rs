@@ -96,13 +96,12 @@ impl OutboundResult {
         }
     }
 
-    /// The JSON envelope of a send or reply, shared by the MCP tools and the
-    /// CLI: `{"data": {"message_id": …[, "scheduled_at": …]}, "error": null}`.
+    /// The JSON envelope of a send or reply for the MCP tools: the CLI's
+    /// `output::outbound_data` (`id`, `status`, RFC 3339 `scheduled_at`), plus
+    /// `message_id`, the key the MCP tools have always returned.
     pub fn envelope(&self) -> Value {
-        let mut data = json!({ "message_id": self.id });
-        if let Some(at) = self.scheduled_at {
-            data["scheduled_at"] = json!(at);
-        }
+        let mut data = crate::output::outbound_data(&self.id, self.scheduled_at);
+        data["message_id"] = json!(self.id);
         json!({ "data": data, "error": null })
     }
 }
@@ -1561,14 +1560,14 @@ type = "slack"
 
     #[test]
     fn outbound_envelope_shape() {
-        assert_eq!(
-            OutboundResult::immediate("m1".into()).envelope(),
-            json!({ "data": { "message_id": "m1" }, "error": null })
-        );
-        assert_eq!(
-            OutboundResult::scheduled("Q1".into(), 1_900_000_000).envelope(),
-            json!({ "data": { "message_id": "Q1", "scheduled_at": 1_900_000_000 }, "error": null })
-        );
+        let sent = OutboundResult::immediate("m1".into()).envelope();
+        assert_eq!(sent["data"]["id"], "m1");
+        assert_eq!(sent["data"]["message_id"], "m1");
+        assert_eq!(sent["data"]["status"], "sent");
+        assert_eq!(sent["error"], Value::Null);
+        let scheduled = OutboundResult::scheduled("Q1".into(), 1_900_000_000).envelope();
+        assert_eq!(scheduled["data"]["status"], "scheduled");
+        assert_eq!(scheduled["data"]["scheduled_at"], "2030-03-17T17:46:40Z");
     }
 
     #[test]
