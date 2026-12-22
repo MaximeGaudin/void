@@ -64,3 +64,15 @@ async fn operations_time_out() {
     .await;
     assert!(result.unwrap_err().to_string().contains("within"));
 }
+
+/// TG-10: configured credentials replace the built-in pair.
+#[test]
+fn configured_api_credentials_replace_builtin_ones() {
+    let session_path = std::env::temp_dir().join("tg.json");
+    let path = session_path.to_string_lossy();
+    assert!(TelegramConnector::new("c", &path, None, None).uses_builtin_api_credentials());
+    let own = TelegramConnector::new("c", &path, Some(12345), Some("0123456789abcdef"));
+    assert!(!own.uses_builtin_api_credentials());
+    assert_eq!(own.api_id, 12345);
+    assert_eq!(own.api_hash, "0123456789abcdef");
+}

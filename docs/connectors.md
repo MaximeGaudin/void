@@ -30,12 +30,12 @@ The sync daemon keeps the linked session in `unavailable` presence so contacts d
 
 ## Telegram
 
-No external credentials needed.
+No external credentials are required to start.
 
 1. Run `void setup` and select Telegram
 2. Scan the QR code with your phone: **Telegram → Settings → Devices → Link Desktop Device**
 
-Optionally, set your own `api_id` / `api_hash` in the connection config — see [Configuration](configuration.md#connections).
+By default void identifies itself to Telegram with a built-in `api_id` / `api_hash` pair that was not registered for void. Telegram's API terms ask every client to use its own credentials and may limit accounts whose client behaves unlike the application those credentials belong to. To avoid that risk, register an application at <https://my.telegram.org/apps> and set its `api_id` / `api_hash` in the connection config (see [Configuration](configuration.md#connections)); they replace the built-in pair. The daemon logs a warning at start while the built-in pair is in use.
 
 ## Slack
 

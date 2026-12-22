@@ -21,6 +21,9 @@ use tracing::info;
 
 use crate::error::TelegramError;
 
+/// Built-in credentials, used when the connection config has no `api_id` /
+/// `api_hash`. They were not registered for void: users should set their
+/// own (https://my.telegram.org/apps); see docs/connectors.md.
 const DEFAULT_API_ID: i32 = 2040;
 const DEFAULT_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
 
@@ -44,6 +47,11 @@ impl TelegramConnector {
             api_id: api_id.unwrap_or(DEFAULT_API_ID),
             api_hash: api_hash.unwrap_or(DEFAULT_API_HASH).to_string(),
         }
+    }
+
+    /// Whether the built-in (not void-registered) API credentials are used.
+    pub fn uses_builtin_api_credentials(&self) -> bool {
+        self.api_id == DEFAULT_API_ID && self.api_hash == DEFAULT_API_HASH
     }
 
     /// Open a client on this connection's session and start its connection

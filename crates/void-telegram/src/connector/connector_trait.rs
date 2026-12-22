@@ -64,6 +64,13 @@ impl Connector for TelegramConnector {
         }
 
         info!(connection_id = %self.config_id, "starting telegram sync");
+        if self.uses_builtin_api_credentials() {
+            warn!(
+                connection_id = %self.config_id,
+                "using the built-in Telegram api_id/api_hash; set your own in config.toml \
+                 (https://my.telegram.org/apps) — see docs/connectors.md"
+            );
+        }
 
         if let Err(e) = super::ids::migrate_message_identity(&db, &self.config_id) {
             warn!(connection_id = %self.config_id, error = %e, "telegram message id migration failed");
