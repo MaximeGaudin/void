@@ -137,23 +137,46 @@ async fn poll_once(
     }
 }
 
-fn latest_after_iso(db: &Database, connection_id: &str) -> Option<String> {
-    db.latest_message_timestamp(connection_id, "linkedin")
-        .ok()
-        .flatten()
-        .and_then(|ts| {
-            chrono::DateTime::from_timestamp(ts, 0)
-                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        })
+/// sync_state key: Unipile `after` filter for the next chat walk.
+///
+/// Written only once a whole walk succeeded, as the walk's *start* time
+/// minus [`WATERMARK_OVERLAP`]. It used to be derived from the newest stored
+/// message, so a walk that failed or was cancelled after storing a newer
+/// message in one chat skipped the older unread messages of the chats it had
+/// not reached yet, for good.
+const CHATS_WATERMARK_KEY: &str = "linkedin_chats_after";
+
+/// Re-read this much before the previous walk's start: messages that landed
+/// while it ran. Dedup by external id makes the overlap harmless.
+const WATERMARK_OVERLAP_SECS: i64 = 5 * 60;
+
+fn to_iso(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// Never sync messages older than the configured backfill window.
+/// The `after` filter of the next walk: the stored watermark, never older
+/// than the configured backfill window.
 fn effective_after_iso(db: &Database, connection_id: &str, backfill_days: u64) -> Option<String> {
     let cutoff = backfill_cutoff_iso(backfill_days);
-    match latest_after_iso(db, connection_id) {
-        Some(latest) if latest.as_str() > cutoff.as_str() => Some(latest),
+    match db
+        .get_sync_state(connection_id, CHATS_WATERMARK_KEY)
+        .ok()
+        .flatten()
+    {
+        Some(mark) if mark.as_str() > cutoff.as_str() => Some(mark),
         _ => Some(cutoff),
     }
+}
+
+/// Record a complete walk that started at `started`.
+fn advance_watermark(
+    db: &Database,
+    connection_id: &str,
+    started: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    let mark = to_iso(started - chrono::Duration::seconds(WATERMARK_OVERLAP_SECS));
+    db.set_sync_state(connection_id, CHATS_WATERMARK_KEY, &mark)?;
+    Ok(())
 }
 
 async fn backfill_all(
@@ -265,6 +288,7 @@ async fn sync_chats_with_progress(params: ChatSyncParams<'_>) -> anyhow::Result<
         show_progress,
     } = params;
 
+    let started = chrono::Utc::now();
     let mut progress =
         show_progress.then(|| BackfillProgress::new(&format!("linkedin:{connection_id}"), "chats"));
     let mut chat_cursor: Option<String> = None;
@@ -316,6 +340,9 @@ async fn sync_chats_with_progress(params: ChatSyncParams<'_>) -> anyhow::Result<
     if let Some(p) = progress {
         p.finish();
     }
+    if !cancel.is_cancelled() {
+        advance_watermark(db, connection_id, started)?;
+    }
     info!(
         connection_id,
         chats = chat_count,
@@ -336,6 +363,7 @@ async fn sync_incremental(
     profile_cache: &mut ProfileCache,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
+    let started = chrono::Utc::now();
     let mut chat_cursor: Option<String> = None;
 
     loop {
@@ -370,6 +398,9 @@ async fn sync_incremental(
         if chat_cursor.is_none() {
             break;
         }
+    }
+    if !cancel.is_cancelled() {
+        advance_watermark(db, connection_id, started)?;
     }
 
     if let Err(e) = posts_sync::sync_posts_incremental(
@@ -567,6 +598,111 @@ pub(super) fn message_to_void(
 }
 
 #[cfg(test)]
+pub(crate) mod poll_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(crate) fn iso_ago(secs: i64) -> String {
+        to_iso(chrono::Utc::now() - chrono::Duration::seconds(secs))
+    }
+
+    pub(crate) fn client(server: &MockServer) -> UnipileClient {
+        UnipileClient::with_api_base(&format!("{}/api/v1", server.uri()), "k").with_retry_policy(
+            void_core::http::RetryPolicy {
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) async fn mount_chats(server: &MockServer, chats: &[&str]) {
+        let items: Vec<_> = chats
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "type": 0, "name": format!("Chat {id}")}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": items})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    pub(crate) fn messages(chat: &str, msgs: &[(&str, &str)]) -> ResponseTemplate {
+        let items: Vec<_> = msgs
+            .iter()
+            .map(|(id, ts)| {
+                serde_json::json!({"id": id, "chat_id": chat, "text": "hello",
+                                   "timestamp": ts, "sender_id": "ACo1", "is_sender": 0})
+            })
+            .collect();
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": items}))
+    }
+
+    /// POLL-04: chat B fails after chat A stored a newer message. The next
+    /// walk must still ask for B's older message (the cursor used to jump to
+    /// A's message and skip it for good).
+    #[tokio::test]
+    async fn a_chat_that_failed_is_caught_up_by_the_next_poll() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A", "B"]).await;
+        let b_ts = iso_ago(600);
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[("a1", &iso_ago(60))]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/B/messages"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/B/messages"))
+            .respond_with(messages("B", &[("b1", &b_ts)]))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        let mut cache = ProfileCache::default();
+        let c = client(&server);
+
+        let after = effective_after_iso(&db, "li", 15);
+        let first = sync_incremental(
+            &c,
+            "acc",
+            &db,
+            "li",
+            after.as_deref(),
+            15,
+            &mut cache,
+            &cancel,
+        )
+        .await;
+        assert!(first.is_err(), "chat B failed");
+        assert!(db.message_exists("li", "linkedin_li_a1").unwrap());
+
+        let after = effective_after_iso(&db, "li", 15).unwrap();
+        assert!(
+            after.as_str() <= b_ts.as_str(),
+            "cursor {after} skips B's message {b_ts}"
+        );
+        sync_incremental(&c, "acc", &db, "li", Some(&after), 15, &mut cache, &cancel)
+            .await
+            .unwrap();
+        assert!(db.message_exists("li", "linkedin_li_b1").unwrap());
+        assert!(
+            effective_after_iso(&db, "li", 15).unwrap() > after,
+            "watermark advanced"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::UnipileMessage;
@@ -621,21 +757,18 @@ mod tests {
     }
 
     #[test]
-    fn effective_after_never_older_than_cutoff() {
+    fn effective_after_uses_the_watermark_but_never_the_cutoff_s_past() {
+        let db = Database::open_in_memory().unwrap();
         let cutoff = backfill_cutoff_iso(15);
-        let recent = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let old = (chrono::Utc::now() - chrono::Duration::days(400))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        assert!(recent.as_str() > cutoff.as_str());
-        assert!(old.as_str() < cutoff.as_str());
-        let pick = |latest: &str| {
-            if latest > cutoff.as_str() {
-                latest.to_string()
-            } else {
-                cutoff.clone()
-            }
-        };
-        assert_eq!(pick(&recent), recent);
-        assert_eq!(pick(&old), cutoff);
+        assert_eq!(effective_after_iso(&db, "li", 15), Some(cutoff.clone()));
+
+        let old = to_iso(chrono::Utc::now() - chrono::Duration::days(400));
+        db.set_sync_state("li", CHATS_WATERMARK_KEY, &old).unwrap();
+        assert_eq!(effective_after_iso(&db, "li", 15), Some(cutoff));
+
+        let started = chrono::Utc::now();
+        advance_watermark(&db, "li", started).unwrap();
+        let expected = to_iso(started - chrono::Duration::seconds(WATERMARK_OVERLAP_SECS));
+        assert_eq!(effective_after_iso(&db, "li", 15), Some(expected));
     }
 }
