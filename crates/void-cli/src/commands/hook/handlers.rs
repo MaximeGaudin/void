@@ -178,6 +178,18 @@ pub(crate) fn cmd_create(
 
     let path = hooks::create_hook(dir, &hook, force)?;
     eprintln!("Hook '{}' created: {}", name, path.display());
+    if let Trigger::Schedule { cron } = &hook.trigger {
+        if let Some(next) = std::str::FromStr::from_str(cron)
+            .ok()
+            .and_then(|c: croner::Cron| hooks::next_cron_fire(&c, chrono::Utc::now()))
+        {
+            eprintln!(
+                "Next run: {} (cron is evaluated in this machine's local time)",
+                next.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M %:z")
+            );
+        }
+    }
     Ok(())
 }
 

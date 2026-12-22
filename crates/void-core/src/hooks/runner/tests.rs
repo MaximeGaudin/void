@@ -92,6 +92,11 @@ impl Clock for TestClock {
     }
 }
 
+/// Evaluate cron in UTC so tests do not depend on the machine's zone.
+pub(super) fn cron_utc(c: &croner::Cron, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    crate::hooks::next_cron_fire_in(c, t, &Utc)
+}
+
 pub(super) fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
 }
@@ -141,7 +146,8 @@ pub(super) fn runner(
     Arc::new(
         HookRunner::new(hooks)
             .with_executor(Arc::clone(exec) as Arc<dyn HookExecutor>)
-            .with_clock(Arc::clone(clock) as Arc<dyn Clock>),
+            .with_clock(Arc::clone(clock) as Arc<dyn Clock>)
+            .with_cron_zone(cron_utc),
     )
 }
 
@@ -386,7 +392,8 @@ fn dir_runner(
     Arc::new(
         HookRunner::from_dir(dir)
             .with_executor(Arc::clone(exec) as Arc<dyn HookExecutor>)
-            .with_clock(Arc::clone(clock) as Arc<dyn Clock>),
+            .with_clock(Arc::clone(clock) as Arc<dyn Clock>)
+            .with_cron_zone(cron_utc),
     )
 }
 
@@ -439,5 +446,26 @@ async fn hooks_created_after_start_are_picked_up() {
     crate::hooks::update_hook_enabled(dir.path(), "hourly", false).unwrap();
     tokio::time::sleep(Duration::from_secs(2 * 3600)).await;
     assert_eq!(exec.names(), ["triage", "hourly"]);
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn schedule_uses_the_runner_time_zone() {
+    // 06:59 UTC = 07:59 at UTC+1: "0 8 * * *" is due in one minute.
+    fn paris(c: &croner::Cron, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        crate::hooks::next_cron_fire_in(c, t, &chrono::FixedOffset::east_opt(3600).unwrap())
+    }
+    let clock = TestClock::at(utc(2025, 12, 22, 6, 59, 0));
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let r = Arc::new(
+        HookRunner::new(vec![schedule_hook("morning", "0 8 * * *")])
+            .with_executor(Arc::clone(&exec) as Arc<dyn HookExecutor>)
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_cron_zone(paris),
+    );
+    let cancel = CancellationToken::new();
+    r.start_schedules(cancel.clone());
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(exec.names(), ["morning"]);
     cancel.cancel();
 }

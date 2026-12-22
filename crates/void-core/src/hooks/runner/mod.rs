@@ -80,7 +80,11 @@ pub struct HookRunner {
     executor: Arc<dyn HookExecutor>,
     clock: Arc<dyn Clock>,
     queue: on_message::Queue,
+    /// Cron evaluation: local time ([`next_cron_fire`]); tests pin a zone.
+    cron_zone: CronZone,
 }
+
+type CronZone = fn(&croner::Cron, DateTime<Utc>) -> Option<DateTime<Utc>>;
 
 impl HookRunner {
     /// A runner with a fixed set of hooks.
@@ -98,6 +102,7 @@ impl HookRunner {
             executor: Arc::new(AgentExecutor),
             clock: Arc::new(SystemClock),
             queue: on_message::Queue::default(),
+            cron_zone: super::cron::next_cron_fire,
         }
     }
 
@@ -116,6 +121,13 @@ impl HookRunner {
     /// Replace the agent executor (tests, embedding).
     pub fn with_executor(mut self, executor: Arc<dyn HookExecutor>) -> Self {
         self.executor = executor;
+        self
+    }
+
+    /// Evaluate cron expressions with `f` instead of local time (tests).
+    #[cfg(test)]
+    pub(crate) fn with_cron_zone(mut self, f: CronZone) -> Self {
+        self.cron_zone = f;
         self
     }
 

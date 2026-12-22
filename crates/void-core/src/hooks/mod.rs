@@ -1,3 +1,4 @@
+mod cron;
 mod execute;
 mod hook_fs;
 mod model;
@@ -8,6 +9,7 @@ mod suppress;
 #[cfg(test)]
 mod tests;
 
+pub use cron::{next_cron_fire, next_cron_fire_in};
 pub use execute::{execute_hook_public, HookExecOptions, HookExecResult, HOOK_ENV_VAR};
 pub use hook_fs::{
     create_hook, delete_hook, find_hook, find_hook_file, hook_files, hooks_dir, hooks_dir_for,

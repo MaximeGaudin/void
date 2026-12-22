@@ -68,12 +68,9 @@ impl HookRunner {
         let hook_name = hook.name.as_str();
         loop {
             let now = self.clock.now();
-            let next = match cron.find_next_occurrence(&now, false) {
-                Ok(next) => next,
-                Err(e) => {
-                    error!(hook = %hook_name, "cannot find next cron occurrence: {e}");
-                    break;
-                }
+            let Some(next) = (self.cron_zone)(&cron, now) else {
+                error!(hook = %hook_name, "cron expression has no future occurrence");
+                break;
             };
 
             let delay = (next - now)

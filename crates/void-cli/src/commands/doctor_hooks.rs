@@ -151,7 +151,8 @@ pub(crate) fn assess(
             let Some(reference) = chrono::DateTime::from_timestamp(reference, 0) else {
                 return Verdict::Ok;
             };
-            let Ok(expected) = parsed.find_next_occurrence(&reference, false) else {
+            // Same evaluation as the daemon: cron fields in local time.
+            let Some(expected) = void_core::hooks::next_cron_fire(&parsed, reference) else {
                 return Verdict::Ok;
             };
             let grace = if hook.active_window.is_some() {
@@ -170,7 +171,9 @@ pub(crate) fn assess(
             }
             Verdict::Stale(format!(
                 "missed scheduled run due {} — is the sync daemon loading this hook?",
-                expected.format("%Y-%m-%d %H:%M UTC")
+                expected
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M %:z")
             ))
         }
     }
