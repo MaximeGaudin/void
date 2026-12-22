@@ -5173,6 +5173,7 @@ dependencies = [
  "dirs",
  "libc",
  "proptest",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5183,6 +5184,7 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]

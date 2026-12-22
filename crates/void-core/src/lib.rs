@@ -6,6 +6,7 @@ pub mod connector;
 pub mod db;
 pub mod error;
 pub mod hooks;
+pub mod http;
 pub mod links;
 pub mod log;
 pub mod models;
