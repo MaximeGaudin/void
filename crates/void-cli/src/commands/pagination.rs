@@ -1,5 +1,27 @@
 use crate::output::PaginationMeta;
 
+/// Default page size of `inbox`, `conversations` and `search`.
+pub const DEFAULT_LIMIT: i64 = 50;
+/// Default page size of `messages`.
+pub const DEFAULT_MESSAGES_LIMIT: i64 = 100;
+/// Default page size of `contacts` and `channels`.
+pub const DEFAULT_DIRECTORY_LIMIT: i64 = 100;
+
+/// serde defaults of the read commands' parameters (the MCP tools
+/// deserialize the same structs the CLI parses, CLI-23).
+pub fn default_limit() -> i64 {
+    DEFAULT_LIMIT
+}
+pub fn default_messages_limit() -> i64 {
+    DEFAULT_MESSAGES_LIMIT
+}
+pub fn default_directory_limit() -> i64 {
+    DEFAULT_DIRECTORY_LIMIT
+}
+pub fn default_page() -> i64 {
+    1
+}
+
 /// Largest page size (`-n` / `--limit`) the command line accepts.
 pub const MAX_PAGE_SIZE: i64 = 10_000;
 

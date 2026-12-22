@@ -44,7 +44,11 @@ pub enum CalendarCommand {
 /// Events per page of `calendar list` unless `-n` says otherwise.
 pub const DEFAULT_LIST_LIMIT: i64 = 200;
 
-#[derive(Debug, Clone, PartialEq, Eq, Args)]
+/// `void calendar list` parameters, also the MCP `calendar` tool's (one
+/// definition, so CLI and MCP defaults cannot drift). Every field has a
+/// default.
+#[derive(Debug, Clone, PartialEq, Eq, Args, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default)]
 pub struct ListArgs {
     /// Events of one day (YYYY-MM-DD, today, tomorrow, yesterday)
     #[arg(long, short, value_parser = crate::commands::time_args::day_arg, conflicts_with_all = ["from", "to", "week"])]
@@ -55,12 +59,15 @@ pub struct ListArgs {
     /// To this day (included)
     #[arg(long, value_parser = crate::commands::time_args::bound_arg)]
     pub to: Option<String>,
-    /// This week, Monday to Sunday
+    /// This week, Monday to Sunday (instead of the day/range filter)
     #[arg(long, conflicts_with_all = ["from", "to"])]
     pub week: bool,
     /// Filter by calendar connection
     #[arg(long)]
     pub connection: Option<String>,
+    /// Filter by connector (only `calendar` has events)
+    #[arg(long, hide = true, value_parser = crate::output::connector_arg)]
+    pub connector: Option<String>,
     /// Maximum number of events to return (`pagination.has_more` says when
     /// more are left)
     #[arg(
@@ -69,6 +76,7 @@ pub struct ListArgs {
         default_value_t = DEFAULT_LIST_LIMIT,
         value_parser = crate::commands::pagination::limit_arg
     )]
+    #[serde(alias = "limit")]
     pub size: i64,
     /// Page number (1-based)
     #[arg(long, default_value = "1", value_parser = crate::commands::pagination::page_arg)]
@@ -87,6 +95,7 @@ impl Default for ListArgs {
             to: None,
             week: false,
             connection: None,
+            connector: None,
             size: DEFAULT_LIST_LIMIT,
             page: 1,
             refresh: false,

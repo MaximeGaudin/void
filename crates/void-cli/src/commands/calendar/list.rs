@@ -1,6 +1,21 @@
 use super::args::ListArgs;
 use crate::service::reads::{self, CalendarQuery};
 
+impl ListArgs {
+    pub fn query(&self) -> CalendarQuery<'_> {
+        CalendarQuery {
+            day: self.day.as_deref(),
+            from: self.from.as_deref(),
+            to: self.to.as_deref(),
+            week: self.week,
+            connection: self.connection.as_deref(),
+            connector: self.connector.as_deref(),
+            size: self.size,
+            page: self.page,
+        }
+    }
+}
+
 /// `void calendar list` (and its former spellings).
 pub(super) async fn run_list(args: &ListArgs) -> anyhow::Result<()> {
     let db = if args.refresh {
@@ -16,16 +31,6 @@ pub(super) async fn run_list(args: &ListArgs) -> anyhow::Result<()> {
     } else {
         crate::context::open_db()?
     };
-    let query = CalendarQuery {
-        day: args.day.as_deref(),
-        from: args.from.as_deref(),
-        to: args.to.as_deref(),
-        week: args.week,
-        connection: args.connection.as_deref(),
-        connector: None,
-        size: args.size,
-        page: args.page,
-    };
-    let value = reads::calendar_list(&db, &query)?;
+    let value = reads::calendar_list(&db, &args.query())?;
     crate::output::emit_envelope(&value)
 }

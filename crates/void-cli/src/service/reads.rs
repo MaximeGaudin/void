@@ -292,11 +292,11 @@ pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result
     let week = query
         .week
         .then(|| week_days(Local::now().date_naive()));
-    let (from, to) = match &week {
-        Some((monday, sunday)) => (Some(monday.as_str()), Some(sunday.as_str())),
-        None => (query.from, query.to),
+    let (day, from, to) = match &week {
+        Some((monday, sunday)) => (None, Some(monday.as_str()), Some(sunday.as_str())),
+        None => (query.day, query.from, query.to),
     };
-    let (start, end) = time_args::calendar_window_at(query.day, from, to, &Local::now())?;
+    let (start, end) = time_args::calendar_window_at(day, from, to, &Local::now())?;
     // Both the window and the store's comparison are half-open
     // (`start_at < to`): pass the exclusive end as is.
     let (events, total) = db.list_events_paginated(

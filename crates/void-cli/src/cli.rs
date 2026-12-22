@@ -46,7 +46,7 @@ pub(crate) enum Command {
     /// Show recent messages across all connectors (--no-context: without related messages)
     Inbox(commands::inbox::InboxArgs),
     /// List conversations
-    Conversations(commands::inbox::InboxArgs),
+    Conversations(commands::inbox::ConversationsArgs),
     /// Show messages in a conversation (--no-context: without related messages)
     Messages(commands::messages::MessagesArgs),
     /// List contacts across all connectors

@@ -10,10 +10,13 @@ use rmcp::{
 
 use crate::service::exec::{self, ExecParams};
 use crate::service::health;
-use crate::service::reads::{
-    self, CalendarQuery, ChannelsQuery, ContactsQuery, ConversationsQuery, InboxQuery,
-    MessagesQuery, SearchQuery, SlackSavedQuery,
-};
+use crate::commands::calendar::ListArgs;
+use crate::commands::channels::ChannelsArgs;
+use crate::commands::contacts::ContactsArgs;
+use crate::commands::inbox::{ConversationsArgs, InboxArgs};
+use crate::commands::messages::MessagesArgs;
+use crate::commands::search::SearchArgs;
+use crate::service::reads::{self, SlackSavedQuery};
 use crate::service::writes::{
     self, ArchiveParams, EditParams, ForwardParams, MuteParams, ReplyParams, SendParams,
 };
@@ -207,124 +210,40 @@ fn open_db() -> Result<void_core::db::Database, CallToolResult> {
     live()?.open_database().map_err(tool_err)
 }
 
+// The read tools take the CLI's own parameter structs (CLI-23): one
+// definition per command, so names and defaults cannot drift between
+// `void <command>` and the MCP tool. `enrich_context` is the MCP spelling
+// of the CLI's global `--no-context`.
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct InboxToolParams {
-    /// Filter by connection (partial match on connection_id)
-    connection: Option<String>,
-    /// Filter by connector (slack, gmail, whatsapp, etc.)
-    connector: Option<String>,
-    #[serde(default = "default_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    #[serde(default)]
-    all: bool,
-    #[serde(default)]
-    include_muted: bool,
+    #[serde(flatten)]
+    args: InboxArgs,
+    /// Attach related messages (thread/context); default true
     #[serde(default = "default_true")]
     enrich_context: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct ConversationsToolParams {
-    connection: Option<String>,
-    connector: Option<String>,
-    #[serde(default = "default_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    #[serde(default)]
-    include_muted: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct MessagesToolParams {
-    /// Conversation ID, connector name, or Slack message link
-    target: String,
-    since: Option<String>,
-    until: Option<String>,
-    #[serde(default = "default_messages_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
+    #[serde(flatten)]
+    args: MessagesArgs,
+    /// Attach related messages (thread/context); default true
     #[serde(default = "default_true")]
     enrich_context: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchToolParams {
-    query: String,
-    connection: Option<String>,
-    connector: Option<String>,
-    #[serde(default = "default_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    #[serde(default)]
-    include_muted: bool,
+    #[serde(flatten)]
+    args: SearchArgs,
+    /// Attach related messages (thread/context); default true
     #[serde(default = "default_true")]
     enrich_context: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ContactsToolParams {
-    search: Option<String>,
-    connection: Option<String>,
-    connector: Option<String>,
-    #[serde(default = "default_contacts_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ChannelsToolParams {
-    search: Option<String>,
-    connection: Option<String>,
-    connector: Option<String>,
-    #[serde(default = "default_contacts_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    #[serde(default)]
-    include_muted: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct CalendarToolParams {
-    /// Show this week's events instead of the default day/range filter
-    #[serde(default)]
-    week: bool,
-    day: Option<String>,
-    from: Option<String>,
-    to: Option<String>,
-    connection: Option<String>,
-    connector: Option<String>,
-    /// Events per page (default 200); `pagination.has_more` tells when more are left
-    #[serde(default = "default_calendar_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    /// Ask Google Calendar for changes before reading (one request per
-    /// calendar); otherwise the last background sync is shown
-    #[serde(default)]
-    refresh: bool,
-}
-
-fn default_calendar_size() -> i64 {
-    crate::commands::calendar::DEFAULT_LIST_LIMIT
-}
-
 fn default_size() -> i64 {
     50
-}
-
-fn default_messages_size() -> i64 {
-    100
-}
-
-fn default_contacts_size() -> i64 {
-    100
 }
 
 fn default_page() -> i64 {
@@ -368,14 +287,7 @@ impl VoidMcpServer {
         let p = params.0;
         Ok(service_result(reads::inbox(
             &db,
-            &InboxQuery {
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-                all: p.all,
-                include_muted: p.include_muted,
-            },
+            &p.args.query(),
             p.enrich_context,
         )))
     }
@@ -386,20 +298,10 @@ impl VoidMcpServer {
     )]
     async fn conversations(
         &self,
-        params: Parameters<ConversationsToolParams>,
+        params: Parameters<ConversationsArgs>,
     ) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
-        let p = params.0;
-        Ok(service_result(reads::conversations(
-            &db,
-            &ConversationsQuery {
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-                include_muted: p.include_muted,
-            },
-        )))
+        Ok(service_result(reads::conversations(&db, &params.0.query())))
     }
 
     #[tool(
@@ -414,13 +316,7 @@ impl VoidMcpServer {
         let p = params.0;
         Ok(service_result(reads::messages(
             &db,
-            &MessagesQuery {
-                target: &p.target,
-                since: p.since.as_deref(),
-                until: p.until.as_deref(),
-                size: p.size,
-                page: p.page,
-            },
+            &p.args.query(),
             p.enrich_context,
         )))
     }
@@ -437,14 +333,7 @@ impl VoidMcpServer {
         let p = params.0;
         Ok(service_result(reads::search(
             &db,
-            &SearchQuery {
-                query: &p.query,
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-                include_muted: p.include_muted,
-            },
+            &p.args.query(),
             p.enrich_context,
         )))
     }
@@ -455,20 +344,10 @@ impl VoidMcpServer {
     )]
     async fn contacts(
         &self,
-        params: Parameters<ContactsToolParams>,
+        params: Parameters<ContactsArgs>,
     ) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
-        let p = params.0;
-        Ok(service_result(reads::contacts(
-            &db,
-            &ContactsQuery {
-                search: p.search.as_deref(),
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-            },
-        )))
+        Ok(service_result(reads::contacts(&db, &params.0.query())))
     }
 
     #[tool(
@@ -477,21 +356,10 @@ impl VoidMcpServer {
     )]
     async fn channels(
         &self,
-        params: Parameters<ChannelsToolParams>,
+        params: Parameters<ChannelsArgs>,
     ) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
-        let p = params.0;
-        Ok(service_result(reads::channels(
-            &db,
-            &ChannelsQuery {
-                search: p.search.as_deref(),
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-                include_muted: p.include_muted,
-            },
-        )))
+        Ok(service_result(reads::channels(&db, &params.0.query())))
     }
 
     #[tool(
@@ -500,7 +368,7 @@ impl VoidMcpServer {
     )]
     async fn calendar(
         &self,
-        params: Parameters<CalendarToolParams>,
+        params: Parameters<ListArgs>,
     ) -> Result<CallToolResult, McpError> {
         let p = params.0;
         let db = if p.refresh {
@@ -526,20 +394,7 @@ impl VoidMcpServer {
             tool_try!(open_db())
         };
         // `week` honours the connection filters too (CLI-12).
-        let result = reads::calendar_list(
-            &db,
-            &CalendarQuery {
-                day: if p.week { None } else { p.day.as_deref() },
-                from: if p.week { None } else { p.from.as_deref() },
-                to: if p.week { None } else { p.to.as_deref() },
-                week: p.week,
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-            },
-        );
-        Ok(service_result(result))
+        Ok(service_result(reads::calendar_list(&db, &p.query())))
     }
 
     #[tool(
@@ -895,6 +750,114 @@ mod tests {
                 names.contains(&expected),
                 "missing tool {expected}, got {names:?}"
             );
+        }
+    }
+
+    /// CLI-23: the read tools take the CLI's parameter structs; their
+    /// parameter names, required fields and defaults are unchanged.
+    #[test]
+    fn read_tool_parameters_keep_names_and_defaults() {
+        let server = VoidMcpServer::new();
+        let tools = server.tool_router.list_all();
+        let schema = |name: &str| {
+            let t = tools.iter().find(|t| t.name == name).unwrap();
+            serde_json::Value::Object((*t.input_schema).clone())
+        };
+        for (tool, params, required) in [
+            (
+                "inbox",
+                &["connection", "connector", "size", "page", "all", "include_muted", "enrich_context"][..],
+                &[][..],
+            ),
+            (
+                "conversations",
+                &["connection", "connector", "size", "page", "include_muted"][..],
+                &[][..],
+            ),
+            (
+                "messages",
+                &["target", "since", "until", "size", "page", "enrich_context"][..],
+                &["target"][..],
+            ),
+            (
+                "search",
+                &["query", "connection", "connector", "size", "page", "include_muted", "enrich_context"][..],
+                &["query"][..],
+            ),
+            ("contacts", &["search", "connection", "connector", "size", "page"][..], &[][..]),
+            (
+                "channels",
+                &["search", "connection", "connector", "size", "page", "include_muted"][..],
+                &[][..],
+            ),
+            (
+                "calendar",
+                &["week", "day", "from", "to", "connection", "connector", "size", "page", "refresh"][..],
+                &[][..],
+            ),
+        ] {
+            let s = schema(tool);
+            let props = s["properties"].as_object().unwrap_or_else(|| panic!("{tool}: {s}"));
+            for p in params {
+                assert!(props.contains_key(*p), "{tool} lost parameter {p}: {s}");
+            }
+            assert!(!props.contains_key("all") || tool == "inbox", "{tool}: {s}");
+            let mut req: Vec<&str> = s["required"]
+                .as_array()
+                .map(|a| a.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            req.sort();
+            assert_eq!(req, required, "{tool} required");
+        }
+
+        // Defaults: what an empty call gets, as before.
+        let inbox: InboxToolParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!((inbox.args.size, inbox.args.page), (50, 1));
+        assert!(inbox.enrich_context && !inbox.args.all && !inbox.args.include_muted);
+        let conv: ConversationsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(conv.size, 50);
+        let msgs: MessagesToolParams =
+            serde_json::from_value(serde_json::json!({"target": "c1"})).unwrap();
+        assert_eq!((msgs.args.size, msgs.args.page), (100, 1));
+        assert!(msgs.enrich_context);
+        let search: SearchToolParams =
+            serde_json::from_value(serde_json::json!({"query": "x"})).unwrap();
+        assert_eq!(search.args.size, 50);
+        let contacts: ContactsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(contacts.size, 100);
+        let channels: ChannelsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(channels.size, 100);
+        let cal: ListArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(cal, ListArgs::default());
+        assert_eq!(cal.size, 200);
+        // The CLI spelling of the page size is accepted too.
+        let limit: ContactsArgs = serde_json::from_value(serde_json::json!({"limit": 7})).unwrap();
+        assert_eq!(limit.size, 7);
+    }
+
+    /// CLI-23: the CLI parses to the same defaults the MCP tools use.
+    #[test]
+    fn cli_and_mcp_defaults_agree() {
+        use clap::Parser;
+        let cli = |args: &[&str]| crate::cli::Cli::try_parse_from(args).unwrap().command.unwrap();
+        match cli(&["void", "inbox"]) {
+            crate::Command::Inbox(a) => {
+                let m: InboxToolParams = serde_json::from_value(serde_json::json!({})).unwrap();
+                assert_eq!((a.size, a.page), (m.args.size, m.args.page));
+            }
+            other => panic!("{other:?}"),
+        }
+        match cli(&["void", "messages", "c1"]) {
+            crate::Command::Messages(a) => assert_eq!(a.size, 100),
+            other => panic!("{other:?}"),
+        }
+        match cli(&["void", "contacts"]) {
+            crate::Command::Contacts(a) => assert_eq!(a.size, 100),
+            other => panic!("{other:?}"),
+        }
+        match cli(&["void", "conversations", "--all"]) {
+            crate::Command::Conversations(a) => assert_eq!(a.size, 50),
+            other => panic!("{other:?}"),
         }
     }
 
