@@ -98,6 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — outgoing headers follow the MIME rules more closely, so mail is not mangled by stricter servers: long non-ASCII subjects are split into short folded encoded-words, non-ASCII attachment names use the RFC 2231 form, display names with specials such as `J. Doe` are quoted, and a bare internationalised address is no longer turned into a display name with no address.
 - **Calendar** — `void calendar respond` sends the other guests back exactly as Google returned them (display name, optional flag, rooms, comments) and changes only your response, so an organizer answering their own event no longer strips those fields; a guest without an email is no longer sent as `email: ""`.
 - **Calendar** — `void calendar update`, `delete` and `respond` act on the calendar the event belongs to instead of always the first entry of `calendar_ids` (which answered 404 for events of a second calendar). `delete` also removes the event from the local store at once instead of leaving it visible until the next poll.
+- **Gmail** — `void forward` now includes the original message's attachments, as Gmail's own forward does; they were silently dropped.
 
 ### Changed
 

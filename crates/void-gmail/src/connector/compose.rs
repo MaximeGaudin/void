@@ -319,8 +319,37 @@ pub fn compose_rfc2822_with_attachments(
     in_reply_to: Option<&str>,
     references: Option<&str>,
 ) -> anyhow::Result<String> {
+    compose_with_attachments_ex(
+        recipients,
+        subject,
+        body,
+        attachments,
+        in_reply_to,
+        references,
+        None,
+    )
+}
+
+/// [`compose_rfc2822_with_attachments`] with forced HTML handling, as
+/// [`compose_rfc2822_ex`] has.
+pub(super) fn compose_with_attachments_ex(
+    recipients: ComposeRecipients<'_>,
+    subject: &str,
+    body: &str,
+    attachments: &[OutgoingAttachment],
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+    body_is_html: Option<bool>,
+) -> anyhow::Result<String> {
     if attachments.is_empty() {
-        return compose_rfc2822_ex(recipients, subject, body, in_reply_to, references, None);
+        return compose_rfc2822_ex(
+            recipients,
+            subject,
+            body,
+            in_reply_to,
+            references,
+            body_is_html,
+        );
     }
 
     const BOUNDARY: &str = "void_boundary_001";
@@ -334,10 +363,8 @@ pub fn compose_rfc2822_with_attachments(
     push_threading_headers(&mut headers, in_reply_to, references)?;
     headers.push_str("\r\n");
 
-    let mut raw = format!(
-        "{headers}--{BOUNDARY}\r\n{}\r\n",
-        body_entity(body, looks_like_html_for_compose(body))
-    );
+    let is_html = body_is_html.unwrap_or_else(|| looks_like_html_for_compose(body));
+    let mut raw = format!("{headers}--{BOUNDARY}\r\n{}\r\n", body_entity(body, is_html));
     for att in attachments {
         // Filenames can come from an existing Gmail draft: keep them out of
         // the header syntax.

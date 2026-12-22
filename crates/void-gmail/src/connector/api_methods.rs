@@ -598,7 +598,7 @@ fn load_attachments(
 }
 
 /// Fetch every file attachment of `msg` so it can be re-embedded.
-async fn download_attachments(
+pub(super) async fn download_attachments(
     api: &GmailApiClient,
     msg: &crate::api::GmailMessage,
 ) -> anyhow::Result<Vec<super::compose::OutgoingAttachment>> {

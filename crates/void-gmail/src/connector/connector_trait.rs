@@ -425,7 +425,12 @@ impl Connector for GmailConnector {
             (body, is_html) = apply_signature_to_forward(&body, is_html, &sig_html);
         }
 
-        let raw = compose_rfc2822_ex(
+        // A forward carries the original's attachments, as Gmail's own does.
+        let attachments = super::api_methods::download_attachments(&api, &orig).await?;
+        if !attachments.is_empty() {
+            info!(count = attachments.len(), "forwarding Gmail attachments");
+        }
+        let raw = super::compose::compose_with_attachments_ex(
             ComposeRecipients {
                 to,
                 cc: options.cc,
@@ -433,6 +438,7 @@ impl Connector for GmailConnector {
             },
             &subject,
             &body,
+            &attachments,
             None,
             None,
             Some(is_html),

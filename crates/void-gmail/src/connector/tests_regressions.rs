@@ -775,3 +775,41 @@ fn message_without_id_is_skipped() {
     c.store_message(&db, &msg).unwrap();
     assert!(db.get_message("gmail-").unwrap().is_none());
 }
+
+// GML-22: forward re-attaches the original message's attachments.
+#[tokio::test]
+async fn forward_carries_the_original_attachments() {
+    let server = MockServer::start().await;
+    let orig = serde_json::json!({
+        "id": "m1", "threadId": "t1", "labelIds": ["INBOX"],
+        "payload": {"mimeType": "multipart/mixed",
+            "headers": [{"name": "From", "value": "a@b.c"}, {"name": "Subject", "value": "Invoice"}],
+            "parts": [
+                {"mimeType": "text/plain", "body": {"data": URL_SAFE_NO_PAD.encode("see attached")}},
+                {"mimeType": "application/pdf", "filename": "invoice.pdf",
+                 "body": {"attachmentId": "A1", "size": 3}}]}});
+    mount_message(&server, "m1", orig).await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m1/attachments/A1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": URL_SAFE_NO_PAD.encode("PDF"), "size": 3})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "f1"})))
+        .mount(&server)
+        .await;
+    let c = connector(&server, no_store());
+    let id = c
+        .forward("m1", "t1", "bob@example.com", void_core::connector::ForwardOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(id, "f1");
+    let reqs = server.received_requests().await.unwrap();
+    let post = reqs.iter().find(|r| r.method.as_str() == "POST").unwrap();
+    let raw = decode_raw(&post.body);
+    assert!(raw.contains("multipart/mixed"), "{raw}");
+    assert!(raw.contains("filename=\"invoice.pdf\""), "{raw}");
+    assert!(raw.contains("Subject: Fwd: Invoice\r\n"));
+}
