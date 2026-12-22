@@ -3,6 +3,7 @@
 use chrono::{Datelike, Local};
 use serde_json::Value;
 use void_core::db::Database;
+use void_core::models::{Message, Snooze};
 
 use crate::commands::calendar::parsing::{
     parse_date_to_ts_local, parse_date_to_ts_utc, parse_day_spec,
@@ -94,8 +95,34 @@ pub fn inbox(db: &Database, query: &InboxQuery<'_>, enrich_context: bool) -> any
     if enrich_context {
         db.enrich_with_context(&mut messages)?;
     }
+    let rows = with_snooze_fields(db, &messages)?;
     let meta = build_meta(query.page, query.size, total_elements);
-    Ok(json_wrap_paginated(&messages, meta))
+    Ok(json_wrap_paginated(&rows, meta))
+}
+
+/// Inbox rows with `snoozed_until` (null unless the item is snoozed) and
+/// `resurfaced_at` (set when the item came back from a snooze).
+fn with_snooze_fields(db: &Database, messages: &[Message]) -> anyhow::Result<Vec<Value>> {
+    let snoozes = db.snoozes_for_messages(messages)?;
+    let ts = |t: Option<i64>| -> Value {
+        t.and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(t, 0))
+            .map(|dt| Value::String(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
+            .unwrap_or(Value::Null)
+    };
+    messages
+        .iter()
+        .map(|msg| {
+            let mut row = serde_json::to_value(msg)?;
+            let snooze = snoozes.get(&Snooze::group_key_for(&msg.id, msg.context_id.as_deref()));
+            let snoozed_until = snooze.filter(|s| s.is_active()).map(|s| s.snoozed_until);
+            let resurfaced_at = snooze.and_then(|s| s.resurfaced_at);
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("snoozed_until".into(), ts(snoozed_until));
+                obj.insert("resurfaced_at".into(), ts(resurfaced_at));
+            }
+            Ok(row)
+        })
+        .collect()
 }
 
 pub fn conversations(db: &Database, query: &ConversationsQuery<'_>) -> anyhow::Result<Value> {
@@ -350,6 +377,51 @@ mod tests {
         assert!(value.get("data").is_some());
         assert!(value.get("pagination").is_some());
         assert!(value.get("error").unwrap().is_null());
+    }
+
+    #[test]
+    fn inbox_rows_carry_snooze_fields() {
+        let db = test_db();
+        seed_basic(&db);
+        let query = InboxQuery {
+            connection: None,
+            connector: None,
+            size: 50,
+            page: 1,
+            all: true,
+            include_muted: false,
+        };
+
+        let value = inbox(&db, &query, false).unwrap();
+        let rows = value["data"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| r["snoozed_until"].is_null()));
+        assert!(rows.iter().all(|r| r["resurfaced_at"].is_null()));
+
+        let m1 = db.get_message("m1").unwrap().unwrap();
+        db.mark_message_archived_with_context("m1").unwrap();
+        let snooze = db.snooze_message(&m1, 1_000, 2_000_000_000).unwrap();
+        let value = inbox(&db, &query, false).unwrap();
+        let row = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "m1")
+            .unwrap()
+            .clone();
+        assert_eq!(row["snoozed_until"], "2033-05-18T03:33:20Z");
+
+        db.resurface_snooze(&snooze, 1_700_000_000).unwrap();
+        let value = inbox(&db, &query, false).unwrap();
+        let row = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "m1")
+            .unwrap()
+            .clone();
+        assert!(row["snoozed_until"].is_null());
+        assert_eq!(row["resurfaced_at"], "2023-11-14T22:13:20Z");
     }
 
     #[test]

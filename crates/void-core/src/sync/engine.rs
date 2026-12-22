@@ -96,6 +96,12 @@ impl SyncEngine {
         );
 
         let mut handles = Vec::new();
+        // Snooze wake-ups run beside the connectors and stop with them.
+        let wake_loop = tokio::spawn(super::snooze::run_wake_loop(
+            Arc::clone(&self.db),
+            self.connectors.clone(),
+            cancel.clone(),
+        ));
         for conn in &self.connectors {
             let db = Arc::clone(&self.db);
             let cancel = cancel.clone();
@@ -144,6 +150,7 @@ impl SyncEngine {
         for handle in handles {
             handle.await.ok();
         }
+        wake_loop.abort();
 
         drop(shutdown_done_tx);
 

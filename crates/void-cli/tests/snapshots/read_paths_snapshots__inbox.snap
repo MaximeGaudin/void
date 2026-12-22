@@ -17,9 +17,11 @@ expression: json
       "media_type": null,
       "metadata": null,
       "reply_to_id": null,
+      "resurfaced_at": null,
       "sender": "alice@example.com",
       "sender_avatar_url": null,
       "sender_name": "Alice Example",
+      "snoozed_until": null,
       "synced_at": "2023-11-14T22:15:10Z",
       "timestamp": "2023-11-14T22:15:00Z"
     },
@@ -36,9 +38,11 @@ expression: json
       "media_type": null,
       "metadata": null,
       "reply_to_id": null,
+      "resurfaced_at": null,
       "sender": "bob@example.com",
       "sender_avatar_url": null,
       "sender_name": "Alice Example",
+      "snoozed_until": null,
       "synced_at": "2023-11-14T22:16:50Z",
       "timestamp": "2023-11-14T22:16:40Z"
     }
