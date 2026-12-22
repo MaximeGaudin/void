@@ -58,11 +58,26 @@ pub(crate) async fn run_for(
     run(args).await
 }
 
+/// Telegram forwards carry no text: refuse `--comment` instead of dropping
+/// it, so the caller does not believe a note was delivered.
+fn check_comment_supported(connector: &str) -> anyhow::Result<()> {
+    if connector == "telegram" {
+        anyhow::bail!(
+            "Telegram forwards cannot carry a comment: forward without --comment, then send the note with `void send --via telegram`."
+        );
+    }
+    Ok(())
+}
+
 pub async fn run(args: &ForwardArgs) -> anyhow::Result<()> {
     info!(message_id = %args.message_id, to = %args.to, "forward");
     let cfg = crate::context::void_config();
     let db = crate::context::open_db()?;
     let store_path = crate::context::store_path();
+    if args.comment.is_some() {
+        let msg = super::resolve::resolve_message(&db, &args.message_id)?;
+        check_comment_supported(&msg.connector)?;
+    }
 
     let cc = crate::output::join_list(&args.cc);
     let bcc = crate::output::join_list(&args.bcc);
@@ -79,4 +94,16 @@ pub async fn run(args: &ForwardArgs) -> anyhow::Result<()> {
     let fwd_id = writes::forward(&db, cfg, &store_path, params).await?;
     eprintln!("Message forwarded (id: {fwd_id})");
     crate::output::emit(crate::output::outbound_data(&fwd_id, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_comment_supported;
+
+    #[test]
+    fn a_comment_is_refused_where_it_would_be_dropped() {
+        assert!(check_comment_supported("telegram").is_err());
+        assert!(check_comment_supported("gmail").is_ok());
+        assert!(check_comment_supported("slack").is_ok());
+    }
 }

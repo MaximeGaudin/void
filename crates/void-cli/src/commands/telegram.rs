@@ -25,7 +25,7 @@ pub struct ForwardArgs {
     /// Target chat ID, phone number, or username
     #[arg(long)]
     pub to: String,
-    /// Optional comment (note: currently ignored by Telegram forwarding)
+    /// Not supported by Telegram forwards: refused (send the note separately)
     #[arg(long)]
     pub comment: Option<String>,
     /// Telegram connection to use
