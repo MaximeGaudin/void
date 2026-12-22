@@ -1,7 +1,8 @@
 //! Sync loop: mirror new rows of the local Messages store into Void.
 //!
 //! A file-system watcher on the store's directory triggers a pass as soon as
-//! Messages writes; a poll interval stays as the fallback. The cursor is
+//! Messages writes; `void_core::poll::run_polling` runs the fallback interval
+//! (first pass, error backoff, failure limit). The cursor is
 //! `message.ROWID`, which Messages assigns monotonically, so a pass only ever
 //! reads rows appended since the previous one (catch-up after downtime is the
 //! first pass).
@@ -12,13 +13,11 @@ use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use void_core::db::Database;
+use void_core::poll;
 use void_core::models::{Conversation, ConversationKind, Message};
 
 use super::store::{self, ImessageRow, StoreError};
 use crate::CONNECTOR_ID;
-
-/// Same hibernation threshold the other polling connectors use.
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 
 /// Rows per batch. Each batch is read, stored and checkpointed on its own, so
 /// a long catch-up can be cancelled between two batches.
@@ -59,24 +58,6 @@ async fn run_sync_with(
     cancel: CancellationToken,
     max_failures: u32,
 ) -> anyhow::Result<()> {
-    // `tokio::time::interval` panics on a zero period.
-    let poll_interval_secs = poll_interval_secs.max(1);
-    let mut failures = 0u32;
-    let mut record = |result: anyhow::Result<usize>| -> anyhow::Result<()> {
-        match result {
-            Ok(_) => failures = 0,
-            Err(e) => {
-                failures += 1;
-                error!(connection_id, error = %e, failures, "iMessage poll error");
-                if failures >= max_failures {
-                    return Err(
-                        e.context(format!("iMessage sync failed {failures} times in a row"))
-                    );
-                }
-            }
-        }
-        Ok(())
-    };
     // Fail loudly and immediately on a permission problem rather than looping
     // silently forever: a connector that never ingests anything looks healthy
     // from the outside.
@@ -84,14 +65,36 @@ async fn run_sync_with(
         return Err(anyhow::anyhow!(err));
     }
 
-    info!(connection_id, "running initial iMessage sync");
-    record(poll_once(db, connection_id, db_path, backfill_days, &cancel).await)?;
+    // Passes triggered by the watcher and by the fallback interval never
+    // overlap; both count toward the same failure limit.
+    let pass_lock = tokio::sync::Mutex::new(());
+    let failures = std::sync::atomic::AtomicU32::new(0);
+    let run_pass = || async {
+        let _pass = pass_lock.lock().await;
+        let result = poll_once(db, connection_id, db_path, backfill_days, &cancel).await;
+        match result {
+            Ok(_) => {
+                failures.store(0, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => {
+                let n = failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n >= max_failures {
+                    Err(poll::fatal(
+                        e.context(format!("iMessage sync failed {n} times in a row")),
+                    ))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    };
 
     // Messages appends every new message to chat.db-wal: wake on that
     // instead of waiting for the next poll. The interval stays as a
     // fallback for missed events and for when no watcher can be created.
     let changed = Arc::new(tokio::sync::Notify::new());
-    let _watcher = match watch_store(db_path, Arc::clone(&changed)) {
+    let watcher = match watch_store(db_path, Arc::clone(&changed)) {
         Ok(watcher) => {
             info!(connection_id, "watching the Messages store for changes");
             Some(watcher)
@@ -101,55 +104,63 @@ async fn run_sync_with(
             None
         }
     };
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs));
-    interval.tick().await; // first tick is immediate; we just synced
-    let mut last_poll = SystemTime::now();
-    let mut last_signature = store_signature(db_path);
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "iMessage sync cancelled");
-                break;
+    let on_change = async {
+        if watcher.is_none() {
+            return std::future::pending::<anyhow::Result<()>>().await;
+        }
+        let mut last_signature = store_signature(db_path);
+        loop {
+            changed.notified().await;
+            // Debounce: one message touches the WAL and its index several
+            // times.
+            tokio::time::sleep(WATCH_DEBOUNCE).await;
+            // Our own reads touch the shared-memory index too: only a change
+            // of the database or its WAL is worth a pass, which also keeps
+            // those reads from re-triggering us.
+            let signature = store_signature(db_path);
+            if signature == last_signature {
+                continue;
             }
-            _ = changed.notified() => {
-                // Debounce: one message touches the WAL and its index several
-                // times.
-                tokio::time::sleep(WATCH_DEBOUNCE).await;
-                // Our own reads touch the shared-memory index too: only a
-                // change of the database or its WAL is worth a pass, which
-                // also keeps those reads from re-triggering us.
-                let signature = store_signature(db_path);
-                if signature == last_signature {
-                    continue;
-                }
-            }
-            _ = interval.tick() => {
-                // The threshold includes the interval itself, or every tick
-                // of an interval above it would warn.
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD + Duration::from_secs(poll_interval_secs) {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "iMessage sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[imessage:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                }
+            // Taken before the pass: a write during it shows up next time.
+            last_signature = signature;
+            match run_pass().await {
+                Err(e) if e.is::<poll::FatalPollError>() => return Err(e),
+                Err(e) => error!(connection_id, error = %e, "iMessage pass failed"),
+                Ok(()) => {}
             }
         }
-        // The ROWID cursor makes a pass idempotent, so a spurious wake-up
-        // costs one empty query. The signature is taken before the pass: a
-        // write during it shows up as a change next time.
-        last_signature = store_signature(db_path);
-        record(poll_once(db, connection_id, db_path, backfill_days, &cancel).await)?;
-        last_poll = SystemTime::now();
+    };
+
+    // The fallback interval, the first pass (catch-up after downtime), error
+    // backoff and the failure limit are the shared polling loop's.
+    let spec = poll::PollSpec::new(
+        format!("imessage:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    );
+    let polling = poll::run_polling(spec, cancel.clone(), poll::PollHealth::new(), |ctx| {
+        let run_pass = &run_pass;
+        async move {
+            if ctx.catching_up {
+                if let Some(last) = ctx.last_success {
+                    void_core::status!(
+                        "[imessage:{connection_id}] sync idle since {last}, catching up"
+                    );
+                }
+            }
+            run_pass().await.map(|()| poll::PollOutcome::Continue)
+        }
+    });
+
+    info!(connection_id, "running initial iMessage sync");
+    let result = tokio::select! {
+        result = polling => result,
+        result = on_change => result,
+        _ = cancel.cancelled() => Ok(()),
+    };
+    if cancel.is_cancelled() {
+        info!(connection_id, "iMessage sync cancelled");
     }
-    Ok(())
+    result
 }
 
 /// Delay between a store change and the pass it triggers.

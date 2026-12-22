@@ -570,8 +570,9 @@ async fn zero_poll_interval_does_not_panic() {
 }
 
 /// A store that keeps failing ends the sync with an error, so the
-/// supervisor reports it, instead of looping on errors forever.
-#[tokio::test]
+/// supervisor reports it, instead of looping on errors forever. Time is
+/// paused: the retry after the first failure waits the (clamped) interval.
+#[tokio::test(start_paused = true)]
 async fn repeated_poll_failures_end_the_sync_with_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.db");
@@ -579,7 +580,7 @@ async fn repeated_poll_failures_end_the_sync_with_an_error() {
     let db = Arc::new(Database::open_in_memory().unwrap());
 
     let result = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(120),
         run_sync_with(&db, CONN, &path, 1, 15, CancellationToken::new(), 2),
     )
     .await

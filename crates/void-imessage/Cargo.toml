@@ -31,4 +31,6 @@ notify = "9"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Paused time for the polling-loop tests.
+tokio = { workspace = true, features = ["test-util"] }
 rusqlite = { workspace = true }
