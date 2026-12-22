@@ -93,6 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — `void reply` (and reply-all drafts) answer to the `Reply-To` address when the message has one, instead of always to `From`, so replies to mailing lists, ticketing systems and "noreply" senders reach the right place. A reply to a message you sent goes to its recipients, and an existing `RE:` / `FWD:` prefix in any case is no longer doubled.
 - **Gmail** — long messages (newsletters, reports) are synced with their full body. When Gmail moves a large body out of line, sync stored only the ~100-character snippet, so search and hooks saw a stub and every read went back to the API; the body part is now downloaded.
 - **Gmail** — `void gmail thread` prints a body for HTML-only messages read from Gmail (`--live`, or when the stored thread is incomplete) instead of `"body": null`: the HTML is converted to Markdown, as for messages served from the store.
+- **Gmail** — reply-all drafts (`void gmail draft create --reply-to` without `--to`) no longer put you in `To` when the connection is not named after your address, and recipients whose quoted name contains a comma (`"Doe, Jane" <jane@x>`) are no longer split into broken entries.
 
 ### Changed
 

@@ -601,3 +601,63 @@ async fn large_body_is_fetched_and_stored_in_full() {
     let stored = db.get_message("gmail-m1").unwrap().unwrap();
     assert_eq!(stored.body.as_deref(), Some(full.as_str()));
 }
+
+// GML-15: quoted display names with commas survive reply-all.
+#[test]
+fn reply_all_keeps_quoted_commas() {
+    let msg: crate::api::GmailMessage = serde_json::from_value(serde_json::json!({
+        "id": "m1", "payload": {"headers": [
+            {"name": "From", "value": "\"Doe, John\" <john@corp.example>"},
+            {"name": "To", "value": "me@example.com, \"Doe, Jane\" <jane@corp.example>"}]}}))
+    .unwrap();
+    let r = super::api_methods::build_reply_all_recipients(&msg, "me@example.com");
+    assert_eq!(
+        r,
+        "\"Doe, John\" <john@corp.example>, \"Doe, Jane\" <jane@corp.example>"
+    );
+}
+
+// GML-15: a reply-all draft leaves out the account owner even when the
+// connection is not named after the address.
+#[tokio::test]
+async fn reply_all_draft_excludes_the_account_owner() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "emailAddress": "me@example.com", "historyId": "1"})))
+        .mount(&server)
+        .await;
+    mount_message(
+        &server,
+        "m1",
+        msg_json("m1", &["INBOX"], "Ann <ann@x.example>", serde_json::json!([])),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/drafts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "d1"})))
+        .mount(&server)
+        .await;
+    let c = connector(&server, no_store());
+    c.create_draft(
+        super::compose::DraftRecipients::default(),
+        "Re: Quote",
+        "ok",
+        Some("m1"),
+        &[],
+        super::compose::ComposeSignature::None,
+    )
+    .await
+    .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let post = reqs.iter().find(|r| r.method.as_str() == "POST").unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+    let raw = String::from_utf8(
+        URL_SAFE_NO_PAD
+            .decode(body["message"]["raw"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(raw.lines().next().unwrap(), "To: Ann <ann@x.example>");
+}

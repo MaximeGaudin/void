@@ -47,6 +47,24 @@ impl GmailConnector {
         })
     }
 
+    /// The account's email address: known after a sync, else read once from
+    /// the profile. Falls back to the connection id when Gmail cannot say.
+    pub(crate) async fn account_email(&self, api: &GmailApiClient) -> String {
+        if let Some(email) = self.my_email.lock().expect("mutex").clone() {
+            return email;
+        }
+        match api.get_profile().await {
+            Ok(profile) => {
+                if let Some(email) = profile.email_address {
+                    *self.my_email.lock().expect("mutex") = Some(email.clone());
+                    return email;
+                }
+            }
+            Err(e) => warn!(config_id = %self.config_id, "gmail: cannot read account address: {e}"),
+        }
+        self.config_id.clone()
+    }
+
     /// Forget the in-memory access token (after a 401), so the next
     /// [`Self::get_client`] reloads or refreshes it.
     pub(crate) fn invalidate_token(&self) {
@@ -226,9 +244,16 @@ impl GmailConnector {
     ) -> anyhow::Result<crate::api::GmailDraft> {
         let body = maybe_append_signature(self, body, signature).await?;
         let api = self.get_client().await?;
+        // Reply-all must leave the account owner out: that needs the account
+        // address, not the connection name (often just "gmail").
+        let own_email = if reply_to_message_id.is_some() && recipients.to.is_none() {
+            self.account_email(&api).await
+        } else {
+            self.config_id.clone()
+        };
         create_draft_with_api(
             &api,
-            &self.config_id,
+            &own_email,
             recipients,
             subject,
             &body,
@@ -643,7 +668,8 @@ pub(super) fn build_reply_all_recipients(
         .or_else(|| msg.get_header("From"));
     for val in [sender, msg.get_header("To"), msg.get_header("Cc")] {
         if let Some(val) = val {
-            for raw_addr in val.split(',') {
+            // Quoted display names may contain commas ("Doe, John" <j@x>).
+            for raw_addr in super::compose::split_address_list(&val) {
                 let raw_addr = raw_addr.trim();
                 if raw_addr.is_empty() {
                     continue;

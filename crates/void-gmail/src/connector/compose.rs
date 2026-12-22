@@ -86,7 +86,7 @@ fn push_threading_headers(
 /// Splits a comma-separated RFC 5322 address list at top-level commas,
 /// treating commas inside a double-quoted display name as part of that name
 /// (e.g. `"Le Fèvre, Zoé" <j@x.com>, Bob <b@x.com>`).
-fn split_address_list(value: &str) -> Vec<&str> {
+pub(super) fn split_address_list(value: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut start = 0;
