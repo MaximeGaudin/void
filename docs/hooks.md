@@ -17,10 +17,10 @@ Hooks run an AI agent (Claude Code by default, or any compatible agent CLI) with
 The sync daemon evaluates triggers. When one fires, void expands the placeholders in your prompt and spawns the agent:
 
 ```
-<agent> -p "<expanded prompt>" --verbose --output-format stream-json --max-turns <N> [extra args...]
+<agent> -p --verbose --output-format stream-json --max-turns <N> [extra args...]   < expanded prompt on stdin
 ```
 
-That's the Claude Code headless contract (`claude -p`), so any agent CLI implementing the same flags works. Results and errors are recorded in the hook log.
+The prompt is written to the agent's standard input, never on its command line: command lines are visible to every local user (`ps`), and Linux caps a single argument at 128 KiB, which a long email would exceed. That's the Claude Code headless contract (`claude -p` reads the prompt from stdin), so any agent CLI implementing the same flags works. Results and errors are recorded in the hook log.
 
 At most two agents run at the same time. Each run is limited to `timeout_secs` (default 600 s): when it expires, void kills the agent together with every process it started and logs the run as failed ("timed out after N s"). Stopping the sync daemon kills running agents the same way and records them before exiting.
 

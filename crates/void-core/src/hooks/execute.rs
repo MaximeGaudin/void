@@ -22,7 +22,7 @@ pub struct HookExecResult {
 pub struct HookExecOptions {
     /// Extra CLI arguments forwarded verbatim to the agent process, appended
     /// after the framework-managed flags (`-p`, `--verbose`, `--output-format`,
-    /// `--max-turns`). Each entry becomes a single argv slot (no shell
+    /// `--max-turns`). The prompt itself is written to the agent's stdin. Each entry becomes a single argv slot (no shell
     /// splitting). Use this to pass agent-specific flags — `void` does not
     /// interpret the contents.
     pub extra_args: Vec<String>,
@@ -77,7 +77,9 @@ pub(crate) async fn execute_hook(
         .map_err(|e| anyhow::anyhow!("refusing to run hook: {e}"))?;
 
     let mut cmd = tokio::process::Command::new(agent);
-    cmd.args(["-p", prompt]);
+    // The prompt goes on stdin, not in argv: argv is readable by every local
+    // user (`ps`) and a single argument is capped at 128 KiB on Linux.
+    cmd.arg("-p");
     cmd.args(["--verbose"]);
     cmd.args(["--output-format", "stream-json"]);
     cmd.args(["--max-turns", &max_turns.to_string()]);
@@ -93,7 +95,7 @@ pub(crate) async fn execute_hook(
     };
     cmd.env(HOOK_ENV_VAR, marker);
 
-    cmd.stdin(Stdio::null());
+    cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
@@ -101,6 +103,15 @@ pub(crate) async fn execute_hook(
     cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
+    let stdin_writer = child.stdin.take().map(|mut stdin| {
+        let prompt = prompt.as_bytes().to_vec();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            // An agent that exits without reading closes the pipe: not an error.
+            let _ = stdin.write_all(&prompt).await;
+            let _ = stdin.shutdown().await;
+        })
+    });
     let stdout_reader = spawn_reader(child.stdout.take());
     let stderr_reader = spawn_reader(child.stderr.take());
 
@@ -119,6 +130,9 @@ pub(crate) async fn execute_hook(
         kill_process_tree(&mut child).await;
     }
 
+    if let Some(writer) = stdin_writer {
+        writer.abort();
+    }
     let stdout = drain(stdout_reader).await;
     let stderr = drain(stderr_reader).await;
 

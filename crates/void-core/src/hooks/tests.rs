@@ -675,8 +675,11 @@ mod stub_agent {
         assert!(out.success);
         let argv = out.result_summary;
         // Framework-managed flags, then the extra args appended verbatim.
-        assert!(argv.contains("-p PROMPTBODY"), "prompt flag: {argv}");
-        assert!(argv.contains("--verbose"), "verbose flag: {argv}");
+        assert!(argv.starts_with("-p --verbose"), "print flag: {argv}");
+        assert!(
+            !argv.contains("PROMPTBODY"),
+            "prompt kept out of argv: {argv}"
+        );
         assert!(
             argv.contains("--output-format stream-json"),
             "output-format: {argv}"
@@ -685,6 +688,32 @@ mod stub_agent {
         assert!(
             argv.contains("--model sonnet"),
             "extra args appended: {argv}"
+        );
+    }
+
+    #[test]
+    fn stub_receives_a_large_prompt_on_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        // Report how many bytes arrived on stdin and whether argv is small.
+        let stub = write_stub(
+            dir.path(),
+            "agent-stdin.sh",
+            "#!/bin/sh\nn=$(wc -c | tr -d ' ')\nprintf '{\"type\":\"result\",\"result\":\"%s %s\",\"is_error\":false}\\n' \"$n\" \"${#*}\"\nexit 0\n",
+        );
+        let prompt = "x".repeat(2 * 1024 * 1024);
+        let out = execute_hook_blocking(
+            stub.to_str().unwrap(),
+            &prompt,
+            1,
+            &HookExecOptions::default(),
+        )
+        .unwrap();
+        assert!(out.success, "{:?}", out.error);
+        let (stdin_len, argv_len) = out.result_summary.split_once(' ').unwrap();
+        assert_eq!(stdin_len, (2 * 1024 * 1024).to_string());
+        assert!(
+            argv_len.parse::<usize>().unwrap() < 200,
+            "argv length {argv_len}"
         );
     }
 
