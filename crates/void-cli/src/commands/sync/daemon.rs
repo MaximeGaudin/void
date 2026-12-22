@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tracing::info;
@@ -8,6 +9,16 @@ use void_core::sync::{daemon_pid, daemon_running};
 /// sends SIGKILL.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// Environment variable naming the file the daemon child writes once it is
+/// up (lock taken, connections checked). Internal to `sync --daemon`.
+const READY_FILE_ENV: &str = "VOID_DAEMON_READY_FILE";
+/// How long `sync --daemon` waits for the child to come up: health checks
+/// can involve several network round trips.
+const READY_TIMEOUT: Duration = Duration::from_secs(90);
+const READY_POLL: Duration = Duration::from_millis(100);
+/// Lines of the daemon log shown when the child fails to start.
+const LOG_TAIL_LINES: usize = 20;
 
 /// Stop the running sync daemon: SIGTERM, wait for it to release the store
 /// lock, SIGKILL after [`STOP_GRACE`].
@@ -161,9 +172,90 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
-    let child = cmd.spawn()?;
-    eprintln!("Sync daemon started (pid {}).", child.id());
-    Ok(())
+    let ready_file = store_path.join(format!(".daemon-ready-{}", std::process::id()));
+    let _ = std::fs::remove_file(&ready_file);
+    cmd.env(READY_FILE_ENV, &ready_file);
+    let log_start = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let outcome = wait_for_ready(&mut child, &ready_file, READY_TIMEOUT);
+    let _ = std::fs::remove_file(&ready_file);
+    match outcome {
+        Ready::Up => {
+            eprintln!("Sync daemon started (pid {pid}).");
+            Ok(())
+        }
+        Ready::Exited(status) => {
+            let tail = log_tail(&log_path, log_start, LOG_TAIL_LINES);
+            if !tail.is_empty() {
+                eprintln!("{tail}");
+            }
+            anyhow::bail!(
+                "Sync daemon failed to start ({status}). Full log: {}",
+                log_path.display()
+            )
+        }
+        Ready::StillStarting => {
+            eprintln!(
+                "Sync daemon (pid {pid}) is still starting after {}s; follow {} for progress.",
+                READY_TIMEOUT.as_secs(),
+                log_path.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Ready {
+    Up,
+    Exited(std::process::ExitStatus),
+    StillStarting,
+}
+
+/// Wait until the child reports readiness through `ready_file`, exits, or
+/// `timeout` passes.
+fn wait_for_ready(child: &mut std::process::Child, ready_file: &Path, timeout: Duration) -> Ready {
+    let start = Instant::now();
+    loop {
+        if ready_file.exists() {
+            return Ready::Up;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // It may have written the file just before exiting normally.
+            return if ready_file.exists() {
+                Ready::Up
+            } else {
+                Ready::Exited(status)
+            };
+        }
+        if start.elapsed() >= timeout {
+            return Ready::StillStarting;
+        }
+        std::thread::sleep(READY_POLL);
+    }
+}
+
+/// Last `lines` lines written to the log after byte `from`.
+fn log_tail(log_path: &Path, from: u64, lines: usize) -> String {
+    let Ok(bytes) = std::fs::read(log_path) else {
+        return String::new();
+    };
+    let start = usize::try_from(from).unwrap_or(0).min(bytes.len());
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// Called by the daemon child once it is running: lets the parent `void
+/// sync --daemon` report success (CLI-08). No-op for a foreground sync.
+pub(super) fn signal_ready() {
+    if let Some(path) = std::env::var_os(READY_FILE_ENV) {
+        if let Err(e) = std::fs::write(&path, std::process::id().to_string()) {
+            tracing::warn!(error = %e, "cannot signal readiness to the parent process");
+        }
+    }
 }
 
 /// Command line of the detached `sync --daemon-inner` child. The config and
@@ -281,6 +373,47 @@ mod tests {
                 "--allow-broken",
             ]
         );
+    }
+
+    #[test]
+    fn log_tail_shows_only_new_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("void-sync.log");
+        std::fs::write(&log, "old run\n").unwrap();
+        let from = std::fs::metadata(&log).unwrap().len();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut f, b"a\nb\nError: No connections configured\n").unwrap();
+        assert_eq!(
+            log_tail(&log, from, 2),
+            "b\nError: No connections configured"
+        );
+        assert!(!log_tail(&log, from, 10).contains("old run"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_ready_reports_an_early_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .spawn()
+            .unwrap();
+        assert!(matches!(
+            wait_for_ready(&mut child, &ready, Duration::from_secs(10)),
+            Ready::Exited(_)
+        ));
+
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("echo 1 > '{}'; sleep 5", ready.display()))
+            .spawn()
+            .unwrap();
+        assert!(matches!(
+            wait_for_ready(&mut child, &ready, Duration::from_secs(10)),
+            Ready::Up
+        ));
+        let _ = child.kill();
     }
 
     #[test]

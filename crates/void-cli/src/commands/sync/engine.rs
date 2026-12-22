@@ -227,6 +227,7 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
         }
     });
 
+    super::daemon::signal_ready();
     let engine = SyncEngine::new(connectors, db, &store_path, hook_runner);
     engine.run_supervised_with_lock(cancel, lock).await
 }
