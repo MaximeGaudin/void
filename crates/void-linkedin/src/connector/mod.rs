@@ -16,6 +16,7 @@ use tracing::info;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::poll::PollHealth;
 
 use crate::api::UnipileClient;
 use crate::error::LinkedInError;
@@ -28,6 +29,7 @@ pub struct LinkedInConnector {
     account_id: String,
     poll_interval_secs: u64,
     backfill_days: u64,
+    health: PollHealth,
 }
 
 impl LinkedInConnector {
@@ -46,6 +48,7 @@ impl LinkedInConnector {
             account_id: account_id.to_string(),
             poll_interval_secs,
             backfill_days,
+            health: PollHealth::new(),
         }
     }
 
@@ -98,36 +101,37 @@ impl Connector for LinkedInConnector {
             &self.config_id,
             self.poll_interval_secs,
             self.backfill_days,
+            self.health.clone(),
             cancel,
         )
         .await
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
-        match self.client().get_account(&self.account_id).await {
+        let (ok, message) = match self.client().get_account(&self.account_id).await {
             Ok(account) => {
                 let account_type = account.r#type.as_deref().unwrap_or("unknown");
-                Ok(HealthStatus {
-                    connection_id: self.config_id.clone(),
-                    connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                    ok: true,
-                    message: format!(
+                (
+                    true,
+                    format!(
                         "Unipile account {} connected ({account_type})",
                         self.account_id
                     ),
-                    last_sync: None,
-                    message_count: None,
-                })
+                )
             }
-            Err(e) => Ok(HealthStatus {
-                connection_id: self.config_id.clone(),
-                connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                ok: false,
-                message: format!("Unipile health check failed: {e}"),
-                last_sync: None,
-                message_count: None,
-            }),
+            Err(e) => (false, format!("Unipile health check failed: {e}")),
+        };
+        let mut status = void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(CONNECTOR_ID),
+            &self.health,
+            &message,
+        );
+        if !ok {
+            status.ok = false;
+            status.message = message;
         }
+        Ok(status)
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {

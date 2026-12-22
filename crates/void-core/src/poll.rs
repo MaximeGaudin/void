@@ -242,6 +242,30 @@ where
     }
 }
 
+/// A `health_check` answer built from a loop's [`PollHealth`]: `ok` unless the
+/// last poll failed, `last_sync` = the last successful poll. `ok_message` is
+/// used while healthy.
+pub fn health_status(
+    connection_id: &str,
+    connector_type: crate::models::ConnectorType,
+    health: &PollHealth,
+    ok_message: &str,
+) -> crate::models::HealthStatus {
+    let status = health.status();
+    let (ok, message) = match (&status.last_error, status.consecutive_failures) {
+        (Some(err), n) if n > 0 => (false, format!("last poll failed ({n} in a row): {err}")),
+        _ => (true, ok_message.to_string()),
+    };
+    crate::models::HealthStatus {
+        connection_id: connection_id.to_string(),
+        connector_type,
+        ok,
+        message,
+        last_sync: status.last_success.map(|t| t.timestamp()),
+        message_count: None,
+    }
+}
+
 /// Sleep `delay`, or less if the wall clock says it has elapsed (the machine
 /// slept). Returns `false` when cancelled.
 async fn sleep_until_due(delay: Duration, cancel: &CancellationToken) -> bool {
@@ -272,6 +296,26 @@ mod tests {
 
     fn spec(secs: u64) -> PollSpec {
         PollSpec::new("test", Duration::from_secs(secs))
+    }
+
+    #[test]
+    fn health_status_reports_the_last_failure_and_success() {
+        let health = PollHealth::new();
+        let ty = crate::models::ConnectorType::from_static("x");
+        let fresh = health_status("c", ty, &health, "fine");
+        assert!(fresh.ok);
+        assert_eq!(fresh.message, "fine");
+        assert!(fresh.last_sync.is_none());
+
+        health.record_success(Utc::now());
+        health.record_failure(Utc::now(), "boom".into());
+        let failing = health_status("c", ty, &health, "fine");
+        assert!(!failing.ok);
+        assert!(failing.message.contains("boom"), "{}", failing.message);
+        assert!(failing.last_sync.is_some());
+
+        health.record_success(Utc::now());
+        assert!(health_status("c", ty, &health, "fine").ok);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::poll::PollHealth;
 
 use crate::api::CirclebackClient;
 use crate::CONNECTOR_ID;
@@ -21,6 +22,7 @@ pub struct CirclebackConnector {
     backfill_days: u32,
     include_transcript: bool,
     poll_interval_secs: u64,
+    health: PollHealth,
 }
 
 impl CirclebackConnector {
@@ -37,6 +39,7 @@ impl CirclebackConnector {
             backfill_days,
             include_transcript,
             poll_interval_secs,
+            health: PollHealth::new(),
         }
     }
 
@@ -60,13 +63,17 @@ impl Connector for CirclebackConnector {
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
+        let import = sync::Import {
+            connection_id: &self.config_id,
+            backfill_days: self.backfill_days,
+            include_transcript: self.include_transcript,
+        };
         sync::run_sync(
             &db,
-            &self.config_id,
-            self.client(),
-            self.backfill_days,
-            self.include_transcript,
+            &self.client(),
+            &import,
             self.poll_interval_secs,
+            self.health.clone(),
             cancel,
         )
         .await
@@ -81,16 +88,19 @@ impl Connector for CirclebackConnector {
                     page.meetings.len()
                 ),
             ),
-            Err(e) => (false, format!("Circleback API unreachable: {e}")),
+            Err(e) => (false, format!("Circleback API unreachable: {e:#}")),
         };
-        Ok(HealthStatus {
-            connection_id: self.config_id.clone(),
-            connector_type: ConnectorType::from_static(CONNECTOR_ID),
-            ok,
-            message,
-            last_sync: None,
-            message_count: None,
-        })
+        let mut status = void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(CONNECTOR_ID),
+            &self.health,
+            &message,
+        );
+        if !ok {
+            status.ok = false;
+            status.message = message;
+        }
+        Ok(status)
     }
 
     async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {

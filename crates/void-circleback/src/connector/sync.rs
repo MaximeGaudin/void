@@ -1,17 +1,16 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
-use crate::api::{CirclebackClient, Meeting, TranscriptTurn};
+use crate::api::{CirclebackClient, Meeting, RejectedKey, TranscriptTurn};
 use crate::CONNECTOR_ID;
 
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 /// Meetings created before this many days ago are not re-checked on regular
 /// polls: Circleback publishes notes within minutes, and action-item edits on
 /// old meetings are not worth a full history walk every poll.
@@ -19,74 +18,40 @@ const RECHECK_WINDOW_DAYS: i64 = 14;
 
 const STATE_LAST_POLL: &str = "last_poll_at";
 
+/// What one Circleback connection imports.
+pub(super) struct Import<'a> {
+    pub connection_id: &'a str,
+    pub backfill_days: u32,
+    pub include_transcript: bool,
+}
+
+/// Poll Circleback every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`). A rejected API key ends the loop with an error.
 pub(super) async fn run_sync(
     db: &Arc<Database>,
-    connection_id: &str,
-    client: CirclebackClient,
-    backfill_days: u32,
-    include_transcript: bool,
+    client: &CirclebackClient,
+    import: &Import<'_>,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
+    let connection_id = import.connection_id;
     info!(
         connection_id,
-        backfill_days, "running initial Circleback sync"
+        backfill_days = import.backfill_days,
+        "starting Circleback sync"
     );
-    if let Err(e) = sync_once(
-        &client,
-        db,
-        connection_id,
-        backfill_days,
-        include_transcript,
-        &cancel,
-        true,
-    )
+    let spec = PollSpec::new(
+        format!("circleback:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    );
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        sync_once(client, db, import, &ctx.cancel, ctx.catching_up)
+            .await
+            .map_err(|e| if e.is::<RejectedKey>() { fatal(e) } else { e })?;
+        Ok(PollOutcome::Continue)
+    })
     .await
-    {
-        error!(connection_id, error = %e, "initial Circleback sync failed");
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs.max(60)));
-    // First tick fires immediately; skip it since we just did the initial sync.
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "Circleback sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                let catching_up = elapsed > IDLE_THRESHOLD + Duration::from_secs(poll_interval_secs);
-                if catching_up {
-                    warn!(connection_id, idle_secs = elapsed.as_secs(), "Circleback sync was idle, catching up");
-                    void_core::status!(
-                        "[circleback:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling Circleback");
-                }
-                if let Err(e) = sync_once(
-                    &client,
-                    db,
-                    connection_id,
-                    backfill_days,
-                    include_transcript,
-                    &cancel,
-                    catching_up,
-                )
-                .await
-                {
-                    error!(connection_id, error = %e, "Circleback poll error");
-                }
-                last_poll = SystemTime::now();
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -101,12 +66,15 @@ pub(super) struct SyncStats {
 pub(super) async fn sync_once(
     client: &CirclebackClient,
     db: &Arc<Database>,
-    connection_id: &str,
-    backfill_days: u32,
-    include_transcript: bool,
+    import: &Import<'_>,
     cancel: &CancellationToken,
     show_progress: bool,
 ) -> anyhow::Result<SyncStats> {
+    let Import {
+        connection_id,
+        backfill_days,
+        include_transcript,
+    } = *import;
     let now = chrono::Utc::now().timestamp();
     let backfill_cutoff = (backfill_days > 0).then(|| now - i64::from(backfill_days) * 86_400);
     let last_poll: Option<i64> = db

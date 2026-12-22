@@ -1,67 +1,47 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::info;
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 
-use crate::api::{repo_full_name_from_url, GhNotification, GitHubClient};
+use crate::api::{repo_full_name_from_url, GhNotification, GitHubClient, InvalidToken};
 
 const NOTIFICATIONS_CURSOR_KEY: &str = "github_notifications_since";
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 
+/// Poll GitHub every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`). A rejected token ends the loop with an error so the
+/// supervisor reports it, instead of failing every two minutes forever.
 pub(super) async fn run_sync(
     db: &Arc<Database>,
     connection_id: &str,
-    token: &str,
+    client: &GitHubClient,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let client = GitHubClient::new(token);
-
-    info!(connection_id, "running initial GitHub sync");
-    if let Err(e) = poll_github(&client, db, connection_id, &cancel).await {
-        error!(connection_id, error = %e, "initial GitHub sync failed");
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs));
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "GitHub sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "GitHub sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[github:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling GitHub");
-                }
-                if let Err(e) = poll_github(&client, db, connection_id, &cancel).await {
-                    error!(connection_id, error = %e, "GitHub poll error");
-                }
-                last_poll = SystemTime::now();
-            }
-        }
-    }
-    Ok(())
+    let spec = PollSpec::new(
+        format!("github:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    );
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        info!(
+            connection_id,
+            catching_up = ctx.catching_up,
+            "polling GitHub"
+        );
+        poll_github(client, db, connection_id, &ctx.cancel)
+            .await
+            .map_err(|e| if e.is::<InvalidToken>() { fatal(e) } else { e })?;
+        Ok(PollOutcome::Continue)
+    })
+    .await
 }
 
-async fn poll_github(
+pub(super) async fn poll_github(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
@@ -299,6 +279,43 @@ fn update_latest_cursor(latest: &mut Option<String>, candidate: &str) {
 fn log_new_message(connection_id: &str, repo: &str, kind: &str, sender: &str, preview: &str) {
     let preview = preview.chars().take(80).collect::<String>();
     eprintln!("[github:{connection_id}] (new) {repo} — {kind} — {sender}: {preview}");
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A revoked token ends `run_sync` with an error (the supervisor reports
+    /// it) instead of failing every interval forever.
+    #[tokio::test]
+    async fn a_rejected_token_ends_the_loop_with_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let client = GitHubClient::with_base_url(server.uri(), "revoked");
+        let health = PollHealth::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_sync(
+                &db,
+                "gh",
+                &client,
+                120,
+                health.clone(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("loop ends")
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid or expired"), "{err}");
+        assert_eq!(health.status().consecutive_failures, 1);
+    }
 }
 
 #[cfg(test)]

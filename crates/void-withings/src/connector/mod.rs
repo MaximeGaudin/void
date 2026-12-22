@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::poll::PollHealth;
 
 use crate::api::WithingsClient;
 use crate::auth::token_cache_path;
@@ -21,6 +22,7 @@ pub struct WithingsConnector {
     streams: Vec<Stream>,
     backfill_days: u32,
     poll_interval_secs: u64,
+    health: PollHealth,
 }
 
 impl WithingsConnector {
@@ -41,6 +43,7 @@ impl WithingsConnector {
             streams,
             backfill_days,
             poll_interval_secs,
+            health: PollHealth::new(),
         }
     }
 
@@ -76,10 +79,11 @@ impl Connector for WithingsConnector {
         sync::run_sync(
             &db,
             &self.config_id,
-            self.client(),
-            self.streams.clone(),
+            &self.client(),
+            &self.streams,
             self.backfill_days,
             self.poll_interval_secs,
+            self.health.clone(),
             cancel,
         )
         .await
@@ -90,23 +94,25 @@ impl Connector for WithingsConnector {
             Ok(()) => None,
             Err(e) => Some(e.to_string()),
         };
-        Ok(HealthStatus {
-            connection_id: self.config_id.clone(),
-            connector_type: ConnectorType::from_static(CONNECTOR_ID),
-            ok: message.is_none(),
-            message: message.unwrap_or_else(|| {
-                format!(
-                    "Withings credentials valid ({})",
-                    self.streams
-                        .iter()
-                        .map(|s| s.id())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }),
-            last_sync: None,
-            message_count: None,
-        })
+        let ok_message = format!(
+            "Withings credentials valid ({})",
+            self.streams
+                .iter()
+                .map(|s| s.id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut status = void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(CONNECTOR_ID),
+            &self.health,
+            &ok_message,
+        );
+        if let Some(message) = message {
+            status.ok = false;
+            status.message = message;
+        }
+        Ok(status)
     }
 
     async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {

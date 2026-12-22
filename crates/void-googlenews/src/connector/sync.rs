@@ -1,95 +1,50 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
 use crate::api::{sanitize_id, strip_html, GoogleNewsClient, RssItem};
 
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack/HN).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+/// What one Google News connection searches for.
+pub(super) struct Searches<'a> {
+    pub connection_id: &'a str,
+    pub keywords: &'a [String],
+    pub when: &'a str,
+    pub language: &'a str,
+    pub country: &'a str,
+}
 
-#[allow(clippy::too_many_arguments)]
+/// Poll Google News every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`).
 pub(super) async fn run_sync(
     db: &Arc<Database>,
-    connection_id: &str,
-    keywords: &[String],
-    when: &str,
-    language: &str,
-    country: &str,
+    client: &GoogleNewsClient,
+    searches: &Searches<'_>,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let client = GoogleNewsClient::new();
-
+    let connection_id = searches.connection_id;
     ensure_feed_conversation(db, connection_id)?;
-
-    info!(connection_id, "running initial Google News sync");
-    if let Err(e) = poll_keywords(
-        &client,
-        db,
-        connection_id,
-        keywords,
-        when,
-        language,
-        country,
-        &cancel,
-        true,
-    )
-    .await
-    {
-        error!(connection_id, error = %e, "initial Google News sync failed");
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs));
-    // First tick fires immediately; skip it since we just did the initial sync.
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "Google News sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "Google News sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[googlenews:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling Google News");
-                }
-                if let Err(e) = poll_keywords(
-                    &client,
-                    db,
-                    connection_id,
-                    keywords,
-                    when,
-                    language,
-                    country,
-                    &cancel,
-                    elapsed > IDLE_THRESHOLD,
-                )
-                .await
-                {
-                    error!(connection_id, error = %e, "Google News poll error");
-                }
-                last_poll = SystemTime::now();
-            }
+    let spec = PollSpec::new(
+        format!("googlenews:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    );
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        if ctx.catching_up {
+            info!(connection_id, "Google News sync catching up");
+        } else {
+            info!(connection_id, "polling Google News");
         }
-    }
-    Ok(())
+        poll_keywords(client, db, searches, &ctx.cancel, ctx.catching_up).await?;
+        Ok(PollOutcome::Continue)
+    })
+    .await
 }
 
 fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::Result<()> {
@@ -110,18 +65,20 @@ fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn poll_keywords(
+pub(super) async fn poll_keywords(
     client: &GoogleNewsClient,
     db: &Arc<Database>,
-    connection_id: &str,
-    keywords: &[String],
-    when: &str,
-    language: &str,
-    country: &str,
+    searches: &Searches<'_>,
     cancel: &CancellationToken,
     show_progress: bool,
 ) -> anyhow::Result<()> {
+    let Searches {
+        connection_id,
+        keywords,
+        when,
+        language,
+        country,
+    } = *searches;
     // No keywords configured: nothing to search for.
     let searches: Vec<&str> = if keywords.is_empty() {
         Vec::new()
@@ -136,15 +93,21 @@ async fn poll_keywords(
             .with_secondary("ingested")
     });
 
+    let mut searched = 0usize;
+    let mut failed = 0usize;
+    let mut last_error: Option<anyhow::Error> = None;
     for keyword in searches {
         if cancel.is_cancelled() {
             break;
         }
 
+        searched += 1;
         let items = match client.search(keyword, when, language, country).await {
             Ok(items) => items,
             Err(e) => {
                 warn!(keyword, error = %e, "Google News search failed");
+                failed += 1;
+                last_error = Some(e);
                 continue;
             }
         };
@@ -186,6 +149,14 @@ async fn poll_keywords(
 
     if let Some(p) = progress {
         p.finish();
+    }
+
+    // One failing keyword is skipped; all of them failing is a failed poll
+    // (network down, blocked), reported to the loop and `health_check`.
+    if let Some(e) = last_error {
+        if failed == searched {
+            return Err(e.context("every Google News search failed"));
+        }
     }
 
     if !cancel.is_cancelled() {

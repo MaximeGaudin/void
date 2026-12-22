@@ -1,90 +1,51 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
 use crate::api::{HnClient, HnItem};
 
 const HN_BASE: &str = "https://news.ycombinator.com/item?id=";
 
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+/// What one Hacker News connection polls for.
+pub(super) struct Feed<'a> {
+    pub connection_id: &'a str,
+    pub keywords: &'a [String],
+    pub min_score: u32,
+}
 
+/// Poll Hacker News every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`): interval clamped, in-flight poll cancellable, errors
+/// backed off and recorded in `health`.
 pub(super) async fn run_sync(
     db: &Arc<Database>,
-    connection_id: &str,
-    keywords: &[String],
-    min_score: u32,
+    client: &HnClient,
+    feed: &Feed<'_>,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let client = HnClient::new();
-
+    let connection_id = feed.connection_id;
     ensure_feed_conversation(db, connection_id)?;
-
-    info!(connection_id, "running initial HN sync");
-    if let Err(e) = poll_stories(
-        &client,
-        db,
-        connection_id,
-        keywords,
-        min_score,
-        &cancel,
-        true,
-    )
-    .await
-    {
-        error!(connection_id, error = %e, "initial HN sync failed");
-    }
-
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval_secs));
-    // First tick fires immediately; skip it since we just did initial sync.
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "HN sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "HN sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[hackernews:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling Hacker News");
-                }
-                if let Err(e) = poll_stories(
-                    &client,
-                    db,
-                    connection_id,
-                    keywords,
-                    min_score,
-                    &cancel,
-                    elapsed > IDLE_THRESHOLD,
-                )
-                .await
-                {
-                    error!(connection_id, error = %e, "HN poll error");
-                }
-                last_poll = SystemTime::now();
-            }
+    let spec = PollSpec::new(
+        format!("hackernews:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    );
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        if ctx.catching_up {
+            info!(connection_id, "Hacker News sync catching up");
+        } else {
+            info!(connection_id, "polling Hacker News");
         }
-    }
-    Ok(())
+        poll_stories(client, db, feed, &ctx.cancel, ctx.catching_up).await?;
+        Ok(PollOutcome::Continue)
+    })
+    .await
 }
 
 fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::Result<()> {
@@ -105,16 +66,20 @@ fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::
     Ok(())
 }
 
-async fn poll_stories(
+pub(super) async fn poll_stories(
     client: &HnClient,
     db: &Arc<Database>,
-    connection_id: &str,
-    keywords: &[String],
-    min_score: u32,
+    feed: &Feed<'_>,
     cancel: &CancellationToken,
     show_progress: bool,
 ) -> anyhow::Result<()> {
-    let story_ids = client.top_stories().await.unwrap_or_default();
+    let Feed {
+        connection_id,
+        keywords,
+        min_score,
+    } = *feed;
+    // A failure here used to become an empty list and a "successful" poll.
+    let story_ids = client.top_stories().await?;
     let total = story_ids.len() as u64;
 
     let conv_id = format!("{connection_id}-feed");
@@ -246,6 +211,70 @@ fn build_message(item: &HnItem, connection_id: &str, conv_id: &str) -> Message {
         metadata: Some(metadata),
         context_id: None,
         context: None,
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn hn_server(stories: &[(u64, &str)]) -> MockServer {
+        let server = MockServer::start().await;
+        let ids: Vec<u64> = stories.iter().map(|(id, _)| *id).collect();
+        Mock::given(method("GET"))
+            .and(path("/topstories.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ids))
+            .mount(&server)
+            .await;
+        for (id, title) in stories {
+            Mock::given(method("GET"))
+                .and(path(format!("/item/{id}.json")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id, "title": title, "type": "story", "score": 10,
+                    "by": "pg", "time": chrono::Utc::now().timestamp()
+                })))
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    /// The loop polls into the database, a zero interval does not panic
+    /// (it is clamped), and cancelling ends `run_sync` promptly.
+    #[tokio::test]
+    async fn run_sync_stores_stories_and_stops_on_cancel() {
+        let server = hn_server(&[(1, "Rust 2.0")]).await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let client = HnClient::with_base_url(server.uri());
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let health = PollHealth::new();
+        let cancel = CancellationToken::new();
+        let stop = async {
+            for _ in 0..200 {
+                if db.message_exists("hn", "hackernews_hn_1").unwrap() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                run_sync(&db, &client, &feed, 0, health.clone(), cancel.clone()),
+                stop
+            )
+        })
+        .await
+        .expect("run_sync ends after cancel");
+        result.unwrap();
+        assert!(db.message_exists("hn", "hackernews_hn_1").unwrap());
+        assert!(health.status().last_success.is_some());
     }
 }
 

@@ -1,20 +1,19 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
 use crate::api::{
     afib_label, meas_label, workout_label, Activity, Device, HeartMeasure, MeasureGroup,
     SleepSummary, WithingsClient, Workout,
 };
+use crate::error::WithingsError;
 use crate::{Stream, CONNECTOR_ID};
-
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 
 /// After the first sync, activity and sleep are re-read over this window: a day
 /// keeps changing until it ends, and a night lands hours after it started.
@@ -23,79 +22,42 @@ const RECHECK_WINDOW_DAYS: i64 = 7;
 const STATE_LAST_POLL: &str = "withings_last_poll";
 const STATE_MEAS_LASTUPDATE: &str = "withings_meas_lastupdate";
 
+/// Poll Withings every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`). A dead grant (re-authorization needed) ends the loop
+/// with an error so the supervisor reports it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_sync(
     db: &Arc<Database>,
     connection_id: &str,
-    client: WithingsClient,
-    streams: Vec<Stream>,
+    client: &WithingsClient,
+    streams: &[Stream],
     backfill_days: u32,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    for stream in &streams {
+    for stream in streams {
         ensure_conversation(db, connection_id, *stream)?;
     }
-
-    info!(
-        connection_id,
-        backfill_days, "running initial Withings sync"
+    info!(connection_id, backfill_days, "starting Withings sync");
+    let spec = PollSpec::new(
+        format!("withings:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
     );
-    if let Err(e) = sync_once(
-        &client,
-        db,
-        connection_id,
-        &streams,
-        backfill_days,
-        &cancel,
-        true,
-    )
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        sync_once(
+            client,
+            db,
+            connection_id,
+            streams,
+            backfill_days,
+            &ctx.cancel,
+            ctx.catching_up,
+        )
+        .await?;
+        Ok(PollOutcome::Continue)
+    })
     .await
-    {
-        error!(connection_id, error = %e, "initial Withings sync failed");
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs.max(60)));
-    // First tick fires immediately; skip it since we just did the initial sync.
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "Withings sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                let catching_up = elapsed > IDLE_THRESHOLD + Duration::from_secs(poll_interval_secs);
-                if catching_up {
-                    warn!(connection_id, idle_secs = elapsed.as_secs(), "Withings sync was idle, catching up");
-                    void_core::status!(
-                        "[withings:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling Withings");
-                }
-                if let Err(e) = sync_once(
-                    &client,
-                    db,
-                    connection_id,
-                    &streams,
-                    backfill_days,
-                    &cancel,
-                    catching_up,
-                )
-                .await
-                {
-                    error!(connection_id, error = %e, "Withings poll error");
-                }
-                last_poll = SystemTime::now();
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -120,6 +82,8 @@ pub(super) async fn sync_once(
     let mut progress = show_progress
         .then(|| BackfillProgress::new(&format!("withings:{connection_id}"), "records"));
     let mut stats = SyncStats::default();
+    let mut failed = 0usize;
+    let mut last_error: Option<anyhow::Error> = None;
 
     for stream in streams {
         if cancel.is_cancelled() {
@@ -192,6 +156,15 @@ pub(super) async fn sync_once(
             }
             Err(e) => {
                 warn!(connection_id, stream = stream.id(), error = %e, "Withings stream sync failed");
+                // Re-authorization needed: no later poll can succeed.
+                if matches!(
+                    e.downcast_ref::<WithingsError>(),
+                    Some(WithingsError::Auth(_))
+                ) {
+                    return Err(fatal(e));
+                }
+                failed += 1;
+                last_error = Some(e);
             }
         }
     }
@@ -202,6 +175,14 @@ pub(super) async fn sync_once(
 
     if !cancel.is_cancelled() {
         db.set_sync_state(connection_id, STATE_LAST_POLL, &now.to_string())?;
+    }
+
+    // Every stream failing is a failed poll (reported to the loop and
+    // `health_check`); one failing stream is only logged.
+    if let Some(e) = last_error {
+        if failed == streams.len() {
+            return Err(e.context("every Withings stream failed"));
+        }
     }
 
     Ok(stats)

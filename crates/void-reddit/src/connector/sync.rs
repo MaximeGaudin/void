@@ -1,10 +1,11 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
 use crate::api::{sanitize_subreddit, RedditClient, RedditComment, RedditPost};
@@ -13,95 +14,44 @@ const REDDIT_BASE: &str = "https://www.reddit.com";
 const POSTS_PER_SUBREDDIT: u32 = 100;
 const COMMENT_FETCH_DELAY: Duration = Duration::from_millis(1100);
 
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack/HN).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+/// What one Reddit connection follows.
+pub(super) struct Subscriptions<'a> {
+    pub connection_id: &'a str,
+    pub subreddits: &'a [String],
+    pub keywords: &'a [String],
+    pub min_score: u32,
+    /// Comments are synced only with a user token (commenting enabled).
+    pub comment_sync_enabled: bool,
+}
 
-#[allow(clippy::too_many_arguments)]
+/// Poll Reddit every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`).
 pub(super) async fn run_sync(
     db: &Arc<Database>,
-    connection_id: &str,
-    client_id: &str,
-    client_secret: &str,
-    refresh_token: Option<&str>,
-    subreddits: &[String],
-    keywords: &[String],
-    min_score: u32,
+    client: &RedditClient,
+    subs: &Subscriptions<'_>,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let client = RedditClient::with_refresh_token(
-        client_id,
-        client_secret,
-        refresh_token.map(str::to_string),
-    );
-    let comment_sync_enabled = refresh_token.is_some();
-
-    for subreddit in subreddits {
+    let connection_id = subs.connection_id;
+    for subreddit in subs.subreddits {
         ensure_subreddit_conversation(db, connection_id, subreddit)?;
     }
-
-    info!(connection_id, "running initial Reddit sync");
-    if let Err(e) = poll_subreddits(
-        &client,
-        db,
-        connection_id,
-        subreddits,
-        keywords,
-        min_score,
-        comment_sync_enabled,
-        &cancel,
-        true,
-    )
-    .await
-    {
-        error!(connection_id, error = %e, "initial Reddit sync failed");
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs));
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "Reddit sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "Reddit sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[reddit:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling Reddit");
-                }
-                if let Err(e) = poll_subreddits(
-                    &client,
-                    db,
-                    connection_id,
-                    subreddits,
-                    keywords,
-                    min_score,
-                    comment_sync_enabled,
-                    &cancel,
-                    elapsed > IDLE_THRESHOLD,
-                )
-                .await
-                {
-                    error!(connection_id, error = %e, "Reddit poll error");
-                }
-                last_poll = SystemTime::now();
-            }
+    let spec = PollSpec::new(
+        format!("reddit:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    );
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        if ctx.catching_up {
+            info!(connection_id, "Reddit sync catching up");
+        } else {
+            info!(connection_id, "polling Reddit");
         }
-    }
-    Ok(())
+        poll_subreddits(client, db, subs, &ctx.cancel, ctx.catching_up).await?;
+        Ok(PollOutcome::Continue)
+    })
+    .await
 }
 
 fn ensure_subreddit_conversation(
@@ -127,18 +77,20 @@ fn ensure_subreddit_conversation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn poll_subreddits(
+pub(super) async fn poll_subreddits(
     client: &RedditClient,
     db: &Arc<Database>,
-    connection_id: &str,
-    subreddits: &[String],
-    keywords: &[String],
-    min_score: u32,
-    comment_sync_enabled: bool,
+    subs: &Subscriptions<'_>,
     cancel: &CancellationToken,
     show_progress: bool,
 ) -> anyhow::Result<()> {
+    let Subscriptions {
+        connection_id,
+        subreddits,
+        keywords,
+        min_score,
+        comment_sync_enabled,
+    } = *subs;
     if subreddits.is_empty() {
         warn!(connection_id, "no subreddits configured, skipping poll");
         return Ok(());
@@ -149,6 +101,8 @@ async fn poll_subreddits(
             .with_secondary("ingested")
     });
 
+    let (mut fetched, mut failed) = (0usize, 0usize);
+    let mut last_error: Option<anyhow::Error> = None;
     for subreddit in subreddits {
         if cancel.is_cancelled() {
             break;
@@ -157,10 +111,13 @@ async fn poll_subreddits(
         let sub = sanitize_subreddit(subreddit);
         let conv_id = format!("{connection_id}-{sub}");
 
+        fetched += 1;
         let posts = match client.subreddit_hot(&sub, POSTS_PER_SUBREDDIT).await {
             Ok(posts) => posts,
             Err(e) => {
                 warn!(subreddit = %sub, error = %e, "failed to fetch subreddit posts");
+                last_error = Some(e);
+                failed += 1;
                 continue;
             }
         };
@@ -210,6 +167,13 @@ async fn poll_subreddits(
 
     if let Some(p) = progress {
         p.finish();
+    }
+
+    // One failing subreddit is skipped; all of them failing is a failed poll.
+    if let Some(e) = last_error {
+        if failed == fetched {
+            return Err(e.context("every subreddit fetch failed"));
+        }
     }
 
     if !cancel.is_cancelled() {

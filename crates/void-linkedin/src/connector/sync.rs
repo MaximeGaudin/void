@@ -1,13 +1,15 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
 use crate::api::{UnipileChat, UnipileClient, UnipileMessage};
+use crate::error::LinkedInError;
 
 use super::extract;
 use super::posts_sync;
@@ -15,10 +17,6 @@ use super::profiles::{build_message_metadata, ProfileCache};
 
 const CHAT_PAGE_LIMIT: u32 = 100;
 const MESSAGE_PAGE_LIMIT: u32 = 100;
-
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack:
-/// `SystemTime` survives macOS sleep where the monotonic clock pauses).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 
 struct SyncCtx<'a> {
     client: &'a UnipileClient,
@@ -34,6 +32,12 @@ pub(super) fn backfill_cutoff_iso(backfill_days: u64) -> String {
     cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Poll Unipile every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`).
+///
+/// Until the first backfill succeeded, every poll retries it. After that, a
+/// poll after a gap (start-up, sleep, failures) is a catch-up with progress,
+/// any other one an incremental sync. A rejected API key ends the loop.
 pub(super) async fn run_sync(
     client: &UnipileClient,
     account_id: &str,
@@ -41,111 +45,96 @@ pub(super) async fn run_sync(
     connection_id: &str,
     poll_interval_secs: u64,
     backfill_days: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let mut profile_cache = ProfileCache::default();
-    let needs_backfill = db.get_sync_state(connection_id, "backfill_done")?.is_none();
+    let profile_cache = tokio::sync::Mutex::new(ProfileCache::default());
+    let profile_cache = &profile_cache;
+    let spec = PollSpec::new(
+        format!("linkedin:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    );
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        let mut profile_cache = profile_cache.lock().await;
+        poll_once(
+            client,
+            account_id,
+            db,
+            connection_id,
+            backfill_days,
+            &mut profile_cache,
+            &ctx,
+        )
+        .await
+        .map_err(|e| match e.downcast_ref::<LinkedInError>() {
+            Some(LinkedInError::Auth(_)) => fatal(e),
+            _ => e,
+        })?;
+        Ok(PollOutcome::Continue)
+    })
+    .await
+}
 
-    if needs_backfill {
+async fn poll_once(
+    client: &UnipileClient,
+    account_id: &str,
+    db: &Arc<Database>,
+    connection_id: &str,
+    backfill_days: u64,
+    profile_cache: &mut ProfileCache,
+    ctx: &PollContext,
+) -> anyhow::Result<()> {
+    let cancel = &ctx.cancel;
+    if db.get_sync_state(connection_id, "backfill_done")?.is_none() {
         info!(
             connection_id,
             backfill_days,
             after = %backfill_cutoff_iso(backfill_days),
             "starting LinkedIn backfill via Unipile"
         );
-        if let Err(e) = backfill_all(
+        backfill_all(
             client,
             account_id,
             db,
             connection_id,
             backfill_days,
-            &mut profile_cache,
-            &cancel,
+            profile_cache,
+            cancel,
         )
-        .await
-        {
-            warn!(connection_id, error = %e, "LinkedIn backfill failed");
-        } else {
+        .await?;
+        if !cancel.is_cancelled() {
             db.set_sync_state(connection_id, "backfill_done", "1")?;
             info!(connection_id, "LinkedIn backfill complete");
+            void_core::status!("[linkedin:{connection_id}] listening for new messages");
         }
-    } else {
-        info!(
-            connection_id,
-            "LinkedIn backfill already complete, catching up missed messages"
-        );
-        if let Err(e) = catch_up_all(
+        return Ok(());
+    }
+
+    if ctx.catching_up {
+        catch_up_all(
             client,
             account_id,
             db,
             connection_id,
             backfill_days,
-            &mut profile_cache,
-            &cancel,
+            profile_cache,
+            cancel,
         )
         .await
-        {
-            warn!(connection_id, error = %e, "LinkedIn catch-up on start failed");
-        }
+    } else {
+        let after = effective_after_iso(db, connection_id, backfill_days);
+        sync_incremental(
+            client,
+            account_id,
+            db,
+            connection_id,
+            after.as_deref(),
+            backfill_days,
+            profile_cache,
+            cancel,
+        )
+        .await
     }
-
-    void_core::status!("[linkedin:{connection_id}] listening for new messages");
-
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval_secs));
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "LinkedIn sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                let after = effective_after_iso(db, connection_id, backfill_days);
-                let result = if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "LinkedIn sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[linkedin:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                    catch_up_all(
-                        client,
-                        account_id,
-                        db,
-                        connection_id,
-                        backfill_days,
-                        &mut profile_cache,
-                        &cancel,
-                    )
-                    .await
-                } else {
-                    sync_incremental(
-                        client,
-                        account_id,
-                        db,
-                        connection_id,
-                        after.as_deref(),
-                        backfill_days,
-                        &mut profile_cache,
-                        &cancel,
-                    )
-                    .await
-                };
-                if let Err(e) = result {
-                    warn!(connection_id, error = %e, "LinkedIn sync poll failed");
-                }
-                last_poll = SystemTime::now();
-            }
-        }
-    }
-
-    Ok(())
 }
 
 fn latest_after_iso(db: &Database, connection_id: &str) -> Option<String> {
@@ -293,8 +282,7 @@ async fn sync_chats_with_progress(params: ChatSyncParams<'_>) -> anyhow::Result<
                 Some(after),
                 CHAT_PAGE_LIMIT,
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
 
         for chat in &page.items {
             if cancel.is_cancelled() {
@@ -357,8 +345,7 @@ async fn sync_incremental(
 
         let page = client
             .list_chats(account_id, chat_cursor.as_deref(), after, CHAT_PAGE_LIMIT)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
 
         for chat in &page.items {
             if cancel.is_cancelled() {
@@ -452,8 +439,7 @@ async fn sync_chat_messages(
         let page = ctx
             .client
             .list_chat_messages(&chat.id, msg_cursor.as_deref(), after, MESSAGE_PAGE_LIMIT)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
 
         for msg in page.items {
             if !msg.is_syncable() {

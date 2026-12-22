@@ -7,7 +7,9 @@ use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::poll::PollHealth;
 
+use crate::api::GoogleNewsClient;
 use crate::CONNECTOR_ID;
 
 pub struct GoogleNewsConnector {
@@ -17,6 +19,7 @@ pub struct GoogleNewsConnector {
     language: String,
     country: String,
     poll_interval_secs: u64,
+    health: PollHealth,
 }
 
 impl GoogleNewsConnector {
@@ -39,6 +42,7 @@ impl GoogleNewsConnector {
             language: language.to_string(),
             country: country.to_string(),
             poll_interval_secs,
+            health: PollHealth::new(),
         }
     }
 }
@@ -58,28 +62,31 @@ impl Connector for GoogleNewsConnector {
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
+        let searches = sync::Searches {
+            connection_id: &self.config_id,
+            keywords: &self.keywords,
+            when: &self.when,
+            language: &self.language,
+            country: &self.country,
+        };
         sync::run_sync(
             &db,
-            &self.config_id,
-            &self.keywords,
-            &self.when,
-            &self.language,
-            &self.country,
+            &GoogleNewsClient::new(),
+            &searches,
             self.poll_interval_secs,
+            self.health.clone(),
             cancel,
         )
         .await
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
-        Ok(HealthStatus {
-            connection_id: self.config_id.clone(),
-            connector_type: ConnectorType::from_static(CONNECTOR_ID),
-            ok: true,
-            message: "Google News RSS is public, no auth required".to_string(),
-            last_sync: None,
-            message_count: None,
-        })
+        Ok(void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(CONNECTOR_ID),
+            &self.health,
+            "Google News RSS is public, no auth required",
+        ))
     }
 
     async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
