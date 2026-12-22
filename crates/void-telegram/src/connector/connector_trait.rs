@@ -67,6 +67,10 @@ impl Connector for TelegramConnector {
 
         info!(connection_id = %self.config_id, "starting telegram sync");
 
+        if let Err(e) = super::ids::migrate_message_identity(&db, &self.config_id) {
+            warn!(connection_id = %self.config_id, error = %e, "telegram message id migration failed");
+        }
+
         let result = sync::run_sync(&client, pool.updates, &db, &self.config_id, &cancel).await;
 
         client.disconnect();
@@ -171,9 +175,9 @@ impl Connector for TelegramConnector {
     ) -> anyhow::Result<String> {
         let (conv_ext_id, msg_ext_id) = void_core::models::parse_reply_id(message_id)?;
 
-        let raw_msg_id: i32 = send::strip_telegram_prefix(&msg_ext_id, &self.config_id)
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid message ID: {msg_ext_id}"))?;
+        let raw_msg_id: i32 = super::ids::parse_message_external_id(&msg_ext_id, &self.config_id)
+            .map(|r| r.msg_id())
+            .ok_or_else(|| anyhow::anyhow!("invalid message ID: {msg_ext_id}"))?;
 
         let raw_chat_id: i64 = send::strip_telegram_prefix(&conv_ext_id, &self.config_id)
             .parse()
@@ -248,9 +252,9 @@ impl Connector for TelegramConnector {
         to: &str,
         _options: void_core::connector::ForwardOptions<'_>,
     ) -> anyhow::Result<String> {
-        let raw_msg_id: i32 = send::strip_telegram_prefix(external_id, &self.config_id)
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid message ID: {external_id}"))?;
+        let raw_msg_id: i32 = super::ids::parse_message_external_id(external_id, &self.config_id)
+            .map(|r| r.msg_id())
+            .ok_or_else(|| anyhow::anyhow!("invalid message ID: {external_id}"))?;
 
         let raw_chat_id: i64 =
             send::strip_telegram_prefix(conversation_external_id, &self.config_id)

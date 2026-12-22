@@ -78,13 +78,13 @@ mod tests {
 
     #[test]
     fn strip_telegram_prefix_roundtrip_with_sync_format() {
-        // Mirrors the external_id format built in sync.rs:
-        // format!("telegram_{connection_id}_{msg_id}")
+        // Message ids carry their chat: telegram_<conn>_<chat>_<msg>.
         let connection_id = "abc";
         let msg_id: i32 = 12345;
-        let external_id = format!("telegram_{connection_id}_{msg_id}");
-        let stripped = strip_telegram_prefix(&external_id, connection_id);
-        assert_eq!(stripped.parse::<i32>().unwrap(), msg_id);
+        let external_id = super::super::ids::message_external_id(connection_id, "-100777", msg_id);
+        let parsed =
+            super::super::ids::parse_message_external_id(&external_id, connection_id).unwrap();
+        assert_eq!(parsed.msg_id(), msg_id);
 
         let chat_id: i64 = -1001234567890;
         let conv_external_id = format!("telegram_{connection_id}_{chat_id}");
