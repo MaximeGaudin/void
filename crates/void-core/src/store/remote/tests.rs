@@ -66,6 +66,41 @@ fn remote_path_keeps_tilde_unquoted() {
     );
 }
 
+/// Every argument void sends to the remote shell goes through `shell_quote`;
+/// the shell must get back exactly the original bytes.
+#[cfg(unix)]
+#[test]
+fn shell_quote_round_trips_hostile_strings_through_sh() {
+    use super::shell_quote;
+
+    for s in [
+        "plain",
+        "",
+        "with space",
+        "it's",
+        "''",
+        "$(touch /tmp/void-pwned)",
+        "`id`",
+        "a;b && c | d",
+        "line1\nline2",
+        "~/not-expanded",
+        "~",
+        "-n",
+        "back\\slash",
+        "\"double\"",
+        "*?[glob]",
+        "Société Générale 🎉",
+    ] {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf %s {}", shell_quote(s)))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{s:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), s, "{s:?}");
+    }
+}
+
 // Fake ssh integration tests. Every remote operation shells out to the
 // PATH-resolved `ssh`, so we drop fake scripts into a tempdir, prepend it to
 // PATH, and observe argv, side effects and error surfacing. PATH is
