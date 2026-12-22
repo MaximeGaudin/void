@@ -42,8 +42,8 @@ pub enum HookCommand {
         /// (0 = no limit)
         #[arg(long, default_value_t = void_core::hooks::DEFAULT_TIMEOUT_SECS)]
         timeout_secs: u64,
-        /// Agent to run: claude, cursor-agent, codex, gemini, opencode, or an
-        /// absolute path to an executable
+        /// Agent to run: claude, or an absolute path to an executable that
+        /// accepts the same command line (see docs/hooks.md)
         #[arg(long, default_value = "claude")]
         agent: String,
         /// Active window: days of the week (comma-separated, e.g. "mon,tue,wed,thu,fri")

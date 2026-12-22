@@ -916,6 +916,10 @@ fn validate_agent_rejects_relative_and_unknown() {
         "sh -c 'id'",
         "claude --dangerously-skip-permissions",
         "",
+        "cursor-agent",
+        "codex",
+        "gemini",
+        "opencode",
     ] {
         let err = validate_agent(agent).unwrap_err();
         assert!(err.contains("unsupported hook agent"), "{agent}: {err}");

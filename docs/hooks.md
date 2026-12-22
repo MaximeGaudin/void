@@ -134,8 +134,10 @@ Windows may wrap midnight (e.g. `22:00` → `06:00`). Without `--active-utc-offs
 
 The default agent is `claude`. `--agent` (and `agent` in the hook file) accepts:
 
-- a supported agent CLI by bare name, resolved through `PATH`: `claude`, `cursor-agent`, `codex`, `gemini`, `opencode`
+- `claude` by bare name, resolved through `PATH`
 - an absolute path to an executable file, e.g. `/opt/homebrew/bin/claude` or a wrapper script you wrote
+
+Other agent CLIs (`cursor-agent`, `codex`, `gemini`, `opencode`) do not accept the command line void uses and are refused by name. To use one, write a wrapper script that accepts `-p --verbose --output-format stream-json --max-turns <N>`, reads the prompt on stdin, runs the agent and prints a stream-json `result` record (`{"type":"result","result":"<summary>","is_error":false}`) on stdout, then point `agent` at its absolute path.
 
 Anything else — another bare name (`sh`, `python`), a relative path (`./agent`, `bin/claude`), or a command line with arguments (`sh -c ...`) — is rejected by `void hook create`. A hand-edited hook file with such an agent still loads (so `void hook list` / `show` / `disable` work), but void logs a warning and refuses to run it.
 

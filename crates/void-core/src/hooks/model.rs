@@ -268,7 +268,17 @@ pub(crate) fn default_agent() -> String {
 }
 
 /// Agent CLIs a hook may name by bare name (resolved through `PATH`).
-pub const SUPPORTED_AGENTS: &[&str] = &["claude", "cursor-agent", "codex", "gemini", "opencode"];
+///
+/// Only agents that accept void's command line (`-p --verbose
+/// --output-format stream-json --max-turns N`, prompt on stdin) and print
+/// Claude's stream-json are listed. Others (cursor-agent, codex, gemini,
+/// opencode) reject those flags; run them through an absolute-path wrapper
+/// script that implements the contract.
+pub const SUPPORTED_AGENTS: &[&str] = &["claude"];
+
+/// Agent CLIs that used to be accepted by name but do not implement the
+/// contract; named in the error to explain the wrapper-script route.
+const UNSUPPORTED_KNOWN_AGENTS: &[&str] = &["cursor-agent", "codex", "gemini", "opencode"];
 
 /// Check that a hook's `agent` is safe to spawn.
 ///
@@ -279,6 +289,13 @@ pub const SUPPORTED_AGENTS: &[&str] = &["claude", "cursor-agent", "codex", "gemi
 pub fn validate_agent(agent: &str) -> Result<(), String> {
     if SUPPORTED_AGENTS.contains(&agent) {
         return Ok(());
+    }
+    if UNSUPPORTED_KNOWN_AGENTS.contains(&agent) {
+        return Err(format!(
+            "unsupported hook agent '{agent}': it does not accept void's agent command line \
+             (-p --verbose --output-format stream-json --max-turns, prompt on stdin). Use \
+             `claude`, or an absolute path to a wrapper script that runs {agent} with that contract"
+        ));
     }
     let path = std::path::Path::new(agent);
     if !path.is_absolute() {
