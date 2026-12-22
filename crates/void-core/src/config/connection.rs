@@ -47,18 +47,26 @@ impl std::fmt::Debug for ConnectionConfig {
 
 struct SettingsDebug<'a>(&'a toml::Table);
 
+/// Whether a settings key holds a secret (`app_token`, `client_secret`,
+/// `client_id`, `api_key`, `api_hash`, `password`, …).
+pub(crate) fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "client_id"
+        || ["token", "secret", "key", "hash", "password"]
+            .iter()
+            .any(|word| key.contains(word))
+}
+
 impl std::fmt::Debug for SettingsDebug<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use super::redact_token;
         let mut map = f.debug_map();
         for (key, value) in self.0.iter() {
-            match value {
-                toml::Value::String(s) => {
-                    map.entry(key, &redact_token(s));
-                }
-                other => {
-                    map.entry(key, other);
-                }
+            if is_secret_key(key) {
+                // Whatever its type: an `api_id` integer is harmless, an
+                // `api_hash` is not.
+                map.entry(key, &"***");
+            } else {
+                map.entry(key, value);
             }
         }
         map.finish()

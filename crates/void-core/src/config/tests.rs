@@ -234,19 +234,43 @@ fn find_connection_by_connector_returns_match() {
 }
 
 #[test]
-fn redact_works() {
-    assert_eq!(redact_token("xoxp-12345678-rest"), "xoxp-123...");
+fn redact_token_shows_a_short_prefix_and_the_length() {
+    assert_eq!(redact_token("xoxp-1234567890-abcdef"), "xoxp…(22 chars)");
     assert_eq!(redact_token("short"), "***");
+    assert_eq!(redact_token(""), "***");
 }
 
 #[test]
-fn redact_token_exactly_eight_chars() {
-    assert_eq!(redact_token("12345678"), "***");
+fn redact_token_masks_short_secrets_entirely() {
+    // A 10-character client secret used to show 8 of its 10 characters.
+    assert_eq!(redact_token("s3cr3t-pwd"), "***");
+    assert_eq!(redact_token("123456789012345"), "***");
 }
 
 #[test]
-fn redact_token_nine_chars_shows_prefix() {
-    assert_eq!(redact_token("123456789"), "12345678...");
+fn redact_token_does_not_panic_on_non_ascii() {
+    assert_eq!(redact_token("Société Générale SA"), "Soci…(19 chars)");
+    assert_eq!(redact_token("éééééééééééééééééé"), "éééé…(18 chars)");
+}
+
+#[test]
+fn connection_debug_redacts_secrets_by_key_and_keeps_other_values() {
+    let mut settings = empty_settings();
+    settings_set_string(&mut settings, "user_token", "xoxp-0123456789-secret");
+    settings_set_string(&mut settings, "client_secret", "abc");
+    settings_set_string(&mut settings, "display_name", "Société Générale");
+    settings.insert("api_hash".into(), toml::Value::Integer(42));
+    let conn = ConnectionConfig {
+        id: "c".into(),
+        connector_type: ConnectorType::from_static("slack"),
+        ignore_conversations: vec![],
+        settings,
+    };
+    let debug = format!("{conn:?}");
+    assert!(!debug.contains("0123456789"), "{debug}");
+    assert!(!debug.contains("\"abc\""), "{debug}");
+    assert!(!debug.contains("42"), "{debug}");
+    assert!(debug.contains("Société Générale"), "{debug}");
 }
 
 #[test]
@@ -563,7 +587,8 @@ fn reddit_settings_debug_redacts_secrets() {
     let debug = format!("{config:?}");
     assert!(!debug.contains("super-secret-client-secret"));
     assert!(!debug.contains("super-secret-refresh-token"));
-    assert!(debug.contains("super-se..."));
+    assert!(!debug.contains("super-secret-client-id"));
+    assert!(debug.contains("\"***\""));
 }
 
 #[test]
