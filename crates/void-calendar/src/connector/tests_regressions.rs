@@ -666,12 +666,17 @@ async fn calendar_initial_sync_failure_is_not_fatal() {
         }
         stopper.cancel();
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), c.start_sync(db.clone(), cancel))
-        .await
-        .expect("loop stops on cancel")
-        .expect("start_sync must not fail on a failed first sync");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        c.start_sync(db.clone(), cancel),
+    )
+    .await
+    .expect("loop stops on cancel")
+    .expect("start_sync must not fail on a failed first sync");
     assert_eq!(
-        db.get_sync_state("cal", "sync_token:primary").unwrap().as_deref(),
+        db.get_sync_state("cal", "sync_token:primary")
+            .unwrap()
+            .as_deref(),
         Some("tok")
     );
 }
@@ -691,7 +696,8 @@ async fn refresh_pulls_changes_before_a_read() {
         .mount(&server)
         .await;
     let db = Database::open_in_memory().unwrap();
-    db.set_sync_state("cal", "sync_token:primary", "tok").unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "tok")
+        .unwrap();
     let far = (chrono::Utc::now() + chrono::Duration::days(85)).timestamp();
     db.set_sync_state("cal", "window_end:primary", &far.to_string())
         .unwrap();

@@ -164,8 +164,10 @@ fn event_ranges_are_half_open() {
     let day = 86_400;
     // 23:00-00:00 the day before, 00:00-01:00, a zero-length reminder at
     // midnight, and an event starting exactly at the next midnight.
-    db.upsert_event(&ev("late", midnight - 3600, midnight)).unwrap();
-    db.upsert_event(&ev("early", midnight, midnight + 3600)).unwrap();
+    db.upsert_event(&ev("late", midnight - 3600, midnight))
+        .unwrap();
+    db.upsert_event(&ev("early", midnight, midnight + 3600))
+        .unwrap();
     db.upsert_event(&ev("ping", midnight, midnight)).unwrap();
     db.upsert_event(&ev("next", midnight + day, midnight + day + 60))
         .unwrap();

@@ -1173,7 +1173,9 @@ async fn initial_sync_needs_the_account_address() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/gmail/v1/users/me/profile"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId": "1"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"historyId": "1"})),
+        )
         .mount(&server)
         .await;
     let db = Database::open_in_memory().unwrap();
