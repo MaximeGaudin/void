@@ -35,6 +35,9 @@ pub struct SetupCtx<'a> {
     pub add_only: bool,
 }
 
+/// See [`ConnectorPlugin::reauth_prompt`].
+pub type ReauthPromptFn = fn(&mut ConnectionConfig) -> anyhow::Result<()>;
+
 pub type SetupFn = fn(SetupCtx<'_>) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>>;
 
 pub struct ConnectorPlugin {
@@ -46,7 +49,10 @@ pub struct ConnectorPlugin {
     pub reply_id_style: ReplyIdStyle,
     pub supports_scheduling: bool,
     pub uses_daemon_rpc: bool,
-    pub prompt_token_reauth: bool,
+    /// Asks the user for new credentials during "Re-authenticate a
+    /// connection" and stores them in the connection's settings. `None`:
+    /// the generic flow (OAuth, pairing) re-runs authentication.
+    pub reauth_prompt: Option<ReauthPromptFn>,
     pub session_files: fn(store: &Path, connection_id: &str) -> Vec<PathBuf>,
     pub build: fn(&ConnectionConfig, &Path, &SyncConfig) -> anyhow::Result<Arc<dyn Connector>>,
     pub setup: SetupFn,
@@ -144,6 +150,18 @@ pub(crate) use whatsapp::{build_whatsapp, build_whatsapp_owned};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connector-specific re-auth prompts live with their plugin (CMD-21):
+    /// only token-based connectors without an OAuth flow declare one.
+    #[test]
+    fn reauth_prompts_are_declared_by_plugins() {
+        let with_prompt: Vec<&str> = all()
+            .into_iter()
+            .filter(|p| p.reauth_prompt.is_some())
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(with_prompt, [void_slack::CONNECTOR_ID]);
+    }
 
     #[test]
     fn every_plugin_has_unique_id() {

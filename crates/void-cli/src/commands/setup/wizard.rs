@@ -146,7 +146,7 @@ mod tests {
             reply_id_style: base.reply_id_style,
             supports_scheduling: base.supports_scheduling,
             uses_daemon_rpc: base.uses_daemon_rpc,
-            prompt_token_reauth: base.prompt_token_reauth,
+            reauth_prompt: base.reauth_prompt,
             session_files: base.session_files,
             build: base.build,
             setup,

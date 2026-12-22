@@ -19,13 +19,43 @@ inventory::submit! {
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_scheduling: true,
         uses_daemon_rpc: false,
-        prompt_token_reauth: true,
+        reauth_prompt: Some(reauth_prompt),
         session_files,
         build,
         setup,
         parse_settings,
         show_config,
     }
+}
+
+/// Slack has no OAuth flow in void: ask for the tokens again. Stored values
+/// are kept on an empty answer and never echoed or printed in full.
+fn reauth_prompt(connection: &mut ConnectionConfig) -> anyhow::Result<()> {
+    use crate::commands::setup::prompt::{prompt_default, prompt_secret_keep};
+    use void_core::config::{settings_set_opt_string, settings_set_string};
+
+    eprintln!("  You need to provide your Slack tokens again.");
+    eprintln!("  (Press Enter to keep the existing value; tokens are not echoed)");
+
+    let current = |key: &str| settings_string(&connection.settings, key).unwrap_or_default();
+    let user_token = prompt_secret_keep("User OAuth Token (xoxp-...)", &current("user_token"))?;
+    let app_token = prompt_secret_keep("App-Level Token  (xapp-...)", &current("app_token"))?;
+    let app_id = prompt_default("App ID (optional, e.g. A012ABCD0A0)", &current("app_id"))?;
+    let refresh_token = prompt_secret_keep(
+        "Config Refresh Token (optional, xoxe-...)",
+        &current("config_refresh_token"),
+    )?;
+
+    let settings = &mut connection.settings;
+    for (key, value) in [("app_token", &app_token), ("user_token", &user_token)] {
+        if !value.trim().is_empty() {
+            settings_set_string(settings, key, value.trim());
+        }
+    }
+    let optional = |v: &str| (!v.trim().is_empty()).then(|| v.trim().to_string());
+    settings_set_opt_string(settings, "app_id", optional(&app_id));
+    settings_set_opt_string(settings, "config_refresh_token", optional(&refresh_token));
+    Ok(())
 }
 
 fn session_files(_store: &Path, _connection_id: &str) -> Vec<PathBuf> {

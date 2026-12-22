@@ -17,7 +17,7 @@ inventory::submit! {
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_scheduling: false,
         uses_daemon_rpc: true,
-        prompt_token_reauth: false,
+        reauth_prompt: None,
         session_files,
         build,
         setup,

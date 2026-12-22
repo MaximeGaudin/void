@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use void_core::config::{
-    settings_set_opt_string, settings_set_string, settings_string, VoidConfig,
-};
+use void_core::config::VoidConfig;
 
 use crate::connectors::{self, SetupCtx};
 
@@ -130,62 +128,8 @@ pub(crate) async fn reauthenticate_specific_connection(
     let connection = cfg.connections[choice].clone();
     let plugin = connectors::by_id(connection.connector_type.as_str());
 
-    if plugin.is_some_and(|p| p.prompt_token_reauth) {
-        eprintln!("  You need to provide your Slack tokens again.");
-        eprintln!("  (Press Enter to keep the existing value; tokens are not echoed)");
-
-        let current_app_token =
-            settings_string(&connection.settings, "app_token").unwrap_or_default();
-        let current_user_token =
-            settings_string(&connection.settings, "user_token").unwrap_or_default();
-        let current_app_id = settings_string(&connection.settings, "app_id").unwrap_or_default();
-        let current_refresh_token =
-            settings_string(&connection.settings, "config_refresh_token").unwrap_or_default();
-
-        let user_token =
-            super::prompt::prompt_secret_keep("User OAuth Token (xoxp-...)", &current_user_token)?;
-        let app_token =
-            super::prompt::prompt_secret_keep("App-Level Token  (xapp-...)", &current_app_token)?;
-        let app_id =
-            super::prompt::prompt_default("App ID (optional, e.g. A012ABCD0A0)", &current_app_id)?;
-        let refresh_token = super::prompt::prompt_secret_keep(
-            "Config Refresh Token (optional, xoxe-...)",
-            &current_refresh_token,
-        )?;
-
-        if !app_token.trim().is_empty() {
-            settings_set_string(
-                &mut cfg.connections[choice].settings,
-                "app_token",
-                app_token.trim(),
-            );
-        }
-        if !user_token.trim().is_empty() {
-            settings_set_string(
-                &mut cfg.connections[choice].settings,
-                "user_token",
-                user_token.trim(),
-            );
-        }
-        settings_set_opt_string(
-            &mut cfg.connections[choice].settings,
-            "app_id",
-            if app_id.trim().is_empty() {
-                None
-            } else {
-                Some(app_id.trim().to_string())
-            },
-        );
-        settings_set_opt_string(
-            &mut cfg.connections[choice].settings,
-            "config_refresh_token",
-            if refresh_token.trim().is_empty() {
-                None
-            } else {
-                Some(refresh_token.trim().to_string())
-            },
-        );
-
+    if let Some(reauth_prompt) = plugin.and_then(|p| p.reauth_prompt) {
+        reauth_prompt(&mut cfg.connections[choice])?;
         cfg.save(config_path)?;
 
         let mut conn = crate::commands::connector_factory::build_connector(
