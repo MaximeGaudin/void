@@ -11,7 +11,7 @@ use crate::config::{default_config, expand_tilde, resolve_config_path, StoreMode
 use crate::db::Database;
 use crate::error::ConfigError;
 
-pub use proxy_files::plan_proxy_file_transfer;
+pub use proxy_files::{is_stdout_path, plan_proxy_file_transfer};
 pub use remote::{
     cache_is_fresh, default_cache_dir, fetch_remote_file, fetch_remote_files_if_present,
     invalidate_database_snapshot, now_secs, CacheMeta, RemoteProxyTargets, SshTarget,
@@ -355,12 +355,12 @@ impl ResolvedContext {
             .join(" ");
         let remote_command = format!("{REMOTE_PATH_PREFIX} {escaped}");
         let output = remote.ssh.run_remote(&remote_command)?;
-        if !output.stdout.is_empty() {
-            print!("{}", String::from_utf8_lossy(&output.stdout));
-        }
-        if !output.stderr.is_empty() {
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-        }
+        relay_output(
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+            &output.stdout,
+            &output.stderr,
+        )?;
         Ok(output.status.code().unwrap_or(1))
     }
 
@@ -415,12 +415,12 @@ impl ResolvedContext {
                 "failed to invalidate remote database snapshot after proxied command"
             );
         }
-        if !output.stdout.is_empty() {
-            print!("{}", String::from_utf8_lossy(&output.stdout));
-        }
-        if !output.stderr.is_empty() {
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-        }
+        relay_output(
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+            &output.stdout,
+            &output.stderr,
+        )?;
 
         let exit_code = output.status.code().unwrap_or(1);
 
@@ -600,9 +600,37 @@ fn shell_escape_remote_path(path: &str) -> String {
     }
 }
 
+/// Relay a remote command's output byte for byte: stdout may carry a binary
+/// download (`--out /dev/stdout`), which a UTF-8 decode would corrupt.
+fn relay_output(
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> std::io::Result<()> {
+    out.write_all(stdout)?;
+    out.flush()?;
+    err.write_all(stderr)?;
+    err.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (issue #155): a proxied command's stdout must be relayed
+    /// byte for byte. A lossy UTF-8 decode turned binary downloads streamed to
+    /// stdout (JPEG `ff d8 ff e0`) into `ef bf bd` replacement characters.
+    #[test]
+    fn relay_output_keeps_binary_bytes_intact() {
+        let jpeg_head: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        let stderr_bytes: &[u8] = b"Saved to /dev/stdout (10 bytes).\n";
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        relay_output(&mut out, &mut err, jpeg_head, stderr_bytes).unwrap();
+        assert_eq!(out, jpeg_head);
+        assert_eq!(err, stderr_bytes);
+    }
 
     #[test]
     fn shell_escape_safe_strings() {

@@ -252,7 +252,7 @@ pub struct AttachmentArgs {
     pub message_id: String,
     /// Attachment ID
     pub attachment_id: String,
-    /// Output file path
+    /// Output file path (`-` or `/dev/stdout` for stdout)
     #[arg(long)]
     pub out: String,
     /// Gmail connection to use

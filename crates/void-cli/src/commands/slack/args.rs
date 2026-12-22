@@ -96,7 +96,7 @@ pub struct OpenArgs {
 pub struct DownloadArgs {
     /// Message ID (void internal ID or external ID)
     pub message_id: String,
-    /// Output file path (single file), or output directory (multiple files)
+    /// Output file path (single file, `-` for stdout), or output directory (multiple files)
     #[arg(long)]
     pub out: String,
     /// Download only the file at this index (0-based) instead of all files

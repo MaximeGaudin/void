@@ -36,7 +36,7 @@ pub struct ForwardArgs {
 pub struct DownloadArgs {
     /// Message ID (void internal ID or external ID)
     pub message_id: String,
-    /// Output file path
+    /// Output file path (`-` or `/dev/stdout` for stdout)
     #[arg(long)]
     pub out: String,
     /// Telegram connection to use

@@ -44,7 +44,7 @@ pub fn plan_proxy_file_transfer(
     while i < rewritten.len() {
         match rewritten[i].as_str() {
             flag @ ("--file" | "--prompt-file") => {
-                if let Some(path) = take_flag_value(&rewritten, i) {
+                if let Some(path) = take_flag_value(&rewritten, i).filter(|p| *p != "-") {
                     let local_path = expand_tilde(path);
                     if !local_path.is_file() {
                         return Err(ConfigError::Remote(format!(
@@ -62,17 +62,20 @@ pub fn plan_proxy_file_transfer(
                     continue;
                 }
             }
-            "--out" if is_download_proxy_command(args) => {
-                if let Some(path) = take_flag_value(&rewritten, i) {
-                    let local_out = expand_tilde(path);
-                    let remote_path = staging_path(&staging_dir, &local_out);
-                    download = Some(StagedDownload {
-                        remote_path: remote_path.clone(),
-                        local_out,
-                    });
-                    rewritten[i + 1] = remote_path;
+            "--out" if is_download_command(args) => {
+                if let Some(path) = take_flag_value(&rewritten, i).map(str::to_string) {
+                    if let Some(value) = plan_download_out(&staging_dir, args, &path, &mut download)
+                    {
+                        rewritten[i + 1] = value;
+                    }
                     i += 2;
                     continue;
+                }
+            }
+            arg if arg.starts_with("--out=") && is_download_command(args) => {
+                let path = arg["--out=".len()..].to_string();
+                if let Some(value) = plan_download_out(&staging_dir, args, &path, &mut download) {
+                    rewritten[i] = format!("--out={value}");
                 }
             }
             _ => {}
@@ -85,6 +88,41 @@ pub fn plan_proxy_file_transfer(
         uploads,
         download,
     })
+}
+
+/// Plan one `--out` value of a download command; returns the value the
+/// remote command gets, or `None` to keep it as is.
+///
+/// Stdout targets (`-`, `/dev/stdout`) are never staged: the remote command
+/// writes the bytes to its own stdout, relayed raw by the proxy (issue #155).
+/// They are spelled `/dev/stdout` remotely so an older remote `void` that does
+/// not know `-` still streams instead of creating a file named `-`.
+fn plan_download_out(
+    staging_dir: &str,
+    args: &[String],
+    path: &str,
+    download: &mut Option<StagedDownload>,
+) -> Option<String> {
+    if is_stdout_path(path) {
+        return Some(STDOUT_PATH.to_string());
+    }
+    if !is_download_proxy_command(args) {
+        return None;
+    }
+    let local_out = expand_tilde(path);
+    let remote_path = staging_path(staging_dir, &local_out);
+    *download = Some(StagedDownload {
+        remote_path: remote_path.clone(),
+        local_out,
+    });
+    Some(remote_path)
+}
+
+const STDOUT_PATH: &str = "/dev/stdout";
+
+/// `--out` values that mean "write to stdout".
+pub fn is_stdout_path(path: &str) -> bool {
+    path == "-" || path == STDOUT_PATH
 }
 
 /// Rewrite staged `~` paths to absolute remote paths for the proxied `void` command.
@@ -186,10 +224,15 @@ fn resolve_remote_path(ssh: &SshTarget, path: &str) -> Result<String, ConfigErro
 }
 
 fn replace_flag_value(args: &mut [String], flag: &str, old: &str, new: &str) {
+    let joined = format!("{flag}={old}");
     let mut i = 0;
-    while i + 1 < args.len() {
-        if args[i] == flag && args[i + 1] == old {
+    while i < args.len() {
+        if args[i] == flag && args.get(i + 1).is_some_and(|v| v == old) {
             args[i + 1] = new.to_string();
+            return;
+        }
+        if args[i] == joined {
+            args[i] = format!("{flag}={new}");
             return;
         }
         i += 1;
@@ -222,13 +265,22 @@ fn staging_path(staging_dir: &str, local_path: &Path) -> String {
 
 fn take_flag_value(args: &[String], flag_index: usize) -> Option<&str> {
     let value_index = flag_index + 1;
-    if value_index < args.len() && !args[value_index].starts_with('-') {
+    // A lone `-` is a value (stdout), not a flag.
+    if value_index < args.len() && (args[value_index] == "-" || !args[value_index].starts_with('-'))
+    {
         Some(args[value_index].as_str())
     } else {
         None
     }
 }
 
+/// Every command taking a download `--out`, staged or not.
+fn is_download_command(args: &[String]) -> bool {
+    is_download_proxy_command(args)
+        || matches!(proxy_command_verb(args), Some(("slack", "download")))
+}
+
+/// Download commands whose `--out` file is staged remotely and pulled back.
 fn is_download_proxy_command(args: &[String]) -> bool {
     matches!(
         proxy_command_verb(args),
@@ -259,6 +311,56 @@ fn shell_escape_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (issue #155): `--out /dev/stdout` / `--out -` must not be
+    /// staged into a file on the remote host; the bytes are streamed back on
+    /// the proxied command's stdout instead.
+    #[test]
+    fn plan_streams_stdout_download_instead_of_staging() {
+        for out in ["/dev/stdout", "-"] {
+            for args in [
+                vec!["whatsapp", "download", "m1", "--out", out],
+                vec!["slack", "download", "m1", "--file-index", "0", "--out", out],
+            ] {
+                let args: Vec<String> = args.into_iter().map(String::from).collect();
+                let plan = plan_proxy_file_transfer("/store", &args).unwrap();
+                assert!(plan.download.is_none(), "{args:?}");
+                let out_arg = plan
+                    .args
+                    .windows(2)
+                    .find(|w| w[0] == "--out")
+                    .map(|w| w[1].clone())
+                    .unwrap();
+                assert_eq!(out_arg, "/dev/stdout", "{args:?}");
+            }
+        }
+    }
+
+    /// `--out=/dev/stdout` (the form in the issue) is the same as `--out /dev/stdout`.
+    #[test]
+    fn plan_streams_stdout_download_with_equals_form() {
+        let args: Vec<String> = ["whatsapp", "download", "m1", "--out=/dev/stdout"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let plan = plan_proxy_file_transfer("/store", &args).unwrap();
+        assert!(plan.download.is_none());
+        assert_eq!(plan.args[3], "--out=/dev/stdout");
+    }
+
+    /// `--out=<path>` to a real file is staged and pulled back like `--out <path>`.
+    #[test]
+    fn plan_stages_download_with_equals_form() {
+        let args: Vec<String> = ["whatsapp", "download", "m1", "--out=/tmp/photo.jpg"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let plan = plan_proxy_file_transfer("/store", &args).unwrap();
+        let download = plan.download.expect("staged download");
+        assert_eq!(download.local_out, PathBuf::from("/tmp/photo.jpg"));
+        assert!(download.remote_path.starts_with("/store/staging/"));
+        assert_eq!(plan.args[3], format!("--out={}", download.remote_path));
+    }
 
     #[test]
     fn detects_download_proxy_commands() {

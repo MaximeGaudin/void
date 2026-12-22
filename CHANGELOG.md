@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Gmail** — `void reply` sends with the original message's `threadId`, so the reply sits in the same thread of the sender's mailbox instead of a new one (#154). `References` now carries the original's `References` chain followed by its `Message-ID`, as drafts already did.
+- **Remote store** — binary downloads to stdout are no longer corrupted (#155). The proxy relayed the remote command's stdout through a lossy UTF-8 decode, turning every non-UTF-8 byte into `U+FFFD`; it now relays raw bytes. Download commands take `--out -` or `--out /dev/stdout` to stream to stdout: in remote mode the bytes come back on the proxied command's stdout instead of being staged into a file. `--out=<path>` is handled like `--out <path>`.
 
 ## [0.16.0] - 2026-11-15
 
