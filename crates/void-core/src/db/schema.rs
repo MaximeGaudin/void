@@ -7,10 +7,34 @@ use crate::error::DbError;
 
 pub const SCHEMA_VERSION: i32 = 15;
 
-/// Run all pending migrations on the database connection.
-pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
+/// One migration step: brings the schema from `version - 1` to `version`.
+type Migration = fn(&Connection) -> Result<(), DbError>;
 
+/// Every migration, in order. `MIGRATIONS[i]` produces schema version `i + 1`.
+///
+/// Rule for new migrations: append a function here and bump `SCHEMA_VERSION`.
+/// Migrations run inside the transaction opened by [`run_migrations`]; they must
+/// not open their own transaction and must not rely on `PRAGMA foreign_keys`
+/// (a no-op inside a transaction; use `PRAGMA defer_foreign_keys = ON`).
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    migrate_v1,
+    migrate_v2,
+    migrate_v3,
+    migrate_v4,
+    migrate_v5,
+    migrate_v6,
+    migrate_v7,
+    migrate_v8,
+    migrate_v9,
+    migrate_v10,
+    migrate_v11,
+    migrate_v12,
+    migrate_v13,
+    migrate_v14,
+    migrate_v15,
+];
+
+fn read_version(conn: &Connection) -> Result<i32, DbError> {
     let current: Option<i32> = conn
         .query_row(
             "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
@@ -18,57 +42,48 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
             |row| row.get(0),
         )
         .optional()?;
+    Ok(current.unwrap_or(0))
+}
 
-    let version = current.unwrap_or(0);
+/// Run all pending migrations on the database connection.
+///
+/// All pending migrations run in one `BEGIN IMMEDIATE` transaction, and the
+/// version is read again once the write lock is held: a crash half-way leaves
+/// the database at its previous version, and two processes opening an old
+/// database at the same time migrate it once. A database written by a newer
+/// binary (version above [`SCHEMA_VERSION`]) is refused.
+pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
+    debug_assert_eq!(MIGRATIONS.len(), SCHEMA_VERSION as usize);
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
+
+    // Fast path, no write lock: already current.
+    let version = read_version(conn)?;
+    check_not_newer(version)?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let version = read_version(&tx)?;
+    check_not_newer(version)?;
     tracing::info!(
         current_version = version,
         target_version = SCHEMA_VERSION,
         "running migrations"
     );
-    if version < 1 {
-        migrate_v1(conn)?;
+    for migration in &MIGRATIONS[version.max(0) as usize..] {
+        migration(&tx)?;
     }
-    if version < 2 {
-        migrate_v2(conn)?;
-    }
-    if version < 3 {
-        migrate_v3(conn)?;
-    }
-    if version < 4 {
-        migrate_v4(conn)?;
-    }
-    if version < 5 {
-        migrate_v5(conn)?;
-    }
-    if version < 6 {
-        migrate_v6(conn)?;
-    }
-    if version < 7 {
-        migrate_v7(conn)?;
-    }
-    if version < 8 {
-        migrate_v8(conn)?;
-    }
-    if version < 9 {
-        migrate_v9(conn)?;
-    }
-    if version < 10 {
-        migrate_v10(conn)?;
-    }
-    if version < 11 {
-        migrate_v11(conn)?;
-    }
-    if version < 12 {
-        migrate_v12(conn)?;
-    }
-    if version < 13 {
-        migrate_v13(conn)?;
-    }
-    if version < 14 {
-        migrate_v14(conn)?;
-    }
-    if version < 15 {
-        migrate_v15(conn)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn check_not_newer(version: i32) -> Result<(), DbError> {
+    if version > SCHEMA_VERSION {
+        return Err(DbError::Other(format!(
+            "database schema version {version} is newer than this version of void supports \
+             ({SCHEMA_VERSION}); upgrade void"
+        )));
     }
     Ok(())
 }

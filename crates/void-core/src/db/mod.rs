@@ -70,10 +70,29 @@ impl Database {
     }
 
     fn configure_connection(conn: &Connection) -> Result<(), DbError> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        Self::enable_wal(conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(())
+    }
+
+    /// Switch to WAL. SQLite does not call the busy handler for a journal-mode
+    /// change, so when another process is opening the same fresh file at the
+    /// same moment the pragma fails with `SQLITE_BUSY` at once: retry for up to
+    /// the busy timeout.
+    fn enable_wal(conn: &Connection) -> Result<(), DbError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match conn.pragma_update(None, "journal_mode", "WAL") {
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::DatabaseBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => return other.map_err(Into::into),
+            }
+        }
     }
 
     /// Attach a hook runner so that event hooks fire on new message inserts.

@@ -395,8 +395,7 @@ pub(super) fn migrate_whatsapp_jid_connections(conn: &Connection) -> Result<(), 
     )?;
     let jid_ids: Vec<String> = stmt
         .query_map([], |row| row.get(0))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
     if jid_ids.is_empty() {
         return Ok(());
     }
@@ -410,8 +409,7 @@ pub(super) fn migrate_whatsapp_jid_connections(conn: &Connection) -> Result<(), 
              ) WHERE instr(connection_id, '@') = 0",
         )?
         .query_map([], |row| row.get(0))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
     canonical_ids.sort();
     canonical_ids.dedup();
 
@@ -433,7 +431,9 @@ pub(super) fn migrate_whatsapp_jid_connections(conn: &Connection) -> Result<(), 
 /// Like `rename_connection`, but drops rows whose target id already exists.
 fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<(), DbError> {
     debug!(old_id, new_id, "merging WhatsApp JID connection id");
-    conn.execute("PRAGMA foreign_keys = OFF", [])?;
+    // Runs inside the migration transaction, where `PRAGMA foreign_keys` is a
+    // no-op: defer the checks to commit instead.
+    conn.execute_batch("PRAGMA defer_foreign_keys = ON")?;
 
     let mut stmt = conn
         .prepare("SELECT id, conversation_id, context_id FROM messages WHERE connection_id = ?1")?;
@@ -441,8 +441,7 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
         .query_map(params![old_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     for (msg_id, conv_id, context_id) in rows {
         let new_msg_id = msg_id.replace(old_id, new_id);
@@ -470,8 +469,7 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
     let mut stmt = conn.prepare("SELECT id FROM conversations WHERE connection_id = ?1")?;
     let conv_ids: Vec<String> = stmt
         .query_map(params![old_id], |row| row.get(0))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     for conv_id in conv_ids {
         let new_conv_id = conv_id.replace(old_id, new_id);
@@ -497,6 +495,5 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
         "UPDATE sync_state SET connection_id = ?2 WHERE connection_id = ?1",
         params![old_id, new_id],
     )?;
-    conn.execute("PRAGMA foreign_keys = ON", [])?;
     Ok(())
 }
