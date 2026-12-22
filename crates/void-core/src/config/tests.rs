@@ -703,6 +703,12 @@ fn conversation_matches_ignore_patterns() {
 }
 
 #[test]
+fn blank_ignore_pattern_does_not_mute_everything() {
+    let patterns = vec!["".to_string(), "  ".to_string()];
+    assert!(!conversation_matches_ignore(Some("general"), "C123", &patterns));
+}
+
+#[test]
 fn conversation_matches_ignore_empty_patterns_returns_false() {
     assert!(!conversation_matches_ignore(
         Some("Random Chat"),

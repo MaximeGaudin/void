@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Config** — redacted secrets show 4 characters and the length (`xoxp…(57 chars)`) and secrets under 16 characters are fully masked; it used to show 8 characters, most of a short client secret, and panicked on non-ASCII text. Debug output of a connection masks settings by key name (`*token*`, `*secret*`, `*key*`, `*hash*`, `*password*`, `client_id`) and no longer redacts or panics on ordinary values.
 - **Remote store** — `void remote status` (and `void sync --status` in remote mode) no longer reports the server daemon as running just because a `LOCK` file exists: it asks the server's `void sync --status`, which checks that the PID is a live void process. `remote_daemon_running` is `null` when the server cannot be asked.
 - **Config** — a newly created `config.toml` lists `retention_days = 15` in `[sync]`, so the 15-day deletion of old messages is visible where it is configured.
+- **Mute** — an empty entry in `ignore_conversations` (`""`) no longer mutes every conversation of the connection; blank entries are ignored.
 
 ## [0.16.0] - 2026-11-15
 
