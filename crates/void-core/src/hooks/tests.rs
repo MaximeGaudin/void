@@ -1233,7 +1233,8 @@ fn gemini_output_is_parsed_from_one_json_object() {
     let ok = "{\n  \"response\": \"triaged 3 messages\",\n  \"stats\": {}\n}\n";
     assert_eq!(AgentKind::Gemini.extract_result(ok), "triaged 3 messages");
     assert!(AgentKind::Gemini.extract_error(ok).is_none());
-    let err = "{\"response\":\"\",\"error\":{\"type\":\"ApiError\",\"message\":\"429 rate limited\"}}";
+    let err =
+        "{\"response\":\"\",\"error\":{\"type\":\"ApiError\",\"message\":\"429 rate limited\"}}";
     assert_eq!(
         AgentKind::Gemini.extract_error(err).unwrap(),
         "429 rate limited"
