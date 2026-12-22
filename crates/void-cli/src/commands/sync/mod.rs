@@ -5,7 +5,7 @@ mod daemon;
 mod engine;
 mod status;
 
-pub use args::SyncArgs;
+pub use args::{SyncArgs, SyncCli};
 pub use daemon::{daemonize, run_daemon_inner, stop_daemon};
 pub use engine::run;
 pub use status::show_status;

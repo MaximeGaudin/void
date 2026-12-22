@@ -168,7 +168,7 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         Command::Reddit(args) => crate::commands::reddit::is_read_only(args),
         Command::Slack(args) => slack_reads_local_cache(args),
         Command::Hook(args) => hook_runs_locally(args),
-        Command::Sync(args) => args.status,
+        Command::Sync(args) => args.is_status(),
         Command::Setup => false,
         _ => false,
     }

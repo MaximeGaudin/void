@@ -35,8 +35,8 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Interactive setup wizard — configure all connectors
     Setup,
-    /// Start background sync
-    Sync(commands::sync::SyncArgs),
+    /// Sync messages in the background: start, stop, restart, status, clear
+    Sync(commands::sync::SyncCli),
     /// Check configuration and connectivity
     Doctor(commands::doctor::DoctorArgs),
     /// Show recent messages across all connectors
@@ -238,7 +238,8 @@ pub fn run() -> anyhow::Result<()> {
         cli.local_store,
     )?;
 
-    if let Some(Command::Sync(ref args)) = cli.command {
+    if let Some(Command::Sync(ref sync)) = cli.command {
+        let args = &sync.to_args();
         if args.status {
             return commands::sync::show_status();
         }
@@ -306,7 +307,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
 
     match &cli.command {
         Some(Command::Setup) => commands::setup::run().await,
-        Some(Command::Sync(args)) => commands::sync::run(args).await,
+        Some(Command::Sync(args)) => commands::sync::run(&args.to_args()).await,
         Some(Command::Doctor(args)) => commands::doctor::run(args).await,
         Some(Command::Inbox(args)) => commands::inbox::run(args, !cli.no_context),
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
@@ -367,6 +368,64 @@ mod tests {
             let cli = parse(args);
             let cmd = cli.command.as_ref().expect("command");
             assert!(!context::runs_with_local_cache(cmd), "{args:?}");
+        }
+    }
+
+    fn sync_args(args: &[&str]) -> commands::sync::SyncArgs {
+        match parse(args).command {
+            Some(Command::Sync(s)) => s.to_args(),
+            other => panic!("expected Sync, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_subcommands_and_legacy_flags_mean_the_same() {
+        let same = |new: &[&str], old: &[&str]| {
+            assert_eq!(
+                format!("{:?}", sync_args(new)),
+                format!("{:?}", sync_args(old)),
+                "{new:?} vs {old:?}"
+            );
+        };
+        same(&["void", "sync", "status"], &["void", "sync", "--status"]);
+        same(&["void", "sync", "stop"], &["void", "sync", "--stop"]);
+        same(&["void", "sync", "start"], &["void", "sync"]);
+        same(
+            &[
+                "void",
+                "sync",
+                "start",
+                "--daemon",
+                "--connectors",
+                "slack",
+                "--connectors",
+                "gm",
+            ],
+            &["void", "sync", "--daemon", "--connectors", "slack,gmail"],
+        );
+        same(
+            &["void", "sync", "restart", "--daemon", "--allow-broken"],
+            &["void", "sync", "--restart", "--daemon", "--allow-broken"],
+        );
+        same(&["void", "sync", "clear"], &["void", "sync", "--clear"]);
+        same(
+            &["void", "sync", "clear", "--connector", "wa"],
+            &["void", "sync", "--clear-connector", "whatsapp"],
+        );
+    }
+
+    #[test]
+    fn sync_rejects_contradictory_flags_and_unknown_connectors() {
+        for args in [
+            &["void", "sync", "--status", "--stop"][..],
+            &["void", "sync", "--stop", "--clear"][..],
+            &["void", "sync", "--status", "--daemon"][..],
+            &["void", "sync", "--clear", "--clear-connector", "slack"][..],
+            &["void", "sync", "--connectors", "bogus", "--status"][..],
+            &["void", "sync", "start", "--connectors", "bogus"][..],
+            &["void", "sync", "status", "--stop"][..],
+        ] {
+            parse_err(args);
         }
     }
 

@@ -221,16 +221,14 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | Command | Description |
 |---------|-------------|
 | `void setup` | Interactive wizard — add, configure, and rename connections |
-| `void sync` | Run sync in the foreground (Ctrl+C to stop) |
-| `void sync --daemon` | Start the background sync daemon |
-| `void sync --status` | Show daemon status |
-| `void sync --restart` | Restart the daemon |
-| `void sync --stop` | Stop the daemon |
-| `void sync --connectors <list>` | Sync only the listed connectors |
-| `void sync --clear` | Clear the database and start fresh |
-| `void sync --clear-connector <type>` | Clear one connector's data |
-| `void sync --allow-broken` | Keep syncing even if a connector fails |
+| `void sync start` | Run sync in the foreground (Ctrl+C to stop); `void sync` alone does the same. `--daemon` to start the background daemon, `--connectors <list>` to sync only some connectors (repeat or comma-separate), `--allow-broken` to keep syncing when a connector fails |
+| `void sync status` | Show daemon status and per-connector sync info |
+| `void sync stop` | Stop the daemon |
+| `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`) |
+| `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram) |
 | `void doctor` | Check configuration and connectivity. `--non-interactive` for scripts/CI |
+
+The former flags still work: `void sync --daemon`, `--status`, `--stop`, `--restart`, `--clear`, `--clear-connector <type>`, `--connectors <list>`, `--allow-broken`. Contradictory combinations (`--status --stop`, `--stop --clear`, ...) and unknown connector names are now rejected instead of silently keeping one flag.
 
 ## MCP
 
