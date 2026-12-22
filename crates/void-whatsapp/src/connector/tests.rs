@@ -1508,7 +1508,8 @@ pub(super) fn live_info(
         source: wa_rs::types::message::MessageSource {
             is_group: chat.server == "g.us",
             chat,
-            sender: parse_jid(sender).unwrap(),
+            // FromStr, unlike parse_jid, reads a `:device` suffix.
+            sender: sender.parse().unwrap(),
             is_from_me,
             ..Default::default()
         },
@@ -1776,4 +1777,66 @@ fn sticker_and_video_note_have_download_metadata() {
     let meta = extract::extract_media_metadata(&note).expect("video note metadata");
     assert_eq!(meta["media_type"], "video");
     assert_eq!(meta["video_note"], true);
+}
+
+// -- one `sender` for my own messages (WA-14) --
+
+#[test]
+fn own_messages_get_the_same_sender_on_every_path() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity {
+        phone_jid: Some("33600000000@s.whatsapp.net".into()),
+        lid_jid: Some("94004066660357@lid".into()),
+    };
+    let chat = "33622222222@s.whatsapp.net";
+
+    // Live, from my phone, with a device suffix on `from`.
+    let info = live_info("LIVE", chat, "33600000000:12@s.whatsapp.net", true, "Me");
+    sync::handle_message(&db, "c", &text_msg("from phone"), &info, &identity).unwrap();
+
+    // Sent by void.
+    sync::store_sent_message(&db, "c", &identity, chat, "SENT", &text_msg("from void"), 100)
+        .unwrap();
+
+    // History.
+    let conv = wa_rs_proto::whatsapp::Conversation {
+        id: chat.into(),
+        messages: vec![wa_rs_proto::whatsapp::HistorySyncMsg {
+            message: Some(wa_rs_proto::whatsapp::WebMessageInfo {
+                key: wa_rs_proto::whatsapp::MessageKey {
+                    id: Some("HIST".into()),
+                    from_me: Some(true),
+                    ..Default::default()
+                },
+                message: Some(text_msg("from history")),
+                message_timestamp: Some(50),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    sync::store_conversation(&db, "c", &identity, &conv).unwrap();
+
+    for id in ["LIVE", "SENT", "HIST"] {
+        let msg = db.find_message_by_external_id("c", id).unwrap().unwrap();
+        assert_eq!(msg.sender, "94004066660357@lid", "{id}");
+        assert_eq!(msg.metadata.unwrap()["is_from_me"], true, "{id}");
+    }
+}
+
+#[test]
+fn inbound_sender_is_stored_without_its_device_suffix() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let info = live_info(
+        "IN",
+        "120363@g.us",
+        "33611111111:3@s.whatsapp.net",
+        false,
+        "Bob",
+    );
+    sync::handle_message(&db, "c", &text_msg("hi"), &info, &OwnIdentity::default()).unwrap();
+    let msg = db.find_message_by_external_id("c", "IN").unwrap().unwrap();
+    assert_eq!(msg.sender, "33611111111@s.whatsapp.net");
+    assert!(msg.metadata.is_none());
 }

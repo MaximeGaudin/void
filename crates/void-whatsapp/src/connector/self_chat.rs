@@ -72,6 +72,16 @@ impl OwnIdentity {
         self.is_self_chat(target) || self.is_own_address(target)
     }
 
+    /// The `sender` stored for my own messages, whichever path stored them
+    /// (history, live from the phone, sent by void): my LID, else my phone
+    /// JID, else the connection id.
+    pub fn own_sender(&self, connection_id: &str) -> String {
+        self.lid_jid
+            .clone()
+            .or_else(|| self.phone_jid.clone())
+            .unwrap_or_else(|| connection_id.to_string())
+    }
+
     pub fn self_chat_jid(&self) -> Option<&str> {
         self.lid_jid.as_deref()
     }

@@ -144,17 +144,7 @@ pub(super) fn store_conversation(
 
         let from_me = wmi.key.from_me.unwrap_or(false);
         let sender_jid = if from_me {
-            own_identity
-                .lid_jid
-                .clone()
-                .or_else(|| own_identity.phone_jid.clone())
-                .or_else(|| {
-                    wmi.key
-                        .participant
-                        .clone()
-                        .or_else(|| wmi.participant.clone())
-                })
-                .unwrap_or_else(|| connection_id.to_string())
+            own_identity.own_sender(connection_id)
         } else if is_group {
             wmi.key
                 .participant
@@ -198,7 +188,7 @@ pub(super) fn store_conversation(
             is_saved: false,
             reply_to_id,
             media_type,
-            metadata: media_metadata,
+            metadata: with_from_me(media_metadata, from_me),
             context_id: Some(context_id),
             context: None,
         };
@@ -207,6 +197,19 @@ pub(super) fn store_conversation(
     }
 
     Ok(total_stored)
+}
+
+/// Mark my own messages in their metadata (`"is_from_me": true`), so a
+/// consumer does not have to match `sender` against my JIDs.
+fn with_from_me(metadata: Option<serde_json::Value>, from_me: bool) -> Option<serde_json::Value> {
+    if !from_me {
+        return metadata;
+    }
+    let mut meta = metadata
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    meta["is_from_me"] = true.into();
+    Some(meta)
 }
 
 pub(super) struct StoredMessageInfo {
@@ -230,12 +233,18 @@ pub(super) fn handle_message(
     let base = msg.get_base_message();
 
     if let Some(ref reaction) = base.reaction_message {
-        handle_reaction(db, connection_id, reaction, info)?;
+        handle_reaction(db, connection_id, reaction, info, own_identity)?;
         return Ok(None);
     }
 
     let raw_chat_jid = info.source.chat.to_string();
-    let sender_jid = info.source.sender.to_string();
+    // `sender` carries the device suffix of the stanza's `from`; store the
+    // bare user JID, and the same value for my own messages on every path.
+    let sender_jid = if info.source.is_from_me {
+        own_identity.own_sender(connection_id)
+    } else {
+        info.source.sender.to_non_ad().to_string()
+    };
     let is_group = info.source.is_group;
     let is_self = own_identity.is_self_chat(&raw_chat_jid);
     let chat_jid = if is_group || is_self {
@@ -301,7 +310,7 @@ pub(super) fn handle_message(
         is_saved: false,
         reply_to_id: extract_quoted_id(msg),
         media_type,
-        metadata: media_metadata,
+        metadata: with_from_me(media_metadata, info.source.is_from_me),
         context_id: Some(context_id),
         context: None,
     };
@@ -473,11 +482,7 @@ pub(super) fn store_sent_message(
     };
     db.upsert_conversation(&conversation)?;
 
-    let sender = own_identity
-        .lid_jid
-        .clone()
-        .or_else(|| own_identity.phone_jid.clone())
-        .unwrap_or_else(|| connection_id.to_string());
+    let sender = own_identity.own_sender(connection_id);
     let context_id = context_id_for(db, connection_id, &conv_id, chat_jid, timestamp);
     let message = void_core::models::Message {
         id: format!("wa_{connection_id}_{msg_id}"),
@@ -495,7 +500,7 @@ pub(super) fn store_sent_message(
         is_saved: false,
         reply_to_id: extract_quoted_id(msg),
         media_type: extract_media_type(msg),
-        metadata: extract_media_metadata(msg),
+        metadata: with_from_me(extract_media_metadata(msg), true),
         context_id: Some(context_id),
         context: None,
     };
@@ -509,6 +514,7 @@ fn handle_reaction(
     connection_id: &str,
     reaction: &wa_rs_proto::whatsapp::message::ReactionMessage,
     info: &MessageInfo,
+    own_identity: &OwnIdentity,
 ) -> anyhow::Result<()> {
     let target_id = reaction
         .key
@@ -517,7 +523,11 @@ fn handle_reaction(
         .ok_or_else(|| anyhow::anyhow!("reaction has no target message key"))?;
 
     let emoji = reaction.text.as_deref().unwrap_or("");
-    let sender = info.source.sender.to_string();
+    let sender = if info.source.is_from_me {
+        own_identity.own_sender(connection_id)
+    } else {
+        info.source.sender.to_non_ad().to_string()
+    };
     let sender_name = if info.push_name.is_empty() {
         sender.clone()
     } else {

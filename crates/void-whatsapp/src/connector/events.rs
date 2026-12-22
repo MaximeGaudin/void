@@ -39,6 +39,10 @@ pub(crate) struct EventSink {
     /// backfill of hundreds of conversations does not decode every payload at
     /// once while they convoy on the database mutex.
     history_gate: tokio::sync::Mutex<()>,
+    /// Live messages one at a time: two messages of a chat arriving together
+    /// would otherwise race on the context window (read the last message,
+    /// then insert) and fire their hooks in arbitrary order.
+    live_gate: tokio::sync::Mutex<()>,
 }
 
 impl EventSink {
@@ -57,6 +61,7 @@ impl EventSink {
             waiter,
             history_count: AtomicU64::new(0),
             history_gate: tokio::sync::Mutex::new(()),
+            live_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -104,6 +109,7 @@ impl EventSink {
     pub(crate) async fn store(&self, event: &Event) {
         match event {
             Event::Message(msg, info) => {
+                let _guard = self.live_gate.lock().await;
                 if info.source.is_from_me {
                     self.own_identity
                         .lock()
