@@ -14,8 +14,8 @@ use crate::error::ConfigError;
 pub use proxy_files::{is_stdout_path, plan_proxy_file_transfer};
 pub use remote::{
     cache_is_fresh, default_cache_dir, fetch_remote_file, fetch_remote_files_if_present,
-    invalidate_database_snapshot, now_secs, CacheMeta, RemoteProxyTargets, SshTarget,
-    REMOTE_PATH_PREFIX,
+    invalidate_database_snapshot, now_secs, refresh_database_snapshot, CacheMeta,
+    RemoteProxyTargets, SshTarget, REMOTE_PATH_PREFIX,
 };
 
 #[derive(Debug, Clone)]
@@ -518,12 +518,7 @@ fn refresh_remote_database(
     remote_store_path: &str,
     cache_dir: &Path,
 ) -> Result<(), ConfigError> {
-    fetch_remote_files_if_present(
-        ssh,
-        remote_store_path,
-        &["void.db", "void.db-wal", "void.db-shm"],
-        cache_dir,
-    )
+    refresh_database_snapshot(ssh, remote_store_path, cache_dir)
 }
 
 fn remote_daemon_running(ssh: &SshTarget, remote_store_path: &str) -> bool {

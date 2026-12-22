@@ -286,6 +286,208 @@ mod fake_ssh_tests {
         assert!(msg.contains("permission denied"), "stderr surfaced: {msg}");
     }
 
+    /// Fake ssh that runs the remote command locally.
+    fn local_ssh(dir: &std::path::Path) {
+        write_script(
+            dir,
+            "ssh",
+            "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+        );
+    }
+
+    /// A WAL-mode "server" database whose last rows are still in the WAL.
+    fn server_db(store: &std::path::Path) -> rusqlite::Connection {
+        std::fs::create_dir_all(store).unwrap();
+        drop(crate::db::Database::open(&store.join("void.db")).unwrap());
+        let conn = rusqlite::Connection::open(store.join("void.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE t(x INTEGER); CREATE TABLE counter(n INTEGER);
+             INSERT INTO counter VALUES (0);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "BEGIN; INSERT INTO t VALUES (1); UPDATE counter SET n = n + 1; COMMIT;",
+        )
+        .unwrap();
+    }
+
+    fn count(path: &std::path::Path) -> (i64, i64) {
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        let counter: i64 = conn
+            .query_row("SELECT n FROM counter", [], |r| r.get(0))
+            .unwrap();
+        (rows, counter)
+    }
+
+    #[test]
+    fn snapshot_is_one_self_contained_file_including_wal_content() {
+        use crate::store::refresh_database_snapshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        local_ssh(dir.path());
+        let store = dir.path().join("server store");
+        let server = server_db(&store);
+        insert(&server);
+        insert(&server);
+        assert!(store.join("void.db-wal").exists(), "rows still in the WAL");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        // Stale sidecars from an older copy must not be paired with the new file.
+        std::fs::write(cache.join("void.db-wal"), b"stale").unwrap();
+
+        with_path_prefix(dir.path(), || {
+            refresh_database_snapshot(&target(22), store.to_str().unwrap(), &cache).unwrap()
+        });
+
+        assert_eq!(count(&cache.join("void.db")), (2, 2));
+        assert!(!cache.join("void.db-wal").exists());
+        assert!(!cache.join("void.db-shm").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "void.db")
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left: {leftovers:?}");
+        let staging: Vec<_> = std::fs::read_dir(store.join("staging")).unwrap().collect();
+        assert!(staging.is_empty(), "remote snapshot file deleted");
+    }
+
+    #[test]
+    fn snapshot_replaces_the_file_so_open_readers_keep_their_copy() {
+        use crate::store::refresh_database_snapshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        local_ssh(dir.path());
+        let store = dir.path().join("store");
+        let server = server_db(&store);
+        insert(&server);
+        let cache = dir.path().join("cache");
+        let refresh = || {
+            with_path_prefix(dir.path(), || {
+                refresh_database_snapshot(&target(22), store.to_str().unwrap(), &cache).unwrap()
+            })
+        };
+        refresh();
+        let reader = rusqlite::Connection::open_with_flags(
+            cache.join("void.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        insert(&server);
+        refresh();
+        let old: i64 = reader
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old, 1, "open reader still sees its own snapshot");
+        assert_eq!(count(&cache.join("void.db")), (2, 2));
+    }
+
+    #[test]
+    fn snapshot_is_consistent_under_a_concurrent_writer() {
+        use crate::store::refresh_database_snapshot;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        local_ssh(dir.path());
+        let store = dir.path().join("store");
+        drop(server_db(&store));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            let path = store.join("void.db");
+            std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(path).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                conn.execute_batch("PRAGMA wal_autocheckpoint=20;").unwrap();
+                while !stop.load(Ordering::SeqCst) {
+                    insert(&conn);
+                }
+            })
+        };
+        let cache = dir.path().join("cache");
+        for _ in 0..5 {
+            with_path_prefix(dir.path(), || {
+                refresh_database_snapshot(&target(22), store.to_str().unwrap(), &cache).unwrap()
+            });
+            let (rows, counter) = count(&cache.join("void.db"));
+            assert_eq!(rows, counter, "no torn transaction");
+        }
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_without_sqlite_tools_falls_back_to_a_checked_file_copy() {
+        use crate::store::refresh_database_snapshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        // The server lacks sqlite3/python3: the snapshot script exits 3.
+        write_script(
+            dir.path(),
+            "ssh",
+            "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in *.backup*) exit 3;; esac\nexec sh -c \"$last\"\n",
+        );
+        // Fake scp copies `host:path` to the local destination.
+        write_script(
+            dir.path(),
+            "scp",
+            "#!/bin/sh\nn=$#; i=0\nfor a; do i=$((i+1)); [ $i -eq $((n-1)) ] && src=\"$a\"; dst=\"$a\"; done\ncp \"${src#*:}\" \"$dst\"\n",
+        );
+        let store = dir.path().join("store");
+        let server = server_db(&store);
+        insert(&server);
+        let cache = dir.path().join("cache");
+
+        with_path_prefix(dir.path(), || {
+            refresh_database_snapshot(&target(22), store.to_str().unwrap(), &cache).unwrap()
+        });
+
+        assert_eq!(count(&cache.join("void.db")), (1, 1));
+        assert!(!cache.join("void.db-wal").exists());
+    }
+
+    #[test]
+    fn snapshot_rejects_an_older_schema_and_a_missing_database() {
+        use crate::store::refresh_database_snapshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        local_ssh(dir.path());
+        let cache = dir.path().join("cache");
+
+        let missing = dir.path().join("empty");
+        std::fs::create_dir_all(&missing).unwrap();
+        let err = with_path_prefix(dir.path(), || {
+            refresh_database_snapshot(&target(22), missing.to_str().unwrap(), &cache).unwrap_err()
+        });
+        assert!(err.to_string().contains("no database"), "{err}");
+
+        let old = dir.path().join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        rusqlite::Connection::open(old.join("void.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER NOT NULL);
+                 INSERT INTO schema_version VALUES (1);",
+            )
+            .unwrap();
+        let err = with_path_prefix(dir.path(), || {
+            refresh_database_snapshot(&target(22), old.to_str().unwrap(), &cache).unwrap_err()
+        });
+        assert!(err.to_string().contains("schema v1"), "{err}");
+        assert!(!cache.join("void.db").exists(), "nothing installed");
+    }
+
     #[test]
     fn execute_proxy_uploads_runs_mkdir_then_scp_in_order() {
         use crate::store::proxy_files::{execute_proxy_uploads, StagedUpload};

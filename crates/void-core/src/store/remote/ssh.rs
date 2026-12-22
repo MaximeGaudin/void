@@ -161,6 +161,30 @@ impl SshTarget {
             .map_err(|e| ConfigError::Remote(format!("ssh failed: {e}")))
     }
 
+    /// Run `remote_command` with its stdout streamed into `out` (created or
+    /// truncated), so a large payload never sits in memory. Returns the exit
+    /// status and the captured stderr.
+    pub fn run_remote_to_file(
+        &self,
+        remote_command: &str,
+        out: &Path,
+    ) -> Result<(std::process::ExitStatus, String), ConfigError> {
+        let file = std::fs::File::create(out)?;
+        let mut cmd = Command::new("ssh");
+        cmd.args(self.base_ssh_args());
+        cmd.arg(self.destination());
+        cmd.arg(remote_command);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(file);
+        let output = cmd
+            .output()
+            .map_err(|e| ConfigError::Remote(format!("ssh failed: {e}")))?;
+        Ok((
+            output.status,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+
     pub fn scp_to(&self, local_path: &Path, remote_path: &str) -> Result<(), ConfigError> {
         // scp does not expand `~` on the remote destination; resolve to an absolute path.
         let resolved_remote = if remote_path.starts_with('~') {
