@@ -111,10 +111,22 @@ fn is_homebrew_managed(exe_path: &std::path::Path) -> bool {
     exe_path.components().any(|c| c.as_os_str() == "Cellar")
 }
 
+/// The real file behind `path`. On macOS `current_exe()` returns the path the
+/// process was launched through, so Homebrew's `<prefix>/bin/void` symlink is
+/// not resolved into the Cellar; canonicalise before checking or replacing.
+fn resolve_exe(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// This process's executable with symlinks resolved.
+fn current_exe_resolved() -> anyhow::Result<std::path::PathBuf> {
+    Ok(resolve_exe(&std::env::current_exe()?))
+}
+
 /// Best-effort Homebrew check for `void doctor`'s note, using this process's
 /// own executable rather than a hypothetical path.
 pub fn current_exe_is_homebrew_managed() -> bool {
-    std::env::current_exe()
+    current_exe_resolved()
         .map(|p| is_homebrew_managed(&p))
         .unwrap_or(false)
 }
@@ -175,7 +187,8 @@ fn extract_archive(archive: &Path, dest: &Path) -> anyhow::Result<()> {
 /// an open executable's *contents*, but does allow renaming it out of the
 /// way first, which is the standard self-update trick on that platform.
 fn install_binary(new_bin: &Path) -> anyhow::Result<()> {
-    let current_exe = std::env::current_exe()?;
+    // Replace the real file, not a symlink pointing at it.
+    let current_exe = current_exe_resolved()?;
 
     #[cfg(unix)]
     {
@@ -227,7 +240,7 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
 
     eprintln!("New version available: {latest}");
 
-    if is_homebrew_managed(&std::env::current_exe()?) {
+    if is_homebrew_managed(&current_exe_resolved()?) {
         eprintln!(
             "This void was installed via Homebrew. Run `brew upgrade void` instead of `void update`: \
              self-replacing a Homebrew-managed binary in place would leave `brew` thinking it still has \
@@ -390,6 +403,21 @@ mod tests {
         assert!(!is_homebrew_managed(std::path::Path::new(
             "/usr/local/bin/void"
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_detected_through_bin_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Cellar/void/1.0.0/bin");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("void"), b"bin").unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        let link = dir.path().join("bin/void");
+        std::os::unix::fs::symlink(real.join("void"), &link).unwrap();
+
+        assert!(!is_homebrew_managed(&link));
+        assert!(is_homebrew_managed(&resolve_exe(&link)));
     }
 
     #[test]
