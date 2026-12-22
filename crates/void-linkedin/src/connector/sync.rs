@@ -364,45 +364,21 @@ async fn sync_incremental(
     profile_cache: &mut ProfileCache,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
-    let started = chrono::Utc::now();
-    let mut chat_cursor: Option<String> = None;
-
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-
-        let page = client
-            .list_chats(account_id, chat_cursor.as_deref(), after, CHAT_PAGE_LIMIT)
-            .await?;
-
-        for chat in &page.items {
-            if cancel.is_cancelled() {
-                break;
-            }
-            sync_chat_messages(
-                &mut SyncCtx {
-                    client,
-                    account_id,
-                    db,
-                    connection_id,
-                    profile_cache,
-                },
-                chat,
-                after,
-                cancel,
-            )
-            .await?;
-        }
-
-        chat_cursor = page.cursor;
-        if chat_cursor.is_none() {
-            break;
-        }
-    }
-    if !cancel.is_cancelled() {
-        advance_watermark(db, connection_id, started)?;
-    }
+    // The same chat walk as a catch-up, without the progress bar.
+    let after = after
+        .map(str::to_string)
+        .unwrap_or_else(|| backfill_cutoff_iso(backfill_days));
+    sync_chats_with_progress(ChatSyncParams {
+        client,
+        account_id,
+        db,
+        connection_id,
+        after: &after,
+        profile_cache,
+        cancel,
+        show_progress: false,
+    })
+    .await?;
 
     if let Err(e) = posts_sync::sync_posts_incremental(
         client,
