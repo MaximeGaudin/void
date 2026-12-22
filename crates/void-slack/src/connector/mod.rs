@@ -17,6 +17,7 @@ mod files;
 mod mapping;
 mod socket_mode;
 mod sync;
+mod users;
 
 #[cfg(test)]
 mod socket_tests;
@@ -24,6 +25,8 @@ mod socket_tests;
 mod sync_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod users_tests;
 
 #[allow(unused_imports)] // used by tests
 pub(crate) use mapping::{build_metadata, map_conversation, parse_ts};
@@ -45,6 +48,8 @@ pub struct SlackConnector {
     /// Last error that makes event-subscription auto-repair impossible
     /// (rejected refresh token), reported by `health_check`.
     pub(crate) config_token_error: Mutex<Option<String>>,
+    /// Workspace users, shared by every sync path.
+    pub(crate) users: users::UserDirectory,
 }
 
 fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
@@ -93,6 +98,7 @@ impl SlackConnector {
             manifest_base_url: crate::manifest::SLACK_API_BASE.to_string(),
             config_token_unsaved: AtomicBool::new(false),
             config_token_error: Mutex::new(None),
+            users: users::UserDirectory::default(),
         })
     }
 
@@ -184,7 +190,11 @@ impl SlackConnector {
         if self.config_token_unsaved.load(Ordering::SeqCst) {
             // Memory holds the only valid token: retry the write instead of
             // replacing it with the consumed one from disk.
-            let pending = self.config_refresh_token.lock().ok().and_then(|t| t.clone());
+            let pending = self
+                .config_refresh_token
+                .lock()
+                .ok()
+                .and_then(|t| t.clone());
             if let Some(token) = pending {
                 if self.persist_config_refresh_token(&token).is_ok() {
                     self.config_token_unsaved.store(false, Ordering::SeqCst);

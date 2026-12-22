@@ -48,13 +48,7 @@ impl SlackConnector {
         loop {
             let resp = self.api.users_list(cursor.as_deref(), 200).await?;
             for user in &resp.members {
-                let profile = user.profile.as_ref();
-                let name = profile
-                    .and_then(|p| p.display_name.clone().filter(|n| !n.is_empty()))
-                    .or_else(|| user.real_name.clone())
-                    .unwrap_or_else(|| user.name.clone());
-                let avatar_url = profile.and_then(|p| p.image_72.clone());
-                cache.insert(user.id.clone(), CachedUser { name, avatar_url });
+                cache.insert(user.id.clone(), super::users::cached_user_from(user));
             }
 
             cursor = resp
@@ -132,7 +126,7 @@ impl SlackConnector {
         default_oldest: &str,
         label: &str,
     ) -> anyhow::Result<usize> {
-        let user_cache = self.prefetch_users().await?;
+        let user_cache = self.users().await;
 
         self.backfill_avatars(db, &user_cache).await;
 
@@ -167,7 +161,9 @@ impl SlackConnector {
 
             let cursor_key = history_cursor_key(&conv.id);
             let stored_cursor = db.get_sync_state(&self.connection_id, &cursor_key)?;
-            let oldest = stored_cursor.clone().unwrap_or_else(|| default_oldest.to_string());
+            let oldest = stored_cursor
+                .clone()
+                .unwrap_or_else(|| default_oldest.to_string());
 
             let mut complete = true;
             let mut all_messages = Vec::new();
@@ -330,7 +326,7 @@ impl SlackConnector {
 
         info!(connection_id = %self.connection_id, "syncing Slack saved-for-later items");
 
-        let user_cache = self.prefetch_users().await?;
+        let user_cache = self.users().await;
 
         let mut saved_external_ids = HashSet::new();
         let mut cursor: Option<String> = None;
@@ -484,7 +480,11 @@ impl SlackConnector {
         let prefix = format!("{}-thread-", self.connection_id);
         let mut threads: Vec<String> = Vec::new();
         for msg in db.list_messages(conversation_id, 10_000, Some(since), None)? {
-            if let Some(ts) = msg.context_id.as_deref().and_then(|c| c.strip_prefix(&prefix)) {
+            if let Some(ts) = msg
+                .context_id
+                .as_deref()
+                .and_then(|c| c.strip_prefix(&prefix))
+            {
                 if !threads.iter().any(|t| t == ts) {
                     threads.push(ts.to_string());
                 }

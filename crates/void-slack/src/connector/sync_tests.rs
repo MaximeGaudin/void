@@ -35,11 +35,15 @@ pub(crate) fn channel_json(id: &str, name: &str) -> serde_json::Value {
     })
 }
 
-pub(crate) async fn mount_users_and_channels(server: &MockServer, channels: Vec<serde_json::Value>) {
+pub(crate) async fn mount_users_and_channels(
+    server: &MockServer,
+    channels: Vec<serde_json::Value>,
+) {
     Mock::given(method("GET"))
         .and(path("/users.list"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "members": []})),
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "members": []})),
         )
         .mount(server)
         .await;
@@ -186,7 +190,8 @@ async fn history_pagination_has_no_page_cap() {
         let mut body = history(vec![(ts.as_str(), "m")]);
         if page + 1 < PAGES {
             body["has_more"] = serde_json::json!(true);
-            body["response_metadata"] = serde_json::json!({"next_cursor": format!("p{}", page + 1)});
+            body["response_metadata"] =
+                serde_json::json!({"next_cursor": format!("p{}", page + 1)});
         }
         let mock = Mock::given(method("GET"))
             .and(path("/conversations.history"))
@@ -207,7 +212,10 @@ async fn history_pagination_has_no_page_cap() {
     assert_eq!(failed, 0);
     for page in 0..PAGES {
         let id = format!("test-slack-17417{:05}.000100", page);
-        assert!(db.get_message(&id).unwrap().is_some(), "page {page} missing");
+        assert!(
+            db.get_message(&id).unwrap().is_some(),
+            "page {page} missing"
+        );
     }
 }
 
@@ -361,9 +369,10 @@ async fn rejected_config_token_is_reported() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/tooling.tokens.rotate"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            serde_json::json!({"ok": false, "error": "invalid_refresh_token"}),
-        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "invalid_refresh_token"})),
+        )
         .mount(&server)
         .await;
     let dir = tempfile::tempdir().unwrap();

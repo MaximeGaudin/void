@@ -1290,7 +1290,6 @@ fn build_socket_metadata_falls_back_to_channel_id_when_unnamed() {
 
 use super::MAX_UPLOAD_BYTES;
 
-
 /// Write a throwaway file and return its path.
 fn temp_upload_file(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("void-slack-up-{}-{tag}", std::process::id()));

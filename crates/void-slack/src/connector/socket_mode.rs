@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 
-use crate::connector::mapping::{map_conversation, parse_ts, CachedUser};
+use crate::connector::mapping::{map_conversation, parse_ts};
 use crate::connector::SlackConnector;
 
 /// Wall-clock idle timeout for the WebSocket connection. We use `SystemTime`
@@ -64,7 +64,12 @@ impl SlackConnector {
 
     /// Catch-up worker: waits for a disconnect signal, then catches up.
     /// Signals that arrive while it is busy are coalesced into one more run.
-    async fn reconnect_worker(&self, db: &Database, stop: &CancellationToken, work: &ReconnectWork) {
+    async fn reconnect_worker(
+        &self,
+        db: &Database,
+        stop: &CancellationToken,
+        work: &ReconnectWork,
+    ) {
         loop {
             tokio::select! {
                 _ = stop.cancelled() => return,
@@ -103,7 +108,8 @@ impl SlackConnector {
         cancel: &CancellationToken,
         work: &ReconnectWork,
     ) -> anyhow::Result<()> {
-        let user_cache = self.prefetch_users().await.unwrap_or_default();
+        // Warm the shared user directory (deduplicated with the catch-up).
+        self.users().await;
 
         loop {
             if cancel.is_cancelled() {
@@ -194,7 +200,7 @@ impl SlackConnector {
                                     }
                                     "events_api" => {
                                         if let Some(payload) = envelope.get("payload") {
-                                            self.handle_socket_event(payload, db, &user_cache).await;
+                                            self.handle_socket_event(payload, db).await;
                                         }
                                     }
                                     other => {
@@ -265,12 +271,7 @@ impl SlackConnector {
         }
     }
 
-    async fn handle_socket_event(
-        &self,
-        payload: &serde_json::Value,
-        db: &Database,
-        user_cache: &HashMap<String, CachedUser>,
-    ) {
+    pub(crate) async fn handle_socket_event(&self, payload: &serde_json::Value, db: &Database) {
         let event = match payload.get("event") {
             Some(e) => e,
             None => {
@@ -283,6 +284,10 @@ impl SlackConnector {
         };
 
         let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if event_type == "user_change" || event_type == "team_join" {
+            self.apply_user_event(event);
+            return;
+        }
         if event_type != "message" {
             void_core::status!(
                 "[slack:{}] event type '{}' (not message, skipping)",
@@ -374,16 +379,17 @@ impl SlackConnector {
             return;
         }
 
-        let cached = user_cache.get(user_id);
+        let cached = self.lookup_user(user_id).await;
         let sender_name = cached
+            .as_ref()
             .map(|u| u.name.clone())
             .unwrap_or_else(|| user_id.to_string());
-        let sender_avatar_url = cached.and_then(|u| u.avatar_url.clone());
+        let sender_avatar_url = cached.and_then(|u| u.avatar_url);
 
         let conv_id = format!("{}-{}", self.connection_id, channel_id);
 
         let conv = match self
-            .ensure_conversation_exists(db, channel_id, &conv_id, user_cache)
+            .ensure_conversation_exists(db, channel_id, &conv_id)
             .await
         {
             Ok(c) => c,
@@ -480,7 +486,6 @@ impl SlackConnector {
         db: &Database,
         channel_id: &str,
         conv_id: &str,
-        user_cache: &HashMap<String, CachedUser>,
     ) -> anyhow::Result<Conversation> {
         if let Some(existing) = db.get_conversation(conv_id)? {
             return Ok(existing);
@@ -492,7 +497,14 @@ impl SlackConnector {
         );
         match self.api.conversations_info(channel_id).await {
             Ok(slack_conv) => {
-                let conversation = map_conversation(&slack_conv, &self.connection_id, user_cache);
+                // A DM is named after the other person.
+                let mut dm_user = HashMap::new();
+                if let Some(uid) = slack_conv.user.as_deref() {
+                    if let Some(u) = self.lookup_user(uid).await {
+                        dm_user.insert(uid.to_string(), u);
+                    }
+                }
+                let conversation = map_conversation(&slack_conv, &self.connection_id, &dm_user);
                 db.upsert_conversation(&conversation)?;
                 debug!(conv_id, "created conversation from Socket Mode event");
                 Ok(conversation)
