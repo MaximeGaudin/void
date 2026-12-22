@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Inbox** — `void snooze <ids...> --until <time>` hides messages from the inbox until a given time, and `void unsnooze <ids...>` brings them back now (#151). Snoozing archives the message with its context group, as `void archive` does (Gmail: the `INBOX` label is removed). The sync daemon brings it back when the time passes, putting the Gmail `INBOX` label back, or earlier when a new message arrives in the group. `--until` takes `HH:MM`, `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, a Unix timestamp, `tomorrow`, weekday names and durations (`30m`, `3h`, `2d`, `1w`) in local time; in remote store mode the client resolves it before proxying. `void snooze --list` prints active snoozes. `void inbox` rows now carry `snoozed_until` and `resurfaced_at` (null unless set).
 
+### Changed
+
+- **Build** — the release workflow verifies the tag before building: it must look like `X.Y.Z`, match the `Cargo.toml` version, and point at a commit whose CI run passed, and `cargo test --locked` must pass on it. Release binaries are built with `--locked` and without a build cache, only the job that publishes the release holds a write token, every action is pinned to a commit SHA, the tag input never reaches a shell script directly, and a re-run can no longer replace the binaries of a published version. `scripts/check.sh` / `check.ps1` now run the same `--all` / `--locked` commands as CI.
+
 ### Fixed
 
 - **Setup** — renaming a connection in `void setup` moves its session and token files to the names the connector actually opens (`whatsapp-<new>.db`, `telegram-<new>.json`, `<new>-withings-token.json`, `<new>-token.json`), with their SQLite side files. Before, a string replace on the file name turned `whatsapp-whatsapp.db` into `perso-perso.db` and the pairing was lost. The new name is validated first (letters, digits and `. _ @ + -`, not already used by another connection), the rename is refused while the sync daemon runs or when a destination file exists, and a failed file move puts everything back.

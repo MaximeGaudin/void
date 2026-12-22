@@ -25,15 +25,15 @@ for arg in "$@"; do
   esac
 done
 
-echo "==> cargo fmt --check"
-cargo fmt --check
+echo "==> cargo fmt --all --check"
+cargo fmt --all --check
 
-echo "==> cargo clippy --all-targets -- -D warnings"
-cargo clippy --all-targets -- -D warnings
+echo "==> cargo clippy --all-targets --locked -- -D warnings"
+cargo clippy --all-targets --locked -- -D warnings
 
 if [ "$RUN_TESTS" -eq 1 ]; then
-  echo "==> cargo test"
-  cargo test
+  echo "==> cargo test --locked"
+  cargo test --locked
 else
   echo "==> cargo test (skipped via --no-test)"
 fi

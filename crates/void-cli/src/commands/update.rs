@@ -852,6 +852,75 @@ mod tests {
         .is_err());
     }
 
+    // A Windows checkout may turn the workflows' line endings into CRLF:
+    // normalise so the multi-line assertions hold on every OS.
+    static RELEASE_YML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        include_str!("../../../../.github/workflows/release.yml").replace("\r\n", "\n")
+    });
+    static CI_YML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        include_str!("../../../../.github/workflows/ci.yml").replace("\r\n", "\n")
+    });
+
+    #[test]
+    fn workflows_pin_every_action_to_a_commit_sha() {
+        for (name, yml) in [
+            ("release.yml", RELEASE_YML.as_str()),
+            ("ci.yml", CI_YML.as_str()),
+        ] {
+            for line in yml
+                .lines()
+                .filter(|l| l.trim_start().starts_with("- uses:"))
+            {
+                let reference = line.split('@').nth(1).unwrap_or("");
+                let sha = reference.split_whitespace().next().unwrap_or("");
+                assert!(
+                    sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+                    "{name}: action not pinned to a commit SHA: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn release_workflow_never_interpolates_inputs_into_scripts() {
+        for line in RELEASE_YML.lines().filter(|l| l.contains("inputs.")) {
+            let t = line.trim();
+            assert!(
+                t == "TAG: ${{ inputs.tag }}" || t == "ref: refs/tags/${{ inputs.tag }}",
+                "inputs used outside env/ref: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_workflow_is_gated_locked_and_least_privilege() {
+        assert!(RELEASE_YML.contains("permissions: {}"));
+        assert!(RELEASE_YML.contains("cargo build --release --locked"));
+        assert!(RELEASE_YML.contains("cargo test --locked"));
+        assert!(RELEASE_YML.contains("needs: verify"));
+        assert!(!RELEASE_YML.contains("--clobber"));
+        assert!(!RELEASE_YML.contains("rust-cache"));
+        assert!(CI_YML.contains("permissions:\n  contents: read"));
+    }
+
+    #[test]
+    fn release_matrix_produces_every_update_asset() {
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("windows", "x86_64"),
+        ] {
+            let asset = asset_name_for(os, arch).unwrap();
+            let stem = asset.trim_end_matches(".tar.gz").trim_end_matches(".zip");
+            assert!(
+                RELEASE_YML.contains(&format!("artifact: {stem}\n")),
+                "release.yml does not build {asset}"
+            );
+        }
+    }
+
     #[test]
     fn asset_name_matches_release_yml_matrix() {
         assert_eq!(

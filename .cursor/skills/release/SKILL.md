@@ -81,7 +81,7 @@ Windows:
 .\scripts\check.ps1
 ```
 
-The script mirrors `.github/workflows/ci.yml` exactly (sets `RUSTFLAGS=-D warnings`, runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`). Catching failures here avoids a push → fail → amend → force-push cycle.
+The script mirrors `.github/workflows/ci.yml` exactly (sets `RUSTFLAGS=-D warnings`, runs `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked`). Catching failures here avoids a push → fail → amend → force-push cycle.
 
 > `./scripts/build-install.sh` (step 6) already calls `check.sh` automatically before building. Pass `--skip-checks` / `-SkipChecks` to bypass it when iterating quickly.
 
@@ -130,7 +130,7 @@ git push origin HEAD
 git push origin X.Y.Z
 ```
 
-Then trigger the CI release workflow, which builds cross-platform binaries and creates the GitHub release automatically:
+Wait for the CI run of the pushed commit to pass (`gh run watch` on the `ci.yml` run): the release workflow refuses a commit without a successful CI run, a tag that does not match the `Cargo.toml` version, and a tag that is not `X.Y.Z` / `vX.Y.Z`. Then trigger the CI release workflow, which builds cross-platform binaries and creates the GitHub release automatically:
 
 ```bash
 gh workflow run release.yml -f tag=X.Y.Z
@@ -145,7 +145,9 @@ gh run watch $(gh run list --workflow=release.yml --limit=1 --json databaseId --
 The CI workflow (`release.yml`) handles:
 - Building binaries for macOS (arm64/amd64), Linux (arm64/amd64), and Windows (amd64)
 - Extracting the changelog section for the release notes
-- Creating (or updating) the GitHub release with all artifacts attached
+- Verifying the tag (format, `Cargo.toml` version, green CI on the commit) and running `cargo test --locked` before any build
+- Building with `--locked`, without a build cache, and attesting build provenance for every archive
+- Creating the GitHub release with all artifacts attached (a re-run adds missing assets but never replaces published ones)
 - Updating the Homebrew formula in `MaximeGaudin/homebrew-tap` — confirm this job didn't emit the "deploy key not set" warning, and spot-check the tap was bumped to X.Y.Z
 
 ## Checklist

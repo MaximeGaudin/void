@@ -15,17 +15,17 @@ if (-not $env:RUSTFLAGS) {
     $env:RUSTFLAGS = "-D warnings"
 }
 
-Write-Host "==> cargo fmt --check"
-cargo fmt --check
+Write-Host "==> cargo fmt --all --check"
+cargo fmt --all --check
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "==> cargo clippy --all-targets -- -D warnings"
-cargo clippy --all-targets -- -D warnings
+Write-Host "==> cargo clippy --all-targets --locked -- -D warnings"
+cargo clippy --all-targets --locked -- -D warnings
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if (-not $NoTest) {
-    Write-Host "==> cargo test"
-    cargo test
+    Write-Host "==> cargo test --locked"
+    cargo test --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     Write-Host "==> cargo test (skipped via -NoTest)"
