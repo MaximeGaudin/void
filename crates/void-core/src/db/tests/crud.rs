@@ -141,6 +141,45 @@ fn event_crud() {
 }
 
 #[test]
+fn event_ranges_are_half_open() {
+    let db = test_db();
+    let ev = |id: &str, start: i64, end: i64| CalendarEvent {
+        id: format!("c-{id}"),
+        connection_id: "c".into(),
+        connector: "calendar".into(),
+        external_id: id.into(),
+        title: id.into(),
+        description: None,
+        location: None,
+        start_at: start,
+        end_at: end,
+        all_day: false,
+        attendees: None,
+        status: None,
+        calendar_name: None,
+        meet_link: None,
+        metadata: None,
+    };
+    let midnight = 1_000_000;
+    let day = 86_400;
+    // 23:00-00:00 the day before, 00:00-01:00, a zero-length reminder at
+    // midnight, and an event starting exactly at the next midnight.
+    db.upsert_event(&ev("late", midnight - 3600, midnight)).unwrap();
+    db.upsert_event(&ev("early", midnight, midnight + 3600)).unwrap();
+    db.upsert_event(&ev("ping", midnight, midnight)).unwrap();
+    db.upsert_event(&ev("next", midnight + day, midnight + day + 60))
+        .unwrap();
+    let mut titles: Vec<String> = db
+        .list_events(Some(midnight), Some(midnight + day), None, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.title)
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["early", "ping"]);
+}
+
+#[test]
 fn sync_state_crud() {
     let db = test_db();
     db.set_sync_state("gmail-1", "history_id", "12345").unwrap();

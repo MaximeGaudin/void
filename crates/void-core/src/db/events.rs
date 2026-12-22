@@ -107,8 +107,12 @@ pub(super) fn list(
     limit: i64,
 ) -> Result<Vec<CalendarEvent>, DbError> {
     let mut f = super::filter::Filter::new();
-    f.bind_opt(" AND end_at >= ?", from)
-        .bind_opt(" AND start_at <= ?", to)
+    // Half-open overlap with [from, to): an event ending exactly at `from`
+    // (a 23:00-00:00 meeting seen from the next day) or starting exactly at
+    // `to` belongs to the neighbouring range, not this one. A zero-length
+    // event (end <= start) counts as one second where it starts.
+    f.bind_opt(" AND MAX(end_at, start_at + 1) > ?", from)
+        .bind_opt(" AND start_at < ?", to)
         .connection(conn, "connection_id", connection_filter)?
         .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
     let (tail, params) = f.page("start_at ASC", &limit, &0);

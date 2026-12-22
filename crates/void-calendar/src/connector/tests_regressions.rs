@@ -466,8 +466,8 @@ fn multi_day_all_day_event_covers_its_days() {
             .unwrap()
             .timestamp()
     };
-    assert_eq!(start, midnight("2026-01-05") + 1);
-    assert_eq!(end, midnight("2026-01-08") - 1);
+    assert_eq!(start, midnight("2026-01-05"));
+    assert_eq!(end, midnight("2026-01-08"));
 }
 
 // CAL-09: a poll reuses the in-memory token instead of re-reading the file.

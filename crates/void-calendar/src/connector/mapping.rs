@@ -110,14 +110,13 @@ pub(crate) fn parse_rfc3339(s: &str) -> i64 {
 }
 
 /// Stored bounds of an all-day event: Google's `start.date` (inclusive) and
-/// `end.date` (exclusive) in the user's time zone, pulled one second inside.
+/// `end.date` (exclusive) as midnights in the user's time zone.
 ///
-/// Day queries (`void calendar --day`, `week`) compare inclusively against
-/// local midnights: `end_at >= day_start AND start_at <= day_end`. Stored at
-/// UTC midnight, a 11 June birthday showed on 12 June in Paris and on
-/// 10 June in New York; stored at exact local midnights it would still touch
-/// the neighbouring days through the inclusive bounds. One second inside the
-/// local day matches exactly the days the event covers.
+/// Day queries compare against local midnights with half-open bounds
+/// (`[day_start, day_end)`), so these exact midnights match exactly the days
+/// the event covers. Stored at UTC midnight, an 11 June birthday showed on
+/// 12 June in Paris and on 10 June in New York. Rows stored by 0.16 builds
+/// one second inside the day still match the same days.
 pub(crate) fn all_day_bounds<Tz: chrono::TimeZone>(
     start: &str,
     end: Option<&str>,
@@ -139,7 +138,7 @@ pub(crate) fn all_day_bounds<Tz: chrono::TimeZone>(
             // Midnight skipped by a DST jump: fall back to UTC midnight.
             .unwrap_or_else(|| naive.and_utc().timestamp())
     };
-    (midnight(start_date) + 1, midnight(end_date) - 1)
+    (midnight(start_date), midnight(end_date))
 }
 
 pub(crate) fn parse_date(s: &str) -> i64 {
