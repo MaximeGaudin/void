@@ -454,7 +454,8 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
                 params![new_msg_id],
                 |_| Ok(()),
             )
-            .is_ok();
+            .optional()?
+            .is_some();
 
         if target_exists {
             conn.execute("DELETE FROM messages WHERE id = ?1", params![msg_id])?;
@@ -479,7 +480,8 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
                 params![new_conv_id],
                 |_| Ok(()),
             )
-            .is_ok();
+            .optional()?
+            .is_some();
 
         if target_exists {
             conn.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
