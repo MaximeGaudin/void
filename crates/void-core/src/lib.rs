@@ -10,6 +10,7 @@ pub mod http;
 pub mod links;
 pub mod log;
 pub mod models;
+pub mod poll;
 pub mod progress;
 pub mod store;
 pub mod sync;
