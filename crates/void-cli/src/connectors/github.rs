@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use void_core::config::{
 };
 use void_core::connector::Connector;
 
-use super::{ConnectorPlugin, ReplyIdStyle, SetupCtx};
+use super::{ConnectorPlugin, SetupCtx};
 
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 120;
 
@@ -18,20 +18,12 @@ inventory::submit! {
         menu_label: "GitHub",
         badge: "GH",
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
-        reply_id_style: ReplyIdStyle::MsgOnly,
-        supports_scheduling: false,
-        uses_daemon_rpc: false,
-        reauth_prompt: None,
-        session_files,
         build,
         setup,
         parse_settings,
         show_config,
+        ..ConnectorPlugin::DEFAULTS
     }
-}
-
-fn session_files(_store: &Path, _connection_id: &str) -> Vec<PathBuf> {
-    vec![]
 }
 
 fn build(

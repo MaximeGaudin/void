@@ -7,7 +7,7 @@ use void_core::config::{
 };
 use void_core::connector::Connector;
 
-use super::{ConnectorPlugin, ReplyIdStyle, SetupCtx};
+use super::{ConnectorPlugin, SetupCtx};
 
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
 
@@ -18,15 +18,11 @@ inventory::submit! {
         menu_label: "Google Calendar",
         badge: "CA",
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
-        reply_id_style: ReplyIdStyle::MsgOnly,
-        supports_scheduling: false,
-        uses_daemon_rpc: false,
-        reauth_prompt: None,
         session_files,
         build,
         setup,
-        parse_settings,
         show_config,
+        ..ConnectorPlugin::DEFAULTS
     }
 }
 
@@ -67,10 +63,6 @@ fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::
         ctx.store_path,
         ctx.add_only,
     ))
-}
-
-fn parse_settings(_table: &toml::Table) -> anyhow::Result<()> {
-    Ok(())
 }
 
 fn show_config(table: &toml::Table, out: &mut dyn std::fmt::Write) -> std::fmt::Result {

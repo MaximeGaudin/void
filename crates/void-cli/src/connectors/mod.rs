@@ -60,6 +60,32 @@ pub struct ConnectorPlugin {
     pub show_config: fn(&toml::Table, &mut dyn std::fmt::Write) -> std::fmt::Result,
 }
 
+impl ConnectorPlugin {
+    /// Defaults for the optional parts of a plugin, for struct-update syntax
+    /// in `inventory::submit!` (`..ConnectorPlugin::DEFAULTS`): no session
+    /// files, no settings to validate, nothing extra to show, no scheduling,
+    /// no daemon RPC, generic re-authentication. `id`, `aliases`,
+    /// `menu_label`, `badge`, `build` and `setup` must always be given.
+    pub const DEFAULTS: ConnectorPlugin = ConnectorPlugin {
+        id: "",
+        aliases: &[],
+        menu_label: "",
+        badge: "",
+        default_poll_interval_secs: None,
+        reply_id_style: ReplyIdStyle::MsgOnly,
+        supports_scheduling: false,
+        uses_daemon_rpc: false,
+        reauth_prompt: None,
+        session_files: |_, _| Vec::new(),
+        build: |connection, _, _| {
+            anyhow::bail!("connector {} cannot be built", connection.connector_type)
+        },
+        setup: |_| Box::pin(async { anyhow::bail!("this connector has no setup") }),
+        parse_settings: |_| Ok(()),
+        show_config: |_, _| Ok(()),
+    };
+}
+
 inventory::collect!(ConnectorPlugin);
 
 pub fn all() -> Vec<&'static ConnectorPlugin> {

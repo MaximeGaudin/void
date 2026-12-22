@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -15,16 +15,14 @@ inventory::submit! {
         aliases: &["slack", "sl"],
         menu_label: "Slack",
         badge: "SL",
-        default_poll_interval_secs: None,
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_scheduling: true,
-        uses_daemon_rpc: false,
         reauth_prompt: Some(reauth_prompt),
-        session_files,
         build,
         setup,
         parse_settings,
         show_config,
+        ..ConnectorPlugin::DEFAULTS
     }
 }
 
@@ -56,10 +54,6 @@ fn reauth_prompt(connection: &mut ConnectionConfig) -> anyhow::Result<()> {
     settings_set_opt_string(settings, "app_id", optional(&app_id));
     settings_set_opt_string(settings, "config_refresh_token", optional(&refresh_token));
     Ok(())
-}
-
-fn session_files(_store: &Path, _connection_id: &str) -> Vec<PathBuf> {
-    vec![]
 }
 
 fn build(
