@@ -37,6 +37,10 @@ pub struct CalendarConnector {
     pub(crate) calendar_ids: Vec<String>,
     pub(crate) store_path: std::path::PathBuf,
     pub(crate) poll_interval_secs: u64,
+    /// One HTTP client for the connector's lifetime (keep-alive between polls).
+    pub(crate) http: reqwest::Client,
+    /// The current access token, reused until a minute before it expires.
+    pub(crate) token: std::sync::Mutex<Option<void_gmail::auth::TokenCache>>,
     /// Test-only: point API calls at a mock server instead of Google,
     /// skipping the token cache.
     #[cfg(test)]
@@ -61,6 +65,8 @@ impl CalendarConnector {
             },
             store_path: store_path.to_path_buf(),
             poll_interval_secs,
+            http: void_gmail::api::build_http_client(),
+            token: std::sync::Mutex::new(None),
             #[cfg(test)]
             api_base_url: None,
         }

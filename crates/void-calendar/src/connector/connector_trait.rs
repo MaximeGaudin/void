@@ -29,6 +29,7 @@ impl Connector for CalendarConnector {
 
         let cache = void_gmail::auth::authorize_interactive(&creds, Some(super::SCOPES)).await?;
         cache.save(&token_path)?;
+        *self.token.lock().expect("token mutex") = None;
 
         let api = CalendarApiClient::new(&cache.access_token);
         let cals = api.list_calendars().await?;
@@ -48,6 +49,9 @@ impl Connector for CalendarConnector {
 
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(self.poll_interval_secs));
+        // After a slow poll (re-sync, window extension), wait a full period
+        // instead of firing the missed ticks back to back.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {

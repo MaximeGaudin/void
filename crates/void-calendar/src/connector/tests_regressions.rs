@@ -469,3 +469,22 @@ fn multi_day_all_day_event_covers_its_days() {
     assert_eq!(start, midnight("2026-01-05") + 1);
     assert_eq!(end, midnight("2026-01-08") - 1);
 }
+
+// CAL-09: a poll reuses the in-memory token instead of re-reading the file.
+#[tokio::test]
+async fn get_client_reuses_the_token_between_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = void_gmail::auth::token_cache_path(dir.path(), "cal");
+    void_gmail::auth::TokenCache {
+        access_token: "ya29.live".into(),
+        refresh_token: Some("1//r".into()),
+        expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+    }
+    .save(&token_path)
+    .unwrap();
+    let c = CalendarConnector::new("cal", None, vec![], dir.path(), 60);
+    c.get_client().await.unwrap();
+    std::fs::remove_file(&token_path).unwrap();
+    // The file is gone: only the cached token can serve this call.
+    c.get_client().await.expect("token served from memory");
+}

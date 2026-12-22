@@ -25,13 +25,30 @@ impl CalendarConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(CalendarApiClient::with_base_url("test-token", base_url));
         }
-        let access_token = void_gmail::auth::fresh_access_token(
-            &self.store_path,
-            &self.connection_id,
-            self.credentials_file.as_deref(),
-        )
-        .await?;
-        Ok(CalendarApiClient::new(&access_token))
+        let cached = self
+            .token
+            .lock()
+            .expect("token mutex")
+            .clone()
+            .filter(|t| !t.expires_within(60));
+        let token = match cached {
+            Some(token) => token,
+            None => {
+                let token = void_gmail::auth::fresh_token(
+                    &self.http,
+                    &self.store_path,
+                    &self.connection_id,
+                    self.credentials_file.as_deref(),
+                )
+                .await?;
+                *self.token.lock().expect("token mutex") = Some(token.clone());
+                token
+            }
+        };
+        Ok(CalendarApiClient::with_http(
+            self.http.clone(),
+            &token.access_token,
+        ))
     }
 
     fn sync_token_key(cal_id: &str) -> String {

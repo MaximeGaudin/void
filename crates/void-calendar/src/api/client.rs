@@ -28,6 +28,14 @@ impl CalendarApiClient {
         }
     }
 
+    /// A client reusing an existing HTTP client (and its connection pool).
+    pub fn with_http(http: reqwest::Client, access_token: &str) -> Self {
+        Self {
+            http,
+            ..Self::new(access_token)
+        }
+    }
+
     #[cfg(test)]
     pub fn with_base_url(access_token: &str, base_url: &str) -> Self {
         Self {
