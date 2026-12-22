@@ -92,6 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — plain-text messages (send, reply, drafts) are sent as `text/plain` with an HTML-escaped alternative, instead of as unescaped `text/html`. Text such as `Ask Jean <jean@example.com>` or `a < b && c > d` lost its angle-bracket parts for the recipient. Messages now always carry `MIME-Version: 1.0`.
 - **Gmail** — `void reply` (and reply-all drafts) answer to the `Reply-To` address when the message has one, instead of always to `From`, so replies to mailing lists, ticketing systems and "noreply" senders reach the right place. A reply to a message you sent goes to its recipients, and an existing `RE:` / `FWD:` prefix in any case is no longer doubled.
 
+### Changed
+
+- **Gmail** — the sync daemon keeps one HTTP connection, one rate-limiter store handle and the current access token between polls instead of rebuilding them (new TLS handshake, store re-open with migrations, token file read) every 30 seconds. With `gmail_poll_interval_secs` above 60 the "woke from sleep" full inbox refresh no longer runs on every ordinary tick (the threshold is now three poll periods), missed ticks are not fired back to back after a long refresh, and unknown inbox messages are fetched several at a time.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added

@@ -91,6 +91,14 @@ impl TokenCache {
         Ok(())
     }
 
+    /// Whether the access token expires within `margin_secs` (or has no
+    /// known expiry).
+    pub fn expires_within(&self, margin_secs: i64) -> bool {
+        self.expires_at
+            .map(|exp| chrono::Utc::now().timestamp() >= exp - margin_secs)
+            .unwrap_or(true)
+    }
+
     /// Keep `prior` when an incremental code exchange omitted `refresh_token`.
     pub fn preserve_refresh_token(&mut self, prior: Option<String>) {
         if self.refresh_token.is_none() {
@@ -271,15 +279,25 @@ pub async fn fresh_access_token(
     connection_id: &str,
     credentials_file: Option<&str>,
 ) -> Result<String, GmailError> {
+    let http = crate::api::build_http_client();
+    Ok(fresh_token(&http, store_path, connection_id, credentials_file)
+        .await?
+        .access_token)
+}
+
+/// [`fresh_access_token`], returning the whole cache entry (with its
+/// expiry) and reusing the caller's HTTP client for a refresh.
+pub async fn fresh_token(
+    http: &reqwest::Client,
+    store_path: &Path,
+    connection_id: &str,
+    credentials_file: Option<&str>,
+) -> Result<TokenCache, GmailError> {
     let token_path = token_cache_path(store_path, connection_id);
-    let mut cache = TokenCache::load(&token_path)?;
-    let is_expired = cache
-        .expires_at
-        .map(|exp| chrono::Utc::now().timestamp() >= exp - 60)
-        .unwrap_or(true);
-    if !is_expired {
+    let cache = TokenCache::load(&token_path)?;
+    if !cache.expires_within(60) {
         debug!(connection_id, "token fresh, reusing");
-        return Ok(cache.access_token);
+        return Ok(cache);
     }
     debug!(connection_id, "refreshing access token");
     let Some(refresh_token) = cache.refresh_token.clone() else {
@@ -288,10 +306,9 @@ pub async fn fresh_access_token(
         ));
     };
     let creds = load_client_credentials(credentials_file)?;
-    let http = crate::api::build_http_client();
-    cache = refresh_access_token(&http, &creds, &refresh_token).await?;
+    let cache = refresh_access_token(http, &creds, &refresh_token).await?;
     cache.save(&token_path)?;
-    Ok(cache.access_token)
+    Ok(cache)
 }
 
 /// Refresh the access token using the refresh token.

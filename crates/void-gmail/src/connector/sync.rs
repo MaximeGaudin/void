@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use futures_util::StreamExt;
+
 use tracing::{debug, info, warn};
 
 use void_core::db::Database;
@@ -15,6 +17,8 @@ use super::GmailConnector;
 const INBOX_PAGE_SIZE: u32 = 500;
 /// Safety cap on INBOX listing pages (20 × 500 = 10 000 messages).
 const INBOX_MAX_PAGES: u32 = 20;
+/// `messages.get` requests in flight while fetching unknown INBOX messages.
+const FETCH_CONCURRENCY: usize = 8;
 
 impl GmailConnector {
     pub(crate) async fn initial_sync(&self, db: &Database) -> anyhow::Result<()> {
@@ -109,21 +113,37 @@ impl GmailConnector {
             }
         }
 
+        // Fetch with a few requests in flight (the shared limiter still
+        // bounds the rate); store in listing order.
+        let fetched: Vec<(String, Result<GmailMessage, GmailError>)> =
+            futures_util::stream::iter(new_msg_ids.iter().cloned())
+                .map(|id| async move {
+                    let result = api.get_message(&id).await;
+                    (id, result)
+                })
+                .buffered(FETCH_CONCURRENCY)
+                .collect()
+                .await;
+
         // A large first pass can outlive the 1h access token `api` was built
-        // with: on 401, renew it via get_client() and keep using the new one.
+        // with: on 401, renew it once and retry those messages with it.
         let mut renewed: Option<GmailApiClient> = None;
-        for msg_id in &new_msg_ids {
-            let mut result = renewed.as_ref().unwrap_or(api).get_message(msg_id).await;
+        for (msg_id, mut result) in fetched {
             if result.as_ref().is_err_and(is_unauthorized) {
-                match self.get_client().await {
-                    Ok(fresh) => {
-                        info!(config_id = %self.config_id, "access token expired mid-refresh, renewed");
-                        result = fresh.get_message(msg_id).await;
-                        renewed = Some(fresh);
+                if renewed.is_none() {
+                    self.invalidate_token();
+                    match self.get_client().await {
+                        Ok(fresh) => {
+                            info!(config_id = %self.config_id, "access token expired mid-refresh, renewed");
+                            renewed = Some(fresh);
+                        }
+                        Err(e) => {
+                            warn!(config_id = %self.config_id, "failed to renew access token: {e}")
+                        }
                     }
-                    Err(e) => {
-                        warn!(config_id = %self.config_id, "failed to renew access token: {e}")
-                    }
+                }
+                if let Some(fresh) = &renewed {
+                    result = fresh.get_message(&msg_id).await;
                 }
             }
             match result {

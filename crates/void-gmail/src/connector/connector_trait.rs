@@ -7,9 +7,16 @@ use base64::Engine;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Slack:
+/// Minimum wall-clock gap treated as a hibernation (same rationale as Slack:
 /// `SystemTime` survives macOS sleep where the monotonic clock pauses).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+const MIN_IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+
+/// Gap between two ticks that means the machine slept: three poll periods,
+/// and never less than [`MIN_IDLE_THRESHOLD`]. A fixed 3 minutes made every
+/// tick of a 5-minute poll look like a wake-up and run a full INBOX refresh.
+fn idle_threshold(poll: Duration) -> Duration {
+    (poll * 3).max(MIN_IDLE_THRESHOLD)
+}
 /// Full INBOX reconciliation cadence. Incremental history can miss label
 /// changes (filtered history, dropped fetches), so local archive state is
 /// re-aligned with Gmail on this interval.
@@ -45,6 +52,7 @@ impl Connector for GmailConnector {
 
         let cache = auth::authorize_interactive(&creds, None).await?;
         cache.save(&token_path)?;
+        self.invalidate_token();
 
         let api = GmailApiClient::new(&cache.access_token)
             .with_store_limiter(&self.store_path, &self.config_id);
@@ -63,7 +71,12 @@ impl Connector for GmailConnector {
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         self.initial_sync(&db).await?;
 
-        let mut interval = tokio::time::interval(Duration::from_secs(self.poll_interval_secs));
+        let poll = Duration::from_secs(self.poll_interval_secs);
+        let idle_after = idle_threshold(poll);
+        let mut interval = tokio::time::interval(poll);
+        // After a long refresh, wait a full period instead of firing every
+        // missed tick back to back.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_sync = SystemTime::now();
         let mut last_refresh = SystemTime::now();
         loop {
@@ -74,7 +87,7 @@ impl Connector for GmailConnector {
                 }
                 _ = interval.tick() => {
                     let elapsed = last_sync.elapsed().unwrap_or_default();
-                    if elapsed > IDLE_THRESHOLD {
+                    if elapsed > idle_after {
                         warn!(
                             connection_id = %self.config_id,
                             idle_secs = elapsed.as_secs(),
@@ -444,6 +457,22 @@ fn sent_message_id(resp: crate::api::GmailMessage) -> anyhow::Result<String> {
              check the Sent folder before retrying"
         )
     })
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_threshold_scales_with_the_poll_period() {
+        assert_eq!(idle_threshold(Duration::from_secs(30)), MIN_IDLE_THRESHOLD);
+        // A 5-minute poll is not "idle" after one ordinary 5-minute tick.
+        assert_eq!(
+            idle_threshold(Duration::from_secs(300)),
+            Duration::from_secs(900)
+        );
+        assert!(idle_threshold(Duration::from_secs(300)) > Duration::from_secs(300));
+    }
 }
 
 async fn resolve_body_part(

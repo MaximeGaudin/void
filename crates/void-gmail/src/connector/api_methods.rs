@@ -15,14 +15,42 @@ impl GmailConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(GmailApiClient::with_base_url("test-token", base_url));
         }
-        let access_token = auth::fresh_access_token(
-            &self.store_path,
-            &self.config_id,
-            self.credentials_file.as_deref(),
-        )
-        .await?;
-        Ok(GmailApiClient::new(&access_token)
-            .with_store_limiter(&self.store_path, &self.config_id))
+        let cached = self
+            .token
+            .lock()
+            .expect("token mutex")
+            .clone()
+            .filter(|t| !t.expires_within(60));
+        let token = match cached {
+            Some(token) => token,
+            None => {
+                let token = auth::fresh_token(
+                    &self.http,
+                    &self.store_path,
+                    &self.config_id,
+                    self.credentials_file.as_deref(),
+                )
+                .await?;
+                *self.token.lock().expect("token mutex") = Some(token.clone());
+                token
+            }
+        };
+        let limiter = self
+            .limiter_store
+            .get_or_init(|| crate::api::open_limiter_store(&self.store_path))
+            .clone()
+            .map(|db| crate::api::StoreRateLimiter::new(db, self.config_id.clone()));
+        let api = GmailApiClient::with_http(self.http.clone(), &token.access_token);
+        Ok(match limiter {
+            Some(limiter) => api.with_limiter(limiter),
+            None => api,
+        })
+    }
+
+    /// Forget the in-memory access token (after a 401), so the next
+    /// [`Self::get_client`] reloads or refreshes it.
+    pub(crate) fn invalidate_token(&self) {
+        *self.token.lock().expect("token mutex") = None;
     }
 
     pub async fn search_api(
@@ -276,6 +304,7 @@ impl GmailConnector {
         let mut cache = auth::authorize_interactive(&creds, Some(&scopes)).await?;
         cache.preserve_refresh_token(prior_refresh);
         cache.save(&token_path)?;
+        self.invalidate_token();
         Ok(())
     }
 }

@@ -73,24 +73,21 @@ impl GmailApiClient {
     /// Missing or unreadable `void.db` fails open (no limiter). Tests using
     /// [`Self::with_base_url`] never attach one.
     pub fn with_store_limiter(self, store_path: &Path, connection_id: &str) -> Self {
-        let path = store_path.join("void.db");
-        if !path.exists() {
-            return self;
-        }
-        match Database::open(&path) {
-            Ok(db) => self.with_limiter(StoreRateLimiter::new(db, connection_id.to_string())),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %path.display(),
-                    "gmail: rate limiter unavailable, failing open"
-                );
-                self
-            }
+        match open_limiter_store(store_path) {
+            Some(db) => self.with_limiter(StoreRateLimiter::new(db, connection_id.to_string())),
+            None => self,
         }
     }
 
-    fn with_limiter(mut self, limiter: StoreRateLimiter) -> Self {
+    /// A client reusing an existing HTTP client (and its connection pool).
+    pub fn with_http(http: reqwest::Client, access_token: &str) -> Self {
+        Self {
+            http,
+            ..Self::new(access_token)
+        }
+    }
+
+    pub fn with_limiter(mut self, limiter: StoreRateLimiter) -> Self {
         self.limiter = Some(limiter);
         self
     }
@@ -598,6 +595,26 @@ impl GmailApiClient {
             .or_else(|| aliases.first());
 
         Ok(alias.and_then(|a| a.signature.clone()).unwrap_or_default())
+    }
+}
+
+/// Open the store backing the shared rate limiter. A missing or unreadable
+/// `void.db` fails open (no limiter).
+pub fn open_limiter_store(store_path: &Path) -> Option<std::sync::Arc<Database>> {
+    let path = store_path.join("void.db");
+    if !path.exists() {
+        return None;
+    }
+    match Database::open(&path) {
+        Ok(db) => Some(std::sync::Arc::new(db)),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "gmail: rate limiter unavailable, failing open"
+            );
+            None
+        }
     }
 }
 

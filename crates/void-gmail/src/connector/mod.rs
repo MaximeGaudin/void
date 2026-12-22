@@ -27,6 +27,14 @@ pub struct GmailConnector {
     store_path: std::path::PathBuf,
     poll_interval_secs: u64,
     my_email: std::sync::Mutex<Option<String>>,
+    /// One HTTP client for the connector's lifetime: keep-alive instead of a
+    /// new TCP + TLS handshake on every poll.
+    http: reqwest::Client,
+    /// The store backing the shared rate limiter, opened once.
+    limiter_store: std::sync::OnceLock<Option<std::sync::Arc<void_core::db::Database>>>,
+    /// The current access token, so a poll does not re-read the token file
+    /// until it is about to expire.
+    token: std::sync::Mutex<Option<auth::TokenCache>>,
     /// Test-only: point API calls at a mock server instead of Google,
     /// skipping the token cache.
     #[cfg(test)]
@@ -46,6 +54,9 @@ impl GmailConnector {
             store_path: store_path.to_path_buf(),
             poll_interval_secs,
             my_email: std::sync::Mutex::new(None),
+            http: crate::api::build_http_client(),
+            limiter_store: std::sync::OnceLock::new(),
+            token: std::sync::Mutex::new(None),
             #[cfg(test)]
             api_base_url: None,
         }

@@ -1,5 +1,6 @@
 //! Process-shared Gmail quota bucket (CLI + sync daemon, same store).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::{debug, warn};
@@ -15,12 +16,13 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// Token bucket persisted in SQLite `sync_state`.
 pub struct StoreRateLimiter {
-    db: Database,
+    db: Arc<Database>,
     connection_id: String,
 }
 
 impl StoreRateLimiter {
-    pub fn new(db: Database, connection_id: String) -> Self {
+    /// `db` is shared: a connector opens the store once, not once per call.
+    pub fn new(db: Arc<Database>, connection_id: String) -> Self {
         Self { db, connection_id }
     }
 
