@@ -105,7 +105,7 @@ async fn run_thread(args: &ThreadArgs) -> anyhow::Result<()> {
                         "timestamp": m.timestamp_rfc3339(),
                         "snippet": m.snippet,
                         "labels": m.label_ids,
-                        "body": m.text_body(),
+                        "body": m.display_body(),
                         "attachments": attachments,
                     })
                 })

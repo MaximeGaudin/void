@@ -419,12 +419,7 @@ impl GmailConnector {
         let sender_email = parse_email_address(&from);
         let sender_name = parse_email_name(&from);
 
-        let body = match (text_body, &html_body) {
-            (Some(text), _) if !looks_like_html(&text) => Some(text),
-            (Some(text), _) => Some(html_to_markdown(&text)),
-            (None, Some(html)) => Some(html_to_markdown(html)),
-            (None, None) => msg.snippet.clone(),
-        };
+        let body = display_body(text_body, html_body.as_deref(), msg.snippet.as_deref());
 
         let attachments = msg.file_attachments();
         let mut metadata = serde_json::Map::new();
@@ -492,6 +487,23 @@ impl GmailConnector {
             db.set_conversation_archived(&message.conversation_id, false)?;
         }
         Ok(())
+    }
+}
+
+/// The body shown for a message: the text part (converted when it is really
+/// HTML), else the HTML part as Markdown, else the snippet. Sync and
+/// [`GmailMessage::display_body`] share this rule, so a thread prints the
+/// same body whether it is read from the store or the API.
+pub(crate) fn display_body(
+    text: Option<String>,
+    html: Option<&str>,
+    snippet: Option<&str>,
+) -> Option<String> {
+    match (text, html) {
+        (Some(text), _) if !looks_like_html(&text) => Some(text),
+        (Some(text), _) => Some(html_to_markdown(&text)),
+        (None, Some(html)) => Some(html_to_markdown(html)),
+        (None, None) => snippet.map(str::to_string),
     }
 }
 

@@ -44,6 +44,17 @@ impl GmailMessage {
         self.body_part("text/html")?.inline_text()
     }
 
+    /// The body to show: text, else HTML converted to Markdown, else the
+    /// snippet (the rule sync uses for stored bodies). `text_body()` alone is
+    /// `None` for HTML-only mail.
+    pub fn display_body(&self) -> Option<String> {
+        crate::connector::display_body(
+            self.text_body(),
+            self.html_body().as_deref(),
+            self.snippet.as_deref(),
+        )
+    }
+
     /// Return the attachment_id for the text/plain part when data is absent (large body).
     pub fn text_body_attachment_id(&self) -> Option<String> {
         self.body_part("text/plain")?.external_attachment_id()
@@ -236,6 +247,24 @@ mod tests {
         assert_eq!(msg.text_body().as_deref(), Some("plain"));
         assert_eq!(msg.html_body().as_deref(), Some("<p>html</p>"));
         assert_eq!(msg.file_attachments().len(), 1);
+    }
+
+    #[test]
+    fn display_body_falls_back_to_html_then_snippet() {
+        let html_only: GmailMessage = serde_json::from_value(serde_json::json!({
+            "id": "m1", "snippet": "snip",
+            "payload": {"mimeType": "text/html",
+                        "body": {"data": URL_SAFE_NO_PAD.encode("<p>Your invoice is ready</p>")}}
+        }))
+        .unwrap();
+        assert_eq!(html_only.text_body(), None);
+        assert_eq!(
+            html_only.display_body().as_deref().map(str::trim),
+            Some("Your invoice is ready")
+        );
+        let empty: GmailMessage =
+            serde_json::from_value(serde_json::json!({"id": "m2", "snippet": "snip"})).unwrap();
+        assert_eq!(empty.display_body().as_deref(), Some("snip"));
     }
 
     #[test]
