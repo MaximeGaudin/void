@@ -28,7 +28,6 @@ pub fn message_exists(
 pub fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
     debug!(message_id = %msg.id, "upserting message");
     let now = chrono::Utc::now().timestamp();
-    let metadata = msg.metadata.as_ref().map(|v| v.to_string());
     let inserted = conn.execute(
         "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
@@ -49,34 +48,109 @@ pub fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             msg.is_saved as i32,
             msg.reply_to_id,
             msg.media_type,
-            metadata,
+            msg.metadata.as_ref().map(|v| v.to_string()),
             msg.context_id,
         ],
     )?;
     if inserted > 0 {
         return Ok(true);
     }
-    conn.execute(
-        "UPDATE messages SET
-            body = ?3,
-            connector = ?4,
-            sender_name = ?5,
-            sender_avatar_url = COALESCE(?6, sender_avatar_url),
-            media_type = ?7,
-            metadata = ?8,
-            context_id = COALESCE(?9, context_id)
-         WHERE connection_id = ?1 AND external_id = ?2",
-        params![
-            msg.connection_id,
-            msg.external_id,
-            msg.body,
-            msg.connector,
-            msg.sender_name,
-            msg.sender_avatar_url,
-            msg.media_type,
-            metadata,
-            msg.context_id,
-        ],
-    )?;
+    super::super::in_immediate_tx(conn, |conn| {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT metadata FROM messages WHERE connection_id = ?1 AND external_id = ?2",
+                params![msg.connection_id, msg.external_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let metadata = merge_local_metadata(
+            msg.metadata.as_ref(),
+            stored.and_then(|s| serde_json::from_str(&s).ok()).as_ref(),
+        )
+        .map(|v| v.to_string());
+        conn.execute(
+            "UPDATE messages SET
+                body = ?3,
+                connector = ?4,
+                sender_name = COALESCE(?5, sender_name),
+                sender_avatar_url = COALESCE(?6, sender_avatar_url),
+                media_type = ?7,
+                metadata = ?8,
+                context_id = COALESCE(?9, context_id)
+             WHERE connection_id = ?1 AND external_id = ?2",
+            params![
+                msg.connection_id,
+                msg.external_id,
+                msg.body,
+                msg.connector,
+                msg.sender_name,
+                msg.sender_avatar_url,
+                msg.media_type,
+                metadata,
+                msg.context_id,
+            ],
+        )?;
+        Ok(())
+    })?;
     Ok(false)
+}
+
+/// Metadata keys written by void itself (file cache state), never by a
+/// connector's server data.
+const LOCAL_KEYS: &[&str] = &["local_path", "download_skipped"];
+
+/// The connector's fresh metadata, with void's local keys carried over from the
+/// stored metadata wherever the fresh value does not set them.
+///
+/// Server data (files, reactions, ...) is replaced as before, so removed items
+/// disappear. Objects are merged recursively; array elements are paired by their
+/// `id` field, or by position when neither side has ids.
+fn merge_local_metadata(
+    fresh: Option<&serde_json::Value>,
+    stored: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut out = fresh?.clone();
+    if let Some(stored) = stored {
+        carry_local_keys(&mut out, stored);
+    }
+    Some(out)
+}
+
+fn carry_local_keys(fresh: &mut serde_json::Value, stored: &serde_json::Value) {
+    use serde_json::Value;
+    match (fresh, stored) {
+        (Value::Object(new), Value::Object(old)) => {
+            for key in LOCAL_KEYS {
+                if !new.contains_key(*key) {
+                    if let Some(v) = old.get(*key) {
+                        new.insert((*key).to_string(), v.clone());
+                    }
+                }
+            }
+            for (key, value) in new.iter_mut() {
+                if let Some(old_value) = old.get(key) {
+                    carry_local_keys(value, old_value);
+                }
+            }
+        }
+        (Value::Array(new), Value::Array(old)) => {
+            let id_of = |v: &Value| v.get("id").and_then(Value::as_str).map(str::to_owned);
+            let has_ids = new.iter().chain(old.iter()).any(|v| id_of(v).is_some());
+            let same_len = new.len() == old.len();
+            for (i, item) in new.iter_mut().enumerate() {
+                let old_item = if has_ids {
+                    id_of(item).and_then(|id| old.iter().find(|o| id_of(o).as_deref() == Some(&id)))
+                } else if same_len {
+                    old.get(i)
+                } else {
+                    None
+                };
+                if let Some(old_item) = old_item {
+                    carry_local_keys(item, old_item);
+                }
+            }
+        }
+        _ => {}
+    }
 }

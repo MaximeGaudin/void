@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security** — the message database is owner-only: opening it sets the store directory to `0700` and `void.db`, `void.db-wal` and `void.db-shm` to `0600`, including databases created by earlier versions with `0644`. Before, any local user of a shared host could read every synced message and hook log.
 - **Listings** — `--connection <id>` on `inbox`, `messages`, `search`, `contacts`, `channels`, `conversations`, `calendar` and `slack saved` matches that connection only when `<id>` is a connection ID: `--connection work` no longer returns the rows of `homework`. A value that is not a connection ID still matches as a substring. `%` and `_` in `--connection` and in `contacts` / `channels` `--search` are matched literally instead of as wildcards.
 - **Slack** — a message with several files whose first file was cached but a later one failed to download is retried on the next sync. The pending-download check looked for the text `local_path` anywhere in the message metadata, so one cached file hid the others forever.
+- **Messages** — re-syncing a message (edit, reaction, history window) keeps the local file-cache state (`local_path`, `download_skipped`) of its attachments, and no longer erases a known sender name when the connector does not send one. Before, the cached file was forgotten: downloaded again, and left on disk by the retention prune.
 
 ## [0.16.0] - 2026-11-15
 

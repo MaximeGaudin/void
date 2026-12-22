@@ -48,3 +48,72 @@ fn concurrent_upserts_of_one_message_report_new_once() {
     let news: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
     assert_eq!(news, 1, "exactly one handle sees the message as new");
 }
+
+#[test]
+fn resync_keeps_local_file_state_in_metadata() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "test-slack", "C"))
+        .unwrap();
+    let server = serde_json::json!({
+        "files": [
+            {"id": "F1", "url_private": "https://files.slack.com/1"},
+            {"id": "F2", "url_private": "https://files.slack.com/2"}
+        ],
+        "reactions": [{"name": "eyes"}]
+    });
+    let mut m = make_message("m", "c", "test-slack", "x", 1);
+    m.metadata = Some(server.clone());
+    db.upsert_message(&m).unwrap();
+
+    // void caches F1 and gives up on F2.
+    let mut local = server.clone();
+    local["files"][0]["local_path"] = "/cache/F1".into();
+    local["files"][1]["download_skipped"] = true.into();
+    db.update_message_metadata("m", &local).unwrap();
+
+    // The connector re-syncs the message (edit): fresh server metadata, files
+    // in another order, reactions removed.
+    let mut resync = m.clone();
+    resync.body = Some("edited".into());
+    resync.sender_name = None;
+    resync.metadata = Some(serde_json::json!({
+        "files": [
+            {"id": "F2", "url_private": "https://files.slack.com/2"},
+            {"id": "F1", "url_private": "https://files.slack.com/1"}
+        ]
+    }));
+    assert!(!db.upsert_message(&resync).unwrap());
+
+    let stored = db.get_message("m").unwrap().unwrap();
+    let meta = stored.metadata.unwrap();
+    assert_eq!(meta["files"][1]["local_path"], "/cache/F1");
+    assert_eq!(meta["files"][0]["download_skipped"], true);
+    assert!(
+        meta.get("reactions").is_none(),
+        "server data is still replaced"
+    );
+    assert_eq!(stored.body.as_deref(), Some("edited"));
+    assert_eq!(
+        stored.sender_name.as_deref(),
+        Some("Test Sender"),
+        "a missing sender name does not erase the known one"
+    );
+    assert!(db
+        .messages_pending_file_download("test-slack", "slack", 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn fresh_local_keys_win_over_stored_ones() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "test-slack", "C"))
+        .unwrap();
+    let mut m = make_message("m", "c", "test-slack", "x", 1);
+    m.metadata = Some(serde_json::json!({"files": [{"id": "F1", "local_path": "/old"}]}));
+    db.upsert_message(&m).unwrap();
+    m.metadata = Some(serde_json::json!({"files": [{"id": "F1", "local_path": "/new"}]}));
+    db.upsert_message(&m).unwrap();
+    let meta = db.get_message("m").unwrap().unwrap().metadata.unwrap();
+    assert_eq!(meta["files"][0]["local_path"], "/new");
+}
