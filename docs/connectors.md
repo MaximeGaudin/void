@@ -224,13 +224,17 @@ include_transcript = true
 |---------|---------|---------|
 | `api_key` | — | required; the key from Circleback → Settings → API |
 | `backfill_days` | 365 | how far back the first sync reaches |
-| `include_transcript` | `true` | import each speaker turn as a message; set to `false` to keep only notes and action items |
+| `include_transcript` | `true` | import the transcript (in five-minute chunks); set to `false` to keep only notes and action items |
 
 Each meeting yields one conversation named after the meeting, with:
 
 - a **notes** message: title, duration, attendees, meeting URL, then Circleback's summary
 - an **action items** message: a checklist with the assignee of each item
-- one message per **transcript** turn, attributed to the speaker, ordered by timestamp
+- the **transcript**, in messages of about five minutes of recording each: one
+  `[mm:ss] Speaker: text` line per turn, dated when the chunk starts, with its speakers as sender
+
+Only the notes message fires `new_message` hooks: the action items and the transcript are part of
+the same meeting event.
 
 Meetings still being processed by Circleback are skipped and picked up on a later poll. A meeting
 already imported is re-imported only when Circleback changes it, and its transcript is fetched once.

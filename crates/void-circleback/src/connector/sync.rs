@@ -169,19 +169,22 @@ async fn import_meeting(
 
     let conv = build_conversation(meeting, connection_id);
     db.upsert_conversation(&conv)?;
+    // The notes message is the meeting's one event for `new_message` hooks;
+    // the action items and transcript belong to it and are stored quietly.
     db.upsert_message(&build_notes_message(meeting, connection_id, &conv.id))?;
     if let Some(actions) = build_action_items_message(meeting, connection_id, &conv.id) {
-        db.upsert_message(&actions)?;
+        void_core::hooks::without_hooks_sync(|| db.upsert_message(&actions))?;
     }
 
     let mut turns_written = 0u64;
     let transcript_key = format!("transcript:{}", meeting.id);
     if include_transcript && db.get_sync_state(connection_id, &transcript_key)?.is_none() {
         let turns = client.transcript(&meeting.id).await?;
-        for msg in build_transcript_messages(meeting, &turns, connection_id, &conv.id) {
-            db.upsert_message(&msg)?;
-            turns_written += 1;
-        }
+        // The notes message above is the meeting's event; transcript chunks
+        // are part of it and must not wake a hook each.
+        let chunks = build_transcript_messages(meeting, &turns, connection_id, &conv.id);
+        void_core::hooks::without_hooks_sync(|| db.upsert_messages(&chunks))?;
+        turns_written += chunks.len() as u64;
         db.set_sync_state(connection_id, &transcript_key, &turns.len().to_string())?;
     }
 
@@ -390,7 +393,21 @@ pub fn build_action_items_message(
     Some(msg)
 }
 
-/// One message per speaker turn, timestamped from the meeting start.
+/// A transcript chunk closes once it spans this much of the recording...
+const CHUNK_SPAN_SECS: f64 = 5.0 * 60.0;
+/// ...or holds this many characters of speech.
+const CHUNK_MAX_CHARS: usize = 4_000;
+
+/// The transcript as a few messages of consecutive turns (about five minutes
+/// of recording each), one `[mm:ss] Speaker: text` line per turn.
+///
+/// One message per spoken turn made a one-hour meeting hundreds of rows (and,
+/// before hooks learnt about backfills, hundreds of hook runs). One message
+/// for the whole transcript would keep search matching, but every hit would
+/// be the entire meeting and the result would not say where in it the words
+/// were said. Five-minute chunks keep a search hit local, dated at the moment
+/// it was said and attributed to the speakers of that stretch, with ~20x
+/// fewer rows.
 pub fn build_transcript_messages(
     meeting: &Meeting,
     turns: &[TranscriptTurn],
@@ -398,32 +415,157 @@ pub fn build_transcript_messages(
     conv_id: &str,
 ) -> Vec<Message> {
     let start = meeting_start(meeting);
-    turns
+    let mut chunks: Vec<Vec<(usize, f64, &str, &str)>> = Vec::new();
+    let mut chars = 0usize;
+    for (i, turn) in turns.iter().enumerate() {
+        let text = turn.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let offset = turn.timestamp.unwrap_or(0.0).max(0.0);
+        let speaker = turn
+            .speaker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown speaker");
+        let full = chunks.last().is_some_and(|chunk| {
+            let first = chunk[0].1;
+            offset - first >= CHUNK_SPAN_SECS || chars + text.len() > CHUNK_MAX_CHARS
+        });
+        if full || chunks.is_empty() {
+            chunks.push(Vec::new());
+            chars = 0;
+        }
+        chars += text.len();
+        chunks
+            .last_mut()
+            .expect("a chunk was just pushed")
+            .push((i, offset, speaker, text));
+    }
+
+    chunks
         .iter()
         .enumerate()
-        .filter(|(_, t)| !t.text.trim().is_empty())
-        .map(|(i, t)| {
-            let offset = t.timestamp.unwrap_or(0.0).max(0.0);
-            let speaker = t
-                .speaker
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Unknown speaker");
-            let mut msg = base_message(meeting, connection_id, conv_id, &format!("t{i}"));
-            msg.sender = speaker.to_string();
-            msg.sender_name = Some(speaker.to_string());
-            msg.body = Some(t.text.trim().to_string());
-            msg.timestamp = start + offset.floor() as i64;
+        .map(|(n, chunk)| {
+            let first_offset = chunk[0].1;
+            let mut speakers: Vec<&str> = Vec::new();
+            for (_, _, speaker, _) in chunk {
+                if !speakers.contains(speaker) {
+                    speakers.push(speaker);
+                }
+            }
+            let body = chunk
+                .iter()
+                .map(|(_, offset, speaker, text)| {
+                    let secs = offset.floor() as i64;
+                    format!("[{:02}:{:02}] {speaker}: {text}", secs / 60, secs % 60)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut msg = base_message(meeting, connection_id, conv_id, &format!("tc{n}"));
+            if let [only] = speakers.as_slice() {
+                msg.sender = only.to_string();
+                msg.sender_name = Some(only.to_string());
+            } else {
+                msg.sender_name = Some(speakers.join(", "));
+            }
+            msg.body = Some(body);
+            msg.timestamp = start + first_offset.floor() as i64;
             msg.metadata = Some(serde_json::json!({
                 "kind": "transcript",
                 "meeting_id": meeting.id,
-                "turn": i,
-                "offset_secs": offset,
+                "chunk": n,
+                "first_turn": chunk[0].0,
+                "last_turn": chunk[chunk.len() - 1].0,
+                "offset_secs": first_offset,
+                "speakers": speakers,
             }));
             msg
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod poll_tests {
+    use super::*;
+    use void_core::test_fixtures::hooks::counting_hook_runner;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(crate) fn meeting_json(id: &str, created: &str, updated: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": "Weekly", "createdAt": created, "updatedAt": updated,
+            "duration": 1800.0, "notes": "Summary",
+            "actionItems": [{"id": 1, "title": "Ship"}]
+        })
+    }
+
+    pub(crate) async fn mount_meetings(server: &MockServer, meetings: Vec<serde_json::Value>) {
+        Mock::given(method("GET"))
+            .and(path("/meetings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(meetings))
+            .mount(server)
+            .await;
+    }
+
+    pub(crate) fn client(server: &MockServer) -> CirclebackClient {
+        CirclebackClient::with_base_url("k", server.uri())
+    }
+
+    pub(crate) const IMPORT: Import<'static> = Import {
+        connection_id: "cb",
+        backfill_days: 30,
+        include_transcript: true,
+    };
+
+    /// POLL-05: a meeting with a three-turn transcript fires one hook (the
+    /// notes), a re-import after an `updatedAt` change fires none, and the
+    /// transcript is fetched once.
+    #[tokio::test]
+    async fn a_meeting_fires_one_hook_and_its_transcript_none() {
+        let server = MockServer::start().await;
+        let created = chrono::Utc::now().to_rfc3339();
+        mount_meetings(&server, vec![meeting_json("m1", &created, "v1")]).await;
+        Mock::given(method("GET"))
+            .and(path("/meeting/m1/transcript"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"speaker": "Ada", "text": "One", "timestamp": 1.0},
+                {"speaker": "Bob", "text": "Two", "timestamp": 2.0},
+                {"speaker": "Ada", "text": "Three", "timestamp": 3.0}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        // A regular poll, not the first-run backfill.
+        db.set_sync_state(
+            "cb",
+            STATE_LAST_POLL,
+            &chrono::Utc::now().timestamp().to_string(),
+        )
+        .unwrap();
+        let (runner, runs) = counting_hook_runner();
+        db.set_hook_runner(runner);
+        let cancel = CancellationToken::new();
+
+        sync_once(&client(&server), &db, &IMPORT, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("cb", "circleback_cb_m1_tc0").unwrap());
+        assert_eq!(runs.settled_runs().await, vec!["cb-m1-notes".to_string()]);
+
+        server.reset().await;
+        mount_meetings(&server, vec![meeting_json("m1", &created, "v2")]).await;
+        sync_once(&client(&server), &db, &IMPORT, &cancel, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            runs.settled_runs().await.len(),
+            1,
+            "re-import does not notify"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -520,34 +662,50 @@ mod tests {
         assert!(build_action_items_message(&m, "cb", "cb-m1").is_none());
     }
 
+    fn turn(speaker: Option<&str>, text: &str, at: Option<f64>) -> TranscriptTurn {
+        TranscriptTurn {
+            speaker: speaker.map(String::from),
+            text: text.into(),
+            timestamp: at,
+        }
+    }
+
     #[test]
-    fn transcript_turns_become_speaker_messages() {
+    fn transcript_turns_are_grouped_into_chunks() {
         let turns = vec![
-            TranscriptTurn {
-                speaker: Some("Ada".into()),
-                text: "Hello".into(),
-                timestamp: Some(2.4),
-            },
-            TranscriptTurn {
-                speaker: None,
-                text: "   ".into(),
-                timestamp: Some(3.0),
-            },
-            TranscriptTurn {
-                speaker: None,
-                text: "Hi".into(),
-                timestamp: None,
-            },
+            turn(Some("Ada"), "Hello", Some(2.4)),
+            turn(None, "   ", Some(3.0)),
+            turn(None, "Hi", None),
+            turn(Some("Ada"), "Next topic", Some(400.0)),
         ];
         let msgs =
-            build_transcript_messages(&meeting(Some("n"), Some(60.0)), &turns, "cb", "cb-m1");
-        assert_eq!(msgs.len(), 2, "blank turns are dropped");
-        assert_eq!(msgs[0].sender, "Ada");
+            build_transcript_messages(&meeting(Some("n"), Some(600.0)), &turns, "cb", "cb-m1");
+        assert_eq!(msgs.len(), 2, "a new chunk every five minutes");
+        assert_eq!(
+            msgs[0].body.as_deref(),
+            Some("[00:02] Ada: Hello\n[00:00] Unknown speaker: Hi"),
+            "blank turns are dropped"
+        );
+        assert_eq!(msgs[0].sender_name.as_deref(), Some("Ada, Unknown speaker"));
         assert_eq!(msgs[0].timestamp, 1_789_048_800 + 2);
-        assert_eq!(msgs[0].external_id, "circleback_cb_m1_t0");
-        assert_eq!(msgs[1].sender, "Unknown speaker");
-        assert_eq!(msgs[1].external_id, "circleback_cb_m1_t2");
+        assert_eq!(msgs[0].external_id, "circleback_cb_m1_tc0");
+        assert_eq!(msgs[1].sender, "Ada", "a single speaker is the sender");
+        assert_eq!(msgs[1].body.as_deref(), Some("[06:40] Ada: Next topic"));
+        assert_eq!(msgs[1].external_id, "circleback_cb_m1_tc1");
         assert!(msgs.iter().all(|m| m.context_id.as_deref() == Some("m1")));
+    }
+
+    #[test]
+    fn a_long_stretch_of_speech_is_split_by_size() {
+        let long = "word ".repeat(500);
+        let turns: Vec<_> = (0..5)
+            .map(|i| turn(Some("Bob"), &long, Some(f64::from(i))))
+            .collect();
+        let msgs = build_transcript_messages(&meeting(Some("n"), Some(60.0)), &turns, "cb", "m");
+        assert!(msgs.len() >= 2);
+        assert!(msgs
+            .iter()
+            .all(|m| m.body.as_ref().unwrap().len() <= CHUNK_MAX_CHARS + 200));
     }
 
     #[test]
