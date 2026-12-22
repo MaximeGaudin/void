@@ -1279,6 +1279,42 @@ mod tests {
     }
 
     #[test]
+    fn body_scan_water_and_visceral_fat_are_labelled() {
+        let msg = measure_message(
+            &group(
+                0,
+                vec![
+                    Measure {
+                        value: 184,
+                        meas_type: 168,
+                        unit: -1,
+                    },
+                    Measure {
+                        value: 221,
+                        meas_type: 169,
+                        unit: -1,
+                    },
+                    Measure {
+                        value: 7,
+                        meas_type: 170,
+                        unit: 0,
+                    },
+                ],
+            ),
+            "health",
+            "health-measures",
+        );
+        let body = msg.body.unwrap();
+        assert!(body.contains("Extracellular water 18.4 kg"), "{body}");
+        assert!(body.contains("Intracellular water 22.1 kg"), "{body}");
+        assert!(body.contains("Visceral fat 7"), "{body}");
+        let meta = msg.metadata.unwrap();
+        let ecw = meta["measures"]["extracellular_water"].as_f64().unwrap();
+        assert!((ecw - 18.4).abs() < 1e-9, "{ecw}");
+        assert_eq!(meta["measures"]["visceral_fat"], 7.0);
+    }
+
+    #[test]
     fn measure_message_keeps_unknown_types_in_metadata() {
         let msg = measure_message(
             &group(
