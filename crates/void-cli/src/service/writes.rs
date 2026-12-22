@@ -506,6 +506,18 @@ pub fn mute(
         }
 
         for conv in matches {
+            // The mute lives in the connection's `ignore_conversations`: a
+            // conversation whose connection is not in this config cannot be
+            // (un)muted, and must not be reported as done.
+            if cfg.find_connection(&conv.connection_id).is_none() {
+                results.push(json!({
+                    "id": conv.id,
+                    "connection_id": conv.connection_id,
+                    "is_muted": conv.is_muted,
+                    "error": format!("connection '{}' is not in config.toml", conv.connection_id),
+                }));
+                continue;
+            }
             let changed = if mute {
                 cfg.add_ignore_conversation(&conv.connection_id, conv.external_id.clone())
             } else {
@@ -1619,6 +1631,33 @@ type = "slack"
         let entry = &listed["data"][0];
         assert_eq!(entry["id"], "100", "{entry}");
         assert!(entry.get("body").is_none(), "not the other message: {entry}");
+    }
+
+    #[test]
+    fn mute_reports_conversations_of_unknown_connections() {
+        let db = test_db();
+        seed_conversation(&db, "c1", "C1"); // connection "test-slack"
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let mut cfg = VoidConfig::default();
+        cfg.save(&config_path).unwrap();
+
+        let value = mute(
+            &db,
+            &mut cfg,
+            &config_path,
+            MuteParams {
+                targets: &["c1".to_string()],
+                unmute: false,
+                connection: None,
+                connector: None,
+            },
+        )
+        .unwrap();
+        let row = &value["data"][0];
+        assert_eq!(row["is_muted"], false, "{row}");
+        assert!(row["error"].as_str().unwrap().contains("test-slack"), "{row}");
+        assert!(!db.get_conversation("c1").unwrap().unwrap().is_muted);
     }
 
     #[test]

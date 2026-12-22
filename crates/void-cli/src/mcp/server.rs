@@ -843,6 +843,11 @@ impl VoidMcpServer {
         )
     )]
     async fn mute(&self, params: Parameters<MuteToolParams>) -> Result<CallToolResult, McpError> {
+        // The client profile of a remote store has no connections and its
+        // snapshot is read-only: `void mute` is proxied, this tool cannot be.
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
         let p = params.0;
         if p.targets.is_empty() {
             return Ok(tool_err("at least one target is required"));
