@@ -8,29 +8,16 @@ use wa_rs_proto::whatsapp::{ContextInfo, Message as WaMessage};
 
 use super::WhatsAppConnector;
 
-/// Maps MIME type and filename to wa_rs MediaType and default MIME string.
-pub(crate) fn determine_media_type(
-    mime: Option<&str>,
-    filename: &str,
-) -> (WaMediaType, &'static str) {
+/// Maps a file name to the wa_rs MediaType and the MIME announced for it.
+///
+/// Callers never pass a MIME type (no CLI path sets one), so the extension
+/// alone decides.
+pub(crate) fn determine_media_type(filename: &str) -> (WaMediaType, &'static str) {
     let ext = std::path::Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-
-    if let Some(m) = mime {
-        let m_lower = m.to_lowercase();
-        if m_lower.starts_with("image/") {
-            return (WaMediaType::Image, "image/jpeg");
-        }
-        if m_lower.starts_with("video/") {
-            return (WaMediaType::Video, "video/mp4");
-        }
-        if m_lower.starts_with("audio/") {
-            return (WaMediaType::Audio, "audio/ogg; codecs=opus");
-        }
-    }
 
     match ext.as_str() {
         "jpg" | "jpeg" => (WaMediaType::Image, "image/jpeg"),
@@ -239,24 +226,20 @@ pub(crate) struct PreparedMedia {
 /// / LGPL); otherwise its bytes go out with an honest MIME. An image the
 /// decoder cannot read (truncated, unusual encoding) is sent as a document
 /// rather than failing the whole send.
-pub(crate) fn prepare_media(
-    filename: &str,
-    data: Vec<u8>,
-    mime_type: Option<&str>,
-) -> PreparedMedia {
-    let (media_type, default_mime) = determine_media_type(mime_type, filename);
+pub(crate) fn prepare_media(filename: &str, data: Vec<u8>) -> PreparedMedia {
+    let (media_type, default_mime) = determine_media_type(filename);
     if media_type != WaMediaType::Image {
         return PreparedMedia {
             media_type,
             data,
-            mime: mime_type.unwrap_or(default_mime).to_string(),
+            mime: default_mime.to_string(),
             width: None,
             height: None,
             thumbnail: None,
         };
     }
 
-    let prepare_mime = heic_aware_declared_mime(filename, mime_type, default_mime);
+    let prepare_mime = heic_aware_declared_mime(filename, default_mime);
     let source_is_heif = looks_like_heif(&data)
         || prepare_mime.eq_ignore_ascii_case("image/heic")
         || prepare_mime.eq_ignore_ascii_case("image/heif");
@@ -299,7 +282,6 @@ pub(crate) async fn upload_and_build_media_message(
     client: &Client,
     path: &std::path::Path,
     caption: Option<&str>,
-    mime_type: Option<&str>,
     context_info: Option<ContextInfo>,
 ) -> anyhow::Result<WaMessage> {
     let size = tokio::fs::metadata(path)
@@ -325,7 +307,7 @@ pub(crate) async fn upload_and_build_media_message(
         width,
         height,
         thumbnail,
-    } = prepare_media(filename, data, mime_type);
+    } = prepare_media(filename, data);
 
     let limit = transfer_timeout(data.len() as u64);
     let upload = tokio::time::timeout(limit, client.upload(data, media_type))
@@ -413,14 +395,7 @@ pub(crate) async fn upload_and_build_media_message(
 /// transcode before upload. That announcement alone cannot tell
 /// `prepare_image` the *source* is HEIC, so the extension fills the gap
 /// when the caller did not pass an explicit HEIC MIME.
-fn heic_aware_declared_mime<'a>(
-    filename: &str,
-    mime_type: Option<&'a str>,
-    default_mime: &'a str,
-) -> &'a str {
-    if let Some(m) = mime_type {
-        return m;
-    }
+fn heic_aware_declared_mime(filename: &str, default_mime: &'static str) -> &'static str {
     let ext = std::path::Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())

@@ -95,17 +95,11 @@ impl WhatsAppConnector {
         info!(connection_id = %self.config_id, recipient_jid = %jid, "sending WhatsApp message via sync");
 
         let msg = match &content {
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
+            MessageContent::File { path, caption, .. } => {
                 upload_and_build_media_message(
                     &client,
                     path,
                     caption.as_deref(),
-                    mime_type.as_deref(),
                     None,
                 )
                 .await?
@@ -184,17 +178,11 @@ impl WhatsAppConnector {
         };
 
         let msg = match &content {
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
+            MessageContent::File { path, caption, .. } => {
                 upload_and_build_media_message(
                     &client,
                     path,
                     caption.as_deref(),
-                    mime_type.as_deref(),
                     context_info,
                 )
                 .await?

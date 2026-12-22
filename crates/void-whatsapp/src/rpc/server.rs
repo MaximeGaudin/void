@@ -291,21 +291,19 @@ async fn dispatch(
     handlers: &RwLock<HashMap<String, Arc<WhatsAppConnector>>>,
     request: RpcRequest,
 ) -> RpcResponse {
-    let id = request.id;
     let connection_id = request.connection_id.clone();
     let handler = handlers.read().await.get(&connection_id).cloned();
     let Some(connector) = handler else {
         return RpcResponse::error(
-            id,
             format!("no WhatsApp connection registered for '{connection_id}'"),
         );
     };
 
     match connector.dispatch_rpc(request.method).await {
-        Ok(result) => RpcResponse::ok(id, result),
+        Ok(result) => RpcResponse::ok(result),
         Err(e) => {
             error!(connection_id = %connection_id, error = %e, "WhatsApp RPC handler failed");
-            RpcResponse::error(id, e.to_string())
+            RpcResponse::error(e.to_string())
         }
     }
 }
@@ -339,7 +337,6 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         let req = RpcRequest {
-            id: 42,
             connection_id: "test".into(),
             method: RpcMethod::Send {
                 to: "33612345678".into(),
@@ -351,7 +348,6 @@ mod tests {
         cancel.cancel();
         server_task.await.unwrap();
 
-        assert_eq!(resp.id, 42);
         match resp.body {
             RpcResponseBody::Error { error } => {
                 assert!(
@@ -383,7 +379,6 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         let req = RpcRequest {
-            id: 1,
             connection_id: "missing".into(),
             method: RpcMethod::Send {
                 to: "336".into(),
@@ -506,7 +501,6 @@ mod tests {
         let endpoint = endpoint_path(&dir);
         assert!(endpoint.exists(), "live socket must survive the intruder");
         let req = RpcRequest {
-            id: 7,
             connection_id: "c".into(),
             method: RpcMethod::Send {
                 to: "336".into(),
@@ -554,7 +548,6 @@ mod tests {
         assert!(endpoint.exists(), "watchdog must rebind the deleted socket");
 
         let req = RpcRequest {
-            id: 8,
             connection_id: "c".into(),
             method: RpcMethod::Send {
                 to: "336".into(),

@@ -5,7 +5,6 @@ use void_core::models::MessageContent;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest {
-    pub id: u64,
     pub connection_id: String,
     #[serde(flatten)]
     pub method: RpcMethod,
@@ -48,13 +47,11 @@ pub enum RpcContent {
     File {
         path: String,
         caption: Option<String>,
-        mime_type: Option<String>,
     },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcResponse {
-    pub id: u64,
     #[serde(flatten)]
     pub body: RpcResponseBody,
 }
@@ -94,16 +91,14 @@ impl RpcResponse {
         Ok(serde_json::from_str(line.trim())?)
     }
 
-    pub fn ok(id: u64, result: RpcResult) -> Self {
+    pub fn ok(result: RpcResult) -> Self {
         Self {
-            id,
             body: RpcResponseBody::Ok { result },
         }
     }
 
-    pub fn error(id: u64, error: impl Into<String>) -> Self {
+    pub fn error(error: impl Into<String>) -> Self {
         Self {
-            id,
             body: RpcResponseBody::Error {
                 error: error.into(),
             },
@@ -114,12 +109,7 @@ impl RpcResponse {
 pub fn message_content_to_rpc(content: &MessageContent) -> RpcContent {
     match content {
         MessageContent::Text { body, .. } => RpcContent::Text { text: body.clone() },
-        MessageContent::File {
-            path,
-            caption,
-            mime_type,
-            ..
-        } => RpcContent::File {
+        MessageContent::File { path, caption, .. } => RpcContent::File {
             // The daemon runs in the store directory: a relative path must be
             // resolved here, against the caller's working directory.
             path: std::path::absolute(path)
@@ -127,7 +117,6 @@ pub fn message_content_to_rpc(content: &MessageContent) -> RpcContent {
                 .to_string_lossy()
                 .into_owned(),
             caption: caption.clone(),
-            mime_type: mime_type.clone(),
         },
     }
 }
@@ -149,14 +138,10 @@ pub fn check_rpc_content(content: &RpcContent) -> anyhow::Result<()> {
 pub fn rpc_to_message_content(content: RpcContent) -> MessageContent {
     match content {
         RpcContent::Text { text } => MessageContent::from_text(text),
-        RpcContent::File {
-            path,
-            caption,
-            mime_type,
-        } => MessageContent::File {
+        RpcContent::File { path, caption } => MessageContent::File {
             path: path.into(),
             caption,
-            mime_type,
+            mime_type: None,
             subject: None,
             append_signature: false,
             signature_from: None,
@@ -173,7 +158,6 @@ mod tests {
     #[test]
     fn request_round_trip_send() {
         let req = RpcRequest {
-            id: 7,
             connection_id: "whatsapp".into(),
             method: RpcMethod::Send {
                 to: "33612345678".into(),
@@ -190,7 +174,6 @@ mod tests {
     #[test]
     fn response_round_trip_media() {
         let resp = RpcResponse::ok(
-            3,
             RpcResult::MediaBytes {
                 data_base64: "AQID".into(),
             },
@@ -202,7 +185,7 @@ mod tests {
 
     #[test]
     fn response_error_round_trip() {
-        let resp = RpcResponse::error(1, "not connected");
+        let resp = RpcResponse::error("not connected");
         let line = resp.encode_line().unwrap();
         let parsed = RpcResponse::decode_line(&line).unwrap();
         assert_eq!(
@@ -216,7 +199,6 @@ mod tests {
     #[test]
     fn request_round_trip_reply_in_thread() {
         let req = RpcRequest {
-            id: 12,
             connection_id: "wa".into(),
             method: RpcMethod::Reply {
                 message_id: "120363@g.us:MSG1".into(),
@@ -231,7 +213,6 @@ mod tests {
     #[test]
     fn request_round_trip_download_media() {
         let req = RpcRequest {
-            id: 5,
             connection_id: "wa".into(),
             method: RpcMethod::DownloadMedia {
                 params: RpcDownloadParams {
@@ -284,7 +265,8 @@ mod tests {
             } => {
                 assert_eq!(path, std::path::PathBuf::from("/tmp/pic.jpg"));
                 assert_eq!(caption.as_deref(), Some("look"));
-                assert_eq!(mime_type.as_deref(), Some("image/jpeg"));
+                // The daemon detects the type from the file itself.
+                assert!(mime_type.is_none());
             }
             other => panic!("expected file, got {other:?}"),
         }
@@ -337,7 +319,6 @@ mod tests {
         assert!(check_rpc_content(&RpcContent::File {
             path,
             caption: None,
-            mime_type: None
         })
         .is_ok());
     }
@@ -347,7 +328,6 @@ mod tests {
         let content = RpcContent::File {
             path: "void.db".into(),
             caption: None,
-            mime_type: None,
         };
         let err = check_rpc_content(&content).unwrap_err();
         assert!(err.to_string().contains("relative"), "{err}");

@@ -102,22 +102,6 @@ impl OwnIdentity {
     }
 }
 
-/// Attributes for an inbound notes-to-self stanza (kept for reference / future use).
-#[allow(dead_code)]
-pub fn apply_self_chat_stanza_attrs(
-    stanza: &mut wa_rs_binary::node::Node,
-    own_lid: &Jid,
-    own_pn: &Jid,
-) {
-    stanza
-        .attrs
-        .insert("recipient".to_string(), own_lid.to_non_ad().to_string());
-    stanza.attrs.insert(
-        "peer_recipient_pn".to_string(),
-        own_pn.to_non_ad().to_string(),
-    );
-}
-
 pub async fn send_self_chat_message(
     client: &Arc<Client>,
     identity: &OwnIdentity,
@@ -132,17 +116,11 @@ pub async fn send_self_chat_message(
     let own_pn = parse_jid(own_pn)?;
 
     let msg = match &content {
-        MessageContent::File {
-            path,
-            caption,
-            mime_type,
-            ..
-        } => {
+        MessageContent::File { path, caption, .. } => {
             upload_and_build_media_message(
                 client,
                 path,
                 caption.as_deref(),
-                mime_type.as_deref(),
                 context_info,
             )
             .await?
@@ -233,25 +211,5 @@ mod tests {
         };
         id.update_from_message(&source);
         assert_eq!(id.lid_jid.as_deref(), Some("94004066660357@lid"));
-    }
-
-    #[test]
-    fn apply_self_chat_stanza_attrs_sets_recipient_fields() {
-        let own_lid = parse_jid("94004066660357@lid").unwrap();
-        let own_pn = parse_jid("33600000000@s.whatsapp.net").unwrap();
-        let mut stanza =
-            wa_rs_binary::node::Node::new("message", wa_rs_binary::node::Attrs::new(), None);
-        apply_self_chat_stanza_attrs(&mut stanza, &own_lid, &own_pn);
-        assert_eq!(
-            stanza.attrs.get("recipient").and_then(|v| v.as_str()),
-            Some("94004066660357@lid")
-        );
-        assert_eq!(
-            stanza
-                .attrs
-                .get("peer_recipient_pn")
-                .and_then(|v| v.as_str()),
-            Some("33600000000@s.whatsapp.net")
-        );
     }
 }

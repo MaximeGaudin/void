@@ -138,23 +138,23 @@ fn normalize_phone_strips_prefix() {
 #[test]
 fn determine_media_type_from_extension() {
     assert_eq!(
-        media::determine_media_type(None, "photo.jpg").0,
+        media::determine_media_type("photo.jpg").0,
         WaMediaType::Image
     );
     assert_eq!(
-        media::determine_media_type(None, "clip.mp4").0,
+        media::determine_media_type("clip.mp4").0,
         WaMediaType::Video
     );
     assert_eq!(
-        media::determine_media_type(None, "voice.ogg").0,
+        media::determine_media_type("voice.ogg").0,
         WaMediaType::Audio
     );
     assert_eq!(
-        media::determine_media_type(None, "doc.pdf").0,
+        media::determine_media_type("doc.pdf").0,
         WaMediaType::Document
     );
     assert_eq!(
-        media::determine_media_type(None, "file.unknown").0,
+        media::determine_media_type("file.unknown").0,
         WaMediaType::Document
     );
 }
@@ -600,72 +600,38 @@ fn normalize_phone_empty() {
 }
 
 #[test]
-fn determine_media_type_mime_priority_over_extension() {
-    // MIME wins even when the extension suggests a different type.
-    assert_eq!(
-        media::determine_media_type(Some("image/png"), "file.pdf").0,
-        WaMediaType::Image
-    );
-    assert_eq!(
-        media::determine_media_type(Some("video/mp4"), "file.jpg").0,
-        WaMediaType::Video
-    );
-    assert_eq!(
-        media::determine_media_type(Some("audio/ogg"), "file.txt").0,
-        WaMediaType::Audio
-    );
-}
-
-#[test]
-fn determine_media_type_mime_case_insensitive() {
-    assert_eq!(
-        media::determine_media_type(Some("IMAGE/JPEG"), "x").0,
-        WaMediaType::Image
-    );
-}
-
-#[test]
-fn determine_media_type_unknown_mime_falls_back_to_extension() {
-    // An unrecognized MIME type falls through to the extension check.
-    assert_eq!(
-        media::determine_media_type(Some("application/x-weird"), "clip.mp4").0,
-        WaMediaType::Video
-    );
-}
-
-#[test]
 fn determine_media_type_default_mime_strings() {
     // PNG announces image/png: claiming image/jpeg on PNG bytes broke rendering
     // on receiving clients. See determine_media_type_does_not_lie_about_png_gif_webp.
-    assert_eq!(media::determine_media_type(None, "a.png").1, "image/png");
-    assert_eq!(media::determine_media_type(None, "a.mp4").1, "video/mp4");
+    assert_eq!(media::determine_media_type("a.png").1, "image/png");
+    assert_eq!(media::determine_media_type("a.mp4").1, "video/mp4");
     assert_eq!(
-        media::determine_media_type(None, "a.ogg").1,
+        media::determine_media_type("a.ogg").1,
         "audio/ogg; codecs=opus"
     );
     // Each audio/video format announces its own MIME, not Ogg/Opus or MP4.
     assert_eq!(
-        media::determine_media_type(None, "a.mp3"),
+        media::determine_media_type("a.mp3"),
         (WaMediaType::Audio, "audio/mpeg")
     );
     assert_eq!(
-        media::determine_media_type(None, "a.m4a"),
+        media::determine_media_type("a.m4a"),
         (WaMediaType::Audio, "audio/mp4")
     );
     assert_eq!(
-        media::determine_media_type(None, "a.wav"),
+        media::determine_media_type("a.wav"),
         (WaMediaType::Document, "audio/wav")
     );
     assert_eq!(
-        media::determine_media_type(None, "a.mov"),
+        media::determine_media_type("a.mov"),
         (WaMediaType::Document, "video/quicktime")
     );
     assert_eq!(
-        media::determine_media_type(None, "a.avi"),
+        media::determine_media_type("a.avi"),
         (WaMediaType::Document, "video/x-msvideo")
     );
     assert_eq!(
-        media::determine_media_type(None, "a.bin").1,
+        media::determine_media_type("a.bin").1,
         "application/octet-stream"
     );
 }
@@ -674,7 +640,7 @@ fn determine_media_type_default_mime_strings() {
 fn determine_media_type_uppercase_extension() {
     // Extension is lowercased before matching.
     assert_eq!(
-        media::determine_media_type(None, "PHOTO.JPG").0,
+        media::determine_media_type("PHOTO.JPG").0,
         WaMediaType::Image
     );
 }
@@ -1153,15 +1119,15 @@ async fn a_send_that_returns_an_id_but_is_never_confirmed_is_a_failure() {
 fn determine_media_type_heic_and_heif_are_images() {
     // iPhone photos land as .heic/.heif and must not fall through to Document.
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heic").0,
+        media::determine_media_type("IMG_0042.heic").0,
         WaMediaType::Image
     );
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heif").0,
+        media::determine_media_type("IMG_0042.heif").0,
         WaMediaType::Image
     );
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.HEIC").0,
+        media::determine_media_type("IMG_0042.HEIC").0,
         WaMediaType::Image
     );
 }
@@ -1171,15 +1137,15 @@ fn determine_media_type_heic_and_heif_are_images() {
 fn determine_media_type_heic_declares_jpeg_because_we_transcode() {
     // With the `heic` feature we transcode before upload, so MIME is JPEG.
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heic").1,
+        media::determine_media_type("IMG_0042.heic").1,
         "image/jpeg"
     );
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heif").1,
+        media::determine_media_type("IMG_0042.heif").1,
         "image/jpeg"
     );
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.HEIC").1,
+        media::determine_media_type("IMG_0042.HEIC").1,
         "image/jpeg"
     );
 }
@@ -1189,11 +1155,11 @@ fn determine_media_type_heic_declares_jpeg_because_we_transcode() {
 fn determine_media_type_does_not_lie_about_heic_without_feature() {
     // Without libheif we must not announce image/jpeg over raw HEIC bytes.
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heic").1,
+        media::determine_media_type("IMG_0042.heic").1,
         "image/heic"
     );
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heif").1,
+        media::determine_media_type("IMG_0042.heif").1,
         "image/heif"
     );
 }
@@ -1201,11 +1167,11 @@ fn determine_media_type_does_not_lie_about_heic_without_feature() {
 #[test]
 fn determine_media_type_does_not_lie_about_png_gif_webp() {
     // Announcing image/jpeg on PNG bytes breaks rendering on receiving clients.
-    assert_eq!(media::determine_media_type(None, "a.png").1, "image/png");
-    assert_eq!(media::determine_media_type(None, "a.gif").1, "image/gif");
-    assert_eq!(media::determine_media_type(None, "a.webp").1, "image/webp");
-    assert_eq!(media::determine_media_type(None, "a.jpg").1, "image/jpeg");
-    assert_eq!(media::determine_media_type(None, "a.jpeg").1, "image/jpeg");
+    assert_eq!(media::determine_media_type("a.png").1, "image/png");
+    assert_eq!(media::determine_media_type("a.gif").1, "image/gif");
+    assert_eq!(media::determine_media_type("a.webp").1, "image/webp");
+    assert_eq!(media::determine_media_type("a.jpg").1, "image/jpeg");
+    assert_eq!(media::determine_media_type("a.jpeg").1, "image/jpeg");
 }
 
 // --- prepare_image: dimensions, thumbnail, HEIC transcoding ---
@@ -1694,7 +1660,7 @@ fn transfer_timeout_grows_with_size_and_is_capped() {
 /// that fails the whole send (WA-12).
 #[test]
 fn undecodable_image_is_sent_as_a_document() {
-    let prepared = media::prepare_media("broken.jpg", b"not really a jpeg".to_vec(), None);
+    let prepared = media::prepare_media("broken.jpg", b"not really a jpeg".to_vec());
     assert_eq!(prepared.media_type, WaMediaType::Document);
     assert_eq!(prepared.mime, "image/jpeg");
     assert_eq!(prepared.data, b"not really a jpeg");
@@ -1702,7 +1668,7 @@ fn undecodable_image_is_sent_as_a_document() {
 
 #[test]
 fn non_image_media_keeps_its_bytes_and_mime() {
-    let prepared = media::prepare_media("song.mp3", vec![1, 2, 3], None);
+    let prepared = media::prepare_media("song.mp3", vec![1, 2, 3]);
     assert_eq!(prepared.media_type, WaMediaType::Audio);
     assert_eq!(prepared.mime, "audio/mpeg");
     assert_eq!(prepared.data, vec![1, 2, 3]);

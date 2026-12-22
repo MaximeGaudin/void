@@ -13,12 +13,6 @@ use super::protocol::{
     RpcResult,
 };
 
-static REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_id() -> u64 {
-    REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 pub async fn send_message(
     store_path: &Path,
     connection_id: &str,
@@ -26,7 +20,6 @@ pub async fn send_message(
     content: MessageContent,
 ) -> anyhow::Result<String> {
     let request = RpcRequest {
-        id: next_id(),
         connection_id: connection_id.to_string(),
         method: RpcMethod::Send {
             to: to.to_string(),
@@ -47,7 +40,6 @@ pub async fn reply_message(
     in_thread: bool,
 ) -> anyhow::Result<String> {
     let request = RpcRequest {
-        id: next_id(),
         connection_id: connection_id.to_string(),
         method: RpcMethod::Reply {
             message_id: message_id.to_string(),
@@ -67,7 +59,6 @@ pub async fn download_media(
     params: RpcDownloadParams,
 ) -> anyhow::Result<Vec<u8>> {
     let request = RpcRequest {
-        id: next_id(),
         connection_id: connection_id.to_string(),
         method: RpcMethod::DownloadMedia { params },
     };

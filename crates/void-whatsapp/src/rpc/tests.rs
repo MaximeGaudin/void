@@ -141,7 +141,6 @@ async fn end_to_end_protocol_on_unix_socket() {
     let (cancel, server) = start_test_server(&dir, "wa").await;
 
     let req = RpcRequest {
-        id: 99,
         connection_id: "wa".into(),
         method: RpcMethod::Send {
             to: "336".into(),
@@ -162,7 +161,6 @@ async fn end_to_end_protocol_on_unix_socket() {
     let mut buf = String::new();
     stream.read_to_string(&mut buf).await.unwrap();
     let resp = crate::rpc::protocol::RpcResponse::decode_line(&buf).unwrap();
-    assert_eq!(resp.id, 99);
     assert!(matches!(resp.body, RpcResponseBody::Error { .. }));
 
     cancel.cancel();
@@ -186,7 +184,6 @@ async fn client_gives_up_on_a_daemon_that_never_answers() {
     });
 
     let request = RpcRequest {
-        id: 1,
         connection_id: "c".into(),
         method: RpcMethod::Send {
             to: "33612345678".into(),

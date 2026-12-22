@@ -1,10 +1,10 @@
 //! History sync, message handling, and QR rendering.
 
-use tracing::{debug, info};
+use tracing::debug;
 
 use wa_rs::proto_helpers::MessageExt;
 use wa_rs::types::message::MessageInfo;
-use wa_rs_proto::whatsapp::{Conversation as WaConversation, HistorySync, Message as WaMessage};
+use wa_rs_proto::whatsapp::{Conversation as WaConversation, Message as WaMessage};
 
 use void_core::db::Database;
 use void_core::models::*;
@@ -26,35 +26,12 @@ pub(super) fn is_system_message(msg: &WaMessage) -> bool {
             .is_some()
 }
 
-pub(super) fn handle_history_sync(
-    db: &Database,
-    connection_id: &str,
-    own_identity: &OwnIdentity,
-    history: &HistorySync,
-) -> anyhow::Result<()> {
-    let mut total_stored = 0u64;
-
-    for conv in &history.conversations {
-        total_stored += store_conversation(db, connection_id, own_identity, conv)?;
-    }
-
-    info!(
-        connection_id = %connection_id,
-        sync_type = history.sync_type,
-        stored = total_stored,
-        "history sync processed"
-    );
-    Ok(())
-}
-
 /// Stores one history conversation and its messages. Returns the number stored.
 ///
-/// Split out of `handle_history_sync`: `wa-rs` 0.2 never dispatches
-/// `Event::HistorySync`. It streams the backfill one conversation at a time as
-/// `Event::JoinedGroup(LazyConversation)` (see `history_sync.rs`, "Receive and
-/// dispatch lazy conversations as they come in"). The `Event::HistorySync`
-/// variant still exists in the enum, so the arm matching it kept compiling
-/// while silently receiving nothing.
+/// `wa-rs` 0.2 never dispatches `Event::HistorySync`. It streams the backfill
+/// one conversation at a time as `Event::JoinedGroup(LazyConversation)` (see
+/// `history_sync.rs`, "Receive and dispatch lazy conversations as they come
+/// in"), which is what this handles.
 ///
 /// Measured on a fresh pairing before the fix: 775 conversations parsed by
 /// `wa-rs`, 4 rows stored, and not a single "history sync" line in the log.

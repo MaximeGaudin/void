@@ -20,7 +20,7 @@ use void_core::db::Database;
 use super::lifecycle::TerminalReason;
 use super::presence::schedule_unavailable;
 use super::self_chat::OwnIdentity;
-use super::sync::{handle_history_sync, handle_message, render_qr, store_conversation};
+use super::sync::{handle_message, render_qr, store_conversation};
 
 /// Shared state of one connection's event handler.
 pub(crate) struct EventSink {
@@ -183,15 +183,6 @@ impl EventSink {
                         }
                     }
                     Err(e) => warn!("Failed to store history conversation: {e}"),
-                }
-            }
-            Event::HistorySync(history) => {
-                let Some(db) = self.db.as_deref() else {
-                    return;
-                };
-                let own_identity = self.own_identity.lock().expect("mutex").clone();
-                if let Err(e) = handle_history_sync(db, &self.config_id, &own_identity, history) {
-                    warn!("Failed to process history sync: {e}");
                 }
             }
             Event::MuteUpdate(mute) => {
