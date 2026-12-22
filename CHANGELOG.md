@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **WhatsApp** — `void download <id> --out <file>` streams WhatsApp media to the file (through a private part file renamed once complete) instead of holding it in memory, base64-encoded, in both the daemon and the CLI. `--out -` still writes the bytes to stdout.
 - **Sync daemon** — while `void sync` runs, `void send`, `reply` and `forward` (and the MCP tools) go through the daemon's connection for every connector it runs, not only WhatsApp. Telegram no longer opens a second MTProto connection on the same session file for each command, and the daemon's own Telegram operations reuse its sync connection. A connection the daemon does not run is used directly, as before.
 - **MCP** — the `send` and `reply` tools return the same `data` as `void send` / `void reply` (`id`, `status`, `scheduled_at` as RFC 3339), and keep `message_id` for existing clients. `scheduled_at` was a Unix timestamp in the tools.
 - **Config** — `void config set|add|remove|clear` (and the old `void hn|gn|reddit …` spellings) no longer print "Restart `void sync` for changes to take effect": the running daemon applies the change by itself within a few seconds.

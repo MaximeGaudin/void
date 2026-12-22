@@ -46,6 +46,22 @@ pub(crate) fn write_download(path: &str, data: &[u8]) -> std::io::Result<()> {
     write_download_to(path, data, &mut std::io::stdout().lock())
 }
 
+/// Prepare `path` (not stdout) for a download written by someone else (the
+/// WhatsApp daemon streams media straight to disk): the agent `--out` guard
+/// (CLI-03), then the parent directories. Returns the absolute path.
+pub(crate) fn prepare_download_file(path: &str) -> anyhow::Result<std::path::PathBuf> {
+    crate::service::guard::check_download_target(path)?;
+    prepare_download_path(path)
+}
+
+fn prepare_download_path(path: &str) -> anyhow::Result<std::path::PathBuf> {
+    let path = std::path::absolute(path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(path)
+}
+
 fn write_download_to(
     path: &str,
     data: &[u8],
@@ -108,7 +124,21 @@ pub(crate) fn numbered_download_path(
 
 #[cfg(test)]
 mod tests {
-    use super::{numbered_download_path, safe_file_name, write_download, write_download_to};
+    use super::{
+        numbered_download_path, prepare_download_path, safe_file_name, write_download,
+        write_download_to,
+    };
+
+    /// WA-19: a streamed download gets an absolute path whose parent exists.
+    #[test]
+    fn prepare_download_path_is_absolute_with_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a/b/photo.jpg");
+        let prepared = prepare_download_path(target.to_str().unwrap()).unwrap();
+        assert!(prepared.is_absolute());
+        assert!(dir.path().join("a/b").is_dir());
+        assert!(!prepared.exists());
+    }
 
     #[test]
     fn sender_file_names_cannot_leave_the_output_directory() {
