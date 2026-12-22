@@ -7,6 +7,7 @@ use crate::error::ConfigError;
 use std::collections::HashMap;
 
 use super::connection::{settings_set_opt_string, settings_str, ConnectionConfig};
+use super::edit::{apply_diff, normalize_legacy, ConfigLock};
 use super::paths::expand_tilde;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -23,6 +24,24 @@ pub struct VoidConfig {
     pub mcp: McpConfig,
     #[serde(default)]
     pub connections: Vec<ConnectionConfig>,
+    /// The configuration as last read from disk, so [`VoidConfig::save`]
+    /// writes only what the caller changed. Internal: leave it at
+    /// `Default::default()` when building a config by hand.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub loaded_from: LoadedSnapshot,
+}
+
+/// Serialized form of a [`VoidConfig`] as it was read from disk (opaque).
+///
+/// Its `Debug` output is empty on purpose: the snapshot holds tokens.
+#[derive(Clone, Default)]
+pub struct LoadedSnapshot(Option<std::sync::Arc<toml::Table>>);
+
+impl std::fmt::Debug for LoadedSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoadedSnapshot")
+    }
 }
 
 /// `[hooks]`: what an agent spawned by a hook may do.
@@ -341,20 +360,28 @@ impl VoidConfig {
         Ok(toml::from_str(&normalized)?)
     }
 
+    /// Read `path`. Two one-off migrations write the file back (under the
+    /// config lock, preserving its formatting): the legacy `[[accounts]]`
+    /// array is renamed to `[[connections]]`, and Slack refresh tokens kept in
+    /// sidecar files in the store are moved into the config.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let content = std::fs::read_to_string(path)?;
-        if content.contains("[[accounts]]") {
-            let migrated = content.replace("[[accounts]]", "[[connections]]");
-            std::fs::write(path, &migrated)?;
-            let mut config: Self = toml::from_str(&migrated)?;
-            if config.migrate_slack_sidecar_tokens() {
-                config.save(path)?;
+        let content = if content.contains("[[accounts]]") {
+            let _lock = ConfigLock::acquire(path)?;
+            let fresh = std::fs::read_to_string(path)?;
+            let migrated = normalize_legacy(&fresh).into_owned();
+            if migrated != fresh {
+                super::write_secure(path, &migrated)?;
             }
-            return Ok(config);
-        }
+            migrated
+        } else {
+            content
+        };
         let mut config: Self = toml::from_str(&content)?;
+        config.loaded_from = config.snapshot()?;
         if config.migrate_slack_sidecar_tokens() {
             config.save(path)?;
+            config.loaded_from = config.snapshot()?;
         }
         Ok(config)
     }
@@ -363,10 +390,66 @@ impl VoidConfig {
         Self::load(path).unwrap_or_default()
     }
 
+    /// Write this configuration to `path`, keeping the file's comments, key
+    /// order and unknown sections.
+    ///
+    /// Only the differences between this value and the configuration it was
+    /// loaded from are applied to the file as it is on disk now, under an
+    /// advisory lock (`<path>.lock`), so a change another process made in
+    /// the meantime is not reverted. A config that was not loaded from disk
+    /// is compared with the file's current content instead. The file is
+    /// written owner-only (it holds tokens).
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let content = toml::to_string_pretty(self)?;
+        let _lock = ConfigLock::acquire(path)?;
+        self.write_locked(path)
+    }
+
+    /// Load `path` under the config lock, let `edit` change it, and write
+    /// the change back (formatting preserved, see [`VoidConfig::save`]).
+    ///
+    /// This is the race-free way to change one setting: no other writer can
+    /// run between the read and the write. A missing file starts from the
+    /// default configuration.
+    pub fn update<R>(
+        path: &Path,
+        edit: impl FnOnce(&mut VoidConfig) -> Result<R, ConfigError>,
+    ) -> Result<R, ConfigError> {
+        let _lock = ConfigLock::acquire(path)?;
+        let mut config = match std::fs::read_to_string(path) {
+            Ok(content) => toml::from_str(&normalize_legacy(&content))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e.into()),
+        };
+        config.loaded_from = config.snapshot()?;
+        let result = edit(&mut config)?;
+        config.write_locked(path)?;
+        Ok(result)
+    }
+
+    fn snapshot(&self) -> Result<LoadedSnapshot, ConfigError> {
+        Ok(LoadedSnapshot(Some(std::sync::Arc::new(
+            toml::Table::try_from(self)?,
+        ))))
+    }
+
+    /// Apply `loaded_from -> self` to the file on disk. Caller holds the lock.
+    fn write_locked(&self, path: &Path) -> Result<(), ConfigError> {
+        let current = match std::fs::read_to_string(path) {
+            Ok(content) => normalize_legacy(&content).into_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let base = match &self.loaded_from.0 {
+            Some(base) => (**base).clone(),
+            // Not loaded from disk: diff against what the file holds now. A
+            // file that does not parse is an error, never overwritten.
+            None if current.trim().is_empty() => toml::Table::new(),
+            None => toml::Table::try_from(&toml::from_str::<VoidConfig>(&current)?)?,
+        };
+        let new = toml::Table::try_from(self)?;
+        let text = apply_diff(&current, &base, &new)?;
         // Holds plaintext Slack/LinkedIn/Telegram secrets — keep it owner-only.
-        super::write_secure(path, content)?;
+        super::write_secure(path, text)?;
         Ok(())
     }
 

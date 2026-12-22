@@ -25,24 +25,35 @@ pub fn write_secure(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    // A unique temp name per write: two concurrent writers must never share
+    // (and rename) each other's half-written file.
     let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     let tmp = path.with_file_name(tmp_name);
 
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
 
-    let mut file = opts.open(&tmp)?;
-    file.write_all(contents.as_ref())?;
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&tmp, path)
+    let result = (|| {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(contents.as_ref())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Restrict an already-existing file to owner-only (`0600` on Unix).

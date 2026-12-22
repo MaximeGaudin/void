@@ -22,6 +22,8 @@
 
 Override with the global `--config <path>` flag. Void keeps backward compatibility with existing Unix-style paths when those directories already exist, and automatically migrates legacy `[[accounts]]` sections to `[[connections]]` on load.
 
+Commands that change the config (`void mute`, `void hn/gn/reddit …`, `void setup`, the sync daemon when Slack rotates its token) edit only the keys they change: your comments, key order, commented-out examples and sections void does not know are kept. Writers take an advisory lock on `config.toml.lock` next to the file, and each one applies its own change to the file as it is on disk, so two writers do not undo each other. A config file that no longer parses is never overwritten; the command fails instead. The file is written owner-only (`0600`).
+
 ## Full example
 
 ```toml

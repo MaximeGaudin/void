@@ -1,4 +1,5 @@
 mod connection;
+mod edit;
 mod ignore;
 mod paths;
 mod secure_fs;
@@ -18,6 +19,6 @@ pub use paths::{
 };
 pub use secure_fs::{restrict_file, write_secure};
 pub use void_config::{
-    HooksConfig, McpConfig, RemoteCacheConfig, RemoteSshConfig, RemoteStoreConfig, StoreConfig,
-    StoreMode, SyncConfig, VoidConfig,
+    HooksConfig, LoadedSnapshot, McpConfig, RemoteCacheConfig, RemoteSshConfig, RemoteStoreConfig,
+    StoreConfig, StoreMode, SyncConfig, VoidConfig,
 };

@@ -26,6 +26,7 @@ fn make_config(connection_id: &str, connector_id: &str) -> VoidConfig {
             ignore_conversations: vec![],
             settings,
         }],
+        ..Default::default()
     }
 }
 
