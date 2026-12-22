@@ -763,3 +763,15 @@ fn in_reply_to_does_not_become_a_bogus_reply_to_id() {
     let stored = db.get_message("gmail-m2").unwrap().unwrap();
     assert_eq!(stored.reply_to_id, None);
 }
+
+// GML-22: a message without an id is skipped, not stored as "{connection}-".
+#[test]
+fn message_without_id_is_skipped() {
+    let c = GmailConnector::new("gmail", None, no_store(), 30);
+    let db = Database::open_in_memory().unwrap();
+    let mut json = msg_json("x", &["INBOX"], "Ann <ann@x.example>", serde_json::json!([]));
+    json.as_object_mut().unwrap().remove("id");
+    let msg: crate::api::GmailMessage = serde_json::from_value(json).unwrap();
+    c.store_message(&db, &msg).unwrap();
+    assert!(db.get_message("gmail-").unwrap().is_none());
+}

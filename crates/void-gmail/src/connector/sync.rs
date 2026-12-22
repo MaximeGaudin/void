@@ -387,7 +387,12 @@ impl GmailConnector {
         html_body: Option<String>,
         has_html: bool,
     ) -> anyhow::Result<()> {
-        let msg_id = msg.id.as_deref().unwrap_or("");
+        // Without an id every such message would be stored as
+        // `{connection}-`, each overwriting the previous one.
+        let Some(msg_id) = msg.id.as_deref().filter(|id| !id.is_empty()) else {
+            warn!("gmail: skipping a message without an id");
+            return Ok(());
+        };
         let thread_id = msg.thread_id.as_deref().unwrap_or(msg_id);
         let from = msg.get_header("From").unwrap_or_default();
         let connection_id = self.display_connection_id();
