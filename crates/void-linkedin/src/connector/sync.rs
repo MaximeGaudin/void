@@ -38,6 +38,7 @@ pub(super) fn backfill_cutoff_iso(backfill_days: u64) -> String {
 /// Until the first backfill succeeded, every poll retries it. After that, a
 /// poll after a gap (start-up, sleep, failures) is a catch-up with progress,
 /// any other one an incremental sync. A rejected API key ends the loop.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_sync(
     client: &UnipileClient,
     account_id: &str,
