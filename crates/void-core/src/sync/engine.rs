@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::connector::Connector;
 use crate::db::Database;
@@ -38,19 +38,14 @@ impl SyncEngine {
         }
     }
 
-    /// Run all connector syncs concurrently until cancelled or interrupted.
-    /// Connectors that fail are **not** restarted — use [`run_supervised`] for
-    /// automatic restart with backoff.
-    pub async fn run(&self, cancel: CancellationToken) -> anyhow::Result<()> {
-        self.run_inner(cancel, false, None).await
-    }
-
-    /// Like [`run`], but each connector is restarted on failure, on panic and
-    /// when it stops on its own, with exponential backoff (5 s → 300 s, reset
-    /// after 60 s of stable uptime). It is never given up while the daemon
-    /// runs; its state is kept in the `supervisor_status` sync state.
+    /// Run every connector until `cancel` fires (or SIGINT/SIGTERM).
+    ///
+    /// Each connector is restarted on failure, on panic and when it stops on
+    /// its own, with exponential backoff (5 s → 300 s, reset after 60 s of
+    /// stable uptime). It is never given up while the daemon runs; its state
+    /// is kept in the `supervisor_status` sync state.
     pub async fn run_supervised(&self, cancel: CancellationToken) -> anyhow::Result<()> {
-        self.run_inner(cancel, true, None).await
+        self.run_inner(cancel, None).await
     }
 
     /// Like [`run_supervised`], but reusing a lock the caller already holds.
@@ -64,13 +59,12 @@ impl SyncEngine {
         cancel: CancellationToken,
         lock: FileLock,
     ) -> anyhow::Result<()> {
-        self.run_inner(cancel, true, Some(lock)).await
+        self.run_inner(cancel, Some(lock)).await
     }
 
     async fn run_inner(
         &self,
         cancel: CancellationToken,
-        supervised: bool,
         lock: Option<FileLock>,
     ) -> anyhow::Result<()> {
         let _lock = match lock {
@@ -91,8 +85,7 @@ impl SyncEngine {
         }
 
         info!(
-            "starting {} sync for {} connector(s)",
-            if supervised { "supervised" } else { "one-shot" },
+            "starting supervised sync for {} connector(s)",
             self.connectors.len()
         );
 
@@ -109,21 +102,9 @@ impl SyncEngine {
             let cancel = cancel.clone();
             let conn = Arc::clone(conn);
 
-            let handle = if supervised {
-                tokio::spawn(async move {
-                    supervise_connector(conn, db, cancel).await;
-                })
-            } else {
-                tokio::spawn(async move {
-                    let connection_id = conn.connection_id().to_string();
-                    let connector_type = conn.connector_type();
-                    info!(%connection_id, %connector_type, "starting sync");
-                    match conn.start_sync(db, cancel).await {
-                        Ok(()) => info!(%connection_id, %connector_type, "sync stopped"),
-                        Err(e) => error!(%connection_id, %connector_type, "sync error: {e}"),
-                    }
-                })
-            };
+            let handle = tokio::spawn(async move {
+                supervise_connector(conn, db, cancel).await;
+            });
             handles.push(handle);
         }
 

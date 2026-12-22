@@ -237,7 +237,7 @@ pub(crate) fn cmd_test(
         (Trigger::Schedule { .. }, _) => None,
     };
 
-    let prompt = hooks::expand_placeholders_public(&hook.prompt.text, msg.as_ref());
+    let prompt = hooks::expand_placeholders(&hook.prompt.text, msg.as_ref());
     eprintln!(
         "Executing hook '{}' (agent: {}, max_turns: {})...\n",
         hook.name, hook.agent, hook.max_turns

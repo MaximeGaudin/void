@@ -14,10 +14,8 @@ use super::lock::FileLock;
 use super::SyncEngine;
 
 /// Test-only connector that records calls and offers configurable behaviour
-/// for `start_sync` (immediate success, immediate error, or block-until-cancelled).
+/// for `start_sync` (immediate error, block-until-cancelled, or both in turn).
 enum SyncBehavior {
-    /// Return `Ok(())` immediately.
-    SucceedImmediately,
     /// Return `Err(..)` immediately.
     FailImmediately,
     /// Block until the cancellation token fires, then return `Ok(())`.
@@ -75,7 +73,6 @@ impl Connector for MockConnector {
                 cancel.cancelled().await;
                 Ok(())
             }
-            SyncBehavior::SucceedImmediately => Ok(()),
             SyncBehavior::FailImmediately => Err(anyhow::anyhow!("boom")),
             SyncBehavior::BlockUntilCancelled => {
                 cancel.cancelled().await;
@@ -118,13 +115,13 @@ fn temp_store_dir(label: &str) -> std::path::PathBuf {
     dir
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn run_calls_start_sync_on_every_connector() {
     let dir = temp_store_dir("multi");
     let db = Arc::new(Database::open_in_memory().unwrap());
 
-    let a = Arc::new(MockConnector::new("a", SyncBehavior::SucceedImmediately));
-    let b = Arc::new(MockConnector::new("b", SyncBehavior::SucceedImmediately));
+    let a = Arc::new(MockConnector::new("a", SyncBehavior::BlockUntilCancelled));
+    let b = Arc::new(MockConnector::new("b", SyncBehavior::BlockUntilCancelled));
     let a_calls = Arc::clone(&a.start_sync_calls);
     let b_calls = Arc::clone(&b.start_sync_calls);
 
@@ -136,22 +133,29 @@ async fn run_calls_start_sync_on_every_connector() {
     );
 
     let cancel = CancellationToken::new();
-    // Both connectors return immediately, so run() completes on its own.
-    engine.run(cancel).await.unwrap();
-
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { engine.run_supervised(cancel).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(a_calls.load(Ordering::SeqCst), 1, "connector a synced once");
     assert_eq!(b_calls.load(Ordering::SeqCst), 1, "connector b synced once");
 
+    cancel.cancel();
+    run.await.unwrap().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn run_continues_when_one_connector_errors() {
     let dir = temp_store_dir("broken");
     let db = Arc::new(Database::open_in_memory().unwrap());
 
     let bad = Arc::new(MockConnector::new("bad", SyncBehavior::FailImmediately));
-    let good = Arc::new(MockConnector::new("good", SyncBehavior::SucceedImmediately));
+    let good = Arc::new(MockConnector::new(
+        "good",
+        SyncBehavior::BlockUntilCancelled,
+    ));
     let bad_calls = Arc::clone(&bad.start_sync_calls);
     let good_calls = Arc::clone(&good.start_sync_calls);
     let good_ran = Arc::clone(&good.ran);
@@ -163,18 +167,26 @@ async fn run_continues_when_one_connector_errors() {
         None,
     );
 
-    // The erroring connector must not abort run(); the good one still runs to
-    // completion and run() returns Ok overall (the --allow-broken contract).
-    engine.run(CancellationToken::new()).await.unwrap();
-
-    assert_eq!(bad_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(good_calls.load(Ordering::SeqCst), 1);
+    // The failing connector is retried on its own; its sibling keeps running.
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { engine.run_supervised(cancel).await }
+    });
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(
+        bad_calls.load(Ordering::SeqCst) >= 2,
+        "failing connector retried"
+    );
     assert_eq!(
-        good_ran.lock().unwrap().as_slice(),
-        ["good"],
-        "good connector ran despite sibling error"
+        good_calls.load(Ordering::SeqCst),
+        1,
+        "sibling not restarted"
     );
 
+    cancel.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(good_ran.lock().unwrap().as_slice(), ["good"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -194,7 +206,7 @@ async fn run_cancellation_stops_loops_and_releases_lock() {
 
     let cancel = CancellationToken::new();
     let cancel_for_task = cancel.clone();
-    let handle = tokio::spawn(async move { engine.run(cancel_for_task).await });
+    let handle = tokio::spawn(async move { engine.run_supervised(cancel_for_task).await });
 
     // Give the spawned sync loop a moment to acquire the lock and start blocking.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -227,7 +239,10 @@ async fn run_with_no_connectors_is_ok_and_releases_lock() {
     let db = Arc::new(Database::open_in_memory().unwrap());
 
     let engine = SyncEngine::new(vec![], db, &dir, None);
-    engine.run(CancellationToken::new()).await.unwrap();
+    engine
+        .run_supervised(CancellationToken::new())
+        .await
+        .unwrap();
 
     assert!(!lock_path.exists(), "lock released on early return");
 
