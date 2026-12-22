@@ -85,6 +85,14 @@ impl TestClock {
     }
 }
 
+impl TestClock {
+    /// Move the wall clock forward without tokio time passing, as a
+    /// suspended machine sees it on wake-up.
+    pub fn jump(&self, by: chrono::Duration) {
+        *self.jump.lock().unwrap() += by;
+    }
+}
+
 impl Clock for TestClock {
     fn now(&self) -> DateTime<Utc> {
         let elapsed = chrono::Duration::from_std(self.start.elapsed()).unwrap();
@@ -466,6 +474,45 @@ async fn schedule_uses_the_runner_time_zone() {
     let cancel = CancellationToken::new();
     r.start_schedules(cancel.clone());
     tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(exec.names(), ["morning"]);
+    cancel.cancel();
+}
+
+// ---- Schedules follow the wall clock across a suspend (CORE-07) ----
+
+#[tokio::test(start_paused = true)]
+async fn schedule_fires_on_time_after_the_machine_slept() {
+    // 23:00, next slot 08:00. The machine sleeps 23:30 -> 07:30.
+    let clock = TestClock::at(utc(2025, 12, 22, 23, 0, 0));
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let r = runner(vec![schedule_hook("morning", "0 8 * * *")], &exec, &clock);
+    let cancel = CancellationToken::new();
+    r.start_schedules(cancel.clone());
+
+    tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+    clock.jump(chrono::Duration::hours(8)); // wall clock: 07:30
+    tokio::time::sleep(Duration::from_secs(29 * 60)).await;
+    assert!(exec.names().is_empty(), "07:59: not yet");
+    tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+    assert_eq!(exec.names(), ["morning"], "fired at 08:00, not 16:00");
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn slot_missed_by_more_than_the_grace_is_skipped() {
+    let clock = TestClock::at(utc(2025, 12, 22, 23, 0, 0));
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let r = runner(vec![schedule_hook("morning", "0 8 * * *")], &exec, &clock);
+    let cancel = CancellationToken::new();
+    r.start_schedules(cancel.clone());
+
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    clock.jump(chrono::Duration::hours(11)); // wakes at 10:01, slot 08:00 missed
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(exec.names().is_empty(), "08:00 run skipped at 10:01");
+
+    // The next day's slot runs normally.
+    tokio::time::sleep(Duration::from_secs(22 * 3600)).await;
     assert_eq!(exec.names(), ["morning"]);
     cancel.cancel();
 }

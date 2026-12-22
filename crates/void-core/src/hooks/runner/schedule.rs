@@ -2,12 +2,21 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::super::model::{Hook, Trigger};
 use super::super::placeholders::expand_placeholders;
 use super::run::{run_and_log, TriggerKind};
 use super::{HookRunner, InFlight};
+
+/// Longest single sleep of a schedule task before it re-reads the clock.
+pub(crate) const MAX_SLEEP_STEP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A slot that passed while the machine was asleep still runs when the
+/// machine wakes up within this delay; later than that it is skipped (a
+/// morning digest is not sent in the evening). Same tolerance as
+/// `void doctor`'s missed-run check.
+pub(crate) const MISSED_SLOT_GRACE: chrono::Duration = chrono::Duration::hours(1);
 
 impl HookRunner {
     /// Spawn scheduler tasks for all cron-based hooks, and follow changes to
@@ -73,15 +82,43 @@ impl HookRunner {
                 break;
             };
 
-            let delay = (next - now)
-                .to_std()
-                .unwrap_or(std::time::Duration::from_secs(60));
-            info!(hook = %hook_name, next = %next, "next execution in {}s", delay.as_secs());
+            info!(hook = %hook_name, next = %next, "next execution in {}s", (next - now).num_seconds());
 
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = cancel.cancelled() => break,
-                _ = self.cancel.cancelled() => break,
+            // Sleep in short steps and re-read the wall clock: tokio's
+            // monotonic clock stops while the machine is suspended, so one
+            // long sleep would fire late by the time spent asleep.
+            loop {
+                let remaining = next - self.clock.now();
+                let Ok(remaining) = remaining.to_std() else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining.min(MAX_SLEEP_STEP)) => {}
+                    _ = cancel.cancelled() => break,
+                    _ = self.cancel.cancelled() => break,
+                }
+            }
+            if cancel.is_cancelled() || self.cancel.is_cancelled() {
+                break;
+            }
+
+            let late = self.clock.now() - next;
+            if late > MISSED_SLOT_GRACE {
+                warn!(
+                    hook = %hook_name,
+                    slot = %next,
+                    "skipping scheduled run missed by {} min (machine asleep?)",
+                    late.num_minutes()
+                );
+                crate::status!(
+                    "[hook] {hook_name}: skipped the {} run, missed by {} min",
+                    next.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"),
+                    late.num_minutes()
+                );
+                continue;
             }
 
             // A change on disk replaces this task: do not run the old version.

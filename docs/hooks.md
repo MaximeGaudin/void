@@ -86,7 +86,7 @@ A newly stored message does **not** fire `new_message` hooks when:
 
 At most 100 runs wait in the queue; when it is full the oldest pending run is dropped and logged in `void hook log` ("hook queue full"). The active window and the hook's settings are checked again when a queued run starts.
 
-**`schedule`** — fires on a cron expression, evaluated by the running sync daemon in the **local time zone** of the machine it runs on (the remote host in remote store mode), the same clock as an active window without `--active-utc-offset`. `0 8 * * mon-fri` runs at 08:00 local time on weekdays, across daylight saving changes. `void hook create` prints the next run.
+**`schedule`** — fires on a cron expression, evaluated by the running sync daemon in the **local time zone** of the machine it runs on (the remote host in remote store mode), the same clock as an active window without `--active-utc-offset`. `0 8 * * mon-fri` runs at 08:00 local time on weekdays, across daylight saving changes. `void hook create` prints the next run. If the machine was asleep at a slot, the run happens on wake-up when it is less than an hour late, and is skipped (with a log line) otherwise.
 
 ## Prompt placeholders
 
