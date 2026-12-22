@@ -177,12 +177,7 @@ impl GmailConnector {
     ) -> anyhow::Result<Vec<u8>> {
         let api = self.get_client().await?;
         let resp = api.get_attachment(message_id, attachment_id).await?;
-        let data = resp
-            .data
-            .ok_or_else(|| anyhow::anyhow!("attachment has no data"))?;
-        URL_SAFE_NO_PAD
-            .decode(data.trim_end_matches('='))
-            .map_err(|e| anyhow::anyhow!("failed to decode attachment: {e}"))
+        Ok(resp.bytes()?)
     }
 
     pub async fn list_labels(&self) -> anyhow::Result<Vec<crate::api::GmailLabel>> {
@@ -634,10 +629,9 @@ pub(super) async fn download_attachments(
             .map_err(|e| {
                 anyhow::anyhow!("failed to fetch draft attachment {}: {e}", att.filename)
             })?;
-        let data = resp.data.unwrap_or_default();
-        let data = URL_SAFE_NO_PAD
-            .decode(data.trim_end_matches('='))
-            .map_err(|e| anyhow::anyhow!("invalid attachment data for {}: {e}", att.filename))?;
+        let data = resp
+            .bytes()
+            .map_err(|e| anyhow::anyhow!("{e} ({})", att.filename))?;
         out.push(super::compose::OutgoingAttachment {
             filename: att.filename,
             mime_type: att

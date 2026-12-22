@@ -123,7 +123,7 @@ struct PartView<'a> {
 impl PartView<'_> {
     fn inline_text(&self) -> Option<String> {
         let data = self.body?.data.as_deref()?;
-        let bytes = URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')).ok()?;
+        let bytes = decode_base64url(data).ok()?;
         Some(decode_text(&bytes, self.charset().as_deref()))
     }
 
@@ -180,10 +180,16 @@ fn decode_text(bytes: &[u8], charset: Option<&str>) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Decode Gmail's base64url (with or without `=` padding): the one decoder
+/// for bodies and attachments.
+pub(crate) fn decode_base64url(data: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    URL_SAFE_NO_PAD.decode(data.trim_end_matches('='))
+}
+
 /// Decode a body fetched with `messages.attachments.get` (base64url), in the
 /// charset of the part it belongs to.
 pub fn decode_attachment_data(data: &str, charset: Option<&str>) -> Option<String> {
-    let bytes = URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')).ok()?;
+    let bytes = decode_base64url(data).ok()?;
     Some(decode_text(&bytes, charset))
 }
 
