@@ -417,34 +417,139 @@ fn active_window_omitted_when_none() {
     );
 }
 
-#[test]
-fn active_window_is_active_checks_time_range() {
-    let window = ActiveWindow {
-        days: vec![
-            Weekday::Mon,
-            Weekday::Tue,
-            Weekday::Wed,
-            Weekday::Thu,
-            Weekday::Fri,
-            Weekday::Sat,
-            Weekday::Sun,
-        ],
-        start: "00:00".into(),
-        end: "23:59".into(),
-        utc_offset_hours: None,
-    };
-    assert!(window.is_active_now(), "all-day window should be active");
+fn window(days: &[Weekday], start: &str, end: &str, offset: Option<i32>) -> ActiveWindow {
+    ActiveWindow {
+        days: days.to_vec(),
+        start: start.into(),
+        end: end.into(),
+        utc_offset_hours: offset,
+    }
+}
 
-    let window_never = ActiveWindow {
-        days: vec![],
-        start: "00:00".into(),
-        end: "23:59".into(),
-        utc_offset_hours: None,
-    };
-    assert!(
-        !window_never.is_active_now(),
-        "no-days window should never be active"
-    );
+/// `YYYY-MM-DD HH:MM:SS` in UTC.
+fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        .unwrap()
+        .and_utc()
+}
+
+#[test]
+fn active_window_cases() {
+    use Weekday::*;
+    let all = [Mon, Tue, Wed, Thu, Fri, Sat, Sun];
+    let weekdays = [Mon, Tue, Wed, Thu, Fri];
+    // 2026-12-21 is a Monday.
+    let cases: &[(ActiveWindow, &str, bool, &str)] = &[
+        (
+            window(&all, "00:00", "23:59", Some(0)),
+            "2026-12-21 23:59:30",
+            true,
+            "default end includes the last minute",
+        ),
+        (
+            window(&all, "00:00", "24:00", Some(0)),
+            "2026-12-21 23:59:59",
+            true,
+            "24:00 is midnight",
+        ),
+        (
+            window(&all, "08:00", "19:00", Some(0)),
+            "2026-12-21 19:00:00",
+            false,
+            "end is exclusive",
+        ),
+        (
+            window(&all, "08:00", "19:00", Some(0)),
+            "2026-12-21 07:59:59",
+            false,
+            "before start",
+        ),
+        (
+            window(&all, "08:00", "08:00", Some(0)),
+            "2026-12-21 03:00:00",
+            true,
+            "start == end is all day",
+        ),
+        (
+            window(&[], "00:00", "24:00", Some(0)),
+            "2026-12-21 12:00:00",
+            false,
+            "no day listed",
+        ),
+        // Overnight Mon-Fri 22:00 -> 06:00: Saturday 02:00 is Friday night...
+        (
+            window(&weekdays, "22:00", "06:00", Some(0)),
+            "2026-12-26 02:00:00",
+            true,
+            "Fri night tail",
+        ),
+        // ...and Monday 02:00 is Sunday night, which is not listed.
+        (
+            window(&weekdays, "22:00", "06:00", Some(0)),
+            "2026-12-21 02:00:00",
+            false,
+            "Sun night tail",
+        ),
+        (
+            window(&weekdays, "22:00", "06:00", Some(0)),
+            "2026-12-21 22:30:00",
+            true,
+            "Mon evening",
+        ),
+        (
+            window(&weekdays, "22:00", "06:00", Some(0)),
+            "2026-12-26 22:30:00",
+            false,
+            "Sat evening",
+        ),
+        // Offset: 07:30 UTC is 09:30 at UTC+2.
+        (
+            window(&all, "09:00", "10:00", Some(2)),
+            "2026-12-21 07:30:00",
+            true,
+            "offset applied",
+        ),
+        // Invalid windows fail closed.
+        (
+            window(&all, "8h", "24:00", Some(0)),
+            "2026-12-21 12:00:00",
+            false,
+            "bad start",
+        ),
+        (
+            window(&all, "00:00", "25:00", Some(0)),
+            "2026-12-21 12:00:00",
+            false,
+            "bad end",
+        ),
+        (
+            window(&all, "00:00", "24:00", Some(26)),
+            "2026-12-21 12:00:00",
+            false,
+            "bad offset",
+        ),
+    ];
+    for (w, instant, expected, why) in cases {
+        assert_eq!(
+            w.is_active_at(at(instant)),
+            *expected,
+            "{why}: {w:?} at {instant}"
+        );
+    }
+}
+
+#[test]
+fn active_window_validation() {
+    let ok = window(&[Weekday::Mon], "08:00", "24:00", Some(-5));
+    assert!(ok.validate().is_ok());
+    for bad in [
+        window(&[Weekday::Mon], "8h", "10:00", None),
+        window(&[Weekday::Mon], "08:00", "24:30", None),
+        window(&[Weekday::Mon], "08:00", "10:00", Some(26)),
+        window(&[], "08:00", "10:00", None),
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
 }
 
 #[test]

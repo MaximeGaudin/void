@@ -53,7 +53,7 @@ pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
         match std::fs::read_to_string(&path) {
             Ok(content) => match toml::from_str::<Hook>(&content) {
                 Ok(hook) => {
-                    if let Err(e) = super::model::validate_agent(&hook.agent) {
+                    if let Err(e) = hook.validate() {
                         warn!(path = %path.display(), "hook will not run: {e}");
                     }
                     let slug = slugify(&hook.name);

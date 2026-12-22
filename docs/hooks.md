@@ -128,7 +128,9 @@ void hook create ... \
   --active-utc-offset 2
 ```
 
-Windows may wrap midnight (e.g. `22:00` → `06:00`). Without `--active-utc-offset`, system local time is used.
+The window covers `start` up to (not including) `end` on each listed day. `--active-start` defaults to `00:00` and `--active-end` to `24:00` (end of day; `23:59` means the same). `start` equal to `end` means the whole day. Windows may wrap midnight (e.g. `22:00` → `06:00`): the part after midnight belongs to the day the window started, so a Monday–Friday `22:00`–`06:00` window covers Saturday 02:00 but not Monday 02:00.
+
+Without `--active-utc-offset`, system local time is used (following daylight saving time). `utc_offset_hours` is a fixed offset from -14 to 14 and does not follow daylight saving time. A hook file whose window has an invalid time or offset is reported when hooks load and never runs.
 
 ## Choosing the agent
 

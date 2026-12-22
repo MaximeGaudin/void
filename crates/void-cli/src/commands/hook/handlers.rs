@@ -147,18 +147,14 @@ pub(crate) fn cmd_create(
             anyhow::bail!("--active-days must contain at least one day");
         }
 
-        let start = active_start.unwrap_or("00:00").to_string();
-        let end = active_end.unwrap_or("23:59").to_string();
-
-        validate_time_format(&start)?;
-        validate_time_format(&end)?;
-
-        Some(ActiveWindow {
+        let window = ActiveWindow {
             days,
-            start,
-            end,
+            start: active_start.unwrap_or("00:00").to_string(),
+            end: active_end.unwrap_or("24:00").to_string(),
             utc_offset_hours: active_utc_offset,
-        })
+        };
+        window.validate().map_err(|e| anyhow::anyhow!(e))?;
+        Some(window)
     } else {
         None
     };
@@ -189,23 +185,6 @@ pub(crate) fn cmd_create(
                     .format("%Y-%m-%d %H:%M %:z")
             );
         }
-    }
-    Ok(())
-}
-
-fn validate_time_format(time: &str) -> anyhow::Result<()> {
-    let parts: Vec<&str> = time.split(':').collect();
-    if parts.len() != 2 {
-        anyhow::bail!("Invalid time format '{}'. Expected HH:MM", time);
-    }
-    let h: u32 = parts[0]
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid hour in '{}'", time))?;
-    let m: u32 = parts[1]
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid minute in '{}'", time))?;
-    if h > 23 || m > 59 {
-        anyhow::bail!("Time '{}' out of range (00:00 - 23:59)", time);
     }
     Ok(())
 }

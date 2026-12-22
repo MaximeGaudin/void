@@ -52,7 +52,8 @@ pub enum HookCommand {
         /// Active window: start time in HH:MM 24h format (e.g. "08:00")
         #[arg(long, requires = "active_days")]
         active_start: Option<String>,
-        /// Active window: end time in HH:MM 24h format (e.g. "21:00")
+        /// Active window: end time in HH:MM 24h format (e.g. "21:00"; default
+        /// "24:00", end of day)
         #[arg(long, requires = "active_days")]
         active_end: Option<String>,
         /// Active window: UTC offset in hours (e.g. 2 for UTC+2, -5 for UTC-5). Defaults to local time.

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Local, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,7 +52,8 @@ pub struct ActiveWindow {
     pub days: Vec<Weekday>,
     /// Start time (inclusive), format "HH:MM" in 24h.
     pub start: String,
-    /// End time (exclusive), format "HH:MM" in 24h.
+    /// End time (exclusive), format "HH:MM" in 24h; `24:00` (or `23:59`)
+    /// means midnight. Earlier than `start` wraps past midnight.
     pub end: String,
     /// UTC offset in hours (e.g. 2 for UTC+2, -5 for UTC-5).
     /// If omitted, system local time is used.
@@ -101,10 +102,11 @@ impl Weekday {
     }
 }
 
-fn current_minute_time(hour: u32, minute: u32) -> NaiveTime {
-    NaiveTime::from_hms_opt(hour, minute, 0)
-        .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).expect("midnight is a valid NaiveTime"))
-}
+/// Minutes in a day: an end time of `24:00` (or `23:59`) means midnight.
+const DAY_MINUTES: u32 = 24 * 60;
+
+/// Largest accepted `utc_offset_hours`, either side of UTC.
+const MAX_UTC_OFFSET_HOURS: i32 = 14;
 
 impl ActiveWindow {
     /// Returns true if the current time falls within this active window.
@@ -113,51 +115,102 @@ impl ActiveWindow {
     }
 
     /// Returns true if `now` falls within this active window.
+    ///
+    /// The window covers `[start, end)` on each listed day. `start == end`
+    /// means the whole day; `end` of `24:00` or `23:59` means midnight. When
+    /// `start > end` the window wraps midnight and its after-midnight part
+    /// belongs to the day it started (a Friday 22:00–06:00 window covers
+    /// Saturday 02:00, not Monday 02:00). An invalid window (bad time or
+    /// offset) is never active.
     pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
-        let (current_weekday, current_time) = match self.utc_offset_hours {
-            Some(offset_hours) => {
-                let offset_secs = offset_hours * 3600;
-                let offset = chrono::FixedOffset::east_opt(offset_secs).unwrap_or_else(|| {
-                    chrono::FixedOffset::east_opt(0).expect("UTC offset is valid")
-                });
-                let now = now.with_timezone(&offset);
-                (now.weekday(), current_minute_time(now.hour(), now.minute()))
+        let Some((weekday, minute)) = self.local_minute(now) else {
+            return false;
+        };
+        let (Some(start), Some(end)) = (parse_start(&self.start), parse_end(&self.end)) else {
+            return false;
+        };
+        let listed = |day: chrono::Weekday| self.days.iter().any(|d| d.matches_chrono(day));
+        if start == end {
+            return listed(weekday);
+        }
+        if start < end {
+            listed(weekday) && minute >= start && minute < end
+        } else {
+            (listed(weekday) && minute >= start) || (listed(weekday.pred()) && minute < end)
+        }
+    }
+
+    /// Weekday and minute of the day of `now` in the window's zone.
+    fn local_minute(&self, now: DateTime<Utc>) -> Option<(chrono::Weekday, u32)> {
+        let (weekday, hour, minute) = match self.utc_offset_hours {
+            Some(hours) => {
+                if hours.abs() > MAX_UTC_OFFSET_HOURS {
+                    return None;
+                }
+                let now = now.with_timezone(&chrono::FixedOffset::east_opt(hours * 3600)?);
+                (now.weekday(), now.hour(), now.minute())
             }
             None => {
                 let now = now.with_timezone(&Local);
-                (now.weekday(), current_minute_time(now.hour(), now.minute()))
+                (now.weekday(), now.hour(), now.minute())
             }
         };
+        Some((weekday, hour * 60 + minute))
+    }
 
-        let day_match = self.days.iter().any(|d| d.matches_chrono(current_weekday));
-        if !day_match {
-            return false;
+    /// Check the times and the offset; the error says what is wrong.
+    pub fn validate(&self) -> Result<(), String> {
+        if parse_start(&self.start).is_none() {
+            return Err(format!(
+                "invalid active window start '{}': expected HH:MM between 00:00 and 23:59",
+                self.start
+            ));
         }
-
-        let Some(start) = parse_hhmm(&self.start) else {
-            return true;
-        };
-        let Some(end) = parse_hhmm(&self.end) else {
-            return true;
-        };
-
-        if start <= end {
-            current_time >= start && current_time < end
-        } else {
-            // Wraps midnight (e.g. 22:00 -> 06:00)
-            current_time >= start || current_time < end
+        if parse_end(&self.end).is_none() {
+            return Err(format!(
+                "invalid active window end '{}': expected HH:MM between 00:01 and 24:00",
+                self.end
+            ));
         }
+        if let Some(hours) = self.utc_offset_hours {
+            if hours.abs() > MAX_UTC_OFFSET_HOURS {
+                return Err(format!(
+                    "invalid active window utc_offset_hours {hours}: expected -{MAX_UTC_OFFSET_HOURS} to {MAX_UTC_OFFSET_HOURS}"
+                ));
+            }
+        }
+        if self.days.is_empty() {
+            return Err("active window lists no day: the hook would never run".into());
+        }
+        Ok(())
     }
 }
 
-fn parse_hhmm(s: &str) -> Option<NaiveTime> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 2 {
+/// `HH:MM` as minutes since midnight, `00:00`..=`23:59`.
+fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    if h.is_empty() || h.len() > 2 || m.len() != 2 {
         return None;
     }
-    let h: u32 = parts[0].parse().ok()?;
-    let m: u32 = parts[1].parse().ok()?;
-    NaiveTime::from_hms_opt(h, m, 0)
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+fn parse_start(s: &str) -> Option<u32> {
+    parse_hhmm(s)
+}
+
+/// End times also accept `24:00`; `23:59` is read as midnight so the last
+/// minute of the day is included.
+fn parse_end(s: &str) -> Option<u32> {
+    if s.trim() == "24:00" {
+        return Some(DAY_MINUTES);
+    }
+    match parse_hhmm(s)? {
+        m if m == DAY_MINUTES - 1 => Some(DAY_MINUTES),
+        0 => Some(DAY_MINUTES),
+        m => Some(m),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +311,16 @@ impl Hook {
     }
 
     /// The run time limit, `None` when disabled (`timeout_secs = 0`).
+    /// Problems that stop this hook from running as written: an agent that
+    /// cannot be spawned, or an invalid active window.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_agent(&self.agent)?;
+        if let Some(window) = &self.active_window {
+            window.validate()?;
+        }
+        Ok(())
+    }
+
     pub fn timeout(&self) -> Option<std::time::Duration> {
         (self.timeout_secs > 0).then(|| std::time::Duration::from_secs(self.timeout_secs))
     }
