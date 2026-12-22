@@ -52,8 +52,14 @@ pub const MEAS_TYPES: &[(i64, &str, &str)] = &[
     (91, "Pulse wave velocity", "m/s"),
     (123, "VO2 max", "ml/min/kg"),
     (155, "Vascular age", "years"),
-    (168, "Visceral fat", ""),
 ];
+
+/// Body-composition types requested but not labelled: the meaning of these
+/// codes (extracellular water, intracellular water, visceral fat) could not
+/// be confirmed against the reference, and 168 used to be shown as
+/// "Visceral fat" although it is most likely extracellular water in kg.
+/// Their values are kept in the message metadata as `type_<code>`.
+pub const UNLABELLED_MEAS_TYPES: &[i64] = &[168, 169, 170];
 
 /// Label and unit for a measurement type, when we know it.
 pub fn meas_label(meas_type: i64) -> Option<(&'static str, &'static str)> {
@@ -63,11 +69,13 @@ pub fn meas_label(meas_type: i64) -> Option<(&'static str, &'static str)> {
         .map(|(_, label, unit)| (*label, *unit))
 }
 
-/// The `meastypes` parameter: every type we can render.
+/// The `meastypes` parameter: every type we render, plus the unlabelled ones.
 pub fn fetch_meastypes() -> String {
     MEAS_TYPES
         .iter()
-        .map(|(t, _, _)| t.to_string())
+        .map(|(t, _, _)| *t)
+        .chain(UNLABELLED_MEAS_TYPES.iter().copied())
+        .map(|t| t.to_string())
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -1019,6 +1027,10 @@ mod tests {
         assert_eq!(meas_label(1), Some(("Weight", "kg")));
         assert_eq!(meas_label(10), Some(("Systolic", "mmHg")));
         assert_eq!(meas_label(9999), None);
+        // POLL-20: 168 is not visceral fat (unconfirmed codes stay unlabelled
+        // but are still requested).
+        assert_eq!(meas_label(168), None);
+        assert!(fetch_meastypes().ends_with(",168,169,170"));
         assert!(fetch_meastypes().starts_with("1,4,5,6,8"));
     }
 
