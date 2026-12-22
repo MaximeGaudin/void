@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use void_core::db::Database;
-use void_core::poll;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll;
 
 use super::store::{self, ImessageRow, StoreError};
 use crate::CONNECTOR_ID;
@@ -80,9 +80,9 @@ async fn run_sync_with(
             Err(e) => {
                 let n = failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 if n >= max_failures {
-                    Err(poll::fatal(
-                        e.context(format!("iMessage sync failed {n} times in a row")),
-                    ))
+                    Err(poll::fatal(e.context(format!(
+                        "iMessage sync failed {n} times in a row"
+                    ))))
                 } else {
                     Err(e)
                 }
@@ -278,10 +278,17 @@ fn poll_batch(
     backfill_days: u64,
     now_unix: i64,
 ) -> anyhow::Result<usize> {
-    poll_batch_with(db, connection_id, db_path, backfill_days, now_unix, |db, msgs| {
-        db.upsert_messages(msgs)?;
-        Ok(())
-    })
+    poll_batch_with(
+        db,
+        connection_id,
+        db_path,
+        backfill_days,
+        now_unix,
+        |db, msgs| {
+            db.upsert_messages(msgs)?;
+            Ok(())
+        },
+    )
 }
 
 fn poll_batch_with(

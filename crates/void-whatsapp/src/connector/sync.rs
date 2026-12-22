@@ -447,7 +447,15 @@ pub(super) fn store_sent_message(
     // A message void itself sent is not an event for the hooks: storing it
     // must not trigger the agent that sent it (CORE-04).
     void_core::hooks::without_hooks_sync(|| {
-        store_sent_message_quiet(db, connection_id, own_identity, chat_jid, msg_id, msg, timestamp)
+        store_sent_message_quiet(
+            db,
+            connection_id,
+            own_identity,
+            chat_jid,
+            msg_id,
+            msg,
+            timestamp,
+        )
     })
 }
 

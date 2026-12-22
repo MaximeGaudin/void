@@ -69,6 +69,17 @@ impl WhatsAppConnector {
                     data_base64: STANDARD.encode(data),
                 })
             }
+            RpcMethod::DownloadMediaToFile { params, path } => {
+                let out = std::path::PathBuf::from(&path);
+                if !out.is_absolute() {
+                    anyhow::bail!(
+                        "output path '{path}' is relative; the daemon needs an absolute path"
+                    );
+                }
+                let client = self.require_sync_client().await?;
+                let bytes = super::media::download_params_to_path(&client, &params, &out).await?;
+                Ok(RpcResult::FileWritten { path, bytes })
+            }
         }
     }
 

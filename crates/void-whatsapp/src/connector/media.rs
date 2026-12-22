@@ -448,31 +448,12 @@ pub(crate) async fn download_media_with_client(
     file_length: u64,
     media_type_str: &str,
 ) -> Result<Vec<u8>, crate::error::WhatsAppError> {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine;
-
-    let media_key = STANDARD
-        .decode(media_key_b64)
-        .map_err(|e| crate::error::WhatsAppError::Decode(e.to_string()))?;
-    let file_sha256 = STANDARD
-        .decode(file_sha256_b64)
-        .map_err(|e| crate::error::WhatsAppError::Decode(e.to_string()))?;
-    let file_enc_sha256 = STANDARD
-        .decode(file_enc_sha256_b64)
-        .map_err(|e| crate::error::WhatsAppError::Decode(e.to_string()))?;
-
-    let media_type = match media_type_str {
-        "image" => WaMediaType::Image,
-        "video" => WaMediaType::Video,
-        "audio" => WaMediaType::Audio,
-        "document" => WaMediaType::Document,
-        "sticker" => WaMediaType::Sticker,
-        other => {
-            return Err(crate::error::WhatsAppError::Media(format!(
-                "unsupported media type: {other}"
-            )))
-        }
-    };
+    let (media_key, file_sha256, file_enc_sha256, media_type) = decode_download_params(
+        media_key_b64,
+        file_sha256_b64,
+        file_enc_sha256_b64,
+        media_type_str,
+    )?;
 
     let limit = transfer_timeout(file_length);
     tokio::time::timeout(
@@ -526,4 +507,160 @@ impl WhatsAppConnector {
         )
         .await
     }
+
+    /// Download media straight into the absolute path `out` without holding
+    /// it in memory, over a standalone connection (no daemon running).
+    /// Returns the number of bytes written.
+    pub async fn download_media_to_file(
+        &self,
+        params: &crate::rpc::RpcDownloadParams,
+        out: &std::path::Path,
+    ) -> Result<u64, crate::error::WhatsAppError> {
+        self.ensure_connected()
+            .await
+            .map_err(|e| crate::error::WhatsAppError::Connection(e.to_string()))?;
+        let client = self.client.lock().await.clone().ok_or_else(|| {
+            crate::error::WhatsAppError::Connection("WhatsApp not connected".into())
+        })?;
+        download_params_to_path(&client, params, out).await
+    }
+}
+
+pub(crate) async fn download_params_to_path(
+    client: &Client,
+    params: &crate::rpc::RpcDownloadParams,
+    out: &std::path::Path,
+) -> Result<u64, crate::error::WhatsAppError> {
+    download_media_to_path_with_client(
+        client,
+        &params.direct_path,
+        &params.media_key,
+        &params.file_sha256,
+        &params.file_enc_sha256,
+        params.file_length,
+        &params.media_type,
+        out,
+    )
+    .await
+}
+
+/// The part file a download is written to before being renamed over `out`:
+/// created owner-only, next to `out` so the rename stays on one filesystem.
+pub(crate) fn create_part_file(
+    out: &std::path::Path,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    let mut name = out
+        .file_name()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "output path has no file name",
+            )
+        })?
+        .to_os_string();
+    name.push(".void-part");
+    let part = out.with_file_name(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&part)?;
+    Ok((part, file))
+}
+
+/// Download media straight into `out` (absolute), streaming instead of
+/// holding the whole file in memory, and return its size. The bytes land in
+/// a 0600 part file renamed over `out` once complete, so a failed download
+/// never leaves a truncated `out`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_media_to_path_with_client(
+    client: &Client,
+    direct_path: &str,
+    media_key_b64: &str,
+    file_sha256_b64: &str,
+    file_enc_sha256_b64: &str,
+    file_length: u64,
+    media_type_str: &str,
+    out: &std::path::Path,
+) -> Result<u64, crate::error::WhatsAppError> {
+    use crate::error::WhatsAppError;
+    let (media_key, file_sha256, file_enc_sha256, media_type) = decode_download_params(
+        media_key_b64,
+        file_sha256_b64,
+        file_enc_sha256_b64,
+        media_type_str,
+    )?;
+    let (part, file) = create_part_file(out)
+        .map_err(|e| WhatsAppError::Media(format!("cannot create {}: {e}", out.display())))?;
+
+    let limit = transfer_timeout(file_length);
+    let result = tokio::time::timeout(
+        limit,
+        client.download_from_params_to_writer(
+            direct_path,
+            &media_key,
+            &file_sha256,
+            &file_enc_sha256,
+            file_length,
+            media_type,
+            file,
+        ),
+    )
+    .await;
+    let finished = match result {
+        Err(_) => Err(WhatsAppError::Media(format!(
+            "download did not finish within {}s",
+            limit.as_secs()
+        ))),
+        Ok(Err(e)) => Err(WhatsAppError::Media(format!("download failed: {e}"))),
+        Ok(Ok(file)) => file
+            .sync_all()
+            .and_then(|()| file.metadata())
+            .and_then(|meta| std::fs::rename(&part, out).map(|()| meta.len()))
+            .map_err(|e| WhatsAppError::Media(format!("cannot write {}: {e}", out.display()))),
+    };
+    if finished.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    finished
+}
+
+type DecodedParams = (Vec<u8>, Vec<u8>, Vec<u8>, WaMediaType);
+
+fn decode_download_params(
+    media_key_b64: &str,
+    file_sha256_b64: &str,
+    file_enc_sha256_b64: &str,
+    media_type_str: &str,
+) -> Result<DecodedParams, crate::error::WhatsAppError> {
+    use crate::error::WhatsAppError;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let decode = |b64: &str| {
+        STANDARD
+            .decode(b64)
+            .map_err(|e| WhatsAppError::Decode(e.to_string()))
+    };
+    let media_type = match media_type_str {
+        "image" => WaMediaType::Image,
+        "video" => WaMediaType::Video,
+        "audio" => WaMediaType::Audio,
+        "document" => WaMediaType::Document,
+        "sticker" => WaMediaType::Sticker,
+        other => {
+            return Err(WhatsAppError::Media(format!(
+                "unsupported media type: {other}"
+            )))
+        }
+    };
+    Ok((
+        decode(media_key_b64)?,
+        decode(file_sha256_b64)?,
+        decode(file_enc_sha256_b64)?,
+        media_type,
+    ))
 }

@@ -76,6 +76,29 @@ pub async fn download_media(
 pub(crate) const RPC_DEADLINE: std::time::Duration =
     std::time::Duration::from_secs(crate::connector::MAX_TRANSFER_TIMEOUT.as_secs() + 2 * 60);
 
+/// Have the daemon download media straight into `out`, streaming, instead
+/// of sending it back base64-encoded. `out` is made absolute against the
+/// caller's working directory. Returns the number of bytes written.
+pub async fn download_media_to_file(
+    store_path: &Path,
+    connection_id: &str,
+    params: RpcDownloadParams,
+    out: &Path,
+) -> anyhow::Result<u64> {
+    let out = std::path::absolute(out)?;
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::DownloadMediaToFile {
+            params,
+            path: out.to_string_lossy().into_owned(),
+        },
+    };
+    match call(store_path, request).await? {
+        RpcResult::FileWritten { bytes, .. } => Ok(bytes),
+        other => anyhow::bail!("unexpected RPC result for download: {other:?}"),
+    }
+}
+
 async fn call(store_path: &Path, request: RpcRequest) -> anyhow::Result<RpcResult> {
     call_with_deadline(store_path, request, RPC_DEADLINE).await
 }

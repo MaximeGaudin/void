@@ -210,7 +210,10 @@ async fn a_batch_is_written_in_one_call() {
         db.upsert_messages(msgs)?;
         Ok(())
     };
-    assert_eq!(poll_batch_with(&db, CONN, &f.path, 15, now, counting).unwrap(), 5);
+    assert_eq!(
+        poll_batch_with(&db, CONN, &f.path, 15, now, counting).unwrap(),
+        5
+    );
     assert_eq!(*calls.lock().unwrap(), vec![5]);
 }
 

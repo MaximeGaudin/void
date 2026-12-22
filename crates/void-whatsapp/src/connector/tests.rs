@@ -2241,8 +2241,16 @@ async fn history_and_own_sends_fire_no_hook_but_a_live_message_does() {
         ..Default::default()
     };
     sync::store_conversation(&db, "c", &OwnIdentity::default(), &conv).unwrap();
-    sync::store_sent_message(&db, "c", &OwnIdentity::default(), chat, "SENT", &text_msg("mine"), now)
-        .unwrap();
+    sync::store_sent_message(
+        &db,
+        "c",
+        &OwnIdentity::default(),
+        chat,
+        "SENT",
+        &text_msg("mine"),
+        now,
+    )
+    .unwrap();
     assert_eq!(hook_runs_after_settling(&exec).await, 0);
 
     // Control: a live inbound message is an event.
@@ -2271,7 +2279,10 @@ fn learning_a_pair_merges_the_two_existing_conversations() {
     info.source.sender_alt = Some(parse_jid(PN).unwrap());
     sync::handle_message(&db, "c", &text_msg("again"), &info, &OwnIdentity::default()).unwrap();
 
-    assert!(db.get_conversation(&format!("wa_c_{LID}")).unwrap().is_none());
+    assert!(db
+        .get_conversation(&format!("wa_c_{LID}"))
+        .unwrap()
+        .is_none());
     let conv = db.get_conversation(&format!("wa_c_{PN}")).unwrap().unwrap();
     assert_eq!(conv.name.as_deref(), Some("Alice"));
     assert_eq!(conv.unread_count, 3);
@@ -2290,7 +2301,10 @@ fn startup_sweep_merges_recorded_pairs_once() {
     seed_dm(&db, LID, LID, 0, "B", 200);
 
     assert_eq!(jid_alias::merge_known_duplicates(&db, "c"), 1);
-    assert!(db.get_conversation(&format!("wa_c_{LID}")).unwrap().is_none());
+    assert!(db
+        .get_conversation(&format!("wa_c_{LID}"))
+        .unwrap()
+        .is_none());
     let b = db.find_message_by_external_id("c", "B").unwrap().unwrap();
     assert_eq!(b.conversation_id, format!("wa_c_{PN}"));
 
@@ -2298,5 +2312,45 @@ fn startup_sweep_merges_recorded_pairs_once() {
     seed_dm(&db, LID, LID, 0, "C", 300);
     assert_eq!(jid_alias::merge_known_duplicates(&db, "c"), 0);
     // And a single remaining conversation is left alone by a direct merge.
-    assert!(!jid_alias::merge_pair(&db, "c", "33699999999@s.whatsapp.net", LID));
+    assert!(!jid_alias::merge_pair(
+        &db,
+        "c",
+        "33699999999@s.whatsapp.net",
+        LID
+    ));
+}
+
+// -- streaming downloads to a file (WA-19) --
+
+#[cfg(unix)]
+#[test]
+fn download_part_file_is_owner_only_and_next_to_the_output() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile_dir("void-wa-part");
+    let out = dir.join("photo.jpg");
+    let (part, _file) = media::create_part_file(&out).unwrap();
+    assert_eq!(part, dir.join("photo.jpg.void-part"));
+    let mode = std::fs::metadata(&part).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn daemon_refuses_a_relative_download_path() {
+    let connector = WhatsAppConnector::new("c", "/nonexistent/whatsapp-c.db");
+    let err = connector
+        .dispatch_rpc(crate::rpc::RpcMethod::DownloadMediaToFile {
+            params: crate::rpc::RpcDownloadParams {
+                direct_path: "/v".into(),
+                media_key: String::new(),
+                file_sha256: String::new(),
+                file_enc_sha256: String::new(),
+                file_length: 0,
+                media_type: "image".into(),
+            },
+            path: "void.db".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("relative"), "{err}");
 }

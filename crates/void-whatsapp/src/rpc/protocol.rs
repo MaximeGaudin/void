@@ -26,6 +26,13 @@ pub enum RpcMethod {
         #[serde(flatten)]
         params: RpcDownloadParams,
     },
+    /// Download into `path` (absolute) on the daemon side, streaming, instead
+    /// of returning the bytes base64-encoded in one JSON line.
+    DownloadMediaToFile {
+        #[serde(flatten)]
+        params: RpcDownloadParams,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +77,7 @@ pub enum RpcResponseBody {
 pub enum RpcResult {
     MessageId { message_id: String },
     MediaBytes { data_base64: String },
+    FileWritten { path: String, bytes: u64 },
 }
 
 impl RpcRequest {
@@ -330,5 +338,29 @@ mod tests {
         let err = check_rpc_content(&content).unwrap_err();
         assert!(err.to_string().contains("relative"), "{err}");
         assert!(check_rpc_content(&RpcContent::Text { text: "x".into() }).is_ok());
+    }
+
+    #[test]
+    fn download_to_file_request_round_trip() {
+        let req = RpcRequest {
+            connection_id: "wa".into(),
+            method: RpcMethod::DownloadMediaToFile {
+                params: RpcDownloadParams {
+                    direct_path: "/v/x".into(),
+                    media_key: "AQ==".into(),
+                    file_sha256: "Ag==".into(),
+                    file_enc_sha256: "Aw==".into(),
+                    file_length: 4,
+                    media_type: "image".into(),
+                },
+                path: "/tmp/out.jpg".into(),
+            },
+        };
+        let line = req.encode_line().unwrap();
+        assert!(
+            line.contains("\"method\":\"download_media_to_file\""),
+            "{line}"
+        );
+        assert_eq!(RpcRequest::decode_line(&line).unwrap(), req);
     }
 }
