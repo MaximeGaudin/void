@@ -9,103 +9,24 @@ use super::events::{insert_request, respond_with_client, update_request};
 use super::mapping::{external_event_id, map_event, parse_date, parse_rfc3339};
 use super::types::{CreateEventParams, UpdateEventParams};
 
-/// Runs the initial sync pagination loop using a pre-built API client (for testing without tokens).
-async fn run_initial_sync_with_client(
-    api: &CalendarApiClient,
-    db: &Database,
-    connection_id: &str,
-    calendar_ids: &[String],
-    time_min: &str,
-    time_max: &str,
-) -> anyhow::Result<()> {
-    for cal_id in calendar_ids {
-        let mut page_token: Option<String> = None;
-        loop {
-            let resp = api
-                .list_events(
-                    cal_id,
-                    Some(time_min),
-                    Some(time_max),
-                    None,
-                    page_token.as_deref(),
-                )
-                .await?;
-
-            if let Some(events) = &resp.items {
-                for event in events {
-                    if let Some(cal_event) = map_event(event, connection_id, cal_id) {
-                        db.upsert_event(&cal_event)?;
-                    }
-                }
-            }
-
-            if let Some(token) = &resp.next_sync_token {
-                db.set_sync_state(connection_id, &format!("sync_token:{cal_id}"), token)?;
-            }
-
-            page_token = resp.next_page_token;
-            if page_token.is_none() {
-                break;
-            }
-        }
-    }
-    Ok(())
+/// The real connector, pointed at `server` (no token cache involved).
+fn connector(server: &MockServer) -> super::types::CalendarConnector {
+    super::types::CalendarConnector::new(
+        "test-cal",
+        None,
+        vec!["primary".to_string()],
+        std::path::Path::new("/nonexistent-void-calendar-test-store"),
+        60,
+    )
+    .with_api_base_url(&server.uri())
 }
 
-/// Runs the incremental sync loop using a pre-built API client (for testing without tokens).
-async fn run_incremental_sync_with_client(
-    api: &CalendarApiClient,
-    db: &Database,
-    connection_id: &str,
-    calendar_ids: &[String],
-    time_min: &str,
-    time_max: &str,
-) -> anyhow::Result<()> {
-    for cal_id in calendar_ids {
-        let key = format!("sync_token:{cal_id}");
-        let Some(sync_token) = db.get_sync_state(connection_id, &key)? else {
-            continue;
-        };
-
-        match api
-            .list_events(cal_id, None, None, Some(&sync_token), None)
-            .await
-        {
-            Ok(resp) => {
-                if let Some(events) = &resp.items {
-                    for event in events {
-                        let event_id = event.id.as_deref().unwrap_or("");
-                        if event.status.as_deref() == Some("cancelled") {
-                            db.delete_event(connection_id, event_id)?;
-                            continue;
-                        }
-                        if let Some(cal_event) = map_event(event, connection_id, cal_id) {
-                            db.upsert_event(&cal_event)?;
-                        }
-                    }
-                }
-                if let Some(token) = &resp.next_sync_token {
-                    db.set_sync_state(connection_id, &key, token)?;
-                }
-            }
-            Err(e) => {
-                if e.to_string().contains("410") {
-                    run_initial_sync_with_client(
-                        api,
-                        db,
-                        connection_id,
-                        calendar_ids,
-                        time_min,
-                        time_max,
-                    )
-                    .await?;
-                } else {
-                    return Err(e.into());
-                }
-            }
-        }
-    }
-    Ok(())
+/// Mark the window as materialised far ahead, so an incremental poll does
+/// not also extend it.
+fn window_far_ahead(db: &Database) {
+    let end = (chrono::Utc::now() + chrono::Duration::days(89)).timestamp();
+    db.set_sync_state("test-cal", "window_end:primary", &end.to_string())
+        .unwrap();
 }
 
 #[test]
@@ -321,6 +242,7 @@ async fn initial_sync_stores_all_pages_in_db() {
 
     Mock::given(method("GET"))
         .and(path("/calendar/v3/calendars/primary/events"))
+        .and(query_param("singleEvents", "true"))
         .and(query_param_is_missing("pageToken"))
         .respond_with(ResponseTemplate::new(200).set_body_string(page1_body))
         .mount(&mock_server)
@@ -328,21 +250,24 @@ async fn initial_sync_stores_all_pages_in_db() {
 
     Mock::given(method("GET"))
         .and(path("/calendar/v3/calendars/primary/events"))
+        .and(query_param("singleEvents", "true"))
         .and(query_param("pageToken", "page2"))
         .respond_with(ResponseTemplate::new(200).set_body_string(page2_body))
         .mount(&mock_server)
         .await;
 
-    let api = CalendarApiClient::with_base_url("test-token", &mock_server.uri());
-    let db = Database::open_in_memory().unwrap();
-    let now = chrono::Utc::now();
-    let time_min = (now - chrono::Duration::days(30)).to_rfc3339();
-    let time_max = (now + chrono::Duration::days(90)).to_rfc3339();
-    let calendar_ids = vec!["primary".to_string()];
+    // Token bootstrap: an unfiltered listing.
+    Mock::given(method("GET"))
+        .and(path("/calendar/v3/calendars/primary/events"))
+        .and(query_param_is_missing("singleEvents"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"items": [], "nextSyncToken": "sync123"}"#,
+        ))
+        .mount(&mock_server)
+        .await;
 
-    run_initial_sync_with_client(&api, &db, "test-cal", &calendar_ids, &time_min, &time_max)
-        .await
-        .unwrap();
+    let db = Database::open_in_memory().unwrap();
+    connector(&mock_server).initial_sync(&db).await.unwrap();
 
     let events = db.list_events(None, None, None, None, 100).unwrap();
     assert_eq!(events.len(), 3);
@@ -372,19 +297,12 @@ async fn incremental_sync_uses_sync_token() {
         .mount(&mock_server)
         .await;
 
-    let api = CalendarApiClient::with_base_url("test-token", &mock_server.uri());
     let db = Database::open_in_memory().unwrap();
     db.set_sync_state("test-cal", "sync_token:primary", "old-token")
         .unwrap();
+    window_far_ahead(&db);
 
-    let calendar_ids = vec!["primary".to_string()];
-    let now = chrono::Utc::now();
-    let time_min = (now - chrono::Duration::days(30)).to_rfc3339();
-    let time_max = (now + chrono::Duration::days(90)).to_rfc3339();
-
-    run_incremental_sync_with_client(&api, &db, "test-cal", &calendar_ids, &time_min, &time_max)
-        .await
-        .unwrap();
+    connector(&mock_server).incremental_sync(&db).await.unwrap();
 
     let events = db.list_events(None, None, None, None, 100).unwrap();
     assert_eq!(events.len(), 1);
@@ -414,7 +332,6 @@ async fn incremental_sync_deletes_cancelled_events() {
         .mount(&mock_server)
         .await;
 
-    let api = CalendarApiClient::with_base_url("test-token", &mock_server.uri());
     let db = Database::open_in_memory().unwrap();
 
     let existing = CalendarEvent {
@@ -442,15 +359,9 @@ async fn incremental_sync_deletes_cancelled_events() {
 
     db.set_sync_state("test-cal", "sync_token:primary", "pre-delete-token")
         .unwrap();
+    window_far_ahead(&db);
 
-    let calendar_ids = vec!["primary".to_string()];
-    let now = chrono::Utc::now();
-    let time_min = (now - chrono::Duration::days(30)).to_rfc3339();
-    let time_max = (now + chrono::Duration::days(90)).to_rfc3339();
-
-    run_incremental_sync_with_client(&api, &db, "test-cal", &calendar_ids, &time_min, &time_max)
-        .await
-        .unwrap();
+    connector(&mock_server).incremental_sync(&db).await.unwrap();
 
     let events = db.list_events(None, None, None, None, 100).unwrap();
     assert_eq!(
