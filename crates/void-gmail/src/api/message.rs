@@ -89,6 +89,19 @@ impl GmailMessage {
     pub fn file_attachments(&self) -> Vec<FileAttachment> {
         let mut result = Vec::new();
         if let Some(payload) = &self.payload {
+            // A single-part message can itself be the attachment (a bare
+            // PDF sent with no text): its root carries the filename.
+            if let (Some(filename), Some(aid)) = (
+                payload.filename.as_ref().filter(|f| !f.is_empty()),
+                payload.body.as_ref().and_then(|b| b.attachment_id.as_ref()),
+            ) {
+                result.push(FileAttachment {
+                    filename: filename.clone(),
+                    mime_type: payload.mime_type.clone(),
+                    size: payload.body.as_ref().and_then(|b| b.size),
+                    attachment_id: aid.clone(),
+                });
+            }
             if let Some(parts) = &payload.parts {
                 for part in parts {
                     collect_file_attachments(part, &mut result);
@@ -265,6 +278,19 @@ mod tests {
         let empty: GmailMessage =
             serde_json::from_value(serde_json::json!({"id": "m2", "snippet": "snip"})).unwrap();
         assert_eq!(empty.display_body().as_deref(), Some("snip"));
+    }
+
+    #[test]
+    fn single_part_attachment_is_listed() {
+        let msg: GmailMessage = serde_json::from_value(serde_json::json!({
+            "payload": {"mimeType": "application/pdf", "filename": "scan.pdf",
+                        "body": {"attachmentId": "A1", "size": 42}}
+        }))
+        .unwrap();
+        let atts = msg.file_attachments();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].filename, "scan.pdf");
+        assert_eq!(atts[0].attachment_id, "A1");
     }
 
     #[test]

@@ -208,6 +208,7 @@ pub(super) fn gmail_message_from_store(msg: &Message, thread_id: &str) -> GmailM
         label_ids: labels,
         payload: Some(MessagePayload {
             mime_type: Some("multipart/mixed".into()),
+            filename: None,
             headers: Some(headers),
             body: None,
             parts: Some(parts),

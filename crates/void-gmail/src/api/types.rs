@@ -36,6 +36,9 @@ pub struct GmailMessage {
 #[serde(rename_all = "camelCase")]
 pub struct MessagePayload {
     pub mime_type: Option<String>,
+    /// Set when the whole message is a single attachment.
+    #[serde(default)]
+    pub filename: Option<String>,
     pub headers: Option<Vec<MessageHeader>>,
     pub body: Option<MessagePartBody>,
     pub parts: Option<Vec<MessagePart>>,
