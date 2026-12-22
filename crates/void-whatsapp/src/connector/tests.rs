@@ -1659,3 +1659,11 @@ fn unrelated_jids_are_not_merged() {
     let msg = db.find_message_by_external_id("c", "R1").unwrap().unwrap();
     assert_eq!(msg.conversation_id, format!("wa_c_{LID}"));
 }
+
+#[test]
+fn transfer_timeout_grows_with_size_and_is_capped() {
+    use super::media::transfer_timeout;
+    assert_eq!(transfer_timeout(0), std::time::Duration::from_secs(30));
+    assert_eq!(transfer_timeout(10_000_000), std::time::Duration::from_secs(130));
+    assert_eq!(transfer_timeout(u64::MAX), MAX_TRANSFER_TIMEOUT);
+}

@@ -196,6 +196,16 @@ fn build_thumbnail(img: &image::DynamicImage) -> Option<Vec<u8>> {
     }
 }
 
+/// Ceiling of a single media upload or download.
+pub const MAX_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Deadline for moving `bytes` to or from the media servers: 30 s plus one
+/// second per 100 KB, capped. ureq's default agent has no timeout at all, so
+/// without this a stalled connection hangs the send (and the CLI) forever.
+pub(crate) fn transfer_timeout(bytes: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(30 + bytes / 100_000).min(MAX_TRANSFER_TIMEOUT)
+}
+
 /// Uploads a file to WhatsApp and builds the appropriate WaMessage.
 pub(crate) async fn upload_and_build_media_message(
     client: &Client,
@@ -242,9 +252,15 @@ pub(crate) async fn upload_and_build_media_message(
         )
     };
 
-    let upload = client
-        .upload(data, media_type)
+    let limit = transfer_timeout(data.len() as u64);
+    let upload = tokio::time::timeout(limit, client.upload(data, media_type))
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "WhatsApp media upload did not finish within {}s; the message was not sent",
+                limit.as_secs()
+            )
+        })?
         .context("WhatsApp media upload failed")?;
 
     #[allow(clippy::wildcard_in_or_patterns)]
@@ -377,17 +393,26 @@ pub(crate) async fn download_media_with_client(
         }
     };
 
-    client
-        .download_from_params(
+    let limit = transfer_timeout(file_length);
+    tokio::time::timeout(
+        limit,
+        client.download_from_params(
             direct_path,
             &media_key,
             &file_sha256,
             &file_enc_sha256,
             file_length,
             media_type,
-        )
-        .await
-        .map_err(|e| crate::error::WhatsAppError::Media(format!("download failed: {e}")))
+        ),
+    )
+    .await
+    .map_err(|_| {
+        crate::error::WhatsAppError::Media(format!(
+            "download did not finish within {}s",
+            limit.as_secs()
+        ))
+    })?
+    .map_err(|e| crate::error::WhatsAppError::Media(format!("download failed: {e}")))
 }
 
 impl WhatsAppConnector {

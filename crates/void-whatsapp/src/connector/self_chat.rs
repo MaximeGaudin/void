@@ -148,8 +148,8 @@ pub async fn send_self_chat_message(
     // Use the same DM path as wa-rs for regular sends. The custom LID-targeted
     // stanza from 0.10.1 encrypted only for linked-device LIDs and never reached
     // the primary phone.
-    // Timeout covers the stanza write only. Enrich + media upload sit above
-    // this, matching the regular DM path in `ops`.
+    // Timeout covers the stanza write only. The media upload above has its
+    // own size-proportional deadline (`media::transfer_timeout`).
     let msg_id = with_send_timeout(
         connection_id,
         client.send_message_with_options(own_pn, msg.clone(), SendOptions::default()),

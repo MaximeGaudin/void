@@ -140,6 +140,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WhatsApp** — recipients are normalised before sending: `+33 6 12 34 56 78` and `+33612345678` are sent to `33612345678@s.whatsapp.net` instead of a JID with a literal `+` and spaces. An unresolved `#name` fails with "no WhatsApp conversation named …" instead of being sent to `#name@s.whatsapp.net`, and empty or unknown JIDs are refused.
 - **WhatsApp** — a contact addressed sometimes by phone number and sometimes by LID no longer ends up in two conversations: the phone/LID pairs WhatsApp reports are remembered and a 1:1 message is filed under the form that already has a conversation, so the answer to a `void send --to <phone>` lands next to the sent message. Existing duplicates are not merged.
 - **WhatsApp** — `void send --file ./photo.jpg` with the daemon running resolves the path against your working directory. The daemon resolved it against the store directory, so the file was not found, or a file of the same name in the store (such as `void.db`) was sent instead. The daemon now refuses relative paths.
+- **WhatsApp** — `void send` can no longer hang forever: media uploads and downloads have a size-proportional deadline (30 s + 1 s per 100 KB, at most 10 min), the CLI gives up on a daemon that does not answer, a send without the daemon fails after 30 s when WhatsApp cannot be reached, and the daemon drops RPC clients that send no request within 5 s or a request line over 1 MiB.
 
 ## [0.16.0] - 2026-11-15
 

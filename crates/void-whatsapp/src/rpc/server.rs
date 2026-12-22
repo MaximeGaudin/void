@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -198,6 +198,31 @@ type RpcStream = tokio::net::UnixStream;
 #[cfg(windows)]
 type RpcStream = tokio::net::windows::named_pipe::NamedPipeServer;
 
+/// How long a client has to send its request line once connected.
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Largest request line accepted. A request is one JSON line holding at most
+/// a text message body, far below this.
+const MAX_REQUEST_LINE: u64 = 1024 * 1024;
+
+/// Read one request line, bounded in time and size: a client that connects
+/// and never sends a newline must not park a task forever, and one that
+/// streams bytes without a newline must not grow a buffer without bound.
+async fn read_request_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    timeout: std::time::Duration,
+) -> anyhow::Result<String> {
+    let mut limited = BufReader::new(reader.take(MAX_REQUEST_LINE + 1));
+    let mut buf = Vec::new();
+    tokio::time::timeout(timeout, limited.read_until(b'\n', &mut buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("RPC client sent no request within {timeout:?}"))??;
+    if buf.len() as u64 > MAX_REQUEST_LINE {
+        anyhow::bail!("RPC request line exceeds {MAX_REQUEST_LINE} bytes");
+    }
+    Ok(String::from_utf8(buf)?)
+}
+
 async fn handle_connection(
     stream: RpcStream,
     handlers: Arc<RwLock<HashMap<String, Arc<WhatsAppConnector>>>>,
@@ -206,11 +231,10 @@ async fn handle_connection(
     // Windows `NamedPipeServer` (which has no `into_split`). The halves are used
     // in this same task, so the generic split is sufficient.
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
-    let line = match lines.next_line().await? {
-        Some(line) if !line.trim().is_empty() => line,
-        _ => anyhow::bail!("empty RPC request"),
-    };
+    let line = read_request_line(reader, REQUEST_READ_TIMEOUT).await?;
+    if line.trim().is_empty() {
+        anyhow::bail!("empty RPC request");
+    }
 
     let request = RpcRequest::decode_line(&line)?;
     let response = dispatch(&handlers, request).await;
@@ -500,6 +524,45 @@ mod tests {
         cancel.cancel();
         task.await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn silent_client_is_dropped_after_the_read_timeout() {
+        let (_client, server_side) = tokio::io::duplex(64);
+        let started = std::time::Instant::now();
+        let err = read_request_line(server_side, std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no request"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn oversized_request_line_is_refused() {
+        let (mut client, server_side) = tokio::io::duplex(1024 * 1024);
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..20 {
+                if client.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let err = read_request_line(server_side, std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn request_line_is_read_up_to_the_newline() {
+        let (mut client, server_side) = tokio::io::duplex(1024);
+        client.write_all(b"{\"a\":1}\n").await.unwrap();
+        let line = read_request_line(server_side, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(line.trim(), "{\"a\":1}");
     }
 
     #[cfg(unix)]

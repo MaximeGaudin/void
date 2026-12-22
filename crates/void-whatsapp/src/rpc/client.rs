@@ -79,8 +79,31 @@ pub async fn download_media(
     }
 }
 
+/// Longest the daemon may take to answer: its own worst case for a send (the
+/// capped media transfer, then the stanza write and the delivery barrier)
+/// plus a margin. Past it the daemon is considered stuck.
+pub(crate) const RPC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
+    crate::connector::MAX_TRANSFER_TIMEOUT.as_secs() + 2 * 60,
+);
+
 async fn call(store_path: &Path, request: RpcRequest) -> anyhow::Result<RpcResult> {
-    let response = transport_round_trip(store_path, request).await?;
+    call_with_deadline(store_path, request, RPC_DEADLINE).await
+}
+
+pub(crate) async fn call_with_deadline(
+    store_path: &Path,
+    request: RpcRequest,
+    deadline: std::time::Duration,
+) -> anyhow::Result<RpcResult> {
+    let response = tokio::time::timeout(deadline, transport_round_trip(store_path, request))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the WhatsApp sync daemon did not answer within {}s. \
+                 Delivery is unknown; check `void sync --status` and the daemon log.",
+                deadline.as_secs()
+            )
+        })??;
     match response.body {
         RpcResponseBody::Ok { result } => Ok(result),
         RpcResponseBody::Error { error } => anyhow::bail!("{error}"),

@@ -169,3 +169,42 @@ async fn end_to_end_protocol_on_unix_socket() {
     server.await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A daemon that accepts and never answers must not hang the CLI (WA-09).
+#[cfg(unix)]
+#[tokio::test]
+async fn client_gives_up_on_a_daemon_that_never_answers() {
+    let dir = std::env::temp_dir().join(format!("void-wa-rpc-silent-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let endpoint = crate::rpc::path::endpoint_path(&dir);
+    crate::rpc::path::remove_stale_endpoint(&endpoint);
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    let hold = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        drop(stream);
+    });
+
+    let request = RpcRequest {
+        id: 1,
+        connection_id: "c".into(),
+        method: RpcMethod::Send {
+            to: "33612345678".into(),
+            content: RpcContent::Text { text: "x".into() },
+        },
+    };
+    let started = std::time::Instant::now();
+    let err = crate::rpc::client::call_with_deadline(
+        &dir,
+        request,
+        std::time::Duration::from_millis(200),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(err.to_string().contains("did not answer"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    hold.abort();
+    crate::rpc::path::remove_stale_endpoint(&endpoint);
+    std::fs::remove_dir_all(&dir).ok();
+}

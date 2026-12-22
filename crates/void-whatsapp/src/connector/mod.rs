@@ -17,6 +17,7 @@ mod sync;
 mod tests;
 
 // Re-export public API for external crates
+pub use media::MAX_TRANSFER_TIMEOUT;
 pub use self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 pub use send::{normalize_phone, normalize_recipient, parse_jid};
 
@@ -30,6 +31,9 @@ use wa_rs::types::events::Event;
 use wa_rs_sqlite_storage::SqliteStore;
 use wa_rs_tokio_transport::TokioWebSocketTransportFactory;
 use wa_rs_ureq_http::UreqHttpClient;
+
+/// How long a CLI-side connection may take to come up.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Where a sent message went, to file it under the conversation sync uses.
 #[derive(Debug, Clone, Copy)]
@@ -285,6 +289,21 @@ impl WhatsAppConnector {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let mut bot = self.build_bot(Some(db), Some(tx)).await?;
         let bot_future = bot.run().await?;
-        self.await_ready(bot_future, &mut rx, false).await
+        // wa-rs retries a failed connect forever: offline, this would never
+        // return.
+        match tokio::time::timeout(CONNECT_TIMEOUT, self.await_ready(bot_future, &mut rx, false))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(client) = self.client.lock().await.take() {
+                    client.disconnect().await;
+                }
+                anyhow::bail!(
+                    "WhatsApp did not connect within {}s (offline?)",
+                    CONNECT_TIMEOUT.as_secs()
+                )
+            }
+        }
     }
 }
