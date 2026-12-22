@@ -89,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — `void gmail thread` no longer returns an incomplete conversation from the local store. Sync stores inbox mail only, so your own replies were silently missing; the stored copy is now used only when it holds every message of the thread (one `format=minimal` call checks), and its labels are Gmail's real ones instead of a synthetic `INBOX`.
 - **Gmail** — mail written in ISO-8859-1, Windows-1252, Shift-JIS and other non-UTF-8 charsets keeps its body. Such bodies were dropped and replaced by the short snippet (and forwarded empty); they are now decoded with the charset declared by the message part, and undeclared bad bytes no longer drop the whole body.
 - **Gmail** (security) — a line break in a subject, `In-Reply-To` / `References` or an attachment MIME type is now rejected instead of being written into the message, where it could add headers such as a hidden `Bcc:`. Control characters in attachment file names are replaced.
+- **Gmail** — plain-text messages (send, reply, drafts) are sent as `text/plain` with an HTML-escaped alternative, instead of as unescaped `text/html`. Text such as `Ask Jean <jean@example.com>` or `a < b && c > d` lost its angle-bracket parts for the recipient. Messages now always carry `MIME-Version: 1.0`.
 
 ## [0.16.0] - 2026-11-15
 

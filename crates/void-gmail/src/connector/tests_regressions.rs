@@ -340,3 +340,75 @@ fn header_values_with_line_breaks_are_rejected() {
     assert!(raw.contains("Subject: =?UTF-8?B?"));
     assert!(raw.contains("In-Reply-To: <a@b>\r\n"));
 }
+
+/// Decoded content of every base64 MIME part whose headers contain `ctype`.
+fn mime_parts(raw: &str, ctype: &str) -> Vec<String> {
+    use base64::engine::general_purpose::STANDARD;
+    raw.split("\r\n--")
+        .filter_map(|chunk| {
+            let (head, body) = chunk.split_once("\r\n\r\n")?;
+            if !head.contains(ctype) || !head.contains("base64") {
+                return None;
+            }
+            let b64: String = body
+                .lines()
+                .take_while(|l| !l.starts_with("--"))
+                .collect();
+            String::from_utf8(STANDARD.decode(b64.trim()).ok()?).ok()
+        })
+        .collect()
+}
+
+// GML-06: plain text goes out as text/plain plus an escaped HTML copy.
+#[test]
+fn plain_text_body_is_sent_as_text_and_escaped_html() {
+    use super::compose::compose_rfc2822;
+    let body = "Ask Jean <jean@example.com> if a < b && c > d\nThanks";
+    let raw = compose_rfc2822("alice@example.com", "S", body, None, None).unwrap();
+    let head = raw.split("\r\n\r\n").next().unwrap();
+    assert!(head.contains("MIME-Version: 1.0"), "{head}");
+    assert!(head.contains("multipart/alternative"), "{head}");
+    assert_eq!(
+        mime_parts(&raw, "text/plain"),
+        ["Ask Jean <jean@example.com> if a < b && c > d\r\nThanks"]
+    );
+    let html = mime_parts(&raw, "text/html");
+    assert_eq!(html.len(), 1);
+    assert!(html[0].contains("&lt;jean@example.com&gt;"), "{}", html[0]);
+    assert!(html[0].contains("a &lt; b &amp;&amp; c &gt; d<br>"), "{}", html[0]);
+}
+
+// GML-06: HTML bodies stay single-part HTML; attachments keep the alternative.
+#[test]
+fn html_body_and_attachments_keep_their_shape() {
+    use super::compose::{compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment};
+    let raw = compose_rfc2822("a@b.c", "S", "<div>Hi</div>", None, None).unwrap();
+    assert!(raw.contains("MIME-Version: 1.0"));
+    assert!(!raw.contains("multipart/alternative"));
+    assert_eq!(mime_parts(&raw, "text/html"), ["<div>Hi</div>"]);
+
+    let att = OutgoingAttachment {
+        filename: "a.txt".into(),
+        mime_type: "text/csv".into(),
+        data: b"x".to_vec(),
+    };
+    let raw = compose_rfc2822_with_attachments(
+        ComposeRecipients::to_only("a@b.c"),
+        "S",
+        "1 < 2",
+        &[att],
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(raw.contains("multipart/mixed"));
+    assert_eq!(mime_parts(&raw, "text/plain"), ["1 < 2"]);
+    assert_eq!(mime_parts(&raw, "text/html"), ["1 &lt; 2"]);
+}
+
+// GML-06: the signature path escapes a plain body too.
+#[test]
+fn signature_append_escapes_plain_text() {
+    let out = super::compose::append_gmail_signature("a < b\nc", "<b>Sig</b>");
+    assert!(out.starts_with("a &lt; b<br>\nc"), "{out}");
+}

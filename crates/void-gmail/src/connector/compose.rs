@@ -189,29 +189,37 @@ pub fn compose_rfc2822_ex(
     let subject = header_value("Subject", subject)?;
 
     let is_html = body_is_html.unwrap_or_else(|| looks_like_html_for_compose(body));
-    let final_body = if is_html {
-        body.to_string()
-    } else {
-        body.replace('\n', "<br>\n")
-    };
-    let content_type = "text/html";
 
     let mut headers = String::new();
     push_address_headers(&mut headers, recipients)?;
-    headers.push_str(&format!(
-        "Subject: {subject}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n"
-    ));
+    headers.push_str(&format!("Subject: {subject}\r\nMIME-Version: 1.0\r\n"));
     push_threading_headers(&mut headers, in_reply_to, references)?;
-    let body_encoded = STANDARD.encode(final_body.as_bytes());
-    let body_wrapped = body_encoded
-        .as_bytes()
-        .chunks(76)
-        .map(|c| std::str::from_utf8(c).expect("base64 output is ASCII"))
-        .collect::<Vec<_>>()
-        .join("\r\n");
-
-    headers.push_str(&format!("\r\n{body_wrapped}"));
+    headers.push_str(&body_entity(body, is_html));
     Ok(headers)
+}
+
+/// The MIME entity (its headers, a blank line, its content) for a message
+/// body. HTML goes out as `text/html`. Plain text goes out as
+/// `multipart/alternative`: the text itself as `text/plain`, plus an
+/// HTML-escaped copy, so `<jean@example.com>` or `a < b && c > d` read the
+/// same in every client instead of being parsed as markup.
+fn body_entity(body: &str, is_html: bool) -> String {
+    const ALT_BOUNDARY: &str = "void_alt_001";
+    if is_html {
+        return format!(
+            "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            wrap_base64(body.as_bytes())
+        );
+    }
+    let text = body.replace("\r\n", "\n").replace('\n', "\r\n");
+    format!(
+        "Content-Type: multipart/alternative; boundary=\"{ALT_BOUNDARY}\"\r\n\r\n\
+         --{ALT_BOUNDARY}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --{ALT_BOUNDARY}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --{ALT_BOUNDARY}--",
+        wrap_base64(text.as_bytes()),
+        wrap_base64(plain_text_to_html(body).as_bytes())
+    )
 }
 
 pub fn compose_rfc2822_with_attachment(
@@ -284,15 +292,9 @@ pub fn compose_rfc2822_with_attachments(
     push_threading_headers(&mut headers, in_reply_to, references)?;
     headers.push_str("\r\n");
 
-    let final_body = if looks_like_html_for_compose(body) {
-        body.to_string()
-    } else {
-        body.replace('\n', "<br>\n")
-    };
-
     let mut raw = format!(
-        "{headers}--{BOUNDARY}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-        wrap_base64(final_body.as_bytes())
+        "{headers}--{BOUNDARY}\r\n{}\r\n",
+        body_entity(body, looks_like_html_for_compose(body))
     );
     for att in attachments {
         // Filenames can come from an existing Gmail draft: keep them out of
@@ -497,7 +499,7 @@ pub fn append_gmail_signature(body: &str, signature_html: &str) -> String {
     let body_html = if looks_like_html_for_compose(body) {
         body.to_string()
     } else {
-        body.replace('\n', "<br>\n")
+        plain_text_to_html(body)
     };
 
     format!(
