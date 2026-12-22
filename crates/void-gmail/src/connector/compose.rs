@@ -50,6 +50,39 @@ fn reject_header_injection(field: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validate a free-text header value (Subject, In-Reply-To, References, an
+/// attachment's MIME type) and return it ready to be written.
+///
+/// A CR or LF would end the header and start a new one: a subject such as
+/// `"Hello\r\nBcc: x@evil"` (typically produced by an agent summarising
+/// untrusted mail) would add a hidden recipient. Every control character is
+/// rejected except tab, then non-ASCII text is RFC 2047-encoded.
+fn header_value(field: &str, value: &str) -> anyhow::Result<String> {
+    // A tab is ordinary header whitespace (and survives unfolding); it cannot
+    // end the header line.
+    if value.chars().any(|c| c.is_control() && c != '\t') {
+        anyhow::bail!(
+            "invalid {field}: header values must not contain control characters (e.g. CR/LF)"
+        );
+    }
+    Ok(encode_rfc2047(value))
+}
+
+/// Append the threading headers after validating them.
+fn push_threading_headers(
+    headers: &mut String,
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(irt) = in_reply_to {
+        headers.push_str(&format!("In-Reply-To: {}\r\n", header_value("In-Reply-To", irt)?));
+    }
+    if let Some(refs) = references {
+        headers.push_str(&format!("References: {}\r\n", header_value("References", refs)?));
+    }
+    Ok(())
+}
+
 /// Splits a comma-separated RFC 5322 address list at top-level commas,
 /// treating commas inside a double-quoted display name as part of that name
 /// (e.g. `"Le Fèvre, Zoé" <j@x.com>, Bob <b@x.com>`).
@@ -153,7 +186,7 @@ pub fn compose_rfc2822_ex(
     references: Option<&str>,
     body_is_html: Option<bool>,
 ) -> anyhow::Result<String> {
-    let subject = encode_rfc2047(subject);
+    let subject = header_value("Subject", subject)?;
 
     let is_html = body_is_html.unwrap_or_else(|| looks_like_html_for_compose(body));
     let final_body = if is_html {
@@ -168,12 +201,7 @@ pub fn compose_rfc2822_ex(
     headers.push_str(&format!(
         "Subject: {subject}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n"
     ));
-    if let Some(irt) = in_reply_to {
-        headers.push_str(&format!("In-Reply-To: {irt}\r\n"));
-    }
-    if let Some(refs) = references {
-        headers.push_str(&format!("References: {refs}\r\n"));
-    }
+    push_threading_headers(&mut headers, in_reply_to, references)?;
     let body_encoded = STANDARD.encode(final_body.as_bytes());
     let body_wrapped = body_encoded
         .as_bytes()
@@ -247,18 +275,13 @@ pub fn compose_rfc2822_with_attachments(
 
     const BOUNDARY: &str = "void_boundary_001";
 
-    let subject = encode_rfc2047(subject);
+    let subject = header_value("Subject", subject)?;
     let mut headers = String::new();
     push_address_headers(&mut headers, recipients)?;
     headers.push_str(&format!(
         "Subject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{BOUNDARY}\"\r\n"
     ));
-    if let Some(irt) = in_reply_to {
-        headers.push_str(&format!("In-Reply-To: {irt}\r\n"));
-    }
-    if let Some(refs) = references {
-        headers.push_str(&format!("References: {refs}\r\n"));
-    }
+    push_threading_headers(&mut headers, in_reply_to, references)?;
     headers.push_str("\r\n");
 
     let final_body = if looks_like_html_for_compose(body) {
@@ -274,8 +297,12 @@ pub fn compose_rfc2822_with_attachments(
     for att in attachments {
         // Filenames can come from an existing Gmail draft: keep them out of
         // the header syntax.
-        let filename = att.filename.replace(['"', '\r', '\n'], "_");
-        let mime = &att.mime_type;
+        let filename: String = att
+            .filename
+            .chars()
+            .map(|c| if c == '"' || c.is_control() { '_' } else { c })
+            .collect();
+        let mime = attachment_mime_type(&att.mime_type)?;
         raw.push_str(&format!(
             "--{BOUNDARY}\r\nContent-Type: {mime}; name=\"{filename}\"\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
             wrap_base64(&att.data)
@@ -283,6 +310,20 @@ pub fn compose_rfc2822_with_attachments(
     }
     raw.push_str(&format!("--{BOUNDARY}--"));
     Ok(raw)
+}
+
+/// An attachment's MIME type, which comes from `--mime-type` or from Gmail:
+/// it must be a bare `type/subtype`, nothing that could extend the header.
+fn attachment_mime_type(mime: &str) -> anyhow::Result<&str> {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    match mime.split_once('/') {
+        Some((top, sub)) if valid(top) && valid(sub) => Ok(mime),
+        _ => anyhow::bail!("invalid attachment MIME type {mime:?}: expected type/subtype"),
+    }
 }
 
 /// Standard base64 wrapped at 76 columns with CRLF, as MIME requires.

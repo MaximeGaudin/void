@@ -308,3 +308,35 @@ async fn complete_stored_thread_keeps_real_labels() {
         Some(&["INBOX".to_string(), "UNREAD".to_string()][..])
     );
 }
+
+// GML-05: a line break in Subject / In-Reply-To / References cannot add headers.
+#[test]
+fn header_values_with_line_breaks_are_rejected() {
+    use super::compose::{compose_rfc2822, compose_rfc2822_with_attachments, ComposeRecipients, OutgoingAttachment};
+    let inject = "Hello\r\nBcc: evil@evil.com";
+    let err = compose_rfc2822("alice@example.com", inject, "body", None, None).unwrap_err();
+    assert!(err.to_string().contains("Subject"), "{err}");
+    assert!(compose_rfc2822("alice@example.com", "S", "b", Some("<a@b>\r\nBcc: e@e"), None).is_err());
+    assert!(compose_rfc2822("alice@example.com", "S", "b", None, Some("<a@b>\nBcc: e@e")).is_err());
+
+    let att = |mime: &str, name: &str| OutgoingAttachment {
+        filename: name.into(),
+        mime_type: mime.into(),
+        data: b"x".to_vec(),
+    };
+    let to = ComposeRecipients::to_only("alice@example.com");
+    assert!(compose_rfc2822_with_attachments(to, inject, "b", &[att("text/plain", "a.txt")], None, None).is_err());
+    assert!(compose_rfc2822_with_attachments(
+        to, "S", "b", &[att("text/plain\r\nBcc: e@e", "a.txt")], None, None
+    )
+    .is_err());
+    let raw = compose_rfc2822_with_attachments(
+        to, "S", "b", &[att("text/plain", "a\r\nBcc: e@e\t.txt")], None, None,
+    )
+    .unwrap();
+    assert!(!raw.contains("\r\nBcc:"), "{raw}");
+    // Ordinary values still pass, non-ASCII subjects are encoded.
+    let raw = compose_rfc2822("alice@example.com", "Réunion", "b", Some("<a@b>"), Some("<z@y> <a@b>")).unwrap();
+    assert!(raw.contains("Subject: =?UTF-8?B?"));
+    assert!(raw.contains("In-Reply-To: <a@b>\r\n"));
+}
