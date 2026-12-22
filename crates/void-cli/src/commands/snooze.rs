@@ -5,8 +5,14 @@ use tracing::debug;
 
 use crate::service::writes;
 
+/// `void snooze <ids...> --until <time>` / `void snooze list`
+/// (`--list` is the former, hidden spelling).
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct SnoozeArgs {
+    #[command(subcommand)]
+    pub command: Option<SnoozeCommand>,
+
     /// Message IDs to snooze (one or more). Each one takes its thread or
     /// context group with it, as `void archive` does.
     #[arg(required_unless_present = "list")]
@@ -24,9 +30,22 @@ pub struct SnoozeArgs {
     )]
     pub until: Option<String>,
 
-    /// List snoozed messages instead of snoozing (JSON)
-    #[arg(long, conflicts_with_all = ["message_ids", "until"])]
+    /// List snoozed messages (former spelling of `void snooze list`)
+    #[arg(long, hide = true, conflicts_with_all = ["message_ids", "until"])]
     pub list: bool,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum SnoozeCommand {
+    /// List snoozed messages, soonest first
+    List,
+}
+
+impl SnoozeArgs {
+    /// `void snooze list` or `void snooze --list`.
+    pub fn is_list(&self) -> bool {
+        self.list || matches!(self.command, Some(SnoozeCommand::List))
+    }
 }
 
 #[derive(Debug, Args)]
@@ -38,7 +57,7 @@ pub struct UnsnoozeArgs {
 
 pub async fn run(args: &SnoozeArgs) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
-    if args.list {
+    if args.is_list() {
         let value = writes::list_snoozes(&db)?;
         return crate::output::emit_envelope(&value);
     }

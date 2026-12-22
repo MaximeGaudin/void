@@ -66,8 +66,10 @@ pub(crate) enum Command {
     Snooze(commands::snooze::SnoozeArgs),
     /// Put snoozed messages back in the inbox now
     Unsnooze(commands::snooze::UnsnoozeArgs),
-    /// Mute or unmute conversations/channels (hides from inbox)
+    /// Mute conversations/channels (hidden from the inbox); `mute list` shows them
     Mute(commands::mute::MuteArgs),
+    /// Unmute conversations/channels
+    Unmute(commands::mute::UnmuteArgs),
     /// Gmail-specific operations (search, threads, drafts, labels)
     Gmail(commands::gmail::GmailArgs),
     /// Read and change a connection's settings (keywords, min_score, ...)
@@ -329,6 +331,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
         Some(Command::Unsnooze(args)) => commands::snooze::run_unsnooze(args).await,
         Some(Command::Mute(args)) => commands::mute::run(args),
+        Some(Command::Unmute(args)) => commands::mute::run_unmute(args),
         Some(Command::Gmail(args)) => commands::gmail::run(args).await,
         Some(Command::Config(args)) => commands::config::run(args),
         Some(Command::Hn(args)) => Ok(commands::hackernews::run(args)?),
@@ -433,6 +436,50 @@ mod tests {
             &["void", "sync", "status", "--stop"][..],
         ] {
             parse_err(args);
+        }
+    }
+
+    #[test]
+    fn mute_and_snooze_subcommands_match_the_legacy_flags() {
+        use commands::mute::MuteAction;
+        let mute = |args: &[&str]| match parse(args).command {
+            Some(Command::Mute(m)) => format!("{:?}", m.action()),
+            Some(Command::Unmute(u)) => format!("{:?}", u.action()),
+            other => panic!("expected Mute, got {other:?}"),
+        };
+        assert_eq!(
+            mute(&["void", "unmute", "general", "--connector", "slack"]),
+            mute(&[
+                "void",
+                "mute",
+                "--unmute",
+                "general",
+                "--connector",
+                "slack"
+            ])
+        );
+        assert_eq!(
+            mute(&["void", "mute", "list", "--connection", "acme"]),
+            mute(&["void", "mute", "--list", "--connection", "acme"])
+        );
+        assert!(mute(&["void", "mute", "general"]).contains("unmute: false"));
+        assert!(matches!(
+            match parse(&["void", "mute", "--migrate-legacy"]).command {
+                Some(Command::Mute(m)) => matches!(m.action(), MuteAction::MigrateLegacy),
+                _ => false,
+            },
+            true
+        ));
+        parse_err(&["void", "mute", "--list", "--unmute", "foo"]);
+        parse_err(&["void", "mute", "list", "foo"]);
+        for args in [
+            &["void", "snooze", "list"][..],
+            &["void", "snooze", "--list"][..],
+        ] {
+            match parse(args).command {
+                Some(Command::Snooze(s)) => assert!(s.is_list(), "{args:?}"),
+                other => panic!("expected Snooze, got {other:?}"),
+            }
         }
     }
 
