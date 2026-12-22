@@ -93,7 +93,7 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | Command | Description |
 |---------|-------------|
 | `void gmail search <query>` | Search with Gmail query syntax (`from:`, `newer_than:7d`, …). `--max <N>`. Reads the local INBOX store when a usable body is already synced; `--live` forces the Gmail API. `date` / `timestamp` are RFC 3339 UTC (from Gmail `internalDate`) |
-| `void gmail thread <id>` | View a full email thread. Serves the local INBOX mirror when every message has a usable stored body; `--live` fetches from Gmail |
+| `void gmail thread <id>` | View a full email thread. Serves the local INBOX mirror when it holds every message of the thread (checked with one cheap Gmail call, which also supplies the real labels) and each has a usable stored body; otherwise, or with `--live`, fetches from Gmail |
 | `void gmail url <id>` | Generate the Gmail web URL for a thread |
 | `void gmail labels` | List labels |
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |

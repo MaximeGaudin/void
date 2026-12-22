@@ -192,3 +192,119 @@ async fn send_is_retried_on_429() {
     let sent = api.send_message("AAAA").await.unwrap();
     assert_eq!(sent.id.as_deref(), Some("s1"));
 }
+
+fn long_body() -> String {
+    URL_SAFE_NO_PAD.encode("x".repeat(300))
+}
+
+fn msg_json(id: &str, labels: &[&str], from: &str, extra_headers: serde_json::Value) -> serde_json::Value {
+    let mut headers = vec![
+        serde_json::json!({"name": "From", "value": from}),
+        serde_json::json!({"name": "To", "value": "me@example.com"}),
+        serde_json::json!({"name": "Subject", "value": "Quote"}),
+        serde_json::json!({"name": "Message-ID", "value": format!("<{id}@mail>")}),
+    ];
+    headers.extend(extra_headers.as_array().cloned().unwrap_or_default());
+    serde_json::json!({
+        "id": id, "threadId": "t1", "snippet": "s", "internalDate": "1741700000000",
+        "labelIds": labels,
+        "payload": {"mimeType": "text/plain", "headers": headers,
+                    "body": {"data": long_body(), "size": 300}}
+    })
+}
+
+async fn mount_message(server: &MockServer, id: &str, body: serde_json::Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("/gmail/v1/users/me/messages/{id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+// GML-03: a thread whose own reply was never stored is read from the API.
+#[tokio::test]
+async fn stored_thread_missing_own_reply_is_read_live() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("void.db")).unwrap();
+    db.set_sync_state("gmail", "history_id", "100").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "history": [{"messagesAdded": [
+                {"message": {"id": "m1", "threadId": "t1"}},
+                {"message": {"id": "m2", "threadId": "t1"}},
+                {"message": {"id": "m3", "threadId": "t1"}}]}],
+            "historyId": "200"})))
+        .mount(&server)
+        .await;
+    let client = "Client <client@example.com>";
+    let m1 = msg_json("m1", &["INBOX"], client, serde_json::json!([]));
+    let m2 = msg_json("m2", &["SENT"], "Me <me@example.com>", serde_json::json!([]));
+    let m3 = msg_json("m3", &["INBOX", "IMPORTANT"], client, serde_json::json!([]));
+    mount_message(&server, "m1", m1.clone()).await;
+    mount_message(&server, "m2", m2.clone()).await;
+    mount_message(&server, "m3", m3.clone()).await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1", "messages": [
+                {"id": "m1", "labelIds": ["INBOX"]},
+                {"id": "m2", "labelIds": ["SENT"]},
+                {"id": "m3", "labelIds": ["INBOX", "IMPORTANT"]}]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .and(query_param("format", "full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1", "messages": [m1, m2, m3]})))
+        .mount(&server)
+        .await;
+
+    let c = connector(&server, dir.path());
+    c.incremental_sync(&db).await.unwrap();
+    let thread = c.get_thread("t1", false).await.unwrap();
+    let ids: Vec<_> = thread
+        .messages
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| m.id)
+        .collect();
+    assert_eq!(ids, ["m1", "m2", "m3"]);
+}
+
+// GML-03: a complete stored thread is served from the store with Gmail's labels.
+#[tokio::test]
+async fn complete_stored_thread_keeps_real_labels() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("void.db")).unwrap();
+    let c = connector(&server, dir.path());
+    let m1: crate::api::GmailMessage = serde_json::from_value(msg_json(
+        "m1",
+        &["INBOX", "UNREAD"],
+        "Client <client@example.com>",
+        serde_json::json!([]),
+    ))
+    .unwrap();
+    c.store_message(&db, &m1).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1", "messages": [{"id": "m1", "labelIds": ["INBOX", "UNREAD"]}]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let thread = c.get_thread("t1", false).await.unwrap();
+    let msgs = thread.messages.unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(
+        msgs[0].label_ids.as_deref(),
+        Some(&["INBOX".to_string(), "UNREAD".to_string()][..])
+    );
+}

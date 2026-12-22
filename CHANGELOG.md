@@ -86,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Calendar** — a calendar added to `calendar_ids` after the first sync is now backfilled. The backfill was skipped for every calendar as soon as one had been synced, so only later changes of the new calendar were stored. The same applied when the first sync failed part-way.
 - **Calendar** — all-day events (birthdays, holidays, days off) show on their own day only. They were stored at UTC midnight, so `void calendar --day` listed them on the following day east of UTC and on the previous day west of UTC. They are now stored within the local day they cover; re-synced events pick this up.
 - **Calendar** — API calls now retry transient failures (429, 5xx, quota 403, timeouts) with the same backoff as Gmail, so one `503` or `rateLimitExceeded` no longer aborts a sync. Event creation (which sends invitations) is only retried when Google did not process it.
+- **Gmail** — `void gmail thread` no longer returns an incomplete conversation from the local store. Sync stores inbox mail only, so your own replies were silently missing; the stored copy is now used only when it holds every message of the thread (one `format=minimal` call checks), and its labels are Gmail's real ones instead of a synthetic `INBOX`.
 
 ## [0.16.0] - 2026-11-15
 

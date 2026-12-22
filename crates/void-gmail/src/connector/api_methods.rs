@@ -45,14 +45,16 @@ impl GmailConnector {
         thread_id: &str,
         live: bool,
     ) -> anyhow::Result<crate::api::GmailThread> {
+        let api = self.get_client().await?;
         if !live {
             if let Some(db) = super::store::open_store(&self.store_path)? {
                 if let Some(thread) = super::store::load_stored_thread(&db, thread_id) {
-                    return Ok(thread);
+                    if let Some(thread) = complete_stored_thread(&api, thread_id, thread).await {
+                        return Ok(thread);
+                    }
                 }
             }
         }
-        let api = self.get_client().await?;
         get_thread_resolving_message_id(&api, thread_id).await
     }
 
@@ -632,6 +634,48 @@ pub(super) async fn search_with_api(
         }
     }
     Ok(messages)
+}
+
+/// Serve a thread from the store only when it holds every message Gmail has.
+///
+/// Sync stores INBOX mail only, so the user's own replies (`SENT`) and mail
+/// that never had `INBOX` are missing from the store. One cheap
+/// `threads.get?format=minimal` (ids and labels) tells whether the stored
+/// copy is complete; it also restores the real labels, which the store does
+/// not keep. `None` means "read the thread from the API".
+async fn complete_stored_thread(
+    api: &GmailApiClient,
+    thread_id: &str,
+    mut stored: crate::api::GmailThread,
+) -> Option<crate::api::GmailThread> {
+    let remote = match api.get_thread_minimal(thread_id).await {
+        Ok(remote) => remote,
+        Err(e) => {
+            debug!(thread_id, "gmail: cannot check stored thread, reading it live: {e}");
+            return None;
+        }
+    };
+    let remote_messages = remote.messages.unwrap_or_default();
+    let remote_ids: std::collections::HashSet<&str> =
+        remote_messages.iter().filter_map(|m| m.id.as_deref()).collect();
+    let stored_messages = stored.messages.as_mut()?;
+    let stored_ids: std::collections::HashSet<&str> =
+        stored_messages.iter().filter_map(|m| m.id.as_deref()).collect();
+    if remote_ids != stored_ids {
+        debug!(
+            thread_id,
+            remote = remote_ids.len(),
+            stored = stored_ids.len(),
+            "gmail: stored thread is incomplete, reading it live"
+        );
+        return None;
+    }
+    for msg in stored_messages.iter_mut() {
+        if let Some(remote) = remote_messages.iter().find(|r| r.id == msg.id) {
+            msg.label_ids = remote.label_ids.clone();
+        }
+    }
+    Some(stored)
 }
 
 /// Fetch a thread; when Gmail 404s, treat `thread_id` as a message id (what
