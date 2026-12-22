@@ -117,15 +117,14 @@ pub async fn send(
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", params.via))?;
 
     let target_type = connector_type.to_string();
-    let connection = cfg
-        .connections
-        .iter()
-        .find(|a| {
-            let type_matches = a.connector_type.to_string() == target_type;
-            let name_matches = params.connection.is_none_or(|n| a.id == n);
-            type_matches && name_matches
-        })
-        .ok_or_else(|| anyhow::anyhow!("No {target_type} connection found in config.toml"))?;
+    let SendTarget { connection, to } = resolve_send(
+        db,
+        cfg,
+        &target_type,
+        params.connection,
+        params.to,
+        params.conversation,
+    )?;
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
@@ -142,8 +141,6 @@ pub async fn send(
             run_slack_scheduled_send(connection, to, params.message, at_str).await?;
         return Ok(OutboundResult::scheduled(id, scheduled_at));
     }
-
-    let to = resolve_send_target(db, params.to, params.conversation, &target_type)?;
 
     // Gmail accepts `a@x.com,b@y.com`: check each address on its own.
     let mut recipients = if to.contains(',') {
@@ -210,15 +207,7 @@ pub async fn reply(
     recipients.extend(guard::recipients_from_list(params.bcc));
     guard::check_recipients(cfg, &agent, "reply", &recipients)?;
 
-    let connection = cfg
-        .find_connection_by_connector(&msg.connector)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No {} connection found in config.toml for message {}",
-                msg.connector,
-                msg.id
-            )
-        })?;
+    let connection = connection_of_message(cfg, &msg)?;
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
@@ -505,6 +494,116 @@ pub fn mute(
     Ok(json!({ "data": results, "error": null }))
 }
 
+/// The account a reply (or any outbound action on an existing message) must
+/// use: the connection that received the message. Never another account of the
+/// same connector type, which would answer from the wrong number or workspace.
+pub(crate) fn connection_of_message<'c>(
+    cfg: &'c VoidConfig,
+    msg: &void_core::models::Message,
+) -> anyhow::Result<&'c void_core::config::ConnectionConfig> {
+    cfg.find_connection(&msg.connection_id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Connection '{}' of message {} is not in config.toml",
+            msg.connection_id,
+            msg.id
+        )
+    })
+}
+
+/// Account and connector-side recipient of a `send`.
+pub(crate) struct SendTarget<'c> {
+    pub connection: &'c void_core::config::ConnectionConfig,
+    pub to: String,
+}
+
+/// Pick the account and recipient of a `send`.
+///
+/// `--conversation` sends from the conversation's own account (`--connection`
+/// must agree with it). Otherwise the account is the first connection of the
+/// type, or the one named by `--connection`, and a `#name` recipient is looked
+/// up among that account's conversations only.
+pub(crate) fn resolve_send<'c>(
+    db: &Database,
+    cfg: &'c VoidConfig,
+    connector_type: &str,
+    explicit_connection: Option<&str>,
+    to: Option<&str>,
+    conversation: Option<&str>,
+) -> anyhow::Result<SendTarget<'c>> {
+    if let Some(conv_id) = conversation {
+        let conv = conversation_for_send(db, conv_id, connector_type)?;
+        if let Some(explicit) = explicit_connection {
+            if explicit != conv.connection_id {
+                anyhow::bail!(
+                    "Conversation {conv_id} belongs to connection '{}', not '{explicit}'",
+                    conv.connection_id
+                );
+            }
+        }
+        let connection = cfg.find_connection(&conv.connection_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Connection '{}' of conversation {conv_id} is not in config.toml",
+                conv.connection_id
+            )
+        })?;
+        return Ok(SendTarget {
+            connection,
+            to: conv.external_id,
+        });
+    }
+
+    let connection = cfg
+        .connections
+        .iter()
+        .find(|a| {
+            a.connector_type.as_str() == connector_type
+                && explicit_connection.is_none_or(|n| a.id == n)
+        })
+        .ok_or_else(|| anyhow::anyhow!("No {connector_type} connection found in config.toml"))?;
+    let to = to.ok_or_else(|| anyhow::anyhow!("Either --to or --conversation is required"))?;
+    let to = resolve_channel_name(db, to, connector_type, Some(&connection.id))?;
+    Ok(SendTarget { connection, to })
+}
+
+fn conversation_for_send(
+    db: &Database,
+    conv_id: &str,
+    connector_type: &str,
+) -> anyhow::Result<void_core::models::Conversation> {
+    let conv = db
+        .get_conversation(conv_id)?
+        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {conv_id}"))?;
+    if conv.connector != connector_type {
+        anyhow::bail!(
+            "Conversation {conv_id} belongs to connector {}, not {connector_type}",
+            conv.connector
+        );
+    }
+    Ok(conv)
+}
+
+/// Map `#name` to the external id of the conversation with that exact name,
+/// restricted to `connection_id` when given (two Slack workspaces can both have
+/// `#general`). Anything else, or an unknown name, is passed through.
+fn resolve_channel_name(
+    db: &Database,
+    to: &str,
+    connector_type: &str,
+    connection_id: Option<&str>,
+) -> anyhow::Result<String> {
+    let Some(name) = to.strip_prefix('#') else {
+        return Ok(to.to_string());
+    };
+    let found = db
+        .find_conversations_by_name_contains(name, Some(connector_type))?
+        .into_iter()
+        .find(|c| {
+            c.name.as_deref() == Some(name)
+                && connection_id.is_none_or(|id| c.connection_id == id)
+        });
+    Ok(found.map(|c| c.external_id).unwrap_or_else(|| to.to_string()))
+}
+
 /// Resolve `#channel-name` to a channel ID using the local database, or map a
 /// void conversation id to its connector external id when `--conversation` is used.
 pub fn resolve_send_target(
@@ -514,29 +613,10 @@ pub fn resolve_send_target(
     connector_type: &str,
 ) -> anyhow::Result<String> {
     if let Some(conv_id) = conversation {
-        let conv = db
-            .get_conversation(conv_id)?
-            .ok_or_else(|| anyhow::anyhow!("Conversation not found: {conv_id}"))?;
-        if conv.connector != connector_type {
-            anyhow::bail!(
-                "Conversation {conv_id} belongs to connector {}, not {connector_type}",
-                conv.connector
-            );
-        }
-        return Ok(conv.external_id);
+        return Ok(conversation_for_send(db, conv_id, connector_type)?.external_id);
     }
-
     let to = to.ok_or_else(|| anyhow::anyhow!("Either --to or --conversation is required"))?;
-
-    if !to.starts_with('#') {
-        return Ok(to.to_string());
-    }
-    let name = &to[1..];
-    if let Some(conv) = db.find_conversation_by_name(name, connector_type)? {
-        Ok(conv.external_id)
-    } else {
-        Ok(to.to_string())
-    }
+    resolve_channel_name(db, to, connector_type, None)
 }
 
 fn archive_bulk_before(
@@ -1229,6 +1309,98 @@ mod tests {
         let db = test_db();
         let target = resolve_send_target(&db, Some("33600000000"), None, "whatsapp").unwrap();
         assert_eq!(target, "33600000000");
+    }
+
+    fn two_account_config() -> VoidConfig {
+        VoidConfig::parse(
+            r#"
+[[connections]]
+id = "wa-perso"
+type = "whatsapp"
+
+[[connections]]
+id = "wa-work"
+type = "whatsapp"
+
+[[connections]]
+id = "slack-a"
+type = "slack"
+
+[[connections]]
+id = "slack-b"
+type = "slack"
+"#,
+        )
+        .expect("config")
+    }
+
+    fn seed_conv(db: &Database, id: &str, connection_id: &str, connector: &str, name: &str) {
+        db.upsert_conversation(&Conversation {
+            id: id.into(),
+            connection_id: connection_id.into(),
+            connector: connector.into(),
+            external_id: format!("ext-{id}"),
+            name: Some(name.into()),
+            kind: ConversationKind::Group,
+            last_message_at: None,
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        })
+        .expect("seed conversation");
+    }
+
+    #[test]
+    fn reply_uses_the_account_that_received_the_message() {
+        let cfg = two_account_config();
+        let mut msg = make_message("m1", "c1", "wa-work", "hi", 0);
+        msg.connector = "whatsapp".into();
+        assert_eq!(connection_of_message(&cfg, &msg).unwrap().id, "wa-work");
+
+        msg.connection_id = "wa-gone".into();
+        let err = connection_of_message(&cfg, &msg).unwrap_err().to_string();
+        assert!(err.contains("wa-gone"), "{err}");
+    }
+
+    #[test]
+    fn send_conversation_uses_the_conversation_account() {
+        let db = test_db();
+        let cfg = two_account_config();
+        seed_conv(&db, "wa-work-chat", "wa-work", "whatsapp", "Team");
+
+        let target = resolve_send(&db, &cfg, "whatsapp", None, None, Some("wa-work-chat")).unwrap();
+        assert_eq!(target.connection.id, "wa-work");
+        assert_eq!(target.to, "ext-wa-work-chat");
+
+        let err = resolve_send(
+            &db,
+            &cfg,
+            "whatsapp",
+            Some("wa-perso"),
+            None,
+            Some("wa-work-chat"),
+        )
+        .err()
+        .expect("contradicting --connection is refused")
+        .to_string();
+        assert!(err.contains("wa-work"), "{err}");
+    }
+
+    #[test]
+    fn send_channel_name_is_resolved_in_the_chosen_workspace() {
+        let db = test_db();
+        let cfg = two_account_config();
+        seed_conv(&db, "a-general", "slack-a", "slack", "general");
+        seed_conv(&db, "b-general", "slack-b", "slack", "general");
+
+        let target =
+            resolve_send(&db, &cfg, "slack", Some("slack-b"), Some("#general"), None).unwrap();
+        assert_eq!(target.connection.id, "slack-b");
+        assert_eq!(target.to, "ext-b-general");
+
+        let target = resolve_send(&db, &cfg, "slack", None, Some("#general"), None).unwrap();
+        assert_eq!(target.connection.id, "slack-a");
+        assert_eq!(target.to, "ext-a-general");
     }
 
     #[test]
