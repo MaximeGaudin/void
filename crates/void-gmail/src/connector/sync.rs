@@ -472,9 +472,10 @@ impl GmailConnector {
             synced_at: None,
             is_archived: !has_inbox_label(msg),
             is_saved: false,
-            reply_to_id: msg
-                .get_header("In-Reply-To")
-                .map(|v| format!("{}-{v}", connection_id)),
+            // `In-Reply-To` holds an RFC 5322 Message-ID (`<abc@mail>`), while
+            // row ids are `{connection}-{gmail id}`: the two never match, and
+            // Message-IDs are not stored to resolve one into the other.
+            reply_to_id: None,
             media_type: None,
             metadata,
             context_id: Some(format!("{}-thread-{}", connection_id, thread_id)),

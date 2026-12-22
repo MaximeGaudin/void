@@ -745,3 +745,21 @@ async fn ids_cannot_change_the_endpoint() {
     assert!(paths.contains(&"/gmail/v1/users/me/threads/abc%2F..%2F..%2Flabels".to_string()), "{paths:?}");
     assert!(paths.contains(&"/gmail/v1/users/me/messages/m1%3Fformat%3Draw".to_string()), "{paths:?}");
 }
+
+// GML-22: In-Reply-To is not turned into a row id that can never match.
+#[test]
+fn in_reply_to_does_not_become_a_bogus_reply_to_id() {
+    let server_uri = "http://127.0.0.1:9";
+    let c = GmailConnector::new("gmail", None, no_store(), 30).with_api_base_url(server_uri);
+    let db = Database::open_in_memory().unwrap();
+    let msg: crate::api::GmailMessage = serde_json::from_value(msg_json(
+        "m2",
+        &["INBOX"],
+        "Ann <ann@x.example>",
+        serde_json::json!([{"name": "In-Reply-To", "value": "<m1@mail>"}]),
+    ))
+    .unwrap();
+    c.store_message(&db, &msg).unwrap();
+    let stored = db.get_message("gmail-m2").unwrap().unwrap();
+    assert_eq!(stored.reply_to_id, None);
+}
