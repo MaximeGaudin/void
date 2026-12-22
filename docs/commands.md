@@ -86,7 +86,7 @@ A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:
 
 ## Calendar
 
-`void calendar` with no subcommand lists today's events. Top-level flags: `--day <date>` (`YYYY-MM-DD`, `today`, `tomorrow`, `yesterday`), `--from <date>`, `--to <date>`, `--connection`, `--connector`.
+`void calendar` with no subcommand lists today's events. Top-level flags: `--day <date>` (`YYYY-MM-DD`, `today`, `tomorrow`, `yesterday`), `--from <date>`, `--to <date>` (both days included; `--from` alone lists that day, `--to` alone starts today), `--connection`, `--connector`.
 
 Times use the [common date/time formats](#dates-and-times): `2026-03-31T17:00:00`, `2026-03-31 17:00`, `tomorrow 14:00`, or `2026-03-31` (midnight local). Timezone offsets are accepted; without one, local time is assumed.
 

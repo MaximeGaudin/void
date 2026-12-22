@@ -69,10 +69,6 @@ pub fn future_instant_at<Tz: TimeZone>(
 }
 
 /// Calendar day (`YYYY-MM-DD`, `today`, `tomorrow`, `yesterday`) in local time.
-pub fn local_day(input: &str, flag: &str) -> anyhow::Result<NaiveDate> {
-    local_day_at(input, &Local::now(), flag)
-}
-
 pub fn local_day_at<Tz: TimeZone>(
     input: &str,
     now: &DateTime<Tz>,
@@ -124,6 +120,48 @@ pub fn range_end_at<Tz: TimeZone>(
         Ok(date) => Ok(day_bounds(&now.timezone(), date)?.1),
         Err(_) => Ok(instant_at(input, now, NaiveTime::MIN, flag)?.timestamp()),
     }
+}
+
+/// `[start, end)` shown by `void calendar`, as Unix timestamps.
+///
+/// - `--day D`: that local day.
+/// - `--from` / `--to`: days are inclusive (`--from D --to D` is day D).
+/// - `--from` alone: that day (or 24 hours from an exact time).
+/// - `--to` alone: from the start of today.
+/// - neither: today.
+///
+/// An empty or reversed range is an error.
+pub fn calendar_window_at<Tz: TimeZone>(
+    day: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+    now: &DateTime<Tz>,
+) -> anyhow::Result<(i64, i64)> {
+    let tz = now.timezone();
+    if let Some(day) = day {
+        return day_bounds(&tz, local_day_at(day, now, "--day")?);
+    }
+    let today = day_bounds(&tz, now.naive_local().date())?;
+    let start = match from {
+        Some(f) => range_start_at(f, now, "--from")?,
+        None => today.0,
+    };
+    let end = match (from, to) {
+        (_, Some(t)) => range_end_at(t, now, "--to")?,
+        (Some(f), None) => {
+            let end = range_end_at(f, now, "--from")?;
+            if end > start {
+                end
+            } else {
+                start + 86_400
+            }
+        }
+        (None, None) => today.1,
+    };
+    if end <= start {
+        anyhow::bail!("--to is before --from: the range is empty");
+    }
+    Ok((start, end))
 }
 
 /// RFC 3339 in the local offset, for APIs that take a date-time string.
@@ -315,6 +353,32 @@ mod tests {
             out,
             ["send", "--at", "1700000000", "--to=x", "--start=S", "--atx"]
         );
+    }
+
+    #[test]
+    fn calendar_window_days_are_inclusive() {
+        let w = |day, from, to| calendar_window_at(day, from, to, &now());
+        let day = |d| (at(2026, 12, d, 0, 0), at(2026, 12, d + 1, 0, 0));
+        assert_eq!(w(None, None, None).unwrap(), day(23));
+        assert_eq!(w(Some("2026-12-24"), None, None).unwrap(), day(24));
+        // A single-day range is that day; --to includes its own day.
+        assert_eq!(
+            w(None, Some("2026-12-30"), Some("2026-12-30")).unwrap(),
+            day(30)
+        );
+        assert_eq!(
+            w(None, Some("2026-12-29"), Some("2026-12-30")).unwrap(),
+            (day(29).0, day(30).1)
+        );
+        // --from alone is that day, even in the future.
+        assert_eq!(w(None, Some("2026-12-30"), None).unwrap(), day(30));
+        // --to alone starts today.
+        assert_eq!(
+            w(None, None, Some("2026-12-30")).unwrap(),
+            (day(23).0, day(30).1)
+        );
+        assert!(w(None, Some("2026-12-30"), Some("2026-12-29")).is_err());
+        assert!(w(None, Some("10/01/2027"), None).is_err());
     }
 
     #[test]

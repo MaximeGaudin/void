@@ -5,7 +5,6 @@ use serde_json::Value;
 use void_core::db::Database;
 use void_core::models::{Message, Snooze};
 
-use crate::commands::calendar::parsing::parse_day_spec;
 use crate::commands::pagination::{build_meta, parse_page};
 use crate::commands::resolve::{resolve_messages_target, MessagesTarget};
 use crate::commands::time_args;
@@ -284,42 +283,10 @@ pub fn slack_saved(db: &Database, query: &SlackSavedQuery<'_>) -> anyhow::Result
 pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result<Value> {
     let connector = resolve_connector_filter(query.connector)?;
 
-    let (from, to) = if let Some(day) = query.day {
-        let date = parse_day_spec(day)?;
-        let start = date
-            .and_hms_opt(0, 0, 0)
-            .and_then(|dt| dt.and_local_timezone(Local).single())
-            .map(|dt| dt.timestamp());
-        let end = (date + chrono::Duration::days(1))
-            .and_hms_opt(0, 0, 0)
-            .and_then(|dt| dt.and_local_timezone(Local).single())
-            .map(|dt| dt.timestamp());
-        (start, end)
-    } else {
-        let today = Local::now().date_naive();
-        let from = query
-            .from
-            .map(|s| time_args::range_start(s, "--from"))
-            .transpose()?;
-        let to = query
-            .to
-            .map(|s| time_args::range_start(s, "--to"))
-            .transpose()?;
-        let from = from.or_else(|| {
-            today
-                .and_hms_opt(0, 0, 0)
-                .and_then(|dt| dt.and_local_timezone(Local).single())
-                .map(|dt| dt.timestamp())
-        });
-
-        let to = to.or_else(|| {
-            (today + chrono::Duration::days(1))
-                .and_hms_opt(0, 0, 0)
-                .and_then(|dt| dt.and_local_timezone(Local).single())
-                .map(|dt| dt.timestamp())
-        });
-        (from, to)
-    };
+    let (start, end) =
+        time_args::calendar_window_at(query.day, query.from, query.to, &Local::now())?;
+    // The store compares `start_at <= to`: make the upper bound inclusive.
+    let (from, to) = (Some(start), Some(end - 1));
 
     let events = db.list_events(from, to, query.connection, connector.as_deref(), 200)?;
     Ok(json_wrap(&events))
@@ -478,6 +445,67 @@ mod tests {
         assert_eq!(ok["data"].as_array().unwrap().len(), 2);
     }
 
+    fn event(id: &str, start_at: i64) -> void_core::models::CalendarEvent {
+        void_core::models::CalendarEvent {
+            id: id.into(),
+            connection_id: "cal".into(),
+            connector: "calendar".into(),
+            external_id: id.into(),
+            title: id.into(),
+            description: None,
+            location: None,
+            start_at,
+            end_at: start_at + 1800,
+            all_day: false,
+            attendees: None,
+            status: None,
+            calendar_name: None,
+            meet_link: None,
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn calendar_list_ranges_include_the_to_day() {
+        let db = test_db();
+        let local_ts = |y, m, d, h| {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+        db.upsert_event(&event("nye", local_ts(2026, 12, 31, 10)))
+            .unwrap();
+        db.upsert_event(&event("jan", local_ts(2027, 1, 10, 10)))
+            .unwrap();
+        let titles = |from: Option<&str>, to: Option<&str>| -> Vec<String> {
+            let query = CalendarQuery {
+                day: None,
+                from,
+                to,
+                connection: None,
+                connector: None,
+            };
+            calendar_list(&db, &query).unwrap()["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["title"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(titles(Some("2026-12-31"), Some("2026-12-31")), ["nye"]);
+        assert_eq!(titles(Some("2026-12-30"), Some("2026-12-31")), ["nye"]);
+        assert_eq!(titles(Some("2027-01-10"), None), ["jan"]);
+        assert_eq!(
+            titles(Some("2026-12-30"), Some("2027-01-10")),
+            ["nye", "jan"]
+        );
+    }
+
     #[test]
     fn calendar_list_rejects_invalid_dates() {
         let db = test_db();
@@ -489,11 +517,5 @@ mod tests {
             connector: None,
         };
         assert!(calendar_list(&db, &query).is_err());
-    }
-
-    #[test]
-    fn parse_day_spec_today_via_calendar_parsing() {
-        let today = Local::now().date_naive();
-        assert_eq!(parse_day_spec("today").unwrap(), today);
     }
 }

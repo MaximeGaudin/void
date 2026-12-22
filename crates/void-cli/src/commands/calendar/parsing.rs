@@ -10,35 +10,10 @@ pub(super) fn normalize_datetime(s: &str, flag: &str) -> anyhow::Result<String> 
     Ok(time_args::to_local_rfc3339(instant))
 }
 
-/// `--day`: `YYYY-MM-DD`, `today`, `tomorrow`, `yesterday` (local).
-pub(crate) fn parse_day_spec(spec: &str) -> anyhow::Result<chrono::NaiveDate> {
-    time_args::local_day(spec, "--day")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Local, NaiveDate, Timelike};
-
-    #[test]
-    fn parse_day_spec_keywords_and_iso() {
-        let today = Local::now().date_naive();
-        assert_eq!(parse_day_spec("today").unwrap(), today);
-        assert_eq!(
-            parse_day_spec("Tomorrow").unwrap(),
-            today + Duration::days(1)
-        );
-        assert_eq!(
-            parse_day_spec("YESTERDAY").unwrap(),
-            today - Duration::days(1)
-        );
-        assert_eq!(
-            parse_day_spec("2026-06-15").unwrap(),
-            NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()
-        );
-        assert!(parse_day_spec("not-a-date").is_err());
-        assert!(parse_day_spec("2026-13-01").is_err());
-    }
+    use chrono::Timelike;
 
     #[test]
     fn normalize_keeps_explicit_offsets() {
