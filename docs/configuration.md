@@ -115,7 +115,7 @@ ignore_conversations = ["facebook/react"]
 
 Polling intervals for connectors that poll (push-based connectors — WhatsApp, Telegram, Slack — receive events over persistent connections and don't poll).
 
-`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files. Saved messages are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
+`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output) and snoozes whose messages are gone. Saved messages are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
 
 | Field | Default |
 |-------|---------|

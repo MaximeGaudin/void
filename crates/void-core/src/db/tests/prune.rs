@@ -119,3 +119,75 @@ fn last_message_lookup_uses_the_conversation_index() {
         .join("\n");
     assert!(plan.contains("idx_messages_conv_ts"), "{plan}");
 }
+
+fn hook_log(db: &crate::db::Database, started_at: i64, message_id: &str) {
+    db.insert_hook_log(&crate::hooks::HookLogInsert {
+        hook_name: "triage",
+        trigger_type: "new_message",
+        started_at,
+        duration_ms: 5,
+        success: true,
+        result: None,
+        error: None,
+        message_id: Some(message_id),
+        input_prompt: Some("secret message body"),
+        raw_output: Some("agent transcript"),
+    })
+    .unwrap();
+}
+
+#[test]
+fn prune_deletes_old_hook_logs_and_orphaned_snoozes() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "test-slack", "C"))
+        .unwrap();
+    let old = make_message("old", "c", "test-slack", "old", 10);
+    let fresh = make_message("fresh", "c", "test-slack", "fresh", 500);
+    let mut ctx_old = make_message("ctx-old", "c", "test-slack", "t", 20);
+    ctx_old.context_id = Some("T-old".into());
+    let mut ctx_live_a = make_message("ctx-a", "c", "test-slack", "t", 30);
+    ctx_live_a.context_id = Some("T-live".into());
+    let mut ctx_live_b = make_message("ctx-b", "c", "test-slack", "t", 600);
+    ctx_live_b.context_id = Some("T-live".into());
+    for m in [&old, &fresh, &ctx_old, &ctx_live_a, &ctx_live_b] {
+        db.upsert_message(m).unwrap();
+    }
+    db.snooze_message(&old, 1, 9_999).unwrap(); // message pruned -> dropped
+    db.snooze_message(&fresh, 1, 9_999).unwrap(); // kept
+    db.snooze_message(&ctx_old, 1, 9_999).unwrap(); // whole group pruned -> dropped
+    db.snooze_message(&ctx_live_a, 1, 9_999).unwrap(); // group still has ctx-b -> kept
+    hook_log(&db, 50, "old");
+    hook_log(&db, 150, "fresh");
+
+    let pruned = db.prune_messages_before(100).unwrap();
+
+    assert_eq!(pruned.hook_logs_deleted, 1);
+    let logs = db.list_hook_logs(10).unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(logs.iter().all(|l| l.started_at >= 100));
+
+    assert_eq!(pruned.snoozes_deleted, 2);
+    let mut keys: Vec<String> = db
+        .list_active_snoozes()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.group_key)
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec!["ctx:T-live", "msg:fresh"]);
+}
+
+#[test]
+fn prune_drops_snoozes_resurfaced_before_the_cutoff() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "test-slack", "C"))
+        .unwrap();
+    let m = make_message("m", "c", "test-slack", "x", 500);
+    db.upsert_message(&m).unwrap();
+    let snooze = db.snooze_message(&m, 1, 20).unwrap();
+    db.resurface_snooze(&snooze, 30).unwrap();
+
+    let pruned = db.prune_messages_before(100).unwrap();
+    assert_eq!(pruned.snoozes_deleted, 1);
+    assert!(db.snooze_for_message(&m).unwrap().is_none());
+}

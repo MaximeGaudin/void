@@ -16,6 +16,10 @@ pub(crate) const CONVERSATION_DELETE_SQL: &str = "DELETE FROM conversations
 pub struct PruneResult {
     pub messages_deleted: usize,
     pub conversations_deleted: usize,
+    /// Hook log rows (prompt and agent output) older than the cutoff.
+    pub hook_logs_deleted: usize,
+    /// Snoozes whose messages are all gone, or that resurfaced before the cutoff.
+    pub snoozes_deleted: usize,
     /// `local_path` values from deleted message metadata. Caller removes the files.
     pub file_paths: Vec<String>,
 }
@@ -25,6 +29,11 @@ pub struct PruneResult {
 /// A conversation that lost messages in this prune and has none left is deleted
 /// too. Conversations that never had a message (Slack stores every channel
 /// before its history) are kept. Full-text rows follow the delete triggers.
+///
+/// Hook logs started before the cutoff are deleted too: they hold the triggering
+/// message in `input_prompt` and the agent transcript in `raw_output`, so they
+/// must not outlive the retention period. Snoozes left without any message, or
+/// resurfaced before the cutoff, are dropped.
 pub fn prune_before(conn: &Connection, before_ts: i64) -> Result<PruneResult, DbError> {
     let file_paths = local_paths_before(conn, before_ts)?;
 
@@ -55,9 +64,26 @@ pub fn prune_before(conn: &Connection, before_ts: i64) -> Result<PruneResult, Db
     let conversations_deleted = conn.execute(CONVERSATION_DELETE_SQL, [])?;
     conn.execute_batch("DROP TABLE temp.pruned_conversations")?;
 
+    // `hook_logs.started_at` is epoch seconds, like `before_ts`.
+    let hook_logs_deleted = conn.execute(
+        "DELETE FROM hook_logs WHERE started_at < ?1",
+        params![before_ts],
+    )?;
+    let snoozes_deleted = conn.execute(
+        "DELETE FROM snoozes
+         WHERE (resurfaced_at IS NOT NULL AND resurfaced_at < ?1)
+            OR (context_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = snoozes.message_id))
+            OR (context_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.context_id = snoozes.context_id))",
+        params![before_ts],
+    )?;
+
     Ok(PruneResult {
         messages_deleted,
         conversations_deleted,
+        hook_logs_deleted,
+        snoozes_deleted,
         file_paths,
     })
 }
