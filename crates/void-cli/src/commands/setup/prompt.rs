@@ -241,8 +241,14 @@ mod tests {
         assert_eq!(mask_secret("xoxp-1234567890-abcd"), "xoxp-…abcd");
         assert_eq!(mask_secret("short"), "****");
         script_input(&["", "new-token"]);
-        assert_eq!(prompt_secret_keep("Token", "xoxp-old-token-1234").unwrap(), "xoxp-old-token-1234");
-        assert_eq!(prompt_secret_keep("Token", "xoxp-old-token-1234").unwrap(), "new-token");
+        assert_eq!(
+            prompt_secret_keep("Token", "xoxp-old-token-1234").unwrap(),
+            "xoxp-old-token-1234"
+        );
+        assert_eq!(
+            prompt_secret_keep("Token", "xoxp-old-token-1234").unwrap(),
+            "new-token"
+        );
         script_input(&[]);
         assert!(prompt_secret("Token: ").is_err());
     }

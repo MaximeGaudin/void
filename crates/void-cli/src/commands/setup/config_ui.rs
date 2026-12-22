@@ -134,11 +134,17 @@ mod tests {
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "").unwrap();
         let edited = dir.path().join("edit.toml");
-        std::fs::write(&edited, "[[connections]]\nid = \"hn\"\ntype = \"hackernews\"\n").unwrap();
+        std::fs::write(
+            &edited,
+            "[[connections]]\nid = \"hn\"\ntype = \"hackernews\"\n",
+        )
+        .unwrap();
 
         let cfg = apply_edited_config(&config, &edited).unwrap();
         assert_eq!(cfg.connections.len(), 1);
-        assert!(std::fs::read_to_string(&config).unwrap().contains("hackernews"));
+        assert!(std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("hackernews"));
         assert!(!edited.exists());
     }
 }

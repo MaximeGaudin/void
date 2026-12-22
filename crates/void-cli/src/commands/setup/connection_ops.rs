@@ -246,9 +246,10 @@ mod tests {
     }
 
     fn cfg_with(conns: Vec<ConnectionConfig>) -> VoidConfig {
-        let mut cfg = VoidConfig::default();
-        cfg.connections = conns;
-        cfg
+        VoidConfig {
+            connections: conns,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -338,7 +339,10 @@ mod tests {
         assert!(rename_connection_in(&mut cfg, store, 1, "gmail").is_err());
 
         assert_eq!(cfg.connections[1].id, "gmail2");
-        assert_eq!(std::fs::read(store.join("gmail-token.json")).unwrap(), b"first");
+        assert_eq!(
+            std::fs::read(store.join("gmail-token.json")).unwrap(),
+            b"first"
+        );
         assert_eq!(
             std::fs::read(store.join("gmail2-token.json")).unwrap(),
             b"second"

@@ -74,10 +74,7 @@ pub fn run() {
 /// characters (not bytes: slicing a `&str` inside a multi-byte character
 /// panics).
 fn preview(body: &str) -> String {
-    let flat: String = body
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > 50 {
         flat.chars().take(47).chain("...".chars()).collect()
     } else {

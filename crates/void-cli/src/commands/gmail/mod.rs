@@ -29,9 +29,7 @@ pub(super) fn to_gmail_id<'a>(id: &'a str, connection_id: &str) -> &'a str {
         }
     }
     match id.rsplit_once('-') {
-        Some((_, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_hexdigit()) => {
-            tail
-        }
+        Some((_, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_hexdigit()) => tail,
         _ => id,
     }
 }

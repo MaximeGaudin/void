@@ -48,7 +48,8 @@ pub(crate) fn remove_connection(cfg: &mut VoidConfig, store_path: &Path) -> anyh
     let delete_data = confirm_default_yes(
         "Also delete its stored credentials/session files and synced messages?",
     )?;
-    if let Err(e) = super::connection_ops::remove_connection_in(cfg, store_path, choice, delete_data)
+    if let Err(e) =
+        super::connection_ops::remove_connection_in(cfg, store_path, choice, delete_data)
     {
         eprintln!("  ✗ {e}");
         return Ok(false);
@@ -57,7 +58,10 @@ pub(crate) fn remove_connection(cfg: &mut VoidConfig, store_path: &Path) -> anyh
         eprintln!("  To revoke access completely, also remove void from the account's");
         eprintln!("  authorised apps (Google/Slack/...) or unlink the device on your phone.");
     } else {
-        eprintln!("  Credentials and synced messages were kept in {}.", store_path.display());
+        eprintln!(
+            "  Credentials and synced messages were kept in {}.",
+            store_path.display()
+        );
     }
     Ok(true)
 }

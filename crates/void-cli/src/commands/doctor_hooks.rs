@@ -64,10 +64,16 @@ pub(crate) fn report(
     let mut issues = 0;
     for hook in &hooks {
         let last = runs.iter().find(|r| r.hook_name == hook.name);
-        let verdict = assess(hook, last, created_at(&hook.name), now, |connector, since| {
-            db.and_then(|db| db.count_messages_synced_since(connector, since).ok())
-                .unwrap_or(0)
-        });
+        let verdict = assess(
+            hook,
+            last,
+            created_at(&hook.name),
+            now,
+            |connector, since| {
+                db.and_then(|db| db.count_messages_synced_since(connector, since).ok())
+                    .unwrap_or(0)
+            },
+        );
         let tag = match verdict {
             Verdict::Ok => "[OK]",
             Verdict::Disabled | Verdict::NotYet(_) => "[--]",
@@ -244,10 +250,16 @@ mod tests {
     fn message_hook_stale_when_messages_pile_up() {
         let last = run_at(NOW - 12 * 24 * 3600);
         let seen = std::cell::Cell::new(None);
-        let verdict = assess(&hook(slack()), Some(&last), None, NOW, |connector, since| {
-            seen.set(Some((connector.map(str::to_string), since)));
-            1551
-        });
+        let verdict = assess(
+            &hook(slack()),
+            Some(&last),
+            None,
+            NOW,
+            |connector, since| {
+                seen.set(Some((connector.map(str::to_string), since)));
+                1551
+            },
+        );
         assert!(matches!(verdict, Verdict::Stale(ref r) if r.contains("1551 new slack")));
         assert_eq!(
             seen.take(),
@@ -302,7 +314,10 @@ mod tests {
         let h = hook(Trigger::Schedule {
             cron: "not a cron".into(),
         });
-        assert!(matches!(assess(&h, None, None, NOW, |_, _| 0), Verdict::Stale(_)));
+        assert!(matches!(
+            assess(&h, None, None, NOW, |_, _| 0),
+            Verdict::Stale(_)
+        ));
     }
 
     #[test]
@@ -338,7 +353,10 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let unknown = |_: &str| None;
         assert_eq!(report(Ok(Vec::new()), "test", Some(&db), &unknown), 0);
-        assert_eq!(report(Err("ssh down".into()), "test", Some(&db), &unknown), 1);
+        assert_eq!(
+            report(Err("ssh down".into()), "test", Some(&db), &unknown),
+            1
+        );
         let hourly = hook(Trigger::Schedule {
             cron: "0 * * * *".into(),
         });

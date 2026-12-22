@@ -159,7 +159,9 @@ pub(crate) fn extract_code_from_input(input: &str, expected_state: &str) -> anyh
     // Reddit appends a `#_` fragment to its redirect URL; it is not part of
     // the code or the state.
     let trimmed = input.trim();
-    let trimmed = trimmed.split_once('#').map_or(trimmed, |(before, _)| before);
+    let trimmed = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(before, _)| before);
     if trimmed.is_empty() {
         anyhow::bail!("authorization code is empty");
     }
@@ -213,17 +215,13 @@ mod tests {
 
     #[test]
     fn extract_code_from_input_strips_reddit_fragment() {
-        let code = extract_code_from_input(
-            "http://localhost:8765/?state=xyz&code=manual-code#_",
-            "xyz",
-        )
-        .unwrap();
+        let code =
+            extract_code_from_input("http://localhost:8765/?state=xyz&code=manual-code#_", "xyz")
+                .unwrap();
         assert_eq!(code, "manual-code");
-        let code = extract_code_from_input(
-            "http://localhost:8765/?code=manual-code&state=xyz#_",
-            "xyz",
-        )
-        .unwrap();
+        let code =
+            extract_code_from_input("http://localhost:8765/?code=manual-code&state=xyz#_", "xyz")
+                .unwrap();
         assert_eq!(code, "manual-code");
         assert_eq!(extract_code_from_input("raw#_", "x").unwrap(), "raw");
     }
@@ -249,7 +247,9 @@ mod tests {
         }
         // The real redirect, split across two writes.
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"GET /?state=xyz&code=good HTTP/1.1\r\n").await.unwrap();
+        s.write_all(b"GET /?state=xyz&code=good HTTP/1.1\r\n")
+            .await
+            .unwrap();
         s.write_all(b"Host: x\r\n\r\n").await.unwrap();
 
         let code = tokio::time::timeout(Duration::from_secs(5), wait)

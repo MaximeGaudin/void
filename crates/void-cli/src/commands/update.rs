@@ -259,7 +259,9 @@ fn verify_release(
             .filter(|k| k.len() == 32)
             .ok_or_else(|| anyhow::anyhow!("invalid pinned release public key"))?;
         let signature = signature.ok_or_else(|| {
-            anyhow::anyhow!("release has no {SIGNATURE_ASSET_NAME}; refusing to install an unsigned release")
+            anyhow::anyhow!(
+                "release has no {SIGNATURE_ASSET_NAME}; refusing to install an unsigned release"
+            )
         })?;
         ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key)
             .verify(checksums.as_bytes(), signature)
@@ -334,12 +336,8 @@ fn stage_binary(new_bin: &Path, target: &Path) -> anyhow::Result<StagedBinary> {
         .parent()
         .ok_or_else(|| anyhow::anyhow!("cannot resolve install directory"))?;
     let staged = StagedBinary(dir.join(format!(".void.tmp.{}", std::process::id())));
-    std::fs::copy(new_bin, staged.path()).map_err(|e| {
-        anyhow::anyhow!(
-            "cannot write the new binary into {}: {e}",
-            dir.display()
-        )
-    })?;
+    std::fs::copy(new_bin, staged.path())
+        .map_err(|e| anyhow::anyhow!("cannot write the new binary into {}: {e}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -867,11 +865,23 @@ mod tests {
         let sums = checksums_for(b"bin");
         let sig = kp.sign(sums.as_bytes());
 
-        assert!(verify_release(ASSET, b"bin", Some(&sums), Some(sig.as_ref()), Some(&key_hex)).is_ok());
+        assert!(verify_release(
+            ASSET,
+            b"bin",
+            Some(&sums),
+            Some(sig.as_ref()),
+            Some(&key_hex)
+        )
+        .is_ok());
         // Tampered archive.
-        assert!(
-            verify_release(ASSET, b"evil", Some(&sums), Some(sig.as_ref()), Some(&key_hex)).is_err()
-        );
+        assert!(verify_release(
+            ASSET,
+            b"evil",
+            Some(&sums),
+            Some(sig.as_ref()),
+            Some(&key_hex)
+        )
+        .is_err());
         // Tampered checksums (attacker recomputed them for their archive).
         let forged = checksums_for(b"evil");
         assert!(verify_release(
