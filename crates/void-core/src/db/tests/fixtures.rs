@@ -115,3 +115,24 @@ pub fn make_message_with_context(
     msg.context_id = context_id.map(|s| s.into());
     msg
 }
+
+/// Two connections whose ids overlap: `tg` is a `-`-suffix of `perso-tg`, and
+/// `work` is a substring of `homework`. Each holds a conversation with native
+/// id `C1` and a message with native id `100`, as connectors with small integer
+/// ids (Telegram, Hacker News, Reddit) produce them.
+pub fn two_connections() -> Database {
+    let db = test_db();
+    for conn_id in ["tg", "perso-tg", "work", "homework"] {
+        db.upsert_conversation(&make_conversation(&format!("{conn_id}-C1"), conn_id, "C1"))
+            .unwrap();
+        db.upsert_message(&make_message(
+            &format!("{conn_id}-100"),
+            &format!("{conn_id}-C1"),
+            conn_id,
+            &format!("{conn_id} account msg"),
+            1_000,
+        ))
+        .unwrap();
+    }
+    db
+}

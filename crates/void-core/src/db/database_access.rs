@@ -162,6 +162,12 @@ impl Database {
         Ok((rows, total))
     }
 
+    /// Look a message up by its exact id, with no suffix matching. Use this for
+    /// ids read back from the database (snoozes, hook logs, ...).
+    pub fn get_message_exact(&self, id: &str) -> Result<Option<Message>, DbError> {
+        messages::get_exact(&*self.conn()?, id)
+    }
+
     pub fn get_message(&self, id: &str) -> Result<Option<Message>, DbError> {
         messages::get(&*self.conn()?, id)
     }

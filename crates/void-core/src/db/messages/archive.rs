@@ -71,7 +71,7 @@ pub fn mark_archived(conn: &Connection, id: &str) -> Result<bool, DbError> {
 /// an empty vector. Select and update run in one transaction so a concurrent
 /// insert into the same context cannot be archived without being reported.
 pub fn mark_archived_with_context(conn: &Connection, id: &str) -> Result<Vec<Message>, DbError> {
-    let Some(msg) = super::read::get(conn, id)? else {
+    let Some(msg) = super::read::get_exact(conn, id)? else {
         return Ok(Vec::new());
     };
 
@@ -79,7 +79,7 @@ pub fn mark_archived_with_context(conn: &Connection, id: &str) -> Result<Vec<Mes
     let (where_clause, param): (&str, &str) = match msg.context_id.as_deref() {
         Some(ctx) => ("context_id = ?1", ctx),
         None if msg.is_archived => return Ok(Vec::new()),
-        None => ("id = ?1", id),
+        None => ("id = ?1", msg.id.as_str()),
     };
 
     let tx = conn.unchecked_transaction()?;

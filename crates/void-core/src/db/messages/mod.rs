@@ -39,7 +39,8 @@ pub use lookup::{
 pub(crate) use prune::CONVERSATION_DELETE_SQL;
 pub use prune::{prune_before, PruneResult};
 pub use read::{
-    count_for_conversation, count_recent, get, latest_timestamp, list_for_conversation, list_recent,
+    count_for_conversation, count_recent, get, get_exact, latest_timestamp, list_for_conversation,
+    list_recent,
 };
 pub use saved::{count_saved, list_saved, reconcile_saved};
 pub use upsert::{message_exists, upsert_row};
