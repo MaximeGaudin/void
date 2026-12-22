@@ -287,6 +287,16 @@ impl GmailConnector {
                     }
                 }
 
+                // UNREAD added/removed (read on the phone, in Gmail, or by
+                // `void` itself through mark_read) → mirror it locally.
+                for (changes, unread) in [(&record.labels_added, true), (&record.labels_removed, false)] {
+                    for item in changes.iter().flatten() {
+                        if item.label_ids.iter().any(|l| l == "UNREAD") {
+                            self.set_unread(db, &connection_id, &item.message.id, unread)?;
+                        }
+                    }
+                }
+
                 // INBOX label removed → the thread may have left the inbox
                 if let Some(removed) = &record.labels_removed {
                     for item in removed {
@@ -457,6 +467,9 @@ impl GmailConnector {
         if is_sent {
             metadata.insert("is_from_me".into(), serde_json::json!(true));
         }
+        // Read state as Gmail has it; the conversation's `unread_count` is
+        // derived from these flags.
+        metadata.insert("unread".into(), serde_json::json!(has_label(msg, "UNREAD")));
         // Recipients, so reads served from the store keep To/Cc (#119). `to` is
         // always written (empty when absent): its presence marks a row synced
         // with recipients, see `store::stored_has_recipients`.
@@ -520,8 +533,60 @@ impl GmailConnector {
         if has_inbox_label(msg) {
             db.set_conversation_archived(&message.conversation_id, false)?;
         }
+        self.recount_unread(db, &message.conversation_id)?;
         Ok(())
     }
+
+    /// Mirror a remote read / unread change on a stored message. Messages
+    /// that were never stored are ignored.
+    pub(crate) fn set_unread(
+        &self,
+        db: &Database,
+        connection_id: &str,
+        message_id: &str,
+        unread: bool,
+    ) -> anyhow::Result<()> {
+        let Some(msg) = db.get_message_exact(&format!("{connection_id}-{message_id}"))? else {
+            return Ok(());
+        };
+        let mut metadata = msg.metadata.clone().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(map) = metadata.as_object_mut() {
+            map.insert("unread".into(), serde_json::json!(unread));
+        }
+        db.update_message_metadata(&msg.id, &metadata)?;
+        debug!(message_id, unread, "gmail: read state updated");
+        self.recount_unread(db, &msg.conversation_id)
+    }
+
+    /// Set the conversation's `unread_count` to the number of its stored
+    /// messages Gmail marks `UNREAD`.
+    fn recount_unread(&self, db: &Database, conversation_id: &str) -> anyhow::Result<()> {
+        let Some(mut conv) = db.get_conversation(conversation_id)? else {
+            return Ok(());
+        };
+        let unread = db
+            .list_messages(conversation_id, 500, None, None)?
+            .iter()
+            .filter(|m| {
+                m.metadata
+                    .as_ref()
+                    .and_then(|v| v.get("unread"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .count() as i64;
+        if conv.unread_count != unread {
+            conv.unread_count = unread;
+            db.upsert_conversation(&conv)?;
+        }
+        Ok(())
+    }
+}
+
+fn has_label(msg: &GmailMessage, label: &str) -> bool {
+    msg.label_ids
+        .as_ref()
+        .is_some_and(|labels| labels.iter().any(|l| l == label))
 }
 
 /// The body shown for a message: the text part (converted when it is really

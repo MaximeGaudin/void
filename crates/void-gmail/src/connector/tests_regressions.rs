@@ -1112,3 +1112,36 @@ fn own_sent_mail_is_flagged_for_the_hook_guard() {
     assert_eq!(flag("own"), Some(serde_json::json!(true)));
     assert_eq!(flag("theirs"), None);
 }
+
+// GML-22 item 3: Gmail's read state is mirrored into the store.
+#[tokio::test]
+async fn remote_read_state_is_mirrored_locally() {
+    let server = MockServer::start().await;
+    let db = Database::open_in_memory().unwrap();
+    let c = connector(&server, no_store());
+    let msg: crate::api::GmailMessage = serde_json::from_value(msg_json(
+        "m1",
+        &["INBOX", "UNREAD"],
+        "Ann <ann@x.example>",
+        serde_json::json!([]),
+    ))
+    .unwrap();
+    c.store_message(&db, &msg).unwrap();
+    let unread = |db: &Database| db.get_conversation("gmail-t1").unwrap().unwrap().unread_count;
+    assert_eq!(unread(&db), 1);
+
+    // Read on the phone: history reports UNREAD removed.
+    db.set_sync_state("gmail", "history_id", "100").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "history": [{"labelsRemoved": [
+                {"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["UNREAD"]}]}],
+            "historyId": "101"})))
+        .mount(&server)
+        .await;
+    c.incremental_sync(&db).await.unwrap();
+    assert_eq!(unread(&db), 0);
+    let flag = db.get_message("gmail-m1").unwrap().unwrap().metadata.unwrap()["unread"].clone();
+    assert_eq!(flag, serde_json::json!(false));
+}

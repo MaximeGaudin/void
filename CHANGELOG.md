@@ -130,6 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Calendar** — `void calendar --day` / `week` and `--from`/`--to` ranges are half-open (`[from, to)`): a meeting ending exactly at midnight (23:00–00:00) no longer also appears on the next day, and an event starting exactly at the end of the range belongs to the next range. All-day events are now stored at the exact local midnights they span.
 - **Gmail / Calendar** — a daemon started without network (or while Google is failing) keeps the connector alive: the first sync is retried on every poll instead of failing the connector.
 - **Gmail** — `new_message` hooks no longer fire for the inbox backfill of a new connection or for the periodic full inbox refresh, only for mail delivered through the change feed. Mail you sent yourself (a reply sitting in an inbox thread) is flagged as your own and does not wake hooks either.
+- **Gmail** — read state now comes back from Gmail: each synced message records whether Gmail marks it unread, and a thread's `unread_count` follows it, including when you read or mark mail unread elsewhere. It was always 0.
 
 ### Changed
 
