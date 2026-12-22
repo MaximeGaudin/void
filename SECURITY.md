@@ -23,6 +23,24 @@ Void handles sensitive material by design. What you should know:
 
 Hardening contributions (e.g. OS keychain integration for tokens) are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Release integrity
+
+`void update` (and `void remote update`) downloads the archive for your platform and `checksums.txt` from the same GitHub release, and refuses to install when `checksums.txt` is missing, has no entry for the archive, or does not match it.
+
+Each release archive also carries a [build provenance attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) signed through Sigstore by the release workflow. To check a manual download:
+
+```bash
+gh attestation verify void-linux-amd64.tar.gz --repo MaximeGaudin/void
+```
+
+### Release signing (maintainer setup)
+
+A checksum from the same release only detects corruption: whoever can replace an archive can replace `checksums.txt` too. `void update` can additionally verify an Ed25519 signature of `checksums.txt` against a public key compiled into the binary. This is off until the maintainer provisions a key:
+
+1. Generate the key pair offline: `openssl genpkey -algorithm ed25519 -out release-signing.pem`.
+2. Store the PEM file as the repository secret `RELEASE_SIGNING_KEY`. From then on the release workflow uploads `checksums.txt.sig` next to `checksums.txt` (the step is a no-op while the secret is absent).
+3. After a release that carries `checksums.txt.sig`, pin the public key: set `RELEASE_SIGNING_PUBLIC_KEY` in `crates/void-cli/src/commands/update.rs` to the output of `openssl pkey -in release-signing.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64`. Builds with a pinned key refuse any release whose signature is missing or invalid.
+
 ## Prompt injection
 
 Hooks and the MCP server hand third-party message content (emails, chats, DMs) to an AI agent. Whoever sent that message controls its text, and it may contain instructions meant for your agent rather than for you.

@@ -53,6 +53,9 @@ rmcp = { workspace = true }
 schemars = { workspace = true }
 reqwest = { workspace = true }
 sha2 = { workspace = true }
+# Ed25519 verification of signed release checksums (`void update`); already
+# in the dependency tree through rustls.
+ring = "0.17"
 
 [dev-dependencies]
 async-trait = { workspace = true }

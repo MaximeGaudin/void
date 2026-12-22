@@ -61,6 +61,14 @@ void --version
 void doctor
 ```
 
+To check that a downloaded archive was built by the official release workflow (needs the [GitHub CLI](https://cli.github.com)):
+
+```bash
+gh attestation verify void-linux-amd64.tar.gz --repo MaximeGaudin/void
+```
+
+`void update` verifies the archive against the release's `checksums.txt` and refuses to install when it is missing or does not match. See [SECURITY.md](../SECURITY.md#release-integrity).
+
 ## Build from source
 
 Requires a recent Rust toolchain (edition 2021).

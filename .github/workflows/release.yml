@@ -18,6 +18,10 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write # Sigstore signing for the provenance attestation
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +80,13 @@ jobs:
           $Archive = "${{ matrix.artifact }}.zip"
           Compress-Archive -Path $Binary -DestinationPath $Archive -Force
 
+      # Build provenance (Sigstore, keyless): anyone can check that an archive
+      # was built by this workflow with
+      # `gh attestation verify <archive> --repo MaximeGaudin/void`.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: ${{ matrix.artifact }}.*
+
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
@@ -113,6 +124,25 @@ jobs:
           sha256sum * > checksums.txt
           cat checksums.txt
           cd ..
+
+      # Signs checksums.txt with the maintainer's Ed25519 key so `void update`
+      # can check authenticity, not just integrity. No-op until the
+      # RELEASE_SIGNING_KEY secret (PEM private key) exists; see SECURITY.md.
+      - name: Sign checksums
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::warning::RELEASE_SIGNING_KEY not set — checksums.txt is not signed."
+            exit 0
+          fi
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/release-signing.pem"
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY_FILE"
+          openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin \
+            -in artifacts/checksums.txt -out artifacts/checksums.txt.sig
+          rm -f "$KEY_FILE"
 
       - name: Create or update release
         env:

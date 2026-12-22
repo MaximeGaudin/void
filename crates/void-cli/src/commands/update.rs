@@ -10,6 +10,18 @@ use crate::commands::setup::prompt::confirm_default_yes;
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const CHECKSUMS_ASSET_NAME: &str = "checksums.txt";
+/// Raw Ed25519 signature of `checksums.txt`, made by the release workflow
+/// when the `RELEASE_SIGNING_KEY` secret is set.
+const SIGNATURE_ASSET_NAME: &str = "checksums.txt.sig";
+
+/// Hex of the raw 32-byte Ed25519 public key that signs `checksums.txt`.
+///
+/// `None` until the maintainer provisions a signing key (see SECURITY.md,
+/// "Release signing"); while it is `None` only the checksum is verified.
+/// Once set, every update requires a valid `checksums.txt.sig`, so an
+/// attacker who can replace release assets can no longer forge both the
+/// archive and its checksum.
+const RELEASE_SIGNING_PUBLIC_KEY: Option<&str> = None;
 
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
@@ -195,6 +207,77 @@ impl Drop for WorkDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    let hex = hex.trim();
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Verify a downloaded archive before anything is written to disk.
+///
+/// Fails closed: a release without `checksums.txt` (or without an entry for
+/// the asset) is refused, never installed with a warning. When a release
+/// public key is pinned, `checksums.txt` must also carry a valid Ed25519
+/// signature from that key.
+fn verify_release(
+    asset_name: &str,
+    archive: &[u8],
+    checksums: Option<&str>,
+    signature: Option<&[u8]>,
+    public_key_hex: Option<&str>,
+) -> anyhow::Result<()> {
+    let checksums = checksums.ok_or_else(|| {
+        anyhow::anyhow!(
+            "release has no {CHECKSUMS_ASSET_NAME}; refusing to install a binary that cannot be verified"
+        )
+    })?;
+    if let Some(key_hex) = public_key_hex {
+        let key = hex_decode(key_hex)
+            .filter(|k| k.len() == 32)
+            .ok_or_else(|| anyhow::anyhow!("invalid pinned release public key"))?;
+        let signature = signature.ok_or_else(|| {
+            anyhow::anyhow!("release has no {SIGNATURE_ASSET_NAME}; refusing to install an unsigned release")
+        })?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key)
+            .verify(checksums.as_bytes(), signature)
+            .map_err(|_| {
+                anyhow::anyhow!("{CHECKSUMS_ASSET_NAME} signature does not match the release key")
+            })?;
+    }
+    let expected = find_checksum(checksums, asset_name)
+        .ok_or_else(|| anyhow::anyhow!("{CHECKSUMS_ASSET_NAME} has no entry for {asset_name}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(archive);
+    let actual = hex_encode(&hasher.finalize());
+    if actual != expected {
+        anyhow::bail!("checksum mismatch for {asset_name}: expected {expected}, got {actual}");
+    }
+    Ok(())
+}
+
+async fn download_asset(
+    client: &reqwest::Client,
+    release: &GithubRelease,
+    name: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(asset) = release.assets.iter().find(|a| a.name == name) else {
+        return Ok(None);
+    };
+    let bytes = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    Ok(Some(bytes.to_vec()))
 }
 
 fn extract_archive(archive: &Path, dest: &Path) -> anyhow::Result<()> {
@@ -445,37 +528,24 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
         .bytes()
         .await?;
 
-    match release
-        .assets
-        .iter()
-        .find(|a| a.name == CHECKSUMS_ASSET_NAME)
-    {
-        Some(checksums_asset) => {
-            let checksums = client
-                .get(&checksums_asset.browser_download_url)
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
-            let expected = find_checksum(&checksums, asset_name).ok_or_else(|| {
-                anyhow::anyhow!("{CHECKSUMS_ASSET_NAME} has no entry for {asset_name}")
-            })?;
-            let mut hasher = Sha256::new();
-            hasher.update(&archive_bytes);
-            let actual = hex_encode(&hasher.finalize());
-            if actual != expected {
-                anyhow::bail!(
-                    "checksum mismatch for {asset_name}: expected {expected}, got {actual}"
-                );
-            }
-            eprintln!("Checksum verified.");
-        }
-        None => {
-            eprintln!(
-                "[warn] release has no {CHECKSUMS_ASSET_NAME} — installing without verification"
-            );
-        }
+    let checksums = download_asset(&client, &release, CHECKSUMS_ASSET_NAME)
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let signature = match RELEASE_SIGNING_PUBLIC_KEY {
+        Some(_) => download_asset(&client, &release, SIGNATURE_ASSET_NAME).await?,
+        None => None,
+    };
+    verify_release(
+        asset_name,
+        &archive_bytes,
+        checksums.as_deref(),
+        signature.as_deref(),
+        RELEASE_SIGNING_PUBLIC_KEY,
+    )?;
+    if RELEASE_SIGNING_PUBLIC_KEY.is_some() {
+        eprintln!("Signature and checksum verified.");
+    } else {
+        eprintln!("Checksum verified.");
     }
 
     let install_dir = current_exe_resolved()?
@@ -708,6 +778,73 @@ mod tests {
     fn is_root() -> bool {
         // SAFETY: geteuid has no preconditions.
         unsafe { libc::geteuid() == 0 }
+    }
+
+    const ASSET: &str = "void-linux-amd64.tar.gz";
+
+    fn checksums_for(archive: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(archive);
+        format!("{}  {ASSET}\n", hex_encode(&hasher.finalize()))
+    }
+
+    fn keypair() -> (ring::signature::Ed25519KeyPair, String) {
+        use ring::signature::KeyPair;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let hex = hex_encode(kp.public_key().as_ref());
+        (kp, hex)
+    }
+
+    #[test]
+    fn verify_release_refuses_missing_checksums() {
+        let err = verify_release(ASSET, b"bin", None, None, None).unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+    }
+
+    #[test]
+    fn verify_release_checksum_only_when_no_key_pinned() {
+        let sums = checksums_for(b"bin");
+        assert!(verify_release(ASSET, b"bin", Some(&sums), None, None).is_ok());
+        assert!(verify_release(ASSET, b"tampered", Some(&sums), None, None).is_err());
+        assert!(verify_release("other.zip", b"bin", Some(&sums), None, None).is_err());
+    }
+
+    #[test]
+    fn verify_release_with_pinned_key() {
+        let (kp, key_hex) = keypair();
+        let sums = checksums_for(b"bin");
+        let sig = kp.sign(sums.as_bytes());
+
+        assert!(verify_release(ASSET, b"bin", Some(&sums), Some(sig.as_ref()), Some(&key_hex)).is_ok());
+        // Tampered archive.
+        assert!(
+            verify_release(ASSET, b"evil", Some(&sums), Some(sig.as_ref()), Some(&key_hex)).is_err()
+        );
+        // Tampered checksums (attacker recomputed them for their archive).
+        let forged = checksums_for(b"evil");
+        assert!(verify_release(
+            ASSET,
+            b"evil",
+            Some(&forged),
+            Some(sig.as_ref()),
+            Some(&key_hex)
+        )
+        .is_err());
+        // Missing signature.
+        assert!(verify_release(ASSET, b"bin", Some(&sums), None, Some(&key_hex)).is_err());
+        // Signature from another key.
+        let (other, _) = keypair();
+        let other_sig = other.sign(sums.as_bytes());
+        assert!(verify_release(
+            ASSET,
+            b"bin",
+            Some(&sums),
+            Some(other_sig.as_ref()),
+            Some(&key_hex)
+        )
+        .is_err());
     }
 
     #[test]
