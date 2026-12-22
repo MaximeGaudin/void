@@ -18,6 +18,11 @@ pub enum GmailError {
     /// window, so incremental sync must fall back to a full INBOX refresh.
     #[error("gmail history expired; full inbox refresh required")]
     HistoryExpired,
+    /// More history than [`crate::api::GmailApiClient::list_history`] reads in
+    /// one call: advancing the cursor would skip the rest, so the caller must
+    /// fall back to a full INBOX refresh, as for an expired cursor.
+    #[error("gmail history too long to page through; full inbox refresh required")]
+    HistoryTruncated,
     /// Google answered with a non-2xx status. `message` is Google's own
     /// explanation (`error.message`), or the start of the body when it has none.
     #[error("Gmail API returned {status}: {message}")]

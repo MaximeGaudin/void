@@ -475,3 +475,50 @@ fn reply_all_uses_reply_to_for_the_sender() {
     let r = super::api_methods::build_reply_all_recipients(&msg, "me@example.com");
     assert_eq!(r, "support@shop.example, bob@example.com");
 }
+
+// GML-11: more than 10 history pages are all read.
+#[tokio::test]
+async fn history_reads_past_ten_pages() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "history": [], "nextPageToken": "p1", "historyId": "999"})))
+        .mount(&server)
+        .await;
+    for page in 1..=10 {
+        let next = if page < 10 {
+            serde_json::json!(format!("p{}", page + 1))
+        } else {
+            serde_json::Value::Null
+        };
+        Mock::given(method("GET"))
+            .and(path("/gmail/v1/users/me/history"))
+            .and(query_param("pageToken", format!("p{page}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "history": [], "nextPageToken": next, "historyId": "999"})))
+            .mount(&server)
+            .await;
+    }
+    let api = GmailApiClient::with_base_url("t", &server.uri());
+    let resp = api.list_history("100", Some("INBOX")).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 11);
+    assert_eq!(resp.history_id.as_deref(), Some("999"));
+}
+
+// GML-11: endless paging does not advance the cursor past unread pages.
+#[tokio::test]
+async fn endless_history_falls_back_instead_of_advancing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "history": [], "nextPageToken": "more", "historyId": "999"})))
+        .mount(&server)
+        .await;
+    let api = GmailApiClient::with_base_url("t", &server.uri());
+    let err = api.list_history("100", Some("INBOX")).await.unwrap_err();
+    assert!(matches!(err, crate::error::GmailError::HistoryTruncated));
+}

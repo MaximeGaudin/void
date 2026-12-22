@@ -198,14 +198,14 @@ impl GmailConnector {
         let connection_id = self.display_connection_id();
         let resp = match api.list_history(&history_id, Some("INBOX")).await {
             Ok(resp) => resp,
-            Err(GmailError::HistoryExpired) => {
+            Err(e @ (GmailError::HistoryExpired | GmailError::HistoryTruncated)) => {
                 // historyId is only valid for a limited window (e.g. daemon
                 // offline for a while). Reconcile against the full INBOX
                 // listing so local archive state mirrors Gmail again, then
                 // resume incremental sync from a fresh historyId.
                 warn!(
                     config_id = %self.config_id,
-                    "gmail history expired, falling back to full inbox refresh"
+                    "{e}: falling back to full inbox refresh"
                 );
                 self.refresh_inbox_with_api(db, api).await?;
                 let profile = api.get_profile().await?;

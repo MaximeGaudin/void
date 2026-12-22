@@ -217,7 +217,9 @@ impl GmailApiClient {
         let mut all_records: Vec<HistoryRecord> = Vec::new();
         let mut page_token: Option<String> = None;
         let mut latest_history_id: Option<String> = None;
-        let max_pages = 10u32;
+        // Generous safety net against a server that never stops paging. The
+        // limiter, not this cap, bounds the request rate.
+        let max_pages = 100u32;
 
         for page in 0..max_pages {
             let mut params = vec![("startHistoryId", start_history_id.to_string())];
@@ -252,6 +254,12 @@ impl GmailApiClient {
             if page_token.is_none() {
                 break;
             }
+        }
+        if page_token.is_some() {
+            // Returning what was read with the newest historyId would move the
+            // cursor past the unread pages.
+            tracing::warn!(pages = max_pages, "gmail: history listing hit the page cap");
+            return Err(GmailError::HistoryTruncated);
         }
 
         debug!(
