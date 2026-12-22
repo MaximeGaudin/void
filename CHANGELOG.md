@@ -147,6 +147,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **iMessage** — tapbacks are folded into the `reactions` of the message they target instead of being stored as messages (which bumped the conversation and fired hooks). Attachments are read: the message gets a `media_type`, an `attachments` list in its metadata and a `📎 <name>` body instead of an invisible U+FFFC character. Inline replies set `reply_to_id`. Edited and unsent messages are refreshed. The never-updated `date_delivered` / `date_read` metadata fields are gone.
 - **iMessage** — new messages are synced as soon as Messages writes them: the connector watches `~/Library/Messages` (FSEvents) and runs a pass on each change of `chat.db` or its WAL. `imessage_poll_interval_secs` (default 60 s) remains as a fallback for missed events and when the folder cannot be watched.
 - **iMessage** — conversation names are stable: a chat takes its Messages display name (or, for an unnamed group, its participants' handles) and keeps it, instead of being renamed after whoever wrote last (or emptied by your own messages in a group). The unread count and mute state are no longer reset on every message.
+- **iMessage** — messages of 32 768 to 65 535 bytes keep their text: the `attributedBody` decoder read their length as a negative number and stored them without a body.
 
 ## [0.16.0] - 2026-11-15
 
