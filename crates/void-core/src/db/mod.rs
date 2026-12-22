@@ -38,6 +38,8 @@ pub struct Database {
     // if a non-`Sync` field is ever added.
     conn: Mutex<Connection>,
     hook_runner: std::sync::RwLock<Option<std::sync::Arc<crate::hooks::HookRunner>>>,
+    /// `ignore_conversations` patterns per connection id, set by the daemon.
+    ignore_patterns: std::sync::RwLock<std::collections::HashMap<String, Vec<String>>>,
 }
 
 impl Database {
@@ -50,6 +52,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
             hook_runner: std::sync::RwLock::new(None),
+            ignore_patterns: Default::default(),
         };
         db.migrate()?;
         debug!("migration complete");
@@ -66,6 +69,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
             hook_runner: std::sync::RwLock::new(None),
+            ignore_patterns: Default::default(),
         };
         Ok(db)
     }
@@ -113,6 +117,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
             hook_runner: std::sync::RwLock::new(None),
+            ignore_patterns: Default::default(),
         };
         db.migrate()?;
         Ok(db)

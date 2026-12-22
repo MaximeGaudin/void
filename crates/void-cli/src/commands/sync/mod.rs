@@ -3,6 +3,7 @@
 mod args;
 mod daemon;
 mod engine;
+mod reload;
 mod status;
 
 pub use args::{SyncArgs, SyncCli};

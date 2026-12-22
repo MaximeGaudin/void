@@ -193,7 +193,7 @@ You can declare multiple connections of the same type (two Slack workspaces, sev
 
 ## `ignore_conversations`
 
-Any connection can include an `ignore_conversations` list. Matching conversations are auto-muted on every sync start (case-insensitive substring match on name or external ID). Useful for permanently silencing noisy groups or channels:
+Any connection can include an `ignore_conversations` list. Matching conversations are auto-muted (case-insensitive substring match on name or external ID). The sync daemon follows `config.toml`: a conversation that matches is muted the moment it is first stored, and an edit to the list (by hand or with `void mute`) is applied to existing conversations within a few seconds, without restarting the daemon. Useful for permanently silencing noisy groups or channels:
 
 ```toml
 [[connections]]

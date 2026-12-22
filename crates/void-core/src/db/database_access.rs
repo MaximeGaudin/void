@@ -36,7 +36,8 @@ impl Database {
     // -- Conversations --
 
     pub fn upsert_conversation(&self, conv: &Conversation) -> Result<(), DbError> {
-        conversations::upsert(&*self.conn()?, conv)
+        let pattern_mute = self.pattern_mute(conv);
+        conversations::upsert(&*self.conn()?, conv, pattern_mute)
     }
 
     pub fn list_conversations(
@@ -618,6 +619,29 @@ impl Database {
         is_muted: bool,
     ) -> Result<bool, DbError> {
         mute_sync::update_conversation_mute(&*self.conn()?, conversation_id, is_muted)
+    }
+
+    /// Remember each connection's `ignore_conversations` patterns, so that
+    /// [`upsert_conversation`](Self::upsert_conversation) mutes a matching
+    /// conversation the moment it is stored. The sync daemon calls this at
+    /// start and whenever `config.toml` changes, followed by
+    /// [`sync_ignore_conversations`](Self::sync_ignore_conversations) for the
+    /// rows that already exist. Connections absent from `rules` keep the
+    /// flag the connector passes.
+    pub fn set_ignore_patterns(&self, rules: std::collections::HashMap<String, Vec<String>>) {
+        if let Ok(mut guard) = self.ignore_patterns.write() {
+            *guard = rules;
+        }
+    }
+
+    fn pattern_mute(&self, conv: &Conversation) -> Option<bool> {
+        let guard = self.ignore_patterns.read().ok()?;
+        let patterns = guard.get(&conv.connection_id)?;
+        Some(crate::config::conversation_matches_ignore(
+            conv.name.as_deref(),
+            &conv.external_id,
+            patterns,
+        ))
     }
 
     /// Sync conversation mute flags from config ignore patterns for one connection.

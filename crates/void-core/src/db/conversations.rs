@@ -9,12 +9,26 @@ use super::row;
 use crate::error::DbError;
 use crate::models::Conversation;
 
-pub(super) fn upsert(conn: &Connection, conv: &Conversation) -> Result<(), DbError> {
+/// Insert or update a conversation.
+///
+/// `pattern_mute` is whether the conversation matches its connection's
+/// `ignore_conversations` patterns, when the caller knows them (the sync
+/// daemon does). A new conversation that matches is stored muted at once, and
+/// a rename re-evaluates the flag; otherwise an existing row keeps its flag.
+pub(super) fn upsert(
+    conn: &Connection,
+    conv: &Conversation,
+    pattern_mute: Option<bool>,
+) -> Result<(), DbError> {
     debug!(conversation_id = %conv.id, "upserting conversation");
     conn.execute(
         "INSERT INTO conversations (id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(connection_id, external_id) DO UPDATE SET
+            is_muted = CASE
+                WHEN ?11 IS NOT NULL AND excluded.name IS NOT conversations.name THEN ?11
+                ELSE conversations.is_muted
+            END,
             name = excluded.name,
             connector = excluded.connector,
             kind = excluded.kind,
@@ -30,8 +44,9 @@ pub(super) fn upsert(conn: &Connection, conv: &Conversation) -> Result<(), DbErr
             conv.kind.to_string(),
             conv.last_message_at,
             conv.unread_count,
-            conv.is_muted as i32,
+            (conv.is_muted || pattern_mute == Some(true)) as i32,
             conv.metadata.as_ref().map(|v| v.to_string()),
+            pattern_mute.map(i32::from),
         ],
     )?;
     Ok(())

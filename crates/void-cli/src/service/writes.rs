@@ -606,6 +606,7 @@ fn resolve_channel_name(
 
 /// Resolve `#channel-name` to a channel ID using the local database, or map a
 /// void conversation id to its connector external id when `--conversation` is used.
+#[cfg(test)]
 pub fn resolve_send_target(
     db: &Database,
     to: Option<&str>,
