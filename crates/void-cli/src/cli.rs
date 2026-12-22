@@ -3,7 +3,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::commands;
 use crate::context;
 
-/// Void: unified communication CLI for WhatsApp, Telegram, Slack, Gmail, Google Calendar, and LinkedIn
+/// Void: one CLI and inbox for your messages (the full connector list is
+/// added at runtime by `output::patch_connector_arg_help`).
 #[derive(Debug, Parser)]
 #[command(name = "void", version, about)]
 pub(crate) struct Cli {

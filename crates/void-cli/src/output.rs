@@ -82,23 +82,46 @@ pub fn known_connectors_csv() -> String {
 /// Placeholder for clap `#[arg(help)]`; runtime `--help` is patched in [`patch_connector_arg_help`].
 pub const CONNECTOR_FILTER_HELP: &str = "Filter by connector";
 
-pub fn connector_filter_help() -> String {
+#[cfg(test)]
+fn connector_filter_help() -> String {
     format!("Filter by connector ({})", known_connectors_csv())
 }
 
-/// Patch `--connector` flag help on all subcommands to list registered connector ids.
+/// Flags that take connector names; their help is completed with the
+/// registered connector ids at runtime.
+const CONNECTOR_ARG_IDS: &[&str] = &["connector", "connectors", "clear_connector", "via"];
+
+/// Complete the help of every connector-valued flag with the registered
+/// connector ids, and the top-level description with their names, so no
+/// hand-written list can go stale.
 pub fn patch_connector_arg_help(cmd: &mut clap::Command) {
-    let help = connector_filter_help();
-    patch_connector_arg_help_recursive(cmd, help);
+    let ids = known_connectors_csv();
+    let mut labels: Vec<&str> = connectors::all()
+        .iter()
+        .map(|p| p.menu_label.split(" (").next().unwrap_or(p.menu_label))
+        .collect();
+    labels.sort_unstable();
+    *cmd = cmd.clone().about(format!(
+        "Void: one CLI and inbox for your messages ({})",
+        labels.join(", ")
+    ));
+    patch_connector_arg_help_recursive(cmd, &ids);
 }
 
-fn patch_connector_arg_help_recursive(cmd: &mut clap::Command, help: String) {
-    if cmd.get_arguments().any(|a| a.get_id() == "connector") {
-        let help = help.clone();
-        *cmd = cmd.clone().mut_arg("connector", move |arg| arg.help(help));
+fn patch_connector_arg_help_recursive(cmd: &mut clap::Command, ids: &str) {
+    for id in CONNECTOR_ARG_IDS {
+        let base = cmd.get_arguments().find(|a| a.get_id() == *id).map(|arg| {
+            arg.get_help()
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| CONNECTOR_FILTER_HELP.to_string())
+        });
+        if let Some(base) = base {
+            let help = format!("{base} ({ids})");
+            *cmd = cmd.clone().mut_arg(*id, move |arg| arg.help(help));
+        }
     }
     for sub in cmd.get_subcommands_mut() {
-        patch_connector_arg_help_recursive(sub, help.clone());
+        patch_connector_arg_help_recursive(sub, ids);
     }
 }
 
@@ -301,6 +324,46 @@ mod tests {
             parse_connector_type("hn"),
             Some(ConnectorType::from_static("hackernews"))
         );
+    }
+
+    #[test]
+    fn connector_flag_help_is_generated_from_the_registry() {
+        use clap::CommandFactory;
+        let mut cmd = crate::cli::Cli::command();
+        patch_connector_arg_help(&mut cmd);
+        let about = cmd.get_about().unwrap().to_string();
+        for p in crate::connectors::all() {
+            let label = p.menu_label.split(" (").next().unwrap();
+            assert!(about.contains(label), "about misses {label}: {about}");
+        }
+        let help_of = |path: &[&str], id: &str| -> String {
+            let mut c = &cmd;
+            for name in path {
+                c = c.find_subcommand(name).unwrap();
+            }
+            c.get_arguments()
+                .find(|a| a.get_id() == id)
+                .and_then(|a| a.get_help())
+                .unwrap()
+                .to_string()
+        };
+        for (path, id) in [
+            (&["send"][..], "via"),
+            (&["inbox"][..], "connector"),
+            (&["sync", "start"][..], "connectors"),
+            (&["sync", "clear"][..], "connector"),
+            (&["archive"][..], "connector"),
+        ] {
+            let help = help_of(path, id);
+            for p in crate::connectors::all() {
+                assert!(
+                    help.contains(p.id),
+                    "{path:?} --{id} misses {}: {help}",
+                    p.id
+                );
+            }
+        }
+        assert!(help_of(&["archive"], "connector").starts_with("Restrict --before"));
     }
 
     #[test]

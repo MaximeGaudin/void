@@ -13,7 +13,7 @@ pub struct ArchiveArgs {
     #[arg(long, value_parser = crate::commands::time_args::bound_arg, conflicts_with = "message_ids")]
     pub before: Option<String>,
 
-    /// Restrict --before to a specific connector (e.g. slack, gmail)
+    /// Restrict --before to one connector
     #[arg(
         long,
         requires = "before",
