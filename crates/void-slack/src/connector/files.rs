@@ -19,23 +19,6 @@ pub(crate) fn file_metadata_entry(f: &SlackFile) -> serde_json::Value {
     })
 }
 
-/// Build a `metadata.files[]` entry from a raw Slack event file object.
-pub(crate) fn file_metadata_entry_from_event(f: &serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "id": f.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-        "name": f.get("name").and_then(|v| v.as_str()),
-        "title": f.get("title").and_then(|v| v.as_str()),
-        "mimetype": f.get("mimetype").and_then(|v| v.as_str()),
-        "filetype": f.get("filetype").and_then(|v| v.as_str()),
-        "size": f.get("size").and_then(|v| v.as_u64()),
-        "url_private": f.get("url_private").and_then(|v| v.as_str()),
-        "url_private_download": f.get("url_private_download").and_then(|v| v.as_str()),
-        "permalink": f.get("permalink").and_then(|v| v.as_str()),
-        "is_external": f.get("is_external").and_then(|v| v.as_bool()),
-        "external_type": f.get("external_type").and_then(|v| v.as_str()),
-    })
-}
-
 pub(crate) fn mark_download_skipped(file: &mut serde_json::Value, reason: &str) {
     file["download_skipped"] = serde_json::Value::Bool(true);
     file["download_skip_reason"] = serde_json::Value::String(reason.to_string());

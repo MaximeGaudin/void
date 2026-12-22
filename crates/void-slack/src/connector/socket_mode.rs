@@ -11,7 +11,10 @@ use tracing::{debug, error, info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 
-use crate::connector::mapping::{map_conversation, parse_ts};
+use crate::api::{SlackConversation, SlackMessage};
+use crate::connector::mapping::{
+    assign_time_window_context, map_conversation, map_message_cached, TIME_WINDOW_SECS,
+};
 use crate::connector::SlackConnector;
 
 /// Wall-clock idle timeout for the WebSocket connection. We use `SystemTime`
@@ -298,146 +301,62 @@ impl SlackConnector {
         }
 
         let subtype = event.get("subtype").and_then(|v| v.as_str());
-        match subtype {
-            None | Some("file_share") | Some("me_message") | Some("thread_broadcast") => {}
-            Some(st) => {
-                debug!(subtype = st, "ignoring message subtype");
-                return;
-            }
-        }
-
-        let channel_id = match event.get("channel").and_then(|v| v.as_str()) {
-            Some(c) => c,
-            None => return,
-        };
-        let ts = match event.get("ts").and_then(|v| v.as_str()) {
-            Some(t) => t,
-            None => return,
-        };
-        let user_id = event
-            .get("user")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        let text = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
-
-        let (file_summary, file_metadata, media_type) = if subtype == Some("file_share") {
-            let raw_files = event
-                .get("files")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-
-            let summary: Option<String> = if raw_files.is_empty() {
-                None
-            } else {
-                let descs: Vec<String> = raw_files
-                    .iter()
-                    .map(|f| {
-                        let name = f
-                            .get("name")
-                            .or_else(|| f.get("title"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("file");
-                        let icon = match f.get("mimetype").and_then(|v| v.as_str()) {
-                            Some(m) if m.starts_with("image/") => "🖼️",
-                            Some(m) if m.starts_with("video/") => "🎬",
-                            Some(m) if m.starts_with("audio/") => "🎵",
-                            _ => "📎",
-                        };
-                        format!("{icon} {name}")
-                    })
-                    .collect();
-                Some(descs.join(", ")).filter(|s| !s.is_empty())
-            };
-
-            let mtype = raw_files.first().and_then(|f| {
-                f.get("mimetype").and_then(|v| v.as_str()).map(|m| {
-                    if m.starts_with("image/") {
-                        "image"
-                    } else if m.starts_with("video/") {
-                        "video"
-                    } else if m.starts_with("audio/") {
-                        "audio"
-                    } else {
-                        "file"
-                    }
-                    .to_string()
-                })
-            });
-
-            let files_json: Vec<serde_json::Value> = raw_files
-                .iter()
-                .map(super::files::file_metadata_entry_from_event)
-                .collect();
-
-            (summary, Some(files_json), mtype)
-        } else {
-            (None, None, None)
-        };
-
-        if text.is_empty() && file_summary.is_none() {
+        if !is_ingestable_subtype(subtype) {
+            debug!(subtype = ?subtype, "ignoring message subtype");
             return;
         }
 
-        let cached = self.lookup_user(user_id).await;
-        let sender_name = cached
-            .as_ref()
-            .map(|u| u.name.clone())
-            .unwrap_or_else(|| user_id.to_string());
-        let sender_avatar_url = cached.and_then(|u| u.avatar_url);
+        let Some(channel_id) = event.get("channel").and_then(|v| v.as_str()) else {
+            return;
+        };
+        self.store_live_message(event, channel_id, db).await;
+    }
 
-        let conv_id = format!("{}-{}", self.connection_id, channel_id);
+    /// Map a live `message` event through the same code as history, so a
+    /// message gets the same row whichever way it arrived.
+    pub(crate) async fn store_live_message(
+        &self,
+        event: &serde_json::Value,
+        channel_id: &str,
+        db: &Database,
+    ) {
+        let slack_msg: SlackMessage = match serde_json::from_value(event.clone()) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(connection_id = %self.connection_id, error = %e, "unparseable Slack message event");
+                return;
+            }
+        };
 
-        let conv = match self
-            .ensure_conversation_exists(db, channel_id, &conv_id)
-            .await
-        {
+        let (conv, slack_conv) = match self.conversation_for_channel(db, channel_id).await {
             Ok(c) => c,
             Err(_) => return,
         };
 
-        let thread_ts = event.get("thread_ts").and_then(|v| v.as_str());
-        let context_id = thread_ts.map(|tts| format!("{}-thread-{tts}", self.connection_id));
+        // Only the people this message needs: its sender and, in a DM, the
+        // other participant (the conversation name).
+        let mut people = HashMap::new();
+        for uid in [slack_msg.user.as_deref(), slack_conv.user.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(u) = self.lookup_user(uid).await {
+                people.insert(uid.to_string(), u);
+            }
+        }
 
-        let body = match (&file_summary, text.is_empty()) {
-            (Some(files), true) => files.clone(),
-            (Some(files), false) => format!("{text}\n{files}"),
-            _ => text.to_string(),
+        let Some(message) = map_message_cached(
+            &slack_msg,
+            &slack_conv,
+            &conv.id,
+            &self.connection_id,
+            &people,
+        ) else {
+            return;
         };
-
-        let timestamp = parse_ts(ts).unwrap_or(0);
-
-        // Build full metadata so downstream consumers (CLI, hooks) always see
-        // `channel_name` / `channel_kind` regardless of whether the message
-        // arrived via real-time WebSocket or backfill. Files (when present)
-        // are merged into the same object.
-        let metadata = Some(build_socket_metadata(
-            &conv,
-            channel_id,
-            thread_ts,
-            file_metadata,
-        ));
-
-        let mut message = Message {
-            id: format!("{}-{}", self.connection_id, ts),
-            conversation_id: conv_id.clone(),
-            connection_id: self.connection_id.clone(),
-            connector: "slack".into(),
-            external_id: ts.to_string(),
-            sender: user_id.to_string(),
-            sender_name: Some(sender_name.clone()),
-            sender_avatar_url,
-            body: Some(body),
-            timestamp,
-            synced_at: None,
-            is_archived: false,
-            is_saved: false,
-            reply_to_id: thread_ts.map(|tts| format!("{}-{tts}", self.connection_id)),
-            media_type,
-            metadata,
-            context_id,
-            context: None,
-        };
+        let mut batch = [message];
+        self.assign_group_context(db, &conv.id, channel_id, &mut batch);
+        let [mut message] = batch;
 
         self.download_message_files(std::slice::from_mut(&mut message))
             .await;
@@ -445,7 +364,7 @@ impl SlackConnector {
         match db.upsert_message(&message) {
             Ok(_) => {
                 let conv_name = conv.name.clone().unwrap_or_else(|| channel_id.to_string());
-                let time = chrono::DateTime::from_timestamp(timestamp, 0)
+                let time = chrono::DateTime::from_timestamp(message.timestamp, 0)
                     .map(|utc| utc.with_timezone(&chrono::Local))
                     .map(|local| local.format("%Y-%m-%d %H:%M:%S %Z").to_string())
                     .unwrap_or_default();
@@ -461,7 +380,7 @@ impl SlackConnector {
                     self.connection_id,
                     time,
                     conv_name,
-                    sender_name,
+                    message.sender_name.as_deref().unwrap_or(&message.sender),
                     preview
                 );
             }
@@ -469,31 +388,33 @@ impl SlackConnector {
                 void_core::status!(
                     "[slack:{}] error storing message {}: {}",
                     self.connection_id,
-                    ts,
+                    message.external_id,
                     e
                 );
             }
         }
     }
 
-    /// Ensure the conversation row exists locally and return it.
-    ///
-    /// Callers need the local Conversation (name + kind) to build message
-    /// metadata, so we always read it back from the DB whether or not we had
-    /// to fetch from Slack first.
-    async fn ensure_conversation_exists(
+    /// The local conversation and the Slack flags needed to map its
+    /// messages. Flags come from the stored conversation metadata; a
+    /// conversation stored without them (or not stored yet) is fetched with
+    /// `conversations.info` once and stored with them.
+    pub(crate) async fn conversation_for_channel(
         &self,
         db: &Database,
         channel_id: &str,
-        conv_id: &str,
-    ) -> anyhow::Result<Conversation> {
-        if let Some(existing) = db.get_conversation(conv_id)? {
-            return Ok(existing);
+    ) -> anyhow::Result<(Conversation, SlackConversation)> {
+        let conv_id = format!("{}-{}", self.connection_id, channel_id);
+        let existing = db.get_conversation(&conv_id)?;
+        if let Some(conv) = &existing {
+            if let Some(flags) = slack_flags_from_metadata(conv) {
+                return Ok((conv.clone(), flags));
+            }
         }
 
         debug!(
             channel_id,
-            "conversation not in DB, fetching via conversations.info"
+            "fetching conversation flags via conversations.info"
         );
         match self.api.conversations_info(channel_id).await {
             Ok(slack_conv) => {
@@ -506,10 +427,14 @@ impl SlackConnector {
                 }
                 let conversation = map_conversation(&slack_conv, &self.connection_id, &dm_user);
                 db.upsert_conversation(&conversation)?;
-                debug!(conv_id, "created conversation from Socket Mode event");
-                Ok(conversation)
+                Ok((conversation, slack_conv))
             }
             Err(e) => {
+                if let Some(conv) = existing {
+                    // Keep going with flags derived from the stored kind.
+                    let flags = slack_flags_from_kind(&conv, channel_id);
+                    return Ok((conv, flags));
+                }
                 void_core::status!(
                     "[slack:{}] failed to fetch conversation {}: {}",
                     self.connection_id,
@@ -520,36 +445,68 @@ impl SlackConnector {
             }
         }
     }
+
+    /// Give non-threaded messages the 1-hour group id they would get in a
+    /// history batch: stored messages keep theirs, and the first one joins
+    /// the group of the message stored just before it.
+    pub(crate) fn assign_group_context(
+        &self,
+        db: &Database,
+        conv_id: &str,
+        channel_id: &str,
+        messages: &mut [Message],
+    ) {
+        let seed = messages
+            .iter()
+            .find(|m| m.context_id.is_none())
+            .and_then(|first| preceding_group(db, conv_id, first));
+        assign_time_window_context(messages, &self.connection_id, channel_id, seed, |m| {
+            db.get_message(&m.id)
+                .ok()
+                .flatten()
+                .and_then(|stored| stored.context_id)
+                .filter(|c| c.contains("-group-"))
+        });
+    }
 }
 
-/// Build the metadata JSON attached to a message ingested via the WebSocket
-/// path. Always populates `channel_id`, `channel_name`, and `channel_kind`,
-/// merges `thread_ts` when the message is part of a thread, and embeds any
-/// file metadata when present.
-pub(crate) fn build_socket_metadata(
-    conv: &Conversation,
-    channel_id: &str,
-    thread_ts: Option<&str>,
-    files: Option<Vec<serde_json::Value>>,
-) -> serde_json::Value {
-    let channel_kind = match conv.kind {
-        ConversationKind::Dm => "dm",
-        ConversationKind::Group => "group_dm",
-        ConversationKind::Channel => "channel",
-        ConversationKind::Thread => "thread",
-        ConversationKind::SelfChat => "dm",
-    };
-    let channel_name = conv.name.as_deref().unwrap_or(channel_id);
-    let mut meta = serde_json::json!({
-        "channel_id": channel_id,
-        "channel_name": channel_name,
-        "channel_kind": channel_kind,
-    });
-    if let Some(tts) = thread_ts {
-        meta["thread_ts"] = serde_json::Value::String(tts.to_string());
+/// Message subtypes stored as messages (the rest are channel events).
+pub(crate) fn is_ingestable_subtype(subtype: Option<&str>) -> bool {
+    matches!(
+        subtype,
+        None | Some("file_share") | Some("me_message") | Some("thread_broadcast")
+    )
+}
+
+/// Group id and timestamp of the message stored just before `first` in
+/// the conversation, when that message is a grouped (non-thread) one less
+/// than an hour older.
+fn preceding_group(db: &Database, conv_id: &str, first: &Message) -> Option<(String, i64)> {
+    let since = first.timestamp - TIME_WINDOW_SECS;
+    let previous = db
+        .list_messages(conv_id, 10_000, Some(since), Some(first.timestamp))
+        .ok()?
+        .into_iter()
+        .rfind(|m| m.id != first.id && m.conversation_id == conv_id)?;
+    let group = previous.context_id.filter(|c| c.contains("-group-"))?;
+    Some((group, previous.timestamp))
+}
+
+fn slack_flags_from_metadata(conv: &Conversation) -> Option<SlackConversation> {
+    let flags = conv.metadata.as_ref()?.get("slack")?;
+    serde_json::from_value(flags.clone()).ok()
+}
+
+fn slack_flags_from_kind(conv: &Conversation, channel_id: &str) -> SlackConversation {
+    SlackConversation {
+        id: channel_id.to_string(),
+        name: conv.name.clone(),
+        is_channel: Some(conv.kind == ConversationKind::Channel),
+        is_group: Some(false),
+        is_im: Some(conv.kind == ConversationKind::Dm),
+        is_mpim: Some(conv.kind == ConversationKind::Group),
+        is_private: None,
+        user: None,
+        updated: None,
     }
-    if let Some(f) = files {
-        meta["files"] = serde_json::Value::Array(f);
-    }
-    meta
 }

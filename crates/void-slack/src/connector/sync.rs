@@ -8,9 +8,7 @@ use void_core::db::Database;
 use void_core::models::Message;
 
 use crate::api::SlackConversation;
-use crate::connector::mapping::{
-    assign_time_window_context, map_conversation, map_message_cached, parse_ts, CachedUser,
-};
+use crate::connector::mapping::{map_conversation, map_message_cached, parse_ts, CachedUser};
 use crate::connector::SlackConnector;
 
 /// `sync_state` key holding the newest fully ingested `ts` of a conversation.
@@ -269,7 +267,7 @@ impl SlackConnector {
                     })
                     .collect();
                 mapped.sort_by_key(|m| m.timestamp);
-                assign_time_window_context(&mut mapped, &self.connection_id, &conv.id);
+                self.assign_group_context(db, &conversation.id, &conv.id, &mut mapped);
                 self.download_message_files(&mut mapped).await;
                 for message in &mapped {
                     db.upsert_message(message)?;
@@ -464,6 +462,7 @@ impl SlackConnector {
         };
 
         let mut batch = [message];
+        self.assign_group_context(db, &conv_id, channel_id, &mut batch);
         self.download_message_files(&mut batch).await;
         db.upsert_message(&batch[0])?;
         Ok(true)

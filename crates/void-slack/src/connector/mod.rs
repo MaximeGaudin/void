@@ -20,6 +20,8 @@ mod sync;
 mod users;
 
 #[cfg(test)]
+mod mapping_tests;
+#[cfg(test)]
 mod socket_tests;
 #[cfg(test)]
 mod sync_tests;

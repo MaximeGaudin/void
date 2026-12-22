@@ -51,7 +51,7 @@ pub struct ResponseMetadata {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SlackConversation {
     pub id: String,
     pub name: Option<String>,

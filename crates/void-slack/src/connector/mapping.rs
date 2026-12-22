@@ -45,7 +45,11 @@ pub(crate) fn map_conversation(
         last_message_at: None,
         unread_count: 0,
         is_muted: false,
-        metadata: None,
+        // The raw Slack flags, so live messages are mapped exactly like
+        // history ones (`channel_kind`, `is_private`, DM names).
+        metadata: serde_json::to_value(conv)
+            .ok()
+            .map(|flags| serde_json::json!({ "slack": flags })),
     }
 }
 
@@ -56,7 +60,7 @@ pub(crate) fn map_message_cached(
     connection_id: &str,
     user_cache: &HashMap<String, CachedUser>,
 ) -> Option<Message> {
-    if msg.subtype.is_some() {
+    if !super::socket_mode::is_ingestable_subtype(msg.subtype.as_deref()) {
         return None;
     }
 
@@ -68,6 +72,9 @@ pub(crate) fn map_message_cached(
     let sender_avatar_url = cached.and_then(|u| u.avatar_url.clone());
 
     let mut metadata = build_metadata(conv, &msg.reactions, user_cache);
+    if let (Some(meta), Some(tts)) = (metadata.as_mut(), msg.thread_ts.as_deref()) {
+        meta["thread_ts"] = serde_json::Value::String(tts.to_string());
+    }
     let text = msg.text.clone().unwrap_or_default();
 
     let (body, media_type) = if !msg.files.is_empty() {
@@ -95,18 +102,10 @@ pub(crate) fn map_message_cached(
             meta["files"] = serde_json::Value::Array(files_json);
         }
 
-        let first_mime = msg.files[0].mimetype.as_deref();
-        let mtype = first_mime.map(|m| {
-            if m.starts_with("image/") {
-                "image".to_string()
-            } else if m.starts_with("video/") {
-                "video".to_string()
-            } else if m.starts_with("audio/") {
-                "audio".to_string()
-            } else {
-                "file".to_string()
-            }
-        });
+        let mtype = msg.files[0]
+            .mimetype
+            .as_deref()
+            .map(|m| media_type_from_mime(m).to_string());
 
         let body = if text.is_empty() {
             file_descriptions.join(", ")
@@ -207,35 +206,60 @@ pub(crate) fn build_metadata(
     Some(meta)
 }
 
+/// `media_type` for a file's MIME type.
+pub(crate) fn media_type_from_mime(mime: &str) -> &'static str {
+    if mime.starts_with("image/") {
+        "image"
+    } else if mime.starts_with("video/") {
+        "video"
+    } else if mime.starts_with("audio/") {
+        "audio"
+    } else {
+        "file"
+    }
+}
+
 pub(crate) fn parse_ts(ts: &str) -> Option<i64> {
     ts.split('.').next()?.parse().ok()
 }
 
-const TIME_WINDOW_SECS: i64 = 3600;
+pub(crate) const TIME_WINDOW_SECS: i64 = 3600;
 
-/// Assign `context_id` to non-threaded messages using a 1-hour time-window grouping.
-/// Messages must be sorted by timestamp ASC before calling.
+/// Assign `context_id` to non-threaded messages using a 1-hour time-window
+/// grouping. Messages must be sorted by timestamp ASC before calling.
+///
+/// `seed` is the group (id, timestamp) of the message stored just before
+/// the first one, so consecutive batches (and single live messages) extend
+/// the same group; `existing` returns the group a message already has in
+/// the database, which it keeps.
 pub(crate) fn assign_time_window_context(
     messages: &mut [Message],
     connection_id: &str,
     channel_id: &str,
+    seed: Option<(String, i64)>,
+    existing: impl Fn(&Message) -> Option<String>,
 ) {
-    let mut current_group_ts: Option<String> = None;
-    let mut last_ts: i64 = 0;
+    let (mut current_group, mut last_ts) = match seed {
+        Some((group, ts)) => (Some(group), ts),
+        None => (None, 0),
+    };
 
     for msg in messages.iter_mut() {
         if msg.context_id.is_some() {
             last_ts = 0;
-            current_group_ts = None;
+            current_group = None;
             continue;
         }
 
-        if current_group_ts.is_some() && (msg.timestamp - last_ts) <= TIME_WINDOW_SECS {
-            msg.context_id = current_group_ts.clone();
+        if let Some(group) = existing(msg) {
+            msg.context_id = Some(group.clone());
+            current_group = Some(group);
+        } else if current_group.is_some() && (msg.timestamp - last_ts) <= TIME_WINDOW_SECS {
+            msg.context_id = current_group.clone();
         } else {
             let group_id = format!("{connection_id}-group-{channel_id}-{}", msg.timestamp);
             msg.context_id = Some(group_id.clone());
-            current_group_ts = Some(group_id);
+            current_group = Some(group_id);
         }
         last_ts = msg.timestamp;
     }
