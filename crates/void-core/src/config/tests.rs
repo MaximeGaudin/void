@@ -705,7 +705,11 @@ fn conversation_matches_ignore_patterns() {
 #[test]
 fn blank_ignore_pattern_does_not_mute_everything() {
     let patterns = vec!["".to_string(), "  ".to_string()];
-    assert!(!conversation_matches_ignore(Some("general"), "C123", &patterns));
+    assert!(!conversation_matches_ignore(
+        Some("general"),
+        "C123",
+        &patterns
+    ));
 }
 
 #[test]
