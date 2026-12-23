@@ -141,6 +141,27 @@ pub(super) const MESSAGE: &[Field] = &[
     field("renderContent[]", Object, Optional),
     field("renderContent[].file", Object, Optional),
     field("renderContent[].file.name", Str, Optional),
+    field("renderContent[].file.mediaType", Str, Optional),
+    field("renderContent[].file.url", Str, Optional),
+    field("renderContent[].audio", Object, Optional),
+    field("renderContent[].audio.url", Str, Optional),
+    field("renderContent[].externalMedia", Object, Optional),
+    field("renderContent[].externalMedia.media", Object, Optional),
+    field("renderContent[].externalMedia.media.url", Str, Optional),
+    field("renderContent[].vectorImage", Object, Optional),
+    field("renderContent[].vectorImage.rootUrl", Str, Optional),
+    field("renderContent[].vectorImage.artifacts", Array, Optional),
+    field("renderContent[].vectorImage.artifacts[]", Object, Optional),
+    field("renderContent[].vectorImage.artifacts[].width", Number, Optional),
+    field("renderContent[].vectorImage.artifacts[].fileIdentifyingUrlPathSegment", Str, Optional),
+    field("renderContent[].video", Object, Optional),
+    field("renderContent[].video.progressiveStreams", Array, Optional),
+    field("renderContent[].video.progressiveStreams[]", Object, Optional),
+    field("renderContent[].video.progressiveStreams[].width", Number, Optional),
+    field("renderContent[].video.progressiveStreams[].mediaType", Str, Optional),
+    field("renderContent[].video.progressiveStreams[].streamingLocations", Array, Optional),
+    field("renderContent[].video.progressiveStreams[].streamingLocations[]", Object, Optional),
+    field("renderContent[].video.progressiveStreams[].streamingLocations[].url", Str, Optional),
     field("sender", Object, Common),
     field("sender.entityUrn", PARTICIPANT_URN, Common),
     field("sender.participantType", Object, Optional),
@@ -173,6 +194,60 @@ pub(super) const MESSAGE: &[Field] = &[
     field("sender.participantType.agent.name.text", Str, Optional),
 ];
 
+#[rustfmt::skip]
+pub(super) const POST: &[Field] = &[
+    field("updateMetadata", Object, Required),
+    field("updateMetadata.urn", Urn("urn:li:activity:"), Required),
+    field("actor", Object, Common),
+    field("actor.urn", Str, Common),
+    field("commentary", Object, Optional),
+    field("commentary.text", Object, Optional),
+    field("commentary.text.text", Str, Optional),
+    field("socialDetail", Object, Required),
+    field("socialDetail.urn", Urn("urn:li:"), Required),
+    field("socialDetail.dashEntityUrn", Urn("urn:li:fsd_socialDetail:("), Required),
+    field("socialDetail.totalSocialActivityCounts", Object, Required),
+    field("socialDetail.totalSocialActivityCounts.numComments", Number, Required),
+];
+
+#[rustfmt::skip]
+pub(super) const COMMENT: &[Field] = &[
+    field("entityUrn", Urn("urn:li:fsd_comment:("), Required),
+    field("createdAt", Millis, Required),
+    field("commentary", Object, Common),
+    field("commentary.text", Str, Common),
+    field("commenter", Object, Common),
+    field("commenter.title", Object, Common),
+    field("commenter.title.text", Str, Common),
+    field("commenter.urn", Str, Common),
+    field("commenter.navigationUrl", Str, Optional),
+    field("commenter.actor", Object, Common),
+    field("commenter.actor.profileUrn", Object, Optional),
+    field("commenter.actor.profileUrn.entityUrn", Str, Optional),
+    field("commenter.image", Object, Optional),
+    field("commenter.image.attributes", Array, Optional),
+    field("commenter.image.attributes[]", Object, Optional),
+    field("commenter.image.attributes[].detailData", Object, Optional),
+    field("commenter.image.attributes[].detailData.nonEntityProfilePicture", Object, Optional),
+    field("commenter.image.attributes[].detailData.nonEntityProfilePicture.vectorImage", Object, Optional),
+    field("commenter.image.attributes[].detailData.nonEntityProfilePicture.vectorImage.rootUrl", Str, Optional),
+    field("commenter.image.attributes[].detailData.nonEntityProfilePicture.vectorImage.artifacts", Array, Optional),
+    field("commenter.image.attributes[].detailData.nonEntityProfilePicture.vectorImage.artifacts[]", Object, Optional),
+    field("commenter.image.attributes[].detailData.nonEntityProfilePicture.vectorImage.artifacts[].width", Number, Optional),
+    field("commenter.image.attributes[].detailData.nonEntityProfilePicture.vectorImage.artifacts[].fileIdentifyingUrlPathSegment", Str, Optional),
+    field("socialDetail", Object, Common),
+    field("socialDetail.entityUrn", Urn("urn:li:fsd_socialDetail:("), Common),
+    field("socialDetail.totalSocialActivityCounts", Object, Common),
+    field("socialDetail.totalSocialActivityCounts.numComments", Number, Common),
+];
+
+pub(super) const UPLOAD: &[Field] = &[
+    field("data", Object, Required),
+    field("data.value", Object, Required),
+    field("data.value.urn", Urn("urn:li:"), Required),
+    field("data.value.singleUploadUrl", Str, Required),
+];
+
 pub(super) const ME: &[Field] = &[
     field("miniProfile", Object, Required),
     field(
@@ -180,6 +255,7 @@ pub(super) const ME: &[Field] = &[
         Urn("urn:li:fs_miniProfile:"),
         Required,
     ),
+    field("miniProfile.objectUrn", Str, Optional),
     field("miniProfile.firstName", Str, Common),
     field("miniProfile.lastName", Str, Common),
 ];
@@ -236,6 +312,9 @@ pub(super) struct PageSpec {
     pub fields: &'static [Field],
     /// Elements come most recent first by this field.
     pub ordered_by: Option<&'static str>,
+    /// Whether a change of it must pause every request: without the inbox or
+    /// its messages nothing works, while comments can be missing alone.
+    pub essential: bool,
 }
 
 pub(super) const CONVERSATIONS: PageSpec = PageSpec {
@@ -244,6 +323,34 @@ pub(super) const CONVERSATIONS: PageSpec = PageSpec {
     cursor: "nextCursor",
     fields: CONVERSATION,
     ordered_by: Some("lastActivityAt"),
+    essential: true,
+};
+pub(super) const OTHER_CONVERSATIONS: PageSpec = PageSpec {
+    name: "other_conversations",
+    essential: false,
+    ..CONVERSATIONS
+};
+pub(super) const ARCHIVED_CONVERSATIONS: PageSpec = PageSpec {
+    name: "archived_conversations",
+    essential: false,
+    ..CONVERSATIONS
+};
+/// Not GraphQL: its response is put under `data.posts` before it is read.
+pub(super) const POSTS: PageSpec = PageSpec {
+    name: "posts",
+    collection: "posts",
+    cursor: "paginationToken",
+    fields: POST,
+    ordered_by: None,
+    essential: false,
+};
+pub(super) const COMMENTS: PageSpec = PageSpec {
+    name: "comments",
+    collection: "socialDashCommentsBySocialDetail",
+    cursor: "paginationToken",
+    fields: COMMENT,
+    ordered_by: None,
+    essential: false,
 };
 pub(super) const MESSAGES_BEFORE: PageSpec = PageSpec {
     name: "messages",
@@ -251,6 +358,7 @@ pub(super) const MESSAGES_BEFORE: PageSpec = PageSpec {
     cursor: "prevCursor",
     fields: MESSAGE,
     ordered_by: None,
+    essential: true,
 };
 pub(super) const MESSAGES_PREVIOUS: PageSpec = PageSpec {
     name: "previous_messages",
@@ -258,6 +366,7 @@ pub(super) const MESSAGES_PREVIOUS: PageSpec = PageSpec {
     cursor: "prevCursor",
     fields: MESSAGE,
     ordered_by: None,
+    essential: true,
 };
 
 pub(super) enum Page<T> {
@@ -370,8 +479,8 @@ pub(super) fn read_page<T: DeserializeOwned>(mut root: Value, spec: &PageSpec) -
     issues.dedup();
     let mut metadata = Cursors::default();
     match spec.cursor {
-        "nextCursor" => metadata.next_cursor = cursor,
-        _ => metadata.prev_cursor = cursor,
+        "prevCursor" => metadata.prev_cursor = cursor,
+        _ => metadata.next_cursor = cursor,
     }
     Page::Read(
         Collection {

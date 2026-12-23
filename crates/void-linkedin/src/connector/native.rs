@@ -15,19 +15,63 @@ use void_core::models::{
 };
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
 
+use super::native_posts;
 use crate::error::LinkedInError;
-use crate::voyager::{self, random_up_to, ApiReport, Recipient, VoyagerClient};
+use crate::voyager::{
+    self, mime_type_of, random_up_to, ApiReport, Category, Me, OutgoingFile, Recipient,
+    VoyagerClient, MAX_UPLOAD_BYTES,
+};
 use crate::CONNECTOR_ID;
 
 /// The inbox is never polled more often than this, whatever the config says.
 pub const MIN_POLL_INTERVAL_SECS: u64 = 15 * 60;
 
-/// End of the last complete walk, minus [`OVERLAP_MS`]; epoch milliseconds.
-const WATERMARK_KEY: &str = "linkedin_native_after_ms";
-/// Not the key of the Unipile connector, whose place a connection may take.
-const BACKFILL_KEY: &str = "linkedin_native_backfill_done";
+/// `sync_state` key of the warning for the user when LinkedIn changed its API.
+/// Kept in the database to reach the clients of a remote store.
+pub const API_WARNING_KEY: &str = "linkedin_api_warning";
+
 const OVERLAP_MS: i64 = 5 * 60 * 1000;
-const DAY_MS: i64 = 24 * 3600 * 1000;
+const HOUR_MS: i64 = 3600 * 1000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// What a poll reads. The focused inbox every time; the rest changes less and
+/// is read less often, to make fewer requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Conversations(Category),
+    Posts,
+}
+
+struct Schedule {
+    part: Part,
+    /// Prefix of its `sync_state` keys. The focused inbox has the ones used
+    /// before there were others.
+    key: &'static str,
+    every_ms: i64,
+}
+
+const SCHEDULE: [Schedule; 4] = [
+    Schedule {
+        part: Part::Conversations(Category::Primary),
+        key: "linkedin_native",
+        every_ms: 0,
+    },
+    Schedule {
+        part: Part::Conversations(Category::Secondary),
+        key: "linkedin_native_other",
+        every_ms: 2 * HOUR_MS,
+    },
+    Schedule {
+        part: Part::Posts,
+        key: "linkedin_native_posts",
+        every_ms: 2 * HOUR_MS,
+    },
+    Schedule {
+        part: Part::Conversations(Category::Archived),
+        key: "linkedin_native_archived",
+        every_ms: DAY_MS,
+    },
+];
 
 pub struct NativeLinkedInConnector {
     connection_id: String,
@@ -72,8 +116,8 @@ impl Connector for NativeLinkedInConnector {
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         let client = VoyagerClient::from_file(&self.cookies_file)?;
-        let own_id = tokio::sync::OnceCell::new();
-        let (client, own_id, db) = (&client, &own_id, &db);
+        let me = tokio::sync::OnceCell::new();
+        let (client, me, db) = (&client, &me, &db);
         let spec = PollSpec::new(
             format!("linkedin:{}", self.connection_id),
             self.poll_interval,
@@ -81,14 +125,12 @@ impl Connector for NativeLinkedInConnector {
         .persist_in(Arc::clone(db), self.connection_id.clone());
         run_polling(spec, cancel, self.health.clone(), |ctx| async move {
             let poll = async {
-                let own_id = own_id
-                    .get_or_try_init(|| async { client.me().await.map(|me| me.id().to_string()) })
-                    .await?;
+                let me = me.get_or_try_init(|| client.me()).await?;
                 Walk {
                     client,
                     db,
                     connection_id: &self.connection_id,
-                    own_id,
+                    me,
                 }
                 .poll(self.backfill_days)
                 .await
@@ -98,6 +140,7 @@ impl Connector for NativeLinkedInConnector {
                 () = ctx.cancel.cancelled() => return Ok(PollOutcome::Continue),
                 result = poll => result,
             };
+            publish_api_warning(db, &self.connection_id, &client.api_report().await)?;
             // Not at a fixed period, to spread the load.
             let next = self.poll_interval + random_up_to(self.poll_interval / 4);
             match result {
@@ -142,6 +185,9 @@ impl Connector for NativeLinkedInConnector {
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
         let prefix = format!("linkedin_{}_", self.connection_id);
+        if super::send::is_post_conversation(to) {
+            anyhow::bail!("reply to a comment of the post with `void reply`");
+        }
         let recipient = match to.strip_prefix(&prefix) {
             Some(id) => Recipient::Conversation(id),
             None if to.starts_with("2-") => Recipient::Conversation(to),
@@ -153,15 +199,20 @@ impl Connector for NativeLinkedInConnector {
         self.send(recipient, &content).await
     }
 
-    /// LinkedIn's own replies to one message are not supported: the text is
-    /// sent in its conversation.
+    /// To a comment: a public reply under it. To a message: LinkedIn's own
+    /// quoted replies are not supported, the text is sent in the conversation.
     async fn reply(
         &self,
         message_id: &str,
         content: MessageContent,
         _in_thread: bool,
     ) -> anyhow::Result<String> {
-        let (conversation, _) = void_core::models::parse_reply_id(message_id)?;
+        let (conversation, message) = void_core::models::parse_reply_id(message_id)?;
+        if super::send::is_post_conversation(&conversation) {
+            return self
+                .reply_to_comment(&conversation, &message, &content)
+                .await;
+        }
         let id = super::send::chat_id_from_conv_external(&self.connection_id, &conversation)?;
         self.send(Recipient::Conversation(&id), &content).await
     }
@@ -173,16 +224,117 @@ impl NativeLinkedInConnector {
         recipient: Recipient<'_>,
         content: &MessageContent,
     ) -> anyhow::Result<String> {
+        let file = match content {
+            MessageContent::File {
+                path, mime_type, ..
+            } => Some(read_file(path, mime_type.as_deref())?),
+            _ => None,
+        };
+        let text = content.text();
+        if text.trim().is_empty() && file.is_none() {
+            anyhow::bail!("the message is empty");
+        }
+        let client = VoyagerClient::from_file(&self.cookies_file)?;
+        Ok(client.send(recipient, text, file).await?)
+    }
+
+    async fn reply_to_comment(
+        &self,
+        conversation: &str,
+        message: &str,
+        content: &MessageContent,
+    ) -> anyhow::Result<String> {
         if super::send::file_path_for_message_content(content).is_some() {
-            anyhow::bail!("LinkedIn through a browser session (beta) cannot send files yet");
+            anyhow::bail!("a reply to a LinkedIn comment cannot carry a file");
         }
         let text = content.text();
         if text.trim().is_empty() {
             anyhow::bail!("the message is empty");
         }
+        let thread = super::send::post_id_from_conv_external(&self.connection_id, conversation)?;
+        let comment = super::send::comment_id_from_msg_external(&self.connection_id, message)?;
+        // LinkedIn has one level of replies: a reply to a reply goes under
+        // the same comment.
+        let comment = comment.split('.').next().unwrap_or_default();
+        let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let known_post = thread.split_once('-').is_some_and(|(_, id)| is_number(id));
+        if !known_post || !is_number(comment) {
+            anyhow::bail!("this comment was synced through Unipile: reply on linkedin.com");
+        }
         let client = VoyagerClient::from_file(&self.cookies_file)?;
-        Ok(client.send_text(recipient, text).await?)
+        let id = client.reply_to_comment(&thread, comment, text).await?;
+        Ok(id.map_or_else(|| comment.to_string(), |id| format!("{comment}.{id}")))
     }
+
+    /// The content of attachment `index` of a stored message, by its
+    /// metadata. A link that expired since is asked for again.
+    pub async fn download(
+        &self,
+        metadata: &serde_json::Value,
+        index: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let client = VoyagerClient::from_file(&self.cookies_file)?;
+        download_with(&client, metadata, index).await
+    }
+}
+
+async fn download_with(
+    client: &VoyagerClient,
+    metadata: &serde_json::Value,
+    index: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let field = |name: &str| metadata[name].as_str().unwrap_or_default();
+    let url = metadata["attachments"][index]["url"].as_str();
+    let url = url.ok_or_else(|| anyhow::anyhow!("no attachment at index {index}"))?;
+    if let Some(bytes) = client.download(url).await? {
+        return Ok(bytes);
+    }
+    let delivered_at = metadata["delivered_at"].as_i64().unwrap_or_default();
+    let message = client
+        .message(field("conversation_urn"), field("message_id"), delivered_at)
+        .await?;
+    let fresh = message.and_then(|m| m.attachments().into_iter().nth(index));
+    let bytes = match fresh {
+        Some(attachment) => client.download(&attachment.url).await?,
+        None => None,
+    };
+    bytes.ok_or_else(|| anyhow::anyhow!("LinkedIn no longer has this file"))
+}
+
+fn read_file(path: &Path, mime_type: Option<&str>) -> anyhow::Result<OutgoingFile> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?
+        .len();
+    if size == 0 || size > MAX_UPLOAD_BYTES as u64 {
+        anyhow::bail!(
+            "LinkedIn takes files of up to {} MB, not empty",
+            MAX_UPLOAD_BYTES / 1024 / 1024
+        );
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    Ok(OutgoingFile {
+        mime_type: mime_type.unwrap_or_else(|| mime_type_of(&name)).to_string(),
+        name,
+        bytes: std::fs::read(path)?,
+    })
+}
+
+/// Store the warning when LinkedIn changed its API, or its end.
+fn publish_api_warning(
+    db: &Database,
+    connection_id: &str,
+    report: &ApiReport,
+) -> anyhow::Result<()> {
+    let warning = report.warning().filter(|_| report.is_breaking());
+    let warning = warning.unwrap_or_default();
+    let stored = db.get_sync_state(connection_id, API_WARNING_KEY)?;
+    if stored.unwrap_or_default() != warning {
+        db.set_sync_state(connection_id, API_WARNING_KEY, &warning)?;
+    }
+    Ok(())
 }
 
 enum Synced {
@@ -193,46 +345,89 @@ enum Synced {
     Partly,
 }
 
-struct Walk<'a> {
-    client: &'a VoyagerClient,
-    db: &'a Database,
-    connection_id: &'a str,
-    own_id: &'a str,
+pub(super) struct Walk<'a> {
+    pub(super) client: &'a VoyagerClient,
+    pub(super) db: &'a Database,
+    pub(super) connection_id: &'a str,
+    pub(super) me: &'a Me,
 }
 
 impl Walk<'_> {
     async fn poll(&self, backfill_days: u64) -> anyhow::Result<()> {
-        if self
-            .db
-            .get_sync_state(self.connection_id, BACKFILL_KEY)?
-            .is_some()
-        {
-            return self.walk(backfill_days).await;
+        for schedule in &SCHEDULE {
+            let now = chrono::Utc::now().timestamp_millis();
+            let next_key = format!("{}_next_ms", schedule.key);
+            if schedule.every_ms > 0 && self.number(&next_key)?.is_some_and(|next| next > now) {
+                continue;
+            }
+            let result = self.poll_part(schedule, backfill_days).await;
+            let wait = match &result {
+                Ok(()) => schedule.every_ms,
+                // The focused inbox is what matters: without the rest, say so
+                // (the client did) and go on.
+                Err(e)
+                    if schedule.every_ms > 0
+                        && matches!(e.downcast_ref(), Some(LinkedInError::ApiChanged(_))) =>
+                {
+                    DAY_MS
+                }
+                Err(_) => return result,
+            };
+            if schedule.every_ms > 0 {
+                self.set_number(&next_key, now + wait)?;
+            }
         }
-        // History, not news: no `new_message` hook fires for it.
-        void_core::hooks::without_hooks(self.walk(backfill_days)).await?;
-        self.db
-            .set_sync_state(self.connection_id, BACKFILL_KEY, "1")?;
-        void_core::status!(
-            "[linkedin:{}] backfill complete, listening for new messages",
-            self.connection_id
-        );
         Ok(())
     }
 
-    /// Read the conversations active since the last complete walk.
+    async fn poll_part(&self, schedule: &Schedule, backfill_days: u64) -> anyhow::Result<()> {
+        let days = i64::try_from(backfill_days).unwrap_or(i64::MAX);
+        let now = chrono::Utc::now().timestamp_millis();
+        let oldest = now.saturating_sub(days.saturating_mul(DAY_MS));
+        let read = async {
+            match schedule.part {
+                Part::Conversations(category) => self.walk(category, schedule.key, oldest).await,
+                Part::Posts => native_posts::walk(self, oldest).await,
+            }
+        };
+        let done_key = format!("{}_backfill_done", schedule.key);
+        if self.number(&done_key)?.is_some() {
+            return read.await;
+        }
+        // History, not news: no `new_message` hook fires for it.
+        void_core::hooks::without_hooks(read).await?;
+        self.set_number(&done_key, 1)?;
+        if schedule.part == Part::Conversations(Category::Primary) {
+            void_core::status!(
+                "[linkedin:{}] backfill complete, listening for new messages",
+                self.connection_id
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn number(&self, key: &str) -> anyhow::Result<Option<i64>> {
+        let value = self.db.get_sync_state(self.connection_id, key)?;
+        Ok(value.and_then(|v| v.parse().ok()))
+    }
+
+    fn set_number(&self, key: &str, value: i64) -> anyhow::Result<()> {
+        self.db
+            .set_sync_state(self.connection_id, key, &value.to_string())?;
+        Ok(())
+    }
+
+    /// Read the conversations active since the last complete walk, whose
+    /// start (minus [`OVERLAP_MS`]) is kept in `<key>_after_ms`.
     ///
     /// Each one is marked as read up to its last activity, so a walk cut by
     /// the request budget resumes instead of starting over, and a poll with
     /// nothing new makes a single request.
-    async fn walk(&self, backfill_days: u64) -> anyhow::Result<()> {
+    async fn walk(&self, category: Category, key: &str, oldest: i64) -> anyhow::Result<()> {
         let started = chrono::Utc::now().timestamp_millis();
-        let days = i64::try_from(backfill_days).unwrap_or(i64::MAX);
-        let oldest = started.saturating_sub(days.saturating_mul(DAY_MS));
+        let watermark_key = format!("{key}_after_ms");
         let since = self
-            .db
-            .get_sync_state(self.connection_id, WATERMARK_KEY)?
-            .and_then(|v| v.parse::<i64>().ok())
+            .number(&watermark_key)?
             .map_or(oldest, |mark| mark.max(oldest));
 
         let mut cursor: Option<String> = None;
@@ -243,7 +438,7 @@ impl Walk<'_> {
         loop {
             let page = self
                 .client
-                .conversations(self.own_id, cursor.as_deref())
+                .conversations(self.me.id(), category, cursor.as_deref())
                 .await?;
             let recent: Vec<_> = page
                 .elements
@@ -251,26 +446,30 @@ impl Walk<'_> {
                 .filter(|c| c.last_activity_at >= since && !c.id().is_empty())
                 .collect();
             for conversation in &recent {
-                match self.sync_conversation(conversation, oldest).await? {
+                match self
+                    .sync_conversation(conversation, category, oldest)
+                    .await?
+                {
                     Synced::Unchanged => {}
                     Synced::Read => read += 1,
                     Synced::Partly => complete = false,
                 }
             }
             complete &= page.skipped == 0;
-            // Most recently active first: a page without any is past them all.
+            // Most recently active first: a page that ends with an older one
+            // is the last.
+            let past = page
+                .elements
+                .last()
+                .is_none_or(|c| c.last_activity_at < since);
             let next = page.metadata.next_cursor.filter(|c| !c.is_empty());
-            if recent.is_empty() || next.is_none() || next == cursor {
+            if past || next.is_none() || next == cursor {
                 break;
             }
             cursor = next;
         }
         if complete {
-            self.db.set_sync_state(
-                self.connection_id,
-                WATERMARK_KEY,
-                &(started - OVERLAP_MS).to_string(),
-            )?;
+            self.set_number(&watermark_key, started - OVERLAP_MS)?;
         }
         info!(
             connection_id = self.connection_id,
@@ -283,6 +482,7 @@ impl Walk<'_> {
     async fn sync_conversation(
         &self,
         conversation: &voyager::Conversation,
+        category: Category,
         oldest: i64,
     ) -> anyhow::Result<Synced> {
         let id = conversation.id();
@@ -292,7 +492,7 @@ impl Walk<'_> {
             connection_id: self.connection_id.to_string(),
             connector: CONNECTOR_ID.to_string(),
             external_id: external_id.clone(),
-            name: conversation.display_name(self.own_id),
+            name: conversation.display_name(self.me.id()),
             kind: if conversation.group_chat {
                 ConversationKind::Group
             } else {
@@ -306,11 +506,7 @@ impl Walk<'_> {
         self.db.upsert_conversation(&conv)?;
 
         let seen_key = format!("linkedin_native_seen_{id}");
-        let seen = self
-            .db
-            .get_sync_state(self.connection_id, &seen_key)?
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
+        let seen = self.number(&seen_key)?.unwrap_or(0);
         if seen >= conversation.last_activity_at {
             return Ok(Synced::Unchanged);
         }
@@ -353,18 +549,14 @@ impl Walk<'_> {
         messages.sort_by_key(|m| m.delivered_at);
         for message in &messages {
             if message.delivered_at >= since && !message.is_recalled() && !message.id().is_empty() {
-                self.store(message, &conv, &participants)?;
+                self.store(message, &conv, conversation, category, &participants)?;
             }
         }
         if skipped > 0 {
             return Ok(Synced::Partly);
         }
         // Only once all is stored: a walk cut before reads it again.
-        self.db.set_sync_state(
-            self.connection_id,
-            &seen_key,
-            &conversation.last_activity_at.to_string(),
-        )?;
+        self.set_number(&seen_key, conversation.last_activity_at)?;
         Ok(Synced::Read)
     }
 
@@ -372,6 +564,8 @@ impl Walk<'_> {
         &self,
         message: &voyager::Message,
         conv: &Conversation,
+        conversation: &voyager::Conversation,
+        category: Category,
         participants: &HashMap<&str, &voyager::Participant>,
     ) -> anyhow::Result<()> {
         let id = message.id();
@@ -402,7 +596,24 @@ impl Walk<'_> {
         if let Some(url) = sender.profile_url() {
             metadata.insert("author_profile_url".into(), url.into());
         }
+        let attachments = message.attachments();
+        if !attachments.is_empty() {
+            // What `void download` needs, even once the links have expired.
+            metadata.insert("message_id".into(), id.into());
+            metadata.insert(
+                "conversation_urn".into(),
+                conversation.entity_urn.clone().into(),
+            );
+            metadata.insert("delivered_at".into(), message.delivered_at.into());
+            let attachments = attachments.iter().map(|a| {
+                serde_json::json!({
+                    "type": a.kind, "filename": a.name, "mimetype": a.mime_type, "url": a.url,
+                })
+            });
+            metadata.insert("attachments".into(), attachments.collect());
+        }
         let stored = Message {
+            is_archived: category == Category::Archived,
             sender: sender_id.to_string(),
             sender_name: name.clone(),
             sender_avatar_url: sender.avatar_url(),
@@ -420,7 +631,7 @@ impl Walk<'_> {
             )
         };
         if self.db.upsert_message(&stored)? {
-            let direction = if sender_id == self.own_id {
+            let direction = if sender_id == self.me.id() {
                 "sent"
             } else {
                 "new"
@@ -462,11 +673,25 @@ mod tests {
     }
 
     fn walk<'a>(client: &'a VoyagerClient, db: &'a Database) -> Walk<'a> {
+        static ME: std::sync::LazyLock<Me> = std::sync::LazyLock::new(|| {
+            serde_json::from_value(json!({"miniProfile": {
+                "entityUrn": "urn:li:fs_miniProfile:ME", "objectUrn": "urn:li:member:1"}}))
+            .unwrap()
+        });
         Walk {
             client,
             db,
             connection_id: "li",
-            own_id: "ME",
+            me: &ME,
+        }
+    }
+
+    /// Only the focused inbox is due: the rest was just read.
+    fn focused_only(db: &Database) {
+        let later = (chrono::Utc::now().timestamp_millis() + DAY_MS).to_string();
+        for schedule in SCHEDULE.iter().filter(|s| s.every_ms > 0) {
+            let key = format!("{}_next_ms", schedule.key);
+            db.set_sync_state("li", &key, &later).unwrap();
         }
     }
 
@@ -516,6 +741,7 @@ mod tests {
         mount_inbox(&server, &["2-c"], at).await;
         mount_message(&server, "2-c", at).await;
         let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
         let client = client(&server, 100);
         walk(&client, &db).poll(15).await.unwrap();
 
@@ -545,17 +771,27 @@ mod tests {
         mount_message(&server, "2-a", at).await;
         mount_message(&server, "2-b", at).await;
         let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
 
         let err = walk(&client(&server, 2), &db).poll(15).await.unwrap_err();
         assert!(matches!(
             err.downcast_ref(),
             Some(LinkedInError::Paused { .. })
         ));
-        assert!(db.get_sync_state("li", BACKFILL_KEY).unwrap().is_none());
-        assert!(db.get_sync_state("li", WATERMARK_KEY).unwrap().is_none());
+        assert!(db
+            .get_sync_state("li", "linkedin_native_backfill_done")
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_sync_state("li", "linkedin_native_after_ms")
+            .unwrap()
+            .is_none());
 
         walk(&client(&server, 100), &db).poll(15).await.unwrap();
-        assert!(db.get_sync_state("li", BACKFILL_KEY).unwrap().is_some());
+        assert!(db
+            .get_sync_state("li", "linkedin_native_backfill_done")
+            .unwrap()
+            .is_some());
         let b = db.find_message_by_external_id("li", "linkedin_li_m-2-b");
         assert!(b.unwrap().is_some());
     }
@@ -579,6 +815,7 @@ mod tests {
             .mount(&server)
             .await;
         let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
         let client = client(&server, 100);
         for _ in 0..2 {
             walk(&client, &db).poll(15).await.unwrap();
@@ -587,7 +824,10 @@ mod tests {
             .find_message_by_external_id("li", "linkedin_li_m-ok")
             .unwrap()
             .is_some());
-        assert!(db.get_sync_state("li", WATERMARK_KEY).unwrap().is_none());
+        assert!(db
+            .get_sync_state("li", "linkedin_native_after_ms")
+            .unwrap()
+            .is_none());
         assert!(client.api_report().await.is_breaking());
     }
 
@@ -598,7 +838,7 @@ mod tests {
         assert_eq!(c.poll_interval.as_secs(), MIN_POLL_INTERVAL_SECS);
         assert!(!c.health_check().await.unwrap().ok);
         let file = MessageContent::File {
-            path: "/tmp/cv.pdf".into(),
+            path: "/nonexistent/cv.pdf".into(),
             caption: None,
             mime_type: None,
             subject: None,
@@ -609,7 +849,8 @@ mod tests {
         };
         let text = MessageContent::from_text;
         for (to, content, expected) in [
-            ("2-c", file, "cannot send files"),
+            ("2-c", file, "cannot read /nonexistent/cv.pdf"),
+            ("linkedin_li_post_ugcPost-1", text("hi"), "void reply"),
             ("2-c", text("  "), "empty"),
             ("Bob", text("hi"), "unknown LinkedIn recipient"),
             // Valid ones get as far as the cookies.
@@ -624,5 +865,148 @@ mod tests {
         let err = reply("linkedin_li_2-c:linkedin_li_2-m").await.unwrap_err();
         assert!(err.to_string().contains("cookies file"));
         assert!(reply("linkedin_other_2-c:m").await.is_err());
+        for (id, expected) in [
+            (
+                "linkedin_li_post_ugcPost-1:linkedin_li_comment_7",
+                "cookies file",
+            ),
+            (
+                "linkedin_li_post_ugcPost-1:linkedin_li_comment_7.8",
+                "cookies file",
+            ),
+            ("linkedin_li_post_123:linkedin_li_comment_abc", "Unipile"),
+        ] {
+            let err = reply(id).await.unwrap_err().to_string();
+            assert!(err.contains(expected), "{id}: {err}");
+        }
+    }
+
+    fn category_is(category: &str) -> impl wiremock::Match {
+        query_param_contains("variables", format!("category:{category})"))
+    }
+
+    /// "Other" and archived conversations are read too, but not at each poll,
+    /// and archived ones stay out of the inbox.
+    #[tokio::test]
+    async fn the_other_lists_are_read_less_often() {
+        let server = MockServer::start().await;
+        let at = chrono::Utc::now().timestamp_millis() - 60_000;
+        for (category, id) in [
+            ("PRIMARY_INBOX", "2-p"),
+            ("SECONDARY_INBOX", "2-s"),
+            ("ARCHIVE", "2-a"),
+        ] {
+            let element = json!({"lastActivityAt": at, "conversationParticipants": [],
+                "entityUrn": format!("urn:li:msg_conversation:(urn:li:fsd_profile:ME,{id})")});
+            Mock::given(method("GET"))
+                .and(category_is(category))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                    "messengerConversationsByCategoryQuery": {"elements": [element]}}})))
+                .expect(if category == "PRIMARY_INBOX" { 2 } else { 1 })
+                .mount(&server)
+                .await;
+            mount_message(&server, id, at).await;
+        }
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(
+                "/voyager/api/identity/profileUpdatesV2",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"elements": []})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        let client = client(&server, 100);
+        for _ in 0..2 {
+            walk(&client, &db).poll(15).await.unwrap();
+        }
+        for (id, archived) in [("2-p", false), ("2-s", false), ("2-a", true)] {
+            let m = db.find_message_by_external_id("li", &format!("linkedin_li_m-{id}"));
+            assert_eq!(m.unwrap().unwrap().is_archived, archived, "{id}");
+        }
+    }
+
+    /// The rest can break without the focused inbox, and is left alone a day.
+    #[tokio::test]
+    async fn a_change_of_the_rest_does_not_stop_the_inbox() {
+        let server = MockServer::start().await;
+        let empty = json!({"data": {"messengerConversationsByCategoryQuery": {"elements": []}}});
+        Mock::given(method("GET"))
+            .and(category_is("PRIMARY_INBOX"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        let client = client(&server, 100);
+        for _ in 0..2 {
+            walk(&client, &db).poll(15).await.unwrap();
+        }
+        let report = client.api_report().await;
+        publish_api_warning(&db, "li", &report).unwrap();
+        let warning = db.get_sync_state("li", API_WARNING_KEY).unwrap().unwrap();
+        assert!(warning.contains("LinkedIn changed its API"), "{warning}");
+        publish_api_warning(&db, "li", &ApiReport::default()).unwrap();
+        let warning = db.get_sync_state("li", API_WARNING_KEY).unwrap();
+        assert_eq!(warning.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn files_to_send_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cv.pdf");
+        std::fs::write(&path, b"").unwrap();
+        assert!(read_file(&path, None).is_err());
+        std::fs::write(&path, b"%PDF").unwrap();
+        let file = read_file(&path, None).unwrap();
+        assert_eq!(
+            (file.name.as_str(), file.mime_type.as_str()),
+            ("cv.pdf", "application/pdf")
+        );
+        assert_eq!(read_file(&path, Some("x/y")).unwrap().mime_type, "x/y");
+        let big = std::fs::File::create(&path).unwrap();
+        big.set_len(MAX_UPLOAD_BYTES as u64 + 1).unwrap();
+        assert!(read_file(&path, None).is_err());
+    }
+
+    /// The link of a stored message expired: the message is read again, even
+    /// when the sync used up its requests.
+    #[tokio::test]
+    async fn an_expired_link_is_replaced() {
+        let server = MockServer::start().await;
+        let message = json!({
+            "entityUrn": "urn:li:msg_message:(urn:li:fsd_profile:ME,m1)", "deliveredAt": 1_750_000_000_000_i64,
+            "renderContent": [{"file": {"name": "cv.pdf", "url": format!("{}/fresh", server.uri())}}]});
+        Mock::given(method("GET"))
+            .and(query_param_contains(
+                "variables",
+                "deliveredAt:1750000000001,",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerMessagesByAnchorTimestamp": {"elements": [message]}}})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/fresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"%PDF"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path("/old"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let metadata = json!({
+            "message_id": "m1", "conversation_urn": "urn:c", "delivered_at": 1_750_000_000_000_i64,
+            "attachments": [{"url": format!("{}/old", server.uri())}]});
+        let client = client(&server, 0);
+        let bytes = download_with(&client, &metadata, 0).await.unwrap();
+        assert_eq!(bytes, b"%PDF");
+        assert!(download_with(&client, &metadata, 1).await.is_err());
     }
 }

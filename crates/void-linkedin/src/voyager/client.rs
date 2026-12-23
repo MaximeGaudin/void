@@ -10,9 +10,10 @@ use tracing::{debug, warn};
 
 use super::contract::{self, Issue, Page, PageSpec, Severity};
 use super::limiter::{Limiter, Limits, Use};
+use super::media::OutgoingFile;
 use super::report::{sidecar, ApiReport, Recorder};
 use super::session::Session;
-use super::types::{Collection, Conversation, Me, Message, Sent};
+use super::types::{comment_id, Collection, Comment, Conversation, Me, Message, Post, Sent};
 use crate::error::LinkedInError;
 
 pub const BASE_URL: &str = "https://www.linkedin.com";
@@ -30,8 +31,27 @@ const QUERY_MESSAGES_PREVIOUS: &str = "messengerMessages.34c9888be71c8010fecfb57
 /// Responses without data in a row that are no longer put down to a limit.
 const NO_DATA_STRIKES: u32 = 3;
 
+/// Not in `linkedingo`, which has no posts. Same for the paths below.
+const QUERY_COMMENTS: &str = "voyagerSocialDashComments.59bca422f480a4cc0ce56ccd81181488";
+const ADD_COMMENT: &str = "/voyager/api/voyagerSocialDashNormComments\
+     ?decorationId=com.linkedin.voyager.dash.deco.social.NormComment-43";
+const POSTS: &str = "/voyager/api/identity/profileUpdatesV2";
+const GRAPHQL: &str = "/voyager/api/graphql";
+
+pub(crate) const POSTS_PER_PAGE: usize = 10;
+pub(crate) const COMMENTS_PER_PAGE: usize = 10;
 const CONVERSATIONS_PER_PAGE: u32 = 20;
 const MESSAGES_PER_PAGE: u32 = 20;
+
+/// A list of conversations, as LinkedIn sorts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    /// "Focused".
+    Primary,
+    /// "Other".
+    Secondary,
+    Archived,
+}
 
 /// Whom a message is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,16 +64,16 @@ pub enum Recipient<'a> {
 
 /// Client for LinkedIn messaging.
 pub struct VoyagerClient {
-    http: reqwest::Client,
-    base_url: String,
+    pub(super) http: reqwest::Client,
+    pub(super) base_url: String,
     cookies_file: Option<PathBuf>,
-    state: Mutex<State>,
+    pub(super) state: Mutex<State>,
 }
 
-struct State {
+pub(super) struct State {
     session: Session,
     limiter: Limiter,
-    recorder: Recorder,
+    pub(super) recorder: Recorder,
 }
 
 impl VoyagerClient {
@@ -136,10 +156,13 @@ impl VoyagerClient {
     }
 
     async fn me_locked(&self, state: &mut State) -> Result<Me, LinkedInError> {
-        let root = self.get(state, "me", "/voyager/api/me", None).await?;
+        let root = self
+            .get(state, "me", "/voyager/api/me", None, (true, Use::Read))
+            .await?;
+        state.recorder.capture("me", &root);
         let (me, issues) = contract::read_object::<Me>(root.clone(), contract::ME);
         state.recorder.record("me", &issues, true, Some(&root));
-        let me = me.ok_or_else(|| state.changed(&issues))?;
+        let me = me.ok_or_else(|| state.changed(&issues, true))?;
         if state.session.member_id.as_deref() != Some(me.id()) {
             state.session.member_id = Some(me.id().to_string());
             self.save_session(&state.session);
@@ -147,14 +170,44 @@ impl VoyagerClient {
         Ok(me)
     }
 
-    /// Send a text the user wrote. Returns the id of the message.
+    /// Ask any address of the private API, to find out how it answers.
+    /// Within the limits, but a refused address is not taken for a change of
+    /// the API. For `examples/linkedin_probe.rs` only.
+    pub async fn explore(&self, path: &str) -> Result<(u16, Value), LinkedInError> {
+        let mut state = self.state.lock().await;
+        let mut request = self.http.get(format!("{}{path}", self.base_url));
+        if path.contains("/graphql?") {
+            request = request.header("accept", "application/graphql");
+        }
+        let response = self
+            .exchange(&mut state, Use::Read, request)
+            .await
+            .map_err(|e| match e {
+                Failure::Before(e) => e,
+                Failure::During(e) => LinkedInError::Connection(e),
+            })?;
+        let status = response.status().as_u16();
+        if matches!(status, 300..=399 | 401 | 429 | 999) {
+            return Err(state.refusal(status));
+        }
+        let body = response.bytes().await.unwrap_or_default();
+        Ok((status, serde_json::from_slice(&body).unwrap_or_default()))
+    }
+
+    /// The structure of a response, without its content.
+    pub fn shape_of(response: &Value) -> Value {
+        super::shape::shape(response)
+    }
+
+    /// Send what the user wrote, with a file or not. Returns the message id.
     ///
     /// Never retried: a message whose sending is uncertain
     /// ([`LinkedInError::Unconfirmed`]) must not reach its recipient twice.
-    pub async fn send_text(
+    pub async fn send(
         &self,
         recipient: Recipient<'_>,
         text: &str,
+        file: Option<OutgoingFile>,
     ) -> Result<String, LinkedInError> {
         let mut state = self.state.lock().await;
         let own_id = match state.session.member_id.clone() {
@@ -162,6 +215,11 @@ impl VoyagerClient {
             None => self.me_locked(&mut state).await?.id().to_string(),
         };
         let mailbox = format!("urn:li:fsd_profile:{own_id}");
+        // One action for the limits, whatever its number of requests.
+        let (attachment, usage) = match file {
+            Some(file) => (Some(self.upload(&mut state, file).await?), Use::FollowUp),
+            None => (None, Use::Send),
+        };
         let token = uuid::Uuid::new_v4().to_string();
         let mut payload = serde_json::json!({
             "message": {"body": {"text": text}, "originToken": token},
@@ -169,6 +227,9 @@ impl VoyagerClient {
             "trackingId": uuid::Uuid::new_v4().simple().to_string()[..16],
             "dedupeByClientGeneratedToken": false,
         });
+        if let Some(attachment) = attachment {
+            payload["message"]["renderContentUnions"] = serde_json::json!([{"file": attachment}]);
+        }
         match recipient {
             Recipient::Conversation(id) => {
                 payload["message"]["conversationUrn"] =
@@ -187,8 +248,56 @@ impl VoyagerClient {
             .post(format!("{}{SEND_MESSAGE}", self.base_url))
             .header("content-type", "text/plain;charset=UTF-8")
             .body(payload.to_string());
+        let root = self.deliver(&mut state, usage, request).await?;
+        state.recorder.capture("sent", &root);
+        let (sent, mut issues) = contract::read_object::<Sent>(root, contract::SENT);
+        for issue in &mut issues {
+            issue.severity = Severity::Notice;
+        }
+        state.recorder.record("sent", &issues, true, None);
+        Ok(sent.map_or(token, |sent| sent.value.id().to_string()))
+    }
+
+    /// Reply publicly to a comment of a post. `thread` is [`Post::thread`],
+    /// `comment` the id of a comment that is not itself a reply. Returns the
+    /// id of the reply, when LinkedIn gives it.
+    pub async fn reply_to_comment(
+        &self,
+        thread: &str,
+        comment: &str,
+        text: &str,
+    ) -> Result<Option<String>, LinkedInError> {
+        let post = thread.replacen('-', ":", 1);
+        let payload = serde_json::json!({
+            "commentary": {
+                "text": text,
+                "attributesV2": [],
+                "$type": "com.linkedin.voyager.dash.common.text.TextViewModel",
+            },
+            "threadUrn": format!("urn:li:comment:({post},{comment})"),
+        });
+        let request = self
+            .http
+            .post(format!("{}{ADD_COMMENT}", self.base_url))
+            .header("content-type", "application/json; charset=UTF-8")
+            .header("accept", "application/vnd.linkedin.normalized+json+2.1")
+            .body(payload.to_string());
+        let mut state = self.state.lock().await;
+        let root = self.deliver(&mut state, Use::Send, request).await?;
+        state.recorder.capture("sent_comment", &root);
+        Ok(find_comment_id(&root).filter(|id| id != comment))
+    }
+
+    /// Send a request that others will see the effect of, once. The response
+    /// is null when it cannot be read: from there on it did take effect.
+    async fn deliver(
+        &self,
+        state: &mut State,
+        usage: Use,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Value, LinkedInError> {
         let response = self
-            .exchange(&mut state, Use::Send, request)
+            .exchange(state, usage, request)
             .await
             .map_err(|e| match e {
                 Failure::Before(e) => e,
@@ -208,20 +317,12 @@ impl VoyagerClient {
             }
             _ => return Err(state.refusal(status)),
         }
-        // From here on the message is sent, whatever the response holds.
-        let root = response
+        Ok(response
             .bytes()
             .await
             .ok()
-            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-            .unwrap_or_default();
-        state.recorder.capture("sent", &root);
-        let (sent, mut issues) = contract::read_object::<Sent>(root, contract::SENT);
-        for issue in &mut issues {
-            issue.severity = Severity::Notice;
-        }
-        state.recorder.record("sent", &issues, true, None);
-        Ok(sent.map_or(token, |sent| sent.value.id().to_string()))
+            .and_then(|body| serde_json::from_slice(&body).ok())
+            .unwrap_or_default())
     }
 
     /// Conversations that are message requests, as last seen by a read.
@@ -268,25 +369,78 @@ impl VoyagerClient {
         }
     }
 
-    /// One page of the primary inbox, most recently active first.
+    /// One page of conversations, most recently active first.
     pub async fn conversations(
         &self,
         own_id: &str,
+        category: Category,
         cursor: Option<&str>,
     ) -> Result<Collection<Conversation>, LinkedInError> {
+        let (name, spec) = match category {
+            Category::Primary => ("PRIMARY_INBOX", &contract::CONVERSATIONS),
+            Category::Secondary => ("SECONDARY_INBOX", &contract::OTHER_CONVERSATIONS),
+            Category::Archived => ("ARCHIVE", &contract::ARCHIVED_CONVERSATIONS),
+        };
         let mut variables = format!(
             "mailboxUrn:{},count:{CONVERSATIONS_PER_PAGE},query:(predicateUnions:List(\
-             (conversationCategoryPredicate:(category:PRIMARY_INBOX))))",
+             (conversationCategoryPredicate:(category:{name}))))",
             encode(&format!("urn:li:fsd_profile:{own_id}")),
         );
         if let Some(cursor) = cursor {
             variables.push_str(&format!(",nextCursor:{}", encode(cursor)));
         }
         let page = self
-            .page(QUERY_CONVERSATIONS, &variables, &contract::CONVERSATIONS)
+            .graphql(
+                MESSAGING_GRAPHQL,
+                QUERY_CONVERSATIONS,
+                &variables,
+                spec,
+                Use::Read,
+            )
             .await?;
         self.remember_pending(&page.elements);
         Ok(page)
+    }
+
+    /// Posts and reposts of the member, most recent first, from the
+    /// `start`-th on. `cursor` is the one of the page before.
+    pub async fn posts(
+        &self,
+        own_id: &str,
+        start: usize,
+        cursor: Option<&str>,
+    ) -> Result<Collection<Post>, LinkedInError> {
+        let mut path = format!(
+            "{POSTS}?q=memberShareFeed&profileUrn={}&moduleKey=member-shares%3Aphone\
+             &start={start}&count={POSTS_PER_PAGE}&includeLongTermHistory=true",
+            encode(&format!("urn:li:fsd_profile:{own_id}")),
+        );
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&paginationToken={}", encode(cursor)));
+        }
+        self.page(&path, None, &contract::POSTS, Use::Read).await
+    }
+
+    /// Comments of a post, or replies to a comment, from the `start`-th on.
+    /// `social_detail` is the reference the post or the comment gives.
+    pub async fn comments(
+        &self,
+        social_detail: &str,
+        start: usize,
+    ) -> Result<Collection<Comment>, LinkedInError> {
+        let variables = format!(
+            "count:{COMMENTS_PER_PAGE},numReplies:1,socialDetailUrn:{},\
+             sortOrder:REVERSE_CHRONOLOGICAL,start:{start}",
+            encode(social_detail),
+        );
+        self.graphql(
+            GRAPHQL,
+            QUERY_COMMENTS,
+            &variables,
+            &contract::COMMENTS,
+            Use::Read,
+        )
+        .await
     }
 
     /// The last messages delivered before `before_ms`.
@@ -295,14 +449,39 @@ impl VoyagerClient {
         conversation_urn: &str,
         before_ms: i64,
     ) -> Result<Collection<Message>, LinkedInError> {
+        self.messages_until(conversation_urn, before_ms, Use::Read)
+            .await
+    }
+
+    /// A message the user asks for again, for fresh links to its files.
+    pub async fn message(
+        &self,
+        conversation_urn: &str,
+        id: &str,
+        delivered_at: i64,
+    ) -> Result<Option<Message>, LinkedInError> {
+        let page = self
+            .messages_until(conversation_urn, delivered_at + 1, Use::FollowUp)
+            .await?;
+        Ok(page.elements.into_iter().find(|m| m.id() == id))
+    }
+
+    async fn messages_until(
+        &self,
+        conversation_urn: &str,
+        before_ms: i64,
+        usage: Use,
+    ) -> Result<Collection<Message>, LinkedInError> {
         let variables = format!(
             "deliveredAt:{before_ms},conversationUrn:{},countBefore:{MESSAGES_PER_PAGE},countAfter:0",
             encode(conversation_urn),
         );
-        self.page(
+        self.graphql(
+            MESSAGING_GRAPHQL,
             QUERY_MESSAGES_BEFORE,
             &variables,
             &contract::MESSAGES_BEFORE,
+            usage,
         )
         .await
     }
@@ -318,25 +497,44 @@ impl VoyagerClient {
             encode(conversation_urn),
             encode(prev_cursor),
         );
-        self.page(
+        self.graphql(
+            MESSAGING_GRAPHQL,
             QUERY_MESSAGES_PREVIOUS,
             &variables,
             &contract::MESSAGES_PREVIOUS,
+            Use::Read,
         )
         .await
     }
 
-    async fn page<T: DeserializeOwned>(
+    async fn graphql<T: DeserializeOwned>(
         &self,
+        endpoint: &str,
         query_id: &str,
         variables: &str,
         spec: &PageSpec,
+        usage: Use,
     ) -> Result<Collection<T>, LinkedInError> {
-        let path = format!("{MESSAGING_GRAPHQL}?queryId={query_id}&variables=({variables})");
+        let path = format!("{endpoint}?queryId={query_id}&variables=({variables})");
+        self.page(&path, Some("application/graphql"), spec, usage)
+            .await
+    }
+
+    async fn page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        accept: Option<&str>,
+        spec: &PageSpec,
+        usage: Use,
+    ) -> Result<Collection<T>, LinkedInError> {
         let mut state = self.state.lock().await;
-        let root = self
-            .get(&mut state, spec.name, &path, Some("application/graphql"))
+        let mut root = self
+            .get(&mut state, spec.name, path, accept, (spec.essential, usage))
             .await?;
+        if accept.is_none() {
+            root = serde_json::json!({"data": {spec.collection: root}});
+        }
+        state.recorder.capture(spec.name, &root);
         match contract::read_page(root.clone(), spec) {
             Page::Read(page, issues) => {
                 let conclusive = !page.elements.is_empty();
@@ -344,7 +542,7 @@ impl VoyagerClient {
                     .recorder
                     .record(spec.name, &issues, conclusive, Some(&root));
                 if page.elements.is_empty() && page.skipped > 0 {
-                    return Err(state.changed(&issues));
+                    return Err(state.changed(&issues, spec.essential));
                 }
                 state.limiter.succeeded();
                 Ok(page)
@@ -362,7 +560,7 @@ impl VoyagerClient {
             }
             Page::Changed(issues) => {
                 state.recorder.record(spec.name, &issues, true, Some(&root));
-                Err(state.changed(&issues))
+                Err(state.changed(&issues, spec.essential))
             }
         }
     }
@@ -375,13 +573,14 @@ impl VoyagerClient {
         name: &str,
         path: &str,
         accept: Option<&str>,
+        (essential, usage): (bool, Use),
     ) -> Result<Value, LinkedInError> {
         let mut request = self.http.get(format!("{}{path}", self.base_url));
         if let Some(accept) = accept {
             request = request.header("accept", accept);
         }
         let response = self
-            .exchange(state, Use::Read, request)
+            .exchange(state, usage, request)
             .await
             .map_err(|e| match e {
                 Failure::Before(e) => e,
@@ -397,7 +596,7 @@ impl VoyagerClient {
                 let problem = format!("HTTP {status}: retired query or address");
                 let issues = [Issue::new(Severity::Breaking, "request", problem)];
                 state.recorder.record(name, &issues, true, None);
-                return Err(state.changed(&issues));
+                return Err(state.changed(&issues, essential));
             }
             _ => {
                 return Err(LinkedInError::Connection(format!(
@@ -412,9 +611,8 @@ impl VoyagerClient {
         let Ok(root) = serde_json::from_slice(&body) else {
             let issues = [Issue::new(Severity::Breaking, "response", "is not JSON")];
             state.recorder.record(name, &issues, true, None);
-            return Err(state.changed(&issues));
+            return Err(state.changed(&issues, essential));
         };
-        state.recorder.capture(name, &root);
         Ok(root)
     }
 }
@@ -422,7 +620,7 @@ impl VoyagerClient {
 impl VoyagerClient {
     /// Make a request with the session, within the limits, and keep the
     /// cookies of its response.
-    async fn exchange(
+    pub(super) async fn exchange(
         &self,
         state: &mut State,
         usage: Use,
@@ -464,6 +662,16 @@ impl VoyagerClient {
     }
 }
 
+/// The first comment a response names.
+fn find_comment_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => comment_id(s).map(str::to_string),
+        Value::Array(items) => items.iter().find_map(find_comment_id),
+        Value::Object(map) => map.values().find_map(find_comment_id),
+        _ => None,
+    }
+}
+
 /// The error constant of a refusal, never its free text.
 fn error_code(body: &[u8]) -> Option<String> {
     let root: Value = serde_json::from_slice(body).ok()?;
@@ -475,7 +683,7 @@ fn error_code(body: &[u8]) -> Option<String> {
 }
 
 /// Why a request got no response.
-enum Failure {
+pub(super) enum Failure {
     /// It never reached LinkedIn, or LinkedIn ended the session.
     Before(LinkedInError),
     /// LinkedIn may have received it.
@@ -484,7 +692,7 @@ enum Failure {
 
 impl State {
     /// LinkedIn refused the session or limits requests.
-    fn refusal(&mut self, status: u16) -> LinkedInError {
+    pub(super) fn refusal(&mut self, status: u16) -> LinkedInError {
         if matches!(status, 429 | 999) {
             self.limiter.limited();
             return LinkedInError::Throttled;
@@ -497,9 +705,12 @@ impl State {
         ))
     }
 
-    /// Asking again would not help and would be noticed: pause.
-    fn changed(&mut self, issues: &[Issue]) -> LinkedInError {
-        self.limiter.limited();
+    /// Asking again would not help and would be noticed: pause, unless the
+    /// rest works without it.
+    fn changed(&mut self, issues: &[Issue], essential: bool) -> LinkedInError {
+        if essential {
+            self.limiter.limited();
+        }
         let breaking = issues.iter().find(|i| i.severity == Severity::Breaking);
         LinkedInError::ApiChanged(breaking.map_or_else(
             || "unknown response".to_string(),
@@ -565,7 +776,7 @@ mod tests {
             .mount(&server)
             .await;
         let page = client(&server)
-            .conversations("ME", Some("a=b"))
+            .conversations("ME", Category::Primary, Some("a=b"))
             .await
             .unwrap();
         assert_eq!(page.elements[0].id(), "2-c");
@@ -592,9 +803,9 @@ mod tests {
         ] {
             let server = respond(status, body).await;
             let c = client(&server);
-            let first = c.conversations("ME", None).await;
+            let first = c.conversations("ME", Category::Primary, None).await;
             assert!(matches!(first, Err(LinkedInError::Throttled)), "{status}");
-            let second = c.conversations("ME", None).await;
+            let second = c.conversations("ME", Category::Primary, None).await;
             assert!(matches!(second, Err(LinkedInError::Paused { .. })));
         }
     }
@@ -648,7 +859,10 @@ mod tests {
         ] {
             let server = respond(status, serde_json::json!({})).await;
             let c = client(&server);
-            let err = c.conversations("ME", None).await.unwrap_err();
+            let err = c
+                .conversations("ME", Category::Primary, None)
+                .await
+                .unwrap_err();
             let expected = match status {
                 301..=307 | 401 | 403 => matches!(err, LinkedInError::Auth(_)),
                 400 | 404 | 405 | 410 => matches!(err, LinkedInError::ApiChanged(_)),
@@ -702,7 +916,7 @@ mod tests {
         c.state.get_mut().limiter = Limiter::new(limits, None);
         for attempt in 1..=NO_DATA_STRIKES {
             assert!(matches!(
-                c.conversations("ME", None).await,
+                c.conversations("ME", Category::Primary, None).await,
                 Err(LinkedInError::Throttled)
             ));
             let reported = c.api_report().await.is_breaking();
@@ -718,7 +932,10 @@ mod tests {
         let file = std::env::var("VOID_LINKEDIN_COOKIES").expect("VOID_LINKEDIN_COOKIES");
         let c = VoyagerClient::from_file(Path::new(&file)).unwrap();
         let me = c.me().await.unwrap();
-        let inbox = c.conversations(me.id(), None).await.unwrap();
+        let inbox = c
+            .conversations(me.id(), Category::Primary, None)
+            .await
+            .unwrap();
         assert_eq!(inbox.skipped, 0);
         if let Some(conversation) = inbox.elements.first() {
             let now = chrono::Utc::now().timestamp_millis();
@@ -772,9 +989,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = sender(&server, &dir);
         let text = "Salut « Bob » 👋\n\"ok\"";
-        let id = c.send_text(Recipient::Conversation("2-c=="), text).await;
+        let id = c.send(Recipient::Conversation("2-c=="), text, None).await;
         assert_eq!(id.unwrap(), "2-new");
-        c.send_text(Recipient::Member("ACoBOB"), "hi")
+        c.send(Recipient::Member("ACoBOB"), "hi", None)
             .await
             .unwrap();
 
@@ -814,7 +1031,7 @@ mod tests {
             c.remember_pending(&[conversation(state)]);
             // Another process sends.
             let c = sender(&server, &dir);
-            c.send_text(Recipient::Conversation("2-c"), "x")
+            c.send(Recipient::Conversation("2-c"), "x", None)
                 .await
                 .unwrap();
         }
@@ -838,7 +1055,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let c = sender(&server, &dir);
             let to = Recipient::Conversation("2-c");
-            let err = c.send_text(to, "x").await.unwrap_err();
+            let err = c.send(to, "x", None).await.unwrap_err();
             let expected = match status {
                 302 | 401 => matches!(err, LinkedInError::Auth(_)),
                 429 | 999 => matches!(err, LinkedInError::Throttled),
@@ -868,14 +1085,14 @@ mod tests {
         let mut c = sender(&server, &dir);
         c.base_url = address;
         let to = Recipient::Conversation("2-c");
-        let lost = c.send_text(to, "x").await;
+        let lost = c.send(to, "x", None).await;
         assert!(
             matches!(lost, Err(LinkedInError::Unconfirmed(_))),
             "{lost:?}"
         );
         hang_up.await.unwrap();
         // Nobody listens any more.
-        let refused = c.send_text(to, "x").await;
+        let refused = c.send(to, "x", None).await;
         assert!(
             matches!(refused, Err(LinkedInError::Connection(_))),
             "{refused:?}"
@@ -895,7 +1112,7 @@ mod tests {
                 .await;
             let dir = tempfile::tempdir().unwrap();
             let c = sender(&server, &dir);
-            let id = c.send_text(Recipient::Conversation("2-c"), "x").await;
+            let id = c.send(Recipient::Conversation("2-c"), "x", None).await;
             assert!(!id.unwrap().is_empty());
             let report = c.api_report().await;
             assert!(report.warning().is_some() && !report.is_breaking());
@@ -923,11 +1140,70 @@ mod tests {
         let c = sender(&server, &dir);
         c.state.lock().await.session.member_id = None;
         for _ in 0..2 {
-            c.send_text(Recipient::Conversation("2-c"), "x")
+            c.send(Recipient::Conversation("2-c"), "x", None)
                 .await
                 .unwrap();
         }
         let sent = sent_payloads(&server).await;
         assert_eq!(sent[1]["mailboxUrn"], "urn:li:fsd_profile:ME");
+    }
+
+    /// Comments missing alone must not stop the messages.
+    #[tokio::test]
+    async fn a_change_of_the_comments_does_not_pause_the_messages() {
+        let server = respond(400, serde_json::json!({"status": 400})).await;
+        let c = client(&server);
+        let comments = c.comments("urn:li:fsd_socialDetail:(x)", 0).await;
+        assert!(matches!(comments, Err(LinkedInError::ApiChanged(_))));
+        assert!(c.api_report().await.is_breaking());
+        assert!(c.check_limits().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn posts_are_read_page_by_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(POSTS))
+            .and(query_param("profileUrn", "urn:li:fsd_profile:ME"))
+            .and(query_param("start", "10"))
+            .and(query_param("paginationToken", "a=b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"paginationToken": "next"},
+                "elements": [{
+                    "updateMetadata": {"urn": "urn:li:activity:7340000000000000000"},
+                    "socialDetail": {"urn": "urn:li:ugcPost:12",
+                        "dashEntityUrn": "urn:li:fsd_socialDetail:(x)",
+                        "totalSocialActivityCounts": {"numComments": 3}}}]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let page = client(&server).posts("ME", 10, Some("a=b")).await.unwrap();
+        assert_eq!(page.metadata.next_cursor.as_deref(), Some("next"));
+        let post = &page.elements[0];
+        assert_eq!(post.thread().as_deref(), Some("ugcPost-12"));
+        assert_eq!(post.comment_count(), 3);
+        // June 2025.
+        assert_eq!(post.posted_at() / 1_000_000_000, 1749);
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_comment_names_its_thread() {
+        let server = MockServer::start().await;
+        let answer = serde_json::json!({"included": [
+            {"entityUrn": "urn:li:fsd_comment:(99,urn:li:ugcPost:12)"}]});
+        Mock::given(method("POST"))
+            .and(path("/voyager/api/voyagerSocialDashNormComments"))
+            .and(header("content-type", "application/json; charset=UTF-8"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let c = sender(&server, &dir);
+        let id = c.reply_to_comment("ugcPost-12", "7", "Merci !").await;
+        assert_eq!(id.unwrap().as_deref(), Some("99"));
+        let sent = &sent_payloads(&server).await[0];
+        assert_eq!(sent["threadUrn"], "urn:li:comment:(ugcPost:12,7)");
+        assert_eq!(sent["commentary"]["text"], "Merci !");
     }
 }

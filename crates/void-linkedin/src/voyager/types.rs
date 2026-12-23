@@ -133,6 +133,14 @@ impl Message {
     pub fn media_type(&self) -> Option<&'static str> {
         self.render_content.iter().find_map(RenderContent::kind)
     }
+
+    /// The files `void download` can save.
+    pub fn attachments(&self) -> Vec<Attachment> {
+        self.render_content
+            .iter()
+            .filter_map(RenderContent::attachment)
+            .collect()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -145,15 +153,26 @@ pub struct Text {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RenderContent {
-    pub audio: Option<serde::de::IgnoredAny>,
-    pub video: Option<serde::de::IgnoredAny>,
-    pub vector_image: Option<serde::de::IgnoredAny>,
+    pub audio: Option<Link>,
+    pub video: Option<Video>,
+    pub vector_image: Option<VectorImage>,
     pub file: Option<FileContent>,
+    /// A GIF.
+    pub external_media: Option<ExternalMedia>,
+}
+
+/// A file of a message. Its link expires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub kind: &'static str,
+    pub name: Option<String>,
+    pub mime_type: Option<String>,
+    pub url: String,
 }
 
 impl RenderContent {
     fn kind(&self) -> Option<&'static str> {
-        if self.vector_image.is_some() {
+        if self.vector_image.is_some() || self.external_media.is_some() {
             Some("image")
         } else if self.video.is_some() {
             Some("video")
@@ -163,12 +182,289 @@ impl RenderContent {
             self.file.as_ref().map(|_| "document")
         }
     }
+
+    fn attachment(&self) -> Option<Attachment> {
+        let kind = self.kind()?;
+        let (name, mime_type, url) = if let Some(image) = &self.vector_image {
+            (None, None, image.largest_url())
+        } else if let Some(media) = &self.external_media {
+            (None, Some("image/gif".into()), media.media.url.clone())
+        } else if let Some(video) = &self.video {
+            let stream = video.progressive_streams.iter().max_by_key(|s| s.width)?;
+            let url = stream
+                .streaming_locations
+                .iter()
+                .find_map(|l| l.url.clone());
+            (None, stream.media_type.clone(), url)
+        } else if let Some(audio) = &self.audio {
+            (None, None, audio.url.clone())
+        } else {
+            let file = self.file.as_ref()?;
+            (file.name.clone(), file.media_type.clone(), file.url.clone())
+        };
+        Some(Attachment {
+            kind,
+            name,
+            mime_type,
+            url: url?,
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FileContent {
+    pub name: Option<String>,
+    pub media_type: Option<String>,
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-pub struct FileContent {
-    pub name: Option<String>,
+pub struct Link {
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ExternalMedia {
+    #[serde(deserialize_with = "nullable")]
+    pub media: Link,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Video {
+    #[serde(deserialize_with = "nullable")]
+    pub progressive_streams: Vec<VideoStream>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VideoStream {
+    #[serde(deserialize_with = "nullable")]
+    pub width: i64,
+    pub media_type: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub streaming_locations: Vec<Link>,
+}
+
+/// A post of the member, as their activity page lists it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Post {
+    #[serde(deserialize_with = "nullable")]
+    pub update_metadata: UpdateMetadata,
+    #[serde(deserialize_with = "nullable")]
+    pub actor: PostActor,
+    #[serde(deserialize_with = "nullable")]
+    pub commentary: PostCommentary,
+    #[serde(deserialize_with = "nullable")]
+    pub social_detail: SocialDetail,
+}
+
+impl Post {
+    /// Its place in void ids: `ugcPost-123` for `urn:li:ugcPost:123`.
+    pub fn thread(&self) -> Option<String> {
+        let (kind, id) = self
+            .social_detail
+            .urn
+            .strip_prefix("urn:li:")?
+            .split_once(':')?;
+        let valid = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+        valid.then(|| format!("{kind}-{id}"))
+    }
+
+    /// Epoch milliseconds: the high bits of an activity id are its date.
+    pub fn posted_at(&self) -> i64 {
+        urn_tail(&self.update_metadata.urn)
+            .parse::<i64>()
+            .map_or(0, |id| id >> 22)
+    }
+
+    pub fn url(&self) -> String {
+        format!(
+            "https://www.linkedin.com/feed/update/{}/",
+            self.update_metadata.urn
+        )
+    }
+
+    pub fn text(&self) -> &str {
+        self.commentary.text.text.trim()
+    }
+
+    pub fn comment_count(&self) -> i64 {
+        self.social_detail.total_social_activity_counts.num_comments
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UpdateMetadata {
+    #[serde(deserialize_with = "nullable")]
+    pub urn: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PostActor {
+    pub urn: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PostCommentary {
+    #[serde(deserialize_with = "nullable")]
+    pub text: Text,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SocialDetail {
+    #[serde(deserialize_with = "nullable")]
+    pub urn: String,
+    /// On a post.
+    #[serde(deserialize_with = "nullable")]
+    pub dash_entity_urn: String,
+    /// On a comment.
+    #[serde(deserialize_with = "nullable")]
+    pub entity_urn: String,
+    #[serde(deserialize_with = "nullable")]
+    pub total_social_activity_counts: ActivityCounts,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ActivityCounts {
+    #[serde(deserialize_with = "nullable")]
+    pub num_comments: i64,
+}
+
+/// A comment, or a reply to one.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Comment {
+    #[serde(deserialize_with = "nullable")]
+    pub entity_urn: String,
+    /// Epoch milliseconds.
+    #[serde(deserialize_with = "nullable")]
+    pub created_at: i64,
+    #[serde(deserialize_with = "nullable")]
+    pub commentary: Text,
+    #[serde(deserialize_with = "nullable")]
+    pub commenter: Commenter,
+    #[serde(deserialize_with = "nullable")]
+    pub social_detail: SocialDetail,
+}
+
+impl Comment {
+    /// `7` in `urn:li:fsd_comment:(7,urn:li:ugcPost:123)`.
+    pub fn id(&self) -> &str {
+        comment_id(&self.entity_urn).unwrap_or_default()
+    }
+
+    pub fn reply_count(&self) -> i64 {
+        self.social_detail.total_social_activity_counts.num_comments
+    }
+}
+
+pub(super) fn comment_id(entity_urn: &str) -> Option<&str> {
+    let (id, _) = entity_urn
+        .strip_prefix("urn:li:fsd_comment:(")?
+        .split_once(',')?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Commenter {
+    #[serde(deserialize_with = "nullable")]
+    pub title: Text,
+    #[serde(deserialize_with = "nullable")]
+    pub urn: String,
+    pub navigation_url: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub actor: CommentActor,
+    #[serde(deserialize_with = "nullable")]
+    pub image: CommenterImage,
+}
+
+impl Commenter {
+    /// Member id (`ACoAA…`) as in messages, else a member or company number.
+    pub fn id(&self) -> &str {
+        let profile = self.actor.profile_urn.as_ref().map(|p| &p.entity_urn);
+        urn_tail(profile.filter(|u| !u.is_empty()).unwrap_or(&self.urn))
+    }
+
+    pub fn avatar_url(&self) -> Option<String> {
+        self.image.attributes.iter().find_map(|a| {
+            let data = a.detail_data.as_ref()?;
+            let picture = data.non_entity_profile_picture.as_ref()?;
+            picture.vector_image.as_ref()?.largest_url()
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CommentActor {
+    pub profile_urn: Option<Entity>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Entity {
+    #[serde(deserialize_with = "nullable")]
+    pub entity_urn: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CommenterImage {
+    #[serde(deserialize_with = "nullable")]
+    pub attributes: Vec<ImageAttribute>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImageAttribute {
+    pub detail_data: Option<ImageDetail>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImageDetail {
+    pub non_entity_profile_picture: Option<ProfilePicture>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProfilePicture {
+    pub vector_image: Option<VectorImage>,
+}
+
+/// Where to put a file before sending it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct UploadSlot {
+    #[serde(deserialize_with = "nullable")]
+    pub data: UploadData,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct UploadData {
+    #[serde(deserialize_with = "nullable")]
+    pub value: UploadTarget,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct UploadTarget {
+    #[serde(deserialize_with = "nullable")]
+    pub urn: String,
+    #[serde(deserialize_with = "nullable")]
+    pub single_upload_url: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -310,6 +606,8 @@ impl Me {
 pub struct MiniProfile {
     #[serde(deserialize_with = "nullable")]
     pub entity_urn: String,
+    /// `urn:li:member:<number>`, how posts name their author.
+    pub object_urn: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub first_name: String,
     #[serde(deserialize_with = "nullable")]

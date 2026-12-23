@@ -61,7 +61,7 @@ impl ApiReport {
         };
         Some(if breaking {
             format!(
-                "LinkedIn changed its API, messages may be missing until void is updated: \
+                "LinkedIn changed its API, messages or comments may be missing until void is updated: \
                  {first}{more}"
             )
         } else {
@@ -173,6 +173,10 @@ pub fn sidecar_files(cookies_file: &Path) -> Vec<PathBuf> {
         "shape.conversations.json",
         "shape.messages.json",
         "shape.previous_messages.json",
+        "shape.other_conversations.json",
+        "shape.archived_conversations.json",
+        "shape.posts.json",
+        "shape.comments.json",
     ]
     .iter()
     .map(|suffix| sidecar(cookies_file, suffix))

@@ -1,0 +1,1058 @@
+{
+ "data": {
+  "posts": {
+   "elements": [
+    {
+     "actor": {
+      "description": {
+       "accessibilityText": "redacted",
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "image": {
+       "accessibilityTextAttributes": [],
+       "attributes": [
+        {
+         "miniProfile": {
+          "backgroundImage": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID1",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "dashEntityUrn": "urn:li:fsd_profile:ID2",
+          "entityUrn": "urn:li:fs_miniProfile:ID2",
+          "firstName": "redacted",
+          "lastName": "redacted",
+          "objectUrn": "urn:li:member:ID3",
+          "occupation": "redacted",
+          "picture": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID4",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "publicIdentifier": "redacted",
+          "trackingId": "redacted"
+         },
+         "sourceType": "redacted"
+        }
+       ]
+      },
+      "name": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "length": 1,
+         "miniProfile": {
+          "backgroundImage": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID1",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "dashEntityUrn": "urn:li:fsd_profile:ID2",
+          "entityUrn": "urn:li:fs_miniProfile:ID2",
+          "firstName": "redacted",
+          "lastName": "redacted",
+          "objectUrn": "urn:li:member:ID3",
+          "occupation": "redacted",
+          "picture": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID4",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "publicIdentifier": "redacted",
+          "trackingId": "redacted"
+         },
+         "start": 1,
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "navigationContext": {
+       "accessibilityText": "redacted",
+       "actionTarget": "https://redacted.invalid/",
+       "trackingActionType": "redacted"
+      },
+      "subDescription": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "artDecoIcon": "redacted",
+         "length": 1,
+         "start": 1,
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "supplementaryActorInfo": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "length": 1,
+         "start": 1,
+         "systemImage": "redacted",
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "urn": "urn:li:member:ID3"
+     },
+     "commentary": {
+      "numLines": 1,
+      "text": {
+       "attributes": [
+        {
+         "length": 1,
+         "start": 1,
+         "textLink": {
+          "url": "https://redacted.invalid/",
+          "viewingBehavior": "redacted"
+         },
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      }
+     },
+     "content": {
+      "com.linkedin.voyager.feed.render.ImageComponent": {
+       "images": [
+        {
+         "accessibilityText": "",
+         "accessibilityTextAttributes": [],
+         "accessibilityTextSourceType": "redacted",
+         "attributes": [
+          {
+           "displayAspectRatio": 1.5,
+           "mediaUrn": "urn:li:digitalmediaAsset:ID173",
+           "sourceType": "redacted",
+           "useCropping": true,
+           "vectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID173",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          }
+         ],
+         "editableAccessibilityText": true
+        }
+       ],
+       "showTemplateCta": false
+      }
+     },
+     "dashEntityUrn": "urn:li:fsd_update:(urn:li:activity:ID174,ID8,ID9,ID10,ID11)",
+     "entityUrn": "urn:li:ID12:(urn:li:activity:ID174,ID8,ID9,ID10,ID11)",
+     "socialContent": {
+      "shareUrl": "https://redacted.invalid/",
+      "updateSaveActionToolTipLegoTrackingToken": "redacted"
+     },
+     "socialDetail": {
+      "allowedCommentersScope": "redacted",
+      "commentingDisabled": false,
+      "comments": {
+       "elements": [],
+       "paging": {
+        "count": 1,
+        "links": [],
+        "start": 1,
+        "total": 1
+       }
+      },
+      "dashEntityUrn": "urn:li:fsd_socialDetail:(urn:li:activity:ID174,urn:li:activity:ID174,urn:li:highlightedReply:ID14)",
+      "entityUrn": "urn:li:fs_socialDetail:urn:li:activity:ID174",
+      "hideFirstPrompt": false,
+      "liked": false,
+      "likes": {
+       "elements": [],
+       "paging": {
+        "count": 1,
+        "links": [],
+        "start": 1,
+        "total": 1
+       }
+      },
+      "reactionElements": [],
+      "showPremiumAnalytics": true,
+      "showShareButton": true,
+      "socialPermissions": {
+       "canPostComments": true,
+       "canReact": true,
+       "canShare": true,
+       "dashEntityUrn": "urn:li:fsd_socialPermissions:(urn:li:activity:ID174,urn:li:fsd_profile:ID2)",
+       "entityUrn": "urn:li:fs_socialPermissions:(urn:li:activity:ID174,urn:li:fs_profile:(ID2,ID15))",
+       "messagePermission": "redacted"
+      },
+      "socialUpdateType": "redacted",
+      "threadId": "redacted",
+      "totalShares": 1,
+      "totalSocialActivityCounts": {
+       "dashEntityUrn": "urn:li:fsd_socialActivityCounts:urn:li:activity:ID174",
+       "entityUrn": "urn:li:fs_socialActivityCounts:urn:li:activity:ID174",
+       "liked": false,
+       "numComments": 1,
+       "numImpressions": 1,
+       "numLikes": 1,
+       "numShares": 1,
+       "numViews": 1,
+       "reactionTypeCounts": [
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        }
+       ],
+       "socialDetailEntityUrn": "urn:li:fs_socialDetail:urn:li:activity:ID174",
+       "urn": "urn:li:activity:ID174"
+      },
+      "urn": "urn:li:activity:ID174"
+     },
+     "updateMetadata": {
+      "actionTriggerEnabled": false,
+      "actionsPosition": "redacted",
+      "detailPageType": "redacted",
+      "excludedFromSeen": false,
+      "rootShare": true,
+      "shareAudience": "redacted",
+      "shareUrn": "urn:li:share:ID175",
+      "trackingData": {
+       "requestId": "redacted",
+       "trackingId": "redacted"
+      },
+      "updateActions": {
+       "dashEntityUrn": "urn:li:fsd_updateActions:(urn:li:activity:ID174,ID8,ID9,urn:li:reason:ID14,urn:li:adCreative:ID14)",
+       "entityUrn": "urn:li:ID16:(urn:li:activity:ID174,ID8,ID9,ID14,ID14)"
+      },
+      "urn": "urn:li:activity:ID174"
+     }
+    },
+    {
+     "actor": {
+      "description": {
+       "accessibilityText": "redacted",
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "image": {
+       "accessibilityTextAttributes": [],
+       "attributes": [
+        {
+         "miniProfile": {
+          "backgroundImage": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID1",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "dashEntityUrn": "urn:li:fsd_profile:ID2",
+          "entityUrn": "urn:li:fs_miniProfile:ID2",
+          "firstName": "redacted",
+          "lastName": "redacted",
+          "objectUrn": "urn:li:member:ID3",
+          "occupation": "redacted",
+          "picture": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID4",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "publicIdentifier": "redacted",
+          "trackingId": "redacted"
+         },
+         "sourceType": "redacted"
+        }
+       ]
+      },
+      "name": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "length": 1,
+         "miniProfile": {
+          "backgroundImage": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID1",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "dashEntityUrn": "urn:li:fsd_profile:ID2",
+          "entityUrn": "urn:li:fs_miniProfile:ID2",
+          "firstName": "redacted",
+          "lastName": "redacted",
+          "objectUrn": "urn:li:member:ID3",
+          "occupation": "redacted",
+          "picture": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID4",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "publicIdentifier": "redacted",
+          "trackingId": "redacted"
+         },
+         "start": 1,
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "navigationContext": {
+       "accessibilityText": "redacted",
+       "actionTarget": "https://redacted.invalid/",
+       "trackingActionType": "redacted"
+      },
+      "subDescription": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "artDecoIcon": "redacted",
+         "length": 1,
+         "start": 1,
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "supplementaryActorInfo": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "length": 1,
+         "start": 1,
+         "systemImage": "redacted",
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "urn": "urn:li:member:ID3"
+     },
+     "commentary": {
+      "numLines": 1,
+      "text": {
+       "text": "redacted",
+       "textDirection": "redacted"
+      }
+     },
+     "content": {
+      "com.linkedin.voyager.feed.render.ImageComponent": {
+       "images": [
+        {
+         "accessibilityText": "",
+         "accessibilityTextAttributes": [],
+         "accessibilityTextSourceType": "redacted",
+         "attributes": [
+          {
+           "displayAspectRatio": 1.5,
+           "mediaUrn": "urn:li:digitalmediaAsset:ID179",
+           "sourceType": "redacted",
+           "useCropping": true,
+           "vectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID179",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          }
+         ],
+         "editableAccessibilityText": true
+        }
+       ],
+       "showTemplateCta": false
+      }
+     },
+     "dashEntityUrn": "urn:li:fsd_update:(urn:li:activity:ID180,ID8,ID9,ID10,ID11)",
+     "entityUrn": "urn:li:ID12:(urn:li:activity:ID180,ID8,ID9,ID10,ID11)",
+     "socialContent": {
+      "shareUrl": "https://redacted.invalid/",
+      "updateSaveActionToolTipLegoTrackingToken": "redacted"
+     },
+     "socialDetail": {
+      "allowedCommentersScope": "redacted",
+      "commentingDisabled": false,
+      "comments": {
+       "elements": [],
+       "paging": {
+        "count": 1,
+        "links": [],
+        "start": 1,
+        "total": 1
+       }
+      },
+      "dashEntityUrn": "urn:li:fsd_socialDetail:(urn:li:activity:ID180,urn:li:activity:ID180,urn:li:highlightedReply:ID14)",
+      "entityUrn": "urn:li:fs_socialDetail:urn:li:activity:ID180",
+      "hideFirstPrompt": false,
+      "liked": false,
+      "likes": {
+       "elements": [],
+       "paging": {
+        "count": 1,
+        "links": [],
+        "start": 1,
+        "total": 1
+       }
+      },
+      "reactionElements": [],
+      "showPremiumAnalytics": true,
+      "showShareButton": true,
+      "socialPermissions": {
+       "canPostComments": true,
+       "canReact": true,
+       "canShare": true,
+       "dashEntityUrn": "urn:li:fsd_socialPermissions:(urn:li:activity:ID180,urn:li:fsd_profile:ID2)",
+       "entityUrn": "urn:li:fs_socialPermissions:(urn:li:activity:ID180,urn:li:fs_profile:(ID2,ID15))",
+       "messagePermission": "redacted"
+      },
+      "socialUpdateType": "redacted",
+      "threadId": "redacted",
+      "totalShares": 1,
+      "totalSocialActivityCounts": {
+       "dashEntityUrn": "urn:li:fsd_socialActivityCounts:urn:li:activity:ID180",
+       "entityUrn": "urn:li:fs_socialActivityCounts:urn:li:activity:ID180",
+       "liked": false,
+       "numComments": 1,
+       "numImpressions": 1,
+       "numLikes": 1,
+       "numShares": 1,
+       "numViews": 1,
+       "reactionTypeCounts": [
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        },
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        }
+       ],
+       "socialDetailEntityUrn": "urn:li:fs_socialDetail:urn:li:activity:ID180",
+       "urn": "urn:li:activity:ID180"
+      },
+      "urn": "urn:li:activity:ID180"
+     },
+     "updateMetadata": {
+      "actionTriggerEnabled": false,
+      "actionsPosition": "redacted",
+      "detailPageType": "redacted",
+      "excludedFromSeen": false,
+      "rootShare": true,
+      "shareAudience": "redacted",
+      "shareUrn": "urn:li:share:ID181",
+      "trackingData": {
+       "requestId": "redacted",
+       "trackingId": "redacted"
+      },
+      "updateActions": {
+       "dashEntityUrn": "urn:li:fsd_updateActions:(urn:li:activity:ID180,ID8,ID9,urn:li:reason:ID14,urn:li:adCreative:ID14)",
+       "entityUrn": "urn:li:ID16:(urn:li:activity:ID180,ID8,ID9,ID14,ID14)"
+      },
+      "urn": "urn:li:activity:ID180"
+     }
+    },
+    {
+     "actor": {
+      "description": {
+       "accessibilityText": "redacted",
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "image": {
+       "accessibilityTextAttributes": [],
+       "attributes": [
+        {
+         "miniProfile": {
+          "backgroundImage": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID1",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "dashEntityUrn": "urn:li:fsd_profile:ID2",
+          "entityUrn": "urn:li:fs_miniProfile:ID2",
+          "firstName": "redacted",
+          "lastName": "redacted",
+          "objectUrn": "urn:li:member:ID3",
+          "occupation": "redacted",
+          "picture": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID4",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "publicIdentifier": "redacted",
+          "trackingId": "redacted"
+         },
+         "sourceType": "redacted"
+        }
+       ]
+      },
+      "name": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "length": 1,
+         "miniProfile": {
+          "backgroundImage": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID1",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "dashEntityUrn": "urn:li:fsd_profile:ID2",
+          "entityUrn": "urn:li:fs_miniProfile:ID2",
+          "firstName": "redacted",
+          "lastName": "redacted",
+          "objectUrn": "urn:li:member:ID3",
+          "occupation": "redacted",
+          "picture": {
+           "com.linkedin.common.VectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID4",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "publicIdentifier": "redacted",
+          "trackingId": "redacted"
+         },
+         "start": 1,
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "navigationContext": {
+       "accessibilityText": "redacted",
+       "actionTarget": "https://redacted.invalid/",
+       "trackingActionType": "redacted"
+      },
+      "subDescription": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "artDecoIcon": "redacted",
+         "length": 1,
+         "start": 1,
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "supplementaryActorInfo": {
+       "accessibilityText": "redacted",
+       "attributes": [
+        {
+         "length": 1,
+         "start": 1,
+         "systemImage": "redacted",
+         "type": "redacted"
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "urn": "urn:li:member:ID3"
+     },
+     "commentary": {
+      "numLines": 1,
+      "text": {
+       "text": "redacted",
+       "textDirection": "redacted"
+      }
+     },
+     "content": {
+      "com.linkedin.voyager.feed.render.ImageComponent": {
+       "images": [
+        {
+         "accessibilityText": "",
+         "accessibilityTextAttributes": [],
+         "accessibilityTextSourceType": "redacted",
+         "attributes": [
+          {
+           "displayAspectRatio": 1.5,
+           "mediaUrn": "urn:li:digitalmediaAsset:ID182",
+           "sourceType": "redacted",
+           "useCropping": true,
+           "vectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID182",
+            "rootUrl": "https://redacted.invalid/"
+           }
+          }
+         ],
+         "editableAccessibilityText": true
+        }
+       ],
+       "showTemplateCta": false
+      }
+     },
+     "dashEntityUrn": "urn:li:fsd_update:(urn:li:activity:ID183,ID8,ID9,ID10,ID11)",
+     "entityUrn": "urn:li:ID12:(urn:li:activity:ID183,ID8,ID9,ID10,ID11)",
+     "socialContent": {
+      "shareUrl": "https://redacted.invalid/",
+      "updateSaveActionToolTipLegoTrackingToken": "redacted"
+     },
+     "socialDetail": {
+      "allowedCommentersScope": "redacted",
+      "commentingDisabled": false,
+      "comments": {
+       "elements": [],
+       "paging": {
+        "count": 1,
+        "links": [],
+        "start": 1,
+        "total": 1
+       }
+      },
+      "dashEntityUrn": "urn:li:fsd_socialDetail:(urn:li:activity:ID183,urn:li:activity:ID183,urn:li:highlightedReply:ID14)",
+      "entityUrn": "urn:li:fs_socialDetail:urn:li:activity:ID183",
+      "hideFirstPrompt": false,
+      "liked": false,
+      "likes": {
+       "elements": [],
+       "paging": {
+        "count": 1,
+        "links": [],
+        "start": 1,
+        "total": 1
+       }
+      },
+      "reactionElements": [],
+      "showPremiumAnalytics": true,
+      "showShareButton": true,
+      "socialPermissions": {
+       "canPostComments": true,
+       "canReact": true,
+       "canShare": true,
+       "dashEntityUrn": "urn:li:fsd_socialPermissions:(urn:li:activity:ID183,urn:li:fsd_profile:ID2)",
+       "entityUrn": "urn:li:fs_socialPermissions:(urn:li:activity:ID183,urn:li:fs_profile:(ID2,ID15))",
+       "messagePermission": "redacted"
+      },
+      "socialUpdateType": "redacted",
+      "threadId": "redacted",
+      "totalShares": 1,
+      "totalSocialActivityCounts": {
+       "dashEntityUrn": "urn:li:fsd_socialActivityCounts:urn:li:activity:ID183",
+       "entityUrn": "urn:li:fs_socialActivityCounts:urn:li:activity:ID183",
+       "liked": false,
+       "numComments": 1,
+       "numImpressions": 1,
+       "numLikes": 1,
+       "numShares": 1,
+       "numViews": 1,
+       "reactionTypeCounts": [
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        },
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        },
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        }
+       ],
+       "socialDetailEntityUrn": "urn:li:fs_socialDetail:urn:li:activity:ID183",
+       "urn": "urn:li:activity:ID183"
+      },
+      "urn": "urn:li:activity:ID183"
+     },
+     "updateMetadata": {
+      "actionTriggerEnabled": false,
+      "actionsPosition": "redacted",
+      "detailPageType": "redacted",
+      "excludedFromSeen": false,
+      "rootShare": true,
+      "shareAudience": "redacted",
+      "shareUrn": "urn:li:share:ID184",
+      "trackingData": {
+       "requestId": "redacted",
+       "trackingId": "redacted"
+      },
+      "updateActions": {
+       "dashEntityUrn": "urn:li:fsd_updateActions:(urn:li:activity:ID183,ID8,ID9,urn:li:reason:ID14,urn:li:adCreative:ID14)",
+       "entityUrn": "urn:li:ID16:(urn:li:activity:ID183,ID8,ID9,ID14,ID14)"
+      },
+      "urn": "urn:li:activity:ID183"
+     }
+    }
+   ],
+   "metadata": {
+    "feedMobileRelevanceModel": "redacted",
+    "id": "redacted",
+    "newRelevanceFeed": false,
+    "paginationToken": "redacted",
+    "queryAfterTime": 1748143660488,
+    "type": "redacted"
+   },
+   "paging": {
+    "count": 1,
+    "links": [],
+    "start": 1
+   }
+  }
+ }
+}

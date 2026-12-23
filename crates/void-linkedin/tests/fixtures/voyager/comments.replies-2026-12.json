@@ -1,0 +1,332 @@
+{
+ "data": {
+  "socialDashCommentsBySocialDetail": {
+   "elements": [
+    {
+     "actions": [
+      "redacted",
+      "redacted",
+      "redacted",
+      "redacted",
+      "redacted"
+     ],
+     "annotation": null,
+     "annotationActionType": null,
+     "commentary": {
+      "accessibilityText": null,
+      "redacted": [
+       {
+        "detailData": {
+         "color": null,
+         "companyName": null,
+         "epoch": null,
+         "groupName": null,
+         "hashtag": null,
+         "hyperlink": null,
+         "hyperlinkOpenExternally": null,
+         "icon": null,
+         "jobPostingName": null,
+         "learningCourseName": null,
+         "listItemStyle": null,
+         "listStyle": null,
+         "organizationalPageName": null,
+         "profileFamiliarName": null,
+         "profileFullName": null,
+         "profileMention": {
+          "entityUrn": "urn:li:fsd_profile:ID1"
+         },
+         "schoolName": null,
+         "stringFieldReference": null,
+         "style": null,
+         "systemImage": null,
+         "textLink": null
+        },
+        "length": 1,
+        "start": 1
+       },
+       {
+        "detailData": {
+         "color": null,
+         "companyName": null,
+         "epoch": null,
+         "groupName": null,
+         "hashtag": null,
+         "hyperlink": "https://redacted.invalid/",
+         "hyperlinkOpenExternally": null,
+         "icon": null,
+         "jobPostingName": null,
+         "learningCourseName": null,
+         "listItemStyle": null,
+         "listStyle": null,
+         "organizationalPageName": null,
+         "profileFamiliarName": null,
+         "profileFullName": null,
+         "profileMention": null,
+         "schoolName": null,
+         "stringFieldReference": null,
+         "style": null,
+         "systemImage": null,
+         "textLink": null
+        },
+        "length": 1,
+        "start": 1
+       }
+      ],
+      "text": "redacted",
+      "textDirection": "redacted"
+     },
+     "commenter": {
+      "accessibilityText": "redacted",
+      "actor": {
+       "companyUrn": null,
+       "profileUrn": {
+        "entityUrn": "urn:li:fsd_profile:ID2"
+       },
+       "school": null
+      },
+      "author": true,
+      "commenterProfileId": "redacted",
+      "followAction": null,
+      "image": {
+       "accessibilityText": "redacted",
+       "accessibilityTextAttributes": [],
+       "accessibilityTextSourceType": null,
+       "actionTarget": null,
+       "attributes": [
+        {
+         "detailData": {
+          "companyLogo": null,
+          "ghostImage": null,
+          "groupLogo": null,
+          "icon": null,
+          "imageUrl": null,
+          "nonEntityCompanyLogo": null,
+          "nonEntityGroupLogo": null,
+          "nonEntityProfessionalEventLogo": null,
+          "nonEntityProfilePicture": {
+           "profile": {
+            "entityUrn": "urn:li:fsd_profile:ID2"
+           },
+           "ringStatus": null,
+           "vectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "attribution": null,
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID3",
+            "redacted": null,
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "nonEntitySchoolLogo": null,
+          "organizationalPageLogo": null,
+          "professionalEventLogo": null,
+          "profilePicture": null,
+          "profilePictureWithRingStatus": null,
+          "profilePictureWithoutFrame": null,
+          "schoolLogo": null,
+          "systemImage": null,
+          "vectorImage": null
+         },
+         "displayAspectRatio": null,
+         "scalingType": null,
+         "tapTargets": [],
+         "tintColor": null
+        }
+       ],
+       "editableAccessibilityText": false,
+       "totalCount": null
+      },
+      "navigationUrl": "https://redacted.invalid/",
+      "subtitle": "redacted",
+      "supplementaryActorInfo": {
+       "accessibilityText": "redacted",
+       "redacted": [
+        {
+         "detailData": {
+          "color": null,
+          "companyName": null,
+          "epoch": null,
+          "groupName": null,
+          "hashtag": null,
+          "hyperlink": null,
+          "hyperlinkOpenExternally": null,
+          "icon": null,
+          "jobPostingName": null,
+          "learningCourseName": null,
+          "listItemStyle": null,
+          "listStyle": null,
+          "organizationalPageName": null,
+          "profileFamiliarName": null,
+          "profileFullName": null,
+          "profileMention": null,
+          "schoolName": null,
+          "stringFieldReference": null,
+          "style": null,
+          "systemImage": "redacted",
+          "textLink": null
+         },
+         "length": 1,
+         "start": 1
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "title": {
+       "accessibilityText": null,
+       "redacted": [],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "trackingActionType": "redacted",
+      "trackingId": "redacted",
+      "urn": "urn:li:member:ID4"
+     },
+     "connectAction": null,
+     "content": null,
+     "contributed": false,
+     "createdAt": 1729418144364,
+     "displayReason": "redacted",
+     "edited": false,
+     "entityUrn": "urn:li:fsd_comment:(ID5,urn:li:ugcPost:ID6)",
+     "followAction": {
+      "companyFollowingTrackingContext": null,
+      "followTrackingActionType": "redacted",
+      "followingState": {
+       "entityUrn": "urn:li:fsd_followingState:urn:li:fsd_profile:ID2",
+       "followeeCount": null,
+       "followerCount": null,
+       "following": true,
+       "followingType": "redacted",
+       "preDashFollowingInfoUrn": "urn:li:fs_followingInfo:urn:li:member:ID2",
+       "trackingUrn": "urn:li:member:ID4"
+      },
+      "muteTrackingActionType": null,
+      "type": "redacted",
+      "unfollowTrackingActionType": "redacted",
+      "unmuteTrackingActionType": null
+     },
+     "headline": null,
+     "hideCommentAction": {
+      "entityUrn": "urn:li:fsd_hideCommentAction:urn:li:fsd_comment:(ID5,urn:li:ugcPost:ID6)",
+      "hideTrackingActionType": "redacted",
+      "preDashEntityUrn": "urn:li:fs_hideCommentAction:urn:li:fs_objectComment:(ID5,ID7:ID6)"
+     },
+     "parentComment": {
+      "entityUrn": "urn:li:fsd_comment:(ID8,urn:li:ugcPost:ID6)"
+     },
+     "parentCommentBackendUrn": "urn:li:comment:(ID7:ID6,ID8)",
+     "permalink": "https://redacted.invalid/",
+     "pinned": false,
+     "predashEntityUrn": "urn:li:fs_objectComment:(ID5,ID7:ID6)",
+     "rootSocialPermissions": null,
+     "socialDetail": {
+      "allowedCommentersScope": "redacted",
+      "comments": {
+       "elements": [],
+       "metadata": {
+        "annotation": null,
+        "nextStartOffset": null,
+        "paginationToken": null,
+        "replyNextCursor": null,
+        "replyPreviousCursor": null,
+        "socialActivityCounts": {
+         "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID7:ID6,ID5)"
+        },
+        "sortOrder": "redacted",
+        "updatedCommentCount": 1
+       },
+       "paging": {
+        "count": 1,
+        "start": 1,
+        "total": 1
+       }
+      },
+      "commentsTopicUrn": null,
+      "defaultRepliesSortOrder": null,
+      "entityUrn": "urn:li:fsd_socialDetail:(urn:li:comment:(ID7:ID6,ID5),urn:li:comment:(ID7:ID6,ID5),urn:li:highlightedReply:ID9)",
+      "hideFirstPrompt": false,
+      "hideSocialCountsIfAllowed": false,
+      "preDashEntityUrn": "urn:li:fs_socialDetail:urn:li:comment:(ID7:ID6,ID5)",
+      "quickComments": [],
+      "reactionsOnCommentsTopicUrn": null,
+      "reshareUpdateUrn": null,
+      "showPremiumAnalytics": false,
+      "socialPermissions": {
+       "canPostComments": true,
+       "canReact": true,
+       "canShare": false,
+       "entityUrn": "urn:li:fsd_socialPermissions:(urn:li:comment:(ID7:ID6,ID5),urn:li:fsd_profile:ID10)",
+       "messagePermission": "redacted",
+       "preDashEntityUrn": "urn:li:fs_socialPermissions:(urn:li:comment:(ID7:ID6,ID5),urn:li:fs_profile:(ID10,ID11))"
+      },
+      "socialUpdateType": null,
+      "threadUrn": "urn:li:comment:(ID7:ID6,ID5)",
+      "totalSocialActivityCounts": {
+       "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID7:ID6,ID5)",
+       "highlightedReactorName": null,
+       "liked": false,
+       "numComments": 1,
+       "numImpressions": null,
+       "numLikes": 1,
+       "numShares": null,
+       "numViews": null,
+       "preDashEntityUrn": "urn:li:fs_socialActivityCounts:urn:li:comment:(ID7:ID6,ID5)",
+       "reacted": null,
+       "reactionByOrganizationActor": null,
+       "reactionTypeCounts": [],
+       "urn": "urn:li:comment:(ID7:ID6,ID5)"
+      }
+     },
+     "threadUrn": null,
+     "timeOffset": 1,
+     "trackingId": null,
+     "translation": null,
+     "urn": "urn:li:comment:(ID7:ID6,ID5)"
+    }
+   ],
+   "metadata": {
+    "annotation": null,
+    "nextStartOffset": null,
+    "paginationToken": null,
+    "pinnedComments": [],
+    "replyNextCursor": null,
+    "replyPreviousCursor": null,
+    "socialActivityCounts": {
+     "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID7:ID6,ID8)"
+    },
+    "sortOrder": "redacted",
+    "updatedCommentCount": 1
+   },
+   "paging": {
+    "count": 1,
+    "start": 1,
+    "total": 1
+   }
+  }
+ }
+}

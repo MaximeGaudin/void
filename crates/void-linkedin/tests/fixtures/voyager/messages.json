@@ -673,7 +673,30 @@
        "vectorImage": null,
        "video": {
         "duration": 1,
-        "progressiveStreams": []
+        "progressiveStreams": [
+         {
+          "width": 320,
+          "height": 1,
+          "bitRate": 1,
+          "mediaType": "video/mp4",
+          "streamingLocations": [
+           {
+            "url": "https://redacted.invalid/320"
+           }
+          ]
+         },
+         {
+          "width": 640,
+          "height": 1,
+          "bitRate": 1,
+          "mediaType": "video/mp4",
+          "streamingLocations": [
+           {
+            "url": "https://redacted.invalid/640"
+           }
+          ]
+         }
+        ]
        },
        "videoMeeting": null
       }
@@ -842,6 +865,91 @@
         },
         "profilePicture": null
        }
+      }
+     }
+    },
+    {
+     "_type": "com.linkedin.messenger.Message",
+     "entityUrn": "urn:li:msg_message:(urn:li:fsd_profile:ID1,2-ID33)",
+     "backendConversationUrn": "urn:li:messagingThread:2-ID10",
+     "deliveredAt": 1749999996000,
+     "body": {
+      "_type": "com.linkedin.pemberly.text.AttributedText",
+      "attributes": [],
+      "text": ""
+     },
+     "subject": null,
+     "messageBodyRenderFormat": "DEFAULT",
+     "renderContent": [
+      {
+       "audio": null,
+       "awayMessage": null,
+       "callMessageContent": null,
+       "externalMedia": {
+        "title": "redacted",
+        "media": {
+         "url": "https://redacted.invalid/gif",
+         "originalWidth": 1,
+         "originalHeight": 1
+        }
+       },
+       "file": null,
+       "forwardedMessageContent": null,
+       "hostUrnData": null,
+       "repliedMessageContent": null,
+       "unavailableContent": null,
+       "vectorImage": null,
+       "video": null,
+       "videoMeeting": null
+      }
+     ],
+     "renderContentFallbackText": null,
+     "reactionSummaries": [],
+     "sender": {
+      "_type": "com.linkedin.messenger.MessagingParticipant",
+      "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID2",
+      "participantType": {
+       "member": {
+        "profileUrl": "https://redacted.invalid/",
+        "firstName": {
+         "_type": "com.linkedin.pemberly.text.AttributedText",
+         "attributes": [],
+         "text": "Bob"
+        },
+        "lastName": {
+         "_type": "com.linkedin.pemberly.text.AttributedText",
+         "attributes": [],
+         "text": "Lee"
+        },
+        "headline": {
+         "_type": "com.linkedin.pemberly.text.AttributedText",
+         "attributes": [],
+         "text": "redacted"
+        },
+        "distance": "DISTANCE_1",
+        "pronoun": null,
+        "profilePicture": {
+         "_type": "com.linkedin.common.VectorImage",
+         "rootUrl": "https://redacted.invalid/",
+         "artifacts": [
+          {
+           "width": 100,
+           "height": 100,
+           "expiresAt": 1750000000000,
+           "fileIdentifyingUrlPathSegment": "small"
+          },
+          {
+           "width": 400,
+           "height": 400,
+           "expiresAt": 1750000000000,
+           "fileIdentifyingUrlPathSegment": "large"
+          }
+         ]
+        }
+       },
+       "organization": null,
+       "custom": null,
+       "agent": null
       }
      }
     }

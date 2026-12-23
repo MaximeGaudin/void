@@ -9,11 +9,11 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::contract::{
-    read_object, read_page, visit, Field, Issue, Kind, Need, Page, PageSpec, Severity,
-    CONVERSATIONS, ME, MESSAGES_BEFORE, MESSAGES_PREVIOUS,
+    read_object, read_page, visit, Field, Issue, Kind, Need, Page, PageSpec, Severity, COMMENTS,
+    CONVERSATIONS, ME, MESSAGES_BEFORE, MESSAGES_PREVIOUS, POSTS,
 };
 use super::shape::shape;
-use super::types::{Collection, Conversation, Me, Message};
+use super::types::{Collection, Comment, Conversation, Me, Message, Post};
 
 /// `(file name, content)` of the fixtures of one response.
 fn fixtures(name: &str) -> Vec<(String, Value)> {
@@ -104,7 +104,7 @@ fn messages(root: Value, spec: &PageSpec) -> Option<Outcome> {
                 m.id(),
                 m.delivered_at,
                 m.text(),
-                m.media_type(),
+                (m.media_type(), m.attachments()),
                 m.is_recalled(),
                 (
                     m.sender.id(),
@@ -117,11 +117,39 @@ fn messages(root: Value, spec: &PageSpec) -> Option<Outcome> {
     })
 }
 
+fn posts(root: Value) -> Option<Outcome> {
+    outcome(read_page(root, &POSTS), |p: &Post| {
+        format!(
+            "{:?}",
+            (
+                (p.thread(), p.url(), p.text(), p.comment_count()),
+                (&p.actor.urn, &p.social_detail.dash_entity_urn),
+            )
+        )
+    })
+}
+
+fn comments(root: Value) -> Option<Outcome> {
+    outcome(read_page(root, &COMMENTS), |c: &Comment| {
+        let who = &c.commenter;
+        format!(
+            "{:?}",
+            (
+                (c.id(), c.created_at, &c.commentary.text, c.reply_count()),
+                (who.id(), &who.title.text, &who.navigation_url),
+                (who.avatar_url(), &c.social_detail.entity_urn),
+            )
+        )
+    })
+}
+
 type Reader = fn(Value) -> Option<Outcome>;
 
 const PAGES: &[(&PageSpec, Reader)] = &[
     (&CONVERSATIONS, conversations),
     (&MESSAGES_BEFORE, |v| messages(v, &MESSAGES_BEFORE)),
+    (&POSTS, posts),
+    (&COMMENTS, comments),
     (&MESSAGES_PREVIOUS, |v| messages(v, &MESSAGES_PREVIOUS)),
 ];
 
@@ -254,6 +282,7 @@ fn what_is_read_from_the_fixtures() {
             ("Unsupported content", ""),
             ("Custom", ""),
             ("Agent", ""),
+            ("", "image"),
         ]
     );
     assert_eq!(page.elements.iter().filter(|m| m.is_recalled()).count(), 1);
@@ -262,7 +291,7 @@ fn what_is_read_from_the_fixtures() {
 /// The table covers what the fixtures hold, or its cases would be empty.
 #[test]
 fn every_field_of_the_contract_is_in_a_fixture() {
-    for (spec, _) in PAGES.iter().take(2) {
+    for (spec, _) in PAGES.iter().take(4) {
         for field in spec.fields {
             let present: usize = fixtures(spec.name)
                 .iter()
@@ -527,7 +556,7 @@ fn ids_of_another_kind_are_reported() {
             }
             let mut root = root.clone();
             on_field(&mut root, spec, field.path, &mut |v| {
-                *v = "urn:li:msg_other:ID1".into();
+                *v = "urn:other:ID1".into();
             });
             let after = read(root).unwrap();
             let reported = after.issues.iter().any(|i| i.path == field.path);
