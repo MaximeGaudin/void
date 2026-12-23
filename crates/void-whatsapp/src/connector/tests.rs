@@ -2745,3 +2745,49 @@ fn reactions_listed_in_the_history_are_imported() {
     live(&db, "R", GROUP, CAROL, &reaction_msg("G", ""));
     assert_eq!(import(GROUP, "G", group()), imported[1..]);
 }
+
+// -- text that goes with a file --
+
+#[test]
+fn a_document_carries_its_caption() {
+    let document = |caption| {
+        media::media_message(
+            media::prepare_media("report.pdf", vec![0]),
+            fake_upload(),
+            caption,
+            "report.pdf",
+            quoting("Q").map(|b| *b),
+        )
+    };
+    let msg = document(Some("the Q3 report"));
+    assert!(msg.document_message.is_none());
+    let inner = msg.document_with_caption_message.as_ref().unwrap();
+    let doc = inner.message.as_ref().unwrap().document_message.as_ref();
+    assert_eq!(doc.unwrap().caption.as_deref(), Some("the Q3 report"));
+    // What is stored for the send.
+    assert_eq!(
+        extract::extract_text(&msg).as_deref(),
+        Some("the Q3 report")
+    );
+    assert_eq!(extract::extract_quoted_id(&msg).as_deref(), Some("Q"));
+    assert_eq!(
+        extract::extract_media_metadata(&msg).unwrap()["file_name"],
+        "report.pdf"
+    );
+    assert!(document(Some(" ")).document_message.is_some());
+}
+
+#[test]
+fn only_the_text_of_an_audio_file_is_sent_apart() {
+    let after = |file: &str, caption| media::text_after_file(file.as_ref(), caption);
+    assert_eq!(
+        after("/tmp/memo.mp3", Some("listen")).as_deref(),
+        Some("listen")
+    );
+    assert_eq!(after("/tmp/memo.mp3", Some(" ")), None);
+    assert_eq!(after("/tmp/memo.mp3", None), None);
+    // These carry their caption.
+    for file in ["a.pdf", "a.jpg", "a.mp4", "a.wav"] {
+        assert_eq!(after(file, Some("look")), None, "{file}");
+    }
+}

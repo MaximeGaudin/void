@@ -3,7 +3,9 @@
 use anyhow::Context;
 use wa_rs::client::Client;
 use wa_rs::download::MediaType as WaMediaType;
-use wa_rs_proto::whatsapp::message::{AudioMessage, DocumentMessage, ImageMessage, VideoMessage};
+use wa_rs_proto::whatsapp::message::{
+    AudioMessage, DocumentMessage, FutureProofMessage, ImageMessage, VideoMessage,
+};
 use wa_rs_proto::whatsapp::{ContextInfo, Message as WaMessage};
 
 use super::WhatsAppConnector;
@@ -336,6 +338,16 @@ pub(crate) async fn upload_and_build_media_message(
     ))
 }
 
+/// The text to send after a file as a message of its own: WhatsApp has no
+/// caption on an audio file. `None` when the file carries it itself.
+pub(crate) fn text_after_file(path: &std::path::Path, caption: Option<&str>) -> Option<String> {
+    let filename = path.file_name()?.to_str()?;
+    let (media_type, _) = determine_media_type(filename);
+    caption
+        .filter(|c| media_type == WaMediaType::Audio && !c.trim().is_empty())
+        .map(str::to_string)
+}
+
 /// The message announcing uploaded media. Pure: the upload already happened.
 /// `prepared.data` is not used (the bytes are on the media server).
 pub(crate) fn media_message(
@@ -402,8 +414,9 @@ pub(crate) fn media_message(
             })),
             ..Default::default()
         },
-        _ => WaMessage {
-            document_message: Some(Box::new(DocumentMessage {
+        _ => {
+            let caption = caption.filter(|c| !c.trim().is_empty());
+            let document = DocumentMessage {
                 url: Some(upload.url),
                 direct_path: Some(upload.direct_path),
                 media_key: Some(upload.media_key),
@@ -412,11 +425,25 @@ pub(crate) fn media_message(
                 file_length: Some(upload.file_length),
                 mimetype: Some(mime),
                 file_name: Some(filename.to_string()),
+                caption: caption.map(str::to_string),
                 context_info: context_info.map(Box::new),
                 ..Default::default()
-            })),
-            ..Default::default()
-        },
+            };
+            let message = WaMessage {
+                document_message: Some(Box::new(document)),
+                ..Default::default()
+            };
+            if caption.is_none() {
+                return message;
+            }
+            // WhatsApp puts a document that has a caption in this wrapper.
+            WaMessage {
+                document_with_caption_message: Some(Box::new(FutureProofMessage {
+                    message: Some(Box::new(message)),
+                })),
+                ..Default::default()
+            }
+        }
     }
 }
 

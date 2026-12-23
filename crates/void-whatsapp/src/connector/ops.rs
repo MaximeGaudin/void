@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tracing::{debug, info, warn};
@@ -10,10 +11,10 @@ use void_core::reactions::{ReactionChange, ReactionRequest};
 use wa_rs::client::Client;
 use wa_rs::send::SendOptions;
 use wa_rs::Jid;
-use wa_rs_proto::whatsapp::ContextInfo;
+use wa_rs_proto::whatsapp::{ContextInfo, Message as WaMessage};
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
-use super::media::{download_media_with_client, upload_and_build_media_message};
+use super::media::{download_media_with_client, text_after_file, upload_and_build_media_message};
 use super::reaction::{build_reaction, own_reaction, reaction_emoji};
 use super::self_chat::OwnIdentity;
 use super::send::{address_dm_by_phone, build_wa_message, normalize_recipient, parse_jid};
@@ -156,23 +157,45 @@ impl WhatsAppConnector {
             }
             _ => build_wa_message(&content, context_info)?,
         };
+        let text_after = match &content {
+            MessageContent::File { path, caption, .. } => text_after_file(path, caption.as_deref()),
+            MessageContent::Text { .. } => None,
+        };
 
-        // The timeout covers the stanza write; the media upload above has its
-        // own size-proportional deadline.
-        let msg_id = with_send_timeout(
-            &self.config_id,
-            client.send_message_with_options(jid, msg.clone(), SendOptions::default()),
-        )
-        .await?;
-        confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
-        debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp message sent via sync");
         let sent_to = if self_chat {
             SentTo::SelfChat(target)
         } else {
             SentTo::Chat(&chat_jid)
         };
-        self.record_sent(&client, sent_to, &msg_id, &msg).await;
+        let msg_id = self.deliver(&client, jid.clone(), msg, sent_to).await?;
+        if let Some(text) = text_after {
+            let msg = build_wa_message(&MessageContent::from_text(&text), None)?;
+            self.deliver(&client, jid, msg, sent_to)
+                .await
+                .context("the audio file was sent, but not the text that goes with it")?;
+        }
         super::presence::schedule_unavailable(Arc::clone(&client));
+        Ok(msg_id)
+    }
+
+    /// Write one message, make sure the server read it, and store it.
+    async fn deliver(
+        &self,
+        client: &Client,
+        jid: Jid,
+        msg: WaMessage,
+        sent_to: SentTo<'_>,
+    ) -> anyhow::Result<String> {
+        // The timeout covers the stanza write; a media upload has its own
+        // size-proportional deadline.
+        let msg_id = with_send_timeout(
+            &self.config_id,
+            client.send_message_with_options(jid, msg.clone(), SendOptions::default()),
+        )
+        .await?;
+        confirm_stream_past_write(client, &self.config_id, &msg_id).await?;
+        debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp message sent via sync");
+        self.record_sent(client, sent_to, &msg_id, &msg).await;
         Ok(msg_id)
     }
 

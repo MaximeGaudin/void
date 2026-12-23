@@ -34,6 +34,8 @@ Reactions work in direct chats and groups (`void react`, see [Reactions](command
 
 A message edited or deleted for everyone is updated or deleted in the store too. When a group admin deletes someone else's message, void asks WhatsApp whether they are an admin and keeps the message if it cannot tell.
 
+The `--message` sent with a `--file` is its caption. WhatsApp has no caption on audio files: there the text follows as a second message.
+
 ## Telegram
 
 No external credentials are required to start.
