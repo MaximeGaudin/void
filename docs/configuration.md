@@ -226,6 +226,10 @@ Everything lives locally under `store.path` — no external database, no Docker:
 | `whatsapp-<connection-id>.db` | WhatsApp session |
 | `telegram-<connection-id>.json` | Telegram session |
 | `<connection-id>-token.json` | OAuth2 token cache (Gmail, Calendar) |
+| `files/` | Files downloaded by the sync daemon (Slack) |
+| `downloads/` | Where the agents of hooks and MCP clients may save what they download |
+| `staging/` | Files in transit from and to the clients of a [remote store](remote-store.md) |
+| `void-sync.log` | Log of the daemon started with `void sync start --daemon`. Past 20 MB it is moved to `void-sync.log.1`, which replaces the previous one. The log file of a launchd or systemd service is limited the same way, next to itself |
 | `LOCK` | Single-instance lock: the running sync daemon holds an OS advisory lock on it (and writes its PID in it). A file left behind by a crash is harmless |
 
 The config file lives at the platform config path (above), separate from the store.
