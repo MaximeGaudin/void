@@ -93,6 +93,9 @@ impl WhatsAppConnector {
                     data_base64: STANDARD.encode(data),
                 })
             }
+            RpcMethod::DownloadMessage { .. } => {
+                anyhow::bail!("a WhatsApp file is downloaded with the keys of its message")
+            }
             RpcMethod::DownloadMediaToFile { params, path } => {
                 let out = std::path::PathBuf::from(&path);
                 if !out.is_absolute() {

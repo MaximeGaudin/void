@@ -34,6 +34,10 @@ const EVENT_SUBSCRIPTION_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 /// Pause before reopening the socket after a disconnect.
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
+/// A connection that ends sooner than this counts as a failed one, but for the
+/// first: Slack accepts and drops at once an app that has too many of them.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
 /// Socket connection timing (overridable in tests).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SocketTiming {
@@ -182,11 +186,13 @@ impl SlackConnector {
             if retry {
                 failures += 1;
                 let delay = timing.history_backoff(failures);
-                let _ = tokio::time::timeout(delay, work.connected.notified()).await;
+                let reconnected = tokio::time::timeout(delay, work.connected.notified()).await;
+                self.scope_next_pass(reconnected.is_err());
                 tokio::time::sleep_until(started + timing.history_retry).await;
             } else {
                 failures = 0;
                 starting = false;
+                self.scope_next_pass(false);
                 work.connected.notified().await;
                 tokio::time::sleep_until(started + timing.history_gap).await;
             }
@@ -195,7 +201,11 @@ impl SlackConnector {
 
     /// Read what the socket did not deliver. Returns the number of
     /// conversations that could not be read.
-    async fn history_pass(&self, db: &Database, starting: bool) -> anyhow::Result<usize> {
+    pub(crate) async fn history_pass(
+        &self,
+        db: &Database,
+        starting: bool,
+    ) -> anyhow::Result<usize> {
         let backfill_done = db
             .get_sync_state(&self.connection_id, BACKFILL_DONE_KEY)?
             .is_some();
@@ -243,6 +253,7 @@ impl SlackConnector {
 
         let timing = self.socket_timing;
         let mut failures = 0u32;
+        let mut short_lived = 0u32;
         loop {
             if cancel.is_cancelled() {
                 info!(connection_id = %self.connection_id, "Slack sync cancelled");
@@ -308,6 +319,7 @@ impl SlackConnector {
                 }
             };
             failures = 0;
+            let connected_at = tokio::time::Instant::now();
             void_core::status!("[slack:{}] Socket Mode connected", self.connection_id);
             let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -415,10 +427,18 @@ impl SlackConnector {
             if idle_timeout_triggered {
                 work.repair.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            short_lived = match connected_at.elapsed() < STABLE_AFTER {
+                true => short_lived + 1,
+                false => 0,
+            };
+            let pause = match short_lived {
+                0 | 1 => RECONNECT_DELAY,
+                n => timing.backoff(n - 1),
+            };
             void_core::status!("[slack:{}] reconnecting Socket Mode", self.connection_id);
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+                _ = tokio::time::sleep(pause) => {}
             }
         }
     }
@@ -517,7 +537,7 @@ impl SlackConnector {
                     db.message_exists(&self.connection_id, &external_id),
                     Ok(false)
                 ) {
-                    debug!(external_id, "edit of a message that is not stored");
+                    self.keep_edit(db, inner, channel_id, &external_id);
                 } else {
                     self.store_live_message(inner, channel_id, db).await;
                 }
@@ -531,6 +551,39 @@ impl SlackConnector {
                 self.store_live_message(event, channel_id, db).await;
             }
             st => debug!(subtype = ?st, "ignoring message subtype"),
+        }
+    }
+
+    /// The edit of a message that is not stored: its history page may have been
+    /// read before the edit, and be stored after it. The new text waits.
+    fn keep_edit(
+        &self,
+        db: &Database,
+        edited: &serde_json::Value,
+        channel_id: &str,
+        external_id: &str,
+    ) {
+        debug!(external_id, "edit of a message that is not stored");
+        let conversation_id = format!("{}-{}", self.connection_id, channel_id);
+        let edited = serde_json::from_value::<SlackMessage>(edited.clone()).ok();
+        let Some((body, at)) = edited.and_then(|msg| {
+            let conv = SlackConversation::default();
+            let nobody = HashMap::new();
+            let msg =
+                map_message_cached(&msg, &conv, &conversation_id, &self.connection_id, &nobody)?;
+            // Without a date it is not an edit: a link preview, for example.
+            Some((msg.body.clone().unwrap_or_default(), msg.edited_at()?))
+        }) else {
+            return;
+        };
+        let target = ChangeTarget {
+            connection_id: &self.connection_id,
+            external_id,
+            conversation_id: &conversation_id,
+        };
+        let change = MessageChange::Edited { body, at };
+        if let Err(e) = db.apply_message_change(target, &ChangeAuthor::Trusted, &change) {
+            warn!(connection_id = %self.connection_id, external_id, error = %e, "failed to record a Slack edit");
         }
     }
 

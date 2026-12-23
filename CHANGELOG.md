@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WhatsApp** — without the daemon, a second send, reply, reaction or download from the same `void mcp` no longer fails with "WhatsApp disconnected before connecting". The connection is closed after each one, so it cannot disturb a daemon started later.
 - **WhatsApp** — a quoted reply (`void reply --in-thread`) carries the author and the text of the message it quotes.
 - **WhatsApp** — the reactions of messages imported with the history are imported too.
+- **WhatsApp** — a note to yourself deleted or edited on the phone is updated in void too when WhatsApp names the conversation by your phone number, and such notes no longer land in a second conversation.
 - **WhatsApp** — history received while messages arrive no longer resets the name, date and unread count of a conversation.
 - **WhatsApp** — group messages that WhatsApp sends again together with an encryption key are no longer dropped.
 - **iMessage** — a reaction with an emoji of your choice is stored with that emoji instead of the word `emoji`.
@@ -130,6 +131,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, after `linkedin_backfill_days` was raised, a new message in an old conversation no longer runs `new_message` hooks for the older messages read with it.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
 - **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.
+- **Telegram** — `void download` goes through the sync daemon when it runs, as for WhatsApp. It opened the same session in a second process, and each could overwrite what the other had saved of it. After an update, restart the daemon (`void sync --restart`).
+- **Slack** — a connection that Slack accepts and closes at once is opened again after a growing delay, not twice a second.
+- **Slack** — a conversation that Slack refuses to show no longer makes void read all the others four times at each connection.
+- **Slack** — messages missed while void was stopped are read even when none is stored, for example in a quiet workspace after `retention_days`.
+- **Slack** — hooks run for messages sent during the first import, and for those missed in a new conversation when another one can never be read.
+- **Slack** — a message that is edited while void catches up keeps its new text.
+- **Slack** — a message without replies that was deleted while void was stopped or offline becomes a deleted message at the next start or reconnection. It stayed in the inbox with its text. A thread deleted meanwhile no longer makes void read its conversation again and again.
 - **Slack** — when the daemon started without network, your own messages were taken for those of others until it was restarted, and hooks ran on them.
 - **Slack** — `void conversations` moves a channel up as soon as a message arrives, instead of at the next catch-up.
 - **Slack, Telegram** — the edit of an old message that is not in void any more no longer brings it back to the inbox, with hooks, as a new message.

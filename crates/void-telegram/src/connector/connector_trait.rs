@@ -262,6 +262,20 @@ impl Connector for TelegramConnector {
         .await
     }
 
+    async fn download_media(
+        &self,
+        external_id: &str,
+        conversation_external_id: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        let message_id = super::ids::parse_message_external_id(external_id, &self.config_id)
+            .map(|r| r.msg_id())
+            .ok_or_else(|| anyhow::anyhow!("invalid message ID: {external_id}"))?;
+        let chat_id = send::strip_telegram_prefix(conversation_external_id, &self.config_id)
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conversation_external_id}"))?;
+        Ok(self.download_by_id(message_id, chat_id).await?)
+    }
+
     async fn mark_read(
         &self,
         _external_id: &str,

@@ -76,11 +76,9 @@ fn store_conversation_quiet(
     if conv.id.is_empty() {
         return Ok(0);
     }
-    let chat_jid = &if own_identity.is_self_chat(&conv.id) {
-        conv.id.clone()
-    } else {
-        jid_alias::canonical_chat_jid(db, connection_id, &conv.id, None)
-    };
+    let chat_jid = &own_identity
+        .stored_self_chat(db, connection_id, &conv.id)
+        .unwrap_or_else(|| jid_alias::canonical_chat_jid(db, connection_id, &conv.id, None));
     let is_group = chat_jid.ends_with("@g.us");
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
 
@@ -353,8 +351,11 @@ pub(super) fn live_chat_jid(
     own_identity: &OwnIdentity,
 ) -> String {
     let raw_chat_jid = info.source.chat.to_string();
-    if info.source.is_group || own_identity.is_self_chat(&raw_chat_jid) {
+    if info.source.is_group {
         return raw_chat_jid;
+    }
+    if let Some(own) = own_identity.stored_self_chat(db, connection_id, &raw_chat_jid) {
+        return own;
     }
     // The other identity of the chat: the sender's for an inbound DM,
     // the recipient's for my own.
@@ -647,11 +648,9 @@ fn store_sent_message_quiet(
     msg: &WaMessage,
     timestamp: i64,
 ) -> anyhow::Result<()> {
-    let chat_jid = &if own_identity.is_self_chat(chat_jid) {
-        chat_jid.to_string()
-    } else {
-        jid_alias::canonical_chat_jid(db, connection_id, chat_jid, None)
-    };
+    let chat_jid = &own_identity
+        .stored_self_chat(db, connection_id, chat_jid)
+        .unwrap_or_else(|| jid_alias::canonical_chat_jid(db, connection_id, chat_jid, None));
     let chat_jid = chat_jid.as_str();
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
     let conversation = match db.get_conversation(&conv_id)? {
