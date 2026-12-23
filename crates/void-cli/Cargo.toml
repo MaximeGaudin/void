@@ -67,10 +67,8 @@ async-trait = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 tempfile = { workspace = true }
-rusqlite = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 insta = { workspace = true }
-# Synthetic Messages database (iMessage download).
 rusqlite = { workspace = true }
 wiremock = { workspace = true }
