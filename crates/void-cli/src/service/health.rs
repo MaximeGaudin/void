@@ -205,6 +205,24 @@ async fn within(
     }
 }
 
+/// Why the custom emoji of a Slack connection cannot be read, as the daemon
+/// saved it. The rest of the connection works.
+pub fn emoji_warning(db: &Database, connection_id: &str) -> Option<String> {
+    let status = void_slack::connector::emoji_status(db, connection_id)?;
+    if status.missing_scope() {
+        return Some(format!(
+            "{connection_id}: no custom emoji, the Slack app lacks the user scope `emoji:read`. \
+             Add it at https://api.slack.com/apps (OAuth & Permissions > User Token Scopes), \
+             reinstall the app, put the token in void with `void setup` if it changed, then \
+             run `void sync restart`"
+        ));
+    }
+    let error = status.error?;
+    Some(format!(
+        "{connection_id}: could not read the custom emoji, void tries again within an hour: {error}"
+    ))
+}
+
 pub async fn check_connections(
     cfg: &VoidConfig,
     store_path: &Path,
@@ -229,7 +247,9 @@ pub async fn check_connections(
                 "ERROR BUILDING" => format!("ERROR BUILDING: {}", outcome.message),
                 _ => outcome.message,
             },
-            warning: outcome.warning,
+            warning: outcome
+                .warning
+                .or_else(|| db.and_then(|db| emoji_warning(db, &conn.id))),
             push: push_health(conn, db, daemon_running, now).map(|p| p.text),
             remote_changes: db.and_then(|db| waiting_changes(db, &conn.id)),
             last_poll: db.and_then(|db| last_poll(db, &conn.id)),

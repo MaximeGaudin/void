@@ -130,10 +130,10 @@ fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
 }
 
 /// Name of the outbound (message-sending) action `cmd` performs, if any.
-/// Drafts (`gmail draft ...`) are not outbound: a human still sends them.
+/// Writing a draft (`gmail draft create`) is not outbound, sending one is.
 fn outbound_action(cmd: &Command) -> Option<&'static str> {
     use commands::calendar::CalendarCommand;
-    use commands::gmail::GmailCommand;
+    use commands::gmail::{DraftAction, DraftCommand, GmailCommand};
     use commands::linkedin::{InvitationsCommand, LinkedInCommand};
     use commands::slack::SlackCommand;
     use commands::telegram::TelegramCommand;
@@ -149,6 +149,9 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
         },
         Command::Gmail(g) => match &g.command {
             GmailCommand::Forward(_) => Some("gmail forward"),
+            GmailCommand::Draft(DraftCommand {
+                action: DraftAction::Send(_),
+            }) => Some("gmail draft send"),
             _ => None,
         },
         Command::Telegram(t) => match &t.command {
@@ -846,6 +849,15 @@ mod tests {
     }
 
     #[test]
+    fn sending_a_draft_is_outbound_and_runs_on_the_server() {
+        let command = |action| parse(&["void", "gmail", "draft", action, "r-1"]).command;
+        let send = command("send").unwrap();
+        assert_eq!(outbound_action(&send), Some("gmail draft send"));
+        assert!(!context::runs_with_local_cache(&send));
+        assert_eq!(outbound_action(&command("delete").unwrap()), None);
+    }
+
+    #[test]
     fn send_with_file_uses_remote_proxy_in_remote_mode() {
         let cli = parse(&[
             "void",
@@ -911,6 +923,14 @@ mod tests {
         let cli = parse(&["void", "slack", "saved"]);
         let cmd = cli.command.as_ref().expect("command");
         assert!(context::runs_with_local_cache(cmd));
+    }
+
+    #[test]
+    fn slack_emoji_uses_local_cache() {
+        let cli = parse(&["void", "slack", "emoji", "--search", "blob"]);
+        assert!(context::runs_with_local_cache(
+            cli.command.as_ref().unwrap()
+        ));
     }
 
     #[test]

@@ -350,6 +350,15 @@ pub fn recipient(name: &str) {
     });
 }
 
+/// Subject of what is sent.
+pub fn subject(text: &str) {
+    note(|d| {
+        if let Some(action) = d.actions.first_mut() {
+            action.subject = Some(text.to_string());
+        }
+    });
+}
+
 /// The change is made in void, but not on the service: why it waits.
 pub fn waiting(reason: String) {
     note(|d| {

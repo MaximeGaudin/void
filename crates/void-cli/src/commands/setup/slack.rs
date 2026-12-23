@@ -71,6 +71,7 @@ pub(crate) async fn setup_slack(
     say!("    channels:history    — View messages in public channels");
     say!("    channels:read       — View basic channel info");
     say!("    chat:write          — Send messages as you");
+    say!("    emoji:read          — List the workspace's own emoji");
     say!("    files:read          — Download shared files");
     say!("    files:write         — Upload and share files");
     say!("    groups:history      — View messages in private channels");
@@ -127,6 +128,7 @@ pub(crate) async fn setup_slack(
     say!("    message.mpim        — Messages in group DMs");
     say!("    reaction_added      — Emoji reactions added");
     say!("    reaction_removed    — Emoji reactions removed");
+    say!("    emoji_changed       — Workspace emoji added or removed");
     say!();
     say!("  Click \"Save Changes\" at the bottom.");
     say!();

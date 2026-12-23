@@ -1,6 +1,7 @@
 //! Send guardrails for agents: a process carrying the hook marker
 //! (`VOID_HOOK`, set by the hook executor) cannot send, reply or forward
-//! unless `[hooks] allow_send = true`; Gmail drafts stay allowed.
+//! unless `[hooks] allow_send = true`; writing Gmail drafts stays allowed,
+//! sending one is not.
 //!
 //! Every case fails before any connector is built, so no network is touched.
 
@@ -181,6 +182,42 @@ fn gmail_draft_create_is_not_blocked_for_hooks() {
     // No gmail connection is configured, so it fails, but not on the guard.
     assert!(!stderr.contains(GUARD_MSG), "{stderr}");
     assert!(!stderr.contains("allowed_recipients"), "{stderr}");
+}
+
+/// Writes the hook `h` with `permissions`, then runs `gmail draft send`.
+fn send_draft_with(config: &str, permissions: &str) -> String {
+    let env = env_with_config(config);
+    let mut hook =
+        void_core::hooks::Hook::new("h", void_core::hooks::Trigger::new_message(None), "p");
+    hook.permissions = toml::from_str(permissions).expect("permissions");
+    let dir = void_core::hooks::hooks_dir_for(&env.config);
+    std::fs::remove_dir_all(&dir).expect("remove hooks");
+    void_core::hooks::create_hook(&dir, &hook, true).expect("write hook");
+    let (ok, stderr) = run(&env, Some("h"), &["gmail", "draft", "send", "r-1"]);
+    assert!(!ok);
+    stderr
+}
+
+#[test]
+fn sending_a_draft_is_a_send_for_hooks() {
+    let open = "[hooks]\nallow_send = true\n";
+    for permissions in ["", "commands = [\"gmail draft send\"]"] {
+        let stderr = send_draft_with("", permissions);
+        assert!(stderr.contains(GUARD_MSG), "{stderr}");
+    }
+    // Allowed to draft only, even where hooks may send.
+    for config in ["", open] {
+        let stderr = send_draft_with(config, "commands = [\"gmail draft\"]");
+        assert!(stderr.contains("lacks the permission"), "{stderr}");
+    }
+    // Allowed: it fails later, without a Gmail connection.
+    let own = "commands = [\"gmail draft send\"]\nallow_send = true\n\
+               allowed_recipients = [\"a@example.com\"]";
+    for (config, permissions) in [(open, ""), ("", own)] {
+        let stderr = send_draft_with(config, permissions);
+        assert!(!stderr.contains(GUARD_MSG), "{stderr}");
+        assert!(!stderr.contains("refused"), "{stderr}");
+    }
 }
 
 #[test]

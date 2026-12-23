@@ -1,6 +1,7 @@
 //! Slack CLI helpers (react, edit, schedule, open DM/group).
 
 mod args;
+mod emoji;
 mod saved;
 
 pub use args::*;
@@ -18,6 +19,7 @@ pub async fn run(args: &SlackArgs) -> anyhow::Result<()> {
         SlackCommand::Open(a) => run_open(a).await,
         SlackCommand::Forward(a) => run_forward(a).await,
         SlackCommand::Saved(a) => saved::run(a),
+        SlackCommand::Emoji(a) => emoji::run(a),
         SlackCommand::Download(a) => run_download(a).await,
     }
 }

@@ -23,7 +23,7 @@ pub enum GmailCommand {
     /// List drafts (hidden: `void gmail draft list`)
     #[command(hide = true)]
     Drafts(DraftsArgs),
-    /// Drafts: list, create, update, delete
+    /// Drafts: list, create, update, delete, send
     Draft(DraftCommand),
     /// Download an attachment by id (hidden: use `void download <id> --index N`)
     #[command(hide = true)]
@@ -146,6 +146,8 @@ pub enum DraftAction {
     Update(DraftUpdateArgs),
     /// Delete a draft
     Delete(DraftDeleteArgs),
+    /// Send a draft as it is in Gmail (thread, attachments, formatting)
+    Send(DraftSendArgs),
 }
 
 #[derive(Debug, Args)]
@@ -225,6 +227,19 @@ pub struct DraftUpdateArgs {
 pub struct DraftDeleteArgs {
     /// Draft ID to delete
     pub draft_id: String,
+    /// Gmail connection to use
+    #[arg(long)]
+    pub connection: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DraftSendArgs {
+    /// Draft ID to send
+    pub draft_id: String,
+    /// Only send if the draft still has this message ID (`messageId` of
+    /// `gmail draft list`): Gmail gives it a new one at each change.
+    #[arg(long, value_name = "MESSAGE_ID")]
+    pub if_unchanged: Option<String>,
     /// Gmail connection to use
     #[arg(long)]
     pub connection: Option<String>,

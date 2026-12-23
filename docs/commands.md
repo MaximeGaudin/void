@@ -29,8 +29,8 @@ void inbox | conversations | messages <conv> | message <ids…> | search <q> | c
 void send | reply <id> | react <id> | forward <id> | download <id> | avatar <reference>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
-void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
-void slack react|edit|schedule|open|saved
+void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete|send)
+void slack react|edit|schedule|open|saved|emoji
 void linkedin invitations list|accept|ignore
 void calendar list|create|update|respond|delete|search|availability|calendars
 void hook list|show|create|edit|delete|enable|disable|test|push|log
@@ -79,7 +79,7 @@ Paginated commands (`inbox`, `conversations`, `messages`, …) return a `paginat
 
 ## Dates and times
 
-Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `slack schedule --at`, `calendar --start` / `--end` / `--day` / `--from` / `--to`, `messages --since` / `--until`, `archive --before`) uses one parser, in your local time zone:
+Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `slack schedule --at`, `calendar --start` / `--end` / `--day` / `--from` / `--to`, `messages` / `search --since` / `--until`, `archive --before`) uses one parser, in your local time zone:
 
 | Input | Meaning |
 |-------|---------|
@@ -107,12 +107,53 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | Command | Description |
 |---------|-------------|
 | `void inbox` | Unarchived messages across all connectors. `--all` includes archived items |
-| `void search <query>` | Full-text search (SQLite FTS5) across all messages |
+| `void search [query]` | Search all messages by text, sender, conversation, date, attachment... See [Search](#search) |
 | `void conversations` | List conversations |
 | `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` (local days) |
 | `void message <ids...>` | Messages by ID, archived, snoozed and muted ones included. Accepts the same IDs as `void download` (void ID, external ID, Slack link). Same objects as `void inbox` plus `conversation_name`, in the order of the arguments. An ID that is not found gives a `{"message_id", "error"}` entry at its place and a non-zero exit code; the others are still returned |
 | `void contacts [search]` | List or search contacts |
 | `void channels [search]` | List channels and groups (excluding DMs) |
+
+### Search
+
+`void search <query>` looks for messages that contain every word of the query, in the text or the name of the sender, and for the messages of conversations whose name contains every word. Case and accents do not matter. Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator.
+
+Filters combine: a message must meet all of them. The query is optional when there is at least one.
+
+| Flag | Keeps the messages |
+|------|--------------------|
+| `--from <name, address or ID>` | sent by this person: every word is in the name (`--from "alice mar"`), or the value is the address or ID (`alice@example.com`, `U0123ABC`), or a whole part of it (`33612345678`, `@example.com`). Case and accents do not matter |
+| `--from-me` | sent by you, when the connector marks your own messages (`metadata.is_from_me`: Gmail, WhatsApp, Telegram, iMessage, and Slack for messages seen live by the sync daemon). The others are not found |
+| `--conversation <id>` | of this conversation, even if it is muted |
+| `--since <date>`, `--until <date>` | of this period, both days included. See [Dates and times](#dates-and-times) |
+| `--has file\|image\|link` | with an attached file (images, audio and video too, not stickers), an attached image, or an `http(s)` link in the text. Several (`--has file,link`): all of them |
+| `--file-name <text>` | with an attached file whose name contains this text. The query itself does not search file names |
+| `--archived`, `--inbox` | archived, or not archived |
+| `--kind dm\|group\|channel\|thread\|self` | of this kind of conversation |
+| `--connector`, `--connection`, `--include-muted` | see [Common read flags](#common-read-flags) |
+
+`--sort relevance` (default with a query) puts the best matches first, then the matches on the name of the conversation. `--sort date` (default without a query) puts the newest first. With `--prefix`, the last word of the query may be the start of a longer one, to search while the user types: `void search "invo" --prefix` finds `invoice`. A phrase between quotes stays exact.
+
+```bash
+void search --from alice --has file --file-name pdf --since 2026-03-01 --until 2026-03-31
+void search invoice --conversation work-C0123ABC --sort date
+```
+
+Each result is a message as in `void inbox`, plus:
+
+- `matched`: where the query was found. `"body"`, else `"sender"` (only in the sender's name), else `"conversation"` (only in the conversation's name). `null` without a query.
+- `snippet`: the text around the first match, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
+
+```json
+"matched": "body",
+"snippet": {
+  "text": "Été : la crème brûlée",
+  "offset": 0,
+  "matches": [{ "start": 9, "end": 14 }]
+}
+```
+
+`text` is copied from `body` unchanged, starting at `offset`. `matches` are positions in `text`; `end` is the position after the last character. A match covers whole words, also with `--prefix`. All positions count characters (Unicode code points), not bytes: an accented letter is usually 1, a simple emoji 1, an emoji made of several (👩‍👧) more. In JavaScript, use `Array.from(text).slice(start, end)`, since string indexes there count UTF-16 units; Python string indexes work as they are.
 
 ## Acting
 
@@ -171,9 +212,10 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
 | `void gmail batch-modify <ids...> --add <labels> --remove <labels>` | Batch-modify labels on multiple messages |
 | `void gmail draft list` | List drafts (`void gmail drafts` still works). `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
-| `void gmail draft create --subject <s> --message <text>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
+| `void gmail draft create --subject <s> --message <text>` | Create a draft (does not send it). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
 | `void gmail draft update <id> --to <t> --subject <s> --message <text>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
 | `void gmail draft delete <id>` | Delete a draft |
+| `void gmail draft send <id>` | Send a draft as it is in Gmail: thread, headers, attachments, formatting. Returns `{id, thread_id, status: "sent"}`; the draft is no longer in the drafts. `--if-unchanged <message-id>` refuses when the draft no longer has this `messageId` (from `gmail draft list`, `create` or `update`; Gmail gives a new one at each change). A draft without recipient is refused. It is not sent again when Gmail's answer is lost: the error then says to check the Sent folder |
 | `void send --via gmail --to <email> --message <text>` | Send a new email. `--subject`, `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void forward <id> --to <email>` | Forward a Gmail message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
@@ -240,6 +282,18 @@ All Slack subcommands accept `--connection <id>`.
 | `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
 | `void slack open --to <user>...` | Open a DM or group DM with one or more users |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |
+| `void slack emoji` | The workspace's own emoji. `--search <text>`, `--connection`, `--standard`. See below |
+
+`void slack emoji` prints every emoji, without pages, as `{"connection_id", "name", "url", "character", "alias_for"}`:
+
+- `name` is the `name` in `metadata.reactions`, and what `void react --emoji` takes.
+- `url` is the image. It is a plain link that needs no token.
+- `alias_for` is the emoji at the end of the chain when this one is an alias, `null` otherwise. `url` is then the image of that emoji. An alias of a standard emoji has no image: `character` gives it (`👍`).
+- `url` and `character` are both `null` for an alias of an emoji that no longer exists, or of itself.
+
+The list comes from the store, never from Slack: see [Custom emoji](connectors.md#custom-emoji) for the scope it needs and when it is read. When it is not there, the command fails and says why.
+
+`--standard` lists the standard emoji instead, in the same form, under every name Slack gives them (`thumbsup` has `alias_for` `+1`). A skin tone is not a separate entry: Slack adds `::skin-tone-2` to `::skin-tone-6` to the name, for the characters U+1F3FB to U+1F3FF, which go after the first character of the emoji.
 
 ## WhatsApp, Telegram, LinkedIn
 

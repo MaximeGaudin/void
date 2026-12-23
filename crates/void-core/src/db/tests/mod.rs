@@ -20,6 +20,7 @@ mod rename;
 mod saved;
 mod scope;
 mod search;
+mod search_filters;
 mod snooze;
 mod transactions;
 mod upsert;

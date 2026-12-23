@@ -1,12 +1,15 @@
 mod api_methods;
 mod compose;
 mod connector_trait;
+mod draft_send;
 mod push;
 mod store;
 mod sync;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_draft_send;
 #[cfg(test)]
 mod tests_drafts;
 #[cfg(test)]
@@ -19,6 +22,8 @@ mod tests_regressions;
 use crate::auth;
 
 pub(crate) use sync::display_body;
+
+pub use draft_send::{OutgoingDraft, SentDraft};
 
 pub use push::{
     load_push_status, PushPhase, PushSettings, PushStatus, DEFAULT_PUSH_POLL_SECS, PUSH_IMAP_IDLE,
