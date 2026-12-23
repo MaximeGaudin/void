@@ -283,7 +283,8 @@ async fn handle_new_message(
     // Short updates do not describe the chat nor the sender.
     let peer = match msg.peer() {
         Some(peer) => Some(peer.clone()),
-        None if existing.is_some() => None,
+        // Without a name, Telegram did not answer the last time.
+        None if existing.as_ref().is_some_and(|c| c.name.is_some()) => None,
         None => people.find(client, chat_id, msg.peer_ref()).await,
     };
     let mut fields = TgMessageFields::from_message(msg);
@@ -692,6 +693,69 @@ mod tests {
         assert_eq!(stored.sender_name.as_deref(), Some("Alice"));
         let conv = db.get_conversation("tg-42").unwrap().unwrap();
         assert_eq!((conv.kind, conv.unread_count), (ConversationKind::Dm, 2));
+        assert_eq!(conv.name.as_deref(), Some("Alice"));
+    }
+
+    /// R2-CH-10: Telegram did not describe the chat when it was created; it is
+    /// asked again.
+    #[tokio::test]
+    async fn a_chat_without_a_name_gets_one_later() {
+        use grammers_tl_types::{Deserializable, Serializable};
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("tg.json").to_string_lossy().into_owned();
+        let connector = super::super::TelegramConnector::new("tg", &session, None, None);
+        let conn = connector.open().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let chat = LiveChat {
+            id: "42".into(),
+            name: None,
+            kind: ConversationKind::Dm,
+        };
+        let first = TgMessageFields {
+            id: 1,
+            ..Default::default()
+        };
+        store_live(&db, "tg", &chat, &first, false).unwrap();
+
+        // Flags (`first_name` is bit 1), more flags, id, name.
+        let bytes = [
+            2u32.to_bytes(),
+            0u32.to_bytes(),
+            42i64.to_bytes(),
+            "Alice".to_string().to_bytes(),
+        ]
+        .concat();
+        let raw = tl::types::User::from_bytes(&bytes).unwrap();
+        let alice = Peer::User(grammers_client::peer::User::from_raw(
+            &conn.client,
+            raw.into(),
+        ));
+        let people = People::default();
+        people.remember(alice);
+        let msg = TgMessage::from_raw_short_updates(
+            &conn.client,
+            tl::types::UpdateShortSentMessage {
+                out: false,
+                id: 2,
+                pts: 1,
+                pts_count: 1,
+                date: 1_700_000_000,
+                media: None,
+                entities: None,
+                ttl_period: None,
+            },
+            grammers_client::message::InputMessage::new().text("hello"),
+            grammers_session::types::PeerRef {
+                id: PeerId::user_unchecked(42),
+                auth: Default::default(),
+            },
+        );
+        let avatars = Default::default();
+        handle_new_message(&conn.client, &db, "tg", &avatars, &people, &msg, false)
+            .await
+            .unwrap();
+        let conv = db.get_conversation("tg-42").unwrap().unwrap();
         assert_eq!(conv.name.as_deref(), Some("Alice"));
     }
 
