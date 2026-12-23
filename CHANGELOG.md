@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **iMessage** — a reaction with an emoji of your choice is stored with that emoji instead of the word `emoji`.
+
 ## [1.6.0] - 2026-12-23
 
 ### Changed

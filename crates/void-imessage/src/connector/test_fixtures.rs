@@ -28,6 +28,7 @@ CREATE TABLE message (
     cache_has_attachments INTEGER DEFAULT 0,
     associated_message_guid TEXT,
     associated_message_type INTEGER DEFAULT 0,
+    associated_message_emoji TEXT,
     thread_originator_guid TEXT,
     date_edited INTEGER DEFAULT 0,
     date_retracted INTEGER DEFAULT 0,

@@ -215,6 +215,8 @@ pub struct ImessageRow {
     pub associated_type: i64,
     /// Target of a tapback, as stored (`p:0/<guid>`, `bp:<guid>`).
     pub associated_guid: Option<String>,
+    /// The emoji of a custom reaction (types 2006 and 3006), macOS 15+.
+    pub associated_emoji: Option<String>,
     /// GUID of the message an inline reply answers.
     pub thread_originator_guid: Option<String>,
     /// Unix time of the last edit, 0 when never edited (or unknown).
@@ -246,6 +248,7 @@ const OPTIONAL_MESSAGE_COLUMNS: &[&str] = &[
     "date_edited",
     "date_retracted",
     "cache_has_attachments",
+    "associated_message_emoji",
 ];
 
 /// Column names of `table`, empty when it does not exist.
@@ -491,7 +494,8 @@ fn fetch_where(
                 date_edited_unix: opt_time(14)?,
                 date_retracted_unix: opt_time(15)?,
                 has_attachments: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
-                chat_participants: row.get(17)?,
+                associated_emoji: row.get(17)?,
+                chat_participants: row.get(18)?,
                 // Filled below for the rows that have attachments.
                 attachments: Vec::new(),
                 decoration: None,

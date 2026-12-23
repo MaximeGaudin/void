@@ -326,6 +326,36 @@ async fn tapback_is_folded_into_its_target_not_stored_as_a_message() {
     assert_eq!(target.metadata.unwrap()["reactions"], serde_json::json!([]));
 }
 
+/// A reaction with any emoji (type 2006) names it in its own column, which
+/// older macOS versions do not have.
+#[tokio::test]
+async fn a_custom_emoji_reaction_is_stored_with_its_emoji() {
+    for (column, expected) in [(true, "🎉"), (false, "emoji")] {
+        let f = fixture();
+        f.add_message(1, chrono::Utc::now().timestamp() - 120, "we won");
+        insert_row(
+            &f,
+            2,
+            "associated_message_type, associated_message_guid, associated_message_emoji",
+            "2006, 'p:0/g1', '🎉'",
+        );
+        if !column {
+            f.conn
+                .execute(
+                    "ALTER TABLE message DROP COLUMN associated_message_emoji",
+                    [],
+                )
+                .unwrap();
+        }
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        poll(&db, &f.path, 15).await;
+
+        let reactions = &message(&db, 1).metadata.unwrap()["reactions"];
+        assert_eq!(reactions[0]["emoji"], expected);
+    }
+}
+
 #[tokio::test]
 async fn attachment_row_gets_a_media_type_and_a_readable_body() {
     let f = fixture();

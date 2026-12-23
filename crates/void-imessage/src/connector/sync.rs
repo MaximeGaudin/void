@@ -811,9 +811,9 @@ fn media_kind(mime: Option<&str>) -> &'static str {
     }
 }
 
-/// Emoji for a tapback type (2000-2007 add, 3000-3007 remove the same kind).
-fn tapback_emoji(kind: i64) -> &'static str {
-    match kind % 1000 {
+/// Emoji for a tapback (types 2000-2007 add, 3000-3007 remove the same kind).
+fn tapback_emoji(row: &ImessageRow) -> &str {
+    match row.associated_type % 1000 {
         0 => "❤️",
         1 => "👍",
         2 => "👎",
@@ -821,7 +821,12 @@ fn tapback_emoji(kind: i64) -> &'static str {
         4 => "‼️",
         5 => "❓",
         7 => "sticker",
-        _ => "emoji",
+        // Any other emoji, named in its own column when macOS has one.
+        _ => row
+            .associated_emoji
+            .as_deref()
+            .filter(|emoji| !emoji.is_empty())
+            .unwrap_or("emoji"),
     }
 }
 
@@ -856,7 +861,7 @@ fn apply_tapback(db: &Database, connection_id: &str, row: &ImessageRow) -> anyho
         is_from_me: row.is_from_me,
         emoji: (2000..=2007)
             .contains(&row.associated_type)
-            .then(|| tapback_emoji(row.associated_type).to_string()),
+            .then(|| tapback_emoji(row).to_string()),
     };
     db.apply_reaction_change(&original.id, &change)?;
     Ok(())
