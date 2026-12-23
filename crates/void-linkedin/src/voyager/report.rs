@@ -168,6 +168,7 @@ pub fn sidecar_files(cookies_file: &Path) -> Vec<PathBuf> {
         "renewed.json",
         "limits.json",
         "api.json",
+        "pending.json",
         "shape.me.json",
         "shape.conversations.json",
         "shape.messages.json",
@@ -178,7 +179,7 @@ pub fn sidecar_files(cookies_file: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
-fn sidecar(cookies_file: &Path, suffix: &str) -> PathBuf {
+pub(super) fn sidecar(cookies_file: &Path, suffix: &str) -> PathBuf {
     let mut name = cookies_file.as_os_str().to_owned();
     name.push(".");
     name.push(suffix);
