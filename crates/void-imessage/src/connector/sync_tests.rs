@@ -312,6 +312,7 @@ async fn tapback_is_folded_into_its_target_not_stored_as_a_message() {
     let reactions = &target.metadata.unwrap()["reactions"];
     assert_eq!(reactions[0]["emoji"], "❤️");
     assert_eq!(reactions[0]["sender"], "+15551234567");
+    assert_eq!(reactions[0]["is_from_me"], false);
 
     // Removing the tapback empties the list.
     insert_row(

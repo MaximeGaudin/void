@@ -8,7 +8,7 @@ use uuid::Uuid;
 use void_core::models::MessageContent;
 
 use crate::connector::WhatsAppConnector;
-use crate::rpc::client::{reply_message, send_message};
+use crate::rpc::client::{react, reply_message, send_message};
 use crate::rpc::Server;
 
 // Only the Unix-socket end-to-end test exercises the raw protocol and stream IO;
@@ -238,5 +238,59 @@ async fn concurrent_clients_each_get_their_answer() {
 
     cancel.cancel();
     handle.await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn reaction() -> void_core::reactions::ReactionRequest {
+    void_core::reactions::ReactionRequest {
+        external_id: "MSG1".into(),
+        conversation_external_id: "120363@g.us".into(),
+        sender: "33611111111@s.whatsapp.net".into(),
+        is_from_me: false,
+        emoji: Some("👍".into()),
+        remove: false,
+    }
+}
+
+#[tokio::test]
+async fn client_react_routes_to_the_live_whatsapp_connection() {
+    let dir = std::env::temp_dir().join(format!("void-wa-rpc-react-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cancel, server) = start_test_server(&dir, "whatsapp").await;
+
+    let err = react(&dir, "whatsapp", reaction()).await.unwrap_err();
+    assert!(err.to_string().contains("not ready"), "{err}");
+
+    cancel.cancel();
+    server.await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An older daemon does not know `react` and hangs up.
+#[cfg(unix)]
+#[tokio::test]
+async fn client_react_names_an_outdated_daemon() {
+    let dir = std::env::temp_dir().join(format!("void-wa-rpc-old-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let endpoint = crate::rpc::path::endpoint_path(&dir);
+    crate::rpc::path::remove_stale_endpoint(&endpoint);
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    let old = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = String::new();
+        stream.read_to_string(&mut request).await.unwrap();
+        request
+    });
+
+    let err = react(&dir, "c", reaction()).await.unwrap_err();
+    assert!(err.to_string().contains("void sync --restart"), "{err}");
+    let request = RpcRequest::decode_line(&old.await.unwrap()).unwrap();
+    assert_eq!(
+        request.method,
+        RpcMethod::React {
+            request: reaction()
+        }
+    );
+    crate::rpc::path::remove_stale_endpoint(&endpoint);
     std::fs::remove_dir_all(&dir).ok();
 }

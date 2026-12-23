@@ -8,6 +8,7 @@ use void_core::config::VoidConfig;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::MessageContent;
+use void_core::reactions::{ReactionChange, ReactionRequest};
 use void_core::sync::is_daemon_running;
 
 use tracing::{debug, warn};
@@ -47,6 +48,14 @@ pub struct ReplyParams<'a> {
     pub cc: Option<&'a str>,
     pub bcc: Option<&'a str>,
     pub at: Option<&'a str>,
+}
+
+pub struct ReactParams<'a> {
+    pub message_id: &'a str,
+    pub emoji: Option<&'a str>,
+    pub remove: bool,
+    /// Connection to react from, when not the message's own.
+    pub connection: Option<&'a str>,
 }
 
 pub struct ForwardParams<'a> {
@@ -377,6 +386,91 @@ pub async fn reply(
     )
     .await?;
     Ok(OutboundResult::immediate(sent_id))
+}
+
+/// Add the user's reaction to a message, or remove it, on the service and in
+/// the store. Returns the message's void id.
+///
+/// It is not a send for the agent guard: an emoji carries nothing an agent
+/// could write to someone. The hook permissions apply (`guard::check_command`).
+pub async fn react(
+    db: &Database,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    params: ReactParams<'_>,
+) -> anyhow::Result<String> {
+    let msg = resolve_message(db, params.message_id)?;
+    journal::message(0, &msg);
+
+    let name = match connectors::by_id(&msg.connector) {
+        Some(plugin) if plugin.supports_reactions => plugin.menu_label,
+        // "iMessage (macOS)" is "iMessage" here.
+        Some(plugin) => anyhow::bail!(
+            "{} cannot send reactions",
+            plugin
+                .menu_label
+                .split_once(" (")
+                .map_or(plugin.menu_label, |(name, _)| name)
+        ),
+        None => anyhow::bail!("{} cannot send reactions", msg.connector),
+    };
+    if params.emoji.is_none() && !params.remove {
+        anyhow::bail!("give the emoji to react with (--emoji), or --remove");
+    }
+    let conv = db
+        .get_conversation(&msg.conversation_id)?
+        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
+    let connection = match params.connection {
+        Some(id) => cfg
+            .find_connection(id)
+            .filter(|c| c.connector_type.as_str() == msg.connector)
+            .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml"))?,
+        None => connection_of_message(cfg, &msg)?,
+    };
+    let own_message = msg
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("is_from_me"))
+        .and_then(Value::as_bool);
+    let request = ReactionRequest {
+        external_id: msg.external_id.clone(),
+        conversation_external_id: conv.external_id,
+        sender: msg.sender.clone(),
+        is_from_me: own_message.unwrap_or(false),
+        emoji: params.emoji.map(str::to_string),
+        remove: params.remove,
+    };
+
+    let change = via_daemon_or_direct(
+        is_daemon_running(store_path),
+        || void_whatsapp::rpc::react(store_path, &connection.id, request.clone()),
+        || async {
+            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+            conn.react(&request).await
+        },
+    )
+    .await?;
+    store_reaction(db, &msg.id, change.as_ref());
+    Ok(msg.id)
+}
+
+/// Apply to the store a reaction the service accepted. A failure is only
+/// reported: failing the command would make its caller react again.
+fn store_reaction(db: &Database, message_id: &str, change: Option<&ReactionChange>) {
+    let stored = match change {
+        Some(change) => db.apply_reaction_change(message_id, change),
+        None => Ok(false),
+    };
+    match stored {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "Warning: the service accepted the change without details; void shows it once it is synced."
+        ),
+        Err(e) => {
+            warn!(message_id, error = %e, "failed to store the reaction");
+            eprintln!("Warning: the change was made on the service but not stored: {e}");
+        }
+    }
 }
 
 /// Send through the running daemon's connection when it has one, directly

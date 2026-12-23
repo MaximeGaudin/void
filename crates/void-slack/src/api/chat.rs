@@ -113,22 +113,53 @@ impl SlackApiClient {
         Ok(result)
     }
 
-    pub async fn reactions_add(&self, channel: &str, ts: &str, emoji: &str) -> anyhow::Result<()> {
-        debug!(channel, ts, emoji, "slack: reactions.add");
+    /// Returns whether something changed: `false` when Slack answers that the
+    /// user had already reacted with this emoji.
+    pub async fn reactions_add(
+        &self,
+        channel: &str,
+        ts: &str,
+        emoji: &str,
+    ) -> anyhow::Result<bool> {
+        self.change_reaction("reactions.add", "already_reacted", channel, ts, emoji)
+            .await
+    }
+
+    /// Returns whether something changed: `false` when Slack answers that
+    /// there is no such reaction.
+    pub async fn reactions_remove(
+        &self,
+        channel: &str,
+        ts: &str,
+        emoji: &str,
+    ) -> anyhow::Result<bool> {
+        self.change_reaction("reactions.remove", "no_reaction", channel, ts, emoji)
+            .await
+    }
+
+    async fn change_reaction(
+        &self,
+        api_method: &str,
+        unchanged: &str,
+        channel: &str,
+        ts: &str,
+        emoji: &str,
+    ) -> anyhow::Result<bool> {
+        debug!(channel, ts, emoji, "slack: {api_method}");
         let body = serde_json::json!({
             "channel": channel,
             "timestamp": ts,
             "name": emoji,
         });
-        let _: serde_json::Value = self
-            .post_with_retry(
-                &format!("{}/reactions.add", self.base_url),
-                &body,
-                "reactions.add",
-            )
-            .await?;
-        debug!(emoji, "slack: reactions.add success");
-        Ok(())
+        let url = format!("{}/{api_method}", self.base_url);
+        match self
+            .post_with_retry::<serde_json::Value>(&url, &body, api_method)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(SlackError::Api(error)) if error.ends_with(unchanged) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub async fn files_get_upload_url_external(

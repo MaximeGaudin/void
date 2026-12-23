@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::reactions::ReactionChange;
 use void_core::sync::{run_with_grace, IN_FLIGHT_GRACE};
 
 use crate::api::{SlackConversation, SlackMessage};
@@ -415,6 +416,10 @@ impl SlackConnector {
             self.apply_user_event(event);
             return;
         }
+        if event_type == "reaction_added" || event_type == "reaction_removed" {
+            self.apply_reaction_event(db, event, event_type == "reaction_added");
+            return;
+        }
         if event_type != "message" {
             debug!(connection_id = %self.connection_id, event_type, "ignored Slack event");
             return;
@@ -445,6 +450,35 @@ impl SlackConnector {
                 self.store_live_message(event, channel_id, db).await;
             }
             st => debug!(subtype = ?st, "ignoring message subtype"),
+        }
+    }
+
+    /// Update the reactions of a stored message.
+    fn apply_reaction_event(&self, db: &Database, event: &serde_json::Value, added: bool) {
+        let text = |path: &str| event.pointer(path).and_then(|v| v.as_str());
+        // `item` can also be a file.
+        let (Some(name), Some(user), Some(channel_id), Some(ts)) = (
+            text("/reaction"),
+            text("/user"),
+            text("/item/channel"),
+            text("/item/ts"),
+        ) else {
+            return;
+        };
+        let change = ReactionChange::Named {
+            name: name.to_string(),
+            user: user.to_string(),
+            is_from_me: self.self_user_id.get().is_some_and(|me| me == user),
+            added,
+            changed: true,
+        };
+        let id = super::ids::message_row_id(&self.connection_id, channel_id, ts);
+        match db.apply_reaction_change(&id, &change) {
+            Ok(true) => {}
+            Ok(false) => debug!(id, "reaction to a message that is not stored"),
+            Err(e) => {
+                warn!(connection_id = %self.connection_id, ts, error = %e, "failed to store Slack reaction")
+            }
         }
     }
 
@@ -513,7 +547,7 @@ impl SlackConnector {
             }
         }
 
-        let Some(message) = map_message_cached(
+        let Some(mut message) = map_message_cached(
             &slack_msg,
             &slack_conv,
             &conv.id,
@@ -522,6 +556,12 @@ impl SlackConnector {
         ) else {
             return;
         };
+        if event.get("reactions").is_none() {
+            // An event does not list them: keep the stored ones.
+            if let Some(meta) = message.metadata.as_mut().and_then(|m| m.as_object_mut()) {
+                meta.remove("reactions");
+            }
+        }
         let mut batch = [message];
         self.assign_group_context(db, &conv.id, channel_id, &mut batch);
         let [message] = batch;
@@ -657,10 +697,27 @@ impl SlackConnector {
     }
 
     /// Mark a message sent by the authorizing user (`is_from_me`), so
-    /// `new_message` hooks skip the user's own messages.
+    /// `new_message` hooks skip the user's own messages, and the user's own
+    /// reactions.
     pub(crate) fn flag_own(&self, message: &Message) -> Message {
         let mut message = message.clone();
-        if self.self_user_id.get() == Some(&message.sender) {
+        let Some(me) = self.self_user_id.get() else {
+            return message;
+        };
+        let reactions = message
+            .metadata
+            .as_mut()
+            .and_then(|m| m.get_mut("reactions"))
+            .and_then(|r| r.as_array_mut());
+        for reaction in reactions.into_iter().flatten() {
+            let users = reaction["users"].as_array().map_or(&[][..], Vec::as_slice);
+            let mine = users.iter().any(|u| u.as_str() == Some(me));
+            // Slack cuts long user lists: not listed can mean not shown.
+            if mine || users.len() as u64 >= reaction["count"].as_u64().unwrap_or(0) {
+                reaction["is_from_me"] = serde_json::Value::Bool(mine);
+            }
+        }
+        if *me == message.sender {
             let meta = message
                 .metadata
                 .get_or_insert_with(|| serde_json::json!({}));

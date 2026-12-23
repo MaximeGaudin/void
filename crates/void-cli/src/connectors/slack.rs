@@ -17,6 +17,7 @@ inventory::submit! {
         menu_label: "Slack",
         badge: "SL",
         reply_id_style: ReplyIdStyle::ConvMsg,
+        supports_reactions: true,
         supports_scheduling: true,
         reauth_prompt: Some(reauth_prompt),
         build,

@@ -47,6 +47,7 @@ pub fn path(command: &Command) -> &'static str {
         Command::Search(_) => "search",
         Command::Send(_) => "send",
         Command::Reply(_) => "reply",
+        Command::React(_) => "react",
         Command::Forward(_) => "forward",
         Command::Download(_) => "download",
         Command::Avatar(_) => "avatar",
@@ -245,6 +246,18 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             HookAction {
                 message_id: Some(a.message_id.clone()),
                 detail: a.at.as_ref().map(|at| format!("at {at}")),
+                ..Default::default()
+            },
+        ),
+        Command::React(a) => one(
+            "react",
+            HookAction {
+                message_id: Some(a.message_id.clone()),
+                detail: Some(match (&a.emoji, a.remove) {
+                    (Some(emoji), false) => emoji.clone(),
+                    (Some(emoji), true) => format!("remove {emoji}"),
+                    (None, _) => "remove".into(),
+                }),
                 ..Default::default()
             },
         ),
@@ -522,6 +535,8 @@ mod tests {
         ("search x", "search", &[]),
         ("send --via slack --to C1 --message x", "send", &["send"]),
         ("reply m1 --message x", "reply", &["reply"]),
+        ("react m1 --emoji eyes", "react", &["react"]),
+        ("react m1 --remove", "react", &["react"]),
         ("forward m1 --to a@x.com", "forward", &["forward"]),
         ("gmail forward m1 --to a@x.com", "forward", &["forward"]),
         ("slack forward m1 --to C1", "forward", &["forward"]),

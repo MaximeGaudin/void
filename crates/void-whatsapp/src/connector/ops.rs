@@ -6,12 +6,16 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tracing::{debug, info, warn};
 use void_core::models::MessageContent;
+use void_core::reactions::{ReactionChange, ReactionRequest};
 use wa_rs::client::Client;
 use wa_rs::send::SendOptions;
+use wa_rs::Jid;
 use wa_rs_proto::whatsapp::ContextInfo;
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, upload_and_build_media_message};
+use super::reaction::{build_reaction, own_reaction, reaction_emoji};
+use super::self_chat::OwnIdentity;
 use super::send::{address_dm_by_phone, build_wa_message, normalize_recipient, parse_jid};
 use super::{SentTo, WhatsAppConnector};
 use crate::rpc::{check_rpc_content, rpc_to_message_content};
@@ -65,6 +69,12 @@ impl WhatsAppConnector {
                 )
                 .await?;
                 Ok(RpcResult::MessageId { message_id })
+            }
+            RpcMethod::React { request } => {
+                let change = self.react_via_sync(&request).await?;
+                Ok(RpcResult::Reacted {
+                    change: Some(change),
+                })
             }
             RpcMethod::DownloadMedia { params } => {
                 let data = self
@@ -133,29 +143,7 @@ impl WhatsAppConnector {
         precheck(&client, &self.config_id).await?;
 
         let self_chat = identity.should_route_as_self_chat(target);
-        let jid = if self_chat {
-            // Notes-to-self go out through the regular DM path to my own
-            // phone JID: the LID-targeted stanza of 0.10.1 encrypted only for
-            // linked devices and never reached the phone.
-            let identity = identity.enrich_from_client(&client).await;
-            let own_pn = identity.phone_jid.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("WhatsApp phone JID not available for notes-to-self send")
-            })?;
-            parse_jid(own_pn)?
-        } else {
-            normalize_recipient(target)?
-        };
-        // Filed under the chat as given, whatever address the stanza uses.
-        let chat_jid = jid.to_string();
-        let jid = if jid.is_lid() {
-            let phone = client.get_phone_number_from_lid(&jid.user).await;
-            if phone.is_none() {
-                warn!(connection_id = %self.config_id, "no phone number known for this LID chat; the message may not show on your phone");
-            }
-            address_dm_by_phone(jid, phone.as_deref())
-        } else {
-            jid
-        };
+        let (chat_jid, jid) = self.address(&client, &identity, target).await?;
 
         let context_info = quote.map(|id| ContextInfo {
             stanza_id: Some(id),
@@ -186,6 +174,66 @@ impl WhatsAppConnector {
         self.record_sent(&client, sent_to, &msg_id, &msg).await;
         super::presence::schedule_unavailable(Arc::clone(&client));
         Ok(msg_id)
+    }
+
+    /// The chat a send to `target` is filed under, and the JID its stanza is
+    /// addressed to.
+    async fn address(
+        &self,
+        client: &Client,
+        identity: &OwnIdentity,
+        target: &str,
+    ) -> anyhow::Result<(String, Jid)> {
+        let jid = if identity.should_route_as_self_chat(target) {
+            // Notes-to-self go out through the regular DM path to my own
+            // phone JID: the LID-targeted stanza of 0.10.1 encrypted only for
+            // linked devices and never reached the phone.
+            let identity = identity.enrich_from_client(client).await;
+            let own_pn = identity.phone_jid.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("WhatsApp phone JID not available for notes-to-self send")
+            })?;
+            parse_jid(own_pn)?
+        } else {
+            normalize_recipient(target)?
+        };
+        // Filed under the chat as given, whatever address the stanza uses.
+        let chat_jid = jid.to_string();
+        let jid = if jid.is_lid() {
+            let phone = client.get_phone_number_from_lid(&jid.user).await;
+            if phone.is_none() {
+                warn!(connection_id = %self.config_id, "no phone number known for this LID chat; the message may not show on your phone");
+            }
+            address_dm_by_phone(jid, phone.as_deref())
+        } else {
+            jid
+        };
+        Ok((chat_jid, jid))
+    }
+
+    /// Send a reaction, or an empty one, which removes it.
+    pub(crate) async fn react_via_sync(
+        &self,
+        request: &ReactionRequest,
+    ) -> anyhow::Result<ReactionChange> {
+        let emoji = reaction_emoji(request)?;
+        info!(connection_id = %self.config_id, message_id = %request.external_id, remove = request.remove, "sending WhatsApp reaction via sync");
+        let client = self.require_sync_client().await?;
+        let identity = self.own_identity.lock().expect("mutex").clone();
+        let identity = identity.enrich_from_client(&client).await;
+        precheck(&client, &self.config_id).await?;
+
+        let (_, jid) = self
+            .address(&client, &identity, &request.conversation_external_id)
+            .await?;
+        let msg = build_reaction(request, emoji.as_deref(), &identity, &jid)?;
+        let msg_id = with_send_timeout(
+            &self.config_id,
+            client.send_message_with_options(jid, msg, SendOptions::default()),
+        )
+        .await?;
+        confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
+        super::presence::schedule_unavailable(Arc::clone(&client));
+        Ok(own_reaction(&identity, &self.config_id, None, emoji))
     }
 
     pub async fn download_media_via_sync(

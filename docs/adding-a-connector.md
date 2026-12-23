@@ -43,7 +43,7 @@ pub const CONNECTOR_ID: &str = "acme";
 
 Return `ConnectorType::from_static(CONNECTOR_ID)` from `connector_type()`.
 
-A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector").
+A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), and `react` ("acme cannot send reactions").
 
 Add the crate to the workspace `Cargo.toml` and `void-cli` dependencies.
 
@@ -63,6 +63,7 @@ inventory::submit! {
         default_poll_interval_secs: Some(3600),  // or None
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
+        supports_reactions: false, // true when `Connector::react` is implemented
         session_files,
         build,
         setup,
@@ -121,7 +122,7 @@ These central files are registry-driven — do **not** add match arms or enum va
 - `ConnectionSettings` enum (removed — `toml::Table`)
 - `connector_factory.rs` match (uses `plugin.build`)
 - `output.rs` alias table (uses `by_alias_or_id`)
-- `reply.rs` / `send.rs` scheduling and daemon guards (capability flags)
+- `reply.rs` / `send.rs` / `react.rs` scheduling, reaction and daemon guards (capability flags)
 - `sync/engine.rs` session cleanup (uses `session_files`)
 - `config_ui.rs` settings display (uses `show_config`)
 

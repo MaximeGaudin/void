@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
 use crate::models::{ConnectorType, HealthStatus, Message, MessageContent};
+use crate::reactions::{ReactionChange, ReactionRequest};
 
 /// Options for [`Connector::forward`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -156,6 +157,14 @@ pub trait Connector: Send + Sync {
     ) -> anyhow::Result<String> {
         anyhow::bail!("Forward is not supported for {}", self.connector_type())
     }
+
+    /// Add or remove the user's emoji reaction on a message. Returns what
+    /// changed, to be applied to the stored message; `None` when the service
+    /// accepted it without saying what the message's reactions are now.
+    /// Default: refused, for services without reactions.
+    async fn react(&self, _request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
+        anyhow::bail!("{} cannot send reactions", self.connector_type())
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +220,18 @@ mod tests {
             .forward("m", "c", "to", ForwardOptions::default())
             .await
             .is_err());
+        let react = feed
+            .react(&ReactionRequest {
+                external_id: "m".into(),
+                conversation_external_id: "c".into(),
+                sender: "s".into(),
+                is_from_me: false,
+                emoji: Some("eyes".into()),
+                remove: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(react.to_string(), "feed cannot send reactions");
         feed.mark_read("m", "c").await.unwrap();
         feed.archive("m", "c").await.unwrap();
     }

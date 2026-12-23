@@ -1,5 +1,5 @@
 use super::super::row::MESSAGE_COLUMNS;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
 use super::super::filter::Filter;
@@ -7,6 +7,7 @@ use super::super::row;
 use crate::db::Database;
 use crate::error::DbError;
 use crate::models::{Message, Snooze};
+use crate::reactions::ReactionChange;
 
 /// Value of `messages.archive_batch` for the rows one call archives, so that
 /// unarchiving one of them restores the same ones.
@@ -209,5 +210,46 @@ impl Database {
             params![id, json],
         )?;
         Ok(updated > 0)
+    }
+
+    /// Change a message's metadata from its current value (`Null` when it has
+    /// none), without losing what another process writes at the same time.
+    /// Returns `false` when there is no such message.
+    pub fn edit_message_metadata(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<bool, DbError> {
+        super::super::in_immediate_tx(&*self.conn()?, |conn| {
+            let stored: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT metadata FROM main.messages WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(stored) = stored else {
+                return Ok(false);
+            };
+            let mut metadata = stored
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            edit(&mut metadata);
+            conn.execute(
+                "UPDATE main.messages SET metadata = ?2 WHERE id = ?1",
+                params![id, metadata.to_string()],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Apply a reaction change to a stored message. Returns `false` when there
+    /// is no such message.
+    pub fn apply_reaction_change(
+        &self,
+        id: &str,
+        change: &ReactionChange,
+    ) -> Result<bool, DbError> {
+        self.edit_message_metadata(id, |metadata| change.apply(metadata))
     }
 }

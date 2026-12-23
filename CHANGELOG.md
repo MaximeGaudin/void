@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Reactions** — `void react <id> --emoji 👍` adds an emoji reaction to a Slack, WhatsApp or Telegram message, in direct chats and groups, and `--remove` takes yours back (#220). The emoji is a character or a short name (`thumbsup`); Slack also takes the workspace's custom emojis. Also an MCP tool, `react`, and a hook permission (`--allow-command react`). On another service it is an error. WhatsApp and Telegram were not tried on a real account yet. See docs/commands.md.
+- **Reactions** — `metadata.reactions` of a message says which ones are yours, with `is_from_me`, and on Slack and Telegram who reacted, with `users` (#220). Telegram reactions are now stored.
+- **Slack** — reactions added and removed by others are stored as they happen (#220). This needs two more events in your Slack app: see [Reactions](docs/connectors.md#reactions).
+
+### Changed
+
+- **Slack** — `void slack react` updates the stored message, takes an emoji character too, uses the workspace of the message when `--connection` is not given (it used the first one), and succeeds when you had already reacted.
+
+### Fixed
+
+- **WhatsApp, iMessage** — a message synced again no longer loses its reactions.
+
 ## [1.4.0] - 2026-12-23
 
 ### Added

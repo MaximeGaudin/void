@@ -80,7 +80,8 @@ fn resync_keeps_local_file_state_in_metadata() {
         "files": [
             {"id": "F2", "url_private": "https://files.slack.com/2"},
             {"id": "F1", "url_private": "https://files.slack.com/1"}
-        ]
+        ],
+        "reactions": []
     }));
     assert!(!db.upsert_message(&resync).unwrap());
 
@@ -140,4 +141,54 @@ fn upsert_does_not_overwrite_a_message_of_another_conversation() {
         .unwrap();
     assert_eq!(stored.conversation_id, "a");
     assert_eq!(stored.body.as_deref(), Some("in A"));
+}
+
+/// Reactions written by several processes at once are all kept, and a re-sync
+/// that says nothing about them (or read them too early) keeps them too.
+#[test]
+fn concurrent_reactions_are_all_stored() {
+    use crate::reactions::ReactionChange;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    let db = Database::open(&path).unwrap();
+    db.upsert_conversation(&make_conversation("c", "test-slack", "C"))
+        .unwrap();
+    let m = make_message("m", "c", "test-slack", "x", 1);
+    db.upsert_message(&m).unwrap();
+
+    let writers: Vec<_> = (0..8)
+        .map(|i| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let change = ReactionChange::Named {
+                    name: "eyes".into(),
+                    user: format!("U{i}"),
+                    is_from_me: i == 0,
+                    added: true,
+                    changed: true,
+                };
+                let db = Database::open(&path).unwrap();
+                assert!(db.apply_reaction_change("m", &change).unwrap());
+                assert!(!db.apply_reaction_change("missing", &change).unwrap());
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let reaction = |db: &Database| {
+        db.get_message("m").unwrap().unwrap().metadata.unwrap()["reactions"][0].clone()
+    };
+    assert_eq!(reaction(&db)["count"], 8);
+    assert_eq!(reaction(&db)["users"].as_array().unwrap().len(), 8);
+    assert_eq!(reaction(&db)["is_from_me"], true);
+
+    let mut resync = m.clone();
+    resync.metadata = None;
+    db.upsert_message(&resync).unwrap();
+    assert_eq!(reaction(&db)["count"], 8);
+    resync.metadata = Some(serde_json::json!({"reactions": []}));
+    resync.synced_at = Some(1);
+    db.upsert_message(&resync).unwrap();
+    assert_eq!(reaction(&db)["count"], 8, "read before the reactions");
 }

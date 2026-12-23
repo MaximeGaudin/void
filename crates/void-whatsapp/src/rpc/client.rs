@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use void_core::models::MessageContent;
+use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use super::path::endpoint_path;
 use super::protocol::{
@@ -74,6 +75,33 @@ pub async fn forward_message(
     match call(store_path, request).await? {
         RpcResult::MessageId { message_id } => Ok(message_id),
         other => anyhow::bail!("unexpected RPC result for forward: {other:?}"),
+    }
+}
+
+/// Add or remove a reaction through the daemon's connection.
+pub async fn react(
+    store_path: &Path,
+    connection_id: &str,
+    request: ReactionRequest,
+) -> anyhow::Result<Option<ReactionChange>> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::React { request },
+    };
+    match call(store_path, request).await {
+        Ok(RpcResult::Reacted { change }) => Ok(change),
+        Ok(other) => anyhow::bail!("unexpected RPC result for react: {other:?}"),
+        // A daemon hangs up on a method it does not know.
+        Err(e)
+            if e.downcast_ref::<serde_json::Error>()
+                .is_some_and(serde_json::Error::is_eof) =>
+        {
+            anyhow::bail!(
+                "the sync daemon cannot send reactions: it runs an older version of void. \
+                 Restart it with `void sync --restart`."
+            )
+        }
+        Err(e) => Err(e),
     }
 }
 

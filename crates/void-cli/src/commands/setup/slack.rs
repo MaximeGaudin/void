@@ -79,7 +79,7 @@ pub(crate) async fn setup_slack(
     say!("    mpim:history        — View messages in group DMs");
     say!("    mpim:read           — View basic info about group DMs");
     say!("    reactions:read      — View emoji reactions");
-    say!("    reactions:write     — Add emoji reactions");
+    say!("    reactions:write     — Add and remove emoji reactions");
     say!("    search:read         — Search workspace content (Saved for Later)");
     say!("    users:read          — View people in the workspace");
     say!();
@@ -124,6 +124,8 @@ pub(crate) async fn setup_slack(
     say!("    message.groups      — Messages in private channels");
     say!("    message.im          — Messages in DMs");
     say!("    message.mpim        — Messages in group DMs");
+    say!("    reaction_added      — Emoji reactions added");
+    say!("    reaction_removed    — Emoji reactions removed");
     say!();
     say!("  Click \"Save Changes\" at the bottom.");
     say!();

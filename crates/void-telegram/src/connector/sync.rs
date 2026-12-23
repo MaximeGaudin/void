@@ -6,6 +6,7 @@ use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_mtsender::UpdatesConfiguration;
 use grammers_session::updates::UpdatesLike;
+use grammers_tl_types as tl;
 use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -105,6 +106,11 @@ async fn handle_update(
                 deletion.messages(),
             )?;
             debug!(removed, channel_id = ?deletion.channel_id(), "telegram messages deleted");
+        }
+        Update::Raw(raw) => {
+            if let tl::enums::Update::MessageReactions(reactions) = &raw.raw {
+                super::reactions::apply_update(db, connection_id, reactions)?;
+            }
         }
         _ => {}
     }
@@ -293,7 +299,7 @@ impl TgMessageFields {
             reply_to: msg.reply_to_message_id(),
             text: extract::extract_text(msg),
             media_type: extract::extract_media_type(msg),
-            metadata: extract::extract_media_metadata(msg),
+            metadata: with_reactions(extract::extract_media_metadata(msg), &msg.raw),
         }
     }
 }
@@ -310,6 +316,24 @@ fn tg_message_to_void(
         chat_id,
         conv_id,
     )
+}
+
+/// Add the message's reactions to its metadata. A message without any is left
+/// alone: removals come as updates of their own.
+fn with_reactions(
+    metadata: Option<serde_json::Value>,
+    raw: &tl::enums::Message,
+) -> Option<serde_json::Value> {
+    let reactions = match raw {
+        tl::enums::Message::Message(m) => m.reactions.as_ref(),
+        _ => None,
+    };
+    let Some(reactions) = reactions.map(super::reactions::stored_form) else {
+        return metadata;
+    };
+    let mut meta = metadata.unwrap_or_else(|| serde_json::json!({}));
+    meta["reactions"] = reactions.into();
+    Some(meta)
 }
 
 /// Add `is_from_me: true` to an outgoing message's metadata, so

@@ -62,6 +62,7 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "calendar",
     "send",
     "reply",
+    "react",
     "forward",
     "archive",
     "unarchive",

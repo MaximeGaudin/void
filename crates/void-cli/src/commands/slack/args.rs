@@ -33,7 +33,7 @@ pub struct ReactArgs {
     /// Emoji name (without colons, e.g. "thumbsup", "eyes", "white_check_mark")
     #[arg(long)]
     pub emoji: String,
-    /// Slack connection to use
+    /// Slack connection id (defaults to the message's connection)
     #[arg(long)]
     pub connection: Option<String>,
 }
