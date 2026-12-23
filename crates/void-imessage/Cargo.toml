@@ -28,8 +28,11 @@ dirs = { workspace = true }
 # File-system events on ~/Library/Messages (FSEvents), so a new message is
 # synced as soon as Messages writes it instead of at the next poll.
 notify = "9"
+# Private copy of a HEIC picture handed to `sips` for conversion.
+tempfile = { workspace = true }
 
 [dev-dependencies]
+void-core = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 # Paused time for the polling-loop tests.
 tokio = { workspace = true, features = ["test-util"] }

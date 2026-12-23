@@ -5,6 +5,12 @@ use clap::Args;
 use void_core::db::Database;
 use void_core::models::Message;
 
+/// Format `--convert` turns pictures into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ConvertFormat {
+    Jpeg,
+}
+
 #[derive(Debug, Default, Args)]
 pub struct DownloadArgs {
     /// Message ID (void ID, external ID, or Slack link)
@@ -14,12 +20,16 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub out: String,
     /// Download only the file at this index (0-based), for messages with
-    /// several files (Slack, Gmail)
+    /// several files (Slack, Gmail, iMessage, LinkedIn)
     #[arg(long, alias = "file-index")]
     pub index: Option<usize>,
     /// Connection to use (default: the message's own connection)
     #[arg(long)]
     pub connection: Option<String>,
+    /// Convert HEIC pictures, which most browsers cannot display; other
+    /// files are saved unchanged (iMessage only)
+    #[arg(long, value_enum)]
+    pub convert: Option<ConvertFormat>,
 }
 
 /// The message `id`, checked to come from `connector`.
@@ -48,6 +58,9 @@ pub async fn run(args: &DownloadArgs) -> anyhow::Result<()> {
         }
         Ok(())
     };
+    if args.convert.is_some() && msg.connector != void_imessage::CONNECTOR_ID {
+        anyhow::bail!("--convert is only available for iMessage attachments");
+    }
     match msg.connector.as_str() {
         "slack" => super::slack::download(&msg, out, args.index, connection).await,
         "gmail" => download_gmail(&msg, out, args.index, connection).await,
@@ -60,6 +73,7 @@ pub async fn run(args: &DownloadArgs) -> anyhow::Result<()> {
             super::telegram::download(&db, &msg, out, connection).await
         }
         "linkedin" => super::linkedin::download(&msg, out, args.index, connection).await,
+        void_imessage::CONNECTOR_ID => download_imessage(&msg, args).await,
         other => anyhow::bail!("Messages from {other} have no downloadable media"),
     }
 }
@@ -149,6 +163,25 @@ async fn download_gmail(
         files.push((name, fetch(id).await));
     }
     save_numbered(out, files)
+}
+
+/// Files of an iMessage message, read from the Messages attachments folder.
+async fn download_imessage(msg: &Message, args: &DownloadArgs) -> anyhow::Result<()> {
+    let connector = super::connector_factory::build_imessage_connector(
+        args.connection.as_deref().unwrap_or(&msg.connection_id),
+    )?;
+    let mut files = connector
+        .download(msg, args.index, args.convert.is_some())
+        .await?;
+    if files.len() > 1 {
+        return save_numbered(&args.out, files);
+    }
+    let (_, data) = files
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("Message has no attachments."))?;
+    let data = data?;
+    super::write_download(&args.out, &data)?;
+    crate::output::emit_download(&args.out, data.len())
 }
 
 #[cfg(test)]

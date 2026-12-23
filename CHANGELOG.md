@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — `[hooks] log_retention_days` drops the prompt and raw output of old runs and keeps their summary and actions four times longer (#183).
 - **GitHub** — `void archive` marks the notifications as done on GitHub, and a notification read or marked as done on GitHub is archived in void at the next sync, including those already in the void inbox (#190). `archive_marks_done = false` in the connection turns both off. See docs/connectors.md.
 
+- **iMessage** — `void download` saves the files of a message (`--index`, `--out -` and remote store mode work as for the other services). `--convert jpeg` turns HEIC pictures into JPEG, for browsers that cannot display them. A file that is only in iCloud gives an error that says so (#184).
+
 ### Changed
 
 - **Hooks** — `void hook log` lists the newest execution first (it was last) and leaves out `input_prompt` and `raw_output`: add `--full` to get them, or use `--id`. `--before <id>` gives the next page (#183).
@@ -29,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Hooks** — when the agent program is missing, `void hook test` and the hook log name it and the `PATH` that was searched, instead of `No such file or directory` (#183).
 - **Hooks** — Ctrl+C on `void hook test` stops the agent too.
+- **iMessage** — stickers and link previews are no longer listed as attachments of a message; messages already stored are corrected at the next `void sync` (#184).
 - **Hooks** — `--active-utc-offset` accepts negative values (`-5`).
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.

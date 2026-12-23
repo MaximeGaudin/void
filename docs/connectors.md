@@ -99,6 +99,8 @@ type = "imessage"
 
 Conversations and senders show the name and picture saved in the Contacts app; numbers match however they were written. New messages arrive as soon as Messages stores them.
 
+- **Attachments** — `void download <message id> --out <path>`, with `--index N` for one file of `metadata.attachments`. void reads them from the folder of the Messages app, with no other permission, and refuses a path that leads outside it. A file that is only in iCloud gives an error: open the conversation in Messages to download it. Stickers and link previews are not listed.
+- **HEIC pictures**, the iPhone's default, are not displayed by most browsers: add `--convert jpeg`.
 - **After an update of `void`**, macOS may treat the new binary as another program and refuse access. Remove `void` from the Full Disk Access list and add it again: switching the old entry back on is not enough.
 - **Without Full Disk Access the daemon does not start** and names the connection at fault. Start it with `--allow-broken` to keep syncing the other services.
 - **On a server**, use a Mac with a logged-in session, and Screen Sharing to answer the prompts.
