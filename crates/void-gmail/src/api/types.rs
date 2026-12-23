@@ -227,4 +227,7 @@ pub struct SendAsAlias {
     pub signature: Option<String>,
     pub is_primary: Option<bool>,
     pub is_default: Option<bool>,
+    /// `accepted`, or `pending`: Gmail then does not send from it. Absent for
+    /// the account's own address.
+    pub verification_status: Option<String>,
 }

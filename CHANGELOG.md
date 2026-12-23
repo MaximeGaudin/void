@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Gmail** — `void gmail unsubscribe <id>` leaves the mailing list that sent a message, with its `List-Unsubscribe` header: a one-click web request (RFC 8058), else an email, else the link to open yourself (#238). It acts only when Gmail verified a signature that covers the header, and only on a public HTTPS server. `--archive-all` archives the list's messages in the inbox, `--dry-run` shows the method. No new login is needed. A hook must list `gmail unsubscribe` in `commands` to use it, even if it has no `commands` today. See docs/commands.md.
+- **Gmail** — messages of a mailing list have `metadata.unsubscribe` (`{one_click, url, mailto}`) and `metadata.list_id`, for messages synced from now on (#238).
 - **Gmail** — `void gmail draft send <draft-id>` sends a draft as it is in Gmail, with its thread, attachments and formatting, and Gmail removes it from the drafts (#235). `--if-unchanged <message-id>` refuses when the draft was changed since you read it. No new login is needed. For a hook it is a send: it needs `allow_send`, its recipients (To, Cc and Bcc) must be allowed, and a hook that lists `gmail draft` in `commands` does not get it; list `gmail draft send`. See docs/hooks.md.
 
 ## [1.6.0] - 2026-12-23

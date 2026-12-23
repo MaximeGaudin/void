@@ -29,7 +29,7 @@ void inbox | conversations | messages <conv> | message <ids…> | search <q> | c
 void send | reply <id> | react <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
-void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete|send)
+void gmail search|thread|url|labels|label|batch-modify|unsubscribe|draft (list|create|update|delete|send)
 void slack react|edit|schedule|open|saved
 void calendar list|create|update|respond|delete|search|availability|calendars
 void hook list|show|create|edit|delete|enable|disable|test|push|log
@@ -167,6 +167,7 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void gmail labels` | List labels |
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
 | `void gmail batch-modify <ids...> --add <labels> --remove <labels>` | Batch-modify labels on multiple messages |
+| `void gmail unsubscribe <id>` | Leave the mailing list that sent a message. `--archive-all`, `--dry-run`, see [Unsubscribing](#unsubscribing) |
 | `void gmail draft list` | List drafts (`void gmail drafts` still works). `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
 | `void gmail draft create --subject <s> --message <text>` | Create a draft (does not send it). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
 | `void gmail draft update <id> --to <t> --subject <s> --message <text>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
@@ -176,6 +177,50 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void forward <id> --to <email>` | Forward a Gmail message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
 | `void download <id> --out <path>` | Save the attachments (`--index <N>` for one) |
+
+### Unsubscribing
+
+`void gmail unsubscribe <id>` reads the message in Gmail and follows its `List-Unsubscribe` header:
+
+1. `method: "one_click"` — the header accepts the one-click request (RFC 8058): void makes it.
+2. `method: "mailto"` — otherwise, if there is an email address: void sends it an email, from the address of the account that received the message. `email` shows `from`, `to`, `subject` and `body`, `sent_id` is the message sent.
+3. `method: "manual"` — otherwise, void does nothing. `url` and `mailto` are what the header holds, `reason` says why.
+
+```json
+{
+  "data": {
+    "message_id": "me@example.com-19c9ae5982d4b217",
+    "status": "requested",
+    "method": "one_click",
+    "url": "https://news.example.com/u?id=42",
+    "mailto": null,
+    "reason": null,
+    "sender": "news@example.com",
+    "list_id": "news.example.com",
+    "signed_by": "example.com"
+  },
+  "error": null
+}
+```
+
+`status` is `requested` (the server accepted the request, or the email was sent: the sender may take a few days), `manual`, `failed` (with an `error`, and exit code 1) or `dry_run`. After a failure void does not try the next method.
+
+Options:
+
+- `--dry-run` shows the method and contacts only Gmail. With `--archive-all`, `would_archive` lists messages.
+- `--archive-all` then archives the messages of the list that are in the inbox, as `void archive` does (whole threads). They are those with the same `List-Id`, or the same sender when the message has none (`archive_matched_by`); `archived` has the result of each. Nothing is archived when the status is `manual` or `failed`. A message synced before void stored `list_id` is found only if it has the same sender.
+- `--connection <id>` for a message that is not in the store.
+
+The header is written by the sender, so void is careful:
+
+- Gmail must have verified a DKIM signature that covers `List-Unsubscribe` (and `List-Unsubscribe-Post` for one-click). Only the result added by Gmail itself counts. Otherwise the status is `manual`. This says who wrote the link (`signed_by`), not that they are honest.
+- A message marked as spam is an error: unsubscribing would confirm that the address is read.
+- The request goes to an HTTPS host name, on port 443, whose addresses are all public. A private, loopback, link-local or other special address is refused, and the connection goes to the address that was checked. Redirects are not followed: RFC 8058 forbids them. The request has no cookie, proxy or user agent, lasts 15 seconds at most, and the body of the answer is not read. On a network that needs a proxy, or one that only has IPv6 with NAT64, it does not work.
+- The email goes to one address. Only the subject (250 characters) and the body (1,000) come from the link; a copy to someone else is left out.
+
+Messages also have what the header offers in `metadata.unsubscribe`: `{"one_click": true, "url": "https://…", "mailto": null}`, not checked, and the list in `metadata.list_id`. Both are absent without the headers, and for messages synced by an older version (`void gmail unsubscribe` works for them too).
+
+Agents: see [hooks](hooks.md#unsubscribing) and [MCP](mcp.md#full-cli-parity-the-run-tool). In remote store mode the server makes the request: update it too.
 
 ### HTML of a thread
 

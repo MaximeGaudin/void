@@ -20,6 +20,10 @@ pub(super) const META_TO: &str = "to";
 pub(super) const META_CC: &str = "cc";
 pub(super) const META_BCC: &str = "bcc";
 pub(super) const META_REPLY_TO: &str = "reply_to";
+/// The identifier of the mailing list (`List-Id`), in lower case.
+pub(super) const META_LIST_ID: &str = "list_id";
+/// What `List-Unsubscribe` offers: `{one_click, url, mailto}`.
+pub(super) const META_UNSUBSCRIBE: &str = "unsubscribe";
 
 /// Upper bound on messages fetched when loading a stored thread.
 const MAX_THREAD_MESSAGES: i64 = 500;

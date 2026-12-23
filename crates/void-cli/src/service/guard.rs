@@ -3,7 +3,7 @@
 //! An agent spawned by a hook reads untrusted inbound messages; one reached
 //! through MCP may too. A prompt injection in those messages could make the
 //! agent send the user's data to an attacker, so every outbound path (send,
-//! reply, forward, Gmail draft send, Slack schedule / edit, an answer to a LinkedIn invitation) calls into this module first:
+//! reply, forward, Gmail draft send and unsubscribe, Slack schedule / edit, an answer to a LinkedIn invitation) calls into this module first:
 //!
 //! - **Hook agents** (`VOID_HOOK` set by the hook executor) are refused unless
 //!   `[hooks] allow_send = true`, or their own hook allows it for the
@@ -23,6 +23,10 @@
 //!
 //! Writing a Gmail draft is deliberately not guarded: a human sends it. An agent
 //! that sends one is guarded, on the recipients the draft has in Gmail.
+//!
+//! `gmail unsubscribe` is off for a hook that does not list it. The email it
+//! may send is guarded like any other; its web request holds nothing of the
+//! user's, and [`check_unsubscribe_request`] covers it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -212,8 +216,16 @@ pub fn check_command(ctx: &AgentContext, command: Option<&Command>) -> anyhow::R
              `connections` in its [permissions]"
         );
     }
+    let archives_list = archives_list(command);
+    if archives_list && !permissions.allows_command("archive") {
+        refuse!(
+            "`{shown} --archive-all` refused: the hook '{name}' lacks the permission. \"archive\" \
+             is not in `commands` of its [permissions]"
+        );
+    }
     let all_matches = |a: &crate::commands::mute::TargetArgs| a.all_matches;
     let uncounted = match command {
+        _ if archives_list => true,
         Command::Archive(a) => a.before.is_some(),
         Command::Mute(a) => all_matches(&a.targets) || legacy_mute,
         Command::Unmute(a) => all_matches(&a.targets),
@@ -226,6 +238,14 @@ pub fn check_command(ctx: &AgentContext, command: Option<&Command>) -> anyhow::R
         );
     }
     Ok(())
+}
+
+/// Whether `command` archives the messages of a mailing list.
+fn archives_list(command: &Command) -> bool {
+    use crate::commands::gmail::{GmailArgs, GmailCommand};
+
+    matches!(command, Command::Gmail(GmailArgs { command: GmailCommand::Unsubscribe(a) })
+        if a.archive_all && !a.dry_run)
 }
 
 /// In remote store mode a command that is not read from the local snapshot
@@ -439,6 +459,7 @@ pub fn ensure_agent_may_send(
 fn instead_of(action: &str) -> &'static str {
     match action {
         "gmail draft send" => "Leave the draft for the user to send",
+        "gmail unsubscribe" => "Leave it to the user to unsubscribe",
         _ => "Create a draft instead with `void gmail draft create`",
     }
 }
@@ -602,6 +623,28 @@ pub fn check_outbound_lists(
 /// and any allow-list that applies refuses it.
 pub fn check_unknown_recipients(cfg: &VoidConfig, action: &str) -> anyhow::Result<()> {
     check_recipients(cfg, &AgentContext::detect(), action, &[])
+}
+
+/// Guard the web request of `gmail unsubscribe`, which goes to a server and
+/// not to a recipient. A hook got here because it lists the command, but
+/// `[hooks] allow_send = false` has the last word, as for LinkedIn answers. An
+/// MCP client limited to some recipients may not reach a server it cannot list.
+pub fn check_unsubscribe_request(cfg: &VoidConfig, ctx: &AgentContext) -> anyhow::Result<()> {
+    if let (Some(hook), Some(false)) = (&ctx.hook, cfg.hooks.allow_send) {
+        refuse!(
+            "`void gmail unsubscribe` refused: `[hooks] allow_send = false` in config.toml \
+             forbids it to every hook, '{}' included",
+            hook.name
+        );
+    }
+    if ctx.mcp && !cfg.mcp.allowed_recipients.is_empty() {
+        refuse!(
+            "`void gmail unsubscribe` refused: this list is left with a web request, which \
+             [mcp] allowed_recipients cannot allow. {}",
+            instead_of("gmail unsubscribe")
+        );
+    }
+    Ok(())
 }
 
 /// In remote store mode the command is proxied over SSH before recipients
@@ -1094,6 +1137,8 @@ mod tests {
             ("gmail labels", No),
             ("gmail label", RemoteNoPayload),
             ("gmail batch-modify", RemoteNoPayload),
+            // By email for some lists; also has a permission of its own.
+            ("gmail unsubscribe", Guarded),
             ("gmail draft list", No),
             ("gmail draft create", Draft),
             ("gmail draft update", Draft),
@@ -1162,7 +1207,7 @@ mod tests {
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
         assert_eq!(
-            guarded, 11,
+            guarded, 12,
             "update tests/agent_guardrails.rs for a new guarded command"
         );
     }
@@ -1333,6 +1378,53 @@ mod tests {
         let err = ensure_agent_may_send(&VoidConfig::default(), &ctx, "gmail draft send");
         let err = err.unwrap_err().to_string();
         assert!(!err.contains("gmail draft create"), "{err}");
+    }
+
+    #[test]
+    fn unsubscribing_is_off_unless_the_hook_lists_it() {
+        let line = "gmail unsubscribe m1";
+        let all = "gmail unsubscribe m1 --archive-all";
+        for permissions in [
+            "",
+            "allow_send = true\nallowed_recipients = [\"a@x.com\"]",
+            "commands = [\"gmail\"]",
+            "commands = [\"archive\", \"send\"]",
+        ] {
+            let ctx = ctx_with(permissions);
+            for line in [line, all, "gmail unsubscribe m1 --dry-run"] {
+                let err = refused(&ctx, line).expect(permissions);
+                assert!(err.contains("\"gmail unsubscribe\" is not in"), "{err}");
+            }
+        }
+        let own = ctx_with("commands = [\"gmail unsubscribe\"]");
+        assert_eq!(refused(&own, line), None);
+        let err = refused(&own, all).unwrap();
+        assert!(err.contains("\"archive\" is not in"), "{err}");
+        let both = "commands = [\"gmail unsubscribe\", \"archive\"]";
+        assert_eq!(refused(&ctx_with(both), all), None);
+        let limited = ctx_with(&format!("{both}\nmax_actions = 5"));
+        assert_eq!(refused(&limited, line), None);
+        assert!(refused(&limited, all).unwrap().contains("max_actions"));
+        assert_eq!(refused(&AgentContext::default(), all), None);
+
+        // The email is a send.
+        let to = [Recipient::new(["leave@list.example"])];
+        let check = |ctx| check_recipients(&VoidConfig::default(), ctx, "gmail unsubscribe", &to);
+        let err = check(&own).unwrap_err().to_string();
+        assert!(!err.contains("gmail draft create"), "{err}");
+        assert!(check(&AgentContext::default()).is_ok());
+    }
+
+    #[test]
+    fn the_unsubscribe_request_is_guarded() {
+        let open = cfg_with(false, &[], &[]);
+        let limited = cfg_with(false, &[], &["me@example.com"]);
+        assert!(check_unsubscribe_request(&open, &mcp_ctx()).is_ok());
+        assert!(check_unsubscribe_request(&limited, &mcp_ctx()).is_err());
+        assert!(check_unsubscribe_request(&limited, &AgentContext::default()).is_ok());
+        // `[hooks] allow_send`: absent, then false.
+        assert!(check_unsubscribe_request(&VoidConfig::default(), &hook_ctx()).is_ok());
+        assert!(check_unsubscribe_request(&open, &hook_ctx()).is_err());
     }
 
     #[test]

@@ -479,6 +479,12 @@ impl GmailConnector {
                 metadata.insert(key.into(), serde_json::json!(v));
             }
         }
+        if let Some(list_id) = super::unsubscribe::list_id(msg) {
+            metadata.insert(super::store::META_LIST_ID.into(), list_id.into());
+        }
+        if let Some(offer) = super::unsubscribe::Offer::of(msg) {
+            metadata.insert(super::store::META_UNSUBSCRIBE.into(), offer.metadata());
+        }
         if has_html {
             metadata.insert("has_html".into(), serde_json::json!(true));
             metadata.insert("snippet".into(), serde_json::json!(msg.snippet));
