@@ -325,6 +325,12 @@ pub(super) const CONVERSATIONS: PageSpec = PageSpec {
     ordered_by: Some("lastActivityAt"),
     essential: true,
 };
+/// The same list, read past the recent conversations.
+pub(super) const OLDER_CONVERSATIONS: PageSpec = PageSpec {
+    name: "older_conversations",
+    essential: false,
+    ..CONVERSATIONS
+};
 pub(super) const OTHER_CONVERSATIONS: PageSpec = PageSpec {
     name: "other_conversations",
     essential: false,

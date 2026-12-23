@@ -130,6 +130,8 @@ async fn poll_once(
         ))
         .await?;
         if !cancel.is_cancelled() {
+            let from = cutoff_secs(backfill_days).to_string();
+            db.set_sync_state(connection_id, HISTORY_FROM_KEY, &from)?;
             db.set_sync_state(connection_id, "backfill_done", "1")?;
             info!(connection_id, "LinkedIn backfill complete");
             void_core::status!("[linkedin:{connection_id}] listening for new messages");
@@ -137,6 +139,10 @@ async fn poll_once(
         return Ok(());
     }
 
+    let from = db
+        .get_sync_state(connection_id, HISTORY_FROM_KEY)?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| cutoff_secs(DEFAULT_BACKFILL_DAYS));
     if ctx.catching_up {
         catch_up_all(
             client,
@@ -161,7 +167,41 @@ async fn poll_once(
             cancel,
         )
         .await
+    }?;
+
+    // `linkedin_backfill_days` was raised: read the period that is missing,
+    // after the new messages, so that those do fire hooks.
+    let oldest = cutoff_secs(backfill_days);
+    if from > oldest + 3600 && !cancel.is_cancelled() {
+        void_core::status!(
+            "[linkedin:{connection_id}] reading the last {backfill_days} days again: \
+             linkedin_backfill_days was raised"
+        );
+        void_core::hooks::without_hooks(backfill_all(
+            client,
+            account_id,
+            db,
+            connection_id,
+            backfill_days,
+            profile_cache,
+            cancel,
+        ))
+        .await?;
+        if !cancel.is_cancelled() {
+            db.set_sync_state(connection_id, HISTORY_FROM_KEY, &oldest.to_string())?;
+        }
     }
+    Ok(())
+}
+
+/// sync_state key: start of the period read so far, in unix seconds. Absent
+/// from what was synced before void kept it: the default window is assumed.
+const HISTORY_FROM_KEY: &str = "linkedin_history_from";
+const DEFAULT_BACKFILL_DAYS: u64 = 15;
+
+fn cutoff_secs(backfill_days: u64) -> i64 {
+    let days = i64::try_from(backfill_days).unwrap_or(i64::MAX);
+    chrono::Utc::now().timestamp() - days.saturating_mul(86_400)
 }
 
 /// sync_state key: Unipile `after` filter for the next chat walk.
@@ -519,7 +559,12 @@ async fn ingest_message(
         .profile_cache
         .resolve(ctx.client, ctx.account_id, msg)
         .await;
-    let void_msg = message_to_void(msg, ctx.connection_id, conv_id, conv_external_id, &profile);
+    let mut void_msg = message_to_void(msg, ctx.connection_id, conv_id, conv_external_id, &profile);
+    // History read once the window is larger must not bring an archived
+    // conversation back.
+    let last = ctx.db.last_message_in_conversation(conv_id)?;
+    void_msg.is_archived =
+        last.is_some_and(|m| m.is_archived && void_msg.timestamp < m.timestamp - 86_400);
     ctx.db.upsert_message(&void_msg)?;
     if repair {
         return Ok(());
@@ -725,6 +770,54 @@ pub(crate) mod poll_tests {
         .await
         .unwrap();
         assert_eq!(runs.settled_runs().await, vec!["li-a2".to_string()]);
+    }
+
+    /// A larger `linkedin_backfill_days` reads the missing period, silently.
+    #[tokio::test]
+    async fn a_larger_window_reads_the_missing_period() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        let after_is_older_than = |days: i64| {
+            move |r: &wiremock::Request| {
+                let query = r.url.query_pairs().find(|(k, _)| k == "after");
+                query.is_some_and(|(_, after)| *after < *iso_ago(days * 86_400))
+            }
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .and(after_is_older_than(60))
+            .respond_with(messages("A", &[("old", &iso_ago(40 * 86_400))]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[]))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        // Synced by a version that did not keep the window.
+        db.set_sync_state("li", "backfill_done", "1").unwrap();
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let mut cache = ProfileCache::default();
+        let ctx = PollContext {
+            catching_up: false,
+            last_success: None,
+            cancel: CancellationToken::new(),
+        };
+        let c = client(&server);
+        for days in [15, 90, 90] {
+            let window = PostsWindow::days(days);
+            poll_once(&c, "acc", &db, "li", window, &mut cache, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                db.message_exists("li", "linkedin_li_old").unwrap(),
+                days > 15
+            );
+        }
+        assert!(runs.settled_runs().await.is_empty());
     }
 
     /// POLL-04: chat B fails after chat A stored a newer message. The next

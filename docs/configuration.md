@@ -129,7 +129,7 @@ Polling intervals for connectors that poll (push-based connectors — WhatsApp, 
 
 An interval below 10 seconds (including `0`) is raised to 10 seconds, with a warning in the daemon log.
 
-`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output) and snoozes whose messages are gone. Saved messages are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
+`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output) and snoozes whose messages are gone. Saved messages, mail still in the Gmail inbox and unanswered LinkedIn message requests are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
 
 | Field | Default |
 |-------|---------|
@@ -138,7 +138,7 @@ An interval below 10 seconds (including `0`) is raised to 10 seconds, with a war
 | `hackernews_poll_interval_secs` | 3600 |
 | `reddit_poll_interval_secs` | 3600 |
 | `linkedin_poll_interval_secs` | 1800 |
-| `linkedin_backfill_days` | 15 |
+| `linkedin_backfill_days` | 15 (raising it later reads the missing period; messages older than `retention_days` are then deleted by the daily cleanup) |
 | `linkedin_full_comment_walk_hours` | 6 (a LinkedIn post whose comment count did not change is not re-read between two full walks; `0` re-reads every post on every poll) |
 | `retention_days` | 15 |
 | `github_poll_interval_secs` | 120 (GitHub's `X-Poll-Interval` wins when it is longer) |

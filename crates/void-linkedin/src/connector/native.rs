@@ -15,7 +15,7 @@ use void_core::models::{
 };
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
 
-use super::native_posts;
+use super::{native_history, native_posts};
 use crate::error::LinkedInError;
 use crate::voyager::{
     self, mime_type_of, random_up_to, ApiReport, Category, Me, OutgoingFile, Recipient,
@@ -31,8 +31,12 @@ pub const MIN_POLL_INTERVAL_SECS: u64 = 15 * 60;
 pub const API_WARNING_KEY: &str = "linkedin_api_warning";
 
 const OVERLAP_MS: i64 = 5 * 60 * 1000;
-const HOUR_MS: i64 = 3600 * 1000;
-const DAY_MS: i64 = 24 * HOUR_MS;
+pub(super) const HOUR_MS: i64 = 3600 * 1000;
+pub(super) const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// `linkedin_backfill_days` by default: the window assumed for what was synced
+/// before void kept it.
+const DEFAULT_BACKFILL_DAYS: i64 = 15;
 
 /// What a poll reads. The focused inbox every time; the rest changes less and
 /// is read less often, to make fewer requests.
@@ -367,7 +371,19 @@ fn publish_api_warning(
     Ok(())
 }
 
-enum Synced {
+/// Epoch milliseconds.
+pub(super) fn days_ago(days: i64) -> i64 {
+    let now = chrono::Utc::now().timestamp_millis();
+    now.saturating_sub(days.saturating_mul(DAY_MS))
+}
+
+/// Whether a stored conversation is marked as an unanswered message request.
+pub(super) fn is_request(conversation: &Conversation) -> bool {
+    let metadata = conversation.metadata.as_ref();
+    metadata.is_some_and(|m| m["message_request"] == true)
+}
+
+pub(super) enum Synced {
     /// No activity since the last time: nothing was requested.
     Unchanged,
     Read,
@@ -383,7 +399,7 @@ pub(super) struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    async fn poll(&self, backfill_days: u64) -> anyhow::Result<()> {
+    pub(super) async fn poll(&self, backfill_days: u64) -> anyhow::Result<()> {
         for schedule in &SCHEDULE {
             let now = chrono::Utc::now().timestamp_millis();
             let next_key = format!("{}_next_ms", schedule.key);
@@ -407,13 +423,12 @@ impl Walk<'_> {
                 self.set_number(&next_key, now + wait)?;
             }
         }
-        Ok(())
+        // History, not news.
+        void_core::hooks::without_hooks(native_history::run(self, backfill_days)).await
     }
 
     async fn poll_part(&self, schedule: &Schedule, backfill_days: u64) -> anyhow::Result<()> {
-        let days = i64::try_from(backfill_days).unwrap_or(i64::MAX);
-        let now = chrono::Utc::now().timestamp_millis();
-        let oldest = now.saturating_sub(days.saturating_mul(DAY_MS));
+        let oldest = days_ago(i64::try_from(backfill_days).unwrap_or(i64::MAX));
         let read = async {
             match schedule.part {
                 Part::Conversations(category) => self.walk(category, schedule.key, oldest).await,
@@ -421,11 +436,20 @@ impl Walk<'_> {
             }
         };
         let done_key = format!("{}_backfill_done", schedule.key);
-        if self.number(&done_key)?.is_some() {
+        let done = self.number(&done_key)?.is_some();
+        // Older posts are read as soon as the window is larger, while
+        // `native_history` takes care of the conversations.
+        let posts_from = "linkedin_native_posts_from_ms";
+        let more_posts =
+            schedule.part == Part::Posts && (!done || self.is_larger_window(posts_from, oldest)?);
+        if done && !more_posts {
             return read.await;
         }
         // History, not news: no `new_message` hook fires for it.
         void_core::hooks::without_hooks(read).await?;
+        if more_posts {
+            self.set_number(posts_from, oldest)?;
+        }
         self.set_number(&done_key, 1)?;
         if schedule.part == Part::Conversations(Category::Primary) {
             void_core::status!(
@@ -441,7 +465,14 @@ impl Walk<'_> {
         Ok(value.and_then(|v| v.parse().ok()))
     }
 
-    fn set_number(&self, key: &str, value: i64) -> anyhow::Result<()> {
+    /// Whether `oldest` is before the start of what was read, kept in `key`.
+    pub(super) fn is_larger_window(&self, key: &str, oldest: i64) -> anyhow::Result<bool> {
+        let from = self.number(key)?;
+        let from = from.unwrap_or_else(|| days_ago(DEFAULT_BACKFILL_DAYS));
+        Ok(from > oldest.saturating_add(HOUR_MS))
+    }
+
+    pub(super) fn set_number(&self, key: &str, value: i64) -> anyhow::Result<()> {
         self.db
             .set_sync_state(self.connection_id, key, &value.to_string())?;
         Ok(())
@@ -477,13 +508,17 @@ impl Walk<'_> {
                 .collect();
             for conversation in &recent {
                 match self
-                    .sync_conversation(conversation, category, oldest)
+                    .sync_conversation(conversation, category, oldest, false)
                     .await?
                 {
                     Synced::Unchanged => {}
                     Synced::Read => read += 1,
                     Synced::Partly => complete = false,
                 }
+            }
+            // A message request answered on LinkedIn gets no new activity.
+            for older in page.elements.iter().filter(|c| c.last_activity_at < since) {
+                self.refresh_request(older)?;
             }
             complete &= page.skipped == 0;
             // Most recently active first: a page that ends with an older one
@@ -509,19 +544,20 @@ impl Walk<'_> {
         Ok(())
     }
 
-    async fn sync_conversation(
+    fn conversation_id(&self, conversation: &voyager::Conversation) -> String {
+        format!("{}-{}", self.connection_id, conversation.id())
+    }
+
+    fn store_conversation(
         &self,
         conversation: &voyager::Conversation,
-        category: Category,
-        oldest: i64,
-    ) -> anyhow::Result<Synced> {
-        let id = conversation.id();
-        let external_id = format!("linkedin_{}_{id}", self.connection_id);
+    ) -> anyhow::Result<Conversation> {
+        let external_id = format!("linkedin_{}_{}", self.connection_id, conversation.id());
         let conv = Conversation {
-            id: format!("{}-{id}", self.connection_id),
+            id: self.conversation_id(conversation),
             connection_id: self.connection_id.to_string(),
             connector: CONNECTOR_ID.to_string(),
-            external_id: external_id.clone(),
+            external_id,
             name: conversation.display_name(self.me.id()),
             kind: if conversation.group_chat {
                 ConversationKind::Group
@@ -531,17 +567,88 @@ impl Walk<'_> {
             last_message_at: Some(conversation.last_activity_at / 1000),
             unread_count: conversation.unread(),
             is_muted: false,
-            metadata: None,
+            metadata: conversation
+                .is_request()
+                .then(|| serde_json::json!({"message_request": true, "pending": true})),
         };
-        self.db.upsert_conversation(&conv)?;
+        self.replace_conversation(&conv)?;
+        Ok(conv)
+    }
 
+    /// Update a stored conversation that became, or no longer is, a message
+    /// request.
+    pub(super) fn refresh_request(
+        &self,
+        conversation: &voyager::Conversation,
+    ) -> anyhow::Result<()> {
+        let stored = self
+            .db
+            .get_conversation(&self.conversation_id(conversation))?;
+        if stored.is_some_and(|s| is_request(&s) != conversation.is_request()) {
+            self.store_conversation(conversation)?;
+        }
+        Ok(())
+    }
+
+    /// Store `conv`, and keep the marker of its messages in step: they are
+    /// what `void inbox` shows.
+    pub(super) fn replace_conversation(&self, conv: &Conversation) -> anyhow::Result<()> {
+        let before = self.db.get_conversation(&conv.id)?;
+        self.db.upsert_conversation(conv)?;
+        let request = is_request(conv);
+        if before.is_none_or(|b| is_request(&b) == request) {
+            return Ok(());
+        }
+        for message in self.db.list_messages(&conv.id, i64::MAX, None, None)? {
+            let Some(serde_json::Value::Object(mut metadata)) = message.metadata else {
+                continue;
+            };
+            if request {
+                metadata.insert("message_request".into(), true.into());
+            } else {
+                metadata.remove("message_request");
+            }
+            self.db
+                .update_message_metadata(&message.id, &metadata.into())?;
+        }
+        Ok(())
+    }
+
+    /// Store a conversation and its messages since `oldest` that were not
+    /// read yet, and all those of a message request.
+    ///
+    /// With `history`, new messages are left to the next poll, which says they
+    /// are new, and the messages between `oldest` and the start of what was
+    /// read before are read.
+    pub(super) async fn sync_conversation(
+        &self,
+        conversation: &voyager::Conversation,
+        category: Category,
+        oldest: i64,
+        history: bool,
+    ) -> anyhow::Result<Synced> {
+        let id = conversation.id();
         let seen_key = format!("linkedin_native_seen_{id}");
+        let from_key = format!("linkedin_native_from_{id}");
         let seen = self.number(&seen_key)?.unwrap_or(0);
-        if seen >= conversation.last_activity_at {
+        let first = seen == 0;
+        let rewind = history && !first && self.is_larger_window(&from_key, oldest)?;
+        let is_news = first && conversation.last_activity_at > days_ago(1);
+        if history && (is_news || !first && !rewind) {
+            return Ok(Synced::Unchanged);
+        }
+        let conv = self.store_conversation(conversation)?;
+        if seen >= conversation.last_activity_at && !rewind {
             return Ok(Synced::Unchanged);
         }
 
-        let since = oldest.max(seen.saturating_sub(OVERLAP_MS));
+        let since = if rewind {
+            oldest
+        } else {
+            oldest.max(seen.saturating_sub(OVERLAP_MS))
+        };
+        let until = if rewind { seen } else { i64::MAX };
+        let wanted = |at: i64| (at >= since || conversation.is_request()) && at <= until;
         let mut messages = Vec::new();
         let mut page = self
             .client
@@ -577,16 +684,25 @@ impl Walk<'_> {
             .map(|p| (p.id(), p))
             .collect();
         messages.sort_by_key(|m| m.delivered_at);
+        // Older messages must not bring an archived conversation back.
+        let last = self.db.last_message_in_conversation(&conv.id)?;
+        let archived =
+            category == Category::Archived || rewind && last.is_some_and(|m| m.is_archived);
         for message in &messages {
-            if message.delivered_at >= since && !message.is_recalled() && !message.id().is_empty() {
-                self.store(message, &conv, conversation, category, &participants)?;
+            if wanted(message.delivered_at) && !message.is_recalled() && !message.id().is_empty() {
+                self.store(message, &conv, conversation, archived, &participants)?;
             }
         }
         if skipped > 0 {
             return Ok(Synced::Partly);
         }
         // Only once all is stored: a walk cut before reads it again.
-        self.set_number(&seen_key, conversation.last_activity_at)?;
+        if first || rewind {
+            self.set_number(&from_key, oldest)?;
+        }
+        if !rewind {
+            self.set_number(&seen_key, conversation.last_activity_at)?;
+        }
         Ok(Synced::Read)
     }
 
@@ -595,7 +711,7 @@ impl Walk<'_> {
         message: &voyager::Message,
         conv: &Conversation,
         conversation: &voyager::Conversation,
-        category: Category,
+        archived: bool,
         participants: &HashMap<&str, &voyager::Participant>,
     ) -> anyhow::Result<()> {
         let id = message.id();
@@ -626,6 +742,9 @@ impl Walk<'_> {
         if let Some(url) = sender.profile_url() {
             metadata.insert("author_profile_url".into(), url.into());
         }
+        if conversation.is_request() {
+            metadata.insert("message_request".into(), true.into());
+        }
         let attachments = message.attachments();
         if !attachments.is_empty() {
             // What `void download` needs, even once the links have expired.
@@ -643,7 +762,7 @@ impl Walk<'_> {
             metadata.insert("attachments".into(), attachments.collect());
         }
         let stored = Message {
-            is_archived: category == Category::Archived,
+            is_archived: archived,
             sender: sender_id.to_string(),
             sender_name: name.clone(),
             sender_avatar_url: sender.avatar_url(),
@@ -684,7 +803,7 @@ impl Walk<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::voyager::{Limits, Session};
     use serde_json::json;
@@ -703,7 +822,7 @@ mod tests {
         }
     }
 
-    fn client(server: &MockServer, per_hour: usize) -> VoyagerClient {
+    pub(in crate::connector) fn client(server: &MockServer, per_hour: usize) -> VoyagerClient {
         let limits = Limits {
             min_gap: Duration::ZERO,
             jitter: Duration::ZERO,
@@ -714,7 +833,7 @@ mod tests {
         VoyagerClient::new(&server.uri(), session, limits, None).unwrap()
     }
 
-    fn walk<'a>(client: &'a VoyagerClient, db: &'a Database) -> Walk<'a> {
+    pub(in crate::connector) fn walk<'a>(client: &'a VoyagerClient, db: &'a Database) -> Walk<'a> {
         static ME: std::sync::LazyLock<Me> = std::sync::LazyLock::new(|| {
             serde_json::from_value(json!({"miniProfile": {
                 "entityUrn": "urn:li:fs_miniProfile:ME", "objectUrn": "urn:li:member:1"}}))
@@ -959,6 +1078,10 @@ mod tests {
             .await;
         let db = Database::open_in_memory().unwrap();
         let client = client(&server, 100);
+        // `native_history` reads the lists too.
+        let later = (chrono::Utc::now().timestamp_millis() + DAY_MS).to_string();
+        db.set_sync_state("li", "linkedin_native_history_retry_ms", &later)
+            .unwrap();
         for _ in 0..2 {
             walk(&client, &db).poll(15).await.unwrap();
         }

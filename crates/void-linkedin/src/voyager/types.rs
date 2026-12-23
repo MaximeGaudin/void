@@ -53,6 +53,10 @@ impl Conversation {
         urn_tail(&self.entity_urn)
     }
 
+    pub fn is_request(&self) -> bool {
+        self.state.as_deref() == Some("PENDING")
+    }
+
     pub fn unread(&self) -> i64 {
         self.unread_count
             .unwrap_or(i64::from(self.read == Some(false)))

@@ -140,6 +140,12 @@ impl VoyagerClient {
         self.state.lock().await.limiter.check(now, Use::Read)
     }
 
+    /// Whether a request that can wait may be made now.
+    pub async fn has_spare_reads(&self) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.state.lock().await.limiter.has_spare_reads(now)
+    }
+
     /// What the checks of LinkedIn's responses found so far.
     pub async fn api_report(&self) -> ApiReport {
         self.state.lock().await.recorder.report.clone()
@@ -380,7 +386,7 @@ impl VoyagerClient {
         let before = self.pending();
         let mut pending = before.clone();
         for conversation in conversations {
-            if conversation.state.as_deref() == Some("PENDING") {
+            if conversation.is_request() {
                 pending.insert(conversation.id().to_string());
             } else {
                 pending.remove(conversation.id());
@@ -412,10 +418,39 @@ impl VoyagerClient {
         category: Category,
         cursor: Option<&str>,
     ) -> Result<Collection<Conversation>, LinkedInError> {
-        let (name, spec) = match category {
-            Category::Primary => ("PRIMARY_INBOX", &contract::CONVERSATIONS),
-            Category::Secondary => ("SECONDARY_INBOX", &contract::OTHER_CONVERSATIONS),
-            Category::Archived => ("ARCHIVE", &contract::ARCHIVED_CONVERSATIONS),
+        let spec = match category {
+            Category::Primary => &contract::CONVERSATIONS,
+            Category::Secondary => &contract::OTHER_CONVERSATIONS,
+            Category::Archived => &contract::ARCHIVED_CONVERSATIONS,
+        };
+        self.list_conversations(own_id, category, cursor, spec)
+            .await
+    }
+
+    /// The same, for older conversations: a cursor LinkedIn no longer accepts
+    /// must not pause the reading of new messages.
+    pub async fn older_conversations(
+        &self,
+        own_id: &str,
+        category: Category,
+        cursor: Option<&str>,
+    ) -> Result<Collection<Conversation>, LinkedInError> {
+        let spec = &contract::OLDER_CONVERSATIONS;
+        self.list_conversations(own_id, category, cursor, spec)
+            .await
+    }
+
+    async fn list_conversations(
+        &self,
+        own_id: &str,
+        category: Category,
+        cursor: Option<&str>,
+        spec: &PageSpec,
+    ) -> Result<Collection<Conversation>, LinkedInError> {
+        let name = match category {
+            Category::Primary => "PRIMARY_INBOX",
+            Category::Secondary => "SECONDARY_INBOX",
+            Category::Archived => "ARCHIVE",
         };
         let mut variables = format!(
             "mailboxUrn:{},count:{CONVERSATIONS_PER_PAGE},query:(predicateUnions:List(\

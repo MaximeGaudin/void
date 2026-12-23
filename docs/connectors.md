@@ -127,6 +127,8 @@ Send messages with `void send --via linkedin --to <chat-id-or-linkedin-member-id
 
 In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs. A poll skips a post whose comment count is unchanged since its last full read; each post is read in full again at least every `linkedin_full_comment_walk_hours` (default 6), since the count may not include replies.
 
+Raising `linkedin_backfill_days` after the first sync reads the missing period, without running hooks. Raise `retention_days` too, or older messages are deleted again. Unipile does not say which chats are message requests, so those older than the window are only read by raising it.
+
 ### Without Unipile (beta)
 
 void can use LinkedIn with your own browser session instead of Unipile: messages with their files, in the focused, "Other" and archived lists, and the comments on your posts. It uses the private API of linkedin.com, mostly ported from [mautrix-linkedin](https://github.com/mautrix/linkedin).
@@ -151,6 +153,8 @@ Conversation ids differ from Unipile's: a connection that changes mode keeps its
 - **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB. Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it.
+- **Message requests** — unanswered requests are kept whatever their age, and `retention_days` does not delete them. Their conversation and their messages have `message_request: true` in `metadata` until they are answered. The ones older than `linkedin_backfill_days` are looked for after the first sync, in the focused and "Other" lists; a request answered on linkedin.com loses the mark within a week.
+- **History** — the first sync reads the last `linkedin_backfill_days` (15 by default), and the sync log then says how many conversations were left out. Raise the setting at any time to read the missing period: the session is kept, and no hook runs for it. Raise `retention_days` too, for all connectors, or older messages are deleted again. This takes hours on a large mailbox: it only uses half of the hourly and daily requests, so that new messages keep coming.
 - **Archive** — `void archive` archives the whole conversation on LinkedIn too; `void unarchive` and a snooze that ends put it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated, the result has a `remote_error`: run the same command again. Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
 
 Limits, which cannot be raised in the configuration:

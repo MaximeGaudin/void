@@ -274,7 +274,8 @@ impl SyncConfig {
         secs.max(min)
     }
 
-    /// Days of LinkedIn history fetched on the first sync (default 15).
+    /// Days of LinkedIn history fetched on the first sync, or once raised
+    /// (default 15).
     pub fn linkedin_backfill_days(&self) -> u64 {
         self.u64_or_default("linkedin_backfill_days")
     }

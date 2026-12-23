@@ -173,6 +173,7 @@ pub fn sidecar_files(cookies_file: &Path) -> Vec<PathBuf> {
         "shape.conversations.json",
         "shape.messages.json",
         "shape.previous_messages.json",
+        "shape.older_conversations.json",
         "shape.other_conversations.json",
         "shape.archived_conversations.json",
         "shape.posts.json",

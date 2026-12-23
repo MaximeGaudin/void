@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **iMessage** — stickers and link previews are no longer listed as attachments of a message; messages already stored are corrected at the next `void sync` (#184).
+- **LinkedIn (beta, without Unipile)** — unanswered message requests are all stored, whatever their age, and are not deleted by `retention_days` while they wait: those older than `linkedin_backfill_days` were left out without a word. They have `message_request: true` in the `metadata` of the conversation and of its messages. The sync log says how many other conversations were left out (#205).
+- **LinkedIn** — raising `linkedin_backfill_days` after the first sync reads the missing period, with and without Unipile, keeping the session and without running hooks (#205). See docs/connectors.md.
 - **Hooks** — `--active-utc-offset` accepts negative values (`-5`).
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.

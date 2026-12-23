@@ -1,6 +1,7 @@
 mod extract;
 mod media;
 pub mod native;
+mod native_history;
 mod native_posts;
 mod posts_sync;
 mod profiles;
