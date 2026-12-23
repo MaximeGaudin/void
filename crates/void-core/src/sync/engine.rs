@@ -10,11 +10,12 @@ use crate::db::Database;
 use crate::hooks::HookRunner;
 
 use super::lock::FileLock;
+use super::shutdown::ShutdownHandler;
 use super::supervise::{supervise, Backoff, SuperviseEvent};
 
 /// How long shutdown waits for killed hook agents to be logged. Shorter
-/// than the 30 s forced exit after a signal.
-const HOOK_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
+/// than the forced exit after a signal.
+const HOOK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 pub struct SyncEngine {
     connectors: Vec<Arc<dyn Connector>>,
@@ -65,6 +66,8 @@ impl SyncEngine {
     /// Like [`run_supervised_with_lock`], for a caller that keeps the lock
     /// across several runs (the CLI daemon restarts its connectors in-process
     /// when `config.toml` changes, without letting another instance in).
+    /// Signals are the caller's too ([`ShutdownHandler`]): between two runs,
+    /// nobody would listen to them.
     pub async fn run_supervised_holding(
         &self,
         cancel: CancellationToken,
@@ -82,6 +85,7 @@ impl SyncEngine {
             Some(lock) => lock,
             None => self.acquire_lock()?,
         };
+        let _signals = ShutdownHandler::install(cancel.clone());
         self.run_body(cancel).await
     }
 
@@ -122,28 +126,6 @@ impl SyncEngine {
             handles.push(handle);
         }
 
-        let (shutdown_done_tx, shutdown_done_rx) = tokio::sync::oneshot::channel::<()>();
-
-        let cancel_on_signal = cancel.clone();
-        let signal_task = tokio::spawn(async move {
-            let signal = wait_for_shutdown_signal().await;
-            eprintln!("\nShutting down gracefully... (press Ctrl+C again to force quit)");
-            info!(signal, "received shutdown signal, shutting down...");
-            cancel_on_signal.cancel();
-
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    eprintln!("\nForce exiting.");
-                    std::process::exit(1);
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                    eprintln!("Graceful shutdown timed out, force exiting.");
-                    std::process::exit(1);
-                }
-                _ = shutdown_done_rx => {}
-            }
-        });
-
         for handle in handles {
             handle.await.ok();
         }
@@ -156,11 +138,6 @@ impl SyncEngine {
                 warn!("hook tasks still running after {HOOK_SHUTDOWN_GRACE:?}, exiting anyway");
             }
         }
-
-        drop(shutdown_done_tx);
-        // A run ended by its caller (not by a signal) must not leave a
-        // handler behind that would react to the next run's signal.
-        signal_task.abort();
 
         info!("all syncs stopped");
         Ok(())
@@ -228,25 +205,4 @@ async fn supervise_connector(
         }
     })
     .await;
-}
-
-/// Wait for either SIGINT (Ctrl+C) or SIGTERM and return which signal fired.
-async fn wait_for_shutdown_signal() -> &'static str {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm =
-            signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT (Ctrl+C)",
-            _ = sigterm.recv() => "SIGTERM",
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to listen for ctrl_c");
-        "SIGINT (Ctrl+C)"
-    }
 }

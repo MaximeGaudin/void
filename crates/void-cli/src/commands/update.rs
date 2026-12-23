@@ -467,7 +467,8 @@ fn restart_daemon(launch: &DaemonLaunch) -> anyhow::Result<()> {
     let sync_args = crate::commands::sync::SyncArgs {
         connectors: launch.connectors.clone(),
         daemon: false,
-        restart: false,
+        // Under launchd or systemd one already runs, from the old binary.
+        restart: true,
         clear: false,
         clear_connector: None,
         stop: false,

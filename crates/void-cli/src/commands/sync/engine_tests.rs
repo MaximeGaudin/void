@@ -59,7 +59,8 @@ impl Connector for MockConnector {
     }
 }
 
-/// Connections whose id starts with `broken` fail their health check.
+/// Connections whose id starts with `broken` fail their health check; the
+/// check of those starting with `slow` never ends.
 struct MockFactory {
     events: Events,
 }
@@ -72,6 +73,10 @@ impl ConnectorFactory for MockFactory {
         _store: &'a Path,
     ) -> BuildFuture<'a> {
         Box::pin(async move {
+            if connection.id.starts_with("slow") {
+                self.events.lock().unwrap().push("checking".into());
+                std::future::pending::<()>().await;
+            }
             if connection.id.starts_with("broken") {
                 return Built::Broken(format!("Connection '{}' is broken", connection.id));
             }
@@ -417,4 +422,21 @@ async fn unreachable_ntfy_server_does_not_stop_the_daemon() {
         .build(&cfg.connections[0], &cfg, Path::new("/nonexistent"))
         .await;
     assert!(matches!(built, Built::Ready(_)));
+}
+
+/// #185: connectors being rebuilt after a change of config.toml do not
+/// delay a stop.
+#[tokio::test]
+async fn stop_while_connectors_are_rebuilt() {
+    let (h, params) = Harness::new(&config_text(&[("hn", "hackernews")], ""));
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:hn").await;
+    write_config(&h.config, &config_text(&[("slow", "hackernews")], ""));
+    h.wait_for("checking").await;
+    h.shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .expect("the daemon stops")
+        .unwrap()
+        .unwrap();
 }

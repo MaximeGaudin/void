@@ -77,6 +77,49 @@ The CLI then routes every command appropriately, transparently:
 
 `void remote status` shows SSH connectivity, cache age, and daemon state; `void remote refresh` force-refreshes the snapshot. Setup details, the full `[store.remote]` option reference, and a starter server config: [Remote store](remote-store.md).
 
+## Running under launchd or systemd
+
+`void sync start --daemon` does not come back after a reboot. To have the system start the daemon and restart it when it exits, give it the foreground command, `void sync start`: with `--daemon` the supervised process would exit at once.
+
+macOS, `~/Library/LaunchAgents/void.sync.plist`, loaded with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/void.sync.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>void.sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/void</string>
+    <string>sync</string>
+    <string>start</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/tmp/void-sync.log</string>
+</dict>
+</plist>
+```
+
+Linux, `~/.config/systemd/user/void-sync.service`, enabled with `systemctl --user enable --now void-sync` (and `loginctl enable-linger` to run it without a session):
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/void sync start
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
+With such a service:
+
+- `void sync stop` stops the running daemon, and the supervisor starts another one: the command says so, with the new PID, and exits 0. To stop it for good, use `launchctl bootout gui/$(id -u)/void.sync` or `systemctl --user stop void-sync`.
+- `void sync restart`, with or without `--daemon`, stops the daemon and waits up to 15 seconds for the supervisor to start the new one. It starts one itself only when the supervisor does not. The options of the service's own command apply, not those given to `restart`.
+
+A daemon told to stop (SIGTERM) normally exits within a second or two. After 5 seconds it logs the connectors and tasks still running, after 10 it aborts them, and after 17 it exits whatever is left. `void sync stop` sends SIGKILL only after 20 seconds.
+
 ## Calendar push notifications (optional)
 
 By default the daemon asks Google Calendar for changes every `calendar_poll_interval_secs` (60 s). A server reachable from the internet can instead let Google notify it of each change (`events.watch`), so a new or moved meeting reaches the store, and the hooks, within seconds. A laptop behind NAT cannot use this; keep polling there.

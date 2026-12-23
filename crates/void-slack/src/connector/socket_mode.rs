@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::sync::{run_with_grace, IN_FLIGHT_GRACE};
 
 use crate::api::{SlackConversation, SlackMessage};
 use crate::connector::mapping::{
@@ -302,7 +303,13 @@ impl SlackConnector {
                                     }
                                     "events_api" => {
                                         if let Some(payload) = envelope.get("payload") {
-                                            self.handle_socket_event(payload, db).await;
+                                            // Looking up a sender or a channel can wait for a
+                                            // rate limit. The next start catches up.
+                                            let handling = self.handle_socket_event(payload, db);
+                                            let handled = run_with_grace(cancel, IN_FLIGHT_GRACE, handling);
+                                            if handled.await.is_none() {
+                                                return Ok(());
+                                            }
                                         }
                                     }
                                     other => {
