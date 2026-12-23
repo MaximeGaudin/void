@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-23
+
 ### Added
 
 - **Reactions** — `void react <id> --emoji 👍` adds an emoji reaction to a Slack, WhatsApp or Telegram message, in direct chats and groups, and `--remove` takes yours back (#220). The emoji is a character or a short name (`thumbsup`); Slack also takes the workspace's custom emojis. Also an MCP tool, `react`, and a hook permission (`--allow-command react`). On another service it is an error. WhatsApp and Telegram were not tried on a real account yet. See docs/commands.md.
