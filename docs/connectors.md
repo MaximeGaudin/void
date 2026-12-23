@@ -259,7 +259,7 @@ void send --via reddit --to reddit_reddit_post_abc123 --message "Great post!"
 
 ## GitHub
 
-GitHub syncs actionable activity into your inbox (read-only):
+GitHub syncs actionable activity into your inbox. void cannot comment or review; the only thing it changes on GitHub is the state of a notification when you archive it:
 
 - Open pull requests requesting your review
 - Issues and pull requests assigned to you
@@ -300,6 +300,16 @@ reasons = ["mention", "assign", "author"]
 or `void config set github reasons mention assign author`. Any other value is refused. Review requests are always synced and are not a value of `reasons`; `reasons = []` keeps only them. Repositories you only watch are not synced. A change applies to notifications updated after it: older ones are not fetched again.
 
 The first sync reads the 500 most recent unread notifications; older ones are skipped, and the sync log says so. Later syncs read everything updated since the previous one.
+
+**Archive** — `void archive` marks the notifications it archives as done on GitHub, and a notification that you read or mark as done on GitHub is archived in void at the next sync.
+
+- Archiving a message archives the messages of its repository, as in the inbox: all their notifications are marked as done.
+- A thread that has an update newer than what you archived is not marked as done, so that you do not miss it. `remote_synced` is then `false`, with the reason in `remote_error`.
+- When GitHub does not answer or limits the requests, the message stays archived, `remote_synced` is `false`, and `void sync` tries again. A command marks at most 20 notifications; `void sync` does the others, 30 per poll, and those of `void archive --before`.
+- Archiving a review request marks the notification of that pull request as done when there is one, and never touches the request itself. Reading that notification on GitHub does not archive the request in void.
+- `void snooze` changes nothing on GitHub. GitHub has no way to undo "done": a message put back in the inbox comes back in void only, and `void unarchive` says so (`remote_synced` is `false`, with a `note`).
+
+`archive_marks_done = false` in the connection keeps the two apart: nothing changes on GitHub when you archive (`remote_synced` is then `true`, as there is nothing to update), nor in void when you read a notification on GitHub.
 
 Each repository appears as its own conversation. Mute noisy repos with `void mute owner/repo` or add them to `ignore_conversations`:
 

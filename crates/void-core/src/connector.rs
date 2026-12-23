@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
-use crate::models::{ConnectorType, HealthStatus, MessageContent};
+use crate::models::{ConnectorType, HealthStatus, Message, MessageContent};
 
 /// Options for [`Connector::forward`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -127,6 +127,20 @@ pub trait Connector: Send + Sync {
             );
         }
         Ok(())
+    }
+
+    /// `void archive` archived `messages` in `db`; not called for a snooze,
+    /// unlike [`Connector::archive_batch`]. For a service whose archive cannot
+    /// be undone, or that needs the store to know what to do. An error is
+    /// reported like one of `archive_batch`.
+    async fn archived_for_good(&self, _db: &Database, _messages: &[Message]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Whether the service cannot take back what `void archive` did there:
+    /// `void unarchive` then says that it restored the message in void only.
+    fn remote_archive_is_final(&self) -> bool {
+        false
     }
 
     /// Forward a message to another recipient.

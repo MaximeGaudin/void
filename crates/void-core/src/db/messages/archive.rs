@@ -177,6 +177,17 @@ impl Database {
         super::super::in_immediate_tx(conn, |conn| unarchive_with_context_in_tx(conn, id))
     }
 
+    /// Archive one message, without its context group. Returns whether it was
+    /// in the inbox.
+    pub fn mark_message_archived(&self, id: &str) -> Result<bool, DbError> {
+        let updated = self.conn()?.execute(
+            "UPDATE messages SET is_archived = 1, archive_batch = ?2
+             WHERE id = ?1 AND is_archived = 0",
+            params![id, new_batch_id()],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn update_message_metadata(
         &self,
         id: &str,

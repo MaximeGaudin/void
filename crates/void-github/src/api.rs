@@ -35,6 +35,8 @@ pub struct GhNotification {
     pub id: String,
     pub reason: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub unread: Option<bool>,
     pub subject: GhSubject,
     pub repository: Option<GhRepository>,
 }
@@ -289,6 +291,81 @@ impl GitHubClient {
         Ok(out)
     }
 
+    /// Participating notifications updated after `since` (Unix seconds): those
+    /// marked as done, or those still in the GitHub inbox, read or not.
+    pub async fn all_notifications(
+        &self,
+        since: i64,
+        done: bool,
+    ) -> anyhow::Result<Vec<GhNotification>> {
+        let since = chrono::DateTime::from_timestamp(since, 0)
+            .unwrap_or_default()
+            .format("%Y-%m-%dT%H:%M:%SZ");
+        self.list_notifications(format!(
+            "{}/notifications?all=true&is_done={done}&participating=true&per_page=50&since={since}",
+            self.base_url
+        ))
+        .await
+    }
+
+    /// Every page from `url`, at most [`MAX_LIST_PAGES`].
+    async fn list_notifications(&self, url: String) -> anyhow::Result<Vec<GhNotification>> {
+        let mut items = Vec::new();
+        let mut next = Some(url);
+        for _ in 0..MAX_LIST_PAGES {
+            let Some(url) = next else { break };
+            let resp = self.get(&url, "notifications").await?;
+            next = self.next_page(&resp)?;
+            items.extend(resp.json::<Vec<GhNotification>>().await?);
+        }
+        Ok(items)
+    }
+
+    /// A notification thread, `None` when it no longer exists.
+    pub async fn notification_thread(&self, id: &str) -> anyhow::Result<Option<GhNotification>> {
+        let url = format!("{}/notifications/threads/{id}", self.base_url);
+        let resp = self.get_raw(&url, None).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(
+            Self::checked(resp, "notification thread")
+                .await?
+                .json()
+                .await?,
+        ))
+    }
+
+    /// The notification of a pull request still in the GitHub inbox.
+    pub async fn pull_request_notification(
+        &self,
+        repo: &str,
+        number: &str,
+    ) -> anyhow::Result<Option<GhNotification>> {
+        let subject = format!("/pulls/{number}");
+        let url = format!(
+            "{}/repos/{repo}/notifications?all=true&is_done=false&participating=true&per_page=100",
+            self.base_url
+        );
+        Ok(self.list_notifications(url).await?.into_iter().find(|n| {
+            n.subject
+                .url
+                .as_deref()
+                .is_some_and(|u| u.ends_with(&subject))
+        }))
+    }
+
+    /// Mark a thread as done. One that no longer exists counts as done.
+    pub async fn mark_thread_done(&self, id: &str) -> anyhow::Result<()> {
+        let url = format!("{}/notifications/threads/{id}", self.base_url);
+        let req = self.auth_request(reqwest::Method::DELETE, &url);
+        let resp = http::send_with_retry(req, &self.retry, &self.cancel).await?;
+        if resp.status() != StatusCode::NOT_FOUND {
+            Self::checked(resp, "mark as done").await?;
+        }
+        Ok(())
+    }
+
     /// The `Link: rel="next"` address of a response. The token is sent with
     /// the request, so another origin than the API's is an error.
     fn next_page(&self, resp: &Response) -> anyhow::Result<Option<String>> {
@@ -308,6 +385,9 @@ impl GitHubClient {
 
 /// Pages of 50 notifications read by a first sync.
 pub(crate) const MAX_FIRST_SYNC_PAGES: u32 = 10;
+
+/// Pages read when looking for the state of known notifications.
+const MAX_LIST_PAGES: u32 = 10;
 
 /// Pages of 100 the search API serves at most.
 const MAX_SEARCH_PAGES: u32 = 10;
