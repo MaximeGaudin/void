@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Agent guardrails** — `void calendar delete` needs the permission to send, like `calendar update`: Google e-mails a cancellation to every guest. A hook agent without it is refused, and so is any agent an `allowed_recipients` list applies to.
 - **Hooks** — `void hook test` exits with code 1 when the agent fails or is stopped at the time limit; it was 0.
+- **Hooks** — `void hook create` refuses the options that do nothing for the trigger, as `edit` does: `--cron` with `new_message`, `--connector` and `--max-message-age-secs` with `schedule`, and `--active-utc-offset` without `--active-days`. They were ignored without a word.
 
 ### Fixed
 

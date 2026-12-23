@@ -194,6 +194,11 @@ pub(super) fn parse_days(days: &str) -> anyhow::Result<Vec<Weekday>> {
         .collect()
 }
 
+/// Options that say nothing about a schedule.
+pub(super) const NEW_MESSAGE_ONLY: &str =
+    "--connector, --max-message-age-secs and the message filters (--connection, --from, \
+     --conversation, --kind, --match) only apply to new_message triggers";
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_create(
     dir: &std::path::Path,
@@ -206,7 +211,7 @@ pub(crate) fn cmd_create(
     prompt_file: Option<&str>,
     max_turns: usize,
     timeout_secs: u64,
-    max_message_age_secs: u64,
+    max_message_age_secs: Option<u64>,
     agent: &str,
     extra_args: &[String],
     runner: &super::RunnerArgs,
@@ -225,13 +230,20 @@ pub(crate) fn cmd_create(
     let filter = message_filter(filter)?;
 
     let trigger = match trigger {
+        super::TriggerKind::NewMessage if cron.is_some() => {
+            anyhow::bail!("--cron only applies to schedule triggers")
+        }
         super::TriggerKind::NewMessage => Trigger::NewMessage {
             connector: resolved_connector,
             filter,
         },
-        super::TriggerKind::Schedule if !filter.is_empty() => anyhow::bail!(
-            "--connection, --from, --conversation, --kind and --match only apply to new_message triggers"
-        ),
+        super::TriggerKind::Schedule
+            if !filter.is_empty()
+                || resolved_connector.is_some()
+                || max_message_age_secs.is_some() =>
+        {
+            anyhow::bail!(NEW_MESSAGE_ONLY)
+        }
         super::TriggerKind::Schedule => {
             let cron_expr =
                 cron.ok_or_else(|| anyhow::anyhow!("--cron is required for schedule triggers"))?;
@@ -257,7 +269,7 @@ pub(crate) fn cmd_create(
         enabled: true,
         max_turns,
         timeout_secs,
-        max_message_age_secs,
+        max_message_age_secs: max_message_age_secs.unwrap_or(hooks::DEFAULT_MAX_MESSAGE_AGE_SECS),
         agent: agent.to_string(),
         extra_args: extra_args.to_vec(),
         runner: runner.apply(hooks::Runner::Host)?,

@@ -199,8 +199,9 @@ pub enum HookCommand {
         timeout_secs: u64,
         /// Ignore messages older than this many seconds (0 = any age; only
         /// for new_message triggers)
-        #[arg(long, default_value_t = void_core::hooks::DEFAULT_MAX_MESSAGE_AGE_SECS)]
-        max_message_age_secs: u64,
+        /// [default: 3600]
+        #[arg(long)]
+        max_message_age_secs: Option<u64>,
         /// Agent to run: claude, or an absolute path to an executable that
         /// accepts the same command line (see docs/hooks.md)
         #[arg(long, default_value = "claude")]
@@ -222,7 +223,7 @@ pub enum HookCommand {
         #[arg(long, requires = "active_days")]
         active_end: Option<String>,
         /// Active window: UTC offset in hours (e.g. 2 for UTC+2, -5 for UTC-5). Defaults to local time.
-        #[arg(long, allow_negative_numbers = true)]
+        #[arg(long, allow_negative_numbers = true, requires = "active_days")]
         active_utc_offset: Option<i32>,
         #[command(flatten)]
         permissions: PermissionArgs,

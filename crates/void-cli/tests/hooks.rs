@@ -99,6 +99,29 @@ fn edit(sb: &SeededStore, args: &[&str]) -> assert_cmd::assert::Assert {
     sb.cmd().args(["hook", "edit"]).args(args).assert()
 }
 
+/// An option that would do nothing is refused, as by `hook edit`.
+#[test]
+fn create_refuses_options_of_the_other_trigger() {
+    let sb = SeededStore::new();
+    let schedule = ["--trigger", "schedule", "--cron", "0 8 * * *"];
+    let message = ["--trigger", "new_message"];
+    for (trigger, args, error) in [
+        (&message[..], &["--cron", "0 8 * * *"][..], "--cron only"),
+        (&schedule, &["--connector", "gmail"], "--connector"),
+        (&schedule, &["--max-message-age-secs", "5"], "--max-message"),
+        (&message, &["--active-utc-offset", "2"], "--active-days"),
+    ] {
+        sb.cmd()
+            .args(["hook", "create", "--name", "x", "--prompt", "p"])
+            .args(trigger)
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+    }
+    assert!(!sb.dir().join("hooks").join("x.toml").exists());
+}
+
 /// A disabled hook with every optional setting away from its default.
 fn create_full(sb: &SeededStore) -> serde_json::Value {
     sb.cmd()

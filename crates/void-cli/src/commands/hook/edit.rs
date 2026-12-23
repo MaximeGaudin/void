@@ -187,10 +187,7 @@ fn apply_trigger(hook: &mut Hook, args: &EditArgs) -> anyhow::Result<()> {
                 || args.max_message_age_secs.is_some()
                 || !given.is_empty()
             {
-                anyhow::bail!(
-                    "--connector, the message filters and --max-message-age-secs only apply to \
-                     new_message triggers"
-                );
+                anyhow::bail!(super::handlers::NEW_MESSAGE_ONLY);
             }
             let cron = match (&args.cron, &hook.trigger) {
                 (Some(cron), _) => cron.clone(),
