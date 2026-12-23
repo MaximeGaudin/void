@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tracing::{debug, info, warn};
 use void_core::connector::Connector;
+use void_core::mentions::{Member, MentionTarget};
 use void_core::models::MessageContent;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
@@ -17,6 +18,7 @@ use wa_rs_proto::whatsapp::ContextInfo;
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, upload_and_build_media_message};
+use super::mentions;
 use super::own_messages::{check_chat, check_delete, check_edit};
 use super::reaction::{build_reaction, own_reaction, reaction_emoji};
 use super::read_state::{receipts, receipts_setting, tick_for};
@@ -89,6 +91,23 @@ impl WhatsAppConnector {
                 };
                 Ok(RpcResult::Marked { warning })
             }
+            RpcMethod::SendMentioning {
+                target,
+                content,
+                mentions,
+            } => {
+                check_rpc_content(&content)?;
+                let content = rpc_to_message_content(content);
+                let message_id = self
+                    .send_mentioning_via_sync(&target, content, &mentions)
+                    .await?;
+                Ok(RpcResult::MessageId { message_id })
+            }
+            RpcMethod::Members {
+                conversation_external_id,
+            } => Ok(RpcResult::Members {
+                members: self.members_via_sync(&conversation_external_id).await?,
+            }),
             RpcMethod::Edit { request } => {
                 let edited = self.edit_via_sync(&request).await?;
                 Ok(RpcResult::Edited { edited })
@@ -128,7 +147,7 @@ impl WhatsAppConnector {
 
     pub async fn send_via_sync(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
         info!(connection_id = %self.config_id, "sending WhatsApp message via sync");
-        self.send_to(to, content, None).await
+        self.send_to(to, content, None, &[]).await
     }
 
     pub async fn reply_via_sync(
@@ -144,8 +163,40 @@ impl WhatsAppConnector {
             in_thread,
             "sending WhatsApp reply via sync"
         );
-        self.send_to(&chat_jid, content, in_thread.then_some(quoted_msg_id))
-            .await
+        let quote = in_thread.then_some(quoted_msg_id);
+        self.send_to(&chat_jid, content, quote, &[]).await
+    }
+
+    /// Send or reply, notifying `mentioned`.
+    pub(crate) async fn send_mentioning_via_sync(
+        &self,
+        target: &MentionTarget,
+        content: MessageContent,
+        mentioned: &[String],
+    ) -> anyhow::Result<String> {
+        mentions::check(&content, mentioned)?;
+        info!(connection_id = %self.config_id, mentions = mentioned.len(), "sending WhatsApp message with mentions via sync");
+        match target {
+            MentionTarget::New { recipient } => {
+                self.send_to(recipient, content, None, mentioned).await
+            }
+            MentionTarget::Reply {
+                message_id,
+                in_thread,
+            } => {
+                let (chat_jid, quoted) = parse_reply_id(message_id)?;
+                let quote = in_thread.then_some(quoted);
+                self.send_to(&chat_jid, content, quote, mentioned).await
+            }
+        }
+    }
+
+    pub(crate) async fn members_via_sync(&self, chat: &str) -> anyhow::Result<Vec<Member>> {
+        let client = self.require_sync_client().await?;
+        let identity = self.own_identity.lock().expect("mutex").clone();
+        let identity = identity.enrich_from_client(&client).await;
+        let db = self.store_db.lock().expect("mutex").clone();
+        mentions::members(&client, db.as_deref(), &self.config_id, &identity, chat).await
     }
 
     /// The one send sequence behind send, reply and notes-to-self: liveness
@@ -155,6 +206,7 @@ impl WhatsAppConnector {
         target: &str,
         content: MessageContent,
         quote: Option<String>,
+        mentioned: &[String],
     ) -> anyhow::Result<String> {
         let client = self.require_sync_client().await?;
         let identity = self.own_identity.lock().expect("mutex").clone();
@@ -170,6 +222,16 @@ impl WhatsAppConnector {
             stanza_id: Some(id),
             ..Default::default()
         });
+        let (content, context_info) = if mentioned.is_empty() {
+            (content, context_info)
+        } else {
+            let db = self.store_db.lock().expect("mutex").clone();
+            let people =
+                mentions::addresses(&client, db.as_deref(), &self.config_id, &jid, mentioned)
+                    .await?;
+            let (content, jids) = mentions::render(content, &people);
+            (content, mentions::notifying(context_info, jids))
+        };
         let msg = match &content {
             MessageContent::File {
                 path,

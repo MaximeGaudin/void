@@ -42,6 +42,21 @@ fn just_before(ts: &str) -> String {
     }
 }
 
+/// Whether an error is about the conversation asked for, not about the
+/// connection: the next one can still answer.
+fn is_about_one(e: &SlackError) -> bool {
+    const CODES: &[&str] = &[
+        "channel_not_found",
+        "not_in_channel",
+        "is_archived",
+        "is_inactive",
+        "invalid_channel",
+        "method_not_supported_for_channel_type",
+        "team_access_not_granted",
+    ];
+    matches!(e, SlackError::Api(text) if text.rsplit(' ').next().is_some_and(|code| CODES.contains(&code)))
+}
+
 fn explain(e: SlackError) -> anyhow::Error {
     match e {
         SlackError::Api(text) if text.ends_with(MISSING_SCOPE) => anyhow::anyhow!(
@@ -103,7 +118,7 @@ impl SlackConnector {
         }
     }
 
-    /// One round. Stops at the first request that fails.
+    /// One round. Stops at an error that the next request would meet too.
     pub(crate) async fn follow_reads(
         &self,
         db: &Database,
@@ -116,7 +131,14 @@ impl SlackConnector {
         for conv in conversations.into_iter().take(PER_ROUND) {
             asked.0.insert(conv.id.clone(), Instant::now());
             let before = db.known_read_up_to(&conv.id)?;
-            if let Some(last_read) = self.api.last_read(&conv.external_id).await? {
+            let last_read = match self.api.last_read(&conv.external_id).await {
+                Err(e) if is_about_one(&e) => {
+                    debug!(connection_id = %self.connection_id, channel = %conv.external_id, error = %e, "cannot tell what is read there");
+                    None
+                }
+                answer => answer?,
+            };
+            if let Some(last_read) = last_read {
                 let place = message_external_id(&conv.external_id, &last_read);
                 let place = ReadPlace {
                     external_id: &place,
@@ -253,6 +275,37 @@ mod tests {
         let connector = test_connector(&server.uri());
         let error = connector.mark_read(&request(2)).await.unwrap_err();
         assert!(error.to_string().contains("im:write"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_fails_does_not_stop_the_round() {
+        for (error, goes_on) in [
+            ("channel_not_found", true),
+            ("not_in_channel", true),
+            ("missing_scope", false),
+            ("invalid_auth", false),
+        ] {
+            let server = MockServer::start().await;
+            let connector = test_connector(&server.uri());
+            let db = seeded();
+            // More recent, so asked for first.
+            let mut left = make_conversation("test-slack-C0", "test-slack", "C0");
+            left.last_message_at = Some(chrono::Utc::now().timestamp() + 60);
+            db.upsert_conversation(&left).unwrap();
+            Mock::given(path("/conversations.info"))
+                .and(query_param("channel", "C0"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"ok": false, "error": error})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let _info = last_read_is(&server, Some(ts(3))).await;
+            let result = connector.follow_reads(&db, &mut Asked::default()).await;
+            assert_eq!(result.is_ok(), goes_on, "{error}");
+            let good = db.get_conversation("test-slack-C1").unwrap().unwrap();
+            assert_eq!(good.unread_count, goes_on.then_some(0), "{error}");
+        }
     }
 
     #[tokio::test]

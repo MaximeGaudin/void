@@ -307,6 +307,7 @@ fn seed_gmail_message_in(db: &Database, ext_id: &str, thread_id: &str, is_archiv
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     };
     db.upsert_message(&msg).unwrap();
 }
@@ -1565,6 +1566,7 @@ fn seed_gmail_store(db: &Database, body: &str) {
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     })
     .unwrap();
 }

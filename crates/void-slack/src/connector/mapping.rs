@@ -10,6 +10,8 @@ use crate::api::{SlackConversation, SlackFile, SlackMessage, SlackReaction};
 pub(crate) struct CachedUser {
     pub name: String,
     pub avatar_url: Option<String>,
+    /// The username, without `@`.
+    pub handle: Option<String>,
 }
 
 pub(crate) fn map_conversation(
@@ -175,6 +177,7 @@ pub(crate) fn map_message_cached(
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     })
 }
 

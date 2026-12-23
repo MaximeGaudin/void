@@ -15,6 +15,7 @@ use crate::commands::contacts::ContactsArgs;
 use crate::commands::delete::DeleteArgs;
 use crate::commands::forward::ForwardArgs;
 use crate::commands::inbox::{ConversationsArgs, InboxArgs};
+use crate::commands::members::MembersArgs;
 use crate::commands::messages::MessagesArgs;
 use crate::commands::mute::MuteArgs;
 use crate::commands::react::ReactArgs;
@@ -58,6 +59,9 @@ struct SlackSavedToolParams {
     size: i64,
     #[serde(default = "default_page")]
     page: i64,
+    /// Put names in place of the mentions in the bodies; default true
+    #[serde(default = "default_true")]
+    resolve_mentions: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -208,16 +212,14 @@ struct SearchToolParams {
     enrich_context: bool,
 }
 
+use crate::output::default_true;
+
 fn default_size() -> i64 {
     50
 }
 
 fn default_page() -> i64 {
     1
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn json_result(value: serde_json::Value) -> CallToolResult {
@@ -356,6 +358,30 @@ impl VoidMcpServer {
     }
 
     #[tool(
+        description = "List who is in a conversation (id, name, handle, avatar_url, is_me): Slack, WhatsApp, Telegram, LinkedIn and iMessage. The id is what `mention` of send and reply takes, except on LinkedIn and iMessage, where void does not mention.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn members(&self, params: Parameters<MembersArgs>) -> Result<CallToolResult, McpError> {
+        let ctx = tool_try!(live());
+        let args = params.0;
+        let list = async {
+            if ctx.is_remote() {
+                anyhow::bail!(
+                    "members requires local store mode: use the `run` tool, whose \
+                     `void members <id>` runs on the server"
+                );
+            }
+            let db = ctx.open_database()?;
+            let store_path = ctx.store_path();
+            crate::service::members::members(&db, ctx.config(), &store_path, &args.conversation)
+                .await
+        };
+        Ok(service_result(
+            recorded(&Command::Members(args.clone()), list).await,
+        ))
+    }
+
+    #[tool(
         description = "List calendar events from the local sync cache",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -423,6 +449,7 @@ impl VoidMcpServer {
                     connection: p.connection.as_deref(),
                     size: p.size,
                     page: p.page,
+                    resolve_mentions: p.resolve_mentions,
                 },
             )
         })
@@ -812,6 +839,7 @@ mod tests {
             "contacts",
             "me",
             "channels",
+            "members",
             "calendar",
             "health",
             "slack_saved",
@@ -856,6 +884,8 @@ mod tests {
                     "all",
                     "include_muted",
                     "unread",
+                    "mentions_me",
+                    "resolve_mentions",
                     "enrich_context",
                 ][..],
                 &[] as &[&str],
@@ -886,6 +916,7 @@ mod tests {
                     "around",
                     "thread",
                     "live",
+                    "resolve_mentions",
                     "enrich_context",
                 ][..],
                 // Or one of the message ids: checked when the tool runs.
@@ -912,6 +943,7 @@ mod tests {
                     "size",
                     "page",
                     "include_muted",
+                    "resolve_mentions",
                     "enrich_context",
                 ][..],
                 &[][..],
@@ -933,6 +965,7 @@ mod tests {
                 ][..],
                 &[][..],
             ),
+            ("members", &["conversation"][..], &["conversation"][..]),
             (
                 "calendar",
                 &[
@@ -1174,6 +1207,9 @@ mod tests {
             crate::Command::Inbox(a) => {
                 let m: InboxToolParams = serde_json::from_value(serde_json::json!({})).unwrap();
                 assert_eq!((a.size, a.page), (m.args.size, m.args.page));
+                // The one default that differs: an agent reads the text, a
+                // program replaces the mentions itself.
+                assert!(!a.resolve_mentions && m.args.resolve_mentions);
             }
             other => panic!("{other:?}"),
         }
@@ -1212,6 +1248,7 @@ mod tests {
             "contacts",
             "me",
             "channels",
+            "members",
             "calendar",
             "health",
             "slack_saved",

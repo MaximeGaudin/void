@@ -28,6 +28,7 @@ fn map_conversation_dm() {
         CachedUser {
             name: "Alice".to_string(),
             avatar_url: None,
+            handle: None,
         },
     );
     let result = map_conversation(&conv, "work-slack", &cache);
@@ -117,6 +118,7 @@ fn build_metadata_dm_with_reactions() {
         CachedUser {
             name: "Bob".to_string(),
             avatar_url: None,
+            handle: None,
         },
     );
     let meta = build_metadata(&conv, &reactions, &cache).unwrap();
@@ -882,6 +884,7 @@ async fn catch_up_fetches_messages_since_latest() {
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     };
     db.upsert_message(&existing_msg).unwrap();
 
@@ -1214,6 +1217,7 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     };
     db.upsert_message(&existing_msg).unwrap();
 

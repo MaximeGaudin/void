@@ -612,6 +612,7 @@ impl GmailConnector {
             context: None,
             is_from_me: Some(is_sent),
             is_read: Some(!unread),
+            mentions: None,
         };
         db.upsert_message(&message)?;
         // Upserts never touch `is_archived` on existing rows, and Gmail keeps

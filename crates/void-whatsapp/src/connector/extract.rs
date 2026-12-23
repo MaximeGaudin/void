@@ -1,7 +1,7 @@
 //! Extraction of text, media type, and metadata from WhatsApp messages.
 
 use wa_rs::proto_helpers::MessageExt;
-use wa_rs_proto::whatsapp::Message as WaMessage;
+use wa_rs_proto::whatsapp::{ContextInfo, Message as WaMessage};
 
 pub(crate) fn extract_text(msg: &WaMessage) -> Option<String> {
     let base = msg.get_base_message();
@@ -329,18 +329,25 @@ pub(crate) fn extract_media_metadata(msg: &WaMessage) -> Option<serde_json::Valu
 }
 
 /// Id of the message `msg` quotes, if it is a reply.
+pub(crate) fn extract_quoted_id(msg: &WaMessage) -> Option<String> {
+    context_info(msg)
+        .and_then(|c| c.stanza_id.clone())
+        .filter(|id| !id.is_empty())
+}
+
+/// What `msg` says about its context: the quoted message, the mentions.
 ///
 /// Looks through ephemeral / view-once / device-sent wrappers and at every
 /// message kind that carries a `context_info`, not only extended text: a
 /// photo sent as a reply carries it on its `image_message`.
-pub(crate) fn extract_quoted_id(msg: &WaMessage) -> Option<String> {
+pub(crate) fn context_info(msg: &WaMessage) -> Option<&ContextInfo> {
     let base = msg.get_base_message();
     macro_rules! context_of {
         ($($field:ident),+ $(,)?) => {
             None$(.or_else(|| base.$field.as_ref().and_then(|m| m.context_info.as_deref())))+
         };
     }
-    let ctx: Option<&wa_rs_proto::whatsapp::ContextInfo> = context_of!(
+    context_of!(
         extended_text_message,
         image_message,
         video_message,
@@ -354,7 +361,5 @@ pub(crate) fn extract_quoted_id(msg: &WaMessage) -> Option<String> {
         contacts_array_message,
         poll_creation_message,
         group_invite_message,
-    );
-    ctx.and_then(|c| c.stanza_id.clone())
-        .filter(|id| !id.is_empty())
+    )
 }

@@ -22,6 +22,8 @@ pub struct InboxQuery<'a> {
     pub all: bool,
     pub include_muted: bool,
     pub unread: bool,
+    pub mentions_me: bool,
+    pub resolve_mentions: bool,
 }
 
 pub struct ConversationsQuery<'a> {
@@ -52,6 +54,7 @@ pub struct SearchQuery<'a> {
     pub size: i64,
     pub page: i64,
     pub include_muted: bool,
+    pub resolve_mentions: bool,
 }
 
 pub struct ContactsQuery<'a> {
@@ -84,6 +87,7 @@ pub struct MessagesQuery<'a> {
     pub after: Option<&'a str>,
     pub around: Option<&'a str>,
     pub thread: Option<&'a str>,
+    pub resolve_mentions: bool,
 }
 
 impl MessagesQuery<'_> {
@@ -96,6 +100,7 @@ pub struct SlackSavedQuery<'a> {
     pub connection: Option<&'a str>,
     pub size: i64,
     pub page: i64,
+    pub resolve_mentions: bool,
 }
 
 pub struct SlackEmojiQuery<'a> {
@@ -120,20 +125,33 @@ pub fn inbox(db: &Database, query: &InboxQuery<'_>, enrich_context: bool) -> any
     let offset = parse_page(query.size, query.page)?;
 
     let include_muted = query.include_muted || query.all;
-    let (mut messages, total_elements) = db.inbox_page(
-        query.connection,
-        connector.as_deref(),
-        query.size,
-        offset,
-        query.all,
-        include_muted,
-        enrich_context,
-        query.unread,
-    )?;
+    let (mut messages, total_elements) = if query.mentions_me {
+        db.messages_mentioning_me(
+            query.connection,
+            connector.as_deref(),
+            query.size,
+            offset,
+            query.all,
+            include_muted,
+            query.unread,
+        )?
+    } else {
+        db.inbox_page(
+            query.connection,
+            connector.as_deref(),
+            query.size,
+            offset,
+            query.all,
+            include_muted,
+            enrich_context,
+            query.unread,
+        )?
+    };
     messages.reverse();
     if enrich_context {
         db.enrich_with_context(&mut messages)?;
     }
+    db.fill_mentions(&mut messages, query.resolve_mentions)?;
     let rows = with_snooze_fields(db, &messages)?;
     let meta = build_meta(query.page, query.size, total_elements);
     Ok(json_wrap_paginated(&rows, meta))
@@ -209,6 +227,7 @@ pub fn messages(
             if enrich_context {
                 db.enrich_with_context(&mut messages)?;
             }
+            db.fill_mentions(&mut messages, query.resolve_mentions)?;
             Ok(json_wrap(threads::with_reply_fields(db, &messages)?))
         }
         MessagesTarget::UnresolvedSlackLink {
@@ -242,6 +261,7 @@ pub fn messages(
             }
             let meta = build_meta(query.page, query.size, total_elements);
             let pagination = both_directions(meta, Order::Asc)?;
+            db.fill_mentions(&mut messages, query.resolve_mentions)?;
             let rows = threads::with_reply_fields(db, &messages)?;
             Ok(json!({ "data": rows, "pagination": pagination, "error": null }))
         }
@@ -263,6 +283,7 @@ pub fn messages(
             let meta = build_meta(query.page, query.size, total_elements);
             // Its first page holds the newest messages.
             let pagination = both_directions(meta, Order::Desc)?;
+            db.fill_mentions(&mut messages, query.resolve_mentions)?;
             let rows = threads::with_reply_fields(db, &messages)?;
             Ok(json!({ "data": rows, "pagination": pagination, "error": null }))
         }
@@ -364,6 +385,7 @@ fn message_page(
         PageAt::After(_) => page.has_newer,
         PageAt::Around(_) => page.has_older || page.has_newer,
     });
+    db.fill_mentions(&mut page.messages, query.resolve_mentions)?;
     let rows = threads::with_reply_fields(db, &page.messages)?;
     Ok(json!({ "data": rows, "pagination": pagination, "error": null }))
 }
@@ -385,6 +407,7 @@ pub fn messages_by_id(
     db: &Database,
     ids: &[String],
     enrich_context: bool,
+    resolve_mentions: bool,
 ) -> anyhow::Result<Value> {
     let mut found = Vec::new();
     let mut failed = Vec::new();
@@ -397,7 +420,7 @@ pub fn messages_by_id(
     if enrich_context {
         db.enrich_with_context(&mut found)?;
     }
-    let mut rows = message_rows(db, &found)?;
+    let mut rows = message_rows(db, &mut found, resolve_mentions)?;
     // Ascending positions: each insert puts the row back at its argument's.
     for (i, row) in failed {
         rows.insert(i, row);
@@ -406,9 +429,14 @@ pub fn messages_by_id(
 }
 
 /// Messages as `void message` shows them.
-pub fn message_rows(db: &Database, messages: &[Message]) -> anyhow::Result<Vec<Value>> {
+pub fn message_rows(
+    db: &Database,
+    messages: &mut [Message],
+    resolve_mentions: bool,
+) -> anyhow::Result<Vec<Value>> {
+    db.fill_mentions(messages, resolve_mentions)?;
     let mut rows = with_snooze_fields(db, messages)?;
-    for (row, msg) in rows.iter_mut().zip(messages) {
+    for (row, msg) in rows.iter_mut().zip(messages.iter()) {
         let conv = db.get_conversation(&msg.conversation_id)?;
         row["conversation_name"] = json!(conv.and_then(|c| c.name));
     }
@@ -505,6 +533,7 @@ pub fn search(
     if enrich_context {
         db.enrich_with_context(&mut messages)?;
     }
+    db.fill_mentions(&mut messages, query.resolve_mentions)?;
     let rows = messages
         .iter()
         .zip(found)
@@ -579,6 +608,7 @@ pub fn slack_saved(db: &Database, query: &SlackSavedQuery<'_>) -> anyhow::Result
     let (mut messages, total_elements) =
         db.list_saved_messages(query.connection, Some("slack"), query.size, offset)?;
     messages.reverse();
+    db.fill_mentions(&mut messages, query.resolve_mentions)?;
     let meta = build_meta(query.page, query.size, total_elements);
     Ok(json_wrap_paginated(&messages, meta))
 }
@@ -902,6 +932,8 @@ mod tests {
             page: 1,
             all: true,
             include_muted: false,
+            mentions_me: false,
+            resolve_mentions: false,
         };
         let value = inbox(&db, &query, false).unwrap();
         assert!(value.get("data").is_some());
@@ -921,6 +953,8 @@ mod tests {
             page: 1,
             all: true,
             include_muted: false,
+            mentions_me: false,
+            resolve_mentions: false,
         };
 
         let value = inbox(&db, &query, false).unwrap();
@@ -1021,6 +1055,7 @@ mod tests {
             connection: None,
             size: 50,
             page: 1,
+            resolve_mentions: false,
         };
         let value = slack_saved(&db, &query).unwrap();
         let data = value.get("data").unwrap().as_array().unwrap();

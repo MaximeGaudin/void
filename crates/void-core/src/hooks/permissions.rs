@@ -1,6 +1,7 @@
 //! `[permissions]` of a hook: what its agent may do through void.
 //!
-//! Every setting narrows; an absent one restricts nothing. They are enforced
+//! Every setting narrows; an absent one restricts nothing, but
+//! `allow_mention_everyone`, which is no by default. They are enforced
 //! by void itself (commands, MCP tools), whatever the agent's own options.
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,10 @@ pub struct HookPermissions {
     /// Recipients it may send to, on top of the `[hooks]` list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_recipients: Option<Vec<String>>,
+    /// Whether a message it sends may notify everyone of a conversation
+    /// (`--mention-everyone`), when it may send at all. Absent: no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_mention_everyone: Option<bool>,
     /// `true` lets it delete messages the user sent; `allowed_recipients` then
     /// also limits the conversations. Absent: it may not, whatever it may send.
     #[serde(default, skip_serializing_if = "Option::is_none")]

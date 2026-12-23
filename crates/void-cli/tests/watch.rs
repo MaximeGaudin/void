@@ -172,6 +172,25 @@ fn a_position_that_is_not_kept_is_a_reset() {
 }
 
 #[test]
+fn full_messages_say_who_is_mentioned_and_what_is_read() {
+    let sb = SeededStore::new();
+    let db = sb.db();
+    db.set_unread_count("c-dm", 0).unwrap();
+    let start = db.last_change().unwrap().to_string();
+    let mut message = db.get_message_exact("m1").unwrap().unwrap();
+    message.id = "f1".into();
+    message.external_id = "ext-m9".into(); // after `ext-m1`: Slack ids are in order
+    message.body = Some("hey <@U1>".into());
+    message.timestamp += 100;
+    message.is_read = None;
+    db.upsert_message(&message).unwrap();
+    let w = Watch::start(&sb, &["--since", &start, "--full", "--type", "message.new"]);
+    let line = w.change();
+    assert_eq!(line["message"]["is_read"], false);
+    assert_eq!(line["message"]["mentions"][0]["id"], "U1");
+}
+
+#[test]
 fn filters_and_full_objects() {
     let sb = SeededStore::new();
     let db = sb.db();

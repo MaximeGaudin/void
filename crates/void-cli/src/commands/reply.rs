@@ -8,6 +8,7 @@ use void_core::config::VoidConfig;
 use void_core::db::Database;
 
 use crate::service::attach::FileArgs;
+use crate::service::mentions::MentionArgs;
 use crate::service::writes::{self, OutboundResult, ReplyParams};
 
 /// `void reply` parameters, also the MCP `reply` tool's.
@@ -21,6 +22,9 @@ pub struct ReplyArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub files: FileArgs,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub mentions: MentionArgs,
     /// Reply in thread (Slack) or as a quote (WhatsApp, LinkedIn)
     #[arg(long)]
     #[serde(default)]
@@ -63,6 +67,7 @@ impl ReplyArgs {
             message_id: &self.message_id,
             message: &self.message,
             files: &self.files,
+            mentions: &self.mentions,
             in_thread: self.in_thread,
             signature: self.signature,
             signature_from: self.signature_from.as_deref(),

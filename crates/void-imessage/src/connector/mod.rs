@@ -28,6 +28,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::Member;
 use void_core::models::{ConnectorType, HealthStatus, Message, MessageContent};
 
 use crate::CONNECTOR_ID;
@@ -238,6 +239,21 @@ impl Connector for ImessageConnector {
         {
             let _ = (message_id, content, _in_thread);
             anyhow::bail!("iMessage sending is only available on macOS")
+        }
+    }
+
+    /// Read from the Messages store of this Mac, with the names of Contacts.
+    async fn members(&self, conversation: &str) -> anyhow::Result<Vec<Member>> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut book = contacts::ContactBook::new(contacts::default_dir());
+            book.refresh();
+            sync::members(&self.db_path, conversation, &book.contacts)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = conversation;
+            anyhow::bail!("iMessage is only available on macOS")
         }
     }
 }

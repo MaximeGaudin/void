@@ -17,6 +17,7 @@ mod emoji;
 mod files;
 pub mod ids;
 mod mapping;
+mod mentions;
 mod own_messages;
 mod read_state;
 mod socket_mode;
@@ -32,6 +33,8 @@ mod download_tests;
 mod emoji_tests;
 #[cfg(test)]
 mod mapping_tests;
+#[cfg(test)]
+mod mentions_tests;
 #[cfg(test)]
 mod own_message_tests;
 #[cfg(test)]
@@ -54,6 +57,10 @@ pub use emoji::{
     EMOJI_STATUS_KEY,
 };
 pub use files::safe_file_name;
+pub use mentions::{
+    groups_status, parse_mention_id, render_mentions, without_mentions, RenderedText,
+    GROUPS_STATUS_KEY,
+};
 
 #[allow(unused_imports)] // used by tests
 pub(crate) use mapping::{build_metadata, map_conversation, parse_ts};
@@ -82,6 +89,9 @@ pub struct SlackConnector {
     pub(crate) socket_timing: socket_mode::SocketTiming,
     /// Wakes the emoji worker: the workspace's emoji changed.
     pub(crate) emoji_changed: tokio::sync::Notify,
+    /// Wakes the mentions worker: a message names a user group void does not
+    /// know.
+    pub(crate) groups_wanted: tokio::sync::Notify,
     /// Wakes the background file downloader.
     pub(crate) downloads_wanted: tokio::sync::Notify,
     /// One download pass at a time (catch-up and the live downloader).
@@ -152,6 +162,7 @@ impl SlackConnector {
             users: users::UserDirectory::default(),
             socket_timing: socket_mode::SocketTiming::default(),
             emoji_changed: tokio::sync::Notify::new(),
+            groups_wanted: tokio::sync::Notify::new(),
             self_user_id: std::sync::OnceLock::new(),
             downloads_wanted: tokio::sync::Notify::new(),
             download_lock: tokio::sync::Mutex::new(()),

@@ -153,6 +153,19 @@ impl UnipileClient {
         serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
     }
 
+    /// Who is in a chat, one page.
+    pub async fn list_chat_attendees(
+        &self,
+        chat_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<ListResponse<UnipileChatAttendee>, LinkedInError> {
+        let mut query = vec![("limit", "250".to_string())];
+        query.extend(cursor.map(|c| ("cursor", c.to_string())));
+        let path = format!("chats/{}/attendees", urlencoding::encode(chat_id));
+        let value = self.get_json(&path, &query).await?;
+        serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
+    }
+
     pub async fn get_account(&self, account_id: &str) -> Result<AccountResponse, LinkedInError> {
         let value = self
             .get_json(&format!("accounts/{account_id}"), &[])

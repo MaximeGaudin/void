@@ -1,6 +1,6 @@
 //! Tests for the sync loop, over a synthetic `chat.db` and an in-memory store.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -945,6 +945,38 @@ async fn read_state_follows_messages() {
     );
     let old = db.get_conversation("old").unwrap().unwrap();
     assert_eq!(old.unread_count, Some(1));
+}
+
+/// GH-236: the people of a group, named by Contacts, and the user.
+#[test]
+fn members_of_a_group_come_from_the_store() {
+    let f = fixture();
+    let group = add_chat(&f.conn, "iMessage;+;chat1", 43, "chat1", None);
+    let bob = add_handle(&f.conn, "bob@example.com");
+    for handle in [f.handle, bob, bob] {
+        f.conn
+            .execute(
+                "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (?1, ?2)",
+                [group, handle],
+            )
+            .unwrap();
+    }
+    let mut contacts = Contacts::default();
+    contacts.add_phone("+15551234567", "Alice", None);
+    let found = members(&f.path, "iMessage;+;chat1", &contacts).unwrap();
+    let seen: Vec<_> = found
+        .iter()
+        .map(|m| (m.id.as_str(), m.name.as_deref(), m.is_me))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("+15551234567", Some("Alice"), Some(false)),
+            ("bob@example.com", None, Some(false)),
+            (OWN_SENDER, None, Some(true)),
+        ]
+    );
+    assert!(members(&f.path, "iMessage;+;other", &contacts).is_err());
 }
 
 impl Fixture {

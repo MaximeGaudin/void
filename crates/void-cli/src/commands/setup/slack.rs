@@ -86,6 +86,7 @@ pub(crate) async fn setup_slack(
     say!("    reactions:read      — View emoji reactions");
     say!("    reactions:write     — Add and remove emoji reactions");
     say!("    search:read         — Search workspace content (Saved for Later)");
+    say!("    usergroups:read     — Read the names of user groups (@backend)");
     say!("    users:read          — View people in the workspace");
     say!();
     if !confirm_default_yes("Done? Continue to next step")? {

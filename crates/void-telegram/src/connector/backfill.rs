@@ -19,7 +19,7 @@ use void_core::progress::BackfillProgress;
 use super::ids;
 use super::read_state::{apply_dialog, DialogRead};
 use super::read_status;
-use super::sync::{build_void_message, conversation_kind, TgMessageFields};
+use super::sync::{build_void_message, conversation_kind, remember_sender, TgMessageFields};
 
 pub(crate) const BACKFILL_DONE_KEY: &str = "backfill_done";
 
@@ -217,6 +217,7 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
         let mut batch = Vec::with_capacity(messages.len());
         for fields in &messages {
             newest = newest.max(Some(fields.date));
+            remember_sender(db, connection_id, fields);
             if cutoff.is_some_and(|c| fields.date < c) {
                 continue;
             }

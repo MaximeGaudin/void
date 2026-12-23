@@ -108,6 +108,10 @@ Slack does not send an app what you read: there is no event to subscribe to. `vo
 - a conversation that void knows as read, and that you mark as unread in Slack, shows as unread at its next message only;
 - quieter conversations stay at `null` until something happens in them.
 
+### Mentions and user groups
+
+The names of [mentioned](commands.md#mentions) user groups (`@backend`), and whether you are in one, need the user scope `usergroups:read`, which `void setup` asks for. An app created with void 1.6.0 or earlier does not have it: add it as for [the emoji](#custom-emoji) below. Until then `void doctor` says that the scope is missing, a group keeps its ID, and `--mentions-me` misses the messages that only mention a group. Nothing else needs a new scope: `void members` uses `channels:read`, `groups:read`, `im:read`, `mpim:read` and `users:read`.
+
 ### Custom emoji
 
 [`void slack emoji`](commands.md#slack) lists the workspace's own emoji. It needs the user scope `emoji:read`, which `void setup` asks for. An app created with void 1.6.0 or earlier does not have it: add it at <https://api.slack.com/apps> (**OAuth & Permissions → User Token Scopes**) and reinstall the app. If that gives a new user token, put it in void with `void setup`. Then run `void sync restart`. Until then `void doctor` says that the scope is missing, and everything else works.

@@ -459,6 +459,26 @@ pub fn is_group_chat(style: Option<i64>, chat_guid: &str) -> bool {
     }
 }
 
+/// Handles of the people in a chat, without the user. `None` when the store
+/// has no such chat.
+pub fn chat_members(conn: &rusqlite::Connection, chat_guid: &str) -> Result<Option<Vec<String>>> {
+    use rusqlite::OptionalExtension;
+    let chat: Option<i64> = conn
+        .query_row("SELECT ROWID FROM chat WHERE guid = ?1", [chat_guid], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(chat) = chat else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT h.id FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id
+         WHERE chj.chat_id = ?1 ORDER BY h.ROWID",
+    )?;
+    let handles = stmt.query_map([chat], |row| row.get(0))?;
+    Ok(Some(handles.collect::<Result<_, _>>()?))
+}
+
 /// Cursor for a first sync: just before the first message of the last
 /// `backfill_days`, or the end of the store when nothing is that recent.
 ///

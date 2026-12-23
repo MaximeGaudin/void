@@ -2,7 +2,11 @@ use grammers_client::client::Client;
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
 use grammers_session::types::{PeerId, PeerRef};
+use grammers_tl_types as tl;
+use void_core::mentions::clean_name;
 use void_core::models::MessageContent;
+
+use crate::mentions::{parse_person, Person};
 
 pub(crate) fn build_input_message(content: &MessageContent) -> InputMessage {
     InputMessage::new().text(content.text())
@@ -45,6 +49,31 @@ pub(crate) async fn resolve_peer(client: &Client, input: &str) -> anyhow::Result
         Some(peer) => Ok(peer),
         None => anyhow::bail!("could not resolve peer: {input}"),
     }
+}
+
+/// The people to mention by numeric id: the id as given, the name to show and
+/// the user to notify.
+pub(crate) async fn people(
+    client: &Client,
+    ids: &[String],
+) -> anyhow::Result<Vec<(String, String, tl::enums::InputUser)>> {
+    let mut people = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Person::Id(number) = parse_person(id)? else {
+            anyhow::bail!("'{id}' is written in the text, not sent apart");
+        };
+        let peer = resolve_numeric_peer(client, number).await.map_err(|e| {
+            anyhow::anyhow!("cannot mention '{id}': Telegram did not give this user ({e})")
+        })?;
+        let name = peer.name().and_then(clean_name);
+        let user = peer_ref(&peer).await?;
+        people.push((
+            id.clone(),
+            name.unwrap_or_else(|| id.clone()),
+            tl::enums::InputUser::from(&user),
+        ));
+    }
+    Ok(people)
 }
 
 #[cfg(test)]

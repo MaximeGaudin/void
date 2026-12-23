@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::Member;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 use void_core::poll::PollHealth;
 use void_core::remote_changes::ApplyChange;
@@ -110,6 +111,9 @@ const NOT_A_MESSAGE: &str =
 fn hours_to_secs(hours: u64) -> i64 {
     i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX)
 }
+
+/// Pages of members read of one chat; a LinkedIn group has 300 people at most.
+const MAX_MEMBER_PAGES: usize = 4;
 
 #[async_trait]
 impl Connector for LinkedInConnector {
@@ -255,6 +259,35 @@ impl Connector for LinkedInConnector {
 
     fn deferred_read(&self, conversation: &str) -> Option<Box<dyn ApplyChange>> {
         self.is_chat(conversation).then(|| self.changes())
+    }
+
+    /// Asked to Unipile, which keeps the chats: LinkedIn is not involved.
+    async fn members(&self, conversation: &str) -> anyhow::Result<Vec<Member>> {
+        invitations::refuse_message(&self.config_id, conversation)?;
+        if send::is_post_conversation(conversation) {
+            anyhow::bail!("a LinkedIn post has no members");
+        }
+        let chat_id = send::chat_id_from_conv_external(&self.config_id, conversation)?;
+        let client = self.client();
+        let mut members = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_MEMBER_PAGES {
+            let page = client
+                .list_chat_attendees(&chat_id, cursor.as_deref())
+                .await?;
+            members.extend(page.items.into_iter().map(|a| Member {
+                is_me: a.is_me(),
+                handle: a.profile_url.as_deref().and_then(native::public_id),
+                id: a.provider_id,
+                name: a.name,
+                avatar_url: a.picture_url,
+            }));
+            cursor = page.cursor.filter(|c| !c.is_empty());
+            if cursor.is_none() {
+                return Ok(members);
+            }
+        }
+        anyhow::bail!("this LinkedIn chat has too many members: void does not list them")
     }
 
     fn deferred_reactions(&self, conversation: &str) -> anyhow::Result<Box<dyn ApplyChange>> {

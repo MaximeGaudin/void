@@ -118,7 +118,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 
 | Tool | CLI equivalent | Description |
 |------|----------------|-------------|
-| `inbox` | `void inbox` | Recent unarchived messages. `unread: true` keeps those not read |
+| `inbox` | `void inbox` | Recent unarchived messages. `unread: true` keeps those not read, `mentions_me: true` those that mention you |
 | `conversations` | `void conversations` | List conversations. `unread: true` keeps those with something not read |
 | `messages` | `void messages` | Messages in a conversation or connector. `order: "desc"` starts with the newest; `before`, `after`, `around` and `thread` take a message ID, and `target` is then not needed; `live: true` with `thread` completes the thread from Slack or Gmail first (local store only). See [Reading a conversation](commands.md#reading-a-conversation) |
 | — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
@@ -126,9 +126,12 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `contacts` | `void contacts` | List contacts |
 | `me` | `void me` | Who the user is on each connection: ids, name, picture |
 | `channels` | `void channels` | List channels/groups |
+| `members` | `void members` | Who is in a conversation (`conversation`, its ID). **Live network I/O**, local store only: with a remote store, use `run`. See [Members](commands.md#members) |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
 | `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |
 | `health` | `void doctor` (connectivity subset) | Per-connection health checks (**live network I/O**, unlike the DB-only read tools) |
+
+In `inbox`, `messages`, `search` and `slack_saved`, names take the place of [mentions](commands.md#mentions) in `body`, unlike with the commands. `resolve_mentions: false` keeps the text of the service. Through `run`, add `--resolve-mentions`.
 
 ### Write tools
 
@@ -148,6 +151,8 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 
 `file` on `send` / `reply` is a path, or a list of paths for several files (see [Files](commands.md#files)). Stdin (`-`) is refused, also through `run`.
 
+`mention` (a list of IDs) and `mention_everyone` (`channel`, `here` or `everyone`, Slack only) on `send` / `reply` notify people. Mentions typed in `message` do not. See [Notifying people](commands.md#notifying-people).
+
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
 
 ### Tool annotations and send guardrails
@@ -156,8 +161,8 @@ Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/speci
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
-- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit`, `delete` (named tools and through `run`), `gmail draft send` and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
-- When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless the hook or `[hooks]` allows it, a deletion unless the hook has `allow_delete`, an answer to a LinkedIn invitation follows [`answer_invitations`](hooks.md#sorting-linkedin-invitations) of the hook, and every tool, named or through `run`, applies the hook's [permissions](hooks.md#permissions) (`health` counts as `doctor`). See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit`, `delete` (named tools and through `run`), `gmail draft send` and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. People in `mention` must be on it too; `mention_everyone` has no list of its own, since it reaches the members of a conversation that is on it. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
+- When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless the hook or `[hooks]` allows it, a deletion unless the hook has `allow_delete`, `mention_everyone` unless it has `allow_mention_everyone`, an answer to a LinkedIn invitation follows [`answer_invitations`](hooks.md#sorting-linkedin-invitations) of the hook, and every tool, named or through `run`, applies the hook's [permissions](hooks.md#permissions) (`health` counts as `doctor`). See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
 

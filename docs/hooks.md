@@ -146,6 +146,7 @@ match = "(?i)urgent|outage"
 | `from` | The sender's address or connector-side ID: the `sender` field in `void messages`, such as an email address, a Slack user ID or a WhatsApp JID. `*` stands for any text. The display name is never looked at, since the sender chooses it |
 | `conversation` | The conversation, by its void ID or connector-side ID (see `void conversations`). `*` stands for any text: `linkedin_*_invitation_*` is every [LinkedIn invitation](connectors.md#linkedin-invitations) |
 | `kind` | The kind of conversation: `dm`, `group`, `channel`, `thread` or `self`. Every Gmail conversation is a `thread` |
+| `mentions_me` | `true`: only the messages that [mention you](commands.md#mentions), or a Slack user group you are in (`--mentions-me`). Not `@channel` nor `@here`. A message for which void cannot tell does not match |
 | `match` | A [regular expression](https://docs.rs/regex/latest/regex/#syntax) searched in the subject and in the body. Case-sensitive unless it starts with `(?i)` |
 
 `from`, `conversation` and `kind` take several values (repeat the flag): one of them must match. All the filters that are set must match. `connection`, `from` and `conversation` ignore case. An absent filter accepts everything.
@@ -162,7 +163,7 @@ Expanded just before the agent runs:
 |-------------|-------|
 | `{now}` | Current time, RFC 3339 (UTC) |
 | `{today}` | Current date, `YYYY-MM-DD` |
-| `{message}` | Full triggering message as pretty-printed JSON, with [`is_from_me`](commands.md#your-own-messages), wrapped in `<untrusted_message>` tags (`new_message` only, see below) |
+| `{message}` | Full triggering message as pretty-printed JSON, with [`is_from_me`](commands.md#your-own-messages) and [`mentions`](commands.md#mentions), the names of the people in place of the mentions in `body`, wrapped in `<untrusted_message>` tags (`new_message` only, see below) |
 | `{message_id}` | Triggering message ID |
 | `{connector}` | Triggering message's connector |
 | `{connection_id}` | Triggering message's connection ID |
@@ -312,6 +313,20 @@ max_actions = 1
 - `[hooks] allow_send = false` in `config.toml` forbids it too.
 - In remote store mode it is refused when there is a list of recipients, which only the server can check.
 
+### Mentioning people
+
+A person given to `--mention` is notified, so they are checked like a recipient: they must be on every `allowed_recipients` list, by the ID given, their Slack ID, `@username`, phone number or JID. For a Slack user group, list the ID of the group. A mention written in the text notifies nobody: see [Notifying people](commands.md#notifying-people).
+
+`--mention-everyone` notifies a whole channel. It is refused to every hook agent, even with `[hooks] allow_send = true`, unless its own hook allows it:
+
+```toml
+# in the hook file, or: void hook edit <name> --allow-mention-everyone
+[permissions]
+allow_mention_everyone = true
+```
+
+It does not allow to send: `allow_send` and `allowed_recipients` still apply.
+
 ### Sorting LinkedIn invitations
 
 Each invitation comes from someone new, so no list of recipients can name them. `answer_invitations` lets a hook answer [LinkedIn invitations](connectors.md#linkedin-invitations) without letting it send anything:
@@ -405,6 +420,7 @@ max_actions = 50
 | `connections` | `--allow-connection` (repeatable) | The only connections (accounts) it may read and change, by `id`. The others do not exist for it: `inbox`, `search`, `conversations` and `contacts` leave them out, and their messages are "not found". `doctor` and `hook log`, which cover all of them, are refused |
 | `allow_send`, `allowed_recipients` | `--allow-send`, `--allow-recipient` (repeatable) | See [Security: hooks and sending](#security-hooks-and-sending) |
 | `allow_delete` | `--allow-delete` | Lets it delete messages you sent. Absent: it may not. See [Deleting sent messages](#deleting-sent-messages) |
+| `allow_mention_everyone` | `--allow-mention-everyone` | Lets what it sends notify a whole Slack channel. Absent: it may not. See [Mentioning people](#mentioning-people) |
 | `answer_invitations` | `--allow-invitation-answer` (repeatable) | Answers it may give to LinkedIn invitations, `accept` and `ignore`, without being allowed to send. See [Sorting LinkedIn invitations](#sorting-linkedin-invitations). Absent: guarded like sending |
 | `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts (several files can take [several messages](commands.md#files)), even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
 

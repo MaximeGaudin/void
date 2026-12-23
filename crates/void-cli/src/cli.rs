@@ -59,6 +59,8 @@ pub(crate) enum Command {
     Me,
     /// List channels and groups (excluding DMs)
     Channels(commands::channels::ChannelsArgs),
+    /// List who is in a conversation: Slack, WhatsApp, Telegram, LinkedIn, iMessage
+    Members(commands::members::MembersArgs),
     /// Full-text search across messages (--no-context: without related messages)
     Search(commands::search::SearchArgs),
     /// Send a new message
@@ -144,6 +146,20 @@ fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
     match &cli.command {
         Some(cmd) if !context::runs_with_local_cache(cmd) => RefreshPolicy::ProxyOnly,
         _ => RefreshPolicy::UseCache,
+    }
+}
+
+/// Who `cmd` asks to notify.
+fn mentions_of(cmd: &Command) -> Option<&crate::service::mentions::MentionArgs> {
+    use commands::slack::SlackCommand;
+    match cmd {
+        Command::Send(a) => Some(&a.mentions),
+        Command::Reply(a) => Some(&a.mentions),
+        Command::Slack(a) => match &a.command {
+            SlackCommand::Schedule(s) => Some(&s.mentions),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -365,6 +381,9 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
                 if let Some(action) = outbound_action(cmd) {
                     crate::service::guard::check_before_proxy(context::config(), &agent, action)?;
                 }
+                if mentions_of(cmd).is_some_and(|m| m.mention_everyone.is_some()) {
+                    crate::service::guard::ensure_agent_may_mention_everyone(&agent)?;
+                }
                 crate::service::guard::check_hook_before_proxy(&agent, cmd)?;
                 // Local times are resolved on the client, whose time zone
                 // the remote host may not share.
@@ -452,6 +471,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Contacts(args)) => commands::contacts::run(args),
         Some(Command::Me) => commands::me::run(),
         Some(Command::Channels(args)) => commands::channels::run(args),
+        Some(Command::Members(args)) => commands::members::run(args).await,
         Some(Command::Search(args)) => commands::search::run(args, !cli.no_context),
         Some(Command::Send(args)) => commands::send::run(args).await,
         Some(Command::Reply(args)) => commands::reply::run(args).await,

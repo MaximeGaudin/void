@@ -11,12 +11,16 @@ use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use void_core::db::{ChangeAuthor, ChangeOutcome, ChangeTarget, Database, MessageChange};
+use void_core::db::{
+    ChangeAuthor, ChangeOutcome, ChangeTarget, Database, KnownName, MessageChange,
+};
+use void_core::mentions::{set_mentions, MentionKind};
 use void_core::models::{Conversation, ConversationKind, Identity, Message, EDITED_AT};
 
 use super::extract;
 use super::ids;
 use super::read_status;
+use crate::mentions;
 
 pub(super) async fn run_sync(
     client: &Client,
@@ -244,7 +248,9 @@ async fn handle_new_message(
     db.upsert_conversation(&conv)?;
     let conv_name = conv.name.clone().unwrap_or_else(|| "?".to_string());
 
-    let mut void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
+    let fields = TgMessageFields::from_message(msg);
+    remember_sender(db, connection_id, &fields);
+    let mut void_msg = build_void_message(&fields, connection_id, &chat_id, &conv_id);
     void_msg.sender_avatar_url = super::avatars::cached_url(db, connection_id, &void_msg.sender);
     if edited {
         let stored = db.get_message_exact(&void_msg.id)?;
@@ -290,7 +296,50 @@ const OWN_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 async fn learn_own_id(client: &Client, db: &Database, connection_id: &str) -> anyhow::Result<()> {
     let me = tokio::time::timeout(OWN_ID_TIMEOUT, client.get_me()).await??;
     let name = Some(me.full_name());
-    store_own_id(db, connection_id, &me.id().to_string(), name)
+    let id = me.id().to_string();
+    remember_person(db, connection_id, &id, name.as_deref(), me.username());
+    store_own_id(db, connection_id, &id, name)
+}
+
+/// Keep the name of a person and which one has a username, to name those the
+/// messages mention. A username is not looked up: Telegram limits it hard.
+pub(super) fn remember_person(
+    db: &Database,
+    connection_id: &str,
+    id: &str,
+    name: Option<&str>,
+    handle: Option<&str>,
+) {
+    let person = KnownName {
+        name: name.filter(|n| !n.is_empty()).map(str::to_string),
+        handle: handle.map(str::to_string),
+        ..KnownName::default()
+    };
+    let by_handle = handle.map(|handle| {
+        let person = KnownName {
+            id: Some(id.to_string()),
+            ..person.clone()
+        };
+        (format!("@{}", handle.to_lowercase()), person)
+    });
+    for (key, person) in [(id.to_string(), person)].into_iter().chain(by_handle) {
+        if let Err(e) = db.remember_name(connection_id, MentionKind::User, &key, &person) {
+            debug!(connection_id, error = %e, "cannot keep the name of a telegram user");
+        }
+    }
+}
+
+pub(super) fn remember_sender(db: &Database, connection_id: &str, fields: &TgMessageFields) {
+    if let Some(id) = fields
+        .sender_id
+        .as_deref()
+        .filter(|id| !id.starts_with('-'))
+    {
+        let (name, handle) = (&fields.sender_name, &fields.sender_handle);
+        if name.is_some() || handle.is_some() {
+            remember_person(db, connection_id, id, name.as_deref(), handle.as_deref());
+        }
+    }
 }
 
 /// Remember the user's id, and say who sent the messages stored before
@@ -331,6 +380,7 @@ pub(crate) struct TgMessageFields {
     pub outgoing: bool,
     pub sender_id: Option<String>,
     pub sender_name: Option<String>,
+    pub sender_handle: Option<String>,
     pub reply_to: Option<i32>,
     pub text: Option<String>,
     pub media_type: Option<String>,
@@ -339,6 +389,11 @@ pub(crate) struct TgMessageFields {
 
 impl TgMessageFields {
     pub(crate) fn from_message(msg: &TgMessage) -> Self {
+        let text = extract::extract_text(msg);
+        let metadata = with_edit_date(
+            with_reactions(extract::extract_media_metadata(msg), &msg.raw),
+            &msg.raw,
+        );
         Self {
             id: msg.id(),
             date: msg.date().as_second(),
@@ -346,28 +401,28 @@ impl TgMessageFields {
             sender_id: msg.sender().map(|s| s.id().to_string()),
             sender_name: msg.sender().and_then(|s| s.name().map(|n| n.to_string())),
             reply_to: msg.reply_to_message_id(),
-            text: extract::extract_text(msg),
+            sender_handle: msg.sender().and_then(|s| s.username().map(str::to_string)),
             media_type: extract::extract_media_type(msg),
-            metadata: with_edit_date(
-                with_reactions(extract::extract_media_metadata(msg), &msg.raw),
-                &msg.raw,
-            ),
+            metadata: with_mentions(metadata, text.as_deref(), msg.fmt_entities()),
+            text,
         }
     }
 }
 
-fn tg_message_to_void(
-    msg: &TgMessage,
-    connection_id: &str,
-    chat_id: &str,
-    conv_id: &str,
-) -> Message {
-    build_void_message(
-        &TgMessageFields::from_message(msg),
-        connection_id,
-        chat_id,
-        conv_id,
-    )
+/// Add who the message mentions to its metadata. Without a mention it is only
+/// said for a text where one could be expected.
+fn with_mentions(
+    metadata: Option<serde_json::Value>,
+    text: Option<&str>,
+    entities: Option<&Vec<tl::enums::MessageEntity>>,
+) -> Option<serde_json::Value> {
+    let text = text.unwrap_or_default();
+    let found = mentions::read(text, entities.map_or(&[], Vec::as_slice));
+    let mut metadata = metadata;
+    if !found.is_empty() || text.contains('@') {
+        set_mentions(&mut metadata, &found);
+    }
+    metadata
 }
 
 /// Add the message's reactions to its metadata. A message without any is left
@@ -460,12 +515,59 @@ pub(crate) fn build_void_message(
         context: None,
         is_from_me: Some(f.outgoing),
         is_read: None,
+        mentions: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message whose sender is not known (a short update) keeps its mentions,
+    /// named when the person was seen before.
+    #[test]
+    fn mentions_are_stored_and_named() {
+        let db = Database::open_in_memory().unwrap();
+        let conv = group(&db, "42");
+        remember_person(&db, "tg", "777", Some("Max"), Some("MaxG"));
+        store_own_id(&db, "tg", "777", Some("Max".into())).unwrap();
+        let seen = TgMessageFields {
+            sender_id: Some("888".into()),
+            sender_name: Some("Bob B.".into()),
+            sender_handle: Some("Bobby".into()),
+            ..Default::default()
+        };
+        remember_sender(&db, "tg", &seen);
+
+        let read = |id: i32, text: &str, entities: Vec<tl::enums::MessageEntity>| {
+            let fields = TgMessageFields {
+                id,
+                text: Some(text.into()),
+                metadata: with_mentions(None, Some(text), Some(&entities)),
+                ..Default::default()
+            };
+            let msg = build_void_message(&fields, "tg", "42", &conv);
+            db.upsert_message(&msg).unwrap();
+            let mut msgs = [db.get_message(&msg.id).unwrap().unwrap()];
+            db.fill_mentions(&mut msgs, true).unwrap();
+            let [msg] = msgs;
+            msg
+        };
+        let at = |offset, length| tl::types::MessageEntityMention { offset, length }.into();
+        let text = "@bobby @maxg @nobody";
+        let msg = read(1, text, vec![at(0, 6), at(7, 5), at(13, 7)]);
+        assert_eq!(msg.body.as_deref(), Some("@Bob B. @Max @nobody"));
+        assert_eq!(msg.mentions_me(), Some(true));
+        let mentions = msg.mentions.unwrap();
+        assert_eq!(mentions[0].raw.as_deref(), Some("@bobby"));
+        assert_eq!(mentions[0].is_me, Some(false));
+        assert_eq!(mentions[2].name, None);
+
+        // Edited: the new text says who is mentioned.
+        let msg = read(1, "@bobby", vec![at(0, 6)]);
+        assert_eq!(msg.mentions.unwrap().len(), 1);
+        assert_eq!(read(1, "nobody", vec![]).mentions.unwrap(), []);
+    }
 
     fn group(db: &Database, chat: &str) -> String {
         let c = Conversation {

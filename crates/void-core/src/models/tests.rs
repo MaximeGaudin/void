@@ -59,6 +59,7 @@ fn message_serialization_roundtrip() {
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     };
     let json = serde_json::to_string(&msg).unwrap();
 

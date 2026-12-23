@@ -6,8 +6,9 @@ use std::path::Path;
 use serde_json::{json, Value};
 use void_core::config::VoidConfig;
 use void_core::connector::Connector;
-use void_core::db::{ChangeOutcome, Database};
+use void_core::db::{ChangeOutcome, Database, MessageChange};
 use void_core::error::DbError;
+use void_core::mentions::MentionTarget;
 use void_core::models::{Conversation, Message, MessageContent};
 use void_core::own_messages::{DeleteRequest, EditRequest};
 use void_core::reactions::{ReactionChange, ReactionRequest};
@@ -23,6 +24,7 @@ use crate::output::{parse_connector_type, resolve_connector_filter};
 use crate::service::attach::{Attachments, FileArgs};
 use crate::service::guard::{self, AgentContext, Recipient};
 use crate::service::journal;
+use crate::service::mentions::{self, MentionArgs};
 
 pub struct SendParams<'a> {
     pub to: Option<&'a str>,
@@ -36,6 +38,7 @@ pub struct SendParams<'a> {
     pub cc: Option<&'a str>,
     pub bcc: Option<&'a str>,
     pub files: &'a FileArgs,
+    pub mentions: &'a MentionArgs,
     pub at: Option<&'a str>,
     pub priority: Option<&'a str>,
     pub click: Option<&'a str>,
@@ -46,6 +49,7 @@ pub struct ReplyParams<'a> {
     pub message_id: &'a str,
     pub message: &'a str,
     pub files: &'a FileArgs,
+    pub mentions: &'a MentionArgs,
     pub in_thread: bool,
     pub signature: bool,
     pub signature_from: Option<&'a str>,
@@ -109,6 +113,8 @@ pub struct OutboundResult {
     pub messages: Option<Vec<Value>>,
     /// Some messages were sent (`ids`), not all.
     pub failure: Option<String>,
+    /// What was not sent as it was written.
+    pub warnings: Vec<String>,
 }
 
 impl OutboundResult {
@@ -119,7 +125,12 @@ impl OutboundResult {
             ids: None,
             messages: None,
             failure: None,
+            warnings: Vec::new(),
         }
+    }
+
+    fn with_warnings(self, warnings: Vec<String>) -> Self {
+        Self { warnings, ..self }
     }
 
     fn scheduled(id: String, at: i64) -> Self {
@@ -132,11 +143,15 @@ impl OutboundResult {
     /// The JSON envelope of a send or reply: `output::outbound_data` (`id`,
     /// `status`, RFC 3339 `scheduled_at`), plus `ids` and `messages` with
     /// several files. `status` is `partial` when some were not sent.
+    /// `warnings` is there when a part of the text was changed.
     pub fn cli_envelope(&self) -> Value {
         let mut data = crate::output::outbound_data(&self.id, self.scheduled_at);
         if let Some(ids) = &self.ids {
             data["ids"] = json!(ids);
             data["messages"] = json!(self.messages);
+        }
+        if !self.warnings.is_empty() {
+            data["warnings"] = json!(self.warnings);
         }
         if self.failure.is_some() {
             data["status"] = json!("partial");
@@ -185,6 +200,7 @@ pub async fn send(
             anyhow::bail!("{flag} is only supported for ntfy, not for {target_type}");
         }
     }
+    params.mentions.check(&agent, &target_type)?;
     let SendTarget { connection, to } = resolve_send(
         db,
         cfg,
@@ -217,7 +233,14 @@ pub async fn send(
     };
     recipients.extend(guard::recipients_from_list(params.cc));
     recipients.extend(guard::recipients_from_list(params.bcc));
+    recipients.extend(
+        params
+            .mentions
+            .recipients(db, &target_type, &connection.id)?,
+    );
     guard::check_recipients(cfg, &agent, "send", &recipients)?;
+    let outgoing = params.mentions.render(&target_type, params.message)?;
+    mentions::warn(&outgoing.warnings);
 
     if let Some(at_str) = params.at {
         let (id, scheduled_at) = schedule_slack(
@@ -226,16 +249,16 @@ pub async fn send(
             store_path,
             &to,
             None,
-            params.message,
+            &outgoing.text,
             at_str,
         )
         .await?;
-        return Ok(OutboundResult::scheduled(id, scheduled_at));
+        return Ok(OutboundResult::scheduled(id, scheduled_at).with_warnings(outgoing.warnings));
     }
 
     let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
     let content = attachments.attach_to(MessageContent::Text {
-        body: params.message.to_string(),
+        body: outgoing.text.clone(),
         subject: params.subject.map(str::to_string),
         append_signature: params.signature,
         signature_from: params.signature_from.map(str::to_string),
@@ -245,7 +268,15 @@ pub async fn send(
 
     let use_daemon = is_daemon_running(store_path);
     let to = to.as_str();
+    let outgoing = &outgoing;
     let send_one = |content: MessageContent| async move {
+        let notify = outgoing.notified_in(content.text());
+        if !notify.is_empty() {
+            let target = MentionTarget::New {
+                recipient: to.to_string(),
+            };
+            return send_mentioning(connection, store_path, &target, content, &notify).await;
+        }
         via_daemon_or_direct(
             use_daemon,
             || void_whatsapp::rpc::send_message(store_path, &connection.id, to, content.clone()),
@@ -256,7 +287,36 @@ pub async fn send(
         )
         .await
     };
-    attachments.deliver(content, send_one).await
+    let sent = attachments.deliver(content, send_one).await?;
+    Ok(sent.with_warnings(outgoing.warnings.clone()))
+}
+
+/// Send or reply, notifying `notify`: the connector puts them in the message.
+/// A daemon of an earlier version refuses it.
+async fn send_mentioning(
+    connection: &void_core::config::ConnectionConfig,
+    store_path: &Path,
+    target: &MentionTarget,
+    content: MessageContent,
+    notify: &[String],
+) -> anyhow::Result<String> {
+    via_daemon_or_direct(
+        is_daemon_running(store_path),
+        || {
+            void_whatsapp::rpc::send_mentioning(
+                store_path,
+                &connection.id,
+                target.clone(),
+                void_whatsapp::rpc::message_content_to_rpc(&content),
+                notify.to_vec(),
+            )
+        },
+        || async {
+            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+            conn.send_mentioning(target, content.clone(), notify).await
+        },
+    )
+    .await
 }
 
 /// `send` for ntfy. It has fields no other connector has, a default recipient
@@ -274,6 +334,11 @@ async fn send_ntfy(
         ("--bcc", params.bcc.is_some()),
         ("--signature", params.signature),
         ("--signature-from", params.signature_from.is_some()),
+        ("--mention", !params.mentions.mention.is_empty()),
+        (
+            "--mention-everyone",
+            params.mentions.mention_everyone.is_some(),
+        ),
     ] {
         if given {
             anyhow::bail!("{flag} is not supported for ntfy");
@@ -335,8 +400,16 @@ pub async fn reply(
     journal::recipient(&recipients[0].display());
     recipients.extend(guard::recipients_from_list(params.cc));
     recipients.extend(guard::recipients_from_list(params.bcc));
+    recipients.extend(
+        params
+            .mentions
+            .recipients(db, &msg.connector, &msg.connection_id)?,
+    );
     journal::same_target();
+    params.mentions.check(&agent, &msg.connector)?;
     guard::check_recipients(cfg, &agent, "reply", &recipients)?;
+    let outgoing = params.mentions.render(&msg.connector, params.message)?;
+    mentions::warn(&outgoing.warnings);
 
     let connection = connection_of_message(cfg, &msg)?;
 
@@ -354,11 +427,11 @@ pub async fn reply(
             store_path,
             &conv.external_id,
             scheduled_thread_ts(&msg, params.in_thread),
-            params.message,
+            &outgoing.text,
             at_str,
         )
         .await?;
-        return Ok(OutboundResult::scheduled(id, scheduled_at));
+        return Ok(OutboundResult::scheduled(id, scheduled_at).with_warnings(outgoing.warnings));
     }
 
     let connector_type = parse_connector_type(&connection.connector_type.to_string())
@@ -372,7 +445,7 @@ pub async fn reply(
 
     let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
     let content = attachments.attach_to(MessageContent::Text {
-        body: params.message.to_string(),
+        body: outgoing.text.clone(),
         subject: None,
         append_signature: params.signature,
         signature_from: params.signature_from.map(str::to_string),
@@ -383,7 +456,16 @@ pub async fn reply(
     let use_daemon = is_daemon_running(store_path);
     let reply_id = reply_id.as_str();
     let quoted = (params.in_thread && plugin.writes_from_store).then_some(&msg);
+    let outgoing = &outgoing;
     let send_one = |content: MessageContent| async move {
+        let notify = outgoing.notified_in(content.text());
+        if !notify.is_empty() {
+            let target = MentionTarget::Reply {
+                message_id: reply_id.to_string(),
+                in_thread: params.in_thread,
+            };
+            return send_mentioning(connection, store_path, &target, content, &notify).await;
+        }
         if let Some(quoted) = quoted {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
             return conn.reply_quoting(reply_id, quoted, content).await;
@@ -407,7 +489,8 @@ pub async fn reply(
         )
         .await
     };
-    attachments.deliver(content, send_one).await
+    let sent = attachments.deliver(content, send_one).await?;
+    Ok(sent.with_warnings(outgoing.warnings.clone()))
 }
 
 /// Refuse to act on a tombstone.
@@ -582,7 +665,7 @@ fn store_reaction(db: &Database, message_id: &str, change: Option<&ReactionChang
 /// endpoint is missing, refuses the connection, or does not know the
 /// connection, the daemon is not using that session, so the direct route is
 /// safe and is taken instead of failing.
-pub(super) async fn via_daemon_or_direct<T, R, RF, D, DF>(
+pub(crate) async fn via_daemon_or_direct<T, R, RF, D, DF>(
     use_daemon: bool,
     rpc: R,
     direct: D,
@@ -726,12 +809,14 @@ pub async fn edit(
     );
 
     let connection = connection_to_change(cfg, &msg, params.connection, name)?;
+    let outgoing = mentions::render_edit(&msg, params.message);
+    mentions::warn(&outgoing.warnings);
     let request = EditRequest {
         external_id: msg.external_id.clone(),
         conversation_external_id: conv.external_id,
         sent_at: msg.timestamp,
         media_type: msg.media_type.clone(),
-        text: params.message.to_string(),
+        text: outgoing.text.clone(),
     };
     let edited = via_daemon_or_direct(
         is_daemon_running(store_path),
@@ -742,14 +827,21 @@ pub async fn edit(
         },
     )
     .await?;
-    let body = edited.body.as_deref().unwrap_or(params.message);
+    let body = edited.body.unwrap_or(outgoing.text);
     // The service took this edit just now: it is later than the stored one,
     // whatever the clocks say.
     let at = edited
         .at
         .unwrap_or_else(unix_now)
         .max(msg.edited_at().unwrap_or(0));
-    warn_if_not_stored(&msg.id, db.mark_message_edited(&msg.id, body, at));
+    let change = MessageChange::Edited {
+        body,
+        at,
+        // The connector of WhatsApp edits without mentions. The others say
+        // them in the text, or send the new version.
+        mentions: (msg.connector == void_whatsapp::CONNECTOR_ID).then(Vec::new),
+    };
+    warn_if_not_stored(&msg.id, db.change_stored_message(&msg.id, &change));
     Ok(msg)
 }
 
@@ -825,8 +917,15 @@ pub async fn forward(
             )
         })?;
 
+    let comment = params
+        .comment
+        .map(|c| mentions::plain_comment(&msg.connector, c))
+        .transpose()?;
+    if let Some(comment) = &comment {
+        mentions::warn(&comment.warnings);
+    }
     let options = void_core::connector::ForwardOptions {
-        comment: params.comment,
+        comment: comment.as_ref().map(|c| c.text.as_str()),
         append_signature: params.signature,
         signature_from: params.signature_from,
         cc: params.cc,
@@ -2204,6 +2303,7 @@ type = "slack"
             "[[connections]]\nid = \"slack-a\"\ntype = \"slack\"\nuser_token = \"xoxp-1\"\napp_token = \"xapp-1\"\n",
         )
         .unwrap();
+        let mentions = MentionArgs::default();
         let params = |files, cc| SendParams {
             to: Some("C123"),
             conversation: None,
@@ -2220,6 +2320,7 @@ type = "slack"
             priority: None,
             click: None,
             tags: &[],
+            mentions: &mentions,
         };
         let store = std::env::temp_dir();
         let (none, one) = (

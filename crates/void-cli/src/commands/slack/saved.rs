@@ -20,6 +20,9 @@ pub struct SavedArgs {
     /// Page number (1-based)
     #[arg(long, default_value = "1", value_parser = crate::commands::pagination::page_arg)]
     pub page: i64,
+    /// Put names in place of the mentions in the bodies: @Alice for <@U012AB3CD>
+    #[arg(long)]
+    pub resolve_mentions: bool,
 }
 
 pub fn run(args: &SavedArgs) -> anyhow::Result<()> {
@@ -34,6 +37,7 @@ pub fn run(args: &SavedArgs) -> anyhow::Result<()> {
         connection: args.connection.as_deref(),
         size: args.size,
         page: args.page,
+        resolve_mentions: args.resolve_mentions,
     };
     let value = reads::slack_saved(&db, &query)?;
     crate::output::emit_envelope(&value)

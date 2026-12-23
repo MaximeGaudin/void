@@ -70,7 +70,7 @@ fn resolve_conversation_id(conn: &Connection, input: &str) -> Result<String, DbE
     }
 }
 
-fn recent_filter(
+pub(in crate::db) fn recent_filter(
     conn: &Connection,
     connection_filter: Option<&str>,
     connector_filter: Option<&str>,

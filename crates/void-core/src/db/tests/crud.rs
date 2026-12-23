@@ -281,6 +281,7 @@ fn find_slack_message_by_link_ignores_connection_naming() {
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     };
     db.upsert_message(&msg).unwrap();
 

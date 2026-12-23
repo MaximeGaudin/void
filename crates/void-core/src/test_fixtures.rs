@@ -57,6 +57,7 @@ pub fn make_message(id: &str, conv_id: &str, connection_id: &str, body: &str, ts
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     }
 }
 
@@ -88,6 +89,7 @@ pub fn make_message_with_sender(
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     }
 }
 

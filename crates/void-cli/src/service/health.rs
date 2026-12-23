@@ -124,6 +124,35 @@ pub fn emoji_warning(db: &Database, connection_id: &str) -> Option<String> {
     ))
 }
 
+/// Why the user groups of a Slack connection cannot be read: their mentions
+/// keep their id, and `mentions_me` misses them. The rest works.
+pub fn groups_warning(db: &Database, connection_id: &str) -> Option<String> {
+    let status = void_slack::connector::groups_status(db, connection_id)?;
+    if status.missing_scope() {
+        return Some(format!(
+            "{connection_id}: no names for the mentions of user groups, the Slack app lacks the \
+             user scope `usergroups:read`. Add it at https://api.slack.com/apps (OAuth & \
+             Permissions > User Token Scopes), reinstall the app, put the token in void with \
+             `void setup` if it changed, then run `void sync restart`"
+        ));
+    }
+    let error = status.error?;
+    Some(format!(
+        "{connection_id}: could not read the user groups, void tries again within an hour: {error}"
+    ))
+}
+
+/// What a Slack connection lacks although it works.
+pub fn slack_warnings(db: &Database, connection_id: &str) -> Vec<String> {
+    [
+        emoji_warning(db, connection_id),
+        groups_warning(db, connection_id),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 pub async fn check_connections(
     cfg: &VoidConfig,
     store_path: &Path,
@@ -145,7 +174,10 @@ pub async fn check_connections(
             connector_type: conn_config.connector_type.to_string(),
             ok,
             message,
-            warning: warning.or_else(|| db.and_then(|db| emoji_warning(db, &conn_config.id))),
+            warning: warning.or_else(|| {
+                let warnings = db.map(|db| slack_warnings(db, &conn_config.id));
+                warnings.filter(|w| !w.is_empty()).map(|w| w.join("\n"))
+            }),
             push: push_health(
                 conn_config,
                 db,

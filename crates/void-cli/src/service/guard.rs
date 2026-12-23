@@ -356,6 +356,11 @@ impl Recipient {
         }
     }
 
+    #[cfg(test)]
+    pub fn is(&self, allowed: &str) -> bool {
+        self.matches(allowed)
+    }
+
     fn matches(&self, allowed: &str) -> bool {
         let allowed = allowed.trim();
         self.aliases.iter().any(|a| {
@@ -469,6 +474,23 @@ pub fn ensure_agent_may_send(
          {instead}, or opt in: for this hook with \
          `allow_send = true` and `allowed_recipients = [...]` in its [permissions], or for all of \
          them with `[hooks] allow_send = true` (and ideally `[hooks] allowed_recipients = [...]`) in config.toml."
+    )
+}
+
+/// Refuse a message that notifies everyone in a conversation, unless the hook
+/// itself allows it: `[hooks] allow_send` alone does not.
+pub fn ensure_agent_may_mention_everyone(ctx: &AgentContext) -> anyhow::Result<()> {
+    let Some(HookAgent { name, permissions }) = &ctx.hook else {
+        return Ok(());
+    };
+    let own = permissions.as_ref().ok();
+    if own.is_some_and(|p| p.allow_mention_everyone == Some(true)) {
+        return Ok(());
+    }
+    refuse!(
+        "`--mention-everyone` is disabled for agents started by a hook (hook '{name}', \
+         {HOOK_ENV_VAR} is set): it needs `allow_mention_everyone = true` in its [permissions] \
+         (`void hook edit <hook> --allow-mention-everyone`), whatever it may send."
     )
 }
 
@@ -896,6 +918,8 @@ pub fn effective_permissions(cfg: &VoidConfig, hook: &Hook) -> serde_json::Value
         "connections": hook.permissions.connections,
         "allow_send": may_send,
         "allowed_recipients": recipients.map(|r: Vec<String>| redact_topics(cfg, r)),
+        "allow_mention_everyone":
+            may_send && hook.permissions.allow_mention_everyone == Some(true),
         "allow_delete": ensure_agent_may_delete(cfg, &ctx).is_ok(),
         "answer_invitations": answers,
         "max_actions": hook.permissions.max_actions,
@@ -1190,6 +1214,7 @@ mod tests {
             ("contacts", No),
             ("me", No),
             ("channels", No),
+            ("members", No),
             ("search", No),
             ("send", Guarded),
             ("reply", Guarded),

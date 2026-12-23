@@ -175,6 +175,7 @@ fn msg(ts: i64, thread: bool) -> Message {
         context: None,
         is_from_me: None,
         is_read: None,
+        mentions: None,
     }
 }
 
