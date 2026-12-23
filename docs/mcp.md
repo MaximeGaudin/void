@@ -99,7 +99,7 @@ Another:
 
 Each command runs as a separate process that does not block other tool calls, and is killed after `timeout_secs` (tool parameter, default 120, at most 600), when it prints more than 64 MB or when the client cancels the call; a killed command is reported as a tool error.
 
-Successful commands return the same JSON envelope printed by the CLI (`{ "data", "error" }` or paginated). Non-JSON stdout is wrapped as `{ "stdout": "..." }` with optional `stderr` when present. On success, informational stderr is omitted when stdout is already a JSON envelope (agents should not treat status lines as failures).
+Successful commands return the same JSON envelope printed by the CLI (`{ "data", "error" }` or paginated). So does a batch where some items failed (`archive`, `snooze`, `message`, `download`…): `error` is set and `data` still has a row for each item. Non-JSON stdout is wrapped as `{ "stdout": "..." }` with optional `stderr` when present. On success, informational stderr is omitted when stdout is already a JSON envelope (agents should not treat status lines as failures).
 
 Do **not** pass global CLI flags (`--store`, `--config`, `--verbose`/`-v`, `--no-context`, `--local-store`) inside `run` args — the server already injects `--store`/`--config`, and `no_context` is a tool parameter.
 
@@ -140,6 +140,8 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `mute` | `void mute` | Mute/unmute conversations |
 
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
+
+`send`, `reply` and `forward` answer with the fields of the command (`id`, `status`, `scheduled_at`) and `message_id`, which equals `id`. `edit` answers with `id`, the ID it was given, and Slack's `ts`; its `message_id` is the `ts` too.
 
 ### Tool annotations and send guardrails
 

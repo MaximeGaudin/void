@@ -49,6 +49,12 @@ impl Drop for Raw {
     }
 }
 
+/// Whether Ctrl is held. Windows reports AltGr, which types `@` or `#` on many
+/// keyboards, as Ctrl and Alt together.
+fn is_ctrl(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT)
+}
+
 fn ask<Q: Question>(mut question: Q) -> anyhow::Result<Q::Answer> {
     let mut live = Live::default();
     let after_blank = super::BLANK.load(std::sync::atomic::Ordering::Relaxed);
@@ -65,7 +71,7 @@ fn ask<Q: Question>(mut question: Q) -> anyhow::Result<Q::Answer> {
         }
         let step = match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                if is_ctrl(&key) {
                     match key.code {
                         KeyCode::Char('c') => {
                             drop(raw);
@@ -454,7 +460,7 @@ impl Question for Field {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> Step<String> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = is_ctrl(&key);
         match key.code {
             KeyCode::Enter => return Step::Done(self.text().trim().to_string()),
             KeyCode::Esc => return Step::Back,
@@ -606,6 +612,21 @@ mod tests {
         };
         assert!(matches!(press(&mut q, KeyCode::Char('n')), Step::Stay));
         assert!(matches!(press(&mut q, KeyCode::Enter), Step::Done(false)));
+    }
+
+    #[test]
+    fn alt_gr_types_and_ctrl_does_not() {
+        let mut f = Field {
+            label: String::new(),
+            placeholder: String::new(),
+            secret: false,
+            before: "me".into(),
+            after: String::new(),
+        };
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        f.on_key(KeyEvent::new(KeyCode::Char('@'), alt_gr));
+        f.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(f.text(), "me@");
     }
 
     #[test]

@@ -109,7 +109,34 @@ fn several_files_go_to_a_directory() {
     let env = env();
     let dir = env.dir.path().join("all");
     let out = download(&env, &["--out", dir.to_str().unwrap()]);
-    assert!(out.status.success(), "{out:?}");
+    // The one in iCloud only fails the command; the other is still saved.
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["error"], "1 of 2 item(s) failed");
+    assert_eq!(envelope["data"][1]["index"], 1);
     assert_eq!(std::fs::read(dir.join("0_a.jpg")).unwrap(), CONTENT);
     assert!(!dir.join("1_b.jpg").exists());
+}
+
+/// A hook's agent may not create directories outside its download folders.
+#[test]
+fn an_agent_cannot_make_a_directory_anywhere() {
+    let env = env();
+    let hook = void_core::hooks::Hook::new("h", void_core::hooks::Trigger::new_message(None), "p");
+    let hooks = void_core::hooks::hooks_dir_for(&env.config);
+    void_core::hooks::create_hook(&hooks, &hook, true).unwrap();
+    // Next to config.toml: refused although it is under the temporary folder.
+    let target = env.dir.path().join("planted");
+    let out = Command::cargo_bin("void")
+        .unwrap()
+        .env("VOID_HOOK", "h")
+        .env_remove("VOID_MCP")
+        .arg("--config")
+        .arg(&env.config)
+        .args(["download", "m1", "--out"])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!target.exists());
 }

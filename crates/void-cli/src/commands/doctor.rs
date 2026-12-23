@@ -1,9 +1,9 @@
 use clap::Args;
 
-use crate::commands::connector_factory;
 use crate::commands::mute::run_one_time_legacy_mute_migration;
 use crate::commands::setup::prompt::{back_is_no, confirm_default_yes};
 use crate::connectors;
+use crate::service::health::{is_healthy, start_checks, Outcome};
 use crate::ui::{self, say, UiArgs};
 use void_core::config::{ConnectionConfig, VoidConfig};
 use void_core::db::Database;
@@ -137,33 +137,7 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         // All checks run at once (each with its own timeout), so one slow or
         // unreachable service no longer adds up with the others; results are
         // printed in config order.
-        let mut checks = tokio::task::JoinSet::new();
-        for (idx, conn_config) in cfg.connections.iter().enumerate() {
-            let built = connector_factory::build_connector(conn_config, &store_path);
-            checks.spawn(async move {
-                let outcome = match built {
-                    Err(e) => Outcome::bad("ERROR BUILDING", e),
-                    Ok(connector) => {
-                        match tokio::time::timeout(HEALTH_CHECK_TIMEOUT, connector.health_check())
-                            .await
-                        {
-                            Err(_) => Outcome::bad(
-                                "ERROR",
-                                format!("no answer within {}s", HEALTH_CHECK_TIMEOUT.as_secs()),
-                            ),
-                            Ok(Err(e)) => Outcome::bad("ERROR", e),
-                            Ok(Ok(status)) => Outcome {
-                                ok: status.ok,
-                                word: if status.ok { "OK" } else { "FAILED" },
-                                message: status.message,
-                                warning: status.warning,
-                            },
-                        }
-                    }
-                };
-                (idx, outcome)
-            });
-        }
+        let mut checks = start_checks(&cfg, &store_path);
         let mut outcomes: Vec<Option<Outcome>> = cfg.connections.iter().map(|_| None).collect();
         let mut live = ui::styled().then(ui::Live::default);
         let mut frames = ui::frames();
@@ -270,6 +244,12 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                             .await
                             {
                                 say!("  ✗ Error during re-authentication: {}", e);
+                            }
+                            // Not "it succeeded": the user can also leave it half-way.
+                            let conn = &cfg_mut.connections[idx];
+                            let healthy = is_healthy(conn, &store_path);
+                            if ui::busy("Checking the connection again…", healthy).await {
+                                issues -= 1;
                             }
                         }
                     }
@@ -498,9 +478,6 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
     finish(args.non_interactive, *issues)
 }
 
-/// Upper bound for one connection's health check.
-const HEALTH_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Hook name -> modification time of its file, used as the hook's creation
 /// time (a hook created today has not missed yesterday's cron slot).
 fn hook_file_times(dir: &std::path::Path) -> std::collections::HashMap<String, i64> {
@@ -536,27 +513,6 @@ fn open_existing_db(path: &std::path::Path) -> anyhow::Result<Option<Database>> 
         return Ok(None);
     }
     Ok(Some(Database::open(path)?))
-}
-
-/// Result of one connection's check.
-struct Outcome {
-    ok: bool,
-    /// How the plain output says it.
-    word: &'static str,
-    message: String,
-    /// Shown below, not counted as a problem.
-    warning: Option<String>,
-}
-
-impl Outcome {
-    fn bad(word: &'static str, message: impl std::fmt::Display) -> Self {
-        Self {
-            ok: false,
-            word,
-            message: message.to_string(),
-            warning: None,
-        }
-    }
 }
 
 /// `✓ name  Service  message` on one line, and whether the message was cut.

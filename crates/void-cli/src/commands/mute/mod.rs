@@ -161,33 +161,13 @@ fn run_action(action: MuteAction<'_>) -> anyhow::Result<()> {
         );
     }
 
-    // Resolve every target before changing anything: an unknown or
-    // ambiguous name fails the whole command.
-    let mut ids = Vec::new();
-    let mut missing = Vec::new();
-    for target in args_targets {
-        let matches = resolve::resolve_targets_with(
-            &db,
-            target,
-            connection,
-            connector.as_deref(),
-            all_matches,
-        )?;
-        if matches.is_empty() {
-            missing.push(target.as_str());
-        }
-        ids.extend(matches.into_iter().map(|c| c.id));
-    }
-    if !missing.is_empty() {
-        anyhow::bail!(
-            "no conversation matching {}: nothing was changed",
-            missing
-                .iter()
-                .map(|t| format!("\"{t}\""))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
+    let ids = resolve::resolve_all(
+        &db,
+        args_targets,
+        connection,
+        connector.as_deref(),
+        all_matches,
+    )?;
 
     let params = MuteParams {
         targets: &ids,

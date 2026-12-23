@@ -383,7 +383,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Update(args)) => Some(&args.ui),
         _ => None,
     };
-    if cli.verbose || ui.is_some_and(crate::ui::UiArgs::is_plain) {
+    let plain = ui.is_some_and(crate::ui::UiArgs::is_plain);
+    if cli.verbose || plain {
         // Log lines would land in the middle of a list being redrawn.
         crate::ui::use_plain_text();
     }
@@ -406,8 +407,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&filter)),
         )
         .with_writer(std::io::stderr)
-        // Colour codes only on a terminal, not in a log file.
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_ansi(!plain && crate::ui::log_colours())
         .init();
 
     match &cli.command {

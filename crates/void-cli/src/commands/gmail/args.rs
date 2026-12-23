@@ -210,7 +210,7 @@ pub struct DraftUpdateArgs {
     #[arg(long)]
     pub reply_to: Option<String>,
     /// Append the account's Gmail signature (fetched via users.settings.sendAs).
-    /// Not idempotent: pass `--body` without an existing signature or it will be duplicated.
+    /// Not idempotent: pass a `--message` without an existing signature or it will be duplicated.
     #[arg(long)]
     pub signature: bool,
     /// Send-as alias whose signature to use (requires --signature). Defaults to the account default/primary.

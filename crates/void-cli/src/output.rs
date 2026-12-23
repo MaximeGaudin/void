@@ -320,6 +320,19 @@ mod tests {
         );
     }
 
+    /// The list of `--connector` values in the documentation is written by hand.
+    #[test]
+    fn the_command_reference_lists_every_connector() {
+        let doc = include_str!("../../../docs/commands.md");
+        let row = doc
+            .lines()
+            .find(|l| l.starts_with("| `--connector <type>`"))
+            .expect("the row of --connector");
+        for p in crate::connectors::all() {
+            assert!(row.contains(&format!("`{}`", p.id)), "{} missing", p.id);
+        }
+    }
+
     #[test]
     fn connector_filter_help_lists_all_plugins() {
         let help = connector_filter_help();

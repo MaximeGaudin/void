@@ -53,6 +53,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **iMessage** — a reaction with an emoji of your choice is stored with that emoji instead of the word `emoji`.
 - **iMessage** — changing a tapback no longer loses the new one when Messages writes the removal of the old one last.
 - **iMessage** — `--file` with a relative path sends that file, and a missing file is an error before anything is sent.
+### Added
+
+- **MCP** — `forward` also answers with `id`, `status` and `scheduled_at`, and `edit` with `id` and `ts`, like the commands. The former fields are unchanged.
+
+### Changed
+
+- **Send, reply, forward** — `--cc`, `--bcc`, `--signature`, `--signature-from` and `--subject` are an error on services that do not have them (`--subject` is for Gmail and ntfy), before anything is sent. They were ignored and the message left without them. The MCP tools do the same.
+- **MCP** — `mute` changes nothing when one of its targets matches no conversation, as `void mute` does; it muted the others.
+
+### Fixed
+
+- **Downloads** — `void download` of a message with several files fails (`error` set, exit code 1) when one of them could not be downloaded; it reported success, even when none was saved. The other files are still saved.
+- **Downloads** — `void download --out -` of a message with several files is an error that asks for `--index`; it created a directory named `-`.
+- **MCP** — `archive` refuses `message_ids` together with `before`; it ignored the IDs and archived everything before the date. `connector` without `before`, `send` with both `to` and `conversation`, and `signature_from` without `signature` are errors too, as on the command line.
+- **MCP** — `forward` refuses a `comment` for a Telegram message, as `void forward` does; it answered that the message was sent, without the comment.
+- **Forward** — a message is only forwarded from the account that received it, as replies are. When that account is no longer in `config.toml` it is an error; void tried another account of the same service.
+- **MCP** — `slack_saved` takes `limit`, as the other read tools do; it was ignored.
+- **MCP** — `run` returns the rows of a batch where some items failed (`archive`, `snooze`, `message`…), with `error` set; they were text inside `error`.
+- **MCP** — errors say what caused them, as on the command line ("failed to stat file x: No such file or directory").
+- **MCP** — `health` checks all connections at once and gives up on one after 30 seconds, as `void doctor` does. A service that did not answer could block the tool.
+- **Setup** — "Edit config file" accepts an editor with arguments (`EDITOR="code --wait"`), and an editor that fails goes back to the menu instead of ending setup.
+- **Hacker News** — `void config get` and `clear` show the real default of `min_score`, 0 (every story). They said 100, which is only what `void setup` suggests.
+- **Setup** — a minimum score or a number of days that is not a number is asked again; the suggested value was used without a word.
+- **Setup** — on Windows, characters typed with AltGr (`@`, `#`, `\` and others on many keyboards) are no longer dropped.
+- **Logs** — `NO_COLOR` and `--no-tui` also remove the colours of log lines on a terminal.
+- **Doctor** — a connection repaired by signing in again during `void doctor` is no longer counted as a problem at the end.
+- **Setup** — an error while signing in again goes back to the menu instead of ending setup.
+- **Setup** — Ctrl+C at a hidden question of `void setup --no-tui` no longer leaves the terminal without echo.
+- **Documentation** — the examples of `void send` for WhatsApp and Telegram used a name as recipient: WhatsApp refuses it, and Telegram takes it for a public username, maybe that of a stranger. They now use a number and `--to "#name"`, which sends to the conversation of that name.
+- **Connections** — the error for a `--connection` that does not exist names it, instead of saying that no connection of the service is configured.
 
 ## [1.6.0] - 2026-12-23
 

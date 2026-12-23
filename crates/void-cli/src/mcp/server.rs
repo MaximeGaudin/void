@@ -15,16 +15,17 @@ use crate::commands::contacts::ContactsArgs;
 use crate::commands::forward::ForwardArgs;
 use crate::commands::inbox::{ConversationsArgs, InboxArgs};
 use crate::commands::messages::MessagesArgs;
-use crate::commands::mute::MuteArgs;
+use crate::commands::mute::{resolve::resolve_all, MuteArgs};
 use crate::commands::react::ReactArgs;
 use crate::commands::reply::ReplyArgs;
 use crate::commands::search::SearchArgs;
 use crate::commands::send::SendArgs;
 use crate::commands::slack::{EditArgs, SlackArgs, SlackCommand};
+use crate::output::resolve_connector_filter;
 use crate::service::exec::{self, ExecParams};
 use crate::service::health;
 use crate::service::reads::{self, SlackSavedQuery};
-use crate::service::writes::{self, MuteParams};
+use crate::service::writes::{self, MuteParams, OutboundResult};
 use crate::Command;
 
 #[derive(Clone)]
@@ -52,7 +53,7 @@ struct HealthToolParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SlackSavedToolParams {
     connection: Option<String>,
-    #[serde(default = "default_size")]
+    #[serde(default = "default_size", alias = "limit")]
     size: i64,
     #[serde(default = "default_page")]
     page: i64,
@@ -82,7 +83,7 @@ macro_rules! tool_try {
 /// in remote mode when the snapshot may be stale), so a long-running server
 /// applies the current `[mcp]` rules and connections.
 fn live() -> Result<std::sync::Arc<void_core::store::ResolvedContext>, CallToolResult> {
-    crate::context::current().map_err(tool_err)
+    crate::context::current().map_err(tool_failure)
 }
 
 fn require_local_store_for_writes() -> Option<CallToolResult> {
@@ -97,6 +98,12 @@ fn require_local_store_for_writes() -> Option<CallToolResult> {
 
 fn exec_to_tool_result(result: exec::ExecResult) -> CallToolResult {
     if result.exit_code != 0 {
+        // Items of a batch failed: the envelope says which, and has the rest.
+        if let Ok(envelope) = serde_json::from_str::<serde_json::Value>(result.stdout.trim()) {
+            if envelope["data"].is_array() && envelope["error"].is_string() {
+                return json_result(envelope);
+            }
+        }
         let mut msg = result.stdout.trim().to_string();
         if !result.stderr.trim().is_empty() {
             if !msg.is_empty() {
@@ -233,10 +240,23 @@ fn tool_err(err: impl std::fmt::Display) -> CallToolResult {
     json_result(serde_json::json!({ "data": serde_json::Value::Null, "error": err.to_string() }))
 }
 
+/// [`tool_err`] with the causes, as the CLI prints them.
+fn tool_failure(err: anyhow::Error) -> CallToolResult {
+    let mut text = err.to_string();
+    for cause in err.chain().skip(1).map(|c| c.to_string()) {
+        // Many errors quote their cause already.
+        if !text.contains(&cause) {
+            text.push_str(": ");
+            text.push_str(&cause);
+        }
+    }
+    tool_err(text)
+}
+
 fn service_result(result: anyhow::Result<serde_json::Value>) -> CallToolResult {
     match result {
         Ok(value) => json_result(value),
-        Err(e) => tool_err(e),
+        Err(e) => tool_failure(e),
     }
 }
 
@@ -434,7 +454,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(result) => Ok(exec_to_tool_result(result)),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -460,7 +480,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(result) => Ok(json_result(result.envelope())),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -486,7 +506,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(result) => Ok(json_result(result.envelope())),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -512,7 +532,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(data) => Ok(tool_ok(data)),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -534,8 +554,11 @@ impl VoidMcpServer {
             command: SlackCommand::Edit(params.0.clone()),
         });
         match recorded(&command, params.0.execute(&db, ctx.config())).await {
-            Ok(ts) => Ok(tool_ok(serde_json::json!({ "message_id": ts }))),
-            Err(e) => Ok(tool_err(e)),
+            // `message_id` has always been Slack's `ts` here, unlike the CLI's.
+            Ok(ts) => Ok(tool_ok(serde_json::json!({
+                "message_id": ts, "ts": ts, "id": params.0.message_id
+            }))),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -560,8 +583,8 @@ impl VoidMcpServer {
         )
         .await
         {
-            Ok(message_id) => Ok(tool_ok(serde_json::json!({ "message_id": message_id }))),
-            Err(e) => Ok(tool_err(e)),
+            Ok(id) => Ok(json_result(OutboundResult::immediate(id).envelope())),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -638,12 +661,15 @@ impl VoidMcpServer {
         };
         let db = tool_try!(open_db());
         let mute = async {
+            let connection = p.filter.connection.as_deref();
+            let connector = resolve_connector_filter(p.filter.connector.as_deref())?;
+            let ids = resolve_all(&db, &p.targets, connection, connector.as_deref(), false)?;
             writes::mute(
                 &db,
                 &mut cfg,
                 &config_path,
                 MuteParams {
-                    targets: &p.targets,
+                    targets: &ids,
                     unmute: params.0.unmute,
                     connection: p.filter.connection.as_deref(),
                     connector: p.filter.connector.as_deref(),
@@ -829,6 +855,9 @@ mod tests {
         // The CLI spelling of the page size is accepted too.
         let limit: ContactsArgs = serde_json::from_value(serde_json::json!({"limit": 7})).unwrap();
         assert_eq!(limit.size, 7);
+        let saved: SlackSavedToolParams =
+            serde_json::from_value(serde_json::json!({"limit": 7})).unwrap();
+        assert_eq!(saved.size, 7);
     }
 
     /// CLI-23: the write tools take the CLI's parameter structs. Every
@@ -1095,6 +1124,23 @@ mod tests {
             child_store_arg(false, None, "/local/store".into()),
             Some(PathBuf::from("/local/store"))
         );
+    }
+
+    #[test]
+    fn a_failure_says_why_once() {
+        let text = |err| {
+            let result = serde_json::to_value(tool_failure(err)).unwrap();
+            let envelope = result["content"][0]["text"].as_str().unwrap();
+            let envelope: serde_json::Value = serde_json::from_str(envelope).unwrap();
+            envelope["error"].as_str().unwrap().to_string()
+        };
+        let missing = || std::io::Error::other("no such file");
+        assert_eq!(
+            text(anyhow::Error::from(missing()).context("failed to stat file x")),
+            "failed to stat file x: no such file"
+        );
+        let quoted = void_core::error::ConfigError::from(missing());
+        assert_eq!(text(quoted.into()), "I/O error: no such file");
     }
 
     #[test]

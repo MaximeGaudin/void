@@ -720,7 +720,7 @@ fn a_hook_forwards_to_its_own_recipient_only() {
     assert!(refused.contains("the hook 'alerts'"), "{refused}");
     // Past the guard: the message's connection is not configured.
     let passed = forward("receipts@example.com");
-    assert!(passed.contains("connection found in config"), "{passed}");
+    assert!(passed.contains("is not in config.toml"), "{passed}");
 
     sb.append_config("[hooks]\nallow_send = false\n");
     let refused = forward("receipts@example.com");

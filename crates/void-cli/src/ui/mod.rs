@@ -68,6 +68,12 @@ pub(crate) fn styled() -> bool {
     })
 }
 
+/// Whether log lines may be coloured: on a terminal, not in a log file, and
+/// not with `NO_COLOR`.
+pub(crate) fn log_colours() -> bool {
+    std::io::stderr().is_terminal() && theme::has_colours()
+}
+
 /// Whether questions can be asked with arrow keys and live fields.
 pub(crate) fn interactive() -> bool {
     styled() && std::io::stdin().is_terminal()

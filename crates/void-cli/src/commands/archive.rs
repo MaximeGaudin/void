@@ -68,10 +68,6 @@ pub async fn run_unarchive(args: &UnarchiveArgs) -> anyhow::Result<()> {
 }
 
 pub async fn run(args: &ArchiveArgs) -> anyhow::Result<()> {
-    if args.before.is_some() && !args.message_ids.is_empty() {
-        anyhow::bail!("--before cannot be combined with positional message IDs");
-    }
-
     debug!(count = args.message_ids.len(), before = ?args.before, "archive");
     let cfg = crate::context::config();
     let db = crate::context::open_db()?;

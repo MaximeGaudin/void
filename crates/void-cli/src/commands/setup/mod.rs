@@ -133,18 +133,24 @@ pub async fn run() -> anyhow::Result<()> {
             4 => {
                 ui::page("setup › Re-authenticate")?;
                 match reauthenticate_connection(&mut cfg, &config_path, &store_path).await {
+                    Ok(()) => {}
+                    Err(e) if e.is::<prompt::StdinClosed>() => return Err(e),
                     Err(e) if e.is::<prompt::Back>() => {}
-                    other => other?,
+                    Err(e) => say!("\n  ✗ Re-authentication failed: {e:#}"),
                 }
             }
             5 => {
                 ui::page("setup › Configuration")?;
                 show_configuration(&config_path, &cfg);
             }
-            6 => {
-                cfg = edit_config_file(&config_path, &cfg)?;
-                warn_invalid_connections(&cfg);
-            }
+            6 => match edit_config_file(&config_path, &cfg) {
+                Ok(edited) => {
+                    cfg = edited;
+                    warn_invalid_connections(&cfg);
+                }
+                Err(e) if e.is::<prompt::StdinClosed>() => return Err(e),
+                Err(e) => say!("\n  ✗ {e:#}"),
+            },
             7 => {
                 run_full_wizard(&mut cfg, &store_path, &config_path).await?;
                 // Wizard saves and may prompt for sync; loop continues

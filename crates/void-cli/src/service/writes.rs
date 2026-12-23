@@ -96,7 +96,7 @@ pub struct OutboundResult {
 }
 
 impl OutboundResult {
-    fn immediate(id: String) -> Self {
+    pub fn immediate(id: String) -> Self {
         Self {
             id,
             scheduled_at: None,
@@ -110,7 +110,7 @@ impl OutboundResult {
         }
     }
 
-    /// The JSON envelope of a send or reply for the MCP tools: the CLI's
+    /// The JSON envelope of a send, reply or forward for the MCP tools: the CLI's
     /// `output::outbound_data` (`id`, `status`, RFC 3339 `scheduled_at`), plus
     /// `message_id`, the key the MCP tools have always returned.
     pub fn envelope(&self) -> Value {
@@ -135,6 +135,10 @@ pub async fn send(
 ) -> anyhow::Result<OutboundResult> {
     let agent = AgentContext::detect();
     guard::ensure_agent_may_send(cfg, &agent, "send")?;
+    if params.to.is_some() && params.conversation.is_some() {
+        anyhow::bail!("--to cannot be combined with --conversation");
+    }
+    check_signature_from(params.signature, params.signature_from)?;
 
     let connector_type = parse_connector_type(params.via)
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", params.via))?;
@@ -171,6 +175,17 @@ pub async fn send(
         }
         reject_unschedulable(params.file, params.subject, params.cc, params.bcc)?;
     }
+
+    check_gmail_options(
+        &target_type,
+        &[
+            ("--subject", params.subject),
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
 
     // Gmail accepts `a@x.com,b@y.com`: check each address on its own.
     let mut recipients = if to.contains(',') {
@@ -299,6 +314,7 @@ pub async fn reply(
 ) -> anyhow::Result<OutboundResult> {
     let agent = AgentContext::detect();
     guard::ensure_agent_may_send(cfg, &agent, "reply")?;
+    check_signature_from(params.signature, params.signature_from)?;
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
@@ -306,6 +322,16 @@ pub async fn reply(
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
+
+    check_gmail_options(
+        &msg.connector,
+        &[
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
 
     let connection = connection_of_message(cfg, &msg)?;
     // A Gmail reply goes to addresses of the original (`Reply-To`, or `To` for
@@ -418,15 +444,7 @@ pub async fn react(
 
     let name = match connectors::by_id(&msg.connector) {
         Some(plugin) if plugin.supports_reactions => plugin.menu_label,
-        // "iMessage (macOS)" is "iMessage" here.
-        Some(plugin) => anyhow::bail!(
-            "{} cannot send reactions",
-            plugin
-                .menu_label
-                .split_once(" (")
-                .map_or(plugin.menu_label, |(name, _)| name)
-        ),
-        None => anyhow::bail!("{} cannot send reactions", msg.connector),
+        _ => anyhow::bail!("{} cannot send reactions", service_name(&msg.connector)),
     };
     if params.emoji.is_none() && !params.remove {
         anyhow::bail!("give the emoji to react with (--emoji), or --remove");
@@ -633,24 +651,28 @@ pub async fn forward(
     params: ForwardParams<'_>,
 ) -> anyhow::Result<String> {
     guard::check_outbound_lists(cfg, "forward", &[Some(params.to), params.cc, params.bcc])?;
+    check_signature_from(params.signature, params.signature_from)?;
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
+    if params.comment.is_some() {
+        check_comment_supported(&msg.connector)?;
+    }
+    check_gmail_options(
+        &msg.connector,
+        &[
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
 
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
 
-    let connection = cfg
-        .find_connection(&msg.connection_id)
-        .or_else(|| cfg.find_connection_by_connector(&msg.connector))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No {} connection found in config for message {}",
-                msg.connector,
-                msg.id
-            )
-        })?;
+    let connection = connection_of_message(cfg, &msg)?;
 
     let options = void_core::connector::ForwardOptions {
         comment: params.comment,
@@ -686,6 +708,13 @@ pub async fn archive(
     store_path: &Path,
     params: ArchiveParams<'_>,
 ) -> anyhow::Result<Value> {
+    // clap refuses these on the command line; the MCP tool comes here directly.
+    if params.before.is_some() && !params.message_ids.is_empty() {
+        anyhow::bail!("--before cannot be combined with message IDs");
+    }
+    if params.connector.is_some() && params.before.is_none() {
+        anyhow::bail!("--connector requires --before");
+    }
     if let Some(before) = params.before {
         return archive_bulk_before(db, before, params.connector);
     }
@@ -854,9 +883,10 @@ fn connection_for_send<'c>(
         .iter()
         .find(|a| a.connector_type.as_str() == connector_type && explicit.is_none_or(|n| a.id == n))
         .ok_or_else(|| {
-            guard::not_found(format!(
-                "No {connector_type} connection found in config.toml"
-            ))
+            guard::not_found(match explicit {
+                Some(id) => connector_factory::no_connection_named(connector_type, id),
+                None => format!("No {connector_type} connection found in config.toml"),
+            })
         })
 }
 
@@ -1513,6 +1543,55 @@ async fn sync_remote_unarchive(
     Ok(remote.context("remote unarchive failed: "))
 }
 
+/// Telegram forwards carry no text: refuse `--comment` instead of dropping
+/// it, so the caller does not believe a note was delivered.
+fn check_comment_supported(connector: &str) -> anyhow::Result<()> {
+    if connector == "telegram" {
+        anyhow::bail!(
+            "Telegram forwards cannot carry a comment: forward without --comment, then send the note with `void send --via telegram`."
+        );
+    }
+    Ok(())
+}
+
+/// Refuse what only an email has on another service, whose connector would
+/// drop it silently. An empty value asks for nothing.
+fn check_gmail_options(
+    connector: &str,
+    options: &[(&str, Option<&str>)],
+    signature: bool,
+) -> anyhow::Result<()> {
+    if connector == void_gmail::CONNECTOR_ID {
+        return Ok(());
+    }
+    let given = options
+        .iter()
+        .find(|(_, value)| value.is_some_and(|v| !v.trim().is_empty()))
+        .map(|(flag, _)| *flag)
+        .or(signature.then_some("--signature"));
+    match given {
+        Some(flag) => anyhow::bail!(
+            "{flag} is only supported for Gmail, not for {}",
+            service_name(connector)
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Name of a service in a sentence: "iMessage", not "iMessage (macOS)".
+fn service_name(connector: &str) -> &str {
+    let label = connectors::by_id(connector).map_or(connector, |p| p.menu_label);
+    label.split_once(" (").map_or(label, |(name, _)| name)
+}
+
+/// An alias without the signature it is for would be dropped silently.
+fn check_signature_from(signature: bool, signature_from: Option<&str>) -> anyhow::Result<()> {
+    if signature_from.is_some() && !signature {
+        anyhow::bail!("--signature-from requires --signature");
+    }
+    Ok(())
+}
+
 /// `--at` schedules a plain Slack text message: refuse the options it would
 /// otherwise drop silently.
 fn reject_unschedulable(
@@ -2009,6 +2088,21 @@ type = "slack"
     }
 
     #[test]
+    fn an_unknown_connection_is_named_in_the_error() {
+        let cfg = two_account_config();
+        let error = |id| {
+            connection_for_send(&cfg, "slack", id)
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(
+            error(Some("typo")).unwrap(),
+            "No slack connection named 'typo' in config.toml"
+        );
+        assert_eq!(error(None), None);
+    }
+
+    #[test]
     fn send_channel_name_is_resolved_in_the_chosen_workspace() {
         let db = test_db();
         let cfg = two_account_config();
@@ -2120,6 +2214,36 @@ type = "slack"
         let scheduled = OutboundResult::scheduled("Q1".into(), 1_900_000_000).envelope();
         assert_eq!(scheduled["data"]["status"], "scheduled");
         assert_eq!(scheduled["data"]["scheduled_at"], "2030-03-17T17:46:40Z");
+    }
+
+    #[tokio::test]
+    async fn a_forward_never_leaves_from_another_account() {
+        let db = test_db();
+        seed_conv(&db, "c1", "removed", "slack", "general");
+        let mut msg = make_message("m1", "c1", "removed", "hi", 1);
+        msg.connector = "slack".into();
+        db.upsert_message(&msg).unwrap();
+        let params = ForwardParams {
+            message_id: "m1",
+            to: "C9",
+            comment: None,
+            signature: false,
+            signature_from: None,
+            cc: None,
+            bcc: None,
+        };
+        let store = tempfile::tempdir().unwrap();
+        let err = forward(&db, &two_account_config(), store.path(), params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("'removed'"), "{err}");
+    }
+
+    #[test]
+    fn a_comment_is_refused_where_it_would_be_dropped() {
+        assert!(check_comment_supported("telegram").is_err());
+        assert!(check_comment_supported("gmail").is_ok());
+        assert!(check_comment_supported("slack").is_ok());
     }
 
     #[test]

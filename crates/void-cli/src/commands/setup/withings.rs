@@ -10,7 +10,7 @@ use void_withings::auth::{token_cache_path, OAUTH_REDIRECT_URI};
 use void_withings::{parse_streams, Stream, ALL_STREAMS, DEFAULT_BACKFILL_DAYS};
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{prompt, prompt_default, prompt_secret};
+use super::prompt::{prompt, prompt_default, prompt_number, prompt_secret};
 use crate::ui::{self, say};
 
 pub(crate) async fn setup_withings(
@@ -75,8 +75,7 @@ pub(crate) async fn setup_withings(
 
     say!();
     say!("How far back should the first sync reach?");
-    let backfill_input = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string())?;
-    let backfill_days: u32 = backfill_input.parse().unwrap_or(DEFAULT_BACKFILL_DAYS);
+    let backfill_days = prompt_number("Backfill days", DEFAULT_BACKFILL_DAYS)?;
 
     // The token file is keyed by connection id, so the name comes before the
     // browser flow.
