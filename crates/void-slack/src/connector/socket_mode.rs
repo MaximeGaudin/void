@@ -182,11 +182,13 @@ impl SlackConnector {
             if retry {
                 failures += 1;
                 let delay = timing.history_backoff(failures);
-                let _ = tokio::time::timeout(delay, work.connected.notified()).await;
+                let reconnected = tokio::time::timeout(delay, work.connected.notified()).await;
+                self.scope_next_pass(reconnected.is_err());
                 tokio::time::sleep_until(started + timing.history_retry).await;
             } else {
                 failures = 0;
                 starting = false;
+                self.scope_next_pass(false);
                 work.connected.notified().await;
                 tokio::time::sleep_until(started + timing.history_gap).await;
             }

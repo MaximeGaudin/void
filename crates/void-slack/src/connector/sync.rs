@@ -45,6 +45,16 @@ const DELETED_DAYS: i64 = 7;
 /// Pages read before the cursor at most, in a busy conversation.
 const OVERLAP_PAGES: usize = 2;
 
+/// A pass that is tried again reads only what the last one could not: the
+/// socket delivers the rest.
+#[derive(Default)]
+pub(crate) struct PassScope {
+    /// Ids of the conversations to read; empty for all of them.
+    only: Vec<String>,
+    /// Ids of those that the last pass could not read.
+    unread: Vec<String>,
+}
+
 /// The start of the window to read for a cursor.
 fn overlap_start(cursor: &str) -> String {
     let (secs, _) = ts_sort_key(cursor);
@@ -61,6 +71,18 @@ pub(crate) fn ts_sort_key(ts: &str) -> (i64, i64) {
 }
 
 impl SlackConnector {
+    fn pass_scope(&self) -> std::sync::MutexGuard<'_, PassScope> {
+        self.pass_scope.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Choose what the next pass reads: what the last one could not
+    /// (`unread_only`), or everything.
+    pub(crate) fn scope_next_pass(&self, unread_only: bool) {
+        let mut scope = self.pass_scope();
+        let unread = std::mem::take(&mut scope.unread);
+        scope.only = if unread_only { unread } else { Vec::new() };
+    }
+
     /// Start of the 7-day backfill window, in Unix seconds.
     fn backfill_window_start(&self) -> i64 {
         self.now() - 7 * 86_400
@@ -177,9 +199,11 @@ impl SlackConnector {
         // skipped: real-time delivery does not cover them either, and
         // reading them stored (and fired hooks for) whole channels the user
         // is not in.
+        let only = self.pass_scope().only.clone();
         let active: Vec<_> = conversations
             .iter()
             .filter(|c| c.is_member != Some(false))
+            .filter(|c| only.is_empty() || only.contains(&c.id))
             .collect();
 
         void_core::status!(
@@ -198,7 +222,7 @@ impl SlackConnector {
         .with_secondary("messages");
         progress.set_items_total(active.len() as u64);
 
-        let mut failed = 0usize;
+        let mut failed: Vec<String> = Vec::new();
         let mut unanswered = 0usize;
         for conv in &active {
             let conversation = map_conversation(conv, &self.connection_id, &user_cache);
@@ -332,7 +356,11 @@ impl SlackConnector {
                     threads.push((thread_ts, Some(window_start.as_str())));
                 }
             }
+            let mut unreachable = false;
             for (thread_ts, replies_oldest) in &threads {
+                if unreachable {
+                    break;
+                }
                 let mut replies = Vec::new();
                 let mut reply_cursor: Option<String> = None;
                 let whole_thread = loop {
@@ -379,6 +407,7 @@ impl SlackConnector {
                         Err(e) => {
                             warn!(channel_id = %conv.id, thread_ts, "{label}: failed to fetch replies: {e}");
                             complete = false;
+                            unreachable = is_unanswered(&e);
                             break false;
                         }
                     }
@@ -389,7 +418,7 @@ impl SlackConnector {
                 }
                 all_messages.extend(replies);
             }
-            if !self.delete_missing(db, &conv.id, &missing, read_at).await {
+            if unreachable || !self.delete_missing(db, &conv.id, &missing, read_at).await {
                 complete = false;
             }
 
@@ -467,7 +496,7 @@ impl SlackConnector {
 
             if !complete {
                 // Keep the old cursor: the next run fetches this gap again.
-                failed += 1;
+                failed.push(conv.id.clone());
                 continue;
             }
             let next_cursor = match (newest_ts, stored_cursor) {
@@ -483,6 +512,9 @@ impl SlackConnector {
         }
 
         progress.finish();
+        let unread = failed;
+        let failed = unread.len();
+        self.pass_scope().unread = unread;
         info!(
             connection_id = %self.connection_id,
             conversations = progress.items,

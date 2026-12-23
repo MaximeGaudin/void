@@ -89,6 +89,8 @@ pub struct SlackConnector {
     pub(crate) no_file_access_reported: AtomicBool,
     /// Replaces `https://files.slack.com` in tests.
     pub(crate) files_host_override: Option<String>,
+    /// Which conversations a pass over the history reads.
+    pub(crate) pass_scope: Mutex<sync::PassScope>,
     /// Replaces the clock of the passes over the history in tests.
     #[cfg(test)]
     pub(crate) simulated_now: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
@@ -162,6 +164,7 @@ impl SlackConnector {
             download_lock: tokio::sync::Mutex::new(()),
             no_file_access_reported: AtomicBool::new(false),
             files_host_override: None,
+            pass_scope: Mutex::default(),
             #[cfg(test)]
             simulated_now: None,
         })

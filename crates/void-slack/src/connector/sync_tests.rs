@@ -795,3 +795,34 @@ async fn a_late_import_runs_hooks_for_what_is_new() {
         vec![format!("test-slack-C1-{new}")]
     );
 }
+
+/// R3-CH-5: void cannot reach Slack any more in the middle of a conversation:
+/// it does not try each of its threads in turn.
+#[tokio::test]
+async fn threads_are_not_tried_one_by_one_without_an_answer() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let parent = |ts: &str| {
+        serde_json::json!({"ts": ts, "thread_ts": ts, "reply_count": 1,
+                           "latest_reply": "1741709999.000100", "user": "U1", "text": "parent"})
+    };
+    Mock::given(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [parent("1741700003.000100"), parent("1741700002.000100")]
+        })))
+        .mount(&server)
+        .await;
+    // One request and its five retries.
+    Mock::given(path("/conversations.replies"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .expect(6)
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    assert_eq!(
+        test_connector(&server.uri()).catch_up(&db).await.unwrap(),
+        1
+    );
+}
