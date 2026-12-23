@@ -13,6 +13,7 @@ use crate::api::SlackApiClient;
 use crate::error::SlackError;
 
 mod connector_trait;
+mod deletions;
 mod emoji;
 mod files;
 pub mod ids;

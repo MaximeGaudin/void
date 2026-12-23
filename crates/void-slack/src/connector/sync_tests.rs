@@ -251,8 +251,10 @@ async fn catch_up_refreshes_locally_known_threads() {
     mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
 
     let now = chrono::Utc::now().timestamp();
-    let parent_ts = format!("{}.000100", now - 2 * 86_400);
+    let parent_ts = format!("{}.000100", now - 3 * 86_400);
     let cursor_ts = format!("{}.000100", now - 3_600);
+    // Less the overlap of two days.
+    let oldest = (now - 3_600 - 2 * 86_400).to_string();
     let reply_ts = format!("{}.000100", now - 600);
 
     let db = Database::open_in_memory().unwrap();
@@ -275,7 +277,7 @@ async fn catch_up_refreshes_locally_known_threads() {
     Mock::given(method("GET"))
         .and(path("/conversations.replies"))
         .and(query_param("ts", parent_ts.as_str()))
-        .and(query_param("oldest", cursor_ts.as_str()))
+        .and(query_param("oldest", oldest.as_str()))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "ok": true,
             "messages": [
@@ -523,7 +525,10 @@ async fn catch_up_reads_again_what_is_just_before_the_cursor() {
 async fn the_overlap_is_bounded() {
     let server = MockServer::start().await;
     mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
-    let mut page = history(vec![("1741699990.000100", "b"), ("1741699980.000100", "a")]);
+    let mut page = history(vec![
+        ("1741700000.000100", "seed"),
+        ("1741699980.000100", "a"),
+    ]);
     page["has_more"] = serde_json::json!(true);
     page["response_metadata"] = serde_json::json!({"next_cursor": "more"});
     Mock::given(path("/conversations.history"))
@@ -551,7 +556,7 @@ async fn new_messages_are_read_before_a_long_overlap() {
         page["response_metadata"] = serde_json::json!({"next_cursor": "more"});
         ResponseTemplate::new(200).set_body_json(page)
     };
-    let old = || vec![("1741699990.000100", "b"), ("1741699980.000100", "a")];
+    let old = || vec![("1741700000.000100", "seed"), ("1741699980.000100", "a")];
     let new = vec![("1741700020.000100", "d"), ("1741700010.000100", "new")];
     Mock::given(path("/conversations.history"))
         .and(query_param_is_missing("latest"))
@@ -657,4 +662,54 @@ async fn replies_past_retention_do_not_come_back() {
     assert_eq!(connector.catch_up(&db).await.unwrap(), 0);
     assert!(db.get_message(&id(&missed)).unwrap().is_some());
     assert!(db.get_message(&id(&expired)).unwrap().is_none());
+}
+
+/// R3-CH-1: a message without replies that is deleted while void is stopped
+/// leaves nothing in the history. One that Slack only left out stays.
+#[tokio::test]
+async fn a_message_deleted_offline_without_a_trace_is_deleted() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let now = chrono::Utc::now().timestamp();
+    let ts = |ago: i64| format!("{}.000100", now - ago);
+    let (kept, gone, left_out, cursor) = (ts(9_000), ts(8_000), ts(7_000), ts(5_000));
+    let db = Database::open_in_memory().unwrap();
+    for stored in [&kept, &gone, &left_out, &cursor] {
+        seed_message(&db, "C1", stored);
+    }
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), &cursor)
+        .unwrap();
+
+    Mock::given(path("/conversations.history"))
+        .and(query_param("limit", "200"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(history(vec![(&cursor, "seed"), (&kept, "seed")])),
+        )
+        .mount(&server)
+        .await;
+    for (looked_up, found) in [(&gone, vec![]), (&left_out, vec![(&*left_out, "seed")])] {
+        Mock::given(path("/conversations.history"))
+            .and(query_param("oldest", looked_up.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(history(found)))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/conversations.replies"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "thread_not_found"})),
+        )
+        .mount(&server)
+        .await;
+
+    assert_eq!(
+        test_connector(&server.uri()).catch_up(&db).await.unwrap(),
+        0
+    );
+    for (ts, deleted) in [(&kept, false), (&gone, true), (&left_out, false)] {
+        let stored = db.get_message(&format!("test-slack-C1-{ts}")).unwrap();
+        assert_eq!(stored.unwrap().is_deleted(), deleted, "{ts}");
+    }
 }

@@ -411,7 +411,7 @@ An edit does not bring an archived message back to the inbox, and neither an edi
 | Service | |
 |---------|---|
 | WhatsApp | Edits and "delete for everyone", by the author; deletions by the admins of a group too. "Delete for me" is not followed |
-| Slack | Live. A deletion made while void is stopped is only seen for the head of a thread |
+| Slack | Live, and at the next start or reconnection for what was changed or deleted in the last days while void was not connected: up to two days before the last message void had read, less in a busy conversation. The edit of a reply is only seen then when its thread has something new |
 | Telegram | Live |
 | iMessage | Edits and unsent messages |
 | LinkedIn | With Unipile, deleted messages, when the chat is read again |
