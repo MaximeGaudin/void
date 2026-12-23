@@ -118,6 +118,7 @@ impl Connector for TelegramConnector {
                 message: "Session file not found".to_string(),
                 last_sync: None,
                 message_count: None,
+                warning: None,
             });
         }
 
@@ -128,6 +129,7 @@ impl Connector for TelegramConnector {
             message,
             last_sync: None,
             message_count: None,
+            warning: None,
         };
 
         let conn = match self.open() {

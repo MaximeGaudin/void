@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.
 - **GitHub** — more than 50 pending notifications are all read: only the first page was, and the rest was lost (#172). The first sync reads the 500 most recent ones. Notifications skipped by earlier versions come back only when they are updated again.
+- **GitHub** — `void setup`, `void doctor` and the sync log warn when notifications are missing because the token is not authorized for an organization using SSO; a 403 for that reason shows the address to open (#169). See docs/connectors.md.
 
 ## [1.2.0] - 2026-12-23
 

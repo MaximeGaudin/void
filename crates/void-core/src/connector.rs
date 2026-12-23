@@ -174,6 +174,7 @@ mod tests {
                 message: String::new(),
                 last_sync: None,
                 message_count: None,
+                warning: None,
             })
         }
     }

@@ -156,6 +156,7 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                                 ok: status.ok,
                                 word: if status.ok { "OK" } else { "FAILED" },
                                 message: status.message,
+                                warning: status.warning,
                             },
                         }
                     }
@@ -206,6 +207,9 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                     "     - {} ({}): {} ({})",
                     conn_config.id, conn_config.connector_type, outcome.word, outcome.message
                 );
+            }
+            if let Some(warning) = &outcome.warning {
+                say!("         [WARN] {warning}");
             }
             if !outcome.ok {
                 failed_connections.push(conn_config.clone());
@@ -523,6 +527,8 @@ struct Outcome {
     /// How the plain output says it.
     word: &'static str,
     message: String,
+    /// Shown below, not counted as a problem.
+    warning: Option<String>,
 }
 
 impl Outcome {
@@ -531,6 +537,7 @@ impl Outcome {
             ok: false,
             word,
             message: message.to_string(),
+            warning: None,
         }
     }
 }

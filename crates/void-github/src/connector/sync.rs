@@ -9,12 +9,18 @@ use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 
-use crate::api::{repo_full_name_from_url, GhNotification, GitHubClient, InvalidToken};
+use crate::api::{
+    repo_full_name_from_url, sso_warning, GhNotification, GitHubClient, InvalidToken,
+};
 use crate::reasons::label;
 
 const NOTIFICATIONS_CURSOR_KEY: &str = "github_notifications_since";
 /// `Last-Modified` of the last notifications answer (conditional requests).
 const NOTIFICATIONS_LAST_MODIFIED_KEY: &str = "github_notifications_last_modified";
+
+/// SSO organizations missing from the last notifications answer
+/// (comma-separated ids).
+const SSO_ORGS_KEY: &str = "github_sso_unauthorized_orgs";
 
 /// Poll GitHub every `poll_interval_secs` on the shared loop
 /// (`void_core::poll`). A rejected token ends the loop with an error so the
@@ -255,6 +261,9 @@ async fn sync_notifications(
     if page.not_modified {
         return Ok(page.poll_interval_secs);
     }
+    if let Some(warning) = new_sso_warning(db, connection_id, &page.unauthorized_orgs)? {
+        warn!(connection_id, "GitHub notifications: {warning}");
+    }
     let notifications = page.items;
     if page.truncated {
         warn!(
@@ -364,6 +373,22 @@ async fn sync_notifications(
     }
 
     Ok(page.poll_interval_secs)
+}
+
+/// The warning to log about SSO organizations left out, only when they
+/// changed since the last answer: every answer names them.
+fn new_sso_warning(
+    db: &Database,
+    connection_id: &str,
+    orgs: &[String],
+) -> anyhow::Result<Option<String>> {
+    let ids = orgs.join(",");
+    let known = db.get_sync_state(connection_id, SSO_ORGS_KEY)?;
+    if known.unwrap_or_default() == ids {
+        return Ok(None);
+    }
+    db.set_sync_state(connection_id, SSO_ORGS_KEY, &ids)?;
+    Ok(sso_warning(orgs))
 }
 
 /// Rows written before thread updates were keyed by `updated_at` used the
@@ -823,6 +848,22 @@ mod review_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #169: logged once, and again when the organizations change.
+    #[test]
+    fn the_sso_warning_is_logged_once() {
+        let db = Database::open_in_memory().unwrap();
+        let logged = |orgs: &[&str]| {
+            let orgs: Vec<String> = orgs.iter().map(|o| o.to_string()).collect();
+            new_sso_warning(&db, "gh", &orgs).unwrap().is_some()
+        };
+        assert!(!logged(&[]));
+        assert!(logged(&["11", "22"]));
+        assert!(!logged(&["11", "22"]));
+        assert!(logged(&["11"]));
+        assert!(!logged(&[]), "authorized");
+        assert!(logged(&["11"]));
+    }
 
     #[test]
     fn update_latest_cursor_keeps_newest_timestamp() {

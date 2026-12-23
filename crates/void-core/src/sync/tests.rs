@@ -92,6 +92,7 @@ impl Connector for MockConnector {
             message: "ok".into(),
             last_sync: None,
             message_count: None,
+            warning: None,
         })
     }
 
