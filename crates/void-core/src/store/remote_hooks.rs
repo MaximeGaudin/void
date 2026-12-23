@@ -70,8 +70,8 @@ impl ResolvedContext {
 
     /// Copy local hook files into the remote hooks directory.
     ///
-    /// Returns the remote directory. The remote daemon only loads hooks at
-    /// startup, so it must be restarted to pick them up.
+    /// Returns the remote directory. The remote daemon follows it, without a
+    /// restart.
     pub fn push_hooks(&self, files: &[PathBuf]) -> Result<String, ConfigError> {
         let remote = self.remote.as_ref().ok_or_else(|| {
             ConfigError::Remote("pushing hooks requires store.mode = \"remote\"".into())

@@ -1232,9 +1232,9 @@ pub async fn snooze(
             continue;
         };
 
-        // Archive first, then record the snooze: the daemon ends a snooze as
-        // soon as a message of its group is unarchived.
-        let archived = db.mark_message_archived_with_context(&msg.id)?;
+        // Recorded before the service is called: a command interrupted there
+        // must not leave the messages archived with nothing to bring them back.
+        let (archived, snooze) = db.archive_until(&msg, now, until_ts)?;
         journal::along_with(index, &archived);
         let remote = match connectors.get(cfg, store_path, &msg) {
             Ok(conn) => {
@@ -1242,7 +1242,6 @@ pub async fn snooze(
             }
             Err(e) => RemoteUpdate::failed(e),
         };
-        let snooze = db.snooze_message(&msg, now, until_ts)?;
 
         let mut row = json!({
             "message_id": message_id,

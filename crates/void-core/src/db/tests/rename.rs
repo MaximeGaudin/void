@@ -109,8 +109,16 @@ fn rewrite_connection_in_id_only_rewrites_the_embedded_prefix() {
 fn rename_connection_rewrites_every_table_and_survives_resync() {
     let db = test_db();
     seed_red(&db);
+    db.set_sync_state("red/avatar", "bob", "his").unwrap();
+    db.set_sync_state("r2/avatar", "bob", "left over").unwrap();
+    db.set_sync_state("reddit/avatar", "bob", "other").unwrap();
 
     db.rename_connection("red", "r2").unwrap();
+
+    let avatar = |ns: &str| db.get_sync_state(ns, "bob").unwrap();
+    assert_eq!(avatar("r2/avatar").as_deref(), Some("his"));
+    assert_eq!(avatar("red/avatar"), None);
+    assert_eq!(avatar("reddit/avatar").as_deref(), Some("other"));
 
     let conv = db.get_conversation("r2-reddit").unwrap().expect("conv");
     assert_eq!(conv.connection_id, "r2");

@@ -205,6 +205,19 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                 }
                 issues += usize::from(push.problem);
             }
+            if let Some(poll) = db
+                .as_ref()
+                .and_then(|db| crate::service::health::last_poll(db, &conn_config.id))
+            {
+                let line = crate::service::health::poll_line(&poll);
+                if poll.consecutive_failures > 0 {
+                    say!("         [WARN] {line}");
+                } else if ui::styled() {
+                    ui::detail(0, &line);
+                } else {
+                    eprintln!("         {line}");
+                }
+            }
             if let Some(db) = &db {
                 report_waiting_changes(db, &conn_config.id);
             }

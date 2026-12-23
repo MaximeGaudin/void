@@ -62,6 +62,42 @@ fn list_active(conn: &Connection) -> Result<Vec<Snooze>, DbError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+fn insert_snooze(
+    conn: &Connection,
+    msg: &Message,
+    snoozed_at: i64,
+    snoozed_until: i64,
+) -> Result<Snooze, DbError> {
+    let snooze = Snooze {
+        group_key: Snooze::group_key_for(&msg.id, msg.context_id.as_deref()),
+        message_id: msg.id.clone(),
+        conversation_id: msg.conversation_id.clone(),
+        connection_id: msg.connection_id.clone(),
+        connector: msg.connector.clone(),
+        context_id: msg.context_id.clone(),
+        snoozed_at,
+        snoozed_until,
+        resurfaced_at: None,
+    };
+    conn.execute(
+    &format!(
+        "INSERT OR REPLACE INTO main.snoozes ({SNOOZE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"
+    ),
+    params![
+        snooze.group_key,
+        snooze.message_id,
+        snooze.conversation_id,
+        snooze.connection_id,
+        snooze.connector,
+        snooze.context_id,
+        snooze.snoozed_at,
+        snooze.snoozed_until,
+    ],
+)?;
+    debug!(group_key = %snooze.group_key, snoozed_until, "snoozed");
+    Ok(snooze)
+}
+
 impl Database {
     /// Insert or replace the snooze of `msg`'s group.
     pub fn snooze_message(
@@ -70,36 +106,23 @@ impl Database {
         snoozed_at: i64,
         snoozed_until: i64,
     ) -> Result<Snooze, DbError> {
-        let guard = self.conn()?;
-        let conn: &Connection = &guard;
-        let snooze = Snooze {
-            group_key: Snooze::group_key_for(&msg.id, msg.context_id.as_deref()),
-            message_id: msg.id.clone(),
-            conversation_id: msg.conversation_id.clone(),
-            connection_id: msg.connection_id.clone(),
-            connector: msg.connector.clone(),
-            context_id: msg.context_id.clone(),
-            snoozed_at,
-            snoozed_until,
-            resurfaced_at: None,
-        };
-        conn.execute(
-        &format!(
-            "INSERT OR REPLACE INTO main.snoozes ({SNOOZE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"
-        ),
-        params![
-            snooze.group_key,
-            snooze.message_id,
-            snooze.conversation_id,
-            snooze.connection_id,
-            snooze.connector,
-            snooze.context_id,
-            snooze.snoozed_at,
-            snooze.snoozed_until,
-        ],
-    )?;
-        debug!(group_key = %snooze.group_key, snoozed_until, "snoozed");
-        Ok(snooze)
+        insert_snooze(&*self.conn()?, msg, snoozed_at, snoozed_until)
+    }
+
+    /// Archive `msg` with its context group and record its snooze, both or
+    /// neither. Returns the newly archived messages, like
+    /// [`Self::mark_message_archived_with_context`].
+    pub fn archive_until(
+        &self,
+        msg: &Message,
+        snoozed_at: i64,
+        snoozed_until: i64,
+    ) -> Result<(Vec<Message>, Snooze), DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let archived = super::messages::archive_with_context_in_tx(conn, &msg.id)?;
+            let snooze = insert_snooze(conn, msg, snoozed_at, snoozed_until)?;
+            Ok((archived, snooze))
+        })
     }
 
     pub fn snooze_for_message(&self, msg: &Message) -> Result<Option<Snooze>, DbError> {

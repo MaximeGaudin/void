@@ -1,6 +1,6 @@
 //! Calendar event rows and connector-wide deletes.
 
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use tracing::debug;
 
 use super::row;
@@ -82,15 +82,18 @@ impl Database {
         )?)
     }
 
-    /// Delete all data (messages, conversations, events, sync_state) for a
-    /// connector type, in one transaction. Returns how many rows were deleted
-    /// from each table: (messages, conversations, events, sync_states).
+    /// Delete all data (messages, conversations, events, snoozes, sync_state)
+    /// for a connector type, in one transaction. `configured` are the ids of
+    /// its connections in the config: one may have cursors and nothing else.
+    /// Returns how many rows were deleted from (messages, conversations,
+    /// events, sync_states).
     pub fn clear_connector_data(
         &self,
         connector_type: &str,
+        configured: &[&str],
     ) -> Result<(usize, usize, usize, usize), DbError> {
         super::in_immediate_tx(&*self.conn()?, |conn| {
-            let connection_ids: Vec<String> = {
+            let mut connection_ids: std::collections::BTreeSet<String> = {
                 let mut stmt = conn.prepare(
                     "SELECT DISTINCT connection_id FROM conversations WHERE connector = ?1
              UNION SELECT DISTINCT connection_id FROM messages WHERE connector = ?1
@@ -100,6 +103,12 @@ impl Database {
                 rows.collect::<Result<_, _>>()?
             };
 
+            connection_ids.extend(configured.iter().map(|id| id.to_string()));
+
+            conn.execute(
+                "DELETE FROM snoozes WHERE connector = ?1",
+                params![connector_type],
+            )?;
             let msgs = conn.execute(
                 "DELETE FROM messages WHERE connector = ?1",
                 params![connector_type],
@@ -119,12 +128,7 @@ impl Database {
                     "DELETE FROM remote_changes WHERE connection_id = ?1",
                     params![aid],
                 )?;
-                // The remembered pictures go with the messages showing them.
-                sync_deleted += conn.execute(
-                    "DELETE FROM sync_state
-                     WHERE connection_id = ?1 OR connection_id = ?1 || '/avatar'",
-                    params![aid],
-                )?;
+                sync_deleted += delete_sync_state(conn, aid)?;
             }
 
             Ok((msgs, convs, evts, sync_deleted))
@@ -199,20 +203,24 @@ impl Database {
                 "remote_changes",
                 "conversations",
                 "events",
-                "sync_state",
             ] {
                 deleted += conn.execute(
                     &format!("DELETE FROM {table} WHERE connection_id = ?1"),
                     params![connection_id],
                 )?;
             }
-            // `<connection>/avatar`, `<connection>/jid-alias`...
-            deleted += conn.execute(
-                "DELETE FROM sync_state
-                 WHERE substr(connection_id, 1, length(?1) + 1) = ?1 || '/'",
-                params![connection_id],
-            )?;
+            deleted += delete_sync_state(conn, connection_id)?;
             Ok(deleted)
         })
     }
+}
+
+/// Forget what a connection remembers, `<connection>/avatar`,
+/// `<connection>/jid-alias`... included.
+fn delete_sync_state(conn: &Connection, connection_id: &str) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "DELETE FROM sync_state WHERE connection_id = ?1
+            OR substr(connection_id, 1, length(?1) + 1) = ?1 || '/'",
+        params![connection_id],
+    )?)
 }

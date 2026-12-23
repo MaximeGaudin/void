@@ -146,3 +146,23 @@ fn snoozes_for_messages_keys_by_group() {
     assert_eq!(map.len(), 1);
     assert!(map.contains_key("ctx:t1"));
 }
+
+#[test]
+fn archive_until_archives_nothing_when_the_snooze_cannot_be_recorded() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "acc", "c"))
+        .unwrap();
+    db.upsert_message(&make_message("m", "c", "acc", "hello", 50))
+        .unwrap();
+    let msg = db.get_message("m").unwrap().unwrap();
+    let run = |sql: &str| db.conn().unwrap().execute_batch(sql).unwrap();
+    run("CREATE TRIGGER full BEFORE INSERT ON snoozes BEGIN SELECT RAISE(ABORT, 'full'); END");
+    assert!(db.archive_until(&msg, 1, 1_000).is_err());
+    assert!(!db.get_message("m").unwrap().unwrap().is_archived);
+
+    run("DROP TRIGGER full");
+    let (archived, snooze) = db.archive_until(&msg, 1, 1_000).unwrap();
+    assert_eq!((archived.len(), snooze.snoozed_until), (1, 1_000));
+    assert!(db.get_message("m").unwrap().unwrap().is_archived);
+    assert_eq!(db.list_active_snoozes().unwrap(), [snooze]);
+}

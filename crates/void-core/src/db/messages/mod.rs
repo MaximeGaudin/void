@@ -92,6 +92,7 @@ pub(super) fn reconcile_flag(
     Ok((set_in, set_out))
 }
 
+pub(super) use archive::archive_with_context_in_tx;
 pub use prune::PruneResult;
 #[cfg(test)]
 pub(crate) use prune::CONVERSATION_DELETE_SQL;

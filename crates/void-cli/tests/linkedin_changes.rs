@@ -190,11 +190,19 @@ fn status_and_doctor_count_what_waits_and_name_what_was_given_up() {
     let other = all.iter().find(|c| c["id"] == "other").unwrap();
     assert!(other.get("remote_changes").is_none(), "{other}");
 
+    let failing = json!({"last_success": "2026-12-01T10:00:00Z", "consecutive_failures": 3,
+        "last_error_at": "2026-12-02T10:00:00Z", "last_error": "HTTP 503"});
+    db.set_sync_state("li", "poll_status", &failing.to_string())
+        .unwrap();
     let doctor = command(&sb).arg("doctor").output().unwrap();
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&doctor.stdout),
         String::from_utf8_lossy(&doctor.stderr)
+    );
+    assert!(
+        text.contains("last successful poll: 2026-12-0") && text.contains("HTTP 503"),
+        "{text}"
     );
     assert!(
         text.contains("Bob 1") && text.contains("HTTP 404"),

@@ -148,10 +148,14 @@ fn prune_deletes_orphaned_snoozes() {
     for m in [&old, &fresh, &ctx_old, &ctx_live_a, &ctx_live_b] {
         db.upsert_message(m).unwrap();
     }
-    db.snooze_message(&old, 1, 9_999).unwrap(); // message pruned -> dropped
+    db.snooze_message(&old, 1, 9_999).unwrap(); // message gone -> dropped
     db.snooze_message(&fresh, 1, 9_999).unwrap(); // kept
-    db.snooze_message(&ctx_old, 1, 9_999).unwrap(); // whole group pruned -> dropped
+    db.snooze_message(&ctx_old, 1, 9_999).unwrap(); // whole group gone -> dropped
     db.snooze_message(&ctx_live_a, 1, 9_999).unwrap(); // group still has ctx-b -> kept
+    db.conn()
+        .unwrap()
+        .execute("DELETE FROM messages WHERE id IN ('old', 'ctx-old')", [])
+        .unwrap();
 
     let pruned = db.prune_messages_before(100).unwrap();
 
@@ -256,4 +260,42 @@ fn prune_keeps_pending_conversations() {
         let message = db.get_message(&format!("m-{id}")).unwrap();
         assert_eq!(message.is_some(), kept, "{id}");
     }
+}
+
+/// Snoozing archives a mail, which ends the exemption of the Gmail inbox: it
+/// was deleted before its wake-up.
+#[test]
+fn prune_keeps_snoozed_groups_until_a_while_after_they_are_back() {
+    let db = test_db();
+    let mut conv = make_conversation("c", "acc", "c");
+    conv.connector = "gmail".into();
+    db.upsert_conversation(&conv).unwrap();
+    for (id, context) in [
+        ("thread-1", Some("t")),
+        ("thread-2", Some("t")),
+        ("alone", None),
+    ] {
+        let mut msg = make_message(id, "c", "acc", "hello", 50);
+        msg.connector = "gmail".into();
+        msg.context_id = context.map(Into::into);
+        db.upsert_message(&msg).unwrap();
+        db.mark_message_archived(id).unwrap();
+    }
+    for id in ["thread-2", "alone"] {
+        let msg = db.get_message(id).unwrap().unwrap();
+        db.snooze_message(&msg, 60, 10_000).unwrap();
+    }
+    assert_eq!(db.prune_messages_before(100).unwrap().messages_deleted, 0);
+
+    // Back in the inbox at 10 000, archived by Gmail since: a retention
+    // period later they are like the others.
+    for snooze in db.list_active_snoozes().unwrap() {
+        db.resurface_snooze(&snooze, 10_000).unwrap();
+    }
+    for id in ["thread-1", "thread-2", "alone"] {
+        db.mark_message_archived(id).unwrap();
+    }
+    assert_eq!(db.prune_messages_before(9_000).unwrap().messages_deleted, 0);
+    let pruned = db.prune_messages_before(10_001).unwrap();
+    assert_eq!((pruned.messages_deleted, pruned.snoozes_deleted), (3, 2));
 }

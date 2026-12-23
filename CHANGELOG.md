@@ -78,6 +78,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup** — Ctrl+C at a hidden question of `void setup --no-tui` no longer leaves the terminal without echo.
 - **Documentation** — the examples of `void send` for WhatsApp and Telegram used a name as recipient: WhatsApp refuses it, and Telegram takes it for a public username, maybe that of a stranger. They now use a number and `--to "#name"`, which sends to the conversation of that name.
 - **Connections** — the error for a `--connection` that does not exist names it, instead of saying that no connection of the service is configured.
+- **Doctor** — `void doctor` shows the last successful poll of each polled connection, and the error while polls fail, as the documentation said; the MCP tool `health` has them in `last_poll`.
+
+### Changed
+
+- **Sync** — checking the pictures of WhatsApp, Reddit and iMessage contacts takes one read of the messages, not one per contact.
+
+### Fixed
+
+- **Snooze** — a snoozed message older than `retention_days` is no longer deleted before it comes back. A Gmail mail older than 15 days was lost as soon as it was snoozed. It is kept until `retention_days` after its return.
+- **Snooze** — deleting a snoozed message on Slack or Telegram removes its snooze from `void snooze list`, and a message whose id changed can be unsnoozed.
+- **Setup** — renaming a connection keeps the pictures of its contacts and, for WhatsApp, which ids are the same person: such a contact could get a second conversation.
+- **Contacts** — `void contacts` shows the newest name and picture of a contact, not those of an older message.
+- **Sync** — `void sync clear --connector` also deletes the snoozes, and the sync position of a connection that has no message left: it did not read its history again.
+- **WhatsApp** — a muted conversation stays muted when void merges it with the other one of the same contact.
+- **Snooze** — `void snooze` interrupted while it updates the service no longer leaves the message archived without a wake-up.
+- **Configuration** — a `config.toml` that is a symbolic link (dotfiles repository) stays one when void changes it; the file it points to is written.
+- **Snooze** — a snooze that ends while the daemon does not sync its connection (`--connectors`, broken connection) waits for it. A Gmail thread came back in void only, and was archived again by the next sync.
+- **Sync** — a connection that is down when `config.toml` changes is tried again until it works. It was left out until the next change. The same with `--allow-broken`, which no longer skips a broken connection for good. `void sync status` says why a connection does not run.
+- **Sync** — a change to `config.toml` made while the daemon starts is applied. It was ignored until the next change.
+- **Sync daemon** — lines logged while the log is copied to `<log>.1` are no longer lost.
+- **Remote store** — `void config get` and the like show a change made just before with `void config add`, `set`... They showed the former value for up to 5 minutes.
+- **Remote store** — `void --store <other> inbox` no longer makes the next commands read the other store, and an archive made while another command refreshes the snapshot shows at once.
 
 ## [1.6.0] - 2026-12-23
 

@@ -22,7 +22,7 @@
 
 Override with the global `--config <path>` flag. Void keeps backward compatibility with existing Unix-style paths when those directories already exist, and automatically migrates legacy `[[accounts]]` sections to `[[connections]]` on load.
 
-The sync daemon follows `config.toml` while it runs (it looks at the file every 2 seconds): mute lists (`ignore_conversations`) apply in place, `retention_days` at the next daily prune, and a change to `[[connections]]` or `[sync]` (a connection added or removed by `void setup`, `void hn keywords add`, a new poll interval) restarts the connectors in-process within a few seconds. There is no need to run `void sync --restart` after editing the file. An edit that does not parse is reported in the daemon log and ignored; the daemon keeps the last good configuration. Unknown sections or keys, typos (`alow_send`), wrong types and out-of-range values are listed in the daemon log at start-up and on each reload, and by `void doctor`; void uses the default for each of them.
+The sync daemon follows `config.toml` while it runs (it looks at the file every 2 seconds): mute lists (`ignore_conversations`) apply in place, `retention_days` at the next daily prune, and a change to `[[connections]]` or `[sync]` (a connection added or removed by `void setup`, `void hn keywords add`, a new poll interval) restarts the connectors in-process within a few seconds. A connection that fails its check then is tried again, at most every 5 minutes, and `void sync status` says why. There is no need to run `void sync --restart` after editing the file. An edit that does not parse is reported in the daemon log and ignored; the daemon keeps the last good configuration. Unknown sections or keys, typos (`alow_send`), wrong types and out-of-range values are listed in the daemon log at start-up and on each reload, and by `void doctor`; void uses the default for each of them.
 
 Commands that change the config (`void mute`, `void hn/gn/reddit …`, `void setup`, the sync daemon when Slack rotates its token) edit only the keys they change: your comments, key order, commented-out examples and sections void does not know are kept. Writers take an advisory lock on `config.toml.lock` next to the file, and each one applies its own change to the file as it is on disk, so two writers do not undo each other. A config file that no longer parses is never overwritten; the command fails instead. The file is written owner-only (`0600`).
 
@@ -130,7 +130,7 @@ Polling intervals for connectors that poll (push-based connectors — WhatsApp, 
 
 An interval below 10 seconds (including `0`) is raised to 10 seconds, with a warning in the daemon log.
 
-`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output, see [`log_retention_days`](#hooks)) and snoozes whose messages are gone. Saved messages, mail still in the Gmail inbox and unanswered LinkedIn message requests and invitations are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
+`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output, see [`log_retention_days`](#hooks)) and snoozes whose messages are gone. Saved messages, snoozed ones (until `retention_days` after they are back in the inbox), mail still in the Gmail inbox and unanswered LinkedIn message requests and invitations are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
 
 | Field | Default |
 |-------|---------|
@@ -150,7 +150,7 @@ An interval below 10 seconds (including `0`) is raised to 10 seconds, with a war
 The poll-based connectors (LinkedIn, Reddit, GitHub, Circleback, Hacker News, Google News,
 Withings) have no push channel a local daemon can use without a public endpoint, so they poll.
 A failed poll is retried with a growing delay (up to 30 minutes, never shorter than the interval),
-and `void doctor` shows each connection's last successful poll and last error.
+and `void doctor` shows each connection's last successful poll, and the last error while polls fail.
 
 ## `[hooks]`
 
@@ -229,7 +229,10 @@ Everything lives locally under `store.path` — no external database, no Docker:
 | `<connection-id>-token.json` | OAuth2 token cache of Gmail |
 | `<connection-id>-calendar-token.json` | OAuth2 token cache of Calendar |
 | `<connection-id>-withings-token.json` | OAuth2 token cache of Withings |
-| `void-sync.log` | Log of the sync daemon |
+| `files/` | Files downloaded by the sync daemon (Slack) |
+| `downloads/` | Where the agents of hooks and MCP clients may save what they download |
+| `staging/` | Files in transit from and to the clients of a [remote store](remote-store.md) |
+| `void-sync.log` | Log of the daemon started with `void sync start --daemon`. Past 20 MB it is moved to `void-sync.log.1`, which replaces the previous one. The log file of a launchd or systemd service is limited the same way, next to itself |
 | `LOCK` | Single-instance lock: the running sync daemon holds an OS advisory lock on it (and writes its PID in it). A file left behind by a crash is harmless |
 
 The config file lives at the platform config path (above), separate from the store.

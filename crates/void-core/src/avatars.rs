@@ -83,6 +83,26 @@ fn apply(
     Ok(())
 }
 
+/// Show the known pictures, also on the messages stored since the last round.
+fn show_known(
+    db: &Database,
+    connection_id: &str,
+    usages: &[Usage],
+    known: &[Option<Answer>],
+) -> anyhow::Result<()> {
+    let mut senders = Vec::new();
+    for (usage, answer) in usages.iter().zip(known) {
+        let Some(answer) = answer else { continue };
+        let url = answer.url.as_deref();
+        senders.extend(usage.senders.iter().map(|s| (s.as_str(), url)));
+        for id in &usage.conversations {
+            db.set_conversation_avatar(id, url)?;
+        }
+    }
+    db.set_sender_avatars(connection_id, &senders)?;
+    Ok(())
+}
+
 /// When to ask again for the picture at `url`. A signed URL of Meta's CDN
 /// tells when it expires (`oe`, hexadecimal Unix time).
 fn refresh_at(url: Option<&str>, now: i64) -> i64 {
@@ -113,16 +133,17 @@ where
     // Forget the people whose messages are gone (retention).
     let current: std::collections::HashSet<&str> = usages.iter().map(|u| u.key.as_str()).collect();
     db.retain_sync_state(&namespace(connection_id), |key| current.contains(key))?;
-    for usage in &usages {
-        let known = load(db, connection_id, &usage.key);
-        let due = known.as_ref().is_none_or(|a| a.refresh_at <= now);
-        if !due || requests >= round.max_requests {
-            // Also covers messages stored since the last round.
-            if let Some(answer) = known {
-                apply(db, connection_id, usage, answer.url.as_deref())?;
-            }
-            continue;
-        }
+    let known: Vec<Option<Answer>> = usages
+        .iter()
+        .map(|u| load(db, connection_id, &u.key))
+        .collect();
+    show_known(db, connection_id, &usages, &known)?;
+    let due = usages
+        .iter()
+        .zip(known)
+        .filter(|(_, known)| known.as_ref().is_none_or(|a| a.refresh_at <= now))
+        .take(round.max_requests);
+    for (usage, known) in due {
         if requests > 0 {
             tokio::time::sleep(round.spacing).await;
         }

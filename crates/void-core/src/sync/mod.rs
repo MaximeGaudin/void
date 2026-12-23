@@ -9,7 +9,7 @@ mod supervise;
 mod tests;
 
 pub use daemon::is_daemon_running;
-pub use engine::SyncEngine;
+pub use engine::{SyncEngine, SUPERVISOR_STATUS_KEY};
 pub use lock::{daemon_pid, daemon_running, lock_held, parse_lock_pid, FileLock, LOCK_FILE};
 pub use shutdown::{
     run_with_grace, running_tasks, RunningTask, ShutdownHandler, FORCE_EXIT_AFTER, IN_FLIGHT_GRACE,

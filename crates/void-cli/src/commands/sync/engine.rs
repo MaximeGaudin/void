@@ -10,6 +10,7 @@
 //! once, retention at the next prune, and a change to the connections or to
 //! `[sync]` restarts the connectors in-process (the store lock stays held).
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -22,6 +23,7 @@ use void_core::config::{ConnectionConfig, VoidConfig};
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::hooks::HookRunner;
+use void_core::models::HealthStatus;
 use void_core::sync::{supervise, Backoff, FileLock, RunningTask, ShutdownHandler, SyncEngine};
 use void_whatsapp::connector::WhatsAppConnector;
 use void_whatsapp::rpc::Server as WhatsAppRpcServer;
@@ -37,14 +39,18 @@ use super::SyncArgs;
 const HOOK_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
-    let cfg = crate::context::config();
+    // Read again, after the watch took note of the file: starting can take a
+    // while, and an edit made meanwhile must not be missed.
+    let config_path = crate::context::client_config_path();
+    let watch = ConfigWatch::new(&config_path);
+    let cfg = &VoidConfig::load(&config_path)?;
 
     if cfg.connections.is_empty() {
         anyhow::bail!("No connections configured. Add connections to your config.toml first.");
     }
 
     connectors::validate_all_connections(cfg)?;
-    connectors::log_config_diagnostics(&crate::context::client_config_path());
+    connectors::log_config_diagnostics(&config_path);
 
     let connector_filter = resolve_connector_list(args.connectors.as_deref())?;
 
@@ -101,7 +107,7 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
 
     run_daemon(DaemonParams {
         initial: cfg.clone(),
-        config_path: crate::context::client_config_path(),
+        watch,
         store_path,
         connector_filter,
         allow_broken: args.allow_broken,
@@ -124,7 +130,14 @@ fn clear_connector(
     let ct = resolve_connector_filter(Some(connector_type))?.ok_or_else(|| {
         anyhow::anyhow!("internal error: connector type missing after successful parse")
     })?;
-    let (msgs, convs, evts, sync_st) = db.clear_connector_data(&ct)?;
+    let of_type = |c: &&ConnectionConfig| c.connector_type.as_str() == ct;
+    let ids: Vec<&str> = cfg
+        .connections
+        .iter()
+        .filter(of_type)
+        .map(|c| c.id.as_str())
+        .collect();
+    let (msgs, convs, evts, sync_st) = db.clear_connector_data(&ct, &ids)?;
     eprintln!(
         "Cleared {ct} data: {msgs} messages, {convs} conversations, {evts} events, {sync_st} sync states"
     );
@@ -133,10 +146,7 @@ fn clear_connector(
         "connector data cleared"
     );
 
-    for connection in &cfg.connections {
-        if connection.connector_type.as_str() != ct {
-            continue;
-        }
+    for connection in cfg.connections.iter().filter(of_type) {
         if let Some(plugin) = connectors::by_id(&ct) {
             for session_file in (plugin.session_files)(store_path, &connection.id) {
                 if session_file.exists() {
@@ -153,12 +163,19 @@ fn clear_connector(
     Ok(())
 }
 
+/// A connector to sync, and to serve over the daemon's RPC endpoint for
+/// `void send`.
+pub(super) enum Synced {
+    Any(Arc<dyn Connector>),
+    WhatsApp(Arc<WhatsAppConnector>),
+}
+
 /// One connection after it was built and health-checked.
 pub(super) enum Built {
-    Ready(Arc<dyn Connector>),
-    /// A WhatsApp connection: synced, and served over the daemon's RPC
-    /// endpoint for `void send`.
-    ReadyWhatsApp(Arc<WhatsAppConnector>),
+    Ready(Synced),
+    /// Built, but its health check failed; the message says why. The network
+    /// may be down: it can be checked again.
+    Unhealthy(Synced, String),
     /// Not usable; the message says why.
     Broken(String),
 }
@@ -185,20 +202,23 @@ impl ConnectorFactory for RealFactory {
         store: &'a Path,
     ) -> BuildFuture<'a> {
         Box::pin(async move {
-            let broken = |why: String| {
-                Built::Broken(format!(
+            let checked = |conn: Synced, health: anyhow::Result<HealthStatus>| {
+                let why = match health {
+                    Ok(status) if status.ok => return Built::Ready(conn),
+                    Ok(status) => status.message,
+                    Err(e) => e.to_string(),
+                };
+                let why = format!(
                     "Connection '{}' ({}) is broken: {why}. Run `void setup` to fix.",
                     connection.id, connection.connector_type
-                ))
+                );
+                Built::Unhealthy(conn, why)
             };
             let plugin = connectors::by_id(connection.connector_type.as_str());
             if connection.connector_type.as_str() == void_whatsapp::CONNECTOR_ID {
                 let wa = connector_factory::build_whatsapp_connector(connection, store);
-                return match wa.health_check().await {
-                    Ok(status) if status.ok => Built::ReadyWhatsApp(wa),
-                    Ok(status) => broken(status.message),
-                    Err(e) => broken(e.to_string()),
-                };
+                let health = wa.health_check().await;
+                return checked(Synced::WhatsApp(wa), health);
             }
             let Some(plugin) = plugin else {
                 return Built::Broken(format!(
@@ -209,12 +229,11 @@ impl ConnectorFactory for RealFactory {
             match (plugin.build)(connection, store, &cfg.sync) {
                 // Send only: it syncs nothing, so an unreachable
                 // notification server must not keep the inbox from syncing.
-                Ok(conn) if plugin.id == void_ntfy::CONNECTOR_ID => Built::Ready(conn),
-                Ok(conn) => match conn.health_check().await {
-                    Ok(status) if status.ok => Built::Ready(conn),
-                    Ok(status) => broken(status.message),
-                    Err(e) => broken(e.to_string()),
-                },
+                Ok(conn) if plugin.id == void_ntfy::CONNECTOR_ID => Built::Ready(Synced::Any(conn)),
+                Ok(conn) => {
+                    let health = conn.health_check().await;
+                    checked(Synced::Any(conn), health)
+                }
                 Err(e) => Built::Broken(format!(
                     "Connection '{}' ({}) failed to build: {e}",
                     connection.id, connection.connector_type
@@ -269,7 +288,11 @@ pub(super) fn sync_fingerprint(cfg: &VoidConfig) -> serde_json::Value {
 /// Connectors of one configuration, ready to sync.
 struct Generation {
     connectors: Vec<Arc<dyn Connector>>,
-    broken: Vec<String>,
+    /// Those of `connectors` that failed their health check: checked again
+    /// until it passes, then synced.
+    unhealthy: HashSet<String>,
+    /// Why each unhealthy or missing connector is.
+    problems: Vec<String>,
     rpc: WhatsAppRpcServer,
 }
 
@@ -278,38 +301,58 @@ async fn build_generation(
     filter: Option<&[String]>,
     factory: &dyn ConnectorFactory,
     store_path: &Path,
+    db: &Database,
 ) -> Generation {
     let rpc = WhatsAppRpcServer::new(store_path);
     let mut connectors: Vec<Arc<dyn Connector>> = Vec::new();
-    let mut broken = Vec::new();
+    let mut unhealthy = HashSet::new();
+    let mut problems = Vec::new();
     for connection in selected_connections(cfg, filter) {
-        match factory.build(connection, cfg, store_path).await {
+        let conn = match factory.build(connection, cfg, store_path).await {
+            Built::Ready(conn) => conn,
+            Built::Unhealthy(conn, why) => {
+                unhealthy.insert(connection.id.clone());
+                problems.push(why);
+                conn
+            }
+            Built::Broken(why) => {
+                let status = format!("not started at {}: {why}", chrono::Utc::now().to_rfc3339());
+                let key = void_core::sync::SUPERVISOR_STATUS_KEY;
+                if let Err(e) = db.set_sync_state(&connection.id, key, &status) {
+                    warn!(connection_id = %connection.id, error = %e, "cannot record connector status");
+                }
+                problems.push(why);
+                continue;
+            }
+        };
+        match conn {
             // Every running connection is served over RPC, so CLI writes
             // (send, reply, forward) go through the daemon's single
-            // connection. Only a connection the daemon syncs is served; a
-            // skipped one stays usable directly by `void send`.
-            Built::Ready(conn) => {
+            // connection. One that could not be built stays usable directly
+            // by `void send`.
+            Synced::Any(conn) => {
                 rpc.register_connector(&connection.id, Arc::clone(&conn))
                     .await;
                 connectors.push(conn);
             }
-            Built::ReadyWhatsApp(wa) => {
+            Synced::WhatsApp(wa) => {
                 rpc.register(&connection.id, Arc::clone(&wa)).await;
                 connectors.push(wa);
             }
-            Built::Broken(msg) => broken.push(msg),
         }
     }
     Generation {
         connectors,
-        broken,
+        unhealthy,
+        problems,
         rpc,
     }
 }
 
 pub(super) struct DaemonParams {
     pub initial: VoidConfig,
-    pub config_path: PathBuf,
+    /// On the file `initial` was read from, started before.
+    pub watch: ConfigWatch,
     pub store_path: PathBuf,
     pub connector_filter: Option<Vec<String>>,
     pub allow_broken: bool,
@@ -336,7 +379,7 @@ struct Live {
 pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     let DaemonParams {
         initial,
-        config_path,
+        watch,
         store_path,
         connector_filter,
         allow_broken,
@@ -350,23 +393,23 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     let filter = connector_filter.as_deref();
 
     // First start: any problem is fatal, so `void sync --daemon` reports it.
-    let first = build_generation(&initial, filter, factory.as_ref(), &store_path).await;
-    if !first.broken.is_empty() {
-        for msg in &first.broken {
+    let first = build_generation(&initial, filter, factory.as_ref(), &store_path, &db).await;
+    if !first.problems.is_empty() {
+        for msg in &first.problems {
             eprintln!("[error] {msg}");
         }
         if !allow_broken {
             anyhow::bail!(
-                "{} connector(s) failed health checks. Fix them with `void setup`, or pass --allow-broken to skip.",
-                first.broken.len()
+                "{} connector(s) failed health checks. Fix them with `void setup`, or pass --allow-broken to start without them.",
+                first.problems.len()
             );
         }
         eprintln!(
-            "[warn] --allow-broken: skipping {} broken connector(s)",
-            first.broken.len()
+            "[warn] --allow-broken: starting without {} broken connector(s), checked again from time to time",
+            first.problems.len()
         );
     }
-    if first.connectors.is_empty() {
+    if first.connectors.len() == first.unhealthy.len() {
         anyhow::bail!("No connectors to sync (check your config and --connectors filter).");
     }
 
@@ -389,7 +432,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         restart: AtomicBool::new(false),
         generation: Mutex::new(shutdown.child_token()),
     });
-    spawn_config_watch(&config_path, Arc::clone(&live), Arc::clone(&db), &shutdown);
+    spawn_config_watch(watch, Arc::clone(&live), Arc::clone(&db), &shutdown);
     spawn_retention(
         Arc::clone(&live),
         Arc::clone(&db),
@@ -402,16 +445,17 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
 
     let mut running_cfg = initial;
     let mut generation = Some(first);
-    let result = loop {
+    loop {
         let gen = match generation.take() {
             Some(gen) => gen,
             None => {
                 // The health checks wait for the network.
-                let build = build_generation(&running_cfg, filter, factory.as_ref(), &store_path);
+                let build =
+                    build_generation(&running_cfg, filter, factory.as_ref(), &store_path, &db);
                 let Some(gen) = shutdown.run_until_cancelled(build).await else {
-                    break Ok(());
+                    break;
                 };
-                for msg in &gen.broken {
+                for msg in &gen.problems {
                     eprintln!("[error] {msg}");
                 }
                 gen
@@ -429,38 +473,37 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         );
         let rpc_task = spawn_rpc(gen.rpc, gen_cancel.clone()).await;
 
-        let outcome = if gen.connectors.is_empty() {
+        if gen.connectors.is_empty() {
             // Nothing usable in this configuration: wait for the next edit.
             warn!("no usable connector in config.toml, waiting for a change");
             gen_cancel.cancelled().await;
-            Ok(())
         } else {
-            let engine = SyncEngine::new(gen.connectors, Arc::clone(&db), &store_path, None);
-            engine
-                .run_supervised_holding(gen_cancel.clone(), &lock)
-                .await
-        };
+            let ids = running_cfg.connections.iter().map(|c| c.id.clone());
+            let engine = SyncEngine::new(gen.connectors, Arc::clone(&db))
+                .with_configured(ids.collect())
+                .with_unhealthy(gen.unhealthy);
+            engine.run_supervised(gen_cancel.clone(), &lock).await;
+        }
         gen_cancel.cancel();
         if let Some(task) = rpc_task {
             let _ = task.await;
         }
-        if let Err(e) = outcome {
-            break Err(e);
-        }
 
         // Stopped by a signal or by `shutdown`, not by a config change.
         if shutdown.is_cancelled() || !live.restart.swap(false, Ordering::SeqCst) {
-            break Ok(());
+            break;
         }
+        // The token first: a change made before `current` is read is in it,
+        // and one made after cancels the token that is about to be used.
+        *live.generation.lock().unwrap_or_else(|e| e.into_inner()) = shutdown.child_token();
         running_cfg = live
             .current
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        *live.generation.lock().unwrap_or_else(|e| e.into_inner()) = shutdown.child_token();
         void_core::status!("config.toml changed: restarting connectors");
         info!("connections or [sync] changed, restarting connectors");
-    };
+    }
 
     shutdown.cancel();
     // Kill running hook agents and wait for their log rows, so a stopped
@@ -472,7 +515,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         }
     }
     drop(lock);
-    result
+    Ok(())
 }
 
 /// Serve CLI writes (every running connection; WhatsApp media too) over
@@ -499,12 +542,11 @@ async fn spawn_rpc(
 }
 
 fn spawn_config_watch(
-    config_path: &Path,
+    watch: ConfigWatch,
     live: Arc<Live>,
     db: Arc<Database>,
     shutdown: &CancellationToken,
 ) {
-    let watch = ConfigWatch::new(config_path);
     tokio::spawn(watch.run(shutdown.clone(), move |new_cfg| {
         apply_mute_rules(&db, &new_cfg);
         let mut current = live.current.lock().unwrap_or_else(|e| e.into_inner());
