@@ -6,7 +6,7 @@ use super::super::filter::Filter;
 use super::super::row;
 use crate::db::Database;
 use crate::error::DbError;
-use crate::models::{Message, Snooze};
+use crate::models::{is_deleted, Message, Snooze};
 use crate::reactions::ReactionChange;
 
 /// Value of `messages.archive_batch` for the rows one call archives, so that
@@ -196,25 +196,21 @@ impl Database {
         Ok(updated > 0)
     }
 
+    /// Replace a message's metadata. Returns `false` when there is no such
+    /// message, or it is deleted.
     pub fn update_message_metadata(
         &self,
         id: &str,
         metadata: &serde_json::Value,
     ) -> Result<bool, DbError> {
-        let guard = self.conn()?;
-        let conn: &Connection = &guard;
         debug!(message_id = %id, "updating message metadata");
-        let json = serde_json::to_string(metadata).map_err(|e| DbError::Other(e.to_string()))?;
-        let updated = conn.execute(
-            "UPDATE main.messages SET metadata = ?2 WHERE id = ?1",
-            params![id, json],
-        )?;
-        Ok(updated > 0)
+        self.edit_message_metadata(id, |stored| *stored = metadata.clone())
     }
 
     /// Change a message's metadata from its current value (`Null` when it has
     /// none), without losing what another process writes at the same time.
-    /// Returns `false` when there is no such message.
+    /// Returns `false` when there is no such message, or it is deleted: a
+    /// late reaction or download must not add to a tombstone.
     pub fn edit_message_metadata(
         &self,
         id: &str,
@@ -231,9 +227,12 @@ impl Database {
             let Some(stored) = stored else {
                 return Ok(false);
             };
-            let mut metadata = stored
+            let mut metadata: serde_json::Value = stored
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+            if is_deleted(&metadata) {
+                return Ok(false);
+            }
             edit(&mut metadata);
             conn.execute(
                 "UPDATE main.messages SET metadata = ?2 WHERE id = ?1",

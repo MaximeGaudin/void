@@ -105,9 +105,12 @@ A newly stored message does **not** fire `new_message` hooks when:
 - it is older than the hook's `max_message_age_secs` (default 3600 s = 1 hour; `0` accepts any age). This keeps history backfills (first sync, `void sync --clear`, a new account) and long catch-ups from starting one agent per old message. Raise it for feeds whose items are already old when they are first seen (Hacker News, GitHub, Circleback notes);
 - the account sent it (`is_from_me` is `true`: your own messages from any device, including a hook agent's own replies). On LinkedIn, earlier versions could not tell: a hook that reacted to your own messages or comments no longer does. A message whose `is_from_me` is `null` does run hooks;
 - its conversation is muted (`void mute`, `ignore_conversations`);
+- it is already [deleted](commands.md#edited-and-deleted-messages) on its service;
 - the connector stored it as part of a history import that it marks as backfill.
 
-At most 100 runs wait in the queue; when it is full the oldest pending run is dropped and logged in `void hook log` ("hook queue full"). The active window and the hook's settings are checked again when a queued run starts.
+Editing or deleting a message is not a new message: it runs nothing.
+
+At most 100 runs wait in the queue; when it is full the oldest pending run is dropped and logged in `void hook log` ("hook queue full"). The active window and the hook's settings are checked again when a queued run starts, and `{message}` is the message as it is then: edited if its author edited it. If it was deleted meanwhile, the run is skipped.
 
 **`schedule`** — fires on a cron expression, evaluated by the running sync daemon in the **local time zone** of the machine it runs on (the remote host in remote store mode), the same clock as an active window without `--active-utc-offset`. `0 8 * * mon-fri` runs at 08:00 local time on weekdays, across daylight saving changes. `void hook create` prints the next run. If the machine was asleep at a slot, the run happens on wake-up when it is less than an hour late, and is skipped (with a log line) otherwise.
 

@@ -51,6 +51,12 @@ Say who sent each message, so that `is_from_me` is right and `new_message` hooks
 - a connector that knows the user's id without asking the service returns it from `own_identity`; the others call `Database::learn_identity` once the service told it. Messages stored before are then attributed by their `sender`;
 - set `Message.is_from_me` when the service says it. Leave it `None` otherwise: the store compares `sender` with the user's ids. Never set a value that is a guess.
 
+When the service says that a message was edited or deleted, keep the row (see `db/message_changes.rs`):
+
+- **Edited** — upsert the new version with `metadata.edited_at` (epoch seconds) from the service, or call `db.mark_message_edited` when you only have the text.
+- **Deleted** — call `db.mark_message_deleted`. Do not delete the row.
+- **Maybe not stored yet, or the service does not check who sent the change** — call `db.apply_message_change`, with the author it must match. It waits for the message if needed.
+
 Add the crate to the workspace `Cargo.toml` and `void-cli` dependencies.
 
 ---

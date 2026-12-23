@@ -10,6 +10,15 @@ pub(super) const MESSAGE_COLUMNS_M: &str = "m.id, m.conversation_id, m.connectio
 /// Columns read by [`row_to_conversation`], in its index order.
 pub(super) const CONVERSATION_COLUMNS: &str = "id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata";
 
+/// SQL condition: the row `table` is not a tombstone (see `message_changes`).
+/// `body` comes first: it spares reading the metadata of nearly every row.
+pub(super) fn not_deleted(table: &str) -> String {
+    format!(
+        "NOT ({table}.body IS NULL AND COALESCE(json_type(CASE WHEN json_valid({table}.metadata) \
+         THEN {table}.metadata END, '$.deleted_at') = 'integer', 0))"
+    )
+}
+
 use rusqlite::Row;
 
 use crate::models::{CalendarEvent, Conversation, ConversationKind, Message};

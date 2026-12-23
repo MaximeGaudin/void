@@ -48,6 +48,8 @@ The sync daemon keeps the linked session in `unavailable` presence so contacts d
 
 Reactions work in direct chats and groups (`void react`, see [Reactions](commands.md#reactions)), not in channels or on statuses.
 
+Edits and deletions of messages are followed: see [Edited and deleted messages](commands.md#edited-and-deleted-messages). When someone deletes the message of another member of a group, void asks WhatsApp who the admins are, at most once a minute per group, and ignores the deletion if the sender is not one of them or if WhatsApp does not answer.
+
 ## Telegram
 
 No external credentials are required to start.

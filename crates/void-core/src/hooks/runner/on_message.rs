@@ -38,6 +38,8 @@ pub(super) struct Queue {
 pub(crate) enum Skip {
     /// Stored inside `without_hooks` (backfill, own send).
     Suppressed,
+    /// Deleted on its service before it was stored.
+    Deleted,
     /// Sent by the account itself.
     OwnMessage,
     /// The conversation is muted.
@@ -64,6 +66,9 @@ fn hook_wants(
 fn skip_reason(msg: &Message, conversation: Option<&Conversation>) -> Option<Skip> {
     if hooks_suppressed() {
         return Some(Skip::Suppressed);
+    }
+    if msg.is_deleted() {
+        return Some(Skip::Deleted);
     }
     if is_own_message(msg) {
         return Some(Skip::OwnMessage);
@@ -105,6 +110,10 @@ impl HookRunner {
                 _guard: InFlight::enter(&self.in_flight),
             });
         }
+    }
+
+    fn current(&self, msg: &Message) -> Option<Message> {
+        self.db.as_ref()?.get_message_exact(&msg.id).ok().flatten()
     }
 
     fn conversation_of(&self, msg: &Message) -> Option<Conversation> {
@@ -169,24 +178,29 @@ impl HookRunner {
         // Re-check at run time: the hook may have changed, and a run queued
         // just before the window closed must not run after it.
         let now = self.clock.now();
-        let conversation = self.conversation_of(&item.msg);
+        // The message may have been edited or deleted while it waited: the
+        // agent must not answer a text that is no longer there.
+        let msg = self.current(&item.msg).unwrap_or(item.msg);
+        if msg.is_deleted() {
+            debug!(hook = %item.hook_name, message_id = %msg.id, "message deleted before its hook ran");
+            return;
+        }
+        let conversation = self.conversation_of(&msg);
         let Some(hook) = self
             .hooks()
             .iter()
-            .find(|h| {
-                h.name == item.hook_name && hook_wants(h, &item.msg, conversation.as_ref(), now)
-            })
+            .find(|h| h.name == item.hook_name && hook_wants(h, &msg, conversation.as_ref(), now))
             .cloned()
         else {
-            debug!(hook = %item.hook_name, message_id = %item.msg.id, "queued hook no longer applies");
+            debug!(hook = %item.hook_name, message_id = %msg.id, "queued hook no longer applies");
             return;
         };
-        let prompt = expand_placeholders(&hook.prompt.text, Some(&item.msg));
+        let prompt = expand_placeholders(&hook.prompt.text, Some(&msg));
         run_and_log(
             &hook,
             prompt,
             TriggerKind::NewMessage,
-            Some(&item.msg.id),
+            Some(&msg.id),
             self.db.as_deref(),
             self.executor.as_ref(),
             &self.cancel,

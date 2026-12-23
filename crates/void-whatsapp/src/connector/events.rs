@@ -14,9 +14,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 use wa_rs::client::Client;
 use wa_rs::types::events::Event;
+use wa_rs::types::message::MessageInfo;
 
 use void_core::db::Database;
 
+use super::changes::{self, GroupAdmins};
 use super::lifecycle::TerminalReason;
 use super::presence::schedule_unavailable;
 use super::self_chat::OwnIdentity;
@@ -43,6 +45,7 @@ pub(crate) struct EventSink {
     /// would otherwise race on the context window (read the last message,
     /// then insert) and fire their hooks in arbitrary order.
     live_gate: tokio::sync::Mutex<()>,
+    group_admins: GroupAdmins,
 }
 
 impl EventSink {
@@ -62,6 +65,7 @@ impl EventSink {
             history_count: AtomicU64::new(0),
             history_gate: tokio::sync::Mutex::new(()),
             live_gate: tokio::sync::Mutex::new(()),
+            group_admins: GroupAdmins::default(),
         }
     }
 
@@ -100,7 +104,13 @@ impl EventSink {
             _ => {}
         }
 
-        self.store(&event).await;
+        let sender_is_admin = match &event {
+            Event::Message(msg, info) if self.needs_admin(msg, info) => {
+                self.group_admins.is_sender_admin(&client, info).await
+            }
+            _ => false,
+        };
+        self.store(&event, sender_is_admin).await;
 
         if let Some(tx) = &self.waiter {
             if is_connection_state(&event) {
@@ -109,8 +119,22 @@ impl EventSink {
         }
     }
 
-    /// Store what `event` carries. Needs no client, so it is testable on its own.
-    pub(crate) async fn store(&self, event: &Event) {
+    /// Whether `msg` deletes a message its sender did not write: allowed to
+    /// the admins of the group only.
+    fn needs_admin(&self, msg: &wa_rs_proto::whatsapp::Message, info: &MessageInfo) -> bool {
+        let Some(db) = self.db.as_deref() else {
+            return false;
+        };
+        let own_identity = self.own_identity.lock().expect("mutex").clone();
+        changes::parse(msg, info.timestamp.timestamp()).is_some_and(|received| {
+            changes::needs_admin(db, &self.config_id, &received, info, &own_identity)
+        })
+    }
+
+    /// Store what `event` carries. Needs no client, so it is testable on its
+    /// own. `sender_is_admin`: of the group the message was sent to, as far as
+    /// [`Self::needs_admin`] asked.
+    pub(crate) async fn store(&self, event: &Event, sender_is_admin: bool) {
         match event {
             Event::Message(msg, info) => {
                 let _guard = self.live_gate.lock().await;
@@ -128,6 +152,19 @@ impl EventSink {
                     me.save(db, &self.config_id);
                 }
                 let own_identity = self.own_identity.lock().expect("mutex").clone();
+                if let Some(received) = changes::parse(msg, info.timestamp.timestamp()) {
+                    if let Err(e) = changes::apply_live(
+                        db,
+                        &self.config_id,
+                        &received,
+                        info,
+                        &own_identity,
+                        sender_is_admin,
+                    ) {
+                        warn!(connection_id = %self.config_id, error = %e, "failed to store the edit or deletion of a WhatsApp message");
+                    }
+                    return;
+                }
                 match handle_message(db, &self.config_id, msg, info, &own_identity) {
                     Ok(Some(stored)) => {
                         // Message text stays out of the daemon log (a plain

@@ -115,6 +115,8 @@ fn add_filters(f: &mut Filter, conn: &Connection, filter: &SearchFilter) -> Resu
             &conversation_is("c.kind = ?"),
             filter.kind.as_ref().map(ToString::to_string),
         );
+    // A deleted message still matches by its sender, date or conversation.
+    f.raw(&format!(" AND {}", row::not_deleted("m")));
     if !filter.include_muted {
         f.raw(
             " AND NOT EXISTS (SELECT 1 FROM conversations c

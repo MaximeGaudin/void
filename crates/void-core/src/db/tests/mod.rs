@@ -10,6 +10,7 @@ pub(super) mod fixtures;
 mod hook_logs;
 mod identity;
 mod lookup;
+mod message_changes;
 mod migrations;
 mod mute;
 mod permissions;
