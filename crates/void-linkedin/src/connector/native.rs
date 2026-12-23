@@ -478,6 +478,9 @@ struct Rest {
     /// Left by the reading of the history, which only uses spare requests.
     #[serde(default)]
     history: bool,
+    /// Messages that came since the conversation was last read.
+    #[serde(default)]
+    news: bool,
 }
 
 /// What the daemon remembers from a poll to the next, until it stops.
@@ -963,12 +966,14 @@ impl Walk<'_> {
                     before: seen + 1,
                     since: oldest,
                     history,
+                    news: false,
                 }
             } else {
                 Rest {
                     before: chrono::Utc::now().timestamp_millis(),
                     since: oldest.max(seen.saturating_sub(OVERLAP_MS)),
                     history,
+                    news: !first,
                 }
             };
             let (left, stopped) = self.read(&reading, span, rewind).await?;
@@ -999,9 +1004,12 @@ impl Walk<'_> {
             if history && !self.client.has_spare_reads().await {
                 return Ok(Synced::Cut);
             }
-            // Old by now: no hook.
             let read = self.read(&reading, rests[i], true);
-            let (left, stopped) = void_core::hooks::without_hooks(read).await?;
+            let (left, stopped) = if rests[i].news {
+                read.await?
+            } else {
+                void_core::hooks::without_hooks(read).await?
+            };
             match left {
                 Left::Unreadable => return stopped.map_or(Ok(Synced::Partly), Err),
                 Left::Nothing => {
@@ -1043,8 +1051,8 @@ impl Walk<'_> {
     /// has to stop after the first page, what was read is stored, and the
     /// error, if there is one, comes with the rest.
     ///
-    /// `old`: they come after more recent ones, and change nothing of where
-    /// the conversation is.
+    /// `old`: they are read after more recent ones, and change nothing of
+    /// where the conversation is.
     async fn read(
         &self,
         reading: &Reading<'_>,
@@ -1128,10 +1136,13 @@ impl Walk<'_> {
             if !wanted(message.delivered_at) || message.is_recalled() || message.id().is_empty() {
                 continue;
             }
-            let quiet = old || message.sender.id() == self.me.id();
+            let own = message.sender.id() == self.me.id();
             // It came once the list was read, which says nothing about it.
             let since_list = message.delivered_at > conversation.last_activity_at + 1000;
-            let archived = if quiet {
+            let archived = if old && span.news && !own {
+                // As the more recent ones, unless the user archived them since.
+                out_of_inbox
+            } else if old || own {
                 archived_there || out_of_inbox
             } else {
                 hidden && !since_list
@@ -1882,6 +1893,33 @@ pub(super) mod tests {
         walk(&client(&server, 4), &db).poll(15).await.unwrap();
         let after = server.received_requests().await.unwrap().len();
         assert_eq!(after - before, 1);
+    }
+
+    /// More new messages than the requests left: the others are new too when
+    /// they are read, for the hooks and in the inbox.
+    #[tokio::test]
+    async fn new_messages_read_in_two_goes_are_all_new() {
+        for category in [Category::Primary, Category::Archived] {
+            let server = MockServer::start().await;
+            let last = chrono::Utc::now().timestamp_millis() - 1_000;
+            let before = last - 50 * 60_000;
+            let db = Database::open_in_memory().unwrap();
+            known(&db, &["2-c"], before);
+            let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+            db.set_hook_runner(runner);
+            // 50 since then, of someone else.
+            mount_long_conversation(&server, 50, last).await;
+            for (hour, stored) in [(1, 40), (2, 50)] {
+                let client = client(&server, 3);
+                let walk = walk(&client, &db);
+                let read = walk.walk(category, "key", days_ago(15)).await;
+                assert_eq!(read.is_ok(), hour == 2);
+                let all = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
+                assert_eq!(all.len(), 1 + stored);
+                assert!(all.iter().all(|m| !m.is_archived), "{category:?}");
+            }
+            assert_eq!(runs.settled_runs().await.len(), 50, "{category:?}");
+        }
     }
 
     /// The history leaves half of the requests, also within a conversation.
