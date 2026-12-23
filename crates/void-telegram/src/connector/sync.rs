@@ -5,6 +5,7 @@ use grammers_client::message::Message as TgMessage;
 use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_mtsender::UpdatesConfiguration;
+use grammers_session::types::{PeerId, PeerKind};
 use grammers_session::updates::UpdatesLike;
 use grammers_tl_types as tl;
 use tokio::sync::mpsc::Receiver;
@@ -128,7 +129,7 @@ pub(crate) fn apply_deletion(
     msg_ids: &[i32],
 ) -> anyhow::Result<usize> {
     let chats: Vec<String> = match channel_id {
-        Some(id) => vec![grammers_session::types::PeerId::channel_unchecked(id).to_string()],
+        Some(id) => vec![PeerId::channel_unchecked(id).to_string()],
         None => {
             let prefix = format!("telegram_{connection_id}_");
             db.list_conversations(Some(connection_id), Some("telegram"), i64::MAX, true)?
@@ -151,9 +152,14 @@ pub(crate) fn apply_deletion(
     Ok(removed)
 }
 
-/// Channels and supergroups have Bot API ids of the form `-100…`.
+/// Channels and supergroups have Bot API ids below -1000000000000. The id of
+/// a basic group can start with `-100` too.
 fn is_channel_chat_id(chat_id: &str) -> bool {
-    chat_id.starts_with("-100")
+    chat_id
+        .parse()
+        .ok()
+        .and_then(PeerId::from_bot_api_dialog_id)
+        .is_some_and(|id| id.kind() == PeerKind::Channel)
 }
 
 /// The conversation row for a live message. Only a new message moves
@@ -467,6 +473,16 @@ mod tests {
         assert_eq!(apply_deletion(&db, "tg", None, &[7]).unwrap(), 1);
         assert!(db.get_message(&private).unwrap().is_none());
         assert!(db.get_message(&channel).unwrap().is_some());
+    }
+
+    /// CH-20: the id of a basic group can look like that of a channel.
+    #[test]
+    fn a_basic_group_whose_id_starts_with_100_is_not_a_channel() {
+        let db = Database::open_in_memory().unwrap();
+        group(&db, "-1001234567");
+        let message = store(&db, "-1001234567", 7);
+        assert_eq!(apply_deletion(&db, "tg", None, &[7]).unwrap(), 1);
+        assert!(db.get_message(&message).unwrap().is_none());
     }
 
     /// TG-08: an edit keeps the conversation's last activity and unread
