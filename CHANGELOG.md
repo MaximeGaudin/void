@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Messages** — `--at` on `void send` and `void reply` works on Gmail, WhatsApp, Telegram, LinkedIn and iMessage, and with files on Slack too (#234). Slack and Telegram keep the plain texts; void keeps the others and `void sync` sends them, never twice, at most one hour late (`[sync] scheduled_max_late_minutes`). A message that did not leave is in `void scheduled list`, `void sync status` and `void doctor`, and `void inbox` warns. Not tried on real accounts yet. See [Scheduled messages](docs/commands.md#scheduled-messages).
+- **`void scheduled list|edit|cancel|send`** — see, change, cancel or send now what is scheduled, on Slack too (#234).
+- **Messages** — `--unless-reply` with `--at` cancels the message when someone else writes in the conversation first (#234).
+- **Hooks** — scheduling, `scheduled edit` and `scheduled send` are guarded like a send. `scheduled cancel` is refused to a hook that does not list it by its full name in `commands` (#234).
 - **Messages** — `void read <ids...>` marks a conversation as read up to a message, in void and in the official app, on Slack, Gmail, Telegram, WhatsApp and LinkedIn; `void unread` marks it as unread again on Slack, Gmail and Telegram (#227). They take ids of messages or conversations. **On WhatsApp the sender sees a blue tick**, unless read receipts are off in your WhatsApp settings. Nothing else in void marks as read. Slack needs more scopes: see docs/connectors.md. Not tried on real accounts yet. See docs/commands.md.
 - **Messages** — messages have `is_read`, `void inbox` and `void conversations` have `--unread`, and what you read on another device is read in void too, on Slack, WhatsApp, Telegram, Gmail, LinkedIn and iMessage (#227).
 - **Hooks** — `read` and `unread` are refused to a hook that does not list them in `commands`, even one without `[permissions]`; `archive` does not include them (#227).

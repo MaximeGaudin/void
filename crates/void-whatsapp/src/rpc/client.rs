@@ -10,6 +10,7 @@ use void_core::models::MessageContent;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 use void_core::read_state::ReadRequest;
+use void_core::scheduled::{OpError, ScheduleOp, ScheduleReply};
 
 use super::path::endpoint_path;
 use super::protocol::{
@@ -213,6 +214,39 @@ pub async fn delete(
     match call_recent(store_path, request, "delete messages").await? {
         RpcResult::Deleted => Ok(()),
         other => anyhow::bail!("unexpected RPC result for delete: {other:?}"),
+    }
+}
+
+/// Have the daemon send a scheduled message of its store now. How it went is in
+/// the store, unless the service held it back.
+pub async fn send_scheduled(
+    store_path: &Path,
+    connection_id: &str,
+    id: &str,
+) -> anyhow::Result<Option<OpError>> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::SendScheduled { id: id.to_string() },
+    };
+    match call_recent(store_path, request, "send scheduled messages").await? {
+        RpcResult::ScheduledTried { held } => Ok(held),
+        other => anyhow::bail!("unexpected RPC result for a scheduled message: {other:?}"),
+    }
+}
+
+/// [`void_core::connector::Connector::scheduling`] on the daemon's connection.
+pub async fn scheduling(
+    store_path: &Path,
+    connection_id: &str,
+    op: ScheduleOp,
+) -> anyhow::Result<Result<ScheduleReply, OpError>> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::Scheduling { op },
+    };
+    match call_recent(store_path, request, "schedule messages").await? {
+        RpcResult::Scheduling { result } => Ok(result),
+        other => anyhow::bail!("unexpected RPC result for a scheduled message: {other:?}"),
     }
 }
 

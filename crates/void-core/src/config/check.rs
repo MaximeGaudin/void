@@ -209,7 +209,10 @@ fn check_sync(value: &toml::Value, known_connectors: &[&str], out: &mut Vec<Conf
         let path = format!("sync.{key}");
         if matches!(
             key.as_str(),
-            "retention_days" | "linkedin_backfill_days" | "linkedin_full_comment_walk_hours"
+            "retention_days"
+                | "linkedin_backfill_days"
+                | "linkedin_full_comment_walk_hours"
+                | "scheduled_max_late_minutes"
         ) {
             check_value(out, &path, v, Kind::Int(0));
             continue;

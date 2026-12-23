@@ -23,6 +23,9 @@ pub struct ConnectionHealth {
     /// See [`waiting_changes`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_changes: Option<WaitingChanges>,
+    /// Messages to send later, and those that did not leave.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<super::scheduled::ScheduledSummary>,
 }
 
 /// Changes of a connection that its service has not made: archives, read marks,
@@ -159,6 +162,8 @@ pub async fn check_connections(
     db: Option<&Database>,
 ) -> Vec<ConnectionHealth> {
     let daemon_running = void_core::sync::daemon_running(store_path);
+    let scheduled = db.map(|db| super::scheduled::current(db, cfg));
+    let scheduled = scheduled.unwrap_or_default();
     let mut results = Vec::new();
     for conn_config in &cfg.connections {
         let (ok, message, warning) =
@@ -186,6 +191,7 @@ pub async fn check_connections(
             )
             .map(|p| p.text),
             remote_changes: db.and_then(|db| waiting_changes(db, &conn_config.id)),
+            scheduled: super::scheduled::summary(&scheduled, &conn_config.id),
         });
     }
     results

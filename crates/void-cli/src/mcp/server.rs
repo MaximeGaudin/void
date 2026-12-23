@@ -495,7 +495,7 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Send a new message via a connector",
+        description = "Send a new message via a connector. With `at`, it leaves later: read data.warnings, and see the run tool with [\"scheduled\",\"list\"], edit, cancel or send",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -521,7 +521,7 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Reply to a message",
+        description = "Reply to a message. With `at`, it leaves later: read data.warnings, and see the run tool with [\"scheduled\",\"list\"], edit, cancel or send",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

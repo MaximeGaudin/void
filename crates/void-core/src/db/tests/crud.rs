@@ -447,6 +447,7 @@ fn migrate_whatsapp_jid_connections_merges_jid_rows_into_config_name() {
             ALTER TABLE messages DROP COLUMN archive_batch;
             DROP TABLE hook_actions;
             DROP TABLE remote_changes;
+            DROP TABLE scheduled_messages;
             DROP INDEX idx_hook_logs_run;
             ALTER TABLE hook_logs DROP COLUMN run_id;
             ALTER TABLE hook_logs DROP COLUMN status;
@@ -566,6 +567,7 @@ fn schema_snapshot_matches_expected() {
         "idx_messages_is_saved",
         "idx_messages_unread",
         "idx_remote_changes_connection",
+        "idx_scheduled_messages_status",
         "idx_snoozes_due",
         "messages",
         "messages_ad",
@@ -577,6 +579,7 @@ fn schema_snapshot_matches_expected() {
         "messages_fts_docsize",
         "messages_fts_idx",
         "remote_changes",
+        "scheduled_messages",
         "schema_version",
         "snoozes",
         "sync_state",

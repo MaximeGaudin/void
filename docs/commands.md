@@ -29,6 +29,7 @@ void sync start|stop|restart|status|clear
 void inbox | conversations | messages <conv> | message <ids…> | search <q> | watch | contacts | me | channels | members <conv>
 void send | reply <id> | react <id> | edit <id> | delete <id> | forward <id> | download <id>
 void read <ids…> | unread <ids…>
+void scheduled list|edit|cancel|send
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
 void gmail search|thread|url|labels|label|batch-modify|unsubscribe|draft (list|create|update|delete|send)
@@ -99,7 +100,7 @@ A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:
 
 Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
 
-Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `edit` `{"message_id", "edited": true}`, `delete` `{"message_id", "deleted": true, "for_me"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`. `send` and `reply` add `warnings` when a part of the text was changed (see [Notifying people](#notifying-people)).
+Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `edit` `{"message_id", "edited": true}`, `delete` `{"message_id", "deleted": true, "for_me"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`. `send` and `reply` add `warnings` when a part of the text was changed (see [Notifying people](#notifying-people)), and for a scheduled message `held_by`, with a warning when nothing runs to send it (see [Scheduled messages](#scheduled-messages)).
 
 One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--tags`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
 
@@ -298,12 +299,13 @@ The watch only reads, and holds no lock. It ends when its reader closes the pipe
 
 | Command | Description |
 |---------|-------------|
-| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at <time>` to schedule delivery (Slack and ntfy only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
+| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at <time>` to send it later and `--unless-reply` to drop it if they write first (see [Scheduled messages](#scheduled-messages)), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
 | `void send --via ntfy --message <text>` | Send a push notification. `--to <topic>` (default: the topic of the connection), `--subject` (title), `--priority min\|low\|default\|high\|urgent`, `--click <url>`, `--tags <list>`, `--at <time>` (up to 3 days ahead). See [ntfy](connectors.md#ntfy) |
-| `void reply <id> --message <text>` | Reply to a message. `--in-thread` for a threaded reply (Slack) or a quote (WhatsApp, LinkedIn), `--file` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
+| `void reply <id> --message <text>` | Reply to a message. `--in-thread` for a threaded reply (Slack) or a quote (WhatsApp, LinkedIn), `--file` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at` and `--unless-reply` to send it later (see [Scheduled messages](#scheduled-messages)), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
 | `void react <id> --emoji <emoji>` | Add your emoji reaction to a Slack, WhatsApp, Telegram or LinkedIn message; `--remove` takes it back. See [Reactions](#reactions). On another service it is an error |
 | `void edit <id> --message <text>` | Change the text of a message you sent on Slack, WhatsApp or Telegram. See [Editing and deleting](#editing-and-deleting-your-messages) |
 | `void delete <id>` | Delete, for everyone, a message you sent on Slack, WhatsApp or Telegram. `--for-me`: only for you, on Telegram |
+| `void scheduled list` | Messages to send later, and those that did not leave. `edit`, `cancel` and `send` act on one. See [Scheduled messages](#scheduled-messages) |
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note (not on Telegram, whose forwards carry no text), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
 | `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media, iMessage attachments). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. `--convert jpeg` converts HEIC pictures and leaves other files unchanged (iMessage only). Uses the message's own connection unless `--connection` is given |
 | `void avatar <reference> --out <path>` | Save a profile picture kept in the store (`--out -` for stdout). `sender_avatar_url` of a message and `metadata.avatar_url` of a conversation hold either an `https://` link, to open directly, or a `void-avatar:...` reference for this command (iMessage, Telegram) |
@@ -368,6 +370,55 @@ void copies stdin to `<store>/outgoing/`, which only you can read, and removes t
 WhatsApp shows no text with a document or an audio file: send the text in its own message.
 
 When the files need several messages, the text goes with the first. `id` is the id of the first message, `ids` has them all, and `messages` has one entry per message: `files`, `id` (`null` when not sent), `status` (`sent`, `failed` or `not_sent`) and `error`. The first failure stops the rest. If messages were sent before it, `status` is `partial`, the top-level `error` says why, and the exit code is not 0. void sends nothing twice: run the command again with only the files that are missing.
+
+### Scheduled messages
+
+```bash
+void send --via whatsapp --to <chat> --message "Happy birthday" --at "tomorrow 8:00"
+void reply <id> --message "Any news?" --at "fri 10:00" --unless-reply
+void scheduled list                              # --all: also those sent or cancelled in the last 30 days
+void scheduled edit <id> --message "…" --at "11:00"   # one or both
+void scheduled cancel <id>
+void scheduled send <id>                         # now
+```
+
+`--at` works on Slack, Gmail, WhatsApp, Telegram, LinkedIn and iMessage, with files, copies and mentions. [ntfy](connectors.md#ntfy) also has it, but keeps the message itself: it is not in this list and cannot be changed. The time is local to the machine where you type the command, also with a remote store, and stays the same moment if the clock changes for summer time.
+
+**Who sends it.** `held_by` says it:
+
+| Service | `service` | `void` |
+|---------|-----------|--------|
+| Slack | text, up to 120 days ahead | with files or `--unless-reply`, or later than that |
+| Telegram | text, from 1 minute to 364 days ahead | with files, `--unless-reply` or a mention by numeric ID, or outside these times |
+| Gmail, WhatsApp, LinkedIn, iMessage | never | always |
+
+A message that void holds leaves **only while `void sync` runs**, on this machine or on the server of a remote store. The command warns when it does not run. void keeps its own copy of the files (2 GB per message), so you may change or delete yours.
+
+**Never twice.** void notes that it is sending before it sends. When it cannot tell whether a message left (the connection dropped, or void was killed at that moment), its status is `unknown` and void does not try again: look in the conversation, then schedule it again or take it off the list with `cancel`. Only a message that surely did not leave is tried again, for as long as it may be late.
+
+**Late messages.** A message may leave up to one hour late, for example after a restart or when the laptop was asleep ([`scheduled_max_late_minutes`](configuration.md#sync)). After that it is `missed`, and does not leave. The same hour applies to a connection that is down and to the [limits of LinkedIn](connectors.md#linkedin-changes-that-wait).
+
+**What went wrong** is in `error`, in `void scheduled list`, in `void sync status` and in `void doctor`, and `void inbox` warns about it on stderr. A `missed` or `failed` message can still be sent: `void scheduled edit <id> --at <time>` or `void scheduled send <id>`. void keeps its files for 7 days, and the message for 90 days.
+
+| `status` | Meaning |
+|----------|---------|
+| `waiting` | Not sent yet. `retry_at` and `error` when a first try did not leave |
+| `sending` | Being sent, or changed on the service |
+| `sent` | void sent it; `message_ids` |
+| `handed_over` | Its time has passed on Slack or Telegram, which has sent it: void does not check |
+| `cancelled` | By you, on the service, or by `--unless-reply` (`error` says which) |
+| `missed`, `failed` | It did not leave: too late, or refused by the service |
+| `unknown` | It may have left |
+
+`void scheduled list` also has, for each message, `id`, `connector`, `connection_id`, `conversation_id`, `to`, `body`, `files`, `send_at`, `reply_to`, `unless_reply` and, when there are any, `mentions`, `subject`, `cc` and `bcc`.
+
+**`--unless-reply`** cancels the message when someone else writes in the conversation after you scheduled it: anybody in a group, a channel or an email thread. It needs a conversation that void knows. void checks just before it sends, and after a restart it first waits until it has read what came in. It only knows what it has synced: a LinkedIn reply is seen at the next poll (30 minutes by default). A message whose author void does not know (`is_from_me: null`) does not count as a reply. `void scheduled send` does not check it.
+
+**Changing one.** `edit` and `cancel` fail, and say why, once the message is being sent. Slack cannot change a scheduled message, so void deletes it and schedules it again; if Slack refuses the second step, the message is `failed`, its text is kept, and the command says so. Slack also refuses to delete a message in its last minute. A new text notifies the people of the first `--mention`, and nobody else, whatever is typed in it.
+
+**Messages scheduled elsewhere.** Slack gives the messages scheduled with the token of void, also by another program: they are in the list and can be cancelled, not edited, since Slack does not say whether they are in a thread. Slack does not give those written in the Slack app. For Telegram, the list has only the messages scheduled with void; if you change or delete one in the Telegram app, the list follows.
+
+For agents of hooks, scheduling, `edit` and `send` are checked as a send, and `cancel` needs [to be allowed by name](hooks.md#scheduled-messages).
 
 ## Calendar
 
@@ -638,7 +689,7 @@ All Slack subcommands accept `--connection <id>`.
 |---------|-------------|
 | `void slack react <id> --emoji <name>` | Former spelling of [`void react`](#reactions), which can also remove a reaction |
 | `void slack edit <id> --message <text>` | Former spelling of [`void edit`](#editing-and-deleting-your-messages), Slack only. `--connection` picks the workspace |
-| `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
+| `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded. See [Scheduled messages](#scheduled-messages) |
 | `void slack open --to <user>...` | Open a DM or group DM with one or more users |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |
 | `void slack emoji` | The workspace's own emoji. `--search <text>`, `--connection`, `--standard`. See below |
@@ -730,10 +781,10 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 |---------|-------------|
 | `void setup` | Interactive wizard — add, configure, and rename connections. Move with the arrow keys, answer with Enter, leave a step with Esc |
 | `void sync start` | Run sync in the foreground (Ctrl+C to stop); `void sync` alone does the same. `--daemon` to start the background daemon, `--connectors <list>` to sync only some connectors (repeat or comma-separate), `--allow-broken` to keep syncing when a connector fails |
-| `void sync status` | Show daemon status and per-connector sync info. `remote_changes` of a LinkedIn connection counts the changes that [wait](connectors.md#linkedin-changes-that-wait) and lists those given up |
+| `void sync status` | Show daemon status and per-connector sync info. `remote_changes` of a LinkedIn connection counts the changes that [wait](connectors.md#linkedin-changes-that-wait) and lists those given up. `scheduled` counts the messages to send later, with `next_send_at`, and lists in `not_sent` those that did not leave |
 | `void sync stop` | Stop the daemon that is running. When launchd or systemd starts another one, says so with its PID and exits 0 |
 | `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`). Under launchd or systemd, the supervisor starts it again |
-| `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram) |
+| `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram). Without `--connector`, refused while void has a message to send later |
 | `void doctor` | Check configuration and connectivity. `--non-interactive` for scripts/CI |
 
 On a terminal, `void setup`, `void doctor` and `void update` use colours, lists and live fields. `--no-tui` gives plain text and line-based questions instead, as does `VOID_NO_TUI=1` for good; so do `--verbose`, `TERM=dumb`, and output that is not a terminal. `NO_COLOR` only removes the colours (and the animation of the logo), and `VOID_THEME=light` or `dark` sets the background when it is not detected.

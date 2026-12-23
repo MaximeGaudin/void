@@ -8,11 +8,15 @@ const DELETE_BATCH: usize = 1000;
 
 /// Messages past retention (`?1`). Mail still in the Gmail inbox is kept: the
 /// hourly inbox refresh would download it again, every day. So are the
-/// conversations a connector marks `pending`: they wait for an answer.
+/// conversations a connector marks `pending`: they wait for an answer. And the
+/// message a scheduled reply answers: a service may want it quoted.
 const EXPIRED: &str =
     "timestamp < ?1 AND is_saved = 0 AND NOT (connector = 'gmail' AND is_archived = 0)
      AND conversation_id NOT IN (
-         SELECT id FROM conversations WHERE json_extract(metadata, '$.pending') = 1)";
+         SELECT id FROM conversations WHERE json_extract(metadata, '$.pending') = 1)
+     AND id NOT IN (
+         SELECT reply_to FROM scheduled_messages
+         WHERE reply_to IS NOT NULL AND status NOT IN ('sent', 'cancelled'))";
 
 /// Delete the conversations emptied by this prune. Uses
 /// `idx_messages_conv_ts` for the `NOT EXISTS` probe.

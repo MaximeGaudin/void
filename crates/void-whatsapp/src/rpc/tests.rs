@@ -295,6 +295,61 @@ async fn client_react_names_an_outdated_daemon() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `void scheduled send`: the daemon claims the row, and a connection that is
+/// not up leaves it waiting.
+#[tokio::test]
+async fn a_scheduled_message_is_sent_by_the_daemon() {
+    use crate::rpc::client::{scheduling, send_scheduled};
+    use void_core::db::{Database, HeldBy, NewScheduled, ScheduledStatus};
+    use void_core::scheduled::{ScheduleOp, ScheduledContent};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let db = Arc::new(Database::open(&dir.join("void.db")).unwrap());
+    let now = chrono::Utc::now().timestamp();
+    let new = NewScheduled {
+        id: "sch_1".into(),
+        connection_id: "wa".into(),
+        connector: "whatsapp".into(),
+        conversation_id: None,
+        target: "33612345678@s.whatsapp.net".into(),
+        reply_to: None,
+        in_thread: false,
+        reply_address: None,
+        names: vec!["33612345678".into()],
+        content: ScheduledContent::text_only("hello"),
+        held_by: HeldBy::Void,
+        service_id: None,
+        unless_reply: false,
+        send_at: now + 3600,
+    };
+    db.insert_scheduled(&new, now).unwrap();
+
+    let server = Server::new(dir).with_scheduled(Arc::clone(&db), 3600);
+    let session = dir.join("whatsapp-wa.db");
+    let connector = Arc::new(WhatsAppConnector::new("wa", session.to_str().unwrap()));
+    server.register("wa", connector).await;
+    let cancel = CancellationToken::new();
+    let (stop, listening) = (cancel.clone(), server.listening());
+    let running = tokio::spawn(async move { server.run(stop).await.unwrap() });
+    listening.await;
+
+    assert!(send_scheduled(dir, "wa", "sch_1").await.unwrap().is_none());
+    let row = db.get_scheduled("sch_1").unwrap().unwrap();
+    assert_eq!(row.status, ScheduledStatus::Waiting, "{:?}", row.error);
+    assert!(row.error.is_some(), "why it did not leave");
+    // The connection of another message.
+    let other = send_scheduled(dir, "other", "sch_1").await;
+    assert!(other.is_err());
+
+    let op = ScheduleOp::List { known: Vec::new() };
+    let refused = scheduling(dir, "wa", op).await.unwrap_err().to_string();
+    assert!(refused.contains("does not hold"), "{refused}");
+
+    cancel.cancel();
+    running.await.unwrap();
+}
+
 /// It hangs up on a send with mentions too: nothing goes out without them.
 #[cfg(unix)]
 #[tokio::test]

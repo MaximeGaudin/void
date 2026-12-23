@@ -57,6 +57,18 @@ impl FileLimits {
     }
 }
 
+/// Who keeps a message sent with `--at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheduling {
+    /// The connector sends nothing, or schedules in its own way (ntfy).
+    No,
+    /// Void: `void sync` sends it.
+    Void,
+    /// The service, for a plain text that leaves in `min_secs` to `max_secs`.
+    /// Void keeps the others.
+    Service { min_secs: i64, max_secs: i64 },
+}
+
 /// See [`ConnectorPlugin::reauth_prompt`].
 pub type ReauthPromptFn = fn(&mut ConnectionConfig) -> anyhow::Result<()>;
 
@@ -73,7 +85,7 @@ pub struct ConnectorPlugin {
     pub badge: &'static str,
     pub default_poll_interval_secs: Option<u64>,
     pub reply_id_style: ReplyIdStyle,
-    pub supports_scheduling: bool,
+    pub scheduling: Scheduling,
     /// What files `send` and `reply` may attach; `None`: none.
     pub files: Option<FileLimits>,
     /// The connector implements `Connector::react`, or `deferred_reactions`.
@@ -117,7 +129,7 @@ impl ConnectorPlugin {
         badge: "",
         default_poll_interval_secs: None,
         reply_id_style: ReplyIdStyle::MsgOnly,
-        supports_scheduling: false,
+        scheduling: Scheduling::No,
         files: None,
         supports_reactions: false,
         supports_read: false,

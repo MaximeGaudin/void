@@ -206,6 +206,10 @@ pub(crate) fn remove_connection_in(
         .connections
         .get(index)
         .ok_or_else(|| anyhow::anyhow!("no connection at index {index}"))?;
+    let held = held_messages(store_path, &conn.id);
+    if held > 0 {
+        say!("  Warning: {held} scheduled message(s) of this connection will not be sent.");
+    }
     if delete_data {
         if void_core::sync::is_daemon_running(store_path) {
             anyhow::bail!(
@@ -235,6 +239,21 @@ pub(crate) fn remove_connection_in(
     }
     cfg.connections.remove(index);
     Ok(())
+}
+
+/// How many messages void has to send for a connection.
+fn held_messages(store_path: &Path, connection_id: &str) -> usize {
+    use void_core::db::{Database, HeldBy, ScheduledStatus};
+    let db_path = store_path.join("void.db");
+    if !db_path.exists() {
+        return 0;
+    }
+    let rows = Database::open(&db_path).and_then(|db| db.list_scheduled(false));
+    rows.unwrap_or_default()
+        .iter()
+        .filter(|r| r.connection_id == connection_id)
+        .filter(|r| r.held_by == HeldBy::Void && r.status == ScheduledStatus::Waiting)
+        .count()
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ use void_core::models::{
 };
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
 use void_core::remote_changes::{drain, unix_now, ApplyChange};
+use void_core::scheduled::SendFailure;
 
 use super::changes::FromCookies;
 use super::{invitations, native_history, native_invitations, native_posts};
@@ -214,6 +215,10 @@ impl Connector for NativeLinkedInConnector {
         let quote = quote(&self.connection_id, quoted)?;
         self.send(Recipient::Conversation(id), &content, Some(quote))
             .await
+    }
+
+    fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
+        super::send::failure(error)
     }
 
     fn deferred_reactions(&self, conversation: &str) -> anyhow::Result<Box<dyn ApplyChange>> {
@@ -527,12 +532,16 @@ impl Walk<'_> {
                     tracing::warn!(error = %e, "cannot read the LinkedIn invitations");
                     schedule.every_ms
                 }
-                Err(_) => return result,
+                Err(_) => {
+                    void_core::sync::missed_something(self.db, self.connection_id);
+                    return result;
+                }
             };
             if schedule.every_ms > 0 {
                 self.set_number(&next_key, now + wait)?;
             }
         }
+        void_core::sync::caught_up(self.db, self.connection_id);
         // History, not news.
         void_core::hooks::without_hooks(native_history::run(self, backfill_days)).await
     }

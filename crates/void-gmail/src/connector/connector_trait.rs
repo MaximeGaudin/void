@@ -26,9 +26,11 @@ use void_core::connector::{Connector, ForwardOptions};
 use void_core::db::Database;
 use void_core::models::*;
 use void_core::read_state::ReadRequest;
+use void_core::scheduled::{common_failure, not_sent, unmarked, Outgoing, SendFailure};
 
 use crate::api::GmailApiClient;
 use crate::auth;
+use crate::error::GmailError;
 use crate::CONNECTOR_ID;
 
 use super::compose::{
@@ -130,56 +132,59 @@ impl Connector for GmailConnector {
         let signature =
             ComposeSignature::from_flags(content.append_signature(), content.signature_from());
 
-        let raw = match &content {
-            MessageContent::Text { body, subject, .. } => {
-                let subject = subject.as_deref().unwrap_or("(no subject)");
-                let body =
-                    super::api_methods::maybe_append_signature(self, body, signature).await?;
-                info!(recipient = %to, subject = %subject, "sending Gmail message");
-                compose_rfc2822_ex(
-                    ComposeRecipients {
-                        to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
+        let compose = async {
+            anyhow::Ok(match &content {
+                MessageContent::Text { body, subject, .. } => {
+                    let subject = subject.as_deref().unwrap_or("(no subject)");
+                    let body =
+                        super::api_methods::maybe_append_signature(self, body, signature).await?;
+                    info!(recipient = %to, subject = %subject, "sending Gmail message");
+                    compose_rfc2822_ex(
+                        ComposeRecipients {
+                            to,
+                            cc: content.cc(),
+                            bcc: content.bcc(),
+                        },
+                        subject,
+                        &body,
+                        None,
+                        None,
+                        None,
+                    )?
+                }
+                MessageContent::File {
+                    path,
+                    caption,
                     subject,
-                    &body,
-                    None,
-                    None,
-                    None,
-                )?
-            }
-            MessageContent::File {
-                path,
-                caption,
-                subject,
-                ..
-            } => {
-                let subject = subject
-                    .as_deref()
-                    .or_else(|| path.file_name().and_then(|n| n.to_str()))
-                    .unwrap_or("(attachment)");
-                let body = caption.clone().unwrap_or_default();
-                let body =
-                    super::api_methods::maybe_append_signature(self, &body, signature).await?;
-                info!(recipient = %to, subject = %subject, "sending Gmail message with attachment");
-                compose_rfc2822_with_attachments(
-                    ComposeRecipients {
-                        to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
-                    subject,
-                    &body,
-                    &attachments_of(&content)?,
-                    None,
-                    None,
-                )?
-            }
+                    ..
+                } => {
+                    let subject = subject
+                        .as_deref()
+                        .or_else(|| path.file_name().and_then(|n| n.to_str()))
+                        .unwrap_or("(attachment)");
+                    let body = caption.clone().unwrap_or_default();
+                    let body =
+                        super::api_methods::maybe_append_signature(self, &body, signature).await?;
+                    info!(recipient = %to, subject = %subject, "sending Gmail message with attachment");
+                    compose_rfc2822_with_attachments(
+                        ComposeRecipients {
+                            to,
+                            cc: content.cc(),
+                            bcc: content.bcc(),
+                        },
+                        subject,
+                        &body,
+                        &attachments_of(&content)?,
+                        None,
+                        None,
+                    )?
+                }
+            })
         };
+        let raw = compose.await.map_err(not_sent)?;
 
         let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
-        let api = self.get_client().await?;
+        let api = self.get_client().await.map_err(not_sent)?;
         let resp = api.send_message(&encoded).await?;
         let message_id = sent_message_id(resp)?;
         debug!(message_id = %message_id, "Gmail message sent");
@@ -255,72 +260,31 @@ impl Connector for GmailConnector {
         in_thread: bool,
     ) -> anyhow::Result<String> {
         info!(message_id = %message_id, in_thread = in_thread, "sending Gmail reply");
+        self.reply_to(message_id, None, content).await
+    }
 
-        let signature =
-            ComposeSignature::from_flags(content.append_signature(), content.signature_from());
+    async fn send_scheduled(&self, message: Outgoing<'_>) -> anyhow::Result<String> {
+        match message.reply {
+            None => self.send_message(message.target, message.content).await,
+            Some(reply) => {
+                self.reply_to(message.target, reply.address, message.content)
+                    .await
+            }
+        }
+    }
 
-        let api = self.get_client().await?;
-        let orig = api.get_message(message_id).await?;
+    async fn reply_address(&self, message_id: &str) -> anyhow::Result<Option<String>> {
+        let orig = self.get_client().await?.get_message(message_id).await?;
         let to = super::api_methods::reply_recipient(&orig);
-        let subj = orig
-            .get_header("Subject")
-            .unwrap_or_else(|| "(no subject)".into());
-        let subject = if has_prefix_ci(&subj, &["Re:"]) {
-            subj
-        } else {
-            format!("Re: {subj}")
-        };
-        // Thread id + RFC 5322 `In-Reply-To` / `References` (the original's
-        // chain followed by its Message-ID), as drafts already do.
-        let reply_ctx = super::api_methods::ReplyContext::replying_to(&orig);
-        let in_reply_to = reply_ctx.in_reply_to.clone();
-        let references = reply_ctx.references.as_deref();
+        anyhow::ensure!(
+            !to.trim().is_empty(),
+            "this message has no sender to reply to"
+        );
+        Ok(Some(to))
+    }
 
-        let raw = match &content {
-            MessageContent::Text { body, .. } => {
-                let body =
-                    super::api_methods::maybe_append_signature(self, body, signature).await?;
-                compose_rfc2822_ex(
-                    ComposeRecipients {
-                        to: &to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
-                    &subject,
-                    &body,
-                    in_reply_to.as_deref(),
-                    references,
-                    None,
-                )?
-            }
-            MessageContent::File { caption, .. } => {
-                let body = caption.clone().unwrap_or_default();
-                let body =
-                    super::api_methods::maybe_append_signature(self, &body, signature).await?;
-                compose_rfc2822_with_attachments(
-                    ComposeRecipients {
-                        to: &to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
-                    &subject,
-                    &body,
-                    &attachments_of(&content)?,
-                    in_reply_to.as_deref(),
-                    references,
-                )?
-            }
-        };
-
-        let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
-        // Fresh client in case signature append triggered settings-scope re-auth.
-        let api = self.get_client().await?;
-        let resp = api
-            .send_message_in_thread(&encoded, reply_ctx.thread_id.as_deref())
-            .await?;
-        let reply_id = sent_message_id(resp)?;
-        debug!(reply_id = %reply_id, "Gmail reply sent");
-        Ok(reply_id)
+    fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
+        failure(error)
     }
 
     async fn forward(
@@ -411,6 +375,89 @@ impl Connector for GmailConnector {
 }
 
 impl GmailConnector {
+    /// Reply to a message; to `address` when given, whatever the message says
+    /// now.
+    async fn reply_to(
+        &self,
+        message_id: &str,
+        address: Option<&str>,
+        content: MessageContent,
+    ) -> anyhow::Result<String> {
+        let compose = async {
+            let signature =
+                ComposeSignature::from_flags(content.append_signature(), content.signature_from());
+
+            let api = self.get_client().await?;
+            let orig = api.get_message(message_id).await?;
+            let to = match address {
+                Some(address) => address.to_string(),
+                None => super::api_methods::reply_recipient(&orig),
+            };
+            let subj = orig
+                .get_header("Subject")
+                .unwrap_or_else(|| "(no subject)".into());
+            let subject = if has_prefix_ci(&subj, &["Re:"]) {
+                subj
+            } else {
+                format!("Re: {subj}")
+            };
+            // Thread id + RFC 5322 `In-Reply-To` / `References` (the original's
+            // chain followed by its Message-ID), as drafts already do.
+            let reply_ctx = super::api_methods::ReplyContext::replying_to(&orig);
+            let in_reply_to = reply_ctx.in_reply_to.clone();
+            let references = reply_ctx.references.as_deref();
+
+            let raw = match &content {
+                MessageContent::Text { body, .. } => {
+                    let body =
+                        super::api_methods::maybe_append_signature(self, body, signature).await?;
+                    compose_rfc2822_ex(
+                        ComposeRecipients {
+                            to: &to,
+                            cc: content.cc(),
+                            bcc: content.bcc(),
+                        },
+                        &subject,
+                        &body,
+                        in_reply_to.as_deref(),
+                        references,
+                        None,
+                    )?
+                }
+                MessageContent::File { caption, .. } => {
+                    let body = caption.clone().unwrap_or_default();
+                    let body =
+                        super::api_methods::maybe_append_signature(self, &body, signature).await?;
+                    compose_rfc2822_with_attachments(
+                        ComposeRecipients {
+                            to: &to,
+                            cc: content.cc(),
+                            bcc: content.bcc(),
+                        },
+                        &subject,
+                        &body,
+                        &attachments_of(&content)?,
+                        in_reply_to.as_deref(),
+                        references,
+                    )?
+                }
+            };
+
+            // Fresh client in case signature append triggered settings-scope re-auth.
+            let api = self.get_client().await?;
+            anyhow::Ok((api, raw, reply_ctx.thread_id))
+        };
+        let (api, raw, thread_id) = compose.await.map_err(not_sent)?;
+
+        let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        let resp = api
+            .send_message_in_thread(&encoded, thread_id.as_deref())
+            .await?;
+        let reply_id = sent_message_id(resp)?;
+        debug!(reply_id = %reply_id, "Gmail reply sent");
+        Ok(reply_id)
+    }
+
     /// The poll loop: first sync (retried until it works), then history
     /// syncs every poll period, on every push notification, and a full INBOX
     /// refresh hourly or after the machine slept.
@@ -419,7 +466,10 @@ impl GmailConnector {
         // A daemon started offline (train, captive portal) must not fail the
         // connector: the bootstrap is retried on every tick until it works.
         let mut bootstrapped = match self.initial_sync(db).await {
-            Ok(()) => true,
+            Ok(()) => {
+                void_core::sync::caught_up(db, &self.config_id);
+                true
+            }
             Err(e) => {
                 warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
                 false
@@ -498,8 +548,12 @@ impl GmailConnector {
                 debug!(connection_id = %self.config_id, "Gmail push notification, syncing");
             }
             let arrived = match self.incremental_sync(db).await {
-                Ok(arrived) => arrived,
+                Ok(arrived) => {
+                    void_core::sync::caught_up(db, &self.config_id);
+                    arrived
+                }
                 Err(e) => {
+                    void_core::sync::missed_something(db, &self.config_id);
                     error!(connection_id = %self.config_id, "incremental sync error: {e}");
                     0
                 }
@@ -563,6 +617,29 @@ fn poll_period(
     match active_until {
         Some(until) if until > now => poll.min(ACTIVE_POLL),
         _ => poll,
+    }
+}
+
+/// What an error of a send proves. Google answers with a 4xx when it refused
+/// the message, and may have taken it before a 5xx.
+fn failure(error: &anyhow::Error) -> SendFailure {
+    let (inner, before) = unmarked(error);
+    let later = SendFailure::NotSent { retry_in: None };
+    match inner.chain().find_map(|e| e.downcast_ref::<GmailError>()) {
+        Some(GmailError::Auth(_)) => later,
+        Some(GmailError::Status { status, message }) if status.is_client_error() => {
+            let message = message.to_lowercase();
+            let limited = message.contains("quota") || message.contains("limit exceeded");
+            match status.as_u16() {
+                401 | 429 => later,
+                408 if !before => SendFailure::Unknown,
+                408 => later,
+                403 if limited => later,
+                _ => SendFailure::Refused,
+            }
+        }
+        _ if before => later,
+        _ => common_failure(inner),
     }
 }
 

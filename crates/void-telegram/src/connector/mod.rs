@@ -9,6 +9,7 @@ mod own_messages;
 mod reactions;
 mod read_state;
 mod read_status;
+mod scheduled;
 mod send;
 mod sync;
 mod update_loop;

@@ -111,12 +111,25 @@ fn hook_marker_blocks_connector_specific_forwards() {
             "--at",
             "1",
         ][..],
+        &["scheduled", "edit", "s1", "--message", "hi"][..],
+        &["scheduled", "send", "s1"][..],
         &["linkedin", "invitations", "accept", "7"][..],
         &["linkedin", "invitations", "ignore", "7"][..],
     ] {
         let (ok, stderr) = run(&env, Some("h"), args);
         assert!(!ok, "{args:?} must fail under a hook");
         assert!(stderr.contains(GUARD_MSG), "{args:?}: {stderr}");
+    }
+}
+
+/// Not a sending, but as strict: it needs to be allowed by name.
+#[test]
+fn hook_marker_blocks_cancelling_a_scheduled_message() {
+    let cancel = &["scheduled", "cancel", "s1"];
+    for config in ["", "[hooks]\nallow_send = true\n"] {
+        let (ok, stderr) = run(&env_with_config(config), Some("h"), cancel);
+        assert!(!ok);
+        assert!(stderr.contains("lacks the permission"), "{stderr}");
     }
 }
 

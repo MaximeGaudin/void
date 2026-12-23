@@ -91,6 +91,8 @@ fn build_connection_status(
             },
         );
 
+    let scheduled = db.map(|db| crate::service::scheduled::current(db, cfg));
+    let scheduled = scheduled.unwrap_or_default();
     let mut connections = Vec::new();
     for connection in &cfg.connections {
         let conn_id = &connection.id;
@@ -115,6 +117,9 @@ fn build_connection_status(
         // Archives and answers that the service has not taken yet.
         if let Some(changes) = db.and_then(|db| waiting_changes(db, conn_id)) {
             entry["remote_changes"] = serde_json::json!(changes);
+        }
+        if let Some(summary) = crate::service::scheduled::summary(&scheduled, conn_id) {
+            entry["scheduled"] = serde_json::json!(summary);
         }
         connections.push(entry);
     }

@@ -20,6 +20,7 @@ pub mod progress;
 pub mod reactions;
 pub mod read_state;
 pub mod remote_changes;
+pub mod scheduled;
 pub mod store;
 pub mod sync;
 pub mod time;

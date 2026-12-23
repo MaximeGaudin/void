@@ -211,7 +211,7 @@ impl UnipileClient {
         }
 
         let resp = self
-            .send(
+            .send_once(
                 self.http
                     .post(self.url(&path))
                     .header("X-API-KEY", &self.api_key)

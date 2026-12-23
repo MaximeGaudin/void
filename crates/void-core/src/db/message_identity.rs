@@ -132,6 +132,10 @@ impl Database {
                 "UPDATE snoozes SET message_id = ?2 WHERE message_id = ?1",
                 params![old_id, new_id],
             )?;
+            tx.execute(
+                "UPDATE scheduled_messages SET reply_to = ?2 WHERE reply_to = ?1",
+                params![old_id, new_id],
+            )?;
         }
         tx.commit()?;
         Ok(changed > 0)
@@ -175,6 +179,10 @@ impl Database {
         tx.execute("DELETE FROM snoozes WHERE group_key = ?1", params![old_id])?;
         tx.execute(
             "UPDATE snoozes SET message_id = ?2 WHERE message_id = ?1",
+            params![old_id, kept],
+        )?;
+        tx.execute(
+            "UPDATE scheduled_messages SET reply_to = ?2 WHERE reply_to = ?1",
             params![old_id, kept],
         )?;
         tx.execute("DELETE FROM messages WHERE id = ?1", params![old_id])?;
