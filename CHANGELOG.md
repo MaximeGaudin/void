@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Downloads** — `void download` of a message with several files fails (`error` set, exit code 1) when one of them could not be downloaded; it reported success, even when none was saved. The other files are still saved.
 - **Downloads** — `void download --out -` of a message with several files is an error that asks for `--index`; it created a directory named `-`.
 - **MCP** — `archive` refuses `message_ids` together with `before`; it ignored the IDs and archived everything before the date. `connector` without `before`, `send` with both `to` and `conversation`, and `signature_from` without `signature` are errors too, as on the command line.
+- **MCP** — `forward` refuses a `comment` for a Telegram message, as `void forward` does; it answered that the message was sent, without the comment.
 
 ## [1.6.0] - 2026-12-23
 

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use void_core::test_fixtures::{make_conversation, make_message};
 
 const GUARD_MSG: &str = "disabled for agents started by a hook";
 
@@ -29,6 +30,19 @@ fn write_hook(config: &std::path::Path, name: &str) {
 }
 
 impl Mcp {
+    /// Store the message `<connector>-m1`, received by the connection named
+    /// `connection`.
+    fn seed(&self, connector: &str, connection: &str) {
+        let db = void_core::db::Database::open(&self.dir.path().join("store/void.db")).unwrap();
+        let mut conv = make_conversation("c1", connection, "42");
+        conv.id = format!("{connector}-c1");
+        conv.connector = connector.into();
+        db.upsert_conversation(&conv).unwrap();
+        let mut msg = make_message(&format!("{connector}-m1"), &conv.id, connection, "hi", 1);
+        msg.connector = connector.into();
+        db.upsert_message(&msg).unwrap();
+    }
+
     fn start(config_body: &str, hook: Option<&str>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = dir.path().join("store");
@@ -412,4 +426,17 @@ fn contradictory_parameters_are_refused() {
             "{tool} {args}: {envelope}"
         );
     }
+}
+
+/// A Telegram forward has no room for a note: the tool said it was sent.
+#[test]
+fn forward_refuses_a_comment_telegram_would_drop() {
+    let mut mcp = Mcp::start("[[connections]]\nid = \"tg\"\ntype = \"telegram\"\n", None);
+    mcp.seed("telegram", "tg");
+    let envelope = mcp.call(
+        "forward",
+        json!({ "message_id": "telegram-m1", "to": "42", "comment": "please review" }),
+    );
+    let error = error_of(&envelope);
+    assert!(error.contains("cannot carry a comment"), "{envelope}");
 }

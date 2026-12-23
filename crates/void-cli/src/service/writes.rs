@@ -622,6 +622,9 @@ pub async fn forward(
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
+    if params.comment.is_some() {
+        check_comment_supported(&msg.connector)?;
+    }
 
     let conv = db
         .get_conversation(&msg.conversation_id)?
@@ -1506,6 +1509,17 @@ async fn sync_remote_unarchive(
     Ok(remote.context("remote unarchive failed: "))
 }
 
+/// Telegram forwards carry no text: refuse `--comment` instead of dropping
+/// it, so the caller does not believe a note was delivered.
+fn check_comment_supported(connector: &str) -> anyhow::Result<()> {
+    if connector == "telegram" {
+        anyhow::bail!(
+            "Telegram forwards cannot carry a comment: forward without --comment, then send the note with `void send --via telegram`."
+        );
+    }
+    Ok(())
+}
+
 /// An alias without the signature it is for would be dropped silently.
 fn check_signature_from(signature: bool, signature_from: Option<&str>) -> anyhow::Result<()> {
     if signature_from.is_some() && !signature {
@@ -2091,6 +2105,13 @@ type = "slack"
         let scheduled = OutboundResult::scheduled("Q1".into(), 1_900_000_000).envelope();
         assert_eq!(scheduled["data"]["status"], "scheduled");
         assert_eq!(scheduled["data"]["scheduled_at"], "2030-03-17T17:46:40Z");
+    }
+
+    #[test]
+    fn a_comment_is_refused_where_it_would_be_dropped() {
+        assert!(check_comment_supported("telegram").is_err());
+        assert!(check_comment_supported("gmail").is_ok());
+        assert!(check_comment_supported("slack").is_ok());
     }
 
     #[test]
