@@ -287,7 +287,9 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Full-text search across synced messages",
+        description = "Search synced messages by text, sender, conversation, date, attachment or link. \
+                       Filters combine and work without a query. Each result has `matched` \
+                       (body, sender or conversation) and `snippet` (text around the match)",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search(
@@ -677,6 +679,7 @@ pub async fn run_server() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::search::{HasArg, KindArg};
 
     #[test]
     fn void_mcp_server_tool_router_has_catalog() {
@@ -748,14 +751,26 @@ mod tests {
                 "search",
                 &[
                     "query",
+                    "prefix",
                     "connection",
                     "connector",
+                    "from",
+                    "from_me",
+                    "conversation",
+                    "since",
+                    "until",
+                    "has",
+                    "file_name",
+                    "archived",
+                    "inbox",
+                    "kind",
+                    "sort",
                     "size",
                     "page",
                     "include_muted",
                     "enrich_context",
                 ][..],
-                &["query"][..],
+                &[][..],
             ),
             (
                 "contacts",
@@ -819,6 +834,14 @@ mod tests {
         let search: SearchToolParams =
             serde_json::from_value(serde_json::json!({"query": "x"})).unwrap();
         assert_eq!(search.args.size, 50);
+        assert_eq!(search.args.query.as_deref(), Some("x"));
+        assert!(!search.args.query().archived && search.args.sort.is_none());
+        let filters: SearchToolParams = serde_json::from_value(serde_json::json!({
+            "from": "Alice", "has": ["file", "link"], "kind": "self", "sort": "date",
+        }))
+        .unwrap();
+        assert_eq!(filters.args.has, [HasArg::File, HasArg::Link]);
+        assert_eq!(filters.args.kind, Some(KindArg::SelfChat));
         let contacts: ContactsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(contacts.size, 100);
         let channels: ChannelsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
