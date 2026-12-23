@@ -253,6 +253,13 @@ impl CalendarConnector {
         warn!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar sync token expired, re-syncing calendar");
         // First, as in `bootstrap_calendar`.
         let token = self.fetch_sync_token(api, cal_id).await?;
+        // A meeting shared with another calendar becomes that one's, so that it
+        // stays if it is no longer in this one.
+        for other in self.calendar_ids.iter().filter(|c| *c != cal_id) {
+            if let Err(e) = self.backfill_calendar(api, db, other).await {
+                warn!(connection_id = %self.connection_id, calendar = %other, "cannot list the calendar: {e}");
+            }
+        }
         let dropped = self.delete_calendar_events(db, cal_id)?;
         let stored = self.backfill_calendar(api, db, cal_id).await?;
         self.set_sync_token(db, cal_id, &token)?;
@@ -307,9 +314,7 @@ impl CalendarConnector {
             return Ok(());
         };
         if event.status.as_deref() == Some("cancelled") {
-            let mut deleted = db.delete_event(&self.connection_id, cal_id, event_id)? as usize;
-            // A cancelled master takes all its occurrences with it.
-            deleted += self.delete_instances(db, cal_id, event_id)?;
+            let deleted = self.remove_event(api, db, cal_id, event_id).await?;
             if deleted > 0 {
                 eprintln!("[calendar:{}] deleted: {}", self.connection_id, event_id);
             }
@@ -330,6 +335,76 @@ impl CalendarConnector {
         if let Some(cal_event) = map_event(event, &self.connection_id, cal_id) {
             eprintln!("[calendar:{}] new: {}", self.connection_id, cal_event.title);
             db.upsert_event(&cal_event)?;
+        }
+        Ok(())
+    }
+
+    /// Remove from the store an event that left `cal_id`, with its occurrences
+    /// when it is a series. Returns how many rows were deleted.
+    ///
+    /// The copies of a meeting in several calendars share one row, and the
+    /// other calendars report no change: the row is given to one that still
+    /// has the meeting. When that cannot be told, this fails and deletes
+    /// nothing, so that the change is applied again.
+    pub(super) async fn remove_event(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+        event_id: &str,
+    ) -> anyhow::Result<usize> {
+        if self.calendar_ids.len() > 1 && self.has_event(db, cal_id, event_id)? {
+            self.hand_over(api, db, cal_id, event_id).await?;
+        }
+        // Only what is still a row of `cal_id`.
+        let deleted = db.delete_event(&self.connection_id, cal_id, event_id)? as usize;
+        Ok(deleted + self.delete_instances(db, cal_id, event_id)?)
+    }
+
+    /// Whether `event_id`, or an occurrence of it, is stored for `cal_id`.
+    fn has_event(&self, db: &Database, cal_id: &str, event_id: &str) -> anyhow::Result<bool> {
+        let connection = Some(self.connection_id.as_str());
+        let events = db.list_events(None, None, connection, Some(crate::CONNECTOR_ID), i64::MAX)?;
+        Ok(events.iter().any(|e| {
+            let rest = e.external_id.strip_prefix(event_id);
+            e.calendar_name.as_deref().is_none_or(|name| name == cal_id)
+                && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        }))
+    }
+
+    /// Store `event_id` as another calendar than `cal_id` has it, if one does.
+    async fn hand_over(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+        event_id: &str,
+    ) -> anyhow::Result<()> {
+        use reqwest::StatusCode;
+        for other in self.calendar_ids.iter().filter(|c| *c != cal_id) {
+            let event = match api.get_event(other, event_id).await {
+                Ok(event) => event,
+                // Not there, or a calendar that cannot be read any more.
+                Err(e)
+                    if e.status().is_some_and(|s| {
+                        s.is_client_error()
+                            && s != StatusCode::UNAUTHORIZED
+                            && s != StatusCode::TOO_MANY_REQUESTS
+                    }) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if event.status.as_deref() == Some("cancelled") {
+                continue;
+            }
+            if event.is_recurring_master() {
+                self.store_instances(api, db, other, event_id).await?;
+            } else if let Some(event) = map_event(&event, &self.connection_id, other) {
+                db.upsert_event(&event)?;
+            }
+            return Ok(());
         }
         Ok(())
     }
