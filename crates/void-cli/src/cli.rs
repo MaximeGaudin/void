@@ -301,8 +301,19 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
 
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async_main(cli))
+    runtime()?.block_on(async_main(cli))
+}
+
+/// Void waits on the network nearly all the time: one thread per core, the
+/// default, only costs memory (each one spreads its allocations over pages of
+/// its own). Two, so that a long database call does not stop everything else.
+/// `TOKIO_WORKER_THREADS` still overrides it.
+pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        builder.worker_threads(2);
+    }
+    builder.enable_all().build()
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {

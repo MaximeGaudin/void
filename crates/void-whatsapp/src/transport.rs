@@ -22,8 +22,8 @@ use wa_rs_core::net::{Transport, TransportEvent, TransportFactory, WHATSAPP_WEB_
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Events waiting for the client before reading pauses.
-const EVENT_QUEUE: usize = 10_000;
+/// Events waiting for the client before reading pauses. Allocated up front.
+const EVENT_QUEUE: usize = 256;
 /// Longest wait for the server to answer a close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 

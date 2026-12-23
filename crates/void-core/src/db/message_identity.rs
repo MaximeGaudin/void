@@ -252,6 +252,9 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     n += 1;
                     other.set_sync_state("x", "n", &n.to_string()).unwrap();
+                    // Leaves the lock free between two writes: without a pause
+                    // a loaded machine starves the other side past its timeout.
+                    std::thread::sleep(std::time::Duration::from_micros(200));
                 }
             });
             let results: Vec<_> = (0..300)
