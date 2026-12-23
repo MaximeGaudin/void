@@ -528,3 +528,44 @@ async fn the_overlap_is_bounded() {
         .unwrap();
     test_connector(&server.uri()).catch_up(&db).await.unwrap();
 }
+
+/// R2-CH-1: with `oldest` alone Slack goes forward from it, so in a busy
+/// conversation the pages of the overlap came first and the pass stopped
+/// before the new messages.
+#[tokio::test]
+async fn new_messages_are_read_before_a_long_overlap() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let page = |messages, more: bool| {
+        let mut page = history(messages);
+        page["has_more"] = serde_json::json!(more);
+        page["response_metadata"] = serde_json::json!({"next_cursor": "more"});
+        ResponseTemplate::new(200).set_body_json(page)
+    };
+    let old = || vec![("1741699990.000100", "b"), ("1741699980.000100", "a")];
+    let new = vec![("1741700020.000100", "d"), ("1741700010.000100", "new")];
+    Mock::given(path("/conversations.history"))
+        .and(query_param_is_missing("latest"))
+        .respond_with(page(old(), true))
+        .mount(&server)
+        .await;
+    Mock::given(path("/conversations.history"))
+        .and(query_param_is_missing("cursor"))
+        .respond_with(page(new, true))
+        .mount(&server)
+        .await;
+    Mock::given(path("/conversations.history"))
+        .respond_with(page(old(), true))
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    let key = history_cursor_key("C1");
+    db.set_sync_state("test-slack", &key, "1741700000.000100")
+        .unwrap();
+    test_connector(&server.uri()).catch_up(&db).await.unwrap();
+    let stored = db.get_message("test-slack-C1-1741700010.000100").unwrap();
+    assert_eq!(stored.unwrap().body.as_deref(), Some("new"));
+    let cursor = db.get_sync_state("test-slack", &key).unwrap();
+    assert_eq!(cursor.as_deref(), Some("1741700020.000100"));
+}

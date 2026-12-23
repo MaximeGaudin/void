@@ -209,11 +209,20 @@ impl SlackConnector {
             let mut cursor: Option<String> = None;
             // A reaction stored after this is newer than the pages below.
             let read_at = chrono::Utc::now().timestamp();
+            // Newest pages first, so that the overlap comes last. A minute
+            // more for a clock that is late.
+            let latest = (read_at + 60).to_string();
 
             loop {
                 match self
                     .api
-                    .conversations_history(&conv.id, 200, Some(&window_start), cursor.as_deref())
+                    .conversations_history(
+                        &conv.id,
+                        200,
+                        Some(&window_start),
+                        Some(&latest),
+                        cursor.as_deref(),
+                    )
                     .await
                 {
                     Ok(history) => {
