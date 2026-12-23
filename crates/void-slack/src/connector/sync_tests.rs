@@ -754,3 +754,44 @@ async fn an_edit_during_the_catch_up_is_kept() {
     let stored = db.get_message(&format!("test-slack-C1-{ts}")).unwrap();
     assert_eq!(stored.unwrap().body.as_deref(), Some("after"));
 }
+
+/// R3-CH-3: a conversation could not be read by the first import. Once it can,
+/// what was sent since that import is news, and what was sent before is not.
+#[tokio::test]
+async fn a_late_import_runs_hooks_for_what_is_new() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let refused = Mock::given(path("/conversations.history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "not_in_channel"})),
+        )
+        .mount_as_scoped(&server)
+        .await;
+    let start = 1_741_700_000;
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(start));
+    let mut connector = test_connector(&server.uri());
+    connector.simulated_now = Some(clock.clone());
+    let db = Database::open_in_memory().unwrap();
+    let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+    db.set_hook_runner(runner);
+    assert_eq!(connector.backfill(&db).await.unwrap(), 1);
+    drop(refused);
+
+    let (old, new) = (
+        format!("{}.000100", start - 60),
+        format!("{}.000100", start + 60),
+    );
+    Mock::given(path("/conversations.history"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(history(vec![(&new, "new"), (&old, "old")])),
+        )
+        .mount(&server)
+        .await;
+    clock.store(start + 600, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(connector.backfill(&db).await.unwrap(), 0);
+    assert_eq!(
+        runs.settled_runs().await,
+        vec![format!("test-slack-C1-{new}")]
+    );
+}

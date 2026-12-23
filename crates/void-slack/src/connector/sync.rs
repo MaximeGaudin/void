@@ -21,6 +21,11 @@ pub(crate) fn history_cursor_key(channel_id: &str) -> String {
 /// `sync_state` key set once the first week of history was imported.
 pub(crate) const BACKFILL_DONE_KEY: &str = "backfill_done";
 
+/// `sync_state` key holding the time of the first pass, in Unix seconds. What
+/// was sent before is history; what was sent since is news, although the
+/// import of a conversation can succeed much later.
+const IMPORT_STARTED_KEY: &str = "import_started";
+
 /// Conversations in a row that fail without an answer from Slack (network
 /// down, rate limit that does not end) before a pass over the history stops.
 const MAX_UNANSWERED: usize = 3;
@@ -138,6 +143,20 @@ impl SlackConnector {
         self.fetch_history(db, &oldest_ts, "catch-up").await
     }
 
+    /// When the first import started; `None` once it is complete.
+    fn import_started(&self, db: &Database) -> anyhow::Result<Option<i64>> {
+        let get = |key| db.get_sync_state(&self.connection_id, key);
+        if get(BACKFILL_DONE_KEY)?.is_some() {
+            return Ok(None);
+        }
+        if let Some(at) = get(IMPORT_STARTED_KEY)?.and_then(|at| at.parse().ok()) {
+            return Ok(Some(at));
+        }
+        let now = self.now();
+        db.set_sync_state(&self.connection_id, IMPORT_STARTED_KEY, &now.to_string())?;
+        Ok(Some(now))
+    }
+
     /// Fetch history for every conversation, each from its own cursor (or
     /// `default_oldest` when it has none). Returns the number of
     /// conversations that failed; their cursor is left untouched.
@@ -147,6 +166,7 @@ impl SlackConnector {
         default_oldest: &str,
         label: &str,
     ) -> anyhow::Result<usize> {
+        let import_started = self.import_started(db)?;
         let user_cache = self.users().await;
 
         self.backfill_avatars(db, &user_cache).await;
@@ -180,9 +200,6 @@ impl SlackConnector {
         .with_secondary("messages");
         progress.set_items_total(active.len() as u64);
 
-        let backfill_done = db
-            .get_sync_state(&self.connection_id, BACKFILL_DONE_KEY)?
-            .is_some();
         let mut failed = 0usize;
         let mut unanswered = 0usize;
         for conv in &active {
@@ -433,14 +450,17 @@ impl SlackConnector {
                 for message in &mut batch {
                     message.synced_at = Some(read_at);
                 }
-                if stored_cursor.is_none() && !backfill_done {
-                    // Still the import of the first week: not news. What
-                    // comes after the cursor of a conversation is, also while
-                    // another one keeps the import from being complete.
-                    void_core::hooks::without_hooks_sync(|| db.upsert_messages(&batch))?;
-                } else {
-                    db.upsert_messages(&batch)?;
-                }
+                // The first week is not news, unlike what comes after the
+                // cursor of a conversation, also while another one keeps the
+                // import from being complete.
+                let old = match import_started {
+                    Some(at) if stored_cursor.is_none() => {
+                        batch.partition_point(|m| m.timestamp <= at)
+                    }
+                    _ => 0,
+                };
+                void_core::hooks::without_hooks_sync(|| db.upsert_messages(&batch[..old]))?;
+                db.upsert_messages(&batch[old..])?;
                 progress.inc_secondary(batch.len() as u64);
                 if let Some(last) = batch.iter().map(|m| m.timestamp).max() {
                     db.touch_conversation(&conversation.id, last)?;
