@@ -60,6 +60,34 @@ pub(crate) fn resolve_targets(
     resolve_targets_with(db, target, connection_filter, connector_filter, false)
 }
 
+/// The ids of all conversations named by `targets`. A target that is unknown
+/// or ambiguous is an error, so that nothing is changed for the others.
+pub(crate) fn resolve_all(
+    db: &Database,
+    targets: &[String],
+    connection_filter: Option<&str>,
+    connector_filter: Option<&str>,
+    all_matches: bool,
+) -> anyhow::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut missing = Vec::new();
+    for target in targets {
+        let matches =
+            resolve_targets_with(db, target, connection_filter, connector_filter, all_matches)?;
+        if matches.is_empty() {
+            missing.push(format!("\"{target}\""));
+        }
+        ids.extend(matches.into_iter().map(|c| c.id));
+    }
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "no conversation matching {}: nothing was changed",
+            missing.join(", ")
+        );
+    }
+    Ok(ids)
+}
+
 /// Every conversation (channels, groups and DMs, muted or not) whose name
 /// contains `lower` (already lower-case).
 fn find_conversations_by_name(

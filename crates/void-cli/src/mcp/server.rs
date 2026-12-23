@@ -15,12 +15,13 @@ use crate::commands::contacts::ContactsArgs;
 use crate::commands::forward::ForwardArgs;
 use crate::commands::inbox::{ConversationsArgs, InboxArgs};
 use crate::commands::messages::MessagesArgs;
-use crate::commands::mute::MuteArgs;
+use crate::commands::mute::{resolve::resolve_all, MuteArgs};
 use crate::commands::react::ReactArgs;
 use crate::commands::reply::ReplyArgs;
 use crate::commands::search::SearchArgs;
 use crate::commands::send::SendArgs;
 use crate::commands::slack::{EditArgs, SlackArgs, SlackCommand};
+use crate::output::resolve_connector_filter;
 use crate::service::exec::{self, ExecParams};
 use crate::service::health;
 use crate::service::reads::{self, SlackSavedQuery};
@@ -660,12 +661,15 @@ impl VoidMcpServer {
         };
         let db = tool_try!(open_db());
         let mute = async {
+            let connection = p.filter.connection.as_deref();
+            let connector = resolve_connector_filter(p.filter.connector.as_deref())?;
+            let ids = resolve_all(&db, &p.targets, connection, connector.as_deref(), false)?;
             writes::mute(
                 &db,
                 &mut cfg,
                 &config_path,
                 MuteParams {
-                    targets: &p.targets,
+                    targets: &ids,
                     unmute: params.0.unmute,
                     connection: p.filter.connection.as_deref(),
                     connector: p.filter.connector.as_deref(),

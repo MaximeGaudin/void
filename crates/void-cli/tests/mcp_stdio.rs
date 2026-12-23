@@ -482,3 +482,21 @@ fn run_returns_the_rows_of_a_partial_failure() {
     let envelope = mcp.call("run", json!({ "args": ["messages", "nope"] }));
     assert!(envelope["data"].is_null() && error_of(&envelope).contains("not found"));
 }
+
+/// As `void mute`: an unknown target changes nothing for the others.
+#[test]
+fn mute_changes_nothing_when_a_target_is_unknown() {
+    let mut mcp = Mcp::start("[[connections]]\nid = \"s\"\ntype = \"slack\"\n", None);
+    mcp.seed("slack", "s");
+    let config = mcp.dir.path().join("config.toml");
+    let envelope = mcp.call("mute", json!({ "targets": ["slack-c1", "nope"] }));
+    assert!(
+        error_of(&envelope).contains("\"nope\": nothing was changed"),
+        "{envelope}"
+    );
+    let muted = |c: &std::path::Path| std::fs::read_to_string(c).unwrap().contains("ignore_");
+    assert!(!muted(&config));
+    let envelope = mcp.call("mute", json!({ "targets": ["slack-c1"] }));
+    assert_eq!(envelope["data"][0]["is_muted"], true, "{envelope}");
+    assert!(muted(&config));
+}
