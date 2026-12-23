@@ -1,5 +1,5 @@
-use reqwest::header::{ACCEPT, AUTHORIZATION};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::header::{HeaderMap, ACCEPT, AUTHORIZATION, LINK};
+use reqwest::{Client, Response, StatusCode, Url};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use void_core::http::{self, HttpError, RetryPolicy};
@@ -203,24 +203,29 @@ impl GitHubClient {
     /// the first request is conditional: GitHub answers `304 Not Modified`
     /// when nothing changed, which costs no rate limit. A server that ignores
     /// the header simply answers `200`.
+    ///
+    /// Pages are read by following `Link: rel="next"`, newest notifications
+    /// first. Without `since` (first sync) at most
+    /// [`MAX_FIRST_SYNC_PAGES`] are read and `truncated` tells when older
+    /// ones were left out. With `since` every page is read. A page that fails
+    /// fails the call: the caller must not advance its cursor on a part.
     pub async fn notifications_since(
         &self,
         since: Option<&str>,
         if_modified_since: Option<&str>,
     ) -> anyhow::Result<NotificationsPage> {
-        let mut page = 1;
         let mut out = NotificationsPage::default();
+        let mut url = format!(
+            "{}/notifications?all=false&participating=true&per_page=50",
+            self.base_url
+        );
+        if let Some(since) = since {
+            url.push_str("&since=");
+            url.push_str(since);
+        }
 
+        let mut page = 1;
         loop {
-            let mut url = format!(
-                "{}/notifications?all=false&participating=true&per_page=100&page={page}",
-                self.base_url
-            );
-            if let Some(since) = since {
-                url.push_str("&since=");
-                url.push_str(since);
-            }
-
             let conditional = if page == 1 { if_modified_since } else { None };
             let resp = self.get_raw(&url, conditional).await?;
             if page == 1 {
@@ -233,21 +238,39 @@ impl GitHubClient {
                 }
             }
             let resp = Self::checked(resp, "notifications").await?;
-            let body: Vec<GhNotification> = resp.json().await?;
-            if body.is_empty() {
+            let next = self.next_page(&resp)?;
+            out.items.extend(resp.json::<Vec<GhNotification>>().await?);
+            let Some(next) = next else { break };
+            if since.is_none() && page >= MAX_FIRST_SYNC_PAGES {
+                out.truncated = true;
                 break;
             }
-            let count = body.len();
-            out.items.extend(body);
-            if count < 100 {
-                break;
-            }
+            url = next;
             page += 1;
         }
 
         Ok(out)
     }
+
+    /// The `Link: rel="next"` address of a response. The token is sent with
+    /// the request, so another origin than the API's is an error.
+    fn next_page(&self, resp: &Response) -> anyhow::Result<Option<String>> {
+        let Some(next) = next_link(resp.headers()) else {
+            return Ok(None);
+        };
+        let next = resp.url().join(next)?;
+        if next.origin() != Url::parse(&self.base_url)?.origin() {
+            anyhow::bail!(
+                "GitHub notifications: refusing a next page on another host ({})",
+                next.host_str().unwrap_or("unknown")
+            );
+        }
+        Ok(Some(next.into()))
+    }
 }
+
+/// Pages of 50 notifications read by a first sync.
+pub(crate) const MAX_FIRST_SYNC_PAGES: u32 = 10;
 
 /// Pages of 100 the search API serves at most.
 const MAX_SEARCH_PAGES: u32 = 10;
@@ -258,6 +281,9 @@ pub struct NotificationsPage {
     pub items: Vec<GhNotification>,
     /// `true` on `304 Not Modified`: nothing changed since `If-Modified-Since`.
     pub not_modified: bool,
+    /// `true` when a first sync stopped at its page cap: the notifications
+    /// older than the last item were not read.
+    pub truncated: bool,
     /// `Last-Modified` of the first page, for the next conditional request.
     pub last_modified: Option<String>,
     /// `X-Poll-Interval`: the shortest poll interval GitHub asks for.
@@ -266,6 +292,22 @@ pub struct NotificationsPage {
 
 fn header_str<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
     resp.headers().get(name)?.to_str().ok()
+}
+
+/// The target of `rel="next"` in the `Link` headers.
+fn next_link(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split('<').skip(1))
+        .filter_map(|link| link.split_once('>'))
+        .find(|(_, params)| {
+            params
+                .split([';', ','])
+                .any(|param| param.trim() == "rel=\"next\"")
+        })
+        .map(|(target, _)| target)
 }
 
 /// GitHub also answers 403 to a rate-limited request.
@@ -463,6 +505,115 @@ mod tests {
         let prs = client.review_requested_prs().await.unwrap();
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 42);
+    }
+
+    fn notifications_json(ids: std::ops::Range<u32>) -> serde_json::Value {
+        ids.map(|id| {
+            serde_json::json!({
+                "id": id.to_string(), "reason": "mention",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "subject": {"title": "Bug", "type": "Issue", "url": null},
+                "repository": {"full_name": "o/r"}
+            })
+        })
+        .collect()
+    }
+
+    /// #172: GitHub serves 50 notifications per page; the next page is the
+    /// one the `Link` header names.
+    #[tokio::test]
+    async fn notifications_follow_the_next_link() {
+        let server = MockServer::start().await;
+        let next = format!(
+            "<{0}/notifications?cursor=a>; rel=\"next\", <{0}/notifications?cursor=z>; rel=\"last\"",
+            server.uri()
+        );
+        let prev = format!("<{}/notifications>; rel=\"prev\"", server.uri());
+        Mock::given(path("/notifications"))
+            .and(query_param("cursor", "a"))
+            .and(header("authorization", "Bearer t"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", prev)
+                    .set_body_json(notifications_json(50..53)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/notifications"))
+            .and(query_param("per_page", "50"))
+            .and(query_param("since", "2025-12-01T00:00:00Z"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", next)
+                    .set_body_json(notifications_json(0..50)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        let page = client
+            .notifications_since(Some("2025-12-01T00:00:00Z"), None)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 53);
+        assert!(!page.truncated);
+    }
+
+    /// The token goes with every request: it must not leave the API's origin.
+    #[tokio::test]
+    async fn a_next_link_to_another_origin_is_refused() {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(&other)
+            .await;
+        Mock::given(path("/notifications"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", format!("<{}/p2>; rel=\"next\"", other.uri()))
+                    .set_body_json(notifications_json(0..50)),
+            )
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        let err = client.notifications(None).await.unwrap_err();
+        assert!(err.to_string().contains("another host"), "{err:#}");
+    }
+
+    /// A first sync stops at the cap and says so; a catch-up reads every page.
+    #[tokio::test]
+    async fn only_the_first_sync_is_capped() {
+        let server = MockServer::start().await;
+        let total = MAX_FIRST_SYNC_PAGES + 2;
+        for n in 1..=total {
+            let mut answer = ResponseTemplate::new(200).set_body_json(notifications_json(n..n + 1));
+            if n < total {
+                let next = format!("<{}/notifications?p={}>; rel=\"next\"", server.uri(), n + 1);
+                answer = answer.insert_header("link", next);
+            }
+            let mock = Mock::given(path("/notifications"));
+            if n == 1 {
+                mock.and(query_param("per_page", "50"))
+            } else {
+                mock.and(query_param("p", n.to_string()))
+            }
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        }
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        let first = client.notifications_since(None, None).await.unwrap();
+        assert_eq!(first.items.len(), MAX_FIRST_SYNC_PAGES as usize);
+        assert!(first.truncated);
+        let catch_up = client
+            .notifications_since(Some("2025-12-01T00:00:00Z"), None)
+            .await
+            .unwrap();
+        assert_eq!(catch_up.items.len(), total as usize);
+        assert!(!catch_up.truncated);
     }
 
     #[tokio::test]

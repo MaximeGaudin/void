@@ -276,6 +276,8 @@ token = "ghp_..."
 username = "your-github-handle"
 ```
 
+The first sync reads the 500 most recent unread notifications; older ones are skipped, and the sync log says so. Later syncs read everything updated since the previous one.
+
 Each repository appears as its own conversation. Mute noisy repos with `void mute owner/repo` or add them to `ignore_conversations`:
 
 ```toml

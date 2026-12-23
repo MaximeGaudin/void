@@ -252,6 +252,14 @@ async fn sync_notifications(
         return Ok(page.poll_interval_secs);
     }
     let notifications = page.items;
+    if page.truncated {
+        warn!(
+            connection_id,
+            read = notifications.len(),
+            oldest = notifications.last().map(|n| n.updated_at.as_str()),
+            "first GitHub sync: too many unread notifications, the older ones are skipped"
+        );
+    }
     let mut latest_updated: Option<String> = since;
 
     for notification in notifications {
@@ -645,6 +653,56 @@ mod review_tests {
             .map(|m| m.external_id)
             .collect();
         assert_eq!(ids.len(), 2, "{ids:?}");
+    }
+
+    /// #172: when a later page fails, the cursor stays where it was, so the
+    /// next poll reads everything again.
+    #[tokio::test]
+    async fn a_failing_later_page_loses_nothing() {
+        let server = MockServer::start().await;
+        let notification = |id: &str, updated: &str| {
+            serde_json::json!([{
+                "id": id, "reason": "mention", "updated_at": updated,
+                "subject": {"title": "Bug", "type": "Issue", "url": null},
+                "repository": {"full_name": "o/r"}
+            }])
+        };
+        let next = format!("<{}/page2>; rel=\"next\"", server.uri());
+        Mock::given(path("/notifications"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", next)
+                    .insert_header("last-modified", "Fri, 02 Jan 2026 10:00:00 GMT")
+                    .set_body_json(notification("2", "2026-01-02T10:00:00Z")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/page2"))
+            .respond_with(ResponseTemplate::new(403))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/page2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(notification("1", "2026-01-01T10:00:00Z")),
+            )
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let state = |key| db.get_sync_state("gh", key).unwrap();
+
+        sync_notifications(&client, &db, "gh").await.unwrap_err();
+        assert_eq!(state(NOTIFICATIONS_CURSOR_KEY), None);
+        assert_eq!(state(NOTIFICATIONS_LAST_MODIFIED_KEY), None);
+
+        sync_notifications(&client, &db, "gh").await.unwrap();
+        let stored = db.list_messages("gh-o/r", 100, None, None).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(
+            state(NOTIFICATIONS_CURSOR_KEY).as_deref(),
+            Some("2026-01-02T10:00:00Z")
+        );
     }
 
     /// CORE-04: the first sync stores pending review requests without firing
