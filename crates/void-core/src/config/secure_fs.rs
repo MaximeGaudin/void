@@ -13,7 +13,8 @@ use std::path::Path;
 /// The bytes are written to a temporary sibling created with restricted
 /// permissions *before* any secret touches a visible path, then atomically
 /// renamed into place. The parent directory is created if needed and, on Unix,
-/// restricted to `0700` (best effort).
+/// restricted to `0700` (best effort). When `path` is a symbolic link, the file
+/// it points to is replaced and the link stays.
 pub fn write_secure(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -21,6 +22,14 @@ pub fn write_secure(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
             restrict_dir(parent);
         }
     }
+
+    // Renaming over a link would replace it: a config kept in a dotfiles
+    // repository would silently leave it.
+    let linked = std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_symlink())
+        .then(|| std::fs::canonicalize(path).ok())
+        .flatten();
+    let path = linked.as_deref().unwrap_or(path);
 
     let file_name = path
         .file_name()
@@ -100,6 +109,25 @@ mod tests {
         assert_eq!(dir_mode & 0o777, 0o700, "dir must be owner-only");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_secure_writes_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target_dir, config_dir) = (dir.path().join("dotfiles"), dir.path().join("config"));
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (target, link) = (target_dir.join("void.toml"), config_dir.join("config.toml"));
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink("../dotfiles/void.toml", &link).unwrap();
+
+        write_secure(&link, "new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let mode = |p| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&target), 0o600);
+        assert_eq!(mode(&target_dir), 0o755, "not void's directory");
     }
 
     #[test]

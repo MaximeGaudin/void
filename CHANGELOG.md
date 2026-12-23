@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sync** — `void sync clear --connector` also deletes the snoozes, and the sync position of a connection that has no message left: it did not read its history again.
 - **WhatsApp** — a muted conversation stays muted when void merges it with the other one of the same contact.
 - **Snooze** — `void snooze` interrupted while it updates the service no longer leaves the message archived without a wake-up.
+- **Configuration** — a `config.toml` that is a symbolic link (dotfiles repository) stays one when void changes it; the file it points to is written.
 
 ## [1.6.0] - 2026-12-23
 
