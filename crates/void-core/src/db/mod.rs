@@ -37,7 +37,7 @@ pub use delivery::ReceiptTarget;
 pub use identity::{ConnectionIdentity, Unattributed, IDENTITY_KEY};
 pub use message_changes::{ChangeAuthor, ChangeOutcome, ChangeTarget, MessageChange};
 pub use messages::{MessagePage, PageAt, PruneResult, StoredReplies};
-pub use remote_changes::{ChangeKind, NewChange, RemoteChange, Requested};
+pub use remote_changes::{ChangeKind, NewChange, OwnReaction, RemoteChange, Requested};
 pub use schema::SCHEMA_VERSION;
 pub use search::{Attached, Matched, SearchFilter, SearchHit, SearchSort};
 pub use search_text::{Snippet, Span};

@@ -45,7 +45,7 @@ async fn a_failed_send_is_not_retried_and_its_body_is_truncated() {
         .await;
 
     let err = test_client(&server)
-        .send_message_in_chat("c1", "hi", None)
+        .send_message_in_chat("c1", "hi", None, None)
         .await
         .unwrap_err()
         .to_string();
@@ -99,7 +99,7 @@ async fn send_message_in_chat_posts_multipart() {
 
     let client = test_client(&server);
     let id = client
-        .send_message_in_chat("chat-42", "Hello from void", None)
+        .send_message_in_chat("chat-42", "Hello from void", None, None)
         .await
         .unwrap();
     assert_eq!(id, "sent-msg-99");

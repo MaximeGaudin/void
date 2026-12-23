@@ -58,7 +58,7 @@ Calendar, LinkedIn, GitHub, HN, Google News, Reddit, …) into one local inbox.
 2. **Understand** — call `messages` with the conversation id when you need
    thread context; use `conversations` / `contacts` / `channels` to orient.
 3. **Act** — `reply`, `send`, `edit`, or `forward` when a response is needed,
-   `react` when an emoji is enough (Slack, WhatsApp, Telegram). Draft email via
+   `react` when an emoji is enough (Slack, WhatsApp, Telegram, LinkedIn). Draft email via
    `run` (e.g. `["gmail","draft","create",...]`), and once the user approves it,
    send it with `["gmail","draft","send",<id>,"--if-unchanged",<messageId>]`. Use named `edit` to revise a
    Slack message you already sent (void ID or Slack permalink).
@@ -136,7 +136,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 |------|----------------|-------------|
 | `send` | `void send` | Send a message. Optional Gmail-only `cc` / `bcc` (comma-separated) and `signature` / `signature_from` (append the account HTML send-as signature). With `via: "ntfy"`, `to` is optional and `priority`, `click` and `tags` are available |
 | `reply` | `void reply` | Reply to a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` |
-| `react` | `void react` | Add an emoji reaction (`emoji`), or remove yours (`remove: true`, with `emoji` on Slack). Slack, WhatsApp and Telegram; an error on other services |
+| `react` | `void react` | Add an emoji reaction (`emoji`), or remove yours (`remove: true`, with `emoji` on Slack and LinkedIn). Slack, WhatsApp, Telegram and LinkedIn; an error on other services. On LinkedIn, `remote_pending: true` means that `void sync` makes it later |
 | `edit` | `void slack edit` | Edit a Slack message you sent (`chat.update`). Accepts void message IDs (`{connection}-{channel}-{ts}`) or Slack permalinks. Slack-only. |
 | `forward` | `void forward` | Forward a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` (signature sits between comment and quote) |
 | `archive` | `void archive` | Archive by IDs or bulk `--before` |

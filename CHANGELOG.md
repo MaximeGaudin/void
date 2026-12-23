@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **LinkedIn** — `void react <id> --emoji 👍` reacts to a message, and `--remove --emoji 👍` takes the reaction back (#239). It counts in the limits of archives. When LinkedIn cannot take it now, it shows in void at once and `void sync` makes it later, with `remote_pending` and `remote_retry_at` in the result. A reaction taken back before it was sent makes no request. With and without Unipile. Not tried on a real account yet. See docs/connectors.md.
+- **LinkedIn** — received reactions are in `metadata.reactions`, with `is_from_me`, and `reply_to_id` names the message that a reply quotes (#239). They come with what void already reads: no more requests.
+- **LinkedIn** — `void reply <id> --in-thread` quotes the message (#239).
 - **Gmail** — `void gmail unsubscribe <id>` leaves the mailing list that sent a message, with its `List-Unsubscribe` header: a one-click web request (RFC 8058), else an email, else the link to open yourself (#238). It acts only when Gmail verified a signature that covers the header, and only on a public HTTPS server. `--archive-all` archives the list's messages in the inbox, `--dry-run` shows the method. No new login is needed. A hook must list `gmail unsubscribe` in `commands` to use it, even if it has no `commands` today. See docs/commands.md.
 - **Gmail** — messages of a mailing list have `metadata.unsubscribe` (`{one_click, url, mailto}`) and `metadata.list_id`, for messages synced from now on (#238).
 - **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages of the connectors that mark yours. See docs/commands.md.

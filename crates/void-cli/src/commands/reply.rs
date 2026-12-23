@@ -21,7 +21,7 @@ pub struct ReplyArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub files: FileArgs,
-    /// Reply in thread (Slack) or as quote (WhatsApp)
+    /// Reply in thread (Slack) or as a quote (WhatsApp, LinkedIn)
     #[arg(long)]
     #[serde(default)]
     pub in_thread: bool,

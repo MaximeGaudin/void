@@ -63,7 +63,7 @@ pub(crate) enum Command {
     Send(commands::send::SendArgs),
     /// Reply to a message
     Reply(commands::reply::ReplyArgs),
-    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram)
+    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram, LinkedIn)
     React(commands::react::ReactArgs),
     /// Forward a message to another recipient
     Forward(commands::forward::ForwardArgs),

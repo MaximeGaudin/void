@@ -107,6 +107,11 @@ pub struct UnipileMessage {
     pub event_type: Option<i32>,
     #[serde(default)]
     pub message_type: Option<String>,
+    /// As they come, like `quoted`: another shape must not lose the message.
+    #[serde(default)]
+    pub reactions: serde_json::Value,
+    #[serde(default)]
+    pub quoted: serde_json::Value,
 }
 
 impl UnipileMessage {

@@ -518,7 +518,7 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Add an emoji reaction to a message, or remove yours with remove=true. Slack, WhatsApp and Telegram.",
+        description = "Add an emoji reaction to a message, or remove yours with remove=true. Slack, WhatsApp, Telegram and LinkedIn. On LinkedIn, remote_pending means that void sync makes it later: do not call again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

@@ -22,6 +22,8 @@ pub const BASE_URL: &str = "https://www.linkedin.com";
 
 const SEND_MESSAGE: &str =
     "/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage";
+/// With an action per direction: `doReactAction` of `linkedingo/reactions.go`.
+const REACT: &str = "/voyager/api/voyagerMessagingDashMessengerMessages?action=";
 const CONVERSATIONS: &str = "/voyager/api/voyagerMessagingDashMessengerConversations";
 const MESSAGING_GRAPHQL: &str = "/voyager/api/voyagerMessagingGraphQL/graphql";
 
@@ -67,6 +69,18 @@ pub enum Recipient<'a> {
     Conversation(&'a str),
     /// A member, by [`super::Participant::id`].
     Member(&'a str),
+}
+
+/// A message quoted by the one being sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quote {
+    /// By [`Message::id`].
+    pub message_id: String,
+    /// The member who wrote it, by [`super::Participant::id`].
+    pub sender_id: String,
+    /// Epoch milliseconds.
+    pub sent_at: i64,
+    pub text: String,
 }
 
 /// Client for LinkedIn messaging.
@@ -222,6 +236,17 @@ impl VoyagerClient {
         text: &str,
         file: Option<OutgoingFile>,
     ) -> Result<String, LinkedInError> {
+        self.send_quoting(recipient, text, file, None).await
+    }
+
+    /// [`VoyagerClient::send`], with the message it answers shown above it.
+    pub async fn send_quoting(
+        &self,
+        recipient: Recipient<'_>,
+        text: &str,
+        file: Option<OutgoingFile>,
+        quote: Option<Quote>,
+    ) -> Result<String, LinkedInError> {
         let mut state = self.state.lock().await;
         let own_id = match state.session.member_id.clone() {
             Some(id) => id,
@@ -240,8 +265,24 @@ impl VoyagerClient {
             "trackingId": uuid::Uuid::new_v4().simple().to_string()[..16],
             "dedupeByClientGeneratedToken": false,
         });
+        let mut content = Vec::new();
         if let Some(attachment) = attachment {
-            payload["message"]["renderContentUnions"] = serde_json::json!([{"file": attachment}]);
+            content.push(serde_json::json!({"file": attachment}));
+        }
+        if let Some(quote) = quote {
+            // `SendRepliedMessage` of `linkedingo/messages.go`, filled as in
+            // `connector/handlematrix.go`.
+            content.push(serde_json::json!({"repliedMessageContent": {
+                "originalSenderUrn": format!(
+                    "urn:li:msg_messagingParticipant:urn:li:fsd_profile:{}", quote.sender_id
+                ),
+                "originalSendAt": quote.sent_at,
+                "originalMessageUrn": message_urn(&own_id, &quote.message_id),
+                "messageBody": {"text": quote.text},
+            }}));
+        }
+        if !content.is_empty() {
+            payload["message"]["renderContentUnions"] = content.into();
         }
         match recipient {
             Recipient::Conversation(id) => {
@@ -277,6 +318,48 @@ impl VoyagerClient {
     /// Doing it twice changes nothing: unlike a message, one that is
     /// [`LinkedInError::Unconfirmed`] can be asked for again.
     pub async fn set_archived(&self, id: &str, archived: bool) -> Result<(), LinkedInError> {
+        let action = if archived {
+            "addCategory"
+        } else {
+            "removeCategory"
+        };
+        let path = format!("{CONVERSATIONS}?action={action}");
+        self.change(&path, |own_id| {
+            serde_json::json!({
+                "conversationUrns":
+                    [format!("urn:li:msg_conversation:(urn:li:fsd_profile:{own_id},{id})")],
+                "category": "ARCHIVE",
+            })
+        })
+        .await
+    }
+
+    /// Add the user's reaction to a message, or take it back. `id` is
+    /// [`Message::id`]. A person can have several, one per emoji.
+    pub async fn set_reaction(
+        &self,
+        id: &str,
+        emoji: &str,
+        added: bool,
+    ) -> Result<(), LinkedInError> {
+        let action = if added {
+            "reactWithEmoji"
+        } else {
+            "unreactWithEmoji"
+        };
+        self.change(
+            &format!("{REACT}{action}"),
+            |own_id| serde_json::json!({"messageUrn": message_urn(own_id, id), "emoji": emoji}),
+        )
+        .await
+    }
+
+    /// Make a change that can wait. `payload` gets the user's member id.
+    async fn change(
+        &self,
+        path: &str,
+        payload: impl FnOnce(&str) -> Value,
+    ) -> Result<(), LinkedInError> {
         let mut state = self.state.lock().await;
         // Before the request for `me`, which has its own limits.
         let now = chrono::Utc::now().timestamp_millis();
@@ -285,21 +368,11 @@ impl VoyagerClient {
             Some(id) => id,
             None => self.me_locked(&mut state).await?.id().to_string(),
         };
-        let action = if archived {
-            "addCategory"
-        } else {
-            "removeCategory"
-        };
-        let payload = serde_json::json!({
-            "conversationUrns":
-                [format!("urn:li:msg_conversation:(urn:li:fsd_profile:{own_id},{id})")],
-            "category": "ARCHIVE",
-        });
         let request = self
             .http
-            .post(format!("{}{CONVERSATIONS}?action={action}", self.base_url))
+            .post(format!("{}{path}", self.base_url))
             .header("content-type", "text/plain;charset=UTF-8")
-            .body(payload.to_string());
+            .body(payload(&own_id).to_string());
         self.deliver(&mut state, Use::Change, request).await?;
         Ok(())
     }
@@ -857,6 +930,11 @@ impl State {
     }
 }
 
+/// A message, as the user's mailbox names it.
+fn message_urn(own_id: &str, id: &str) -> String {
+    format!("urn:li:msg_message:(urn:li:fsd_profile:{own_id},{id})")
+}
+
 fn encode(value: &str) -> String {
     urlencoding::encode(value).into_owned()
 }
@@ -1147,6 +1225,38 @@ mod tests {
         assert_ne!(
             sent[0]["message"]["originToken"],
             sent[1]["message"]["originToken"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_shows_what_it_answers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(accepted())
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let quote = Quote {
+            message_id: "2-m==".into(),
+            sender_id: "ACoBOB".into(),
+            sent_at: 1_750_000_000_123,
+            text: "Lunch?".into(),
+        };
+        sender(&server, &dir)
+            .send_quoting(Recipient::Conversation("2-c"), "yes", None, Some(quote))
+            .await
+            .unwrap();
+        let sent = sent_payloads(&server).await;
+        assert_eq!(sent[0]["message"]["body"]["text"], "yes");
+        assert_eq!(
+            sent[0]["message"]["renderContentUnions"],
+            serde_json::json!([{"repliedMessageContent": {
+                "originalSenderUrn":
+                    "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ACoBOB",
+                "originalSendAt": 1_750_000_000_123_i64,
+                "originalMessageUrn": "urn:li:msg_message:(urn:li:fsd_profile:ME,2-m==)",
+                "messageBody": {"text": "Lunch?"},
+            }}])
         );
     }
 
