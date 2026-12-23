@@ -71,6 +71,14 @@ impl Database {
         Ok(rows)
     }
 
+    /// Move the executions logged for the hook `from` to the name `to`.
+    pub fn rename_hook_logs(&self, from: &str, to: &str) -> Result<usize, DbError> {
+        Ok(self.conn()?.execute(
+            "UPDATE hook_logs SET hook_name = ?2 WHERE hook_name = ?1",
+            [from, to],
+        )?)
+    }
+
     /// One execution by id, whatever its age.
     pub fn get_hook_log(&self, id: i64) -> Result<Option<HookLog>, DbError> {
         let conn = self.conn()?;

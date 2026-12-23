@@ -1,6 +1,10 @@
 use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::models::{Conversation, Message};
+
+use super::filter::{MessageFilter, Rejection};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookLog {
     pub id: i64,
@@ -258,10 +262,52 @@ pub enum Trigger {
     NewMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connector: Option<String>,
+        #[serde(flatten)]
+        filter: MessageFilter,
     },
     Schedule {
         cron: String,
     },
+}
+
+impl Trigger {
+    /// A `new_message` trigger without filters, for one connector or all.
+    pub fn new_message(connector: Option<&str>) -> Self {
+        Self::NewMessage {
+            connector: connector.map(str::to_string),
+            filter: MessageFilter::default(),
+        }
+    }
+
+    /// Why a `new_message` trigger does not accept `msg` (`None` when it
+    /// does): its connector, then its filters. An invalid filter accepts
+    /// nothing. `Err` for a trigger that messages do not fire.
+    pub fn message_rejection(
+        &self,
+        msg: &Message,
+        conversation: Option<&Conversation>,
+    ) -> Result<Option<Rejection>, String> {
+        let Self::NewMessage { connector, filter } = self else {
+            return Err("this hook is not triggered by messages".into());
+        };
+        if let Some(wanted) = connector.as_deref().filter(|c| *c != msg.connector) {
+            return Ok(Some(Rejection {
+                filter: "connector",
+                reason: format!("the message comes from '{}', not '{wanted}'", msg.connector),
+            }));
+        }
+        Ok(filter.compile()?.rejection(msg, conversation))
+    }
+
+    /// Check the trigger's filters or its cron expression.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::NewMessage { filter, .. } => filter.validate(),
+            Self::Schedule { cron } => <croner::Cron as std::str::FromStr>::from_str(cron)
+                .map(|_| ())
+                .map_err(|e| format!("Invalid cron expression '{cron}': {e}")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,20 +356,55 @@ impl Hook {
         }
     }
 
-    /// The run time limit, `None` when disabled (`timeout_secs = 0`).
     /// Problems that stop this hook from running as written: an agent that
-    /// cannot be spawned, or an invalid active window.
+    /// cannot be spawned, an invalid active window, filter or cron expression.
     pub fn validate(&self) -> Result<(), String> {
         validate_agent(&self.agent)?;
         if let Some(window) = &self.active_window {
             window.validate()?;
         }
-        Ok(())
+        self.trigger.validate()
     }
 
+    /// Whether `msg`, already in the store, was an event for this hook when
+    /// it was stored (its active window and `enabled` left aside).
+    pub(crate) fn accepts_stored(
+        &self,
+        msg: &Message,
+        conversation: Option<&Conversation>,
+    ) -> bool {
+        !is_own_message(msg)
+            && !conversation.is_some_and(|c| c.is_muted)
+            && !self.too_old(msg, msg.synced_at.unwrap_or(msg.timestamp))
+            && matches!(self.trigger.message_rejection(msg, conversation), Ok(None))
+    }
+
+    /// Whether `msg` is older at `now` than `max_message_age_secs` allows.
+    pub(crate) fn too_old(&self, msg: &Message, now: i64) -> bool {
+        self.max_message_age_secs > 0
+            && now.saturating_sub(msg.timestamp) > self.max_message_age_secs as i64
+    }
+
+    /// The run time limit, `None` when disabled (`timeout_secs = 0`).
     pub fn timeout(&self) -> Option<std::time::Duration> {
         (self.timeout_secs > 0).then(|| std::time::Duration::from_secs(self.timeout_secs))
     }
+}
+
+/// Whether `msg` was written by the account owner. Connectors mark their own
+/// messages with `sender = "me"` or an `is_from_me` / `from_me` metadata flag.
+pub(crate) fn is_own_message(msg: &Message) -> bool {
+    if msg.sender == "me" {
+        return true;
+    }
+    let flag = |key: &str| {
+        msg.metadata
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+    flag("is_from_me") || flag("from_me")
 }
 
 pub(crate) fn default_agent() -> String {

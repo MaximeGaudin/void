@@ -125,7 +125,7 @@ mod tests {
             agent: agent.into(),
             extra_args: Vec::new(),
             active_window: None,
-            trigger: Trigger::NewMessage { connector: None },
+            trigger: Trigger::new_message(None),
             prompt: PromptConfig { text: "p".into() },
         }
     }

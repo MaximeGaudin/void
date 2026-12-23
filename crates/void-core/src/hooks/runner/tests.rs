@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 use super::{Clock, HookExecutor, HookRunner};
 use crate::hooks::execute::HookExecResult;
 use crate::hooks::model::{ActiveWindow, Hook, Trigger, Weekday};
-use crate::models::Message;
+use crate::hooks::MessageFilter;
+use crate::models::{ConversationKind, Message};
 
 /// Records every execution; each one lasts `delay` (tokio time).
 #[derive(Default)]
@@ -110,13 +111,7 @@ pub(super) fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<
 }
 
 pub(super) fn message_hook(name: &str, connector: Option<&str>) -> Hook {
-    Hook::new(
-        name,
-        Trigger::NewMessage {
-            connector: connector.map(str::to_string),
-        },
-        "msg {message_id}",
-    )
+    Hook::new(name, Trigger::new_message(connector), "msg {message_id}")
 }
 
 pub(super) fn schedule_hook(name: &str, cron: &str) -> Hook {
@@ -305,6 +300,58 @@ async fn muted_conversations_do_not_fire() {
     r.on_new_message(&message("m1", "gmail", NOW));
     settle(&r).await;
     assert!(exec.names().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn filtered_out_messages_start_nothing_and_log_nothing() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+    let mut conv = crate::test_fixtures::make_conversation("c1", "gmail-1", "C1");
+    conv.kind = ConversationKind::Thread;
+    db.upsert_conversation(&conv).unwrap();
+    let filtered = |name: &str, filter: MessageFilter| {
+        let mut hook = message_hook(name, None);
+        hook.trigger = Trigger::NewMessage {
+            connector: Some("gmail".into()),
+            filter,
+        };
+        hook
+    };
+    let from = |senders: &[&str]| MessageFilter {
+        from: Some(senders.iter().map(|s| s.to_string()).collect()),
+        ..Default::default()
+    };
+    let kind = |kind| MessageFilter {
+        kind: Some(vec![kind]),
+        ..Default::default()
+    };
+    let r = Arc::new(
+        HookRunner::new(vec![
+            filtered("alice", from(&["ALICE@example.com"])),
+            filtered("carol", from(&["carol@example.com"])),
+            filtered("nobody", from(&[])),
+            filtered("threads", kind(ConversationKind::Thread)),
+            filtered("dms", kind(ConversationKind::Dm)),
+            filtered(
+                "bad-regex",
+                MessageFilter {
+                    pattern: Some("(".into()),
+                    ..Default::default()
+                },
+            ),
+        ])
+        .with_db(Arc::clone(&db))
+        .with_executor(Arc::clone(&exec) as Arc<dyn HookExecutor>)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+
+    r.on_new_message(&message("m1", "gmail", NOW));
+    settle(&r).await;
+    let mut names = exec.names();
+    names.sort();
+    assert_eq!(names, ["alice", "threads"]);
+    assert_eq!(db.list_hook_logs(100).unwrap().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

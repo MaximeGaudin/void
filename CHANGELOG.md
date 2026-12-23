@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **ntfy** — new send-only connector for push notifications to your phone, on ntfy.sh or your own server: `void send --via ntfy --message "..."` (#182). `--to` is optional and defaults to the connection's topic, `--subject` is the title, `--at` delays the delivery, and the new `--priority`, `--click` and `--tags` options set the ntfy fields. Hook agents can be allowed to notify you and nobody else. See docs/connectors.md.
+- **Hooks** — `new_message` triggers can be filtered by account, sender, conversation, kind of conversation and text (`--connection`, `--from`, `--conversation`, `--kind`, `--match`, or the same keys in `[trigger]`). A message that does not match starts no agent, and `void hook test` says which filter rejected it (#180). See docs/hooks.md.
+- **Hooks** — `void hook edit <name>` changes the given fields of a hook and keeps the others (enabled state, extra arguments, age limit…), and can rename it without losing its execution log. `void hook create` accepts `--extra-arg` and `--max-message-age-secs` (#181).
+
+### Changed
+
+- **Doctor** — the "has not run while new messages kept arriving" check only counts messages the hook should have run for: not your own, nor those of muted conversations, nor old messages of a history import.
+
+### Fixed
+
+- **Hooks** — `--active-utc-offset` accepts negative values (`-5`).
+- **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
 
 ### Fixed
 

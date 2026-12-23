@@ -5296,6 +5296,7 @@ dependencies = [
  "dirs",
  "libc",
  "proptest",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

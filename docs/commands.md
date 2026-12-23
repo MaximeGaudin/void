@@ -31,7 +31,7 @@ void config get|set|add|remove|clear <connection> <key> [values…]
 void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
 void slack react|edit|schedule|open|saved
 void calendar list|create|update|respond|delete|search|availability|calendars
-void hook list|show|create|delete|enable|disable|test|push|log
+void hook list|show|create|edit|delete|enable|disable|test|push|log
 void remote status|refresh|update
 ```
 
@@ -235,11 +235,12 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | Command | Description |
 |---------|-------------|
 | `void hook list` | List all hooks |
-| `void hook create --name <n> --trigger <new_message\|schedule> --prompt <text>` | Create a hook. `--prompt-file <path>` instead of inline text, `--connector` to filter trigger, `--cron <expr>` for schedules, `--agent <cli>` (default: `claude`; a supported agent name or an absolute path, see [Choosing the agent](hooks.md#choosing-the-agent)), `--max-turns <N>`, `--active-days`/`--active-start`/`--active-end`/`--active-utc-offset` to restrict when it fires |
+| `void hook create --name <n> --trigger <new_message\|schedule> --prompt <text>` | Create a hook. `--prompt-file <path>` instead of inline text, `--connector`, `--connection`, `--from`, `--conversation`, `--kind` and `--match` to [filter messages](hooks.md#filtering-messages), `--cron <expr>` for schedules, `--agent <cli>` (default: `claude`; a supported agent name or an absolute path, see [Choosing the agent](hooks.md#choosing-the-agent)), `--max-turns <N>`, `--max-message-age-secs <N>`, `--extra-arg <arg>` (repeatable) passed to the agent, `--active-days`/`--active-start`/`--active-end`/`--active-utc-offset` to restrict when it fires |
+| `void hook edit <name>` | Change the given fields and keep the others: `--name`, the flags of `create`, `--clear-connector`, `--clear-filters`, `--clear-extra-args`, `--clear-active-window`. See [Editing a hook](hooks.md#editing-a-hook) |
 | `void hook show <name>` | Show a hook's full configuration |
 | `void hook enable <name>` / `void hook disable <name>` | Toggle a hook |
 | `void hook delete <name>` | Delete a hook |
-| `void hook test <name>` | Dry-run a hook. `--message-id <id>` to test `new_message` hooks against a real message |
+| `void hook test <name>` | Dry-run a hook. `--message-id <id>` to test `new_message` hooks against a real message: says whether it matches and which filter rejected it |
 | `void hook log` | Execution logs. `-n/--limit`, `--hook <name>`, `--id <log-id>` |
 | `void hook push [<name>...]` | Remote store mode only: copy local hook files to the remote host (all when no name is given). Restart the remote daemon afterwards |
 

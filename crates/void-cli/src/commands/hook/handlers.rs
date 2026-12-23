@@ -1,5 +1,5 @@
 use crate::output::resolve_connector_filter;
-use void_core::hooks::{self, ActiveWindow, Hook, PromptConfig, Trigger, Weekday};
+use void_core::hooks::{self, ActiveWindow, Hook, MessageFilter, PromptConfig, Trigger, Weekday};
 
 /// Remote mode: the daemon on the remote host never reads this machine's
 /// hooks. Say so on stderr, since `hook list` shows the remote set.
@@ -83,45 +83,89 @@ pub(crate) fn cmd_list(dir: &std::path::Path) -> anyhow::Result<()> {
     crate::output::emit(hooks::load_hooks(dir))
 }
 
+/// The filters given on the command line, checked.
+pub(super) fn message_filter(args: &super::FilterArgs) -> anyhow::Result<MessageFilter> {
+    fn list<T: Clone>(values: &[T]) -> Option<Vec<T>> {
+        (!values.is_empty()).then(|| values.to_vec())
+    }
+    let filter = MessageFilter {
+        connection: args.connection.clone(),
+        from: list(&args.from),
+        conversation: list(&args.conversation),
+        kind: list(&args.kind),
+        pattern: args.pattern.clone(),
+    };
+    filter.validate().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(filter)
+}
+
+/// The prompt given inline or in a file, if any.
+pub(super) fn read_prompt(
+    prompt: Option<&str>,
+    prompt_file: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    match (prompt, prompt_file) {
+        (Some(text), _) => Ok(Some(text.to_string())),
+        (_, Some(path)) => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("Cannot read prompt file '{path}': {e}")),
+        _ => Ok(None),
+    }
+}
+
+/// `--active-days` as weekdays.
+pub(super) fn parse_days(days: &str) -> anyhow::Result<Vec<Weekday>> {
+    days.split(',')
+        .map(|s| {
+            Weekday::parse(s.trim()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid day '{}'. Use: mon,tue,wed,thu,fri,sat,sun",
+                    s.trim()
+                )
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_create(
     dir: &std::path::Path,
     name: &str,
     trigger: super::TriggerKind,
     connector: Option<&str>,
+    filter: &super::FilterArgs,
     cron: Option<&str>,
     prompt: Option<&str>,
     prompt_file: Option<&str>,
     max_turns: usize,
     timeout_secs: u64,
+    max_message_age_secs: u64,
     agent: &str,
+    extra_args: &[String],
     active_days: Option<&str>,
     active_start: Option<&str>,
     active_end: Option<&str>,
     active_utc_offset: Option<i32>,
     force: bool,
 ) -> anyhow::Result<()> {
-    hooks::validate_agent(agent).map_err(|e| anyhow::anyhow!(e))?;
-
-    let prompt_text = match (prompt, prompt_file) {
-        (Some(text), _) => text.to_string(),
-        (_, Some(path)) => std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("Cannot read prompt file '{}': {}", path, e))?,
-        _ => anyhow::bail!("Provide --prompt or --prompt-file"),
-    };
+    let prompt_text = read_prompt(prompt, prompt_file)?
+        .ok_or_else(|| anyhow::anyhow!("Provide --prompt or --prompt-file"))?;
 
     let resolved_connector = resolve_connector_filter(connector)?;
+
+    let filter = message_filter(filter)?;
 
     let trigger = match trigger {
         super::TriggerKind::NewMessage => Trigger::NewMessage {
             connector: resolved_connector,
+            filter,
         },
+        super::TriggerKind::Schedule if !filter.is_empty() => anyhow::bail!(
+            "--connection, --from, --conversation, --kind and --match only apply to new_message triggers"
+        ),
         super::TriggerKind::Schedule => {
             let cron_expr =
                 cron.ok_or_else(|| anyhow::anyhow!("--cron is required for schedule triggers"))?;
-            std::str::FromStr::from_str(cron_expr)
-                .map(|_: croner::Cron| ())
-                .map_err(|e| anyhow::anyhow!("Invalid cron expression '{}': {}", cron_expr, e))?;
             Trigger::Schedule {
                 cron: cron_expr.to_string(),
             }
@@ -129,30 +173,12 @@ pub(crate) fn cmd_create(
     };
 
     let active_window = if let Some(days_str) = active_days {
-        let days: Vec<Weekday> = days_str
-            .split(',')
-            .map(|s| {
-                Weekday::parse(s.trim()).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Invalid day '{}'. Use: mon,tue,wed,thu,fri,sat,sun",
-                        s.trim()
-                    )
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        if days.is_empty() {
-            anyhow::bail!("--active-days must contain at least one day");
-        }
-
-        let window = ActiveWindow {
-            days,
+        Some(ActiveWindow {
+            days: parse_days(days_str)?,
             start: active_start.unwrap_or("00:00").to_string(),
             end: active_end.unwrap_or("24:00").to_string(),
             utc_offset_hours: active_utc_offset,
-        };
-        window.validate().map_err(|e| anyhow::anyhow!(e))?;
-        Some(window)
+        })
     } else {
         None
     };
@@ -162,16 +188,24 @@ pub(crate) fn cmd_create(
         enabled: true,
         max_turns,
         timeout_secs,
-        max_message_age_secs: hooks::DEFAULT_MAX_MESSAGE_AGE_SECS,
+        max_message_age_secs,
         agent: agent.to_string(),
-        extra_args: Vec::new(),
+        extra_args: extra_args.to_vec(),
         active_window,
         trigger,
         prompt: PromptConfig { text: prompt_text },
     };
 
+    hook.validate().map_err(|e| anyhow::anyhow!(e))?;
+
     let path = hooks::create_hook(dir, &hook, force)?;
     eprintln!("Hook '{}' created: {}", name, path.display());
+    print_next_run(&hook);
+    Ok(())
+}
+
+/// Tell when a schedule hook runs next.
+pub(super) fn print_next_run(hook: &Hook) {
     if let Trigger::Schedule { cron } = &hook.trigger {
         if let Some(next) = std::str::FromStr::from_str(cron)
             .ok()
@@ -184,7 +218,6 @@ pub(crate) fn cmd_create(
             );
         }
     }
-    Ok(())
 }
 
 pub(crate) fn cmd_show(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
@@ -221,6 +254,22 @@ pub(crate) fn cmd_test(
         (Trigger::NewMessage { .. }, Some(mid)) => {
             let db = crate::context::open_db()?;
             let msg = super::super::resolve::resolve_message(&db, mid)?;
+            let conversation = db.get_conversation(&msg.conversation_id)?;
+            match hook
+                .trigger
+                .message_rejection(&msg, conversation.as_ref())
+                .map_err(|e| anyhow::anyhow!("Hook '{}' never runs: {e}", hook.name))?
+            {
+                Some(rejection) => {
+                    eprintln!(
+                        "Message {} does not match hook '{}': rejected by {rejection}.\n\
+                         The agent was not started.",
+                        msg.id, hook.name
+                    );
+                    return Ok(());
+                }
+                None => eprintln!("Message {} matches hook '{}'.", msg.id, hook.name),
+            }
             Some(msg)
         }
         (Trigger::NewMessage { .. }, None) => {
@@ -294,7 +343,7 @@ mod tests {
     fn select_hook_files_all_or_by_name() {
         let dir = temp_hooks_dir();
         let write = |file: &str, name: &str| {
-            let hook = Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+            let hook = Hook::new(name, Trigger::new_message(None), "p");
             std::fs::write(dir.join(file), toml::to_string(&hook).unwrap()).unwrap();
         };
         write("slack-triage.toml", "slack-triage");

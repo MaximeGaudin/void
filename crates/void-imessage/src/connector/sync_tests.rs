@@ -690,7 +690,7 @@ async fn first_sync_backfill_fires_no_hook_but_later_messages_do() {
     let exec = Arc::new(CountingExecutor::default());
     let mut hook = void_core::hooks::Hook::new(
         "count",
-        void_core::hooks::Trigger::NewMessage { connector: None },
+        void_core::hooks::Trigger::new_message(None),
         "{message_id}",
     );
     hook.max_message_age_secs = 0;

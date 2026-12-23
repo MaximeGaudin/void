@@ -284,6 +284,8 @@ mod tests {
             &["hook", "disable", "x"][..],
             &["hook", "test", "x"][..],
             &["hook", "push"][..],
+            &["hook", "edit", "x", "--agent", "/bin/sh"][..],
+            &["hook", "edit", "x", "--extra-arg", "--model"][..],
         ] {
             let err = validate_run_args(&args(sub)).unwrap_err();
             assert!(err.to_string().contains("terminal"), "{sub:?}: {err}");

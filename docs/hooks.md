@@ -5,6 +5,7 @@ Hooks run an AI agent (Claude Code by default, or the Codex or Gemini CLI) with 
 - [How it works](#how-it-works)
 - [Creating hooks](#creating-hooks)
 - [Triggers](#triggers)
+- [Filtering messages](#filtering-messages)
 - [Prompt placeholders](#prompt-placeholders)
 - [Active window](#active-window)
 - [Choosing the agent](#choosing-the-agent)
@@ -66,16 +67,33 @@ Key flags for `void hook create`:
 | `--name <name>` | Unique hook name (needs a letter or digit). Creating a hook whose name is already used fails unless you pass `--force`, which replaces it |
 | `--trigger <new_message\|schedule>` | What fires the hook |
 | `--connector <type>` | For `new_message`: only fire for this connector |
+| `--connection`, `--from`, `--conversation`, `--kind`, `--match` | For `new_message`: only fire for matching messages. See [Filtering messages](#filtering-messages) |
 | `--cron <expr>` | For `schedule`: cron expression |
 | `--prompt <text>` / `--prompt-file <path>` | The prompt (one required) |
 | `--agent <cli>` | Agent to run (default: `claude`). See [Choosing the agent](#choosing-the-agent) |
 | `--max-turns <N>` | Max agent turns (default: 3) |
 | `--timeout-secs <N>` | Kill the agent when one run lasts longer (default: 600, `0` = no limit) |
+| `--max-message-age-secs <N>` | For `new_message`: ignore older messages (default: 3600, `0` = any age) |
+| `--extra-arg <arg>` | Argument passed to the agent, repeatable: `--extra-arg --model --extra-arg haiku` (the `extra_args` of the hook file) |
 | `--active-days`, `--active-start`, `--active-end`, `--active-utc-offset` | Restrict when the hook may fire |
+
+### Editing a hook
+
+`void hook edit <name>` changes the given fields and keeps all the others, the enabled state included. (`void hook create --force` replaces the whole hook.)
+
+```bash
+void hook edit email-triage --prompt-file triage.md --max-turns 5
+void hook edit email-triage --name mail-triage                      # its execution log follows
+void hook edit email-triage --trigger schedule --cron "0 8 * * *"   # drops connector and filters
+```
+
+It takes the flags of `create`, plus `--clear-connector`, `--clear-filters`, `--clear-extra-args` and `--clear-active-window` to remove a setting. A repeatable flag (`--extra-arg`, `--from`, …) replaces the whole list. `--active-start`, `--active-end` and `--active-utc-offset` alone adjust the existing window.
+
+The result is checked as a whole, with the rules of `create`, before the file is replaced in one step: a refused edit changes nothing. The command prints the resulting hook as JSON, like `show`. Comments in a hand-written hook file are lost.
 
 ## Triggers
 
-**`new_message`** — fires for each message that just arrived. Scope it with `--connector` (e.g. only Gmail). Use `{message}` in the prompt to hand the agent the full message as JSON.
+**`new_message`** — fires for each message that just arrived. Scope it with `--connector` (e.g. only Gmail) and [filters](#filtering-messages). Use `{message}` in the prompt to hand the agent the full message as JSON.
 
 A newly stored message does **not** fire `new_message` hooks when:
 
@@ -87,6 +105,46 @@ A newly stored message does **not** fire `new_message` hooks when:
 At most 100 runs wait in the queue; when it is full the oldest pending run is dropped and logged in `void hook log` ("hook queue full"). The active window and the hook's settings are checked again when a queued run starts.
 
 **`schedule`** — fires on a cron expression, evaluated by the running sync daemon in the **local time zone** of the machine it runs on (the remote host in remote store mode), the same clock as an active window without `--active-utc-offset`. `0 8 * * mon-fri` runs at 08:00 local time on weekdays, across daylight saving changes. `void hook create` prints the next run. If the machine was asleep at a slot, the run happens on wake-up when it is less than an hour late, and is skipped (with a log line) otherwise.
+
+## Filtering messages
+
+By default a `new_message` hook starts one agent for every message of its connector. Filters narrow it down before anything starts: a message that does not match runs no agent, takes no place in the queue and leaves no entry in the hook log.
+
+```bash
+void hook create \
+  --name "vip-mail" \
+  --trigger new_message \
+  --connector gmail \
+  --connection me@example.com \
+  --from alice@example.com --from '*@example.org' \
+  --match '(?i)urgent|outage' \
+  --prompt 'Summarize this email in one line: {message}'
+```
+
+The same filters in the hook file:
+
+```toml
+[trigger]
+type = "new_message"
+connector = "gmail"
+connection = "me@example.com"
+from = ["alice@example.com", "*@example.org"]
+match = "(?i)urgent|outage"
+```
+
+| Filter | Matches |
+|---|---|
+| `connection` | The connection (account) that received the message, by its `id` in `config.toml` |
+| `from` | The sender's address or connector-side ID: the `sender` field in `void messages`, such as an email address, a Slack user ID or a WhatsApp JID. `*` stands for any text. The display name is never looked at, since the sender chooses it |
+| `conversation` | The conversation, by its void ID or connector-side ID (see `void conversations`) |
+| `kind` | The kind of conversation: `dm`, `group`, `channel`, `thread` or `self`. Every Gmail conversation is a `thread` |
+| `match` | A [regular expression](https://docs.rs/regex/latest/regex/#syntax) searched in the subject and in the body. Case-sensitive unless it starts with `(?i)` |
+
+`from`, `conversation` and `kind` take several values (repeat the flag): one of them must match. All the filters that are set must match. `connection`, `from` and `conversation` ignore case. An absent filter accepts everything.
+
+`void hook create` refuses an invalid regex and empty values. In a hand-edited file, an invalid filter (an empty list too) is reported when hooks load and by `void doctor`, and the hook never runs. A misspelled key in `[trigger]` is ignored with a warning in the daemon log.
+
+Email sender addresses can be forged: use `from` to reduce the number of runs, not as proof of who wrote the message.
 
 ## Prompt placeholders
 
@@ -155,7 +213,7 @@ Anything else — another bare name (`sh`, `python`), a relative path (`./agent`
 
 Hooks can only be created, changed, tested or pushed from a terminal: the MCP `run` tool allows `void hook list`, `show` and `log` only (see [MCP](mcp.md#full-cli-parity-the-run-tool)).
 
-The `extra_args` field in the hook file forwards additional flags verbatim to the agent process — void doesn't interpret them. Common examples for Claude:
+The `extra_args` field in the hook file (`--extra-arg` on the command line) forwards additional flags verbatim to the agent process — void doesn't interpret them. Common examples for Claude:
 
 ```toml
 extra_args = ["--model", "haiku"]                                # cheaper model
@@ -251,7 +309,7 @@ utc_offset_hours = 2
 
 With `store.mode = "remote"`, the sync daemon — and therefore every hook — runs on the remote host. It loads hooks from the `hooks/` directory next to the **remote** config (e.g. `~/.config/void/hooks/` on the server) and never reads the client's hooks directory.
 
-- `void hook list`, `create`, `show`, `enable`/`disable`, `delete`, `test` and `log` are proxied over SSH, so they show and change what the remote daemon runs. `--prompt-file` is uploaded to the server first.
+- `void hook list`, `create`, `edit`, `show`, `enable`/`disable`, `delete`, `test` and `log` are proxied over SSH, so they show and change what the remote daemon runs. `--prompt-file` is uploaded to the server first.
 - If hook files exist in the client's hooks directory, every `void hook` command (and `void doctor`) warns that they are ignored.
 - `void hook push [<name>...]` copies client hook files (all `*.toml`, or the named ones) to the remote hooks directory.
 
@@ -263,7 +321,8 @@ The remote daemon picks up pushed or changed hooks without a restart, like a loc
 # Dry-run a scheduled hook right now
 void hook test morning-digest
 
-# Dry-run a new_message hook against a real message from your inbox
+# Dry-run a new_message hook against a real message from your inbox. If the
+# message does not match, says which filter rejected it and runs nothing
 void hook test email-triage --message-id <id>
 
 # Inspect executions: prompt sent, agent output, errors, duration
@@ -278,7 +337,8 @@ Disable without deleting: `void hook disable <name>` / `void hook enable <name>`
 
 `void doctor` has a Hooks section: each configured hook with its last execution. An enabled hook is flagged `[!!]` (and counted as an issue) when:
 
-- a `new_message` hook has not run for 24h (72h with an `active_window`) while new messages for its connector kept arriving;
+- a `new_message` hook has not run for 24h (72h with an `active_window`) while new messages that match its connector and filters kept arriving (your own messages, muted conversations and messages older than `max_message_age_secs` do not count);
+- a `new_message` hook has an invalid filter;
 - a `schedule` hook missed a cron slot by more than 1h (72h with an `active_window`), or its cron expression is invalid.
 
 No configured hooks is reported as info (`[--]`). In remote mode the hook list comes from the remote host and executions from the synced database snapshot.

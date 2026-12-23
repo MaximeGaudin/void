@@ -122,9 +122,7 @@ mod tests {
     fn parses_hook_list_output() {
         let hook = Hook::new(
             "slack-triage",
-            crate::hooks::Trigger::NewMessage {
-                connector: Some("slack".into()),
-            },
+            crate::hooks::Trigger::new_message(Some("slack")),
             "triage",
         );
         let out = serde_json::to_vec(&serde_json::json!({ "data": [hook] })).unwrap();
