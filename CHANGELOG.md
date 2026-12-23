@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — the void commands of an agent use the store of the daemon that started it, also when it runs with `--store`; they used the one of the config file, so their changes were refused or missing from the log. Another `--store`, and `--local-store`, are refused: they put changes out of sight of the hook log and of the recipient list.
 - **Hooks** — processes that an agent leaves in the background are killed when it exits. They could go on using void after the run was logged as finished.
 - **Hooks** — a hook whose name starts or ends with a space can use `max_actions` and `answer_invitations`: every change was refused.
+- **Hooks** — a change to a hook file in the seconds before a scheduled run no longer makes void skip that run, for any hook. A scheduled run that waits for others to end uses the hook as it is when it starts: disabled or edited meanwhile, it ran as before.
 
 ## [1.6.0] - 2026-12-23
 

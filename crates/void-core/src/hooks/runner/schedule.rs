@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -18,41 +19,53 @@ pub(crate) const MAX_SLEEP_STEP: std::time::Duration = std::time::Duration::from
 /// `void doctor`'s missed-run check.
 pub(crate) const MISSED_SLOT_GRACE: chrono::Duration = chrono::Duration::hours(1);
 
+/// The tasks that wait for the next slot, by hook name and cron expression.
+/// Nothing else of the hook is kept: a task reads it again at each slot, so
+/// another change to it, or to another hook, leaves the task alone and no
+/// slot is lost.
+#[derive(Default)]
+pub(super) struct Schedules {
+    /// Parent of the tasks (the engine's token), set by `start_schedules`.
+    parent: Option<CancellationToken>,
+    tasks: HashMap<(String, String), CancellationToken>,
+}
+
 impl HookRunner {
     /// Spawn scheduler tasks for all cron-based hooks, and follow changes to
     /// the hooks directory until `cancel` fires.
     pub fn start_schedules(self: &Arc<Self>, cancel: CancellationToken) {
-        *self.schedules_parent.lock().expect("schedules lock") = Some(cancel.clone());
-        self.respawn_schedules();
+        {
+            let mut schedules = self.schedules.lock().expect("schedules lock");
+            for (_, task) in schedules.tasks.drain() {
+                task.cancel();
+            }
+            schedules.parent = Some(cancel.clone());
+        }
+        self.update_schedules();
         self.spawn_reload_loop(cancel);
     }
 
-    /// Stop the current schedule tasks and start one per enabled schedule
-    /// hook of the current set. No-op before `start_schedules`.
-    pub(super) fn respawn_schedules(self: &Arc<Self>) {
-        let Some(parent) = self
-            .schedules_parent
-            .lock()
-            .expect("schedules lock")
-            .clone()
-        else {
-            return;
-        };
-        let token = parent.child_token();
-        if let Some(old) = self
-            .schedule_token
-            .lock()
-            .expect("schedules lock")
-            .replace(token.clone())
-        {
-            old.cancel();
-        }
-
-        for hook in self.hooks().iter() {
+    /// Stop the tasks of hooks that are gone, disabled or have another cron
+    /// expression, and start the missing ones. No-op before
+    /// `start_schedules`.
+    pub(super) fn update_schedules(self: &Arc<Self>) {
+        let mut schedules = self.schedules.lock().expect("schedules lock");
+        let Schedules { parent, tasks } = &mut *schedules;
+        let Some(parent) = parent else { return };
+        let hooks = self.hooks();
+        tasks.retain(|(name, cron), task| {
+            let wanted = scheduled(&hooks, name, cron).is_some();
+            if !wanted {
+                task.cancel();
+            }
+            wanted
+        });
+        for hook in hooks.iter().filter(|h| h.enabled) {
             let Trigger::Schedule { cron: cron_expr } = &hook.trigger else {
                 continue;
             };
-            if !hook.enabled {
+            let key = (hook.name.clone(), cron_expr.clone());
+            if tasks.contains_key(&key) {
                 continue;
             }
             let cron = match croner::Cron::from_str(cron_expr) {
@@ -63,18 +76,19 @@ impl HookRunner {
                 }
             };
             info!(hook = %hook.name, cron = %cron_expr, "scheduled hook registered");
+            let token = parent.child_token();
+            tasks.insert(key.clone(), token.clone());
             let runner = Arc::clone(self);
-            tokio::spawn(runner.schedule_loop(hook.clone(), cron, token.clone()));
+            tokio::spawn(runner.schedule_loop(key, cron, token));
         }
     }
 
     async fn schedule_loop(
         self: Arc<Self>,
-        hook: Hook,
+        (hook_name, cron_expr): (String, String),
         cron: croner::Cron,
         cancel: CancellationToken,
     ) {
-        let hook_name = hook.name.as_str();
         loop {
             let now = self.clock.now();
             let Some(next) = (self.cron_zone)(&cron, now) else {
@@ -121,25 +135,19 @@ impl HookRunner {
                 continue;
             }
 
-            // A change on disk replaces this task: do not run the old version.
-            self.refresh();
-            if cancel.is_cancelled() || self.cancel.is_cancelled() {
-                break;
-            }
-
-            if let Some(ref window) = hook.active_window {
-                if !window.is_active_at(self.clock.now()) {
-                    info!(hook = %hook_name, "skipping scheduled hook: outside active window");
-                    continue;
-                }
-            }
-
             let _running = InFlight::enter(&self.in_flight);
+            // Skipped before it waits for the others, and checked again after.
+            let Some(_) = self.due(&hook_name, &cron_expr) else {
+                continue;
+            };
             let permit = tokio::select! {
                 permit = self.semaphore.acquire() => permit,
                 _ = self.cancel.cancelled() => break,
             };
             let Ok(_permit) = permit else { break };
+            let Some(hook) = self.due(&hook_name, &cron_expr) else {
+                continue;
+            };
             let prompt = expand_placeholders(&hook.prompt.text, None);
             run_and_log(
                 &hook,
@@ -154,4 +162,29 @@ impl HookRunner {
         }
         info!(hook = %hook_name, "scheduler stopped");
     }
+
+    /// The hook of a slot that is due, as it is on disk now; `None` when it
+    /// must not run any more, or not at this time.
+    fn due(self: &Arc<Self>, name: &str, cron: &str) -> Option<Hook> {
+        self.refresh();
+        let Some(hook) = scheduled(&self.hooks(), name, cron).cloned() else {
+            info!(hook = %name, "skipping scheduled hook: it was changed or removed");
+            return None;
+        };
+        let window = hook.active_window.as_ref();
+        if window.is_some_and(|w| !w.is_active_at(self.clock.now())) {
+            info!(hook = %name, "skipping scheduled hook: outside active window");
+            return None;
+        }
+        Some(hook)
+    }
+}
+
+/// The enabled hook `name` that runs at `cron`.
+fn scheduled<'h>(hooks: &'h [Hook], name: &str, cron: &str) -> Option<&'h Hook> {
+    hooks.iter().find(|h| {
+        h.enabled
+            && h.name == name
+            && matches!(&h.trigger, Trigger::Schedule { cron: c } if c == cron)
+    })
 }

@@ -71,7 +71,7 @@ impl HookRunner {
             dir.display()
         );
         *self.hooks.write().expect("hooks lock") = Arc::new(hooks);
-        self.respawn_schedules();
+        self.update_schedules();
         true
     }
 

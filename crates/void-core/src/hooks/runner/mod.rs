@@ -94,10 +94,7 @@ pub struct HookRunner {
     /// Directory the hooks come from, when they are reloaded live.
     dir: Option<std::path::PathBuf>,
     fingerprint: std::sync::Mutex<reload::Fingerprint>,
-    /// Parent of the schedule tasks (the engine's token), set by
-    /// `start_schedules`; `schedule_token` is the current set's child token.
-    schedules_parent: std::sync::Mutex<Option<CancellationToken>>,
-    schedule_token: std::sync::Mutex<Option<CancellationToken>>,
+    schedules: std::sync::Mutex<schedule::Schedules>,
     semaphore: Arc<Semaphore>,
     db: Option<Arc<Database>>,
     /// Cancelled by [`HookRunner::shutdown`]: kills running agents.
@@ -119,8 +116,7 @@ impl HookRunner {
             hooks: std::sync::RwLock::new(Arc::new(hooks)),
             dir: None,
             fingerprint: Default::default(),
-            schedules_parent: Default::default(),
-            schedule_token: Default::default(),
+            schedules: Default::default(),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HOOKS)),
             db: None,
             cancel: CancellationToken::new(),
