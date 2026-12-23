@@ -18,7 +18,7 @@ pub use execute::{execute_hook_public, HookExecOptions, HookExecResult, HOOK_ENV
 pub use filter::{MessageFilter, MessageMatcher, Rejection};
 pub use hook_fs::{
     create_hook, delete_hook, find_hook, find_hook_file, hook_files, hooks_dir, hooks_dir_for,
-    load_hook_files, load_hooks, save_hook, slugify, update_hook_enabled,
+    load_hook_files, load_hooks, replace_hook, save_hook, slugify, update_hook_enabled,
 };
 pub use model::{
     validate_agent, ActiveWindow, Hook, HookLog, HookLogInsert, HookRunSummary, PromptConfig,

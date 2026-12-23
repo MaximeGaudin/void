@@ -73,7 +73,23 @@ Key flags for `void hook create`:
 | `--agent <cli>` | Agent to run (default: `claude`). See [Choosing the agent](#choosing-the-agent) |
 | `--max-turns <N>` | Max agent turns (default: 3) |
 | `--timeout-secs <N>` | Kill the agent when one run lasts longer (default: 600, `0` = no limit) |
+| `--max-message-age-secs <N>` | For `new_message`: ignore older messages (default: 3600, `0` = any age) |
+| `--extra-arg <arg>` | Argument passed to the agent, repeatable: `--extra-arg --model --extra-arg haiku` (the `extra_args` of the hook file) |
 | `--active-days`, `--active-start`, `--active-end`, `--active-utc-offset` | Restrict when the hook may fire |
+
+### Editing a hook
+
+`void hook edit <name>` changes the given fields and keeps all the others, the enabled state included. (`void hook create --force` replaces the whole hook.)
+
+```bash
+void hook edit email-triage --prompt-file triage.md --max-turns 5
+void hook edit email-triage --name mail-triage                      # its execution log follows
+void hook edit email-triage --trigger schedule --cron "0 8 * * *"   # drops connector and filters
+```
+
+It takes the flags of `create`, plus `--clear-connector`, `--clear-filters`, `--clear-extra-args` and `--clear-active-window` to remove a setting. A repeatable flag (`--extra-arg`, `--from`, …) replaces the whole list. `--active-start`, `--active-end` and `--active-utc-offset` alone adjust the existing window.
+
+The result is checked as a whole, with the rules of `create`, before the file is replaced in one step: a refused edit changes nothing. The command prints the resulting hook as JSON, like `show`. Comments in a hand-written hook file are lost.
 
 ## Triggers
 
@@ -197,7 +213,7 @@ Anything else — another bare name (`sh`, `python`), a relative path (`./agent`
 
 Hooks can only be created, changed, tested or pushed from a terminal: the MCP `run` tool allows `void hook list`, `show` and `log` only (see [MCP](mcp.md#full-cli-parity-the-run-tool)).
 
-The `extra_args` field in the hook file forwards additional flags verbatim to the agent process — void doesn't interpret them. Common examples for Claude:
+The `extra_args` field in the hook file (`--extra-arg` on the command line) forwards additional flags verbatim to the agent process — void doesn't interpret them. Common examples for Claude:
 
 ```toml
 extra_args = ["--model", "haiku"]                                # cheaper model
@@ -276,7 +292,7 @@ utc_offset_hours = 2
 
 With `store.mode = "remote"`, the sync daemon — and therefore every hook — runs on the remote host. It loads hooks from the `hooks/` directory next to the **remote** config (e.g. `~/.config/void/hooks/` on the server) and never reads the client's hooks directory.
 
-- `void hook list`, `create`, `show`, `enable`/`disable`, `delete`, `test` and `log` are proxied over SSH, so they show and change what the remote daemon runs. `--prompt-file` is uploaded to the server first.
+- `void hook list`, `create`, `edit`, `show`, `enable`/`disable`, `delete`, `test` and `log` are proxied over SSH, so they show and change what the remote daemon runs. `--prompt-file` is uploaded to the server first.
 - If hook files exist in the client's hooks directory, every `void hook` command (and `void doctor`) warns that they are ignored.
 - `void hook push [<name>...]` copies client hook files (all `*.toml`, or the named ones) to the remote hooks directory.
 
