@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 20;
+pub const SCHEMA_VERSION: i32 = 21;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -37,6 +37,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v18,
     migrate_v19,
     migrate_v20,
+    migrate_v21,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -518,6 +519,49 @@ fn migrate_v20(conn: &Connection) -> Result<(), DbError> {
             ON remote_changes(connection_id, queued_at);
 
         INSERT INTO schema_version (version) VALUES (20);
+    ",
+    )?;
+    Ok(())
+}
+
+/// One waiting change per reaction besides the one of its conversation: the
+/// primary key grows, so the table, which holds a few rows, is written again.
+fn migrate_v21(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v21: reactions waiting for their service");
+    conn.execute_batch(
+        "
+        ALTER TABLE remote_changes RENAME TO remote_changes_old;
+        DROP INDEX idx_remote_changes_connection;
+        CREATE TABLE remote_changes (
+            conversation_id TEXT NOT NULL,
+            message_id      TEXT NOT NULL DEFAULT '',
+            emoji           TEXT NOT NULL DEFAULT '',
+            connection_id   TEXT NOT NULL,
+            external_id     TEXT NOT NULL,
+            kind            TEXT NOT NULL,
+            data            TEXT,
+            queued_at       INTEGER NOT NULL,
+            retry_at        INTEGER,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            error           TEXT,
+            given_up_at     INTEGER,
+            rev             TEXT NOT NULL,
+            undoable        INTEGER NOT NULL DEFAULT 0,
+            claim           TEXT,
+            claimed_until   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (conversation_id, message_id, emoji)
+        );
+        INSERT INTO remote_changes (conversation_id, connection_id, external_id, kind, data,
+                queued_at, retry_at, attempts, error, given_up_at, rev, undoable, claim,
+                claimed_until)
+            SELECT conversation_id, connection_id, external_id, kind, data, queued_at, retry_at,
+                attempts, error, given_up_at, rev, undoable, claim, claimed_until
+            FROM remote_changes_old ORDER BY rowid;
+        DROP TABLE remote_changes_old;
+        CREATE INDEX idx_remote_changes_connection
+            ON remote_changes(connection_id, queued_at);
+
+        INSERT INTO schema_version (version) VALUES (21);
     ",
     )?;
     Ok(())

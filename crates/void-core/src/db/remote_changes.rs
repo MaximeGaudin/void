@@ -1,5 +1,6 @@
 //! Changes a service could not take yet (`remote_changes`): what the user
-//! wants there, one row per conversation. See [`crate::remote_changes`].
+//! wants there, one row per conversation, and one per emoji of a message for the
+//! user's reactions. See [`crate::remote_changes`].
 //!
 //! The CLI and the daemon share the rows. A process *claims* a row before it
 //! sends its change, so that no other sends the same one, and names both its
@@ -10,18 +11,22 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::{in_immediate_tx, Database};
 use crate::error::DbError;
+use crate::reactions::{self, ReactionChange};
 
 /// A claim ends by itself after this long: its process was killed. Longer than
 /// a request can last, with the wait for its turn.
 const CLAIM_SECS: i64 = 600;
 
-/// What to do on the service. The last two answer an invitation.
+/// What to do on the service. `Accept` and `Ignore` answer an invitation,
+/// `React` and `Unreact` are about one emoji on one message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     Archive,
     Unarchive,
     Accept,
     Ignore,
+    React,
+    Unreact,
 }
 
 impl ChangeKind {
@@ -31,18 +36,41 @@ impl ChangeKind {
             Self::Unarchive => "unarchive",
             Self::Accept => "accept",
             Self::Ignore => "ignore",
+            Self::React => "react",
+            Self::Unreact => "unreact",
         }
     }
 
     fn parse(s: &str) -> Option<Self> {
-        [Self::Archive, Self::Unarchive, Self::Accept, Self::Ignore]
-            .into_iter()
-            .find(|k| k.as_str() == s)
+        [
+            Self::Archive,
+            Self::Unarchive,
+            Self::Accept,
+            Self::Ignore,
+            Self::React,
+            Self::Unreact,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
     }
 
     pub fn is_answer(self) -> bool {
         matches!(self, Self::Accept | Self::Ignore)
     }
+
+    pub fn is_reaction(self) -> bool {
+        matches!(self, Self::React | Self::Unreact)
+    }
+}
+
+/// Which reaction of the user a [`ChangeKind::React`] or
+/// [`ChangeKind::Unreact`] is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnReaction {
+    /// The void id of the message.
+    pub message_id: String,
+    /// The emoji character.
+    pub emoji: String,
 }
 
 /// A wish of the user.
@@ -50,7 +78,7 @@ impl ChangeKind {
 pub struct NewChange {
     pub conversation_id: String,
     pub connection_id: String,
-    /// The connector's id of the conversation.
+    /// The connector's id of the conversation; of the message for a reaction.
     pub external_id: String,
     pub kind: ChangeKind,
     /// What else the connector needs.
@@ -61,6 +89,8 @@ pub struct NewChange {
     /// For an archive: whether the conversation was in the inbox until now.
     /// Taking the archive back before it is sent then leaves nothing to do.
     pub from_inbox: bool,
+    /// Given for a reaction, and only then.
+    pub reaction: Option<OwnReaction>,
 }
 
 /// A stored change.
@@ -71,6 +101,8 @@ pub struct RemoteChange {
     pub external_id: String,
     pub kind: ChangeKind,
     pub data: Option<serde_json::Value>,
+    /// See [`NewChange::reaction`].
+    pub reaction: Option<OwnReaction>,
     /// Unix seconds, like the other times.
     pub queued_at: i64,
     /// Not tried before then; `None`: once the user has logged in again.
@@ -83,7 +115,9 @@ pub struct RemoteChange {
     pub given_up_at: Option<i64>,
     /// Changes with the wish.
     rev: String,
-    /// See [`NewChange::from_inbox`]. False once a request may have been made.
+    /// The opposite change leaves nothing to do: see [`NewChange::from_inbox`];
+    /// for a reaction, it changes what was there. False once a request may
+    /// have been made.
     undoable: bool,
     claim: Option<String>,
     claimed_until: i64,
@@ -93,12 +127,22 @@ impl RemoteChange {
     pub fn is_waiting(&self) -> bool {
         self.given_up_at.is_none()
     }
+
+    /// The two last columns of the key.
+    fn subject(&self) -> (&str, &str) {
+        subject(self.reaction.as_ref())
+    }
+}
+
+/// A change of the conversation itself has none.
+fn subject(reaction: Option<&OwnReaction>) -> (&str, &str) {
+    reaction.map_or(("", ""), |r| (&r.message_id, &r.emoji))
 }
 
 /// What became of a wish.
 #[derive(Debug)]
 pub enum Requested {
-    /// It takes back an archive that was never sent.
+    /// It takes back a change that was never sent.
     NothingToDo,
     /// A new message brought the conversation back before its archive.
     Overtaken,
@@ -109,11 +153,18 @@ pub enum Requested {
 }
 
 const COLUMNS: &str = "conversation_id, connection_id, external_id, kind, data, queued_at, \
-     retry_at, attempts, error, given_up_at, rev, undoable, claim, claimed_until";
+     retry_at, attempts, error, given_up_at, rev, undoable, claim, claimed_until, message_id, emoji";
 
 fn from_row(row: &Row) -> rusqlite::Result<RemoteChange> {
     let kind: String = row.get(3)?;
     let data: Option<String> = row.get(4)?;
+    let message_id: String = row.get(14)?;
+    let reaction = if message_id.is_empty() {
+        None
+    } else {
+        let emoji = row.get(15)?;
+        Some(OwnReaction { message_id, emoji })
+    };
     Ok(RemoteChange {
         conversation_id: row.get(0)?,
         connection_id: row.get(1)?,
@@ -129,6 +180,7 @@ fn from_row(row: &Row) -> rusqlite::Result<RemoteChange> {
         undoable: row.get(11)?,
         claim: row.get(12)?,
         claimed_until: row.get(13)?,
+        reaction,
     })
 }
 
@@ -136,10 +188,18 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn get(conn: &Connection, conversation_id: &str) -> Result<Option<RemoteChange>, DbError> {
+fn get(
+    conn: &Connection,
+    conversation_id: &str,
+    reaction: Option<&OwnReaction>,
+) -> Result<Option<RemoteChange>, DbError> {
+    let (message_id, emoji) = subject(reaction);
     conn.query_row(
-        &format!("SELECT {COLUMNS} FROM remote_changes WHERE conversation_id = ?1"),
-        params![conversation_id],
+        &format!(
+            "SELECT {COLUMNS} FROM remote_changes
+             WHERE conversation_id = ?1 AND message_id = ?2 AND emoji = ?3"
+        ),
+        params![conversation_id, message_id, emoji],
         from_row,
     )
     .optional()
@@ -147,12 +207,13 @@ fn get(conn: &Connection, conversation_id: &str) -> Result<Option<RemoteChange>,
 }
 
 fn put(conn: &Connection, c: &RemoteChange) -> Result<(), DbError> {
+    let (message_id, emoji) = c.subject();
     conn.execute(
         &format!(
             // Not REPLACE: the row would lose its turn among those of a second.
             "INSERT INTO main.remote_changes ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-             ON CONFLICT (conversation_id) DO UPDATE SET
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT (conversation_id, message_id, emoji) DO UPDATE SET
                 connection_id = ?2, external_id = ?3, kind = ?4, data = ?5, queued_at = ?6,
                 retry_at = ?7, attempts = ?8, error = ?9, given_up_at = ?10, rev = ?11,
                 undoable = ?12, claim = ?13, claimed_until = ?14"
@@ -172,6 +233,8 @@ fn put(conn: &Connection, c: &RemoteChange) -> Result<(), DbError> {
             c.undoable,
             c.claim,
             c.claimed_until,
+            message_id,
+            emoji,
         ],
     )?;
     Ok(())
@@ -215,10 +278,49 @@ pub(super) fn cancel_archive(
     Ok(())
 }
 
+/// Whether the store has a message with this reaction of the user.
+fn has_own_reaction(conn: &Connection, reaction: &OwnReaction) -> Result<bool, DbError> {
+    let metadata = stored_metadata(conn, &reaction.message_id)?;
+    Ok(metadata.is_some_and(|m| reactions::has_own(&m, &reaction.emoji)))
+}
+
+fn stored_metadata(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<Option<serde_json::Value>, DbError> {
+    let json: Option<Option<String>> = conn
+        .query_row(
+            "SELECT metadata FROM messages WHERE id = ?1",
+            params![message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(json.map(|json| {
+        json.and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default()
+    }))
+}
+
+/// Show in the store that the user has this reaction, or not.
+fn set_own_reaction(conn: &Connection, reaction: &OwnReaction, added: bool) -> Result<(), DbError> {
+    let Some(mut metadata) = stored_metadata(conn, &reaction.message_id)? else {
+        return Ok(());
+    };
+    let emoji = reaction.emoji.clone();
+    ReactionChange::Own { emoji, added }.apply(&mut metadata);
+    conn.execute(
+        "UPDATE main.messages SET metadata = ?2 WHERE id = ?1",
+        params![reaction.message_id, metadata.to_string()],
+    )?;
+    Ok(())
+}
+
 impl Database {
-    /// Store a wish, in place of the one the conversation had. It is claimed
-    /// for the caller to send at once, unless `hold_until` is in the future or
-    /// another process is sending the wish before it.
+    /// Store a wish, in place of the one the conversation (or the reaction)
+    /// had. It is claimed for the caller to send at once, unless `hold_until`
+    /// is in the future or another process is sending the wish before it.
+    ///
+    /// A reaction shows in the store from then on.
     pub fn request_change(
         &self,
         new: &NewChange,
@@ -240,20 +342,34 @@ impl Database {
                     return Ok(Requested::Overtaken);
                 }
             }
-            let stored = get(conn, &new.conversation_id)?;
+            let stored = get(conn, &new.conversation_id, new.reaction.as_ref())?;
             let (known, claim_id, claimed_until) = match &stored {
                 Some(c) => (true, c.claim.clone(), c.claimed_until),
                 None => (false, None, 0),
             };
             let waiting = stored.filter(RemoteChange::is_waiting);
-            if new.kind == ChangeKind::Unarchive
-                && waiting
-                    .as_ref()
-                    .is_some_and(|c| c.kind == ChangeKind::Archive && c.undoable)
-            {
+            // Whether the service is certain to be in the opposite state.
+            let mut opposite = archive && new.from_inbox && !known;
+            if let Some(reaction) = new.reaction.as_ref().filter(|_| new.kind.is_reaction()) {
+                let wanted = new.kind == ChangeKind::React;
+                // The store went back to what it was when one was refused.
+                opposite = waiting.is_none()
+                    && claimed_until <= now
+                    && has_own_reaction(conn, reaction)? != wanted;
+                set_own_reaction(conn, reaction, wanted)?;
+            }
+            let undoes = |c: &RemoteChange| match new.kind {
+                ChangeKind::Unarchive => c.kind == ChangeKind::Archive,
+                ChangeKind::React => c.kind == ChangeKind::Unreact,
+                ChangeKind::Unreact => c.kind == ChangeKind::React,
+                _ => false,
+            };
+            if waiting.as_ref().is_some_and(|c| c.undoable && undoes(c)) {
+                let (message_id, emoji) = subject(new.reaction.as_ref());
                 conn.execute(
-                    "DELETE FROM main.remote_changes WHERE conversation_id = ?1",
-                    params![new.conversation_id],
+                    "DELETE FROM main.remote_changes
+                     WHERE conversation_id = ?1 AND message_id = ?2 AND emoji = ?3",
+                    params![new.conversation_id, message_id, emoji],
                 )?;
                 return Ok(Requested::NothingToDo);
             }
@@ -268,6 +384,7 @@ impl Database {
                     external_id: new.external_id.clone(),
                     kind: new.kind,
                     data: new.data.clone(),
+                    reaction: new.reaction.clone(),
                     queued_at: now,
                     retry_at: Some(now),
                     attempts: 0,
@@ -276,7 +393,7 @@ impl Database {
                     rev: new_id(),
                     // With a row before it, the service may already have the
                     // conversation in another state.
-                    undoable: archive && new.from_inbox && !known,
+                    undoable: opposite,
                     claim: claim_id,
                     claimed_until,
                 },
@@ -320,12 +437,24 @@ impl Database {
     /// The service took a claimed change: forget it, unless the user wants
     /// something else since.
     pub fn change_done(&self, change: &RemoteChange) -> Result<(), DbError> {
+        let (message_id, emoji) = change.subject();
         in_immediate_tx(&*self.conn()?, |conn| {
             let deleted = conn.execute(
                 "DELETE FROM main.remote_changes
-                 WHERE conversation_id = ?1 AND rev = ?2 AND claim IS ?3",
-                params![change.conversation_id, change.rev, change.claim],
+                 WHERE conversation_id = ?1 AND rev = ?2 AND claim IS ?3
+                   AND message_id = ?4 AND emoji = ?5",
+                params![
+                    change.conversation_id,
+                    change.rev,
+                    change.claim,
+                    message_id,
+                    emoji
+                ],
             )?;
+            if let Some(reaction) = change.reaction.as_ref().filter(|_| deleted > 0) {
+                // Again, for its date: what was read before does not have it.
+                set_own_reaction(conn, reaction, change.kind == ChangeKind::React)?;
+            }
             release_unless(conn, change, deleted > 0)
         })
     }
@@ -339,11 +468,13 @@ impl Database {
         error: &str,
         sent: bool,
     ) -> Result<(), DbError> {
+        let (message_id, emoji) = change.subject();
         in_immediate_tx(&*self.conn()?, |conn| {
             let updated = conn.execute(
                 "UPDATE main.remote_changes SET retry_at = ?4, attempts = ?5, error = ?6,
                     undoable = ?7, claim = NULL, claimed_until = 0
-                 WHERE conversation_id = ?1 AND rev = ?2 AND claim IS ?3",
+                 WHERE conversation_id = ?1 AND rev = ?2 AND claim IS ?3
+                   AND message_id = ?8 AND emoji = ?9",
                 params![
                     change.conversation_id,
                     change.rev,
@@ -352,26 +483,45 @@ impl Database {
                     attempts,
                     error,
                     change.undoable && !sent,
+                    message_id,
+                    emoji,
                 ],
             )?;
             release_unless(conn, change, updated > 0)
         })
     }
 
-    /// The service refused a claimed change for good: keep it to say so.
+    /// The service refused a claimed change for good: keep it to say so. A
+    /// reaction no longer shows, unless the service may have it from an
+    /// earlier request.
     pub fn change_given_up(
         &self,
         change: &RemoteChange,
         error: &str,
         now: i64,
     ) -> Result<(), DbError> {
+        let (message_id, emoji) = change.subject();
         in_immediate_tx(&*self.conn()?, |conn| {
             let updated = conn.execute(
                 "UPDATE main.remote_changes SET given_up_at = ?4, error = ?5,
                     claim = NULL, claimed_until = 0
-                 WHERE conversation_id = ?1 AND rev = ?2 AND claim IS ?3",
-                params![change.conversation_id, change.rev, change.claim, now, error],
+                 WHERE conversation_id = ?1 AND rev = ?2 AND claim IS ?3
+                   AND message_id = ?6 AND emoji = ?7",
+                params![
+                    change.conversation_id,
+                    change.rev,
+                    change.claim,
+                    now,
+                    error,
+                    message_id,
+                    emoji
+                ],
             )?;
+            if let Some(reaction) = change.reaction.as_ref() {
+                if updated > 0 && change.undoable {
+                    set_own_reaction(conn, reaction, change.kind != ChangeKind::React)?;
+                }
+            }
             release_unless(conn, change, updated > 0)
         })
     }
@@ -398,9 +548,64 @@ impl Database {
         rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
-    /// The change of a conversation, waiting or given up.
+    /// The change of a conversation, waiting or given up. Not its reactions.
     pub fn remote_change(&self, conversation_id: &str) -> Result<Option<RemoteChange>, DbError> {
-        get(&*self.conn()?, conversation_id)
+        get(&*self.conn()?, conversation_id, None)
+    }
+
+    /// Store every reaction of a message, as the service listed them at
+    /// `read_at` (epoch seconds). What the user asked for since, or that the
+    /// service does not have yet, still shows. Returns whether it changed.
+    pub fn store_reactions(
+        &self,
+        message_id: &str,
+        fresh: &[serde_json::Value],
+        read_at: i64,
+    ) -> Result<bool, DbError> {
+        let same = |stored: &serde_json::Value, fresh: &[serde_json::Value]| {
+            let stored = stored["reactions"].as_array();
+            stored.map_or(&[][..], Vec::as_slice) == fresh
+        };
+        let conn = self.conn()?;
+        // Most often nothing changed: no need to lock the database.
+        match stored_metadata(&conn, message_id)? {
+            Some(stored) if !same(&stored, fresh) => {}
+            _ => return Ok(false),
+        }
+        in_immediate_tx(&conn, |conn| {
+            let Some(mut stored) = stored_metadata(conn, message_id)? else {
+                return Ok(false);
+            };
+            let mut merged = Some(serde_json::json!({ "reactions": fresh }));
+            reactions::merge_on_upsert(&mut merged, Some(&stored), Some(read_at));
+            let mut merged = merged.unwrap_or_default();
+            let waiting: Vec<(String, String)> = conn
+                .prepare(
+                    "SELECT emoji, kind FROM remote_changes
+                     WHERE message_id = ?1 AND given_up_at IS NULL ORDER BY queued_at, rowid",
+                )?
+                .query_map(params![message_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (emoji, kind) in waiting {
+                let added = kind == ChangeKind::React.as_str();
+                if reactions::has_own(&merged, &emoji) != added {
+                    ReactionChange::Own { emoji, added }.apply(&mut merged);
+                }
+            }
+            let list = merged["reactions"].as_array().cloned().unwrap_or_default();
+            if same(&stored, &list) {
+                return Ok(false);
+            }
+            if !stored.is_object() {
+                stored = serde_json::json!({});
+            }
+            stored["reactions"] = list.into();
+            conn.execute(
+                "UPDATE main.messages SET metadata = ?2 WHERE id = ?1",
+                params![message_id, stored.to_string()],
+            )?;
+            Ok(true)
+        })
     }
 
     /// Forget the changes given up before `before`.
@@ -416,10 +621,11 @@ impl Database {
 /// The wish changed while the former one was sent: it may be sent in turn.
 fn release_unless(conn: &Connection, change: &RemoteChange, written: bool) -> Result<(), DbError> {
     if !written {
+        let (message_id, emoji) = change.subject();
         conn.execute(
             "UPDATE main.remote_changes SET claim = NULL, claimed_until = 0
-             WHERE conversation_id = ?1 AND claim IS ?2",
-            params![change.conversation_id, change.claim],
+             WHERE conversation_id = ?1 AND claim IS ?2 AND message_id = ?3 AND emoji = ?4",
+            params![change.conversation_id, change.claim, message_id, emoji],
         )?;
     }
     Ok(())

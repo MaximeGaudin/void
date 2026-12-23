@@ -175,6 +175,29 @@ pub trait Connector: Send + Sync {
     async fn react(&self, _request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         anyhow::bail!("{} cannot send reactions", self.connector_type())
     }
+
+    /// For a service whose limits can refuse a reaction that may as well be
+    /// made later: how to react there, in `conversation_external_id`. `void
+    /// react` then goes through [`crate::remote_changes::request`], and
+    /// [`Connector::react`] is not called. An error when the messages of this
+    /// conversation take no reaction.
+    fn deferred_reactions(
+        &self,
+        _conversation_external_id: &str,
+    ) -> anyhow::Result<Box<dyn ApplyChange>> {
+        anyhow::bail!("{} cannot send reactions", self.connector_type())
+    }
+
+    /// [`Connector::reply`] in thread, for a service that wants the content of
+    /// the message it quotes. Default: a plain `reply`.
+    async fn reply_quoting(
+        &self,
+        message_id: &str,
+        _quoted: &Message,
+        content: MessageContent,
+    ) -> anyhow::Result<String> {
+        self.reply(message_id, content, true).await
+    }
 }
 
 #[cfg(test)]

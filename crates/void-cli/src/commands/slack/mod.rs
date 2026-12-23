@@ -105,12 +105,14 @@ async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
         remove: false,
         connection: args.connection.as_deref(),
     };
-    let message_id =
+    let reacted =
         crate::service::writes::react(&db, load_config(), &crate::context::store_path(), params)
             .await?;
 
     eprintln!("Reacted with :{}: to message.", args.emoji);
-    crate::output::emit(serde_json::json!({ "message_id": message_id, "emoji": args.emoji }))
+    crate::output::emit(
+        serde_json::json!({ "message_id": reacted.message_id, "emoji": args.emoji }),
+    )
 }
 
 async fn run_edit(args: &EditArgs) -> anyhow::Result<()> {

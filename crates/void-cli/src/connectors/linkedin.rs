@@ -26,6 +26,8 @@ inventory::submit! {
         badge: "LI",
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
         reply_id_style: ReplyIdStyle::ConvMsg,
+        supports_reactions: true,
+        writes_from_store: true,
         reauth: Some(reauth),
         session_files,
         build,

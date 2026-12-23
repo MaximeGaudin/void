@@ -43,7 +43,7 @@ pub struct WaitingChanges {
 pub struct GivenUpChange {
     pub conversation_id: String,
     pub conversation: Option<String>,
-    /// `archive`, `unarchive`, `accept` or `ignore`.
+    /// `archive`, `unarchive`, `accept`, `ignore`, `react` or `unreact`.
     pub change: &'static str,
     pub error: Option<String>,
     pub given_up_at: serde_json::Value,

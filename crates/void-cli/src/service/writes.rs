@@ -9,7 +9,7 @@ use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{Conversation, MessageContent};
 use void_core::reactions::{ReactionChange, ReactionRequest};
-use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange};
+use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange, OwnReaction};
 use void_core::sync::is_daemon_running;
 
 use tracing::{debug, warn};
@@ -367,6 +367,12 @@ pub async fn reply(
         }
     };
 
+    if params.in_thread && plugin.writes_from_store {
+        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+        let sent_id = conn.reply_quoting(&reply_id, &msg, content).await?;
+        return Ok(OutboundResult::immediate(sent_id));
+    }
+
     let use_daemon = is_daemon_running(store_path);
     let sent_id = via_daemon_or_direct(
         use_daemon,
@@ -389,8 +395,16 @@ pub async fn reply(
     Ok(OutboundResult::immediate(sent_id))
 }
 
+/// What became of a reaction the service did not refuse.
+pub struct Reacted {
+    /// The message's void id.
+    pub message_id: String,
+    /// For a service that can take it later.
+    pub(crate) remote: Option<RemoteUpdate>,
+}
+
 /// Add the user's reaction to a message, or remove it, on the service and in
-/// the store. Returns the message's void id.
+/// the store.
 ///
 /// It is not a send for the agent guard: an emoji carries nothing an agent
 /// could write to someone. The hook permissions apply (`guard::check_command`).
@@ -399,12 +413,12 @@ pub async fn react(
     cfg: &VoidConfig,
     store_path: &Path,
     params: ReactParams<'_>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Reacted> {
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
 
-    let name = match connectors::by_id(&msg.connector) {
-        Some(plugin) if plugin.supports_reactions => plugin.menu_label,
+    let (name, from_store) = match connectors::by_id(&msg.connector) {
+        Some(plugin) if plugin.supports_reactions => (plugin.menu_label, plugin.writes_from_store),
         // "iMessage (macOS)" is "iMessage" here.
         Some(plugin) => anyhow::bail!(
             "{} cannot send reactions",
@@ -428,6 +442,17 @@ pub async fn react(
             .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml"))?,
         None => connection_of_message(cfg, &msg)?,
     };
+    if from_store {
+        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+        let remote = react_or_wait(db, conn.as_ref(), &msg, &conv, &params).await?;
+        if let Some(reason) = remote.waiting_note(store_path) {
+            journal::waiting(reason);
+        }
+        return Ok(Reacted {
+            message_id: msg.id,
+            remote: Some(remote),
+        });
+    }
     let own_message = msg
         .metadata
         .as_ref()
@@ -452,7 +477,47 @@ pub async fn react(
     )
     .await?;
     store_reaction(db, &msg.id, change.as_ref());
-    Ok(msg.id)
+    Ok(Reacted {
+        message_id: msg.id,
+        remote: None,
+    })
+}
+
+/// React now if the service takes it, or keep the reaction for `void sync`.
+async fn react_or_wait(
+    db: &Database,
+    conn: &dyn Connector,
+    msg: &void_core::models::Message,
+    conv: &Conversation,
+    params: &ReactParams<'_>,
+) -> anyhow::Result<RemoteUpdate> {
+    let service = conn.deferred_reactions(&conv.external_id)?;
+    let Some(emoji) = params.emoji else {
+        anyhow::bail!(
+            "you can have several reactions on one message: say which one to remove (--emoji)"
+        );
+    };
+    let change = NewChange {
+        external_id: msg.external_id.clone(),
+        reaction: Some(OwnReaction {
+            message_id: msg.id.clone(),
+            emoji: void_core::emoji::to_character(emoji)?,
+        }),
+        ..conversation_change(
+            conv,
+            if params.remove {
+                ChangeKind::Unreact
+            } else {
+                ChangeKind::React
+            },
+        )
+    };
+    let mut remote = RemoteUpdate::default();
+    match remote_changes::request(db, service.as_ref(), &change, &unix_now).await? {
+        Applied::Refused(error) => anyhow::bail!(error),
+        applied => remote.add(applied),
+    }
+    Ok(remote)
 }
 
 /// Apply to the store a reaction the service accepted. A failure is only
@@ -1411,6 +1476,7 @@ fn conversation_change(conv: &Conversation, kind: ChangeKind) -> NewChange {
         data: None,
         archived_up_to: 0,
         from_inbox: false,
+        reaction: None,
     }
 }
 

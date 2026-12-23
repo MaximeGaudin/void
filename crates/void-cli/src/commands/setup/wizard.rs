@@ -151,6 +151,7 @@ mod tests {
             reply_id_style: base.reply_id_style,
             supports_scheduling: base.supports_scheduling,
             supports_reactions: base.supports_reactions,
+            writes_from_store: base.writes_from_store,
             reauth_prompt: base.reauth_prompt,
             reauth: base.reauth,
             session_files: base.session_files,

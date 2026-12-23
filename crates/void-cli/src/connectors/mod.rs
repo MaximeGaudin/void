@@ -53,8 +53,12 @@ pub struct ConnectorPlugin {
     pub default_poll_interval_secs: Option<u64>,
     pub reply_id_style: ReplyIdStyle,
     pub supports_scheduling: bool,
-    /// The connector implements `Connector::react`.
+    /// The connector implements `Connector::react`, or `deferred_reactions`.
     pub supports_reactions: bool,
+    /// Reactions go through `Connector::deferred_reactions` and quoted replies
+    /// through `Connector::reply_quoting`. Both need the store, so the command
+    /// makes them itself instead of asking the daemon.
+    pub writes_from_store: bool,
     /// Asks the user for new credentials during "Re-authenticate a
     /// connection" and stores them in the connection's settings. `None`:
     /// the generic flow (OAuth, pairing) re-runs authentication.
@@ -84,6 +88,7 @@ impl ConnectorPlugin {
         reply_id_style: ReplyIdStyle::MsgOnly,
         supports_scheduling: false,
         supports_reactions: false,
+        writes_from_store: false,
         reauth_prompt: None,
         reauth: None,
         session_files: |_, _| Vec::new(),

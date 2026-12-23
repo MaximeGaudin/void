@@ -20,7 +20,7 @@ pub struct ReplyArgs {
     /// File to attach
     #[arg(long)]
     pub file: Option<String>,
-    /// Reply in thread (Slack) or as quote (WhatsApp)
+    /// Reply in thread (Slack) or as a quote (WhatsApp, LinkedIn)
     #[arg(long)]
     #[serde(default)]
     pub in_thread: bool,
