@@ -64,6 +64,17 @@ function Get-DaemonPid([string]$Bin) {
     return $null
 }
 
+# Full command line of process $Id, or $null (Win32_Process on Windows,
+# `ps` elsewhere so the helpers can be tested on every CI runner).
+function Get-ProcessCommandLine([int]$Id) {
+    if ($IsWindows -or $env:OS -eq "Windows_NT") {
+        return (Get-CimInstance Win32_Process -Filter "ProcessId = $Id" -ErrorAction SilentlyContinue).CommandLine
+    }
+    $line = (& ps -o args= -p $Id 2>$null | Out-String).Trim()
+    if ($line) { return $line }
+    return $null
+}
+
 # Arguments that start the daemon again the way it was running: --verbose,
 # --config, --store, --connectors and --allow-broken from its command line
 # (never --clear*). Falls back to `sync start --daemon`.
@@ -108,7 +119,7 @@ if (Test-Path $Dest) {
         $commandLine = $null
         $daemonPid = Get-DaemonPid $Dest
         if ($daemonPid) {
-            $commandLine = (Get-CimInstance Win32_Process -Filter "ProcessId = $daemonPid" -ErrorAction SilentlyContinue).CommandLine
+            $commandLine = Get-ProcessCommandLine $daemonPid
         }
         $out = & $Dest sync --stop 2>&1 | Out-String
         if ($out -match "Sync daemon stopped") {

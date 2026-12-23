@@ -75,6 +75,17 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      # The build-from-source scripts stop and restart the sync daemon; their
+      # helpers (daemon PID, its command line, restart arguments) are tested
+      # here on every OS, including Win32_Process on Windows.
+      - name: Test build-install.ps1 helpers
+        shell: pwsh
+        run: ./.github/scripts/test-build-install.ps1
+
+      - name: Test build-install.sh helpers
+        if: runner.os != 'Windows'
+        run: bash .github/scripts/test-build-install.sh
+
   # Optional HEIC path (system libheif, LGPL). Off the default build graph;
   # this job alone installs libheif and exercises `--features heic`.
   heic:
