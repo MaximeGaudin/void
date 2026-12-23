@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.
 - **Slack** — when the daemon started without network, your own messages were taken for those of others until it was restarted, and hooks ran on them.
 - **Slack** — `void conversations` moves a channel up as soon as a message arrives, instead of at the next catch-up.
+- **Slack** — the edit of an old message that is not in void any more no longer brings it back to the inbox, with hooks, as a new message.
 
 ## [1.6.0] - 2026-12-23
 

@@ -459,3 +459,17 @@ async fn live_messages_date_their_conversation() {
     let conv = db.get_conversation("test-slack-C1").unwrap().unwrap();
     assert_eq!(conv.last_message_at, Some(1_741_700_050));
 }
+
+/// CH-8: the edit of a message void does not have is not a new message.
+#[tokio::test]
+async fn an_edit_of_an_unknown_message_is_ignored() {
+    let connector = test_connector("http://127.0.0.1:9");
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    let edit = serde_json::json!({"event": {"type": "message", "subtype": "message_changed",
+        "channel": "C1", "message": {"type": "message", "ts": "1600000000.000100",
+                                     "user": "", "text": "edited"}}});
+    connector.handle_socket_event(&edit, &db).await;
+    let all = db.list_messages("test-slack-C1", 10, None, None).unwrap();
+    assert_eq!(all.len(), 1);
+}

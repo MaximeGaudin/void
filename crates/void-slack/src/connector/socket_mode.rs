@@ -493,14 +493,25 @@ impl SlackConnector {
         };
         match subtype {
             // An edit: the new version is in `event.message` (same `ts`).
-            // Upserting it updates body and metadata; the row is not new,
-            // so no hook fires again.
+            // Only a stored message is updated: storing the edit of one that
+            // is not (past retention, older than the backfill) would put it
+            // in the inbox and run hooks as if it were new.
             Some("message_changed") => {
-                if let Some(inner) = event.get("message") {
-                    let inner_subtype = inner.get("subtype").and_then(|v| v.as_str());
-                    if is_ingestable_subtype(inner_subtype) {
-                        self.store_live_message(inner, channel_id, db).await;
-                    }
+                let Some(inner) = event.get("message") else {
+                    return;
+                };
+                let inner_subtype = inner.get("subtype").and_then(|v| v.as_str());
+                let ts = inner.get("ts").and_then(|v| v.as_str()).unwrap_or("");
+                let external_id = super::ids::message_external_id(channel_id, ts);
+                if !is_ingestable_subtype(inner_subtype) {
+                    debug!(subtype = ?inner_subtype, "ignoring message subtype");
+                } else if matches!(
+                    db.message_exists(&self.connection_id, &external_id),
+                    Ok(false)
+                ) {
+                    debug!(external_id, "edit of a message that is not stored");
+                } else {
+                    self.store_live_message(inner, channel_id, db).await;
                 }
             }
             Some("message_deleted") => {
