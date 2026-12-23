@@ -409,6 +409,7 @@ fn slack_message_detects_thread_parent() {
         msg_type: None,
         subtype: None,
         reply_count: Some(3),
+        latest_reply: None,
         reactions: vec![],
         files: vec![],
         attachments: vec![],
@@ -423,6 +424,7 @@ fn slack_message_detects_thread_parent() {
         msg_type: None,
         subtype: None,
         reply_count: None,
+        latest_reply: None,
         reactions: vec![],
         files: vec![],
         attachments: vec![],
@@ -440,6 +442,7 @@ fn slack_message_detects_thread_parent() {
         msg_type: None,
         subtype: None,
         reply_count: None,
+        latest_reply: None,
         reactions: vec![],
         files: vec![],
         attachments: vec![],
@@ -454,6 +457,7 @@ fn slack_message_detects_thread_parent() {
         msg_type: None,
         subtype: None,
         reply_count: Some(0),
+        latest_reply: None,
         reactions: vec![],
         files: vec![],
         attachments: vec![],
@@ -560,8 +564,10 @@ async fn start_sync_runs_saved_sync_without_backfill_or_catch_up() {
     db.set_sync_state("test-slack", "backfill_done", "1")
         .unwrap();
 
-    let connector = test_connector(&server.uri());
+    let mut connector = test_connector(&server.uri());
 
+    // These tests have no socket to wait for.
+    connector.socket_timing.socket_wait = std::time::Duration::ZERO;
     run_start_sync_briefly(&connector, std::sync::Arc::new(db)).await;
 }
 
@@ -1205,8 +1211,10 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
     };
     db.upsert_message(&existing_msg).unwrap();
 
-    let connector = test_connector(&server.uri());
+    let mut connector = test_connector(&server.uri());
 
+    // These tests have no socket to wait for.
+    connector.socket_timing.socket_wait = std::time::Duration::ZERO;
     run_start_sync_briefly(&connector, db.clone()).await;
 
     let new_msg = db

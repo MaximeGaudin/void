@@ -35,6 +35,8 @@ pub(crate) struct DialogInfo<H> {
     pub kind: ConversationKind,
     /// Server-side unread count, when the dialog carries one.
     pub unread_count: Option<i64>,
+    /// Id and date of the last message.
+    pub top: Option<(i32, i64)>,
     pub handle: H,
 }
 
@@ -77,6 +79,10 @@ impl HistorySource for ClientHistory<'_> {
                 name: peer.name().map(str::to_string),
                 kind: conversation_kind(&peer),
                 unread_count,
+                top: dialog
+                    .last_message
+                    .as_ref()
+                    .map(|m| (m.id(), m.date().as_second())),
                 handle: peer,
             });
         }
@@ -279,6 +285,7 @@ mod tests {
                     name: Some(format!("chat {chat}")),
                     kind: ConversationKind::Group,
                     unread_count: Some(3),
+                    top: None,
                     handle: i,
                 })
                 .collect())

@@ -51,6 +51,17 @@ impl Database {
         Ok(())
     }
 
+    /// Record activity in a conversation at `at` (Unix seconds). An older
+    /// date than the one known changes nothing.
+    pub fn touch_conversation(&self, id: &str, at: i64) -> Result<(), DbError> {
+        self.conn()?.execute(
+            "UPDATE main.conversations SET last_message_at = ?2
+             WHERE id = ?1 AND COALESCE(last_message_at, 0) < ?2",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+
     pub fn list_conversations(
         &self,
         connection_filter: Option<&str>,

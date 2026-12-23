@@ -237,9 +237,8 @@ pub async fn send(
         }
     };
 
-    let use_daemon = is_daemon_running(store_path);
     let msg_id = via_daemon_or_direct(
-        use_daemon,
+        Daemon::for_connection(store_path, connection),
         || void_whatsapp::rpc::send_message(store_path, &connection.id, &to, content.clone()),
         || async {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
@@ -406,9 +405,8 @@ pub async fn reply(
         return Ok(OutboundResult::immediate(sent_id));
     }
 
-    let use_daemon = is_daemon_running(store_path);
     let sent_id = via_daemon_or_direct(
-        use_daemon,
+        Daemon::for_connection(store_path, connection),
         || {
             void_whatsapp::rpc::reply_message(
                 store_path,
@@ -474,7 +472,7 @@ pub async fn react(
     };
 
     let change = via_daemon_or_direct(
-        is_daemon_running(store_path),
+        Daemon::for_connection(store_path, connection),
         || void_whatsapp::rpc::react(store_path, &connection.id, request.clone()),
         || async {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
@@ -512,41 +510,88 @@ fn store_reaction(db: &Database, message_id: &str, change: Option<&ReactionChang
 ///
 /// "A daemon holds the lock" does not mean "it serves this connection": it
 /// may have been started with `--connectors slack`, or the connection failed
-/// its start-up check under `--allow-broken`. When the
-/// endpoint is missing, refuses the connection, or does not know the
-/// connection, the daemon is not using that session, so the direct route is
-/// safe and is taken instead of failing.
+/// its start-up check under `--allow-broken`. When the daemon answers that it
+/// does not know the connection, it does not use its session, so the direct
+/// route is safe.
+///
+/// No answer at all proves nothing: the endpoint is also missing while the
+/// daemon starts, or restarts its connectors after a change of config.toml.
+/// Two processes must not use one session (WhatsApp drops the first), so a
+/// connection with a session waits for the endpoint, up to `daemon.wait`.
 async fn via_daemon_or_direct<T, R, RF, D, DF>(
-    use_daemon: bool,
+    daemon: Daemon<'_>,
     rpc: R,
     direct: D,
 ) -> anyhow::Result<T>
 where
-    R: FnOnce() -> RF,
+    R: Fn() -> RF,
     RF: std::future::Future<Output = anyhow::Result<T>>,
     D: FnOnce() -> DF,
     DF: std::future::Future<Output = anyhow::Result<T>>,
 {
-    if use_daemon {
+    let give_up = tokio::time::Instant::now() + daemon.wait;
+    while is_daemon_running(daemon.store_path) {
         match rpc().await {
             Ok(v) => return Ok(v),
-            Err(e) if daemon_does_not_serve(&e) => {
+            Err(e) if is_not_registered(&e) => {
                 debug!(error = %e, "daemon does not serve this connection, sending directly");
+                break;
             }
-            Err(e) => return Err(e),
+            Err(e) if !is_unreachable(&e) => return Err(e),
+            Err(_) if !daemon.has_session => break,
+            Err(e) if tokio::time::Instant::now() >= give_up => {
+                return Err(e.context(format!(
+                    "the sync daemon is running but did not answer within {}s, so nothing was \
+                     sent. It may be starting: try again, or run `void sync restart`",
+                    daemon.wait.as_secs()
+                )));
+            }
+            Err(e) => {
+                debug!(error = %e, "the daemon does not answer yet");
+                tokio::time::sleep(DAEMON_POLL).await;
+            }
         }
     }
     direct().await
 }
 
-/// RPC errors meaning the daemon does not serve the connection (as opposed
-/// to a send that failed): no endpoint, connection refused, or connection not
-/// registered.
-fn daemon_does_not_serve(e: &anyhow::Error) -> bool {
-    let msg = format!("{e:#}");
-    msg.contains("failed to connect to WhatsApp RPC")
-        // "no WhatsApp connection registered for" from daemons before WA-16.
-        || msg.contains("connection registered for")
+/// How long a write waits for a daemon that is starting.
+const DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The daemon a write may go through.
+struct Daemon<'a> {
+    store_path: &'a Path,
+    /// Whether the connection keeps a session that two processes must not
+    /// use at once.
+    has_session: bool,
+    wait: std::time::Duration,
+}
+
+impl<'a> Daemon<'a> {
+    fn for_connection(
+        store_path: &'a Path,
+        connection: &void_core::config::ConnectionConfig,
+    ) -> Self {
+        let connector = connection.connector_type.as_str();
+        Self {
+            store_path,
+            has_session: [void_whatsapp::CONNECTOR_ID, void_telegram::CONNECTOR_ID]
+                .contains(&connector),
+            wait: DAEMON_WAIT,
+        }
+    }
+}
+
+/// No endpoint, or nobody behind it.
+fn is_unreachable(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("failed to connect to WhatsApp RPC")
+}
+
+/// The daemon answered that it does not serve the connection.
+fn is_not_registered(e: &anyhow::Error) -> bool {
+    // "no WhatsApp connection registered for" from daemons before WA-16.
+    format!("{e:#}").contains("connection registered for")
 }
 
 /// Who a reply reaches, for the agent allow-lists and the journal: the
@@ -682,7 +727,7 @@ pub async fn forward(
         bcc: params.bcc,
     };
     via_daemon_or_direct(
-        is_daemon_running(store_path),
+        Daemon::for_connection(store_path, connection),
         || {
             void_whatsapp::rpc::forward_message(
                 store_path,
@@ -2163,29 +2208,76 @@ type = "slack"
         assert_eq!(scheduled_thread_ts(&msg, true), Some("1700000000.000100"));
     }
 
-    #[test]
-    fn whatsapp_send_falls_back_when_the_daemon_has_no_endpoint() {
-        // The real client error for a store whose daemon serves no socket.
+    /// A store whose daemon lock is held, as by a running daemon.
+    fn locked_store() -> (tempfile::TempDir, void_core::sync::FileLock) {
         let store = tempfile::tempdir().unwrap();
-        let content = MessageContent::Text {
-            body: "hi".into(),
-            subject: None,
-            append_signature: false,
-            signature_from: None,
-            cc: None,
-            bcc: None,
-        };
+        let lock = void_core::sync::FileLock::acquire(&store.path().join("LOCK")).unwrap();
+        (store, lock)
+    }
+
+    fn daemon(store: &Path, has_session: bool) -> Daemon<'_> {
+        Daemon {
+            store_path: store,
+            has_session,
+            wait: std::time::Duration::from_millis(600),
+        }
+    }
+
+    /// The real client error for a store whose daemon serves no socket.
+    async fn no_endpoint(store: &Path) -> anyhow::Result<String> {
+        void_whatsapp::rpc::send_message(store, "wa", "336", MessageContent::from_text("hi")).await
+    }
+
+    #[test]
+    fn a_connection_without_session_does_not_wait_for_the_endpoint() {
+        let (store, _lock) = locked_store();
         let id = run(via_daemon_or_direct(
-            true,
-            || void_whatsapp::rpc::send_message(store.path(), "wa", "336", content.clone()),
+            daemon(store.path(), false),
+            || no_endpoint(store.path()),
             || async { Ok("direct-id".to_string()) },
         ))
         .unwrap();
         assert_eq!(id, "direct-id");
+    }
 
-        // Not registered in the daemon: also direct.
+    /// CH-7: the endpoint is missing while the daemon restarts its connectors.
+    #[test]
+    fn a_session_is_never_opened_next_to_a_running_daemon() {
+        let (store, _lock) = locked_store();
+        let err = run(via_daemon_or_direct::<String, _, _, _, _>(
+            daemon(store.path(), true),
+            || no_endpoint(store.path()),
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("did not answer"), "{err:#}");
+
+        // Back before the end of the wait: sent through the daemon.
+        let calls = std::cell::Cell::new(0);
         let id = run(via_daemon_or_direct(
-            true,
+            daemon(store.path(), true),
+            || {
+                calls.set(calls.get() + 1);
+                let ready = calls.get() > 1;
+                let store = store.path();
+                async move {
+                    if ready {
+                        return Ok("rpc-id".to_string());
+                    }
+                    no_endpoint(store).await
+                }
+            },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap();
+        assert_eq!((id.as_str(), calls.get()), ("rpc-id", 2));
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_serve_the_connection_leaves_it_to_the_command() {
+        let (store, lock) = locked_store();
+        let id = run(via_daemon_or_direct(
+            daemon(store.path(), true),
             || async { anyhow::bail!("no WhatsApp connection registered for 'wa'") },
             || async { Ok("direct-id".to_string()) },
         ))
@@ -2195,12 +2287,22 @@ type = "slack"
         // A real send failure from the daemon is not retried directly (that
         // would open a second session next to the daemon's).
         let err = run(via_daemon_or_direct::<String, _, _, _, _>(
-            true,
+            daemon(store.path(), true),
             || async { anyhow::bail!("recipient not on WhatsApp") },
             || async { panic!("must not send directly") },
         ))
         .unwrap_err();
         assert!(err.to_string().contains("recipient"));
+
+        // No daemon: straight away.
+        drop(lock);
+        let id = run(via_daemon_or_direct(
+            daemon(store.path(), true),
+            || async { panic!("no daemon to ask") },
+            || async { Ok("direct-id".to_string()) },
+        ))
+        .unwrap();
+        assert_eq!(id, "direct-id");
     }
 
     #[test]

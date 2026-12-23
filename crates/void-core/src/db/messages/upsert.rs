@@ -105,7 +105,12 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
 
 /// Metadata keys written by void itself (file cache state), never by a
 /// connector's server data.
-const LOCAL_KEYS: &[&str] = &["local_path", "download_skipped"];
+const LOCAL_KEYS: &[&str] = &[
+    "local_path",
+    "download_skipped",
+    "download_skip_reason",
+    "download_attempts",
+];
 
 /// The connector's fresh metadata, with void's local keys carried over from the
 /// stored metadata wherever the fresh value does not set them.

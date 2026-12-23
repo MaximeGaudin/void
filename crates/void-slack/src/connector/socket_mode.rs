@@ -17,6 +17,7 @@ use crate::api::{SlackConversation, SlackMessage};
 use crate::connector::mapping::{
     assign_time_window_context, map_conversation, map_message_cached, TIME_WINDOW_SECS,
 };
+use crate::connector::sync::BACKFILL_DONE_KEY;
 use crate::connector::SlackConnector;
 
 /// Wall-clock idle timeout for the WebSocket connection. We use `SystemTime`
@@ -41,6 +42,17 @@ pub(crate) struct SocketTiming {
     /// First reconnect delay after a failure; doubles up to `backoff_max`.
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    /// How long the first pass over the history waits for the socket, so that
+    /// no message falls between the two.
+    pub socket_wait: Duration,
+    /// Shortest time between the starts of two passes over the history, so
+    /// that a socket that keeps dropping does not re-poll the workspace each
+    /// time.
+    pub history_gap: Duration,
+    /// Wait before a failed pass is tried again; doubles up to
+    /// `history_retry_max`.
+    pub history_retry: Duration,
+    pub history_retry_max: Duration,
 }
 
 impl Default for SocketTiming {
@@ -49,6 +61,10 @@ impl Default for SocketTiming {
             connect_timeout: Duration::from_secs(15),
             backoff_base: Duration::from_secs(5),
             backoff_max: Duration::from_secs(300),
+            socket_wait: Duration::from_secs(15),
+            history_gap: Duration::from_secs(60),
+            history_retry: Duration::from_secs(10),
+            history_retry_max: Duration::from_secs(600),
         }
     }
 }
@@ -56,12 +72,21 @@ impl Default for SocketTiming {
 impl SocketTiming {
     /// Delay before the next attempt after `failures` consecutive failures.
     pub(crate) fn backoff(&self, failures: u32) -> Duration {
-        let factor = 1u32 << failures.saturating_sub(1).min(16);
-        self.backoff_base
-            .saturating_mul(factor)
-            .min(self.backoff_max)
+        doubling(self.backoff_base, failures).min(self.backoff_max)
+    }
+
+    fn history_backoff(&self, failures: u32) -> Duration {
+        doubling(self.history_retry, failures).min(self.history_retry_max)
     }
 }
+
+fn doubling(base: Duration, failures: u32) -> Duration {
+    base.saturating_mul(1u32 << failures.saturating_sub(1).min(16))
+}
+
+/// Passes that read everything but some conversations are tried again this
+/// many times: a conversation can fail for good.
+const INCOMPLETE_RETRIES: u32 = 3;
 
 /// `apps.connections.open` errors that retrying cannot fix.
 pub(crate) fn is_fatal_socket_error(err: &crate::error::SlackError) -> bool {
@@ -76,10 +101,12 @@ pub(crate) fn is_fatal_socket_error(err: &crate::error::SlackError) -> bool {
     matches!(err, crate::error::SlackError::Api(msg) if FATAL.iter().any(|f| msg.contains(f)))
 }
 
-/// Work handed from the socket loop to the catch-up worker on disconnect.
+/// Work handed from the socket loop to the history worker.
 #[derive(Default)]
 struct ReconnectWork {
-    notify: tokio::sync::Notify,
+    /// The socket is connected: what was sent before is to be read from the
+    /// history.
+    connected: tokio::sync::Notify,
     /// Re-verify event subscriptions (set after an idle timeout).
     repair: std::sync::atomic::AtomicBool,
 }
@@ -87,11 +114,12 @@ struct ReconnectWork {
 impl SlackConnector {
     /// Run Socket Mode until cancelled.
     ///
-    /// After a disconnect the socket is reopened right away; the catch-up of
-    /// what was missed (history, saved items, event-subscription repair)
-    /// runs concurrently in a worker, so real-time delivery is never down
-    /// for the length of a workspace re-poll. Upserts are idempotent, so the
-    /// overlap between the catch-up and the live socket is harmless.
+    /// The history (backfill or catch-up, saved items, event-subscription
+    /// repair) is read by a worker beside the socket, at start and after each
+    /// reconnection, so real-time delivery is never down for the length of a
+    /// workspace re-poll. It starts once the socket is connected: before, the
+    /// network can still be down, and what is sent until then would be
+    /// missed. Upserts are idempotent, so the overlap is harmless.
     pub(crate) async fn run_socket_mode(
         &self,
         db: &Database,
@@ -108,50 +136,81 @@ impl SlackConnector {
             stop.cancel();
             result
         };
-        let worker = self.reconnect_worker(db, &stop, &work);
+        let worker = self.history_worker(db, &stop, &work);
         let downloader = self.download_worker(db, &stop);
         let (result, (), ()) = tokio::join!(socket, worker, downloader);
         result
     }
 
-    /// Catch-up worker: waits for a disconnect signal, then catches up.
-    /// Signals that arrive while it is busy are coalesced into one more run.
-    async fn reconnect_worker(
-        &self,
-        db: &Database,
-        stop: &CancellationToken,
-        work: &ReconnectWork,
-    ) {
+    /// Read the history until stopped (which also interrupts any rate-limit
+    /// wait).
+    async fn history_worker(&self, db: &Database, stop: &CancellationToken, work: &ReconnectWork) {
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = self.read_history(db, work) => {}
+        }
+    }
+
+    /// One pass at start, then one after each connection of the socket. A
+    /// failed pass is tried again after a growing delay, or as soon as the
+    /// socket is back. Connections during a pass count for one more pass.
+    async fn read_history(&self, db: &Database, work: &ReconnectWork) {
+        let timing = self.socket_timing;
+        // Bounded in time, so a hung manifest call only delays the history.
+        if self.app_id.is_some() {
+            self.check_event_subscriptions_bounded().await;
+        }
+        let _ = tokio::time::timeout(timing.socket_wait, work.connected.notified()).await;
+
+        let mut failures = 0u32;
+        // Only the start (and its retries) imports the first week.
+        let mut starting = true;
         loop {
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = work.notify.notified() => {}
+            let started = tokio::time::Instant::now();
+            if work.repair.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.repair_event_subscriptions().await;
             }
-            let repair = work.repair.swap(false, std::sync::atomic::Ordering::SeqCst);
-            let job = async {
-                if repair {
-                    self.repair_event_subscriptions().await;
-                }
-                if let Err(e) = self.catch_up(db).await {
-                    warn!(
-                        connection_id = %self.connection_id,
-                        error = %e,
-                        "catch-up after reconnect failed"
-                    );
-                }
-                if let Err(e) = self.sync_saved(db).await {
-                    warn!(
-                        connection_id = %self.connection_id,
-                        error = %e,
-                        "saved sync after reconnect failed"
-                    );
+            let retry = match self.history_pass(db, starting).await {
+                Ok(0) => false,
+                Ok(_) => failures < INCOMPLETE_RETRIES,
+                Err(e) => {
+                    warn!(connection_id = %self.connection_id, error = %e, "reading the Slack history failed, will retry");
+                    true
                 }
             };
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = job => {}
+            if retry {
+                failures += 1;
+                let delay = timing.history_backoff(failures);
+                let _ = tokio::time::timeout(delay, work.connected.notified()).await;
+                tokio::time::sleep_until(started + timing.history_retry).await;
+            } else {
+                failures = 0;
+                starting = false;
+                work.connected.notified().await;
+                tokio::time::sleep_until(started + timing.history_gap).await;
             }
         }
+    }
+
+    /// Read what the socket did not deliver. Returns the number of
+    /// conversations that could not be read.
+    async fn history_pass(&self, db: &Database, starting: bool) -> anyhow::Result<usize> {
+        let backfill_done = db
+            .get_sync_state(&self.connection_id, BACKFILL_DONE_KEY)?
+            .is_some();
+        let failed = if starting && !backfill_done {
+            let failed = self.backfill(db).await?;
+            if failed == 0 {
+                db.set_sync_state(&self.connection_id, BACKFILL_DONE_KEY, "1")?;
+            }
+            failed
+        } else {
+            self.catch_up(db).await?
+        };
+        if let Err(e) = self.sync_saved(db).await {
+            warn!(connection_id = %self.connection_id, error = %e, "saved sync failed (non-fatal)");
+        }
+        Ok(failed)
     }
 
     /// Background file downloader: fetches attachments of stored messages
@@ -215,6 +274,14 @@ impl SlackConnector {
                     continue;
                 }
             };
+
+            // Unless it is known already: Slack answers now, while it may not
+            // have at start. Without it the user's own messages look like
+            // those of others.
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = self.load_self_user_id() => {}
+            }
 
             info!(connection_id = %self.connection_id, "connecting to Slack Socket Mode");
 
@@ -296,6 +363,7 @@ impl SlackConnector {
                                 match msg_type {
                                     "hello" => {
                                         void_core::status!("[slack:{}] Socket Mode handshake OK", self.connection_id);
+                                        work.connected.notify_one();
                                     }
                                     "disconnect" => {
                                         let reason = envelope.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -346,13 +414,7 @@ impl SlackConnector {
             if idle_timeout_triggered {
                 work.repair.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            // Catch up concurrently; reconnect now.
-            work.notify.notify_one();
-
-            void_core::status!(
-                "[slack:{}] reconnecting Socket Mode (catching up missed messages in the background)",
-                self.connection_id
-            );
+            void_core::status!("[slack:{}] reconnecting Socket Mode", self.connection_id);
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
                 _ = tokio::time::sleep(RECONNECT_DELAY) => {}
@@ -431,14 +493,27 @@ impl SlackConnector {
         };
         match subtype {
             // An edit: the new version is in `event.message` (same `ts`).
-            // Upserting it updates body and metadata; the row is not new,
-            // so no hook fires again.
+            // Only a stored message is updated: storing the edit of one that
+            // is not (past retention, older than the backfill) would put it
+            // in the inbox and run hooks as if it were new.
             Some("message_changed") => {
-                if let Some(inner) = event.get("message") {
-                    let inner_subtype = inner.get("subtype").and_then(|v| v.as_str());
-                    if is_ingestable_subtype(inner_subtype) {
-                        self.store_live_message(inner, channel_id, db).await;
-                    }
+                let Some(inner) = event.get("message") else {
+                    return;
+                };
+                let inner_subtype = inner.get("subtype").and_then(|v| v.as_str());
+                let ts = inner.get("ts").and_then(|v| v.as_str()).unwrap_or("");
+                let external_id = super::ids::message_external_id(channel_id, ts);
+                if inner_subtype == Some(TOMBSTONE) {
+                    self.delete_live_message(db, channel_id, ts);
+                } else if !is_ingestable_subtype(inner_subtype) {
+                    debug!(subtype = ?inner_subtype, "ignoring message subtype");
+                } else if matches!(
+                    db.message_exists(&self.connection_id, &external_id),
+                    Ok(false)
+                ) {
+                    debug!(external_id, "edit of a message that is not stored");
+                } else {
+                    self.store_live_message(inner, channel_id, db).await;
                 }
             }
             Some("message_deleted") => {
@@ -468,7 +543,7 @@ impl SlackConnector {
         let change = ReactionChange::Named {
             name: name.to_string(),
             user: user.to_string(),
-            is_from_me: self.self_user_id.get().is_some_and(|me| me == user),
+            is_from_me: self.self_user_id.get().map(|me| me == user),
             added,
             changed: true,
         };
@@ -483,7 +558,7 @@ impl SlackConnector {
     }
 
     /// Remove a message deleted in Slack (only if it belongs to `channel_id`).
-    fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str) {
+    pub(crate) fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str) {
         let conv_id = format!("{}-{}", self.connection_id, channel_id);
         let external_id = super::ids::message_external_id(channel_id, ts);
         // A row not yet migrated still carries the bare ts.
@@ -570,6 +645,9 @@ impl SlackConnector {
         // a large attachment never stalls the socket read loop.
         match self.upsert_slack_message(db, &message) {
             Ok(_) => {
+                if let Err(e) = db.touch_conversation(&conv.id, message.timestamp) {
+                    warn!(connection_id = %self.connection_id, error = %e, "failed to date the Slack conversation");
+                }
                 if message
                     .metadata
                     .as_ref()
@@ -577,25 +655,21 @@ impl SlackConnector {
                 {
                     self.downloads_wanted.notify_one();
                 }
-                let conv_name = conv.name.clone().unwrap_or_else(|| channel_id.to_string());
-                let time = chrono::DateTime::from_timestamp(message.timestamp, 0)
-                    .map(|utc| utc.with_timezone(&chrono::Local))
-                    .map(|local| local.format("%Y-%m-%d %H:%M:%S %Z").to_string())
-                    .unwrap_or_default();
+                // Message text stays out of the daemon log (a plain file in
+                // the store) unless debug logging is on.
                 let preview: String = message
                     .body
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
+                    .iter()
+                    .flat_map(|b| b.chars())
                     .take(80)
                     .collect();
-                void_core::status!(
-                    "[slack:{}] {} {} — {}: {}",
-                    self.connection_id,
-                    time,
-                    conv_name,
-                    message.sender_name.as_deref().unwrap_or(&message.sender),
-                    preview
+                debug!(
+                    connection_id = %self.connection_id,
+                    timestamp = message.timestamp,
+                    conversation = %conv.name.as_deref().unwrap_or(channel_id),
+                    sender = %message.sender_name.as_deref().unwrap_or(&message.sender),
+                    preview,
+                    "stored Slack message"
                 );
             }
             Err(e) => {
@@ -748,6 +822,11 @@ impl SlackConnector {
         }
     }
 }
+
+/// Subtype of what is left of a deleted message that has replies. Slack does
+/// not document it; clients report it in `message_changed` events, with the
+/// text "This message was deleted.".
+pub(crate) const TOMBSTONE: &str = "tombstone";
 
 /// Message subtypes stored as messages (the rest are channel events).
 pub(crate) fn is_ingestable_subtype(subtype: Option<&str>) -> bool {

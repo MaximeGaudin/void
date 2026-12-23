@@ -117,6 +117,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, a post with many answered comments is now read over several hours. It started over each time, used all the requests, delayed new messages and kept invitations and archived conversations from being read.
 - **LinkedIn** — without Unipile, a conversation you archive on LinkedIn after void read it now leaves `void inbox` too, within a day, unless it has a message you did not open there. See docs/connectors.md.
 - **LinkedIn** — without Unipile, a message that came just before you archived its conversation is no longer lost among the archived ones: it shows in `void inbox`.
+- **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
+
+### Changed
+
+- **Slack, Telegram** — the text of messages is no longer written to the log of the daemon, as for WhatsApp. `-v` still shows the beginning of each message.
+
+### Fixed
+
+- **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.
+- **Slack** — when the daemon started without network, your own messages were taken for those of others until it was restarted, and hooks ran on them.
+- **Slack** — `void conversations` moves a channel up as soon as a message arrives, instead of at the next catch-up.
+- **Slack, Telegram** — the edit of an old message that is not in void any more no longer brings it back to the inbox, with hooks, as a new message.
+- **Slack** — deleting a message that has replies removes it from void too.
+- **Slack** — the first reply to a message, sent while the daemon was stopped, is no longer missed. Edits, reactions and deletions of the two days before the last message read are picked up too.
+- **Slack** — a file that cannot be downloaded is given up after five attempts, also when its message is synced again in between.
+- **Slack** — Slack's sign-in page is no longer saved in place of a file when the app may not read files: `void download` and the daemon say which scope is missing. The pages already saved are removed, and the files downloaded once the scope is there.
+- **WhatsApp, Telegram** — a command that sends while the daemon restarts its connections (after a change of `config.toml`) waits for it, 15 seconds at most, instead of opening the same session a second time, which could disconnect the daemon.
+- **Telegram** — messages deleted in a small group are removed from void also when the number of the group starts with 100.
+- **Telegram** — a picture named `IMG_1234.JPG`, in capitals, is sent as a picture and no longer as a document.
+- **Telegram** — the profile picture of someone who removed it goes away.
+- **Telegram** — a message that Telegram sends again after a restart no longer counts twice as unread.
+- **Telegram** — text messages that Telegram announces in its short form (private chats and small groups), and those sent with `void send` while the daemon runs, are stored. They were dropped, without a trace in the log.
+- **Telegram** — after a long time offline, the messages that Telegram does not send because there are too many are read from the history of each chat: the last 500 per chat and 5,000 in all. They were skipped silently.
 
 ## [1.6.0] - 2026-12-23
 

@@ -18,6 +18,26 @@ pub(crate) fn transfer_timeout(size: Option<u64>) -> std::time::Duration {
 }
 use crate::error::SlackError;
 
+/// Without the scope `files:read`, Slack redirects a file to its sign-in page
+/// and answers 200: that page must not be taken for the file.
+fn refuse_sign_in_page(
+    resp: &reqwest::Response,
+    requested: &str,
+    is_html: bool,
+) -> Result<(), SlackError> {
+    let got_html = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"));
+    let moved =
+        reqwest::Url::parse(requested).is_ok_and(|asked| asked.host_str() != resp.url().host_str());
+    if got_html && (!is_html || moved) {
+        return Err(SlackError::NoFileAccess);
+    }
+    Ok(())
+}
+
 impl SlackApiClient {
     pub async fn chat_post_message(
         &self,
@@ -225,7 +245,8 @@ impl SlackApiClient {
     }
 
     /// Download a file from a Slack `url_private` URL using bearer-token auth.
-    pub async fn download_file(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+    /// `is_html` tells whether the file itself is a web page.
+    pub async fn download_file(&self, url: &str, is_html: bool) -> anyhow::Result<Vec<u8>> {
         let resp = self
             .http
             .get(url)
@@ -237,6 +258,7 @@ impl SlackApiClient {
         if !status.is_success() {
             anyhow::bail!("Slack file download failed (HTTP {status}): {url}");
         }
+        refuse_sign_in_page(&resp, url, is_html)?;
         Ok(resp.bytes().await?.into())
     }
 
@@ -249,6 +271,7 @@ impl SlackApiClient {
         dest: &std::path::Path,
         expected_size: Option<u64>,
         max_bytes: u64,
+        is_html: bool,
     ) -> anyhow::Result<u64> {
         use tokio::io::AsyncWriteExt;
 
@@ -263,6 +286,7 @@ impl SlackApiClient {
         if !status.is_success() {
             anyhow::bail!("Slack file download failed (HTTP {status}): {url}");
         }
+        refuse_sign_in_page(&resp, url, is_html)?;
         let tmp = dest.with_extension("part");
         let mut out = tokio::fs::File::create(&tmp).await?;
         let mut written = 0u64;

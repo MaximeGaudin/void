@@ -1,6 +1,9 @@
 //! Slack file metadata and local download helpers.
 
+use void_core::db::Database;
+
 use crate::api::SlackFile;
+use crate::connector::SlackConnector;
 
 /// Build the `metadata.files[]` entry stored on messages.
 pub(crate) fn file_metadata_entry(f: &SlackFile) -> serde_json::Value {
@@ -17,6 +20,79 @@ pub(crate) fn file_metadata_entry(f: &SlackFile) -> serde_json::Value {
         "is_external": f.is_external,
         "external_type": f.external_type,
     })
+}
+
+/// Whether the file is a web page, by what Slack says of it.
+pub(crate) fn is_html(file: &serde_json::Value) -> bool {
+    file["mimetype"]
+        .as_str()
+        .is_some_and(|m| m.starts_with("text/html") || m.starts_with("application/xhtml"))
+}
+
+/// Whether a cached file is a web page although its name says otherwise.
+fn is_misnamed_page(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let named_html = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"));
+    let mut start = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(256).read_to_end(&mut start));
+    if named_html || read.is_err() {
+        return false;
+    }
+    let start = String::from_utf8_lossy(&start).to_ascii_lowercase();
+    let start = start.trim_start();
+    start.starts_with("<!doctype html") || start.starts_with("<html")
+}
+
+/// `sync_state` key set once [`SlackConnector::drop_saved_sign_in_pages`] ran.
+const PAGES_DROPPED_KEY: &str = "sign_in_pages_dropped";
+
+impl SlackConnector {
+    /// Once per connection: earlier versions saved Slack's sign-in page as the
+    /// file when the app could not read files. Forget those, so that they are
+    /// downloaded.
+    pub(crate) fn drop_saved_sign_in_pages(&self, db: &Database) -> anyhow::Result<usize> {
+        let id = &self.connection_id;
+        if db.get_sync_state(id, PAGES_DROPPED_KEY)?.is_some() {
+            return Ok(0);
+        }
+        let pages: std::collections::HashSet<std::path::PathBuf> =
+            std::fs::read_dir(self.files_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| is_misnamed_page(path))
+                .collect();
+        if !pages.is_empty() {
+            let is_page = |file: &serde_json::Value| {
+                let path = file["local_path"].as_str().map(std::path::Path::new);
+                !is_html(file) && path.is_some_and(|p| pages.contains(p))
+            };
+            for conv in db.list_conversations(Some(id), Some("slack"), i64::MAX, true)? {
+                for msg in db.list_messages(&conv.id, i64::MAX, None, None)? {
+                    let files = msg.metadata.as_ref().and_then(|m| m["files"].as_array());
+                    if !files.into_iter().flatten().any(is_page) {
+                        continue;
+                    }
+                    db.edit_message_metadata(&msg.id, |meta| {
+                        for file in meta["files"].as_array_mut().into_iter().flatten() {
+                            if is_page(file) {
+                                file.as_object_mut().map(|f| f.remove("local_path"));
+                            }
+                        }
+                    })?;
+                }
+            }
+            for page in &pages {
+                let _ = std::fs::remove_file(page);
+            }
+        }
+        db.set_sync_state(id, PAGES_DROPPED_KEY, "1")?;
+        Ok(pages.len())
+    }
 }
 
 /// Longest file name kept (bytes); longer names are cut on a char boundary.

@@ -59,6 +59,10 @@ app_token = "xapp-1-..."
 user_token = "xoxp-..."
 ```
 
+### Files
+
+Files shared in a conversation are downloaded only if the Slack app has the user scope `files:read`. `void setup` did not ask for it up to void 1.6.0. If your app does not have it, add it at <https://api.slack.com/apps> under **OAuth & Permissions → User Token Scopes**, reinstall the app in the workspace, and give the new user token to `void setup` if Slack shows another one. The daemon then downloads the files it is missing at its next catch-up.
+
 ### Reactions
 
 `void react` needs the user scope `reactions:write`, and reading reactions `reactions:read`; `void setup` asks for both. The reactions of others are stored live when the app also subscribes to the events `reaction_added` and `reaction_removed` (**Event Subscriptions → Subscribe to events on behalf of users**).
