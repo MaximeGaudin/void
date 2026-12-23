@@ -367,3 +367,44 @@ async fn refused_directory_events_fall_back_to_the_message_events() {
     .await
     .unwrap();
 }
+
+/// A refused `emoji_changed` does not cost the reaction events.
+#[tokio::test]
+async fn refused_emoji_event_keeps_the_other_optional_events() {
+    use wiremock::matchers::body_string_contains;
+    let mock_server = MockServer::start().await;
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    Mock::given(path("/tooling.tokens.rotate"))
+        .respond_with(ok(serde_json::json!({
+            "ok": true, "token": "xoxe.xoxp-a", "refresh_token": "xoxe-r"
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(path("/apps.manifest.export"))
+        .respond_with(ok(serde_json::json!({
+            "ok": true,
+            "manifest": manifest_with_user_scopes(&["reactions:read", "emoji:read"])
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(path("/apps.manifest.update"))
+        .and(body_string_contains("emoji_changed"))
+        .respond_with(ok(
+            serde_json::json!({ "ok": false, "error": "invalid_manifest" }),
+        ))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(path("/apps.manifest.update"))
+        .and(body_string_contains("reaction_added"))
+        .respond_with(ok(serde_json::json!({ "ok": true })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let mut token = Some("xoxe-old".to_string());
+    let base = mock_server.uri();
+    ensure_event_subscriptions_with_url(&mut token, "A1", "work", &base, &mut |_: &str| {})
+        .await
+        .unwrap();
+}

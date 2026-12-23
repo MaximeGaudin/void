@@ -18,14 +18,16 @@ const EXPECTED_USER_EVENTS: &[&str] = &[
 ];
 
 /// Events that are useful but not required, by the user scope Slack demands
-/// for them: they keep the live user directory (SLK-12) and the reactions of
-/// stored messages current. `void setup` asks for these scopes; the events are
-/// added only when the exported manifest shows the scope, and dropped again if
-/// Slack still refuses the update, so they can never block the message-event
-/// repair.
+/// for them: they keep the live user directory (SLK-12), the reactions of
+/// stored messages and the list of custom emoji current. `void setup` asks
+/// for these scopes; the events are added only when the exported manifest
+/// shows the scope, and dropped again if Slack still refuses the update, so
+/// they can never block the message-event repair.
 const OPTIONAL_USER_EVENTS: &[(&str, &[&str])] = &[
     ("users:read", &["user_change", "team_join"]),
     ("reactions:read", &["reaction_added", "reaction_removed"]),
+    // Last: the first to be given up when Slack refuses the update.
+    ("emoji:read", &["emoji_changed"]),
 ];
 
 // ---------------------------------------------------------------------------
@@ -210,7 +212,11 @@ pub(crate) fn grants_user_scope(manifest: &serde_json::Value, scope: &str) -> bo
 /// Add the [`OPTIONAL_USER_EVENTS`] whose scope the app holds to the user
 /// events. Returns whether the manifest changed.
 pub(crate) fn add_optional_events(manifest: &mut serde_json::Value) -> bool {
-    let wanted: Vec<&str> = OPTIONAL_USER_EVENTS
+    add_events(manifest, OPTIONAL_USER_EVENTS)
+}
+
+fn add_events(manifest: &mut serde_json::Value, optional: &[(&str, &[&str])]) -> bool {
+    let wanted: Vec<&str> = optional
         .iter()
         .filter(|(scope, _)| grants_user_scope(manifest, scope))
         .flat_map(|(_, events)| events.iter().copied())
@@ -304,20 +310,25 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
     let events_present = has_expected_events(&manifest);
     patch_event_subscriptions(&mut manifest);
     let required_only = manifest.clone();
-    if add_optional_events(&mut manifest) {
-        if let Err(e) =
-            update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await
-        {
-            info!(
-                connection_id,
-                "manifest update with user directory and reaction events refused ({e:#}); retrying without them"
-            );
-            update_manifest_with_url(&http, base_url, &rotated.token, app_id, &required_only)
-                .await?;
+    let mut without_emoji = manifest.clone();
+    add_events(
+        &mut without_emoji,
+        &OPTIONAL_USER_EVENTS[..OPTIONAL_USER_EVENTS.len() - 1],
+    );
+    add_optional_events(&mut manifest);
+    // With every optional event, then fewer: one that Slack refuses must not
+    // cost the others.
+    let mut attempts = vec![manifest, without_emoji, required_only];
+    attempts.dedup();
+    let mut result = Ok(());
+    for attempt in &attempts {
+        result = update_manifest_with_url(&http, base_url, &rotated.token, app_id, attempt).await;
+        match &result {
+            Ok(()) => break,
+            Err(e) => info!(connection_id, "manifest update refused ({e:#})"),
         }
-    } else {
-        update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await?;
     }
+    result?;
 
     if events_present {
         void_core::status!(
