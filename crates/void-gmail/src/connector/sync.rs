@@ -688,8 +688,11 @@ pub(crate) fn display_body(
 /// pin the history cursor.
 pub(crate) fn is_transient(e: &GmailError) -> bool {
     match e {
-        GmailError::Status { status, .. } => {
+        GmailError::Status { status, message } => {
             status.is_server_error()
+                // Gmail answers 403, not 429, when the quota is spent.
+                || (*status == reqwest::StatusCode::FORBIDDEN
+                    && crate::error::is_retryable_quota_body(message))
                 || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
                 || *status == reqwest::StatusCode::UNAUTHORIZED
         }
