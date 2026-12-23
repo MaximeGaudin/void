@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — mail that arrives while the computer sleeps, while `void sync` restarts, or just before the hourly inbox refresh now fires `new_message` hooks (still subject to `max_message_age_secs`).
 - **Gmail** — a long email whose text could not be downloaded at first (server error, network) is now downloaded at the next poll, instead of keeping its short preview as its text for good.
 - **Gmail** — a network failure while reading the changes no longer delays a new email, or the archive of a thread, until the next hourly refresh.
+- **GitHub** — the first notification received after connecting an account with an empty inbox now fires `new_message` hooks.
 
 ## [1.6.0] - 2026-12-23
 
