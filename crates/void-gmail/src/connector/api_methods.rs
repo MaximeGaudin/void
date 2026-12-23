@@ -5,6 +5,7 @@ use tracing::warn;
 
 use crate::api::GmailApiClient;
 use crate::auth;
+use crate::error::GmailError;
 use void_core::db::Database;
 
 use super::GmailConnector;
@@ -845,19 +846,16 @@ pub(crate) async fn resolve_body_part(
     inline: Option<String>,
     attachment_id: Option<String>,
     charset: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+) -> Result<Option<String>, GmailError> {
     if let Some(body) = inline.filter(|s| !s.is_empty()) {
         return Ok(Some(body));
     }
     let Some(attachment_id) = attachment_id else {
         return Ok(None);
     };
-    let resp = api
-        .get_attachment(message_id, &attachment_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
+    let resp = api.get_attachment(message_id, &attachment_id).await?;
     let data = resp
         .data
-        .ok_or_else(|| anyhow::anyhow!("message body attachment has no data"))?;
+        .ok_or_else(|| GmailError::Parse("message body attachment has no data".into()))?;
     Ok(crate::api::decode_attachment_data(&data, charset))
 }

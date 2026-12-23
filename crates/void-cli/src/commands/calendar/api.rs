@@ -64,9 +64,12 @@ pub(super) async fn run_search(args: &SearchEventArgs) -> anyhow::Result<()> {
         .map(|d| time_args::range_end(d, "--to").and_then(time_args::ts_to_local_rfc3339))
         .transpose()?;
 
-    let events = connector
+    let (events, errors) = connector
         .search_events(&args.query, time_min.as_deref(), time_max.as_deref(), &db)
         .await?;
+    for error in errors {
+        eprintln!("Warning: calendar not searched: {error}");
+    }
 
     emit(events)
 }

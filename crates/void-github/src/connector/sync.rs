@@ -111,9 +111,14 @@ pub(super) async fn poll_github(
     if cancel.is_cancelled() {
         return Ok(None);
     }
+    // An empty inbox leaves an empty cursor; up to 1.6.0 it left none, but
+    // `Last-Modified` tells that a sync completed.
     let first_notifications = db
         .get_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY)?
-        .is_none();
+        .is_none()
+        && db
+            .get_sync_state(connection_id, NOTIFICATIONS_LAST_MODIFIED_KEY)?
+            .is_none();
     let poll_interval = quiet_if(
         first_notifications,
         sync_notifications(client, db, connection_id, reasons),
@@ -192,9 +197,18 @@ async fn sync_review_requests(
     db: &Arc<Database>,
     connection_id: &str,
 ) -> anyhow::Result<()> {
-    let prs = client.review_requested_prs().await?;
+    let (prs, complete) = client.review_requested_prs().await?;
     let previous = load_seen(db, connection_id, REVIEW_SEEN_KEY)?;
     let mut seen = HashSet::new();
+    if !complete {
+        // A request missing from a partial answer is not gone: without this
+        // it would count as asked again once the search is complete.
+        warn!(
+            connection_id,
+            "GitHub returned a partial list of review requests"
+        );
+        seen.extend(previous.iter().flatten().cloned());
+    }
     for pr in prs {
         let repo_full_name = repo_full_name_from_url(&pr.repository_url)
             .unwrap_or_else(|| "unknown/unknown".to_string());
@@ -251,8 +265,9 @@ async fn sync_review_requests(
                 &external_id,
             )
         };
-        db.upsert_message(&msg)?;
+        // First: a message found stored is not tracked again.
         done::track(db, connection_id, &external_id)?;
+        db.upsert_message(&msg)?;
         log_new_message(
             connection_id,
             &repo_full_name,
@@ -377,8 +392,9 @@ async fn sync_notifications(
                 &external_id,
             )
         };
-        db.upsert_message(&msg)?;
+        // First: a message found stored is not tracked again.
         done::track(db, connection_id, &external_id)?;
+        db.upsert_message(&msg)?;
         log_new_message(
             connection_id,
             &repo_full_name,
@@ -388,9 +404,9 @@ async fn sync_notifications(
         );
     }
 
-    if let Some(latest) = latest_updated {
-        db.set_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY, &latest)?;
-    }
+    // Written even when empty: the first sync is over.
+    let latest = latest_updated.unwrap_or_default();
+    db.set_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY, &latest)?;
     if let Some(value) = &page.last_modified {
         db.set_sync_state(connection_id, NOTIFICATIONS_LAST_MODIFIED_KEY, value)?;
     }
@@ -844,6 +860,78 @@ mod review_tests {
         .unwrap();
         assert!(db.message_exists("gh", "github_gh_review_o/r_42").unwrap());
         assert!(runs.settled_runs().await.is_empty());
+    }
+
+    /// GP-5: a request left out of a partial search answer is not a new one
+    /// when it is listed again.
+    #[tokio::test]
+    async fn a_partial_search_does_not_repeat_review_requests() {
+        let server = MockServer::start().await;
+        let partial = serde_json::json!({"incomplete_results": true, "items": []});
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let full = review_server("2024-01-01T00:00:00Z").await;
+        let full = GitHubClient::with_base_url(full.uri(), "t");
+        sync_review_requests(&full, &db, "gh").await.unwrap();
+
+        Mock::given(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(partial))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        sync_review_requests(&client, &db, "gh").await.unwrap();
+        sync_review_requests(&full, &db, "gh").await.unwrap();
+        assert_eq!(db.list_messages("gh-o/r", 10, None, None).unwrap().len(), 1);
+    }
+
+    /// GP-4: the first sync found an empty inbox. The next notification is
+    /// news, also when that sync was done by an earlier version, which left
+    /// only `Last-Modified`.
+    #[tokio::test]
+    async fn the_first_notification_after_an_empty_inbox_fires_its_hook() {
+        for earlier_version in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(path("/search/issues"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})),
+                )
+                .mount(&server)
+                .await;
+            if !earlier_version {
+                Mock::given(path("/notifications"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(path("/notifications"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                        "id": "1", "reason": "mention", "updated_at": "2026-01-01T10:00:00Z",
+                        "subject": {"title": "Bug", "type": "Issue", "url": null},
+                        "repository": {"full_name": "o/r"}
+                    }])),
+                )
+                .mount(&server)
+                .await;
+            let db = Arc::new(Database::open_in_memory().unwrap());
+            let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+            db.set_hook_runner(runner);
+            let client = GitHubClient::with_base_url(server.uri(), "t");
+            let cancel = CancellationToken::new();
+            if earlier_version {
+                let date = "Mon, 01 Jan 2026 00:00:00 GMT";
+                db.set_sync_state("gh", NOTIFICATIONS_LAST_MODIFIED_KEY, date)
+                    .unwrap();
+            } else {
+                poll_github(&client, &db, "gh", DEFAULT_REASONS, &cancel)
+                    .await
+                    .unwrap();
+            }
+            poll_github(&client, &db, "gh", DEFAULT_REASONS, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(runs.settled_runs().await.len(), 1, "{earlier_version}");
+        }
     }
 
     /// POLL-02: a review request on a PR untouched for 40 days is stored

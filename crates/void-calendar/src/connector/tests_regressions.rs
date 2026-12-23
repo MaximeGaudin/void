@@ -776,3 +776,130 @@ async fn a_stop_does_not_wait_for_a_slow_request() {
         () = stop => {}
     }
 }
+
+// GP-7: a calendar that is gone does not stop the ones after it, and is still
+// reported.
+#[tokio::test]
+async fn a_failing_calendar_does_not_stop_the_others() {
+    let server = MockServer::start().await;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    Mock::given(path("/calendar/v3/calendars/gone/events"))
+        .respond_with(google_error(404, "Not Found"))
+        .mount(&server)
+        .await;
+    Mock::given(path(EVENTS))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [timed_event("ev1", "Stand-up", &today)], "nextSyncToken": "tok"
+        })))
+        .mount(&server)
+        .await;
+    let c = conn(&server, &["gone", "primary"]);
+
+    for first_sync in [true, false] {
+        let db = Database::open_in_memory().unwrap();
+        let result = if first_sync {
+            c.initial_sync(&db).await
+        } else {
+            c.incremental_sync(&db).await
+        };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("gone") && !err.contains("primary"), "{err}");
+        assert_eq!(stored_titles(&db), ["Stand-up"], "{first_sync}");
+    }
+
+    let db = Database::open_in_memory().unwrap();
+    let (events, errors) = c.search_events("stand", None, None, &db).await.unwrap();
+    assert_eq!((events.len(), errors.len()), (1, 1));
+    let c = conn(&server, &["gone"]);
+    assert!(c.search_events("stand", None, None, &db).await.is_err());
+}
+
+// GP-10: the token is taken before the window is listed, so a change made in
+// between is not lost, and it is kept only once the window is stored.
+#[tokio::test]
+async fn the_sync_token_is_taken_before_the_window_and_stored_after() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    for stored in [None, Some("stale")] {
+        let server = MockServer::start().await;
+        Mock::given(query_param("syncToken", "stale"))
+            .respond_with(google_error(410, "gone"))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("syncToken", "fresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [], "nextSyncToken": "fresh"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("singleEvents", "true"))
+            .respond_with(google_error(403, "not now"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(query_param("singleEvents", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [timed_event("ev1", "Stand-up", &today)]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(query_param_is_missing("singleEvents"))
+            .and(query_param_is_missing("syncToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [], "nextSyncToken": "fresh"
+            })))
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        if let Some(token) = stored {
+            db.set_sync_state("cal", "sync_token:primary", token)
+                .unwrap();
+        }
+        let token = || db.get_sync_state("cal", "sync_token:primary").unwrap();
+
+        let c = conn(&server, &["primary"]);
+        c.incremental_sync(&db).await.unwrap_err();
+        assert_eq!(token().as_deref(), stored);
+        let requests = server.received_requests().await.unwrap();
+        let listing = |windowed: bool| {
+            requests.iter().position(|r| {
+                let query = r.url.query().unwrap_or_default();
+                !query.contains("syncToken") && query.contains("singleEvents") == windowed
+            })
+        };
+        assert!(listing(false) < listing(true), "{stored:?}");
+
+        c.incremental_sync(&db).await.unwrap();
+        assert_eq!(token().as_deref(), Some("fresh"));
+        assert_eq!(stored_titles(&db), ["Stand-up"]);
+    }
+}
+
+// GP-9: a meeting in two calendars has one id and one row. Removed from one
+// calendar, it stays as long as the row is the other's.
+#[tokio::test]
+async fn a_meeting_removed_from_one_calendar_stays_in_the_other() {
+    let server = MockServer::start().await;
+    let team = "/calendar/v3/calendars/team/events";
+    let cancelled = serde_json::json!({"id": "ev1", "status": "cancelled"});
+    Mock::given(path(team))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [cancelled], "nextSyncToken": "tok"
+        })))
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    let far = (chrono::Utc::now() + chrono::Duration::days(90)).timestamp();
+    db.set_sync_state("cal", "sync_token:team", "tok").unwrap();
+    db.set_sync_state("cal", "window_end:team", &far.to_string())
+        .unwrap();
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let event = serde_json::from_value(timed_event("ev1", "Stand-up", &today)).unwrap();
+    let c = conn(&server, &["primary", "team"]);
+    for (calendar, left) in [("primary", 1), ("team", 0)] {
+        db.upsert_event(&super::mapping::map_event(&event, "cal", calendar).unwrap())
+            .unwrap();
+        c.sync_calendars(&db, &["team"]).await.unwrap();
+        assert_eq!(all_events(&db).len(), left, "{calendar}");
+    }
+}

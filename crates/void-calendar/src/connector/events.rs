@@ -81,7 +81,7 @@ impl CalendarConnector {
         api.delete_event(&cal_id, event_id, send_updates).await?;
         // Drop the local row now instead of waiting for the next poll.
         if let Some(db) = store {
-            db.delete_event(&self.connection_id, event_id)?;
+            db.delete_event(&self.connection_id, &cal_id, event_id)?;
         }
         Ok(())
     }
@@ -157,18 +157,27 @@ impl CalendarConnector {
         self.incremental_sync(db).await
     }
 
+    /// Events matching `query` in every calendar, and a message for each
+    /// calendar that could not be searched. An error when none could.
     pub async fn search_events(
         &self,
         query: &str,
         time_min: Option<&str>,
         time_max: Option<&str>,
         db: &Database,
-    ) -> anyhow::Result<Vec<CalendarEvent>> {
+    ) -> anyhow::Result<(Vec<CalendarEvent>, Vec<String>)> {
         let api = self.get_client().await?;
         let mut results = Vec::new();
+        let mut errors = Vec::new();
 
         for cal_id in &self.calendar_ids {
-            let resp = api.search_events(cal_id, query, time_min, time_max).await?;
+            let resp = match api.search_events(cal_id, query, time_min, time_max).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    errors.push(format!("{cal_id}: {e}"));
+                    continue;
+                }
+            };
             if let Some(events) = &resp.items {
                 for event in events {
                     if let Some(cal_event) = map_event(event, &self.connection_id, cal_id) {
@@ -179,7 +188,10 @@ impl CalendarConnector {
             }
         }
 
-        Ok(results)
+        if errors.len() == self.calendar_ids.len() {
+            anyhow::bail!("{}", errors.join("; "));
+        }
+        Ok((results, errors))
     }
 
     pub async fn list_calendars(&self) -> anyhow::Result<Vec<crate::api::CalendarListEntry>> {

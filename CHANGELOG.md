@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Gmail** — mail that arrives while the computer sleeps, while `void sync` restarts, or just before the hourly inbox refresh now fires `new_message` hooks (still subject to `max_message_age_secs`).
+- **Gmail** — a long email whose text could not be downloaded at first (server error, network) is now downloaded at the next poll, instead of keeping its short preview as its text for good.
+- **Gmail** — a network failure while reading the changes no longer delays a new email, or the archive of a thread, until the next hourly refresh.
+- **GitHub** — the first notification received after connecting an account with an empty inbox now fires `new_message` hooks.
+- **GitHub** — a review request no longer appears twice after GitHub returned only part of the list.
+- **GitHub** — archived notifications are marked as done on GitHub even when others cannot be (repository deleted, or an organization the token lost access to).
+- **Calendar** — a calendar that was deleted or is no longer shared with you no longer stops the sync and the search of the calendars listed after it in `calendar_ids`.
+- **Calendar** — a change made during the first sync of a calendar, or while it is rebuilt after a long stop, is no longer missed.
+- **Calendar** — a meeting present in two of your calendars and removed from one of them no longer disappears when void shows it for the other.
+- **Withings** — the history of body measurements no longer fires `new_message` hooks when the first sync failed, for example offline.
+- **Circleback** — a meeting older than two weeks whose import failed during the first sync is tried again for two days, instead of staying without its transcript.
+- **Hacker News** — with a short `retention_days`, a story still on the front page no longer comes back as new every day.
+
 ## [1.6.0] - 2026-12-23
 
 ### Changed
