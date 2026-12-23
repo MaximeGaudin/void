@@ -133,8 +133,10 @@ pub async fn run() -> anyhow::Result<()> {
             4 => {
                 ui::page("setup › Re-authenticate")?;
                 match reauthenticate_connection(&mut cfg, &config_path, &store_path).await {
+                    Ok(()) => {}
+                    Err(e) if e.is::<prompt::StdinClosed>() => return Err(e),
                     Err(e) if e.is::<prompt::Back>() => {}
-                    other => other?,
+                    Err(e) => say!("\n  ✗ Re-authentication failed: {e:#}"),
                 }
             }
             5 => {
