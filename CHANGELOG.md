@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **iMessage** — the first send leaves 2 minutes, instead of 30 seconds, to answer the macOS prompt that lets void control Messages. The prompt disappeared with the failed send.
 - **GitHub** — `void setup` and `void doctor` check that the token can read notifications and say to create a classic one when it cannot; a fine-grained token was accepted, then every sync failed with a 403. "Re-authenticate a connection" now asks for a new GitHub token (#164).
 
 ## [1.0.1] - 2026-12-23

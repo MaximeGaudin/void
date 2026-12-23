@@ -201,10 +201,10 @@ pub fn resolve_reply_recipient(
     })
 }
 
-/// Longest `osascript` may run. Messages being unresponsive, or macOS
-/// showing the Automation consent prompt, would otherwise block the send for
-/// AppleScript's own two-minute Apple-event timeout, or longer.
-const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest `osascript` may run. The first send makes macOS ask, on the Mac's
+/// screen, to let void control Messages; the prompt disappears when
+/// `osascript` is killed, so leave time to see it and answer.
+const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Executes an AppleScript script via `osascript`.
 pub async fn execute_applescript(script: &str) -> Result<()> {
@@ -217,8 +217,10 @@ pub async fn execute_applescript(script: &str) -> Result<()> {
         .await
         .map_err(|_| {
             anyhow!(
-                "osascript did not finish within {}s (is Messages responding, or waiting \
-                 for an Automation permission prompt?); the message may not have been sent",
+                "Messages did not answer within {}s; the message may not have been sent. \
+                 On the first send macOS asks, on the screen of the Mac running void, to let \
+                 it control Messages: send again and click Allow (later: System Settings > \
+                 Privacy & Security > Automation)",
                 OSASCRIPT_TIMEOUT.as_secs()
             )
         })?
