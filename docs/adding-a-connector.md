@@ -57,6 +57,12 @@ When the service says that a message was edited or deleted, keep the row (see `d
 - **Deleted** — call `db.mark_message_deleted`. Do not delete the row.
 - **Maybe not stored yet, or the service does not check who sent the change** — call `db.apply_message_change`, with the author it must match. It waits for the message if needed.
 
+When the service says whether the user's messages arrived or were read, store it as a `Delivery` in `metadata.delivery`, only on messages the user sent (see `db/delivery.rs`). Leave it out when the service does not say.
+
+- **With the message** — set it on the message you upsert. The store keeps the furthest status.
+- **A receipt of its own** — call `db.apply_receipt`. It waits for the message if needed. Leave out the receipts of the user's own devices.
+- **The current status of messages already stored** — call `db.update_deliveries`; for "read up to here", `db.advance_own_messages`.
+
 Add the crate to the workspace `Cargo.toml` and `void-cli` dependencies.
 
 ---

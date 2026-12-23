@@ -884,3 +884,67 @@ fn group_names_use_contacts() {
     let b = db.get_conversation("b").unwrap().unwrap();
     assert_eq!(b.name.as_deref(), Some("Famille"));
 }
+
+impl Fixture {
+    fn add_own_message(&self, rowid: i64, unix: i64) {
+        self.add_message(rowid, unix, "mine");
+        self.set(rowid, "is_from_me = 1, is_sent = 1");
+    }
+
+    fn set(&self, rowid: i64, values: &str) {
+        self.conn
+            .execute(
+                &format!("UPDATE message SET {values} WHERE ROWID = ?1"),
+                [rowid],
+            )
+            .unwrap();
+    }
+}
+
+fn delivery(db: &Database, rowid: i64) -> Option<(DeliveryStatus, Option<i64>)> {
+    message(db, rowid).delivery().map(|d| (d.status, d.at))
+}
+
+/// #240: the status changes after the message was stored, in any order.
+#[tokio::test]
+async fn the_status_of_a_stored_message_is_followed() {
+    use DeliveryStatus::*;
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=3 {
+        f.add_own_message(rowid, now);
+    }
+    f.set(3, "is_sent = 0");
+    f.add_message(4, now, "theirs");
+    f.set(
+        4,
+        &format!("is_delivered = 1, date_read = {}", apple_ns(now)),
+    );
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    assert_eq!(delivery(&db, 1), Some((Sent, Some(now))));
+    assert_eq!(delivery(&db, 3), None);
+    assert_eq!(delivery(&db, 4), None);
+
+    f.set(
+        1,
+        &format!("is_delivered = 1, date_read = {}", apple_ns(now + 9)),
+    );
+    f.set(2, "error = 22, is_sent = 0");
+    f.set(3, "is_sent = 1");
+    poll(&db, &f.path, 15).await;
+    assert_eq!(delivery(&db, 1), Some((Read, Some(now + 9))));
+    assert_eq!(delivery(&db, 2), Some((Failed, None)));
+    assert_eq!(delivery(&db, 3), Some((Sent, Some(now))));
+
+    // Sent again as a text message; and a receipt older than the last one.
+    f.set(2, "error = 0, is_sent = 1");
+    f.set(
+        3,
+        &format!("is_delivered = 1, date_delivered = {}", apple_ns(now + 1)),
+    );
+    poll(&db, &f.path, 15).await;
+    assert_eq!(delivery(&db, 2), Some((Sent, Some(now))));
+    assert_eq!(delivery(&db, 3), Some((Delivered, Some(now + 1))));
+    assert_eq!(refresh_deliveries(&db, CONN, &f.path).unwrap(), 0);
+}

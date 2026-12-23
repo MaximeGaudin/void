@@ -50,6 +50,8 @@ Reactions work in direct chats and groups (`void react`, see [Reactions](command
 
 Edits and deletions of messages are followed: see [Edited and deleted messages](commands.md#edited-and-deleted-messages). When someone deletes the message of another member of a group, void asks WhatsApp who the admins are, at most once a minute per group, and ignores the deletion if the sender is not one of them or if WhatsApp does not answer.
 
+Messages you sent show whether they arrived and were read: see [Delivery and read status](commands.md#delivery-and-read-status).
+
 `void edit` and `void delete` change messages you sent in direct chats and groups, within WhatsApp's time limits: see [Editing and deleting](commands.md#editing-and-deleting-your-messages).
 
 ## Telegram
@@ -62,6 +64,8 @@ No external credentials are required to start.
 By default void identifies itself to Telegram with a built-in `api_id` / `api_hash` pair that was not registered for void. Telegram's API terms ask every client to use its own credentials and may limit accounts whose client behaves unlike the application those credentials belong to. To avoid that risk, register an application at <https://my.telegram.org/apps> and set its `api_id` / `api_hash` in the connection config (see [Configuration](configuration.md#connections)); they replace the built-in pair. The daemon logs a warning at start while the built-in pair is in use.
 
 Reactions are stored when Telegram announces them to void, which it does not always do for the messages of others in large groups. See [Reactions](commands.md#reactions).
+
+Messages you sent show whether they were read: see [Delivery and read status](commands.md#delivery-and-read-status).
 
 ## Slack
 
@@ -147,6 +151,7 @@ type = "imessage"
 Conversations and senders show the name and picture saved in the Contacts app; numbers match however they were written. New messages arrive as soon as Messages stores them.
 
 - **Reactions** — tapbacks are read, with `is_from_me` for yours. void cannot send one: Messages gives other apps no way to, so `void react` is an error.
+- **Delivery and read status** — of the messages you sent: see [Delivery and read status](commands.md#delivery-and-read-status).
 - **Attachments** — `void download <message id> --out <path>`, with `--index N` for one file of `metadata.attachments`. void reads them from the folder of the Messages app, with no other permission, and refuses a path that leads outside it. A file that is only in iCloud gives an error: open the conversation in Messages to download it. Stickers and link previews are not listed.
 - **HEIC pictures**, the iPhone's default, are not displayed by most browsers: add `--convert jpeg`.
 - **After an update of `void`**, macOS may treat the new binary as another program and refuse access. Remove `void` from the Full Disk Access list and add it again: switching the old entry back on is not enough.
@@ -176,6 +181,8 @@ Send messages with `void send --via linkedin --to <chat-id-or-linkedin-member-id
 In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs. A poll skips a post whose comment count is unchanged since its last full read; each post is read in full again at least every `linkedin_full_comment_walk_hours` (default 6), since the count may not include replies.
 
 Messages and comments of yours, also those written on linkedin.com or on your phone, have `is_from_me: true` and run no `new_message` hook.
+
+Messages you sent show whether they were seen, when Unipile says it: see [Delivery and read status](commands.md#delivery-and-read-status).
 
 **Invitations to connect** you received are conversations too: see [Invitations](#linkedin-invitations).
 

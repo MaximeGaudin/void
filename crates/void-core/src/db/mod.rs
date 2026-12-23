@@ -6,6 +6,7 @@
 mod avatars;
 mod changes;
 mod conversations;
+mod delivery;
 mod directory;
 mod events;
 mod filter;
@@ -34,6 +35,7 @@ use crate::error::DbError;
 
 pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
 pub use changes::{Change, Changes, CHANGE_TYPES, RESET};
+pub use delivery::ReceiptTarget;
 pub use identity::{ConnectionIdentity, Unattributed, IDENTITY_KEY};
 pub use message_changes::{ChangeAuthor, ChangeOutcome, ChangeTarget, MessageChange};
 pub use messages::{MessagePage, PageAt, PruneResult, StoredReplies};

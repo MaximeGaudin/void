@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::*;
-use crate::db::{ChangeTarget, MessageChange};
-use crate::models::{Conversation, Message};
+use crate::db::{ChangeTarget, MessageChange, ReceiptTarget};
+use crate::models::{Conversation, Delivery, DeliveryStatus, Message};
 use crate::reactions::ReactionChange;
 use crate::sync::SUPERVISOR_STATUS_KEY;
 use crate::test_fixtures::{make_conversation, make_message};
@@ -159,6 +159,29 @@ fn an_unknown_message_that_is_already_deleted_is_not_new() {
     assert!(s.news().is_empty());
     s.db.upsert_message(&message(2)).unwrap();
     assert_eq!(s.news(), ["message.new m2", "message.edited m2"]);
+}
+
+/// Receipts go to messages already stored: without a line, a client would not
+/// know that its message was read.
+#[test]
+fn the_status_of_a_sent_message_is_an_update() {
+    let s = store();
+    let mut sent = message(1);
+    sent.is_from_me = Some(true);
+    s.db.upsert_message(&sent).unwrap();
+    s.news();
+    let conversation_ids = ["c".to_string()];
+    let target = ReceiptTarget {
+        connection_id: "acme",
+        external_id: "ext-m1",
+        conversation_ids: &conversation_ids,
+        any_direct: false,
+    };
+    let read = Delivery::new(DeliveryStatus::Read, Some(2_000));
+    s.db.apply_receipt(&target, &read).unwrap();
+    assert_eq!(s.news(), ["message.updated m1"]);
+    s.db.apply_receipt(&target, &read).unwrap();
+    assert!(s.news().is_empty(), "the same receipt again");
 }
 
 /// Every sync stores again what it already has.

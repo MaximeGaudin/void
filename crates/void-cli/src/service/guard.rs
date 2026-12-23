@@ -157,8 +157,9 @@ pub fn hook_config(given: Option<&str>) -> anyhow::Result<Option<String>> {
 }
 
 /// Commands no hook agent may run, whatever its permissions: they act on void
-/// itself, or never end (`watch`: the run would last until its time limit). Their read-only forms (`sync status`, `config get`, `hook list`,
-/// `hook show`, `hook log`, `remote status`) are left to the permissions.
+/// itself, or never end (`watch`: the run would last until its time limit).
+/// Their read-only forms (`sync status`, `config get`, `hook list`, `hook
+/// show`, `hook log`, `remote status`) are left to the permissions.
 pub fn never_for_hooks(path: &str) -> bool {
     match path.split_once(' ').unwrap_or((path, "")) {
         ("setup" | "update" | "watch", _) => true,

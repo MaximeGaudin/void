@@ -195,6 +195,34 @@ pub struct Attachment {
     pub total_bytes: i64,
 }
 
+/// What the store says of a message the user sent. A column this macOS does
+/// not have counts as 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct OutgoingState {
+    pub error: i64,
+    pub is_sent: bool,
+    pub is_delivered: bool,
+    /// Unix times, 0 when it did not happen or is unknown.
+    pub date_delivered_unix: i64,
+    pub date_read_unix: i64,
+}
+
+impl OutgoingState {
+    /// From the columns of [`OUTGOING_COLUMNS`], the first one at `first`.
+    fn from_row(row: &rusqlite::Row, first: usize) -> rusqlite::Result<Self> {
+        let value = |i: usize| -> rusqlite::Result<i64> {
+            Ok(row.get::<_, Option<i64>>(first + i)?.unwrap_or(0))
+        };
+        Ok(Self {
+            error: value(0)?,
+            is_sent: value(1)? != 0,
+            is_delivered: value(2)? != 0,
+            date_delivered_unix: apple_time_to_unix(value(3)?),
+            date_read_unix: apple_time_to_unix(value(4)?),
+        })
+    }
+}
+
 /// One message as Void sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImessageRow {
@@ -221,6 +249,7 @@ pub struct ImessageRow {
     pub date_edited_unix: i64,
     /// Unix time the sender unsent the message, 0 when not unsent.
     pub date_retracted_unix: i64,
+    pub outgoing: OutgoingState,
     /// `cache_has_attachments`.
     pub has_attachments: bool,
     /// Files attached by the sender, without stickers and link previews.
@@ -274,9 +303,46 @@ pub fn own_handles(conn: &rusqlite::Connection) -> Result<Vec<String>> {
     Ok(handles.collect::<Result<_, _>>()?)
 }
 
+/// Columns of `message` read by [`OutgoingState::from_row`].
+const OUTGOING_COLUMNS: &[&str] = &[
+    "error",
+    "is_sent",
+    "is_delivered",
+    "date_delivered",
+    "date_read",
+];
+
+/// Latest rows of the store whose status is followed.
+const OUTGOING_ROWS: i64 = 5_000;
+
+/// A message the user sent: its GUID, date (Unix time) and state.
+pub type Outgoing = (String, i64, OutgoingState);
+
+/// The user's messages among the latest rows up to `max_rowid`. Reads that
+/// range of the primary key only.
+pub fn fetch_outgoing(conn: &rusqlite::Connection, max_rowid: i64) -> Result<Vec<Outgoing>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.guid, m.date, {} FROM message m
+         WHERE m.ROWID > ?1 AND m.ROWID <= ?2 AND m.is_from_me = 1
+         ORDER BY m.ROWID",
+        select_list(conn, OUTGOING_COLUMNS)?
+    ))?;
+    let rows = stmt.query_map([max_rowid - OUTGOING_ROWS, max_rowid], |row| {
+        let date = row.get::<_, Option<i64>>(1)?.unwrap_or(0);
+        let state = OutgoingState::from_row(row, 2)?;
+        Ok((row.get(0)?, apple_time_to_unix(date), state))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 fn message_select_list(conn: &rusqlite::Connection) -> Result<String> {
+    select_list(conn, OPTIONAL_MESSAGE_COLUMNS)
+}
+
+/// `m.<column>` for each of `names`, or NULL when `message` lacks it.
+fn select_list(conn: &rusqlite::Connection, names: &[&str]) -> Result<String> {
     let present = columns(conn, "message")?;
-    Ok(OPTIONAL_MESSAGE_COLUMNS
+    Ok(names
         .iter()
         .map(|col| {
             if present.contains(*col) {
@@ -469,12 +535,14 @@ fn fetch_where(
     params: impl rusqlite::Params,
 ) -> Result<Vec<ImessageRow>> {
     let optional = message_select_list(conn)?;
+    let outgoing = select_list(conn, OUTGOING_COLUMNS)?;
     let sql = format!(
         "SELECT m.ROWID, m.guid, m.text, m.attributedBody, h.id, c.guid,
                 m.service, m.is_from_me, m.date, c.style, c.display_name, {optional},
                 (SELECT group_concat(ph.id, ', ')
                    FROM chat_handle_join chj JOIN handle ph ON ph.ROWID = chj.handle_id
-                  WHERE chj.chat_id = c.ROWID)
+                  WHERE chj.chat_id = c.ROWID),
+                {outgoing}
          FROM message m
          LEFT JOIN handle h ON m.handle_id = h.ROWID
          LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
@@ -511,6 +579,7 @@ fn fetch_where(
                 date_retracted_unix: opt_time(15)?,
                 has_attachments: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
                 chat_participants: row.get(17)?,
+                outgoing: OutgoingState::from_row(row, 18)?,
                 // Filled below for the rows that have attachments.
                 attachments: Vec::new(),
                 decoration: None,
