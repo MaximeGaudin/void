@@ -31,7 +31,7 @@ Tests are inline `#[cfg(test)] mod` modules next to the code (so they can reach 
 | First run | `void-cli/tests/first_run.rs` | empty store / missing config never panics; `doctor --non-interactive` exits cleanly |
 | Sync engine | `void-core/src/sync/` | mock `Connector` drives orchestration, failure isolation, cancellation, `LOCK` release |
 | Database | `void-core/src/db/` | FTS5 search (incl. proptest fuzzing), `bulk_archive_before`, schema snapshot + migration data-preservation, dedup, mute |
-| Hooks | `void-core/src/hooks/` | trigger matching, cron scheduling, active windows, placeholders, and `execute_hook` against a stub agent binary |
+| Hooks | `void-core/src/hooks/` | trigger matching, cron scheduling, active windows, placeholders, and `execute_hook` against a stub agent binary. Containers: `cargo test -p void-cli --test hook_container -- --ignored` (needs Docker; CI runs it on Linux) |
 | Remote store | `void-core/src/store/` | fake `ssh`/`scp` on `PATH` verify argv, staging order, error surfacing; cache TTL |
 | Config | `void-core/src/config/` | legacy `[[accounts]]` migration, unknown-type errors |
 | Connectors | each `void-*` crate | API-response parsing happy + error paths (401/429/5xx/malformed) over `wiremock`; message/media extraction |

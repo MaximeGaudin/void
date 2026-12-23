@@ -257,6 +257,7 @@ mod tests {
             max_message_age_secs: 3600,
             agent: "claude".into(),
             extra_args: Vec::new(),
+            runner: Default::default(),
             active_window: None,
             permissions: Default::default(),
             trigger,

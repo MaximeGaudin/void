@@ -9,8 +9,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
 
+use super::container::{self, HookCommands};
 use super::execute::{execute_hook, HookExecOptions, HookExecResult};
 use super::model::Hook;
+use super::runner_config::Runner;
 
 /// Runs a hook's agent. The daemon uses [`AgentExecutor`]; tests inject a
 /// recording executor so the runner's decisions can be checked without
@@ -27,11 +29,15 @@ pub trait HookExecutor: Send + Sync {
     ) -> anyhow::Result<HookExecResult>;
 }
 
-/// Spawns the hook's agent CLI (see [`execute_hook`]).
-#[derive(Debug, Clone, Default)]
+/// Runs the hook's agent CLI, on this machine (see [`execute_hook`]) or in a
+/// container (see [`super::container`]).
+#[derive(Clone, Default)]
 pub struct AgentExecutor {
     /// Config file the agent's void commands must use (absolute path).
     pub config: Option<std::path::PathBuf>,
+    /// Runs the void commands of agents in containers; such a hook fails
+    /// without it.
+    pub commands: Option<Arc<dyn HookCommands>>,
 }
 
 #[async_trait]
@@ -47,6 +53,10 @@ impl HookExecutor for AgentExecutor {
         hook.permissions
             .validate()
             .map_err(|e| anyhow::anyhow!("refusing to run hook: {e}"))?;
+        if let Runner::Container(runner) = &hook.runner {
+            let commands = self.commands.as_ref();
+            return container::execute(hook, runner, prompt, run_id, commands, cancel).await;
+        }
         let opts = HookExecOptions {
             extra_args: hook.extra_args.clone(),
             hook_name: hook.name.clone(),

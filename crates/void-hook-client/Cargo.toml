@@ -1,0 +1,11 @@
+# Runs inside the container of a hook (see docs/hooks.md). Without dependencies
+# and without `workspace = true` keys, so that an image can build this
+# directory alone.
+[package]
+name = "void-hook-client"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+rust-version = "1.99"
+description = "The `void` command of a hook's container: relays to the void that started it"
+publish = false

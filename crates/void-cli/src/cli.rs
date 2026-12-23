@@ -283,7 +283,8 @@ pub fn run() -> anyhow::Result<()> {
     // recorded in the journal of its run.
     let recorder =
         crate::service::journal::Recorder::begin(cli.command.as_ref(), context::open_db_writable)?;
-    let result = dispatch(cli, &recorder);
+    let result = crate::service::container::check_command(cli.command.as_ref(), &matches)
+        .and_then(|()| dispatch(cli, &recorder));
     recorder.finish(&result);
     result
 }

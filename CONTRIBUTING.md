@@ -33,6 +33,7 @@ cargo test
 ```
 crates/
   void-core/    # Config, database, models, hooks, Connector trait, sync engine
+  void-hook-client/ # The `void` command inside a hook's container
   void-cli/     # The `void` binary: clap commands, output formatting
   void-*/       # One crate per connector (slack, gmail, whatsapp, ...)
 ```

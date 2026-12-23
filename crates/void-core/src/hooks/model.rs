@@ -5,6 +5,7 @@ use crate::models::{Conversation, Message};
 
 use super::filter::{MessageFilter, Rejection};
 use super::permissions::HookPermissions;
+use super::runner_config::Runner;
 
 /// How a run stands, as stored in `hook_logs.status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +303,9 @@ pub struct Hook {
     /// - `["--dangerously-skip-permissions"]` — skip all permission checks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
+    /// Where the agent runs.
+    #[serde(default, skip_serializing_if = "Runner::is_host")]
+    pub runner: Runner,
     /// Optional time window restricting when this hook can fire.
     /// If absent, the hook can fire at any time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,6 +409,7 @@ impl Hook {
             max_message_age_secs: default_max_message_age_secs(),
             agent: default_agent(),
             extra_args: Vec::new(),
+            runner: Runner::Host,
             active_window: None,
             permissions: HookPermissions::default(),
             trigger,
@@ -415,10 +420,10 @@ impl Hook {
     }
 
     /// Problems that stop this hook from running as written: an agent that
-    /// cannot be spawned, invalid permissions, active window, filter or cron
-    /// expression.
+    /// cannot be spawned, an invalid runner, permissions, active window, filter
+    /// or cron expression.
     pub fn validate(&self) -> Result<(), String> {
-        validate_agent(&self.agent)?;
+        self.runner.validate(&self.agent)?;
         self.permissions.validate()?;
         if let Some(window) = &self.active_window {
             window.validate()?;

@@ -214,6 +214,7 @@ Senders come with names and profile pictures wherever the service offers them, s
 | Crate | Role |
 |-------|------|
 | `void-core` | Config, database, models, hooks, `Connector` trait, sync engine |
+| `void-hook-client` | The `void` command inside a hook's container |
 | `void-cli` | The `void` binary: clap commands, output formatting |
 | `void-slack`, `void-gmail`, `void-calendar`, `void-whatsapp`, `void-imessage`, `void-telegram`, `void-hackernews`, `void-googlenews`, `void-linkedin`, `void-github`, `void-reddit`, `void-circleback`, `void-withings`, `void-ntfy` | One crate per connector |
 
