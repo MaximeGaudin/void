@@ -109,6 +109,22 @@ impl Database {
         rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
+    /// Conversations of a connector with exactly this name, the most recently
+    /// active first.
+    pub fn find_conversations_named(
+        &self,
+        name: &str,
+        connector: &str,
+    ) -> Result<Vec<Conversation>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations
+             WHERE name = ?1 AND connector = ?2 ORDER BY last_message_at DESC, id"
+        ))?;
+        let rows = stmt.query_map(params![name, connector], row::row_to_conversation)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     pub fn find_conversation_by_connector_external_id(
         &self,
         connector: &str,

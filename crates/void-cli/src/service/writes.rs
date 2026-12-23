@@ -954,7 +954,8 @@ fn conversation_for_send(
 
 /// Map `#name` to the external id of the conversation with that exact name,
 /// restricted to `connection_id` when given (two Slack workspaces can both have
-/// `#general`). Anything else, or an unknown name, is passed through.
+/// `#general`). Anything else, or an unknown name, is passed through. A name
+/// that several conversations have is an error: one of them is someone else.
 fn resolve_channel_name(
     db: &Database,
     to: &str,
@@ -964,15 +965,19 @@ fn resolve_channel_name(
     let Some(name) = to.strip_prefix('#') else {
         return Ok(to.to_string());
     };
-    let found = db
-        .find_conversations_by_name_contains(name, Some(connector_type))?
-        .into_iter()
-        .find(|c| {
-            c.name.as_deref() == Some(name) && connection_id.is_none_or(|id| c.connection_id == id)
-        });
-    Ok(found
-        .map(|c| c.external_id)
-        .unwrap_or_else(|| to.to_string()))
+    let mut found = db.find_conversations_named(name, connector_type)?;
+    found.retain(|c| connection_id.is_none_or(|id| c.connection_id == id));
+    match found.as_slice() {
+        [] => Ok(to.to_string()),
+        [one] => Ok(one.external_id.clone()),
+        several => {
+            let ids: Vec<&str> = several.iter().map(|c| c.id.as_str()).collect();
+            anyhow::bail!(
+                "several conversations are named \"{name}\": use --conversation with one of {}",
+                ids.join(", ")
+            )
+        }
+    }
 }
 
 /// Resolve `#channel-name` to a channel ID using the local database, or map a
@@ -2161,6 +2166,27 @@ type = "slack"
         let target = resolve_send(&db, &cfg, "slack", None, Some("#general"), None).unwrap();
         assert_eq!(target.connection.id, "slack-a");
         assert_eq!(target.to, "ext-a-general");
+    }
+
+    /// More than ten names that contain it hid the exact one, and the text was
+    /// sent to "#dev" as it is.
+    #[test]
+    fn a_channel_name_is_found_among_many_that_contain_it() {
+        let db = test_db();
+        let cfg = two_account_config();
+        for n in 0..12 {
+            let id = format!("a-dev-{n}");
+            seed_conv(&db, &id, "slack-a", "slack", &format!("dev-{n}"));
+            db.touch_conversation(&id, 1_000).unwrap();
+        }
+        seed_conv(&db, "a-dev", "slack-a", "slack", "dev");
+        let send_to = |to| resolve_send(&db, &cfg, "slack", None, Some(to), None).map(|t| t.to);
+        assert_eq!(send_to("#dev").unwrap(), "ext-a-dev");
+        assert_eq!(send_to("#Dev").unwrap(), "#Dev");
+
+        seed_conv(&db, "a-dev-bis", "slack-a", "slack", "dev");
+        let err = send_to("#dev").unwrap_err().to_string();
+        assert!(err.contains("a-dev, a-dev-bis"), "{err}");
     }
 
     #[test]
