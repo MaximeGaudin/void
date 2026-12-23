@@ -7,7 +7,7 @@ use void_core::config::{
 use void_core::models::ConnectorType;
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{confirm_default_yes, prompt, prompt_default, prompt_secret};
+use super::prompt::{confirm_default_yes, prompt, prompt_number, prompt_secret};
 use crate::ui::{self, say};
 
 pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -69,8 +69,7 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
 
     say!();
     say!("Minimum score (upvotes) for a post to appear in your inbox.");
-    let min_score_input = prompt_default("Minimum score", "50")?;
-    let min_score: u32 = min_score_input.parse().unwrap_or(50);
+    let min_score = prompt_number("Minimum score", 50)?;
 
     let refresh_token = if confirm_default_yes(
         "Enable commenting? (opens browser for Reddit authorization; stores refresh token)",

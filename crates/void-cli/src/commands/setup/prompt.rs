@@ -356,6 +356,17 @@ pub(crate) fn prompt_default(label: &str, default: &str) -> anyhow::Result<Strin
     })
 }
 
+/// A whole number, asked again until it is one.
+pub(crate) fn prompt_number(label: &str, default: u32) -> anyhow::Result<u32> {
+    loop {
+        let answer = prompt_default(label, &default.to_string())?;
+        match answer.parse() {
+            Ok(n) => return Ok(n),
+            Err(_) => say!("  ✗ \"{answer}\" is not a whole number"),
+        }
+    }
+}
+
 pub(crate) fn confirm(label: &str) -> anyhow::Result<bool> {
     if live() {
         return ask::yes_no(label, false);
@@ -462,6 +473,13 @@ mod tests {
         assert_eq!(prompt_default("Name", "gmail").unwrap(), "gmail");
         assert_eq!(prompt_default("Name", "gmail").unwrap(), "custom");
         assert!(prompt_default("Name", "gmail").is_err());
+    }
+
+    #[test]
+    fn a_number_is_asked_again_until_it_is_one() {
+        script_input(&["5O", "-1", "50", ""]);
+        assert_eq!(prompt_number("Minimum score", 100).unwrap(), 50);
+        assert_eq!(prompt_number("Minimum score", 100).unwrap(), 100);
     }
 
     #[test]
