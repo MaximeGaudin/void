@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-23
+
 ### Added
 
 - **Hooks** — `answer_invitations = ["accept", "ignore"]` in `[permissions]` (`--allow-invitation-answer`) lets a hook answer LinkedIn invitations without letting it send: only the one that started the run, or up to `max_actions` for a schedule (#215). `[hooks] allow_send = false` still forbids it. See docs/hooks.md.
