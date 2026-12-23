@@ -65,6 +65,8 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "send",
     "reply",
     "react",
+    "edit",
+    "delete",
     "forward",
     "archive",
     "unarchive",

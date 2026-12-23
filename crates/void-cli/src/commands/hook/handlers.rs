@@ -142,6 +142,7 @@ pub(super) fn permissions(
         p.answer_invitations = Some(args.allow_invitation_answer.clone());
     }
     p.allow_send = args.allow_send.or(p.allow_send);
+    p.allow_delete = args.allow_delete.or(p.allow_delete);
     p.max_actions = args.max_actions.or(p.max_actions);
     if p.allow_send == Some(true) && p.allowed_recipients.is_none() {
         anyhow::bail!("--allow-send needs --allow-recipient: name who the agent may write to");

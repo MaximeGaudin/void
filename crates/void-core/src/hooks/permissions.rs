@@ -52,6 +52,10 @@ pub struct HookPermissions {
     /// Recipients it may send to, on top of the `[hooks]` list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_recipients: Option<Vec<String>>,
+    /// `true` lets it delete messages the user sent; `allowed_recipients` then
+    /// also limits the conversations. Absent: it may not, whatever it may send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_delete: Option<bool>,
     /// Answers it may give to LinkedIn invitations, whatever it may send: to
     /// the one that started the run, or to any, up to `max_actions`, for a
     /// schedule. Absent: an answer is guarded like sending.

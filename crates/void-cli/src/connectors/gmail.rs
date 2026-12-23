@@ -28,6 +28,7 @@ inventory::submit! {
         setup,
         parse_settings,
         show_config,
+        message_changes: Err("a sent email cannot be changed or taken back"),
         ..ConnectorPlugin::DEFAULTS
     }
 }

@@ -67,6 +67,10 @@ pub(crate) enum Command {
     Reply(commands::reply::ReplyArgs),
     /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram, LinkedIn)
     React(commands::react::ReactArgs),
+    /// Edit a message you sent (Slack, WhatsApp, Telegram)
+    Edit(commands::edit::EditArgs),
+    /// Delete a message you sent, for everyone (Slack, WhatsApp, Telegram)
+    Delete(commands::delete::DeleteArgs),
     /// Forward a message to another recipient
     Forward(commands::forward::ForwardArgs),
     /// Save a message's media or attachments to a file
@@ -133,7 +137,8 @@ fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
     }
 }
 
-/// Name of the outbound (message-sending) action `cmd` performs, if any.
+/// Name of the outbound action `cmd` performs, if any: it sends a message, or
+/// changes one that people have received.
 /// Writing a draft (`gmail draft create`) is not outbound, sending one is.
 fn outbound_action(cmd: &Command) -> Option<&'static str> {
     use commands::calendar::CalendarCommand;
@@ -144,6 +149,8 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
     match cmd {
         Command::Send(_) => Some("send"),
         Command::Reply(_) => Some("reply"),
+        Command::Edit(_) => Some("edit"),
+        Command::Delete(_) => Some(crate::service::guard::DELETE_ACTION),
         Command::Forward(_) => Some("forward"),
         Command::Slack(a) => match &a.command {
             SlackCommand::Forward(_) => Some("slack forward"),
@@ -439,6 +446,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Send(args)) => commands::send::run(args).await,
         Some(Command::Reply(args)) => commands::reply::run(args).await,
         Some(Command::React(args)) => commands::react::run(args).await,
+        Some(Command::Edit(args)) => commands::edit::run(args).await,
+        Some(Command::Delete(args)) => commands::delete::run(args).await,
         Some(Command::Forward(args)) => commands::forward::run(args).await,
         Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Avatar(args)) => commands::avatar::run(args),

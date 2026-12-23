@@ -450,7 +450,7 @@ fn permissions_are_created_edited_and_shown() {
         ])
         .args(["--allow-connection", "me@example.com"])
         .args(["--allow-send", "--allow-recipient", "receipts@example.com"])
-        .args(["--allow-invitation-answer", "accept"])
+        .args(["--allow-delete", "--allow-invitation-answer", "accept"])
         .args(["--max-actions", "50"])
         .assert()
         .success();
@@ -462,6 +462,7 @@ fn permissions_are_created_edited_and_shown() {
             "connections": ["me@example.com"],
             "allow_send": true,
             "allowed_recipients": ["receipts@example.com"],
+            "allow_delete": true,
             "answer_invitations": ["accept"],
             "max_actions": 50,
         })
@@ -483,6 +484,7 @@ fn permissions_are_created_edited_and_shown() {
     let hook = show(&sb, "alerts");
     assert_eq!(hook["permissions"], serde_json::json!({ "max_actions": 0 }));
     assert_eq!(hook["effective_permissions"]["allow_send"], false);
+    assert_eq!(hook["effective_permissions"]["allow_delete"], false);
 
     for (args, error) in [
         (&["--allow-command", "archve"][..], "unknown command"),
