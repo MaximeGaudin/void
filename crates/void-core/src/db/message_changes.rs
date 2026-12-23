@@ -323,6 +323,12 @@ fn wait(
          ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value",
         params![namespace, key, value],
     )?;
+    drop_expired(conn, &namespace, now)
+}
+
+/// Keep what waits under `namespace` within [`MAX_WAIT_SECS`] and
+/// [`MAX_WAITING`].
+pub(super) fn drop_expired(conn: &Connection, namespace: &str, now: i64) -> Result<(), DbError> {
     conn.execute(
         "DELETE FROM main.sync_state WHERE connection_id = ?1 AND (
              json_extract(value, '$.queued_at') < ?2

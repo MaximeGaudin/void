@@ -6,6 +6,7 @@ mod ids;
 mod media;
 mod own_messages;
 mod reactions;
+mod read_status;
 mod send;
 mod sync;
 mod update_loop;
