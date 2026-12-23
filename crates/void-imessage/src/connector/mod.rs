@@ -132,6 +132,7 @@ impl Connector for ImessageConnector {
                 message,
                 last_sync: None,
                 message_count: None,
+                warning: None,
             })
         }
         #[cfg(not(target_os = "macos"))]

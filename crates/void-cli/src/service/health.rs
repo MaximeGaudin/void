@@ -14,6 +14,9 @@ pub struct ConnectionHealth {
     pub connector_type: String,
     pub ok: bool,
     pub message: String,
+    /// Something to fix although the connection works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Push state of a Gmail or Calendar connection (see [`push_health`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push: Option<String>,
@@ -27,18 +30,20 @@ pub async fn check_connections(
     let daemon_running = void_core::sync::daemon_running(store_path);
     let mut results = Vec::new();
     for conn_config in &cfg.connections {
-        let (ok, message) = match connector_factory::build_connector(conn_config, store_path) {
-            Ok(connector) => match connector.health_check().await {
-                Ok(status) => (status.ok, status.message),
-                Err(e) => (false, e.to_string()),
-            },
-            Err(e) => (false, format!("ERROR BUILDING: {e}")),
-        };
+        let (ok, message, warning) =
+            match connector_factory::build_connector(conn_config, store_path) {
+                Ok(connector) => match connector.health_check().await {
+                    Ok(status) => (status.ok, status.message, status.warning),
+                    Err(e) => (false, e.to_string(), None),
+                },
+                Err(e) => (false, format!("ERROR BUILDING: {e}"), None),
+            };
         results.push(ConnectionHealth {
             connection_id: conn_config.id.clone(),
             connector_type: conn_config.connector_type.to_string(),
             ok,
             message,
+            warning,
             push: push_health(
                 conn_config,
                 db,

@@ -109,6 +109,9 @@ pub struct HealthStatus {
     #[serde(with = "epoch_iso8601_opt")]
     pub last_sync: Option<i64>,
     pub message_count: Option<i64>,
+    /// Something the user should fix although the connection works (`ok`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 impl HealthStatus {
@@ -127,6 +130,7 @@ impl HealthStatus {
             message: message.into(),
             last_sync: None,
             message_count: None,
+            warning: None,
         }
     }
 
@@ -157,6 +161,12 @@ impl HealthStatus {
     /// Set the number of stored messages.
     pub fn with_message_count(mut self, count: Option<i64>) -> Self {
         self.message_count = count;
+        self
+    }
+
+    /// Set the warning shown next to the message.
+    pub fn with_warning(mut self, warning: Option<String>) -> Self {
+        self.warning = warning;
         self
     }
 }

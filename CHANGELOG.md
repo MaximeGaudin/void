@@ -11,12 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **ntfy** — new send-only connector for push notifications to your phone, on ntfy.sh or your own server: `void send --via ntfy --message "..."` (#182). `--to` is optional and defaults to the connection's topic, `--subject` is the title, `--at` delays the delivery, and the new `--priority`, `--click` and `--tags` options set the ntfy fields. Hook agents can be allowed to notify you and nobody else. See docs/connectors.md.
 - **Hooks** — `new_message` triggers can be filtered by account, sender, conversation, kind of conversation and text (`--connection`, `--from`, `--conversation`, `--kind`, `--match`, or the same keys in `[trigger]`). A message that does not match starts no agent, and `void hook test` says which filter rejected it (#180). See docs/hooks.md.
+- **GitHub** — notifications of issues and pull requests assigned to you, that you commented on, or that mention your team are synced too, and those of issues you opened (#170). `reasons` in the connection, or `void config set github reasons ...`, chooses which ones; see docs/connectors.md. Notifications skipped before come back only when they are updated again.
 - **Hooks** — `void hook edit <name>` changes the given fields of a hook and keeps the others (enabled state, extra arguments, age limit…), and can rename it without losing its execution log. `void hook create` accepts `--extra-arg` and `--max-message-age-secs` (#181).
 - **Archive** — `void unarchive <ids...>` puts archived messages back in the inbox, here and on Gmail and LinkedIn, with the messages of the thread that were archived by the same command. Also an MCP tool (#188). The database moves to schema v18: in remote store mode, update void on the server too.
 - **Messages** — `void message <ids...>` reads messages by ID (void ID, external ID or Slack link), archived, snoozed and muted ones included: the objects of `void inbox` plus `conversation_name`, in the order of the arguments (#189).
 - **Hooks** — void records what each hook run changes, and what it is refused: `void hook log --id <id>` lists the `actions` (message, connection, recipient, outcome, never the text), `void hook log` counts them. Works for commands and for `void mcp` (#183). Database schema v19: update the server and the client together in remote store mode. See docs/hooks.md.
 - **Hooks** — a run shows in `void hook log` as soon as it starts, with a `status`: `running`, `success`, `failed`, `timeout` or `interrupted`. `void hook test` runs are logged too, with the trigger `test` (#183).
 - **Hooks** — `[hooks] log_retention_days` drops the prompt and raw output of old runs and keeps their summary and actions four times longer (#183).
+- **GitHub** — `void archive` marks the notifications as done on GitHub, and a notification read or marked as done on GitHub is archived in void at the next sync, including those already in the void inbox (#190). `archive_marks_done = false` in the connection turns both off. See docs/connectors.md.
 
 ### Changed
 
@@ -29,11 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — Ctrl+C on `void hook test` stops the agent too.
 - **Hooks** — `--active-utc-offset` accepts negative values (`-5`).
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
-
-### Fixed
-
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.
 - **GitHub** — more than 50 pending notifications are all read: only the first page was, and the rest was lost (#172). The first sync reads the 500 most recent ones. Notifications skipped by earlier versions come back only when they are updated again.
+- **GitHub** — `void setup`, `void doctor` and the sync log warn when notifications are missing because the token is not authorized for an organization using SSO; a 403 for that reason shows the address to open (#169). See docs/connectors.md.
 
 ## [1.2.0] - 2026-12-23
 

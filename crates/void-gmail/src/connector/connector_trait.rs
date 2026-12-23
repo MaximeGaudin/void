@@ -95,6 +95,7 @@ impl Connector for GmailConnector {
                     ),
                     last_sync: None,
                     message_count: None,
+                    warning: None,
                 }),
                 Err(e) => {
                     warn!(connection_id = %self.config_id, error = %e, "Gmail health check API error");
@@ -105,6 +106,7 @@ impl Connector for GmailConnector {
                         message: format!("API error: {e}"),
                         last_sync: None,
                         message_count: None,
+                        warning: None,
                     })
                 }
             },
@@ -117,6 +119,7 @@ impl Connector for GmailConnector {
                     message: format!("Auth error: {e}"),
                     last_sync: None,
                     message_count: None,
+                    warning: None,
                 })
             }
         }
