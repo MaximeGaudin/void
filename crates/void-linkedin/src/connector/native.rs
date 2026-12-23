@@ -447,6 +447,10 @@ pub(super) fn days_ago(days: i64) -> i64 {
     now.saturating_sub(days.saturating_mul(DAY_MS))
 }
 
+fn window_start(backfill_days: u64) -> i64 {
+    days_ago(i64::try_from(backfill_days).unwrap_or(i64::MAX))
+}
+
 /// Whether a stored conversation is marked as an unanswered message request.
 pub(super) fn is_request(conversation: &Conversation) -> bool {
     let metadata = conversation.metadata.as_ref();
@@ -596,6 +600,10 @@ impl Walk<'_> {
             if schedule.every_ms > 0 {
                 self.set_number(&next_key, now + wait)?;
             }
+            // Once a day.
+            if schedule.part == Part::Conversations(Category::Archived) {
+                self.forget_deleted(window_start(backfill_days))?;
+            }
         }
         // History, not news.
         void_core::hooks::without_hooks(native_history::run(self, backfill_days)).await
@@ -603,7 +611,7 @@ impl Walk<'_> {
 
     /// Returns whether there is nothing left to read for now.
     async fn poll_part(&self, schedule: &Schedule, backfill_days: u64) -> anyhow::Result<bool> {
-        let oldest = days_ago(i64::try_from(backfill_days).unwrap_or(i64::MAX));
+        let oldest = window_start(backfill_days);
         let read = async {
             match schedule.part {
                 Part::Conversations(category) => self.walk(category, schedule.key, oldest).await,
@@ -761,6 +769,33 @@ impl Walk<'_> {
             self.set_number(&unreadable_key, started + UNREADABLE_RETRY_MS)?;
         }
         Ok(true)
+    }
+
+    /// Forget what is kept of the conversations that `retention_days` deleted
+    /// and that are not read any more. A new message makes them new again.
+    fn forget_deleted(&self, oldest: i64) -> anyhow::Result<()> {
+        let mut deleted = std::collections::HashSet::new();
+        for (connection, key, value) in self.db.list_sync_states()? {
+            let Some(id) = key.strip_prefix(SEEN_KEY) else {
+                continue;
+            };
+            let is_old = value.parse::<i64>().is_ok_and(|seen| seen < oldest);
+            let conversation = format!("{}-{id}", self.connection_id);
+            if connection == self.connection_id
+                && is_old
+                && self.db.get_conversation(&conversation)?.is_none()
+            {
+                deleted.insert(id.to_string());
+            }
+        }
+        if !deleted.is_empty() {
+            self.db.retain_sync_state(self.connection_id, |key| {
+                let mut prefixes = [SEEN_KEY, FROM_KEY, REST_KEY, SHOWN_KEY].into_iter();
+                let id = prefixes.find_map(|prefix| key.strip_prefix(prefix));
+                id.is_none_or(|id| !deleted.contains(id))
+            })?;
+        }
+        Ok(())
     }
 
     fn conversation_id(&self, conversation: &voyager::Conversation) -> String {
@@ -1628,6 +1663,47 @@ pub(super) mod tests {
         }
         // Not further than the window.
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn what_is_kept_of_deleted_conversations_is_forgotten() {
+        let server = "http://127.0.0.1:1";
+        let session = Session::parse("li_at=a; JSESSIONID=b").ok().unwrap();
+        let client = VoyagerClient::new(server, session, Limits::default(), None).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let old = days_ago(60);
+        known(&db, &["2-old"], old);
+        known(&db, &["2-recent"], days_ago(5));
+        db.prune_messages_before(days_ago(1) / 1000).unwrap();
+        known(&db, &["2-kept"], old);
+        for id in ["2-old", "2-kept", "2-recent"] {
+            db.set_sync_state("li", &format!("{FROM_KEY}{id}"), "1")
+                .unwrap();
+        }
+        db.set_sync_state("other", &format!("{SEEN_KEY}2-old"), "1")
+            .unwrap();
+        walk(&client, &db).forget_deleted(days_ago(15)).unwrap();
+        let mut keys: Vec<_> = db.list_sync_states().unwrap();
+        keys.sort();
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(connection, key, _)| {
+                format!(
+                    "{connection} {}",
+                    key.trim_start_matches("linkedin_native_")
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "li from_2-kept",
+                "li from_2-recent",
+                "li seen_2-kept",
+                "li seen_2-recent",
+                "other seen_2-old"
+            ]
+        );
     }
 
     /// A backfill larger than the budget goes on where it stopped.
