@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-23
+
 ### Added
 
 - **LinkedIn** — invitations to connect you received are in the inbox, with and without Unipile: one conversation each, `metadata.source` is `linkedin_invitation`. `void linkedin invitations list`, `accept` and `ignore` show and answer them; `void archive` stays local. They are kept while pending, and leave the inbox once answered or withdrawn elsewhere (#204). Not tried on a real account yet. See docs/connectors.md.
@@ -15,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — `new_message` triggers can be filtered by account, sender, conversation, kind of conversation and text (`--connection`, `--from`, `--conversation`, `--kind`, `--match`, or the same keys in `[trigger]`). A message that does not match starts no agent, and `void hook test` says which filter rejected it (#180). See docs/hooks.md.
 - **GitHub** — notifications of issues and pull requests assigned to you, that you commented on, or that mention your team are synced too, and those of issues you opened (#170). `reasons` in the connection, or `void config set github reasons ...`, chooses which ones; see docs/connectors.md. Notifications skipped before come back only when they are updated again.
 - **Hooks** — `void hook edit <name>` changes the given fields of a hook and keeps the others (enabled state, extra arguments, age limit…), and can rename it without losing its execution log. `void hook create` accepts `--extra-arg` and `--max-message-age-secs` (#181).
-- **Archive** — `void unarchive <ids...>` puts archived messages back in the inbox, here and on Gmail and LinkedIn, with the messages of the thread that were archived by the same command. Also an MCP tool (#188). The database moves to schema v18: in remote store mode, update void on the server too.
+- **Archive** — `void unarchive <ids...>` puts archived messages back in the inbox, here and on Gmail and LinkedIn, with the messages of the thread that were archived by the same command. Also an MCP tool (#188).
 - **Messages** — `void message <ids...>` reads messages by ID (void ID, external ID or Slack link), archived, snoozed and muted ones included: the objects of `void inbox` plus `conversation_name`, in the order of the arguments (#189).
 - **Hooks** — void records what each hook run changes, and what it is refused: `void hook log --id <id>` lists the `actions` (message, connection, recipient, outcome, never the text), `void hook log` counts them. Works for commands and for `void mcp` (#183). Database schema v19: update the server and the client together in remote store mode. See docs/hooks.md.
 - **Hooks** — a run shows in `void hook log` as soon as it starts, with a `status`: `running`, `success`, `failed`, `timeout` or `interrupted`. `void hook test` runs are logged too, with the trigger `test` (#183).
@@ -23,7 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — `[permissions]` in a hook limits what its agent may do through void, commands and MCP tools alike: `commands`, `connections`, `allow_send`, `allowed_recipients` and `max_actions` per run, or `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient` and `--max-actions` on `create` and `edit`. One hook can now send to the recipients it lists without opening sending to all of them. `void hook show` prints the effective permissions and `void doctor` points out enabled hooks that have none (#186). See docs/hooks.md.
 - **Hooks** — `[runner] type = "container"` runs a hook's agent in a container (Docker or Podman): no file of the host, no network but the hosts you list, and a `void` command that goes through the void that started the run, which applies the hook's permissions, the send guard and the journal itself. A missing runtime or image fails the hook; it never falls back to the host (#187). `examples/hook-agent` has an image for opencode with a model of OpenRouter. See docs/hooks.md.
 - **GitHub** — `void archive` marks the notifications as done on GitHub, and a notification read or marked as done on GitHub is archived in void at the next sync, including those already in the void inbox (#190). `archive_marks_done = false` in the connection turns both off. See docs/connectors.md.
-
 - **iMessage** — `void download` saves the files of a message (`--index`, `--out -` and remote store mode work as for the other services). `--convert jpeg` turns HEIC pictures into JPEG, for browsers that cannot display them. A file that is only in iCloud gives an error that says so (#184).
 
 ### Changed
