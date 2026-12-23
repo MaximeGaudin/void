@@ -29,7 +29,11 @@ pub fn calendar_token_path(
 /// Before the first use of [`calendar_token_path`], copy the token from the
 /// former shared file name. The former file is left in place: it may be a
 /// Gmail connection's token.
-pub(crate) fn migrate_legacy_token(store_path: &std::path::Path, connection_id: &str) {
+///
+/// Also called by `void setup` before renaming a Calendar connection: the
+/// former file is keyed by the old id, so once the connection has a new id
+/// the copy could no longer find it.
+pub fn migrate_legacy_token(store_path: &std::path::Path, connection_id: &str) {
     let path = calendar_token_path(store_path, connection_id);
     let legacy = void_gmail::auth::token_cache_path(store_path, connection_id);
     if path.exists() || !legacy.exists() {

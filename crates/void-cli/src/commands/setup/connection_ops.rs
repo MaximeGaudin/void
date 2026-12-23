@@ -142,6 +142,12 @@ pub(crate) fn rename_connection_in(
         );
     }
 
+    if conn.connector_type.as_str() == void_calendar::CONNECTOR_ID {
+        // A Calendar token still under the former shared `{id}-token.json`
+        // name (maybe Gmail's, so it is copied, not moved) is copied to the
+        // Calendar file first, so the rename carries it to the new id.
+        void_calendar::connector::migrate_legacy_token(store_path, &old_id);
+    }
     let moves = session_file_moves(conn.connector_type.as_str(), store_path, &old_id, new_id);
     if let Some((_, dest)) = moves.iter().find(|(_, dest)| dest.exists()) {
         anyhow::bail!(
@@ -323,6 +329,37 @@ mod tests {
 
         assert!(store.join("telegram-on.json").exists());
         assert!(store.join("health-withings-token.json").exists());
+    }
+
+    // CMD-15: a Calendar connection renamed before its first use after the
+    // token-file split keeps its token; the Gmail-named file stays put.
+    #[test]
+    fn rename_calendar_carries_token_from_former_shared_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path();
+        let legacy = void_gmail::auth::token_cache_path(store, "work");
+        void_gmail::auth::TokenCache {
+            access_token: "ya29.shared".into(),
+            refresh_token: Some("1//r".into()),
+            expires_at: Some(4_000_000_000),
+        }
+        .save(&legacy)
+        .unwrap();
+        let mut cfg = cfg_with(vec![conn("work", void_calendar::CONNECTOR_ID)]);
+
+        rename_connection_in(&mut cfg, store, 0, "agenda").unwrap();
+
+        let moved = void_calendar::connector::calendar_token_path(store, "agenda");
+        assert!(moved.ends_with("agenda-calendar-token.json"));
+        let token = void_gmail::auth::TokenCache::load(&moved).unwrap();
+        assert_eq!(token.access_token, "ya29.shared");
+        assert!(legacy.exists(), "the Gmail-named file is not touched");
+        assert!(!void_calendar::connector::calendar_token_path(store, "work").exists());
+
+        // A Calendar file already split is moved as is.
+        rename_connection_in(&mut cfg, store, 0, "cal").unwrap();
+        assert!(store.join("cal-calendar-token.json").exists());
+        assert!(!moved.exists());
     }
 
     #[test]
