@@ -63,9 +63,9 @@ const SHOWN_KEY: &str = "linkedin_native_shown_";
 /// See [`Walk::listening_since`].
 const LISTENING_KEY: &str = "linkedin_native_listening_since_ms";
 
-/// Pages of older archived conversations looked at each day, to find those
-/// archived on LinkedIn since void read them.
-const OLDER_ARCHIVED_PAGES: u32 = 5;
+/// Pages of older conversations looked at each day in each list, to find those
+/// that LinkedIn moved there without a new message.
+const OLDER_PAGES: u32 = 5;
 
 /// What a poll reads. The focused inbox every time; the rest changes less and
 /// is read less often, to make fewer requests.
@@ -757,17 +757,22 @@ impl Walk<'_> {
         let mut failures = Failures::default();
         let mut complete = true;
         let is_archive = category == Category::Archived;
+        let look_back_key = format!("{key}_look_back_ms");
+        // Archived ones are only listed once a day.
+        let looks_back = is_archive
+            || mark.is_some() && self.number(&look_back_key)?.is_none_or(|at| at <= started);
         let mut older_pages = 0;
         loop {
             let page = self
                 .client
                 .conversations(self.me.id(), category, cursor.as_deref())
                 .await?;
-            let recent: Vec<_> = page
-                .elements
-                .iter()
-                .filter(|c| c.last_activity_at >= since && !c.id().is_empty())
-                .collect();
+            let mut due = Vec::new();
+            for conversation in page.elements.iter().filter(|c| !c.id().is_empty()) {
+                if conversation.last_activity_at >= since || self.is_behind(conversation, oldest)? {
+                    due.push(conversation);
+                }
+            }
             // Before the requests for messages: the list is of now.
             let mut in_inbox = HashSet::new();
             if is_archive {
@@ -778,7 +783,7 @@ impl Walk<'_> {
                     }
                 }
             }
-            for conversation in &recent {
+            for conversation in due {
                 match self
                     .try_conversation(conversation, category, oldest, false, &mut failures)
                     .await?
@@ -804,14 +809,13 @@ impl Walk<'_> {
             let last = page.elements.last().map(|c| c.last_activity_at);
             let past = last.is_none_or(|last| last < since);
             let next = page.metadata.next_cursor.filter(|c| !c.is_empty());
-            // One archived on LinkedIn keeps its place among older ones.
-            let go_on = is_archive
+            // One that LinkedIn moved keeps its place among older ones.
+            let mut go_on = looks_back
                 && past
                 && next.is_some()
-                && older_pages < OLDER_ARCHIVED_PAGES
-                && last.is_some_and(|last| last >= oldest)
-                && self.has_older_in_inbox(last.unwrap_or(0))?
-                && self.client.has_spare_reads().await;
+                && older_pages < OLDER_PAGES
+                && last.is_some_and(|last| last >= oldest);
+            go_on = go_on && self.client.has_spare_reads().await;
             older_pages += u32::from(go_on);
             if past && !go_on || next.is_none() || next == cursor {
                 break;
@@ -823,6 +827,9 @@ impl Walk<'_> {
             conversations = read,
             "LinkedIn walk finished"
         );
+        if looks_back && !is_archive {
+            self.set_number(&look_back_key, started + DAY_MS)?;
+        }
         if self.memory.count(&failures) {
             return Ok(false);
         }
@@ -1332,27 +1339,26 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// Whether the inbox has conversations that LinkedIn may have archived,
-    /// among those last active before `before`.
-    fn has_older_in_inbox(&self, before: i64) -> anyhow::Result<bool> {
-        let connection = Some(self.connection_id);
-        let all = self
-            .db
-            .list_conversations(connection, Some(CONNECTOR_ID), i64::MAX, true)?;
-        for conversation in all {
-            if conversation
-                .last_message_at
-                .is_none_or(|at| at * 1000 > before)
-                || archivable(self.connection_id, &conversation.external_id).is_none()
-            {
-                continue;
-            }
-            let last = self.db.last_message_in_conversation(&conversation.id)?;
-            if last.is_some_and(|m| !m.is_archived) {
-                return Ok(true);
-            }
+    /// Whether void misses the last messages of a conversation though it has read
+    /// its list since: it was in another one then.
+    fn is_behind(&self, conversation: &voyager::Conversation, oldest: i64) -> anyhow::Result<bool> {
+        let last = conversation.last_activity_at;
+        if last < oldest {
+            return Ok(false);
         }
-        Ok(false)
+        let id = conversation.id();
+        if self
+            .rests(id)?
+            .iter()
+            .any(|rest| !rest.history || rest.is_unreadable())
+        {
+            return Ok(true);
+        }
+        let seen = self.number(&format!("{SEEN_KEY}{id}"))?;
+        match seen {
+            Some(seen) => Ok(seen < last),
+            None => self.is_missed(conversation),
+        }
     }
 
     /// Returns whether the message is new.
@@ -2208,6 +2214,52 @@ pub(super) mod tests {
             }
             assert_eq!(runs.settled_runs().await.len(), 50, "{category:?}");
         }
+    }
+
+    /// The same for a conversation void does not know yet, but for what was
+    /// there before void.
+    #[tokio::test]
+    async fn a_new_conversation_read_in_two_goes_is_news() {
+        let server = MockServer::start().await;
+        let last = days_ago(0) - 1_000;
+        mount_long_conversation(&server, 50, last).await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let since = last - 44 * 60_000 - 1;
+        for (key, value) in [("backfill_done", 1), ("after_ms", since)] {
+            let key = format!("linkedin_native_{key}");
+            db.set_sync_state("li", &key, &value.to_string()).unwrap();
+        }
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        for is_over in [false, true] {
+            let polled = walk(&client(&server, 3), &db).poll(15).await;
+            assert_eq!(polled.is_ok(), is_over);
+        }
+        let stored = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
+        assert_eq!(stored.len(), 50);
+        assert_eq!(runs.settled_runs().await.len(), 45);
+    }
+
+    /// Archived on LinkedIn, then brought back there, a conversation takes its
+    /// former place in a list that void has read since.
+    #[tokio::test]
+    async fn a_conversation_that_changed_lists_is_read() {
+        let server = MockServer::start().await;
+        let at = days_ago(0) - 2 * HOUR_MS;
+        mount_conversation(&server, &[("bob", "BOB", at)]).await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        for (key, value) in [
+            ("backfill_done", 1),
+            ("after_ms", at + HOUR_MS),
+            ("listening_since_ms", at - HOUR_MS),
+        ] {
+            let key = format!("linkedin_native_{key}");
+            db.set_sync_state("li", &key, &value.to_string()).unwrap();
+        }
+        walk(&client(&server, 100), &db).poll(15).await.unwrap();
+        assert!(!is_archived(&db, "bob"));
     }
 
     /// The history leaves half of the requests, also within a conversation.
