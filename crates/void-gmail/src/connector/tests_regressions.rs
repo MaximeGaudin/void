@@ -1302,3 +1302,56 @@ async fn a_failed_body_download_is_retried_only_when_it_may_work() {
         assert!(!super::store::stored_body_is_complete(&stored));
     }
 }
+
+// GP-11: a thread whose labels could not be checked is checked again.
+#[tokio::test]
+async fn a_failed_thread_check_keeps_the_cursor_only_when_it_may_work() {
+    for (status, cursor) in [(503, "100"), (403, "200")] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/gmail/v1/users/me/history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "history": [{"labelsRemoved": [
+                    {"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["INBOX"]}]}],
+                "historyId": "200"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/gmail/v1/users/me/threads/t1"))
+            .respond_with(google_error(status, "forbidden", "no"))
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        db.set_sync_state("gmail", "history_id", "100").unwrap();
+        let _ = connector(&server, no_store()).incremental_sync(&db).await;
+        let stored = db.get_sync_state("gmail", "history_id").unwrap();
+        assert_eq!(stored.as_deref(), Some(cursor), "{status}");
+    }
+}
+
+/// The error of reading a JSON answer from a server that sends `answer` and
+/// closes the connection.
+async fn answer_error(answer: &'static str) -> crate::error::GmailError {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 4096]).await;
+        stream.write_all(answer.as_bytes()).await.unwrap();
+    });
+    GmailApiClient::with_base_url("t", &url)
+        .get_message("m1")
+        .await
+        .unwrap_err()
+}
+
+// GP-11: a connection lost half-way through an answer is worth a retry, an
+// answer that is not JSON is not.
+#[tokio::test]
+async fn a_cut_answer_is_transient_and_a_malformed_one_is_not() {
+    let cut = answer_error("HTTP/1.1 200 OK\r\ncontent-length: 500\r\n\r\n{\"id\": ").await;
+    assert!(super::sync::is_transient(&cut), "{cut:?}");
+    let malformed = answer_error("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n<html").await;
+    assert!(!super::sync::is_transient(&malformed), "{malformed:?}");
+}

@@ -283,7 +283,7 @@ impl GmailConnector {
         // Threads that lost `INBOX` on some message: whether the thread left
         // the inbox depends on its other messages, checked once at the end.
         let mut threads_to_check: HashSet<String> = HashSet::new();
-        // Messages that could not be fetched for a reason that may clear
+        // Messages and threads that could not be read for a reason that may clear
         // (5xx, 429, network): the cursor must stay put so the next poll
         // retries them.
         let mut transient_failures = 0usize;
@@ -398,6 +398,7 @@ impl GmailConnector {
                 }
                 Err(e) => {
                     warn!(thread_id = %thread_id, "failed to check thread labels: {e}");
+                    transient_failures += is_transient(&e) as usize;
                 }
             }
         }
@@ -406,7 +407,7 @@ impl GmailConnector {
             // Everything else was applied (replaying it is idempotent); keep
             // the old cursor so the failed fetches are retried.
             anyhow::bail!(
-                "{transient_failures} Gmail message(s) could not be fetched; \
+                "{transient_failures} Gmail message(s) or thread(s) could not be read; \
                  keeping the history cursor to retry them on the next poll"
             );
         }
@@ -685,16 +686,28 @@ pub(crate) fn display_body(
 /// Whether a failed fetch is worth retrying on the next poll. A 404 (message
 /// deleted since) or another 4xx is a final answer: retrying it forever would
 /// pin the history cursor.
-fn is_transient(e: &GmailError) -> bool {
+pub(crate) fn is_transient(e: &GmailError) -> bool {
     match e {
         GmailError::Status { status, .. } => {
             status.is_server_error()
                 || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
                 || *status == reqwest::StatusCode::UNAUTHORIZED
         }
-        GmailError::Http(err) => err.is_timeout() || err.is_connect() || err.is_request(),
+        // An answer cut half-way is a body or decode error, as is an
+        // answer that is not the expected JSON: only the latter is final.
+        GmailError::Http(err) => {
+            err.is_timeout()
+                || err.is_connect()
+                || err.is_request()
+                || err.is_body()
+                || (err.is_decode() && !is_bad_json(err))
+        }
         _ => false,
     }
+}
+
+fn is_bad_json(err: &reqwest::Error) -> bool {
+    std::error::Error::source(err).is_some_and(|e| e.is::<serde_json::Error>())
 }
 
 fn is_unauthorized(e: &GmailError) -> bool {
