@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sync** — a connection that is down when `config.toml` changes is tried again until it works. It was left out until the next change. The same with `--allow-broken`, which no longer skips a broken connection for good. `void sync status` says why a connection does not run.
 - **Sync** — a change to `config.toml` made while the daemon starts is applied. It was ignored until the next change.
 - **Sync daemon** — lines logged while the log is copied to `<log>.1` are no longer lost.
+- **Remote store** — `void config get` and the like show a change made just before with `void config add`, `set`... They showed the former value for up to 5 minutes.
 
 ## [1.6.0] - 2026-12-23
 

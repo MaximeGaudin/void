@@ -1,10 +1,10 @@
 use super::{
-    cache_is_fresh, failed_recently, invalidate_database_snapshot, now_secs,
-    shell_quote_remote_path, CacheMeta, SshTarget,
+    cache_is_fresh, failed_recently, invalidate_cached_copies, now_secs, shell_quote_remote_path,
+    CacheMeta, SshTarget,
 };
 
 #[test]
-fn invalidate_snapshot_marks_database_stale_but_keeps_config() {
+fn invalidate_marks_the_config_and_the_database_stale() {
     let dir = tempfile::tempdir().unwrap();
     let now = now_secs();
     CacheMeta {
@@ -17,19 +17,19 @@ fn invalidate_snapshot_marks_database_stale_but_keeps_config() {
     .unwrap();
     assert!(cache_is_fresh(now, 60));
 
-    invalidate_database_snapshot(dir.path()).unwrap();
+    invalidate_cached_copies(dir.path()).unwrap();
 
     let meta = CacheMeta::load(dir.path()).unwrap();
     assert_eq!(meta.database_fetched_at, 0);
     assert_eq!(meta.database_failed_at, 0, "a write proves the host is up");
-    assert_eq!(meta.config_fetched_at, now);
+    assert_eq!(meta.config_fetched_at, 0);
     assert!(!cache_is_fresh(meta.database_fetched_at, 60));
 }
 
 #[test]
 fn invalidate_snapshot_without_meta_is_noop() {
     let dir = tempfile::tempdir().unwrap();
-    invalidate_database_snapshot(dir.path()).unwrap();
+    invalidate_cached_copies(dir.path()).unwrap();
     assert!(CacheMeta::load(dir.path()).is_none());
 }
 
@@ -659,7 +659,12 @@ mod fake_ssh_tests {
             ),
             "{main}"
         );
-        assert_eq!(CacheMeta::load(&cache).unwrap().database_fetched_at, 0);
+        let meta = CacheMeta::load(&cache).unwrap();
+        assert_eq!(meta.database_fetched_at, 0);
+        assert_eq!(
+            meta.config_fetched_at, 0,
+            "`void config add` was proxied too"
+        );
     }
 
     #[test]

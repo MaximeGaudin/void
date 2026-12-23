@@ -90,23 +90,23 @@ impl CacheMeta {
     }
 }
 
-/// Mark the cached database snapshot stale so the next local-cache read
-/// re-fetches it from the remote host instead of waiting out the TTL.
+/// Mark the cached config and database snapshot stale so the next local-cache
+/// read re-fetches them from the remote host instead of waiting out the TTL.
 ///
 /// Called after every proxied command: the remote run may have written to
-/// the store (archive, mute, send…), and serving the pre-write snapshot would
-/// break read-after-write (`archive` then `inbox` still listing the items).
-/// The snapshot file is kept so a failed refresh can still fall back to it.
-pub fn invalidate_database_snapshot(cache_dir: &Path) -> Result<(), ConfigError> {
+/// the store (archive, mute, send…) or to the config (`config add`), and
+/// serving the former copies would break read-after-write (`archive` then
+/// `inbox` still listing the items). The files are kept so a failed refresh
+/// can still fall back to them.
+pub fn invalidate_cached_copies(cache_dir: &Path) -> Result<(), ConfigError> {
     let Some(mut meta) = CacheMeta::load(cache_dir) else {
-        // No metadata yet: the next read already treats the snapshot as stale.
+        // No metadata yet: the next read already treats both as stale.
         return Ok(());
     };
-    if meta.database_fetched_at == 0 && meta.database_failed_at == 0 {
-        return Ok(());
-    }
+    meta.config_fetched_at = 0;
     meta.database_fetched_at = 0;
     // A write just went through, so the server is reachable: retry now.
+    meta.config_failed_at = 0;
     meta.database_failed_at = 0;
     meta.save(cache_dir)
 }

@@ -13,7 +13,7 @@ use crate::error::ConfigError;
 pub use proxy_files::{is_stdout_path, plan_proxy_file_transfer};
 pub use remote::{
     cache_is_fresh, default_cache_dir, expand_remote_home, failed_recently,
-    invalidate_database_snapshot, now_secs, refresh_database_snapshot, CacheMeta, CachedTargets,
+    invalidate_cached_copies, now_secs, refresh_database_snapshot, CacheMeta, CachedTargets,
     RemoteProxyTargets, SshTarget, COMMAND_NOT_FOUND, FAILED_REFRESH_RETRY_SECS,
     REMOTE_PATH_PREFIX, SSH_CONNECT_TIMEOUT_SECS, TARGETS_TTL_SECS,
 };
@@ -416,13 +416,13 @@ impl ResolvedContext {
             .ssh
             .run_remote_with_stdio(&script, io.stdin, io.stdout, io.stderr)?;
         // The remote run may have written to the store, even on a non-zero
-        // exit (partial batch). Drop the snapshot's freshness so the next
-        // local read (`inbox`, `messages`…) sees the write.
-        if let Err(e) = invalidate_database_snapshot(&remote.cache_dir) {
+        // exit (partial batch), or to the config. Drop the freshness of both
+        // copies so the next local read (`inbox`, `config get`…) sees it.
+        if let Err(e) = invalidate_cached_copies(&remote.cache_dir) {
             warn!(
                 cache = %remote.cache_dir.display(),
                 error = %e,
-                "failed to invalidate remote database snapshot after proxied command"
+                "failed to invalidate the cached remote copies after a proxied command"
             );
         }
         let exit_code = status.code().unwrap_or(1);
