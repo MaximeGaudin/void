@@ -1,5 +1,9 @@
 use clap::{Args, Subcommand};
+use serde_json::{json, Value};
 use tracing::debug;
+use void_core::db::Database;
+use void_core::models::Conversation;
+use void_linkedin::connector::invitations::{self, Answer};
 
 #[derive(Debug, Args)]
 pub struct LinkedInArgs {
@@ -9,9 +13,43 @@ pub struct LinkedInArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum LinkedInCommand {
+    /// Invitations to connect you received
+    Invitations(InvitationsArgs),
     /// Download media (hidden alias of `void download`)
     #[command(hide = true)]
     Download(DownloadArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InvitationsArgs {
+    #[command(subcommand)]
+    pub command: InvitationsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InvitationsCommand {
+    /// Invitations waiting for an answer, as of the last sync
+    List(ListInvitationsArgs),
+    /// Accept an invitation: its author becomes one of your connections
+    Accept(AnswerInvitationArgs),
+    /// Ignore an invitation. Its author is not told, but this cannot be undone
+    Ignore(AnswerInvitationArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ListInvitationsArgs {
+    /// LinkedIn connection to use
+    #[arg(long)]
+    pub connection: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AnswerInvitationArgs {
+    /// Invitation: its `id` or `invitation_id` in the list, or its message in `void inbox`
+    pub id: String,
+    /// LinkedIn connection to use
+    #[arg(long)]
+    pub connection: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -28,8 +66,109 @@ pub struct DownloadArgs {
 
 pub async fn run(args: &LinkedInArgs) -> anyhow::Result<()> {
     match &args.command {
+        LinkedInCommand::Invitations(a) => match &a.command {
+            InvitationsCommand::List(a) => list_invitations(a),
+            InvitationsCommand::Accept(a) => answer_invitation(a, Answer::Accept).await,
+            InvitationsCommand::Ignore(a) => answer_invitation(a, Answer::Ignore).await,
+        },
         LinkedInCommand::Download(a) => run_download(a).await,
     }
+}
+
+fn list_invitations(args: &ListInvitationsArgs) -> anyhow::Result<()> {
+    let db = crate::context::open_db()?;
+    let pending = invitations::pending(&db, args.connection.as_deref())?;
+    let shown: Vec<_> = pending.iter().map(shown_invitation).collect();
+    crate::output::emit(shown)
+}
+
+fn shown_invitation(invitation: &Conversation) -> Value {
+    let empty = Value::Null;
+    let metadata = invitation.metadata.as_ref().unwrap_or(&empty);
+    let sent_at = metadata["sent_at"]
+        .as_i64()
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0));
+    json!({
+        "id": invitation.id,
+        "connection_id": invitation.connection_id,
+        "invitation_id": metadata["invitation_id"],
+        "name": invitation.name,
+        "headline": metadata["headline"],
+        "profile_url": metadata["profile_url"],
+        "avatar_url": metadata["avatar_url"],
+        "member_id": metadata["member_id"],
+        "note": metadata["note"],
+        "sent_at": sent_at.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    })
+}
+
+/// The pending invitation `id` stands for: void's id, the connector's, the
+/// one of its message, or LinkedIn's number.
+fn find_invitation(
+    db: &Database,
+    id: &str,
+    connection: Option<&str>,
+) -> anyhow::Result<Conversation> {
+    let wanted = ["-message", "_message"]
+        .iter()
+        .find_map(|suffix| id.strip_suffix(suffix))
+        .unwrap_or(id);
+    let mut found = invitations::pending(db, connection)?;
+    found.retain(|c| {
+        let number = c.metadata.as_ref().map(|m| &m["invitation_id"]);
+        c.id == wanted || c.external_id == wanted || number.is_some_and(|n| n == wanted)
+    });
+    match found.len() {
+        0 => anyhow::bail!(
+            "No pending invitation '{id}'. `void linkedin invitations list` shows those of the \
+             last sync"
+        ),
+        1 => Ok(found.remove(0)),
+        _ => anyhow::bail!("Several connections have an invitation '{id}': use --connection"),
+    }
+}
+
+async fn answer_invitation(args: &AnswerInvitationArgs, answer: Answer) -> anyhow::Result<()> {
+    use crate::service::guard;
+
+    let cfg = crate::context::config();
+    let agent = guard::AgentContext::detect();
+    let action = format!("linkedin invitations {}", answer.as_str());
+    guard::ensure_agent_may_send(cfg, &agent, &action)?;
+
+    let db = crate::context::open_db()?;
+    let invitation = find_invitation(&db, &args.id, args.connection.as_deref())?;
+    let shown = shown_invitation(&invitation);
+    let member = shown["member_id"].as_str().unwrap_or_default();
+    let aliases = [&invitation.id, &invitation.external_id, member];
+    guard::check_recipients(cfg, &agent, &action, &[guard::Recipient::new(aliases)])?;
+
+    let connection = cfg
+        .find_connection(&invitation.connection_id)
+        .filter(|c| c.connector_type.as_str() == void_linkedin::CONNECTOR_ID)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "LinkedIn connection '{}' not found.",
+                invitation.connection_id
+            )
+        })?;
+    let number = shown["invitation_id"].as_str().unwrap_or_default();
+    let secret = invitations::secret(&db, &invitation)?.ok_or_else(|| {
+        anyhow::anyhow!("LinkedIn did not give what an answer needs: answer it on linkedin.com")
+    })?;
+    if crate::connectors::linkedin::is_browser_mode(&connection.settings) {
+        let store_path = crate::context::store_path();
+        crate::connectors::linkedin::build_native(connection, &store_path, &cfg.sync)
+            .answer_invitation(number, &secret, answer)
+            .await?;
+    } else {
+        crate::connectors::linkedin::build_linkedin(connection, &cfg.sync)?
+            .answer_invitation(number, &secret, answer)
+            .await?;
+    }
+    let (id, name) = (invitation.id.clone(), invitation.name.clone());
+    invitations::end(&db, invitation, Some(answer))?;
+    crate::output::emit(json!({"id": id, "name": name, "answer": answer.as_str()}))
 }
 
 /// `void linkedin download`: hidden alias of `void download`.
@@ -131,4 +270,38 @@ async fn download_native(
         files.push((name, connector.download(metadata, index).await));
     }
     crate::commands::download::save_numbered(out, files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use void_core::test_fixtures::make_conversation;
+
+    #[test]
+    fn an_invitation_is_found_by_any_of_its_ids() {
+        let db = Database::open_in_memory().unwrap();
+        for (connection, pending) in [("li", true), ("li2", true), ("old", false)] {
+            let id = format!("{connection}-invitation-7");
+            let external_id = format!("linkedin_{connection}_invitation_7");
+            let mut conv = make_conversation(&id, connection, &external_id);
+            conv.connector = "linkedin".into();
+            conv.metadata = Some(json!({"source": invitations::SOURCE, "pending": pending,
+                "invitation_id": "7", "sent_at": 1_750_000_000}));
+            db.upsert_conversation(&conv).unwrap();
+        }
+        let find = |id: &str, connection| find_invitation(&db, id, connection).map(|c| c.id);
+        for id in [
+            "li-invitation-7",
+            "li-invitation-7-message",
+            "linkedin_li_invitation_7",
+            "linkedin_li_invitation_7_message",
+        ] {
+            assert_eq!(find(id, None).unwrap(), "li-invitation-7", "{id}");
+        }
+        assert_eq!(find("7", Some("li2")).unwrap(), "li2-invitation-7");
+        let ambiguous = find("7", None).unwrap_err().to_string();
+        assert!(ambiguous.contains("--connection"), "{ambiguous}");
+        // Answered already.
+        assert!(find("old-invitation-7", None).is_err());
+    }
 }

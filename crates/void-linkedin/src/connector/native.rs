@@ -15,7 +15,7 @@ use void_core::models::{
 };
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
 
-use super::{native_history, native_posts};
+use super::{invitations, native_history, native_invitations, native_posts};
 use crate::error::LinkedInError;
 use crate::voyager::{
     self, mime_type_of, random_up_to, ApiReport, Category, Me, OutgoingFile, Recipient,
@@ -44,6 +44,8 @@ const DEFAULT_BACKFILL_DAYS: i64 = 15;
 enum Part {
     Conversations(Category),
     Posts,
+    /// Received ones.
+    Invitations,
 }
 
 struct Schedule {
@@ -54,7 +56,7 @@ struct Schedule {
     every_ms: i64,
 }
 
-const SCHEDULE: [Schedule; 4] = [
+const SCHEDULE: [Schedule; 5] = [
     Schedule {
         part: Part::Conversations(Category::Primary),
         key: "linkedin_native",
@@ -69,6 +71,11 @@ const SCHEDULE: [Schedule; 4] = [
         part: Part::Posts,
         key: "linkedin_native_posts",
         every_ms: 2 * HOUR_MS,
+    },
+    Schedule {
+        part: Part::Invitations,
+        key: "linkedin_native_invitations",
+        every_ms: invitations::EVERY_MS,
     },
     Schedule {
         part: Part::Conversations(Category::Archived),
@@ -189,6 +196,7 @@ impl Connector for NativeLinkedInConnector {
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
         let prefix = format!("linkedin_{}_", self.connection_id);
+        invitations::refuse_message(&self.connection_id, to)?;
         if super::send::is_post_conversation(to) {
             anyhow::bail!("reply to a comment of the post with `void reply`");
         }
@@ -212,6 +220,7 @@ impl Connector for NativeLinkedInConnector {
         _in_thread: bool,
     ) -> anyhow::Result<String> {
         let (conversation, message) = void_core::models::parse_reply_id(message_id)?;
+        invitations::refuse_message(&self.connection_id, &conversation)?;
         if super::send::is_post_conversation(&conversation) {
             return self
                 .reply_to_comment(&conversation, &message, &content)
@@ -251,6 +260,20 @@ impl NativeLinkedInConnector {
             client.set_archived(id, archived).await?;
         }
         Ok(())
+    }
+
+    /// Accept or ignore a received invitation; `secret` is what LinkedIn gave
+    /// with it. Never retried.
+    pub async fn answer_invitation(
+        &self,
+        id: &str,
+        secret: &str,
+        answer: invitations::Answer,
+    ) -> anyhow::Result<()> {
+        VoyagerClient::from_file(&self.cookies_file)?
+            .answer_invitation(id, secret, answer.as_str())
+            .await
+            .map_err(invitations::answer_error)
     }
 
     async fn send(
@@ -417,6 +440,15 @@ impl Walk<'_> {
                 {
                     DAY_MS
                 }
+                // Known from other clients only: whatever happens to them, the
+                // messages go on.
+                Err(e)
+                    if schedule.part == Part::Invitations
+                        && matches!(e.downcast_ref(), Some(LinkedInError::Connection(_))) =>
+                {
+                    tracing::warn!(error = %e, "cannot read the LinkedIn invitations");
+                    schedule.every_ms
+                }
                 Err(_) => return result,
             };
             if schedule.every_ms > 0 {
@@ -433,6 +465,7 @@ impl Walk<'_> {
             match schedule.part {
                 Part::Conversations(category) => self.walk(category, schedule.key, oldest).await,
                 Part::Posts => native_posts::walk(self, oldest).await,
+                Part::Invitations => native_invitations::walk(self).await,
             }
         };
         let done_key = format!("{}_backfill_done", schedule.key);
@@ -1104,7 +1137,7 @@ pub(super) mod tests {
             .await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(400))
-            .expect(3)
+            .expect(4)
             .mount(&server)
             .await;
         let db = Database::open_in_memory().unwrap();

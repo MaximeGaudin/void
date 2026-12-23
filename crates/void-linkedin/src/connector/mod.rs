@@ -1,12 +1,15 @@
 mod extract;
+pub mod invitations;
 mod media;
 pub mod native;
 mod native_history;
+mod native_invitations;
 mod native_posts;
 mod posts_sync;
 mod profiles;
 mod send;
 mod sync;
+mod unipile_invitations;
 
 #[cfg(test)]
 mod tests;
@@ -72,6 +75,21 @@ impl LinkedInConnector {
 
     fn client(&self) -> UnipileClient {
         UnipileClient::new(&self.dsn, &self.api_key)
+    }
+
+    /// Accept or ignore a received invitation; `secret` is what LinkedIn gave
+    /// with it. Never retried.
+    pub async fn answer_invitation(
+        &self,
+        id: &str,
+        secret: &str,
+        answer: invitations::Answer,
+    ) -> anyhow::Result<()> {
+        let accept = answer == invitations::Answer::Accept;
+        self.client()
+            .answer_invitation(&self.account_id, id, secret, accept)
+            .await
+            .map_err(invitations::answer_error)
     }
 
     pub async fn download_media(
@@ -158,6 +176,7 @@ impl Connector for LinkedInConnector {
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
+        invitations::refuse_message(&self.config_id, to)?;
         let client = self.client();
         let text = content.text();
         let file = send::file_path_for_message_content(&content);
@@ -189,6 +208,7 @@ impl Connector for LinkedInConnector {
         _in_thread: bool,
     ) -> anyhow::Result<String> {
         let (conv_ext_id, msg_ext_id) = void_core::models::parse_reply_id(message_id)?;
+        invitations::refuse_message(&self.config_id, &conv_ext_id)?;
         let text = content.text();
         let file = send::file_path_for_message_content(&content);
 

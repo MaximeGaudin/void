@@ -129,7 +129,7 @@ Polling intervals for connectors that poll (push-based connectors — WhatsApp, 
 
 An interval below 10 seconds (including `0`) is raised to 10 seconds, with a warning in the daemon log.
 
-`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output) and snoozes whose messages are gone. Saved messages, mail still in the Gmail inbox and unanswered LinkedIn message requests are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
+`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output) and snoozes whose messages are gone. Saved messages, mail still in the Gmail inbox and unanswered LinkedIn message requests and invitations are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
 
 | Field | Default |
 |-------|---------|
@@ -153,7 +153,7 @@ and `void doctor` shows each connection's last successful poll and last error.
 
 ## `[hooks]`
 
-What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` always works. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void linkedin invitations accept` and `ignore`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` always works. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 | Field | Default | Description |
 |-------|---------|-------------|

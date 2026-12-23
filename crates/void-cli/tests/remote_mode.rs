@@ -229,3 +229,29 @@ fn unreachable_host_is_reported() {
         stdout(&out)
     );
 }
+
+/// The list comes from the snapshot, an answer goes through the server.
+#[test]
+fn linkedin_invitations_are_listed_here_and_answered_there() {
+    let r = Remote::new(None);
+    let mut conv = make_conversation_named(
+        "li-invitation-7",
+        "linkedin_li_invitation_7",
+        "Bob Lee",
+        ConversationKind::Dm,
+    );
+    conv.connector = "linkedin".into();
+    conv.metadata = Some(serde_json::json!({
+        "source": "linkedin_invitation", "pending": true, "invitation_id": "7"}));
+    r.server_db().upsert_conversation(&conv).unwrap();
+
+    let out = r.void(&["linkedin", "invitations", "list"]);
+    assert!(stdout(&out).contains("Bob Lee"), "{}", stderr(&out));
+    assert!(!r.ssh_log().contains("invitations"), "{}", r.ssh_log());
+
+    // The server has no such connection: it is the one that says so.
+    let out = r.void(&["linkedin", "invitations", "accept", "7"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("not found"), "{}", stderr(&out));
+    assert!(r.ssh_log().contains("invitations"), "{}", r.ssh_log());
+}

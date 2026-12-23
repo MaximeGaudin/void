@@ -13,7 +13,9 @@ use super::limiter::{Limiter, Limits, Use};
 use super::media::OutgoingFile;
 use super::report::{sidecar, ApiReport, Recorder};
 use super::session::Session;
-use super::types::{comment_id, Collection, Comment, Conversation, Me, Message, Post, Sent};
+use super::types::{
+    comment_id, Collection, Comment, Conversation, InvitationView, Me, Message, Post, Sent,
+};
 use crate::error::LinkedInError;
 
 pub const BASE_URL: &str = "https://www.linkedin.com";
@@ -37,10 +39,14 @@ const QUERY_COMMENTS: &str = "voyagerSocialDashComments.59bca422f480a4cc0ce56ccd
 const ADD_COMMENT: &str = "/voyager/api/voyagerSocialDashNormComments\
      ?decorationId=com.linkedin.voyager.dash.deco.social.NormComment-43";
 const POSTS: &str = "/voyager/api/identity/profileUpdatesV2";
+/// The list, and `<path>/<id>?action=…` for an answer.
+const INVITATIONS: &str = "/voyager/api/relationships/invitationViews";
+const ANSWER_INVITATION: &str = "/voyager/api/relationships/invitations";
 const GRAPHQL: &str = "/voyager/api/graphql";
 
 pub(crate) const POSTS_PER_PAGE: usize = 10;
 pub(crate) const COMMENTS_PER_PAGE: usize = 10;
+pub(crate) const INVITATIONS_PER_PAGE: usize = 50;
 const CONVERSATIONS_PER_PAGE: u32 = 20;
 const MESSAGES_PER_PAGE: u32 = 20;
 
@@ -492,6 +498,46 @@ impl VoyagerClient {
         self.page(&path, None, &contract::POSTS, Use::Read).await
     }
 
+    /// Received invitations waiting for an answer, from the `start`-th on.
+    pub async fn invitations(
+        &self,
+        start: usize,
+    ) -> Result<Collection<InvitationView>, LinkedInError> {
+        let path = format!(
+            "{INVITATIONS}?q=receivedInvitation&includeInsights=true\
+             &start={start}&count={INVITATIONS_PER_PAGE}"
+        );
+        self.page(&path, None, &contract::INVITATIONS, Use::Read)
+            .await
+    }
+
+    /// `action`: `accept` or `ignore`. Never retried.
+    pub async fn answer_invitation(
+        &self,
+        id: &str,
+        secret: &str,
+        action: &str,
+    ) -> Result<(), LinkedInError> {
+        let payload = serde_json::json!({
+            "invitationId": id,
+            "invitationSharedSecret": secret,
+            "isGenericInvitation": false,
+        });
+        let url = format!(
+            "{}{ANSWER_INVITATION}/{}?action={action}",
+            self.base_url,
+            encode(id)
+        );
+        let request = self
+            .http
+            .post(url)
+            .header("content-type", "application/json; charset=UTF-8")
+            .body(payload.to_string());
+        let mut state = self.state.lock().await;
+        self.deliver(&mut state, Use::Send, request).await?;
+        Ok(())
+    }
+
     /// Comments of a post, or replies to a comment, from the `start`-th on.
     /// `social_detail` is the reference the post or the comment gives.
     pub async fn comments(
@@ -604,6 +650,7 @@ impl VoyagerClient {
             .await?;
         if accept.is_none() {
             root = serde_json::json!({"data": {spec.collection: root}});
+            name_pictures(&mut root);
         }
         state.recorder.capture(spec.name, &root);
         match contract::read_page(root.clone(), spec) {
@@ -661,18 +708,26 @@ impl VoyagerClient {
         let endpoint = path.split('?').next().unwrap_or(path);
         match status {
             200..=299 => {}
-            300..=399 | 401 | 403 | 429 | 999 => return Err(state.refusal(status)),
+            300..=399 | 401 | 429 | 999 => return Err(state.refusal(status)),
+            // Right after the inbox was read, it is about this address.
+            403 if name != contract::INVITATIONS.name => return Err(state.refusal(status)),
             // How a query id or an address that no longer exists is answered.
-            400 | 404 | 405 | 410 => {
+            400 | 403 | 404 | 405 | 410 => {
                 let problem = format!("HTTP {status}: retired query or address");
                 let issues = [Issue::new(Severity::Breaking, "request", problem)];
                 state.recorder.record(name, &issues, true, None);
                 return Err(state.changed(&issues, essential));
             }
             _ => {
+                // The sync goes on without them: `void doctor` has to say it.
+                if name == contract::INVITATIONS.name {
+                    let problem = format!("HTTP {status}");
+                    let issues = [Issue::new(Severity::Notice, "request", problem)];
+                    state.recorder.record(name, &issues, false, None);
+                }
                 return Err(LinkedInError::Connection(format!(
                     "HTTP {status} from {endpoint}"
-                )))
+                )));
             }
         }
         let body = response
@@ -731,6 +786,20 @@ impl VoyagerClient {
         }
         Ok(response)
     }
+}
+
+/// The picture of an inviter is under the name of its type, which has dots:
+/// give it the name it has elsewhere.
+fn name_pictures(root: &mut Value) {
+    let path = "data.invitations.elements[].invitation.fromMember.picture";
+    contract::visit(root, path, &mut |picture| {
+        let Some(picture) = picture.as_object_mut() else {
+            return;
+        };
+        if let Some(image) = picture.remove("com.linkedin.common.VectorImage") {
+            picture.insert("vectorImage".into(), image);
+        }
+    });
 }
 
 /// The first comment a response names.
@@ -1264,6 +1333,88 @@ mod tests {
         }
         let sent = sent_payloads(&server).await;
         assert_eq!(sent[1]["mailboxUrn"], "urn:li:fsd_profile:ME");
+    }
+
+    #[tokio::test]
+    async fn invitations_are_read_with_their_picture() {
+        let picture = serde_json::json!({"com.linkedin.common.VectorImage": {
+            "rootUrl": "https://m/", "artifacts": [
+                {"width": 100, "fileIdentifyingUrlPathSegment": "s"},
+                {"width": 400, "fileIdentifyingUrlPathSegment": "l"}]}});
+        let server = respond(
+            200,
+            serde_json::json!({"paging": {"total": 1}, "elements": [{"invitation": {
+                "entityUrn": "urn:li:fs_relInvitation:7001", "sharedSecret": "s",
+                "sentTime": 1_750_000_000_000_i64,
+                "fromMember": {"entityUrn": "urn:li:fs_miniProfile:ACoBOB", "picture": picture}}}]}),
+        )
+        .await;
+        let page = client(&server).invitations(0).await.unwrap();
+        assert_eq!(page.metadata.total, Some(1));
+        let invitation = &page.elements[0].invitation;
+        assert_eq!(
+            (invitation.id(), invitation.from_member.id()),
+            ("7001", "ACoBOB")
+        );
+        let avatar = invitation.from_member.avatar_url();
+        assert_eq!(avatar.as_deref(), Some("https://m/l"));
+    }
+
+    /// Whatever is wrong with the invitations, void says so and the messages
+    /// go on, unless it is about the whole session.
+    #[tokio::test]
+    async fn trouble_with_the_invitations_does_not_stop_the_messages() {
+        for status in [400, 403, 404, 500, 401, 429] {
+            let server = respond(status, serde_json::json!({})).await;
+            let c = client(&server);
+            assert!(c.invitations(0).await.is_err());
+            let session = matches!(status, 401 | 429);
+            assert_eq!(c.check_limits().await.is_err(), session, "{status}");
+            let report = c.api_report().await;
+            assert_eq!(report.warning().is_none(), session, "{status}");
+            assert_eq!(report.is_breaking(), status < 500 && !session, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invitation_is_answered_once_within_the_send_limits() {
+        for (status, action) in [
+            (200, "accept"),
+            (200, "ignore"),
+            (400, "accept"),
+            (500, "accept"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/voyager/api/relationships/invitations/7001"))
+                .and(query_param("action", action))
+                .and(header("csrf-token", "b"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = sender(&server, &dir);
+            let limits = Limits {
+                min_gap: Duration::ZERO,
+                jitter: Duration::ZERO,
+                sends_per_hour: 1,
+                ..Limits::default()
+            };
+            c.state.get_mut().limiter = Limiter::new(limits, None);
+            let answer = c.answer_invitation("7001", "s3cret", action).await;
+            let expected = match status {
+                200 => answer.is_ok(),
+                400 => matches!(answer, Err(LinkedInError::Rejected(_))),
+                _ => matches!(answer, Err(LinkedInError::Unconfirmed(_))),
+            };
+            assert!(expected, "{status}: {answer:?}");
+            let sent = &sent_payloads(&server).await[0];
+            assert_eq!(sent["invitationSharedSecret"], "s3cret");
+            assert_eq!(sent["invitationId"], "7001");
+            let more = c.answer_invitation("7002", "s", action).await;
+            assert!(matches!(more, Err(LinkedInError::Paused { .. })));
+        }
     }
 
     /// Comments missing alone must not stop the messages.

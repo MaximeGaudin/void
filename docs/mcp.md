@@ -146,7 +146,7 @@ Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/speci
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
-- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward` and `edit` (named tools and through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
+- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit` (named tools and through `run`) and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
 - When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless `[hooks] allow_send = true`. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.

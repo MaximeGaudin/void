@@ -260,10 +260,11 @@ mod tests {
             .await;
     }
 
-    async fn mount_posts(server: &MockServer) {
+    /// Neither posts nor invitations.
+    async fn mount_the_rest(server: &MockServer) {
         Mock::given(method("GET"))
-            .and(wiremock::matchers::path(
-                "/voyager/api/identity/profileUpdatesV2",
+            .and(wiremock::matchers::path_regex(
+                "/voyager/api/(identity/profileUpdatesV2|relationships/invitationViews)",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"elements": []})))
             .mount(server)
@@ -289,7 +290,7 @@ mod tests {
             mount_list(&server, list, &[vec![]]).await;
         }
         mount_messages(&server, "2-req", &[200]).await;
-        mount_posts(&server).await;
+        mount_the_rest(&server).await;
         let db = Database::open_in_memory().unwrap();
         let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
         db.set_hook_runner(runner);
@@ -343,7 +344,7 @@ mod tests {
         }
         mount_messages(&server, "2-a", &[2, 30, 100]).await;
         mount_messages(&server, "2-b", &[40]).await;
-        mount_posts(&server).await;
+        mount_the_rest(&server).await;
         let db = Arc::new(Database::open_in_memory().unwrap());
         let c = client(&server, 100);
         walk(&c, &db).poll(15).await.unwrap();
@@ -381,18 +382,18 @@ mod tests {
         for list in ["SECONDARY_INBOX", "ARCHIVE"] {
             mount_list(&server, list, &[vec![]]).await;
         }
-        mount_posts(&server).await;
+        mount_the_rest(&server).await;
         let db = Database::open_in_memory().unwrap();
-        // The poll makes 4 requests, which leaves 2 of the spare half.
-        walk(&client(&server, 12), &db).poll(15).await.unwrap();
-        assert_eq!(requests(&server).await, 6);
+        // The poll makes 5 requests, which leaves 2 of the spare half.
+        walk(&client(&server, 14), &db).poll(15).await.unwrap();
+        assert_eq!(requests(&server).await, 7);
         let state = || db.get_sync_state("li", PASS_KEY).unwrap();
         let pass: Pass = serde_json::from_str(&state().unwrap()).unwrap();
         assert_eq!((pass.cursor.as_deref(), pass.left_out), (Some("c2"), 2));
 
         walk(&client(&server, 100), &db).poll(15).await.unwrap();
         // The focused inbox, its last two pages, and the other two lists.
-        assert_eq!(requests(&server).await, 6 + 5);
+        assert_eq!(requests(&server).await, 7 + 5);
         assert!(state().is_none());
         assert!(db.get_sync_state("li", FROM_KEY).unwrap().is_some());
     }
@@ -413,7 +414,7 @@ mod tests {
         for list in ["SECONDARY_INBOX", "ARCHIVE"] {
             mount_list(&server, list, &[vec![]]).await;
         }
-        mount_posts(&server).await;
+        mount_the_rest(&server).await;
         let db = Database::open_in_memory().unwrap();
         let c = client(&server, 100);
         for _ in 0..2 {

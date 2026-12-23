@@ -12,8 +12,10 @@ use crate::api::{UnipileChat, UnipileClient, UnipileMessage};
 use crate::error::LinkedInError;
 
 use super::extract;
+use super::native::API_WARNING_KEY;
 use super::posts_sync;
 use super::profiles::{build_message_metadata, ProfileCache};
+use super::unipile_invitations;
 
 const CHAT_PAGE_LIMIT: u32 = 100;
 const MESSAGE_PAGE_LIMIT: u32 = 100;
@@ -111,6 +113,9 @@ async fn poll_once(
 ) -> anyhow::Result<()> {
     let backfill_days = window.backfill_days;
     let cancel = &ctx.cancel;
+    // The messages go on without the invitations.
+    let invitations = unipile_invitations::sync(client, account_id, db, connection_id).await;
+    report_invitations(db, connection_id, invitations)?;
     if db.get_sync_state(connection_id, "backfill_done")?.is_none() {
         info!(
             connection_id,
@@ -190,6 +195,33 @@ async fn poll_once(
         if !cancel.is_cancelled() {
             db.set_sync_state(connection_id, HISTORY_FROM_KEY, &oldest.to_string())?;
         }
+    }
+    Ok(())
+}
+
+/// Log why the invitations could not be read. When it is because of the shape
+/// of Unipile's answer, `void inbox` says so too, until they are read again.
+fn report_invitations(
+    db: &Database,
+    connection_id: &str,
+    result: anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    let warning = match result {
+        Ok(false) => return Ok(()),
+        Ok(true) => String::new(),
+        Err(e) => {
+            warn!(connection_id, error = %e, "LinkedIn invitations sync failed");
+            match e.downcast_ref() {
+                Some(LinkedInError::Decode(_)) => {
+                    format!("the LinkedIn invitations cannot be read until void is updated: {e}")
+                }
+                _ => return Ok(()),
+            }
+        }
+    };
+    let stored = db.get_sync_state(connection_id, API_WARNING_KEY)?;
+    if stored.unwrap_or_default() != warning {
+        db.set_sync_state(connection_id, API_WARNING_KEY, &warning)?;
     }
     Ok(())
 }

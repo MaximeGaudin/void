@@ -186,6 +186,12 @@ All Slack subcommands accept `--connection <id>`.
 
 ## WhatsApp, Telegram, LinkedIn
 
+| Command | Description |
+|---------|-------------|
+| `void linkedin invitations list` | Invitations to connect that wait for an answer, as of the last sync: name, headline, profile, note, date. `--connection` |
+| `void linkedin invitations accept <id>` | Accept one, by its `id` or `invitation_id` in the list, or by its message in `void inbox`. `--connection` |
+| `void linkedin invitations ignore <id>` | Ignore one, on LinkedIn too. It cannot be undone. `void archive` only takes it out of the inbox |
+
 Media and attachments are saved with `void download <id> --out <path>` and messages forwarded with `void forward <id> --to <recipient>`, for every connector.
 
 The former connector-specific spellings still work as hidden aliases: `void gmail forward`, `void slack forward`, `void telegram forward` (same as `void forward`; `--connection` may only name the message's own connection), and `void slack download [--file-index N]`, `void whatsapp download`, `void telegram download`, `void linkedin download` (same as `void download`), `void gmail attachment <id> <attachment-id> --out <path>`.
