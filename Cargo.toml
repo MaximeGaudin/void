@@ -113,3 +113,8 @@ void-circleback = { path = "crates/void-circleback" }
 void-imessage = { path = "crates/void-imessage" }
 void-withings = { path = "crates/void-withings" }
 void-ntfy = { path = "crates/void-ntfy" }
+
+# No debug information: it takes three quarters of `target/`, once per worktree.
+# To use a debugger: `CARGO_PROFILE_DEV_DEBUG=full cargo build`.
+[profile.dev]
+debug = false
