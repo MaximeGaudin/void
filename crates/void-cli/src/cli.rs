@@ -265,6 +265,31 @@ fn missing_send_recipient() -> clap::Error {
     )
 }
 
+/// The `--config` and `--store` to use; an error when a hook's agent gives
+/// others than the daemon's.
+fn config_and_store(cli: &Cli) -> anyhow::Result<(Option<String>, Option<String>)> {
+    use crate::service::guard;
+    Ok((
+        guard::hook_config(cli.config.as_deref())?,
+        guard::hook_store(cli.store.as_deref(), cli.local_store)?,
+    ))
+}
+
+/// Add a command refused by [`config_and_store`] to the journal of its run,
+/// which is in the daemon's store and not in the one the agent named.
+fn record_refused_paths(command: Option<&Command>, refusal: &anyhow::Error) -> anyhow::Result<()> {
+    use crate::service::{guard, journal};
+    let Some(run_id) = journal::run_id() else {
+        return Ok(());
+    };
+    let config = guard::hook_config(None)?;
+    let store = guard::hook_store(None, false)?;
+    let refresh = void_core::store::RefreshPolicy::UseCache;
+    context::init(config.as_deref(), store.as_deref(), refresh, false)?;
+    journal::refused(Some(&run_id), command, context::open_db_writable, refusal);
+    Ok(())
+}
+
 pub fn run() -> anyhow::Result<()> {
     let mut cmd = Cli::command();
     crate::output::patch_connector_arg_help(&mut cmd);
@@ -278,8 +303,15 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let refresh = refresh_policy_for_cli(&cli);
-    let config = crate::service::guard::hook_config(cli.config.as_deref())?;
-    let store = crate::service::guard::hook_store(cli.store.as_deref(), cli.local_store)?;
+    let (config, store) = match config_and_store(&cli) {
+        Ok(paths) => paths,
+        Err(refusal) => {
+            if let Err(e) = record_refused_paths(cli.command.as_ref(), &refusal) {
+                eprintln!("[warn] this command is missing from the hook's journal: {e}");
+            }
+            return Err(refusal);
+        }
+    };
     context::init(
         config.as_deref(),
         store.as_deref(),

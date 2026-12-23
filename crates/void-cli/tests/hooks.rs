@@ -365,6 +365,39 @@ fn a_run_journals_what_it_changes_and_what_is_refused() {
     assert_eq!(sb.db().hook_actions("r1").unwrap().len(), rows.len());
 }
 
+/// The journal is that of the daemon, not of the store or config the agent
+/// asked for.
+#[test]
+fn a_refused_store_or_config_is_in_the_journal() {
+    let daemon = SeededStore::new();
+    daemon.cmd().args(CREATE).assert().success();
+    let given = SeededStore::new();
+    let config = |sb: &SeededStore| sb.dir().join("config.toml");
+    for (run, daemon_config, args) in [
+        ("config", config(&daemon), &["archive", "m1"][..]),
+        ("store", config(&given), &["archive", "m1"]),
+        ("read", config(&daemon), &["inbox"]),
+    ] {
+        let out = given
+            .cmd()
+            .env("VOID_HOOK", "alerts")
+            .env("VOID_HOOK_RUN", run)
+            .env("VOID_HOOK_CONFIG", daemon_config)
+            .env("VOID_HOOK_STORE", daemon.dir().join("store"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{run}");
+        let rows = daemon.db().hook_actions(run).unwrap();
+        assert_eq!(rows.len(), 1, "{run}: {out:?}");
+        assert_eq!(rows[0].action, args[0]);
+        assert_eq!(rows[0].outcome, void_core::hooks::ActionOutcome::Refused);
+        let error = rows[0].error.as_deref().unwrap();
+        assert!(error.contains("may not use another"), "{error}");
+        assert!(given.db().hook_actions(run).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn a_bulk_archive_journals_every_message() {
     let sb = SeededStore::new();
