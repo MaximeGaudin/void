@@ -32,6 +32,33 @@ impl Database {
         Ok(conn.execute("DELETE FROM messages WHERE id = ?1", params![id])? > 0)
     }
 
+    /// Set the display name of the senders of a connection. `name` maps a
+    /// sender id to its name, or `None` to leave its messages alone. Returns
+    /// the number of messages changed.
+    pub fn update_sender_names(
+        &self,
+        connection_id: &str,
+        name: impl Fn(&str) -> Option<String>,
+    ) -> Result<usize, DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let senders = conn
+                .prepare("SELECT DISTINCT sender FROM messages WHERE connection_id = ?1")?
+                .query_map(params![connection_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut changed = 0;
+            for sender in senders {
+                if let Some(name) = name(&sender) {
+                    changed += conn.execute(
+                        "UPDATE messages SET sender_name = ?3
+                         WHERE connection_id = ?1 AND sender = ?2 AND sender_name IS NOT ?3",
+                        params![connection_id, sender, name],
+                    )?;
+                }
+            }
+            Ok(changed)
+        })
+    }
+
     /// Give a stored message a new `id`, `external_id` and `reply_to_id`
     /// (snoozes keyed on the message follow it). Returns `false` when
     /// `old_id` does not exist or the new identity is already taken.

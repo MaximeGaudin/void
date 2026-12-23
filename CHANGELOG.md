@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **iMessage** — conversations and senders show the name saved in the macOS Contacts app instead of the phone number or email address. Messages already stored are renamed, and changes in Contacts are picked up while `void sync` runs. Your own messages are shown as sent by "me" instead of by the recipient. Uses the Full Disk Access already needed for Messages.
+
 ### Changed
 
 - **Hacker News** — each story is its own conversation, named after the story, instead of a message of one "Hacker News" conversation (#163). Stories already stored are moved at the first poll and keep their ids and their archived, saved and snoozed state. A feed muted with `void mute` stays muted; to mute all stories, add `hackernews_<connection id>_feed` to `ignore_conversations`.
