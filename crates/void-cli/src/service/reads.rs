@@ -372,6 +372,29 @@ pub fn search(
     Ok(json_wrap_paginated(&rows, meta))
 }
 
+/// Who the user is on each connection of the store. `ids` is `null` until the
+/// connector knows them, and empty when the connection has no account.
+pub fn me(db: &Database) -> anyhow::Result<Value> {
+    let connections: Vec<Value> = db
+        .list_identities()?
+        .into_iter()
+        .map(|c| {
+            let (ids, name, avatar_url) = match c.identity {
+                Some(me) => (Some(me.ids), me.name, me.avatar_url),
+                None => (None, None, None),
+            };
+            serde_json::json!({
+                "connection_id": c.connection_id,
+                "connector": c.connector,
+                "ids": ids,
+                "name": name,
+                "avatar_url": avatar_url,
+            })
+        })
+        .collect();
+    Ok(json_wrap(connections))
+}
+
 pub fn contacts(db: &Database, query: &ContactsQuery<'_>) -> anyhow::Result<Value> {
     let connector = resolve_connector_filter(query.connector)?;
     let offset = parse_page(query.size, query.page)?;

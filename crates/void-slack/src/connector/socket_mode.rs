@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use void_core::db::{ChangeAuthor, ChangeTarget, Database, MessageChange};
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::models::{Conversation, ConversationKind, Identity, Message};
 use void_core::reactions::ReactionChange;
 use void_core::sync::{run_with_grace, IN_FLIGHT_GRACE};
 
@@ -747,6 +747,7 @@ impl SlackConnector {
                 reaction["is_from_me"] = serde_json::Value::Bool(mine);
             }
         }
+        message.is_from_me = Some(*me == message.sender);
         if *me == message.sender {
             let meta = message
                 .metadata
@@ -756,6 +757,19 @@ impl SlackConnector {
             }
         }
         message
+    }
+
+    /// Remember the user's id, and say who sent the messages stored before
+    /// `is_from_me` was. Slack names the author of every message but those of
+    /// apps, which are not the user's.
+    pub(crate) fn store_own_id(&self, db: &Database) -> anyhow::Result<()> {
+        let Some(id) = self.self_user_id.get() else {
+            return Ok(());
+        };
+        let me = Identity::new([id.clone()]);
+        db.record_identity(&self.connection_id, crate::CONNECTOR_ID, &me)?;
+        db.fill_is_from_me(&self.connection_id, |m| Some(me.has_id(m.sender)))?;
+        Ok(())
     }
 
     /// Learn the authorizing user's id once (best effort).

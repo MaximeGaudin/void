@@ -43,6 +43,7 @@ pub fn path(command: &Command) -> &'static str {
         Command::Messages(_) => "messages",
         Command::Message(_) => "message",
         Command::Contacts(_) => "contacts",
+        Command::Me => "me",
         Command::Channels(_) => "channels",
         Command::Search(_) => "search",
         Command::Send(_) => "send",
@@ -483,6 +484,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
         | Command::Messages(_)
         | Command::Message(_)
         | Command::Contacts(_)
+        | Command::Me
         | Command::Channels(_)
         | Command::Search(_)
         | Command::Download(_)
@@ -541,6 +543,7 @@ mod tests {
         ("messages c1", "messages", &[]),
         ("message m1", "message", &[]),
         ("contacts", "contacts", &[]),
+        ("me", "me", &[]),
         ("channels", "channels", &[]),
         ("search x", "search", &[]),
         ("send --via slack --to C1 --message x", "send", &["send"]),

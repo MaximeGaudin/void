@@ -239,6 +239,8 @@ async fn sync_review_requests(
                 "pr_updated_at": pr.updated_at,
             })),
             context_id: Some(conv_external_id),
+            // A notice from GitHub, whoever opened the pull request.
+            is_from_me: Some(false),
             ..Message::new(
                 "github",
                 connection_id,
@@ -365,6 +367,8 @@ async fn sync_notifications(
                 "subject_url": notification.subject.url,
             })),
             context_id: Some(conv_external_id),
+            // A notice from GitHub, whoever opened the pull request.
+            is_from_me: Some(false),
             ..Message::new(
                 "github",
                 connection_id,

@@ -2,10 +2,10 @@
 
 /// Columns read by [`row_to_message`], in its index order. Every message
 /// `SELECT` uses this list so the mapping cannot drift.
-pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved";
+pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, reply_to_id, media_type, metadata, context_id, is_saved, is_from_me";
 
 /// [`MESSAGE_COLUMNS`] qualified with the `m.` alias, for joins.
-pub(super) const MESSAGE_COLUMNS_M: &str = "m.id, m.conversation_id, m.connection_id, m.connector, m.external_id, m.sender, m.sender_name, m.sender_avatar_url, m.body, m.timestamp, m.synced_at, m.is_archived, m.reply_to_id, m.media_type, m.metadata, m.context_id, m.is_saved";
+pub(super) const MESSAGE_COLUMNS_M: &str = "m.id, m.conversation_id, m.connection_id, m.connector, m.external_id, m.sender, m.sender_name, m.sender_avatar_url, m.body, m.timestamp, m.synced_at, m.is_archived, m.reply_to_id, m.media_type, m.metadata, m.context_id, m.is_saved, m.is_from_me";
 
 /// Columns read by [`row_to_conversation`], in its index order.
 pub(super) const CONVERSATION_COLUMNS: &str = "id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata";
@@ -73,6 +73,7 @@ pub(crate) fn row_to_message(row: &Row) -> rusqlite::Result<Message> {
         context_id: row.get(15)?,
         context: None,
         is_saved: row.get::<_, i32>(16)? != 0,
+        is_from_me: row.get(17)?,
     })
 }
 

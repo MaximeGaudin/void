@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 
 use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::models::{Conversation, ConversationKind, Identity, Message};
 
 use crate::api::{GmailApiClient, GmailMessage};
 use crate::error::GmailError;
@@ -17,6 +17,8 @@ use super::GmailConnector;
 const INBOX_PAGE_SIZE: u32 = 500;
 /// Safety cap on INBOX listing pages (20 × 500 = 10 000 messages).
 const INBOX_MAX_PAGES: u32 = 20;
+/// Same, for the sent mail compared once with the stored messages.
+const SENT_MAX_PAGES: u32 = 100;
 /// `messages.get` requests in flight while fetching unknown INBOX messages.
 const FETCH_CONCURRENCY: usize = 8;
 
@@ -42,6 +44,7 @@ impl GmailConnector {
         if had_history {
             debug!(config_id = %self.config_id, "history_id exists, refreshing inbox state");
             self.refresh_inbox(db).await?;
+            self.learn_own_messages(db, &api).await;
             return Ok(());
         }
 
@@ -52,9 +55,40 @@ impl GmailConnector {
         info!(config_id = %self.config_id, "starting Gmail initial sync");
 
         self.refresh_inbox(db).await?;
+        self.learn_own_messages(db, &api).await;
 
         info!(config_id = %self.config_id, "Gmail initial sync complete");
         Ok(())
+    }
+
+    /// Remember the account's addresses, and say who sent the messages stored
+    /// before `is_from_me` was. An address does not tell alone: the account
+    /// may write from aliases that void has no access to. Gmail's `SENT` label
+    /// does, as for new mail. Best effort: asked again at the next start.
+    async fn learn_own_messages(&self, db: &Database, api: &GmailApiClient) {
+        let connection_id = self.account_id();
+        let learnt = async {
+            if let Some(oldest) = db.oldest_unattributed(&connection_id)? {
+                let (sent, all) = list_sent(api, oldest).await?;
+                db.fill_is_from_me(&connection_id, |m| {
+                    // The listing leaves out the trash.
+                    let is_sent = sent.contains(m.external_id)
+                        || m.sender.eq_ignore_ascii_case(&connection_id);
+                    (is_sent || all).then_some(is_sent)
+                })?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(e) = learnt.await {
+            warn!(config_id = %self.config_id, "gmail: cannot tell which old messages were sent by the account: {e}");
+        }
+        let recorded = db.own_senders(&connection_id).and_then(|aliases| {
+            let me = Identity::new(std::iter::once(connection_id.clone()).chain(aliases));
+            db.record_identity(&connection_id, crate::CONNECTOR_ID, &me)
+        });
+        if let Err(e) = recorded {
+            warn!(config_id = %self.config_id, "gmail: cannot record the account's addresses: {e}");
+        }
     }
 
     /// Refresh inbox state: fetch the *complete* INBOX message ID list from
@@ -519,6 +553,7 @@ impl GmailConnector {
             metadata,
             context_id: Some(format!("{}-thread-{}", connection_id, thread_id)),
             context: None,
+            is_from_me: Some(is_sent),
         };
         db.upsert_message(&message)?;
         // Upserts never touch `is_archived` on existing rows, and Gmail keeps
@@ -577,6 +612,33 @@ impl GmailConnector {
         }
         Ok(())
     }
+}
+
+/// Ids of the mail the account sent since `oldest` (unix seconds), and whether
+/// it is all of it.
+async fn list_sent(
+    api: &GmailApiClient,
+    oldest: i64,
+) -> Result<(HashSet<String>, bool), GmailError> {
+    let query = format!("after:{}", (oldest - 86_400).max(0));
+    let mut sent = HashSet::new();
+    let mut page_token: Option<String> = None;
+    for _ in 0..SENT_MAX_PAGES {
+        let page = api
+            .list_messages(
+                INBOX_PAGE_SIZE,
+                page_token.as_deref(),
+                Some(&["SENT"]),
+                Some(&query),
+            )
+            .await?;
+        sent.extend(page.messages.into_iter().flatten().map(|m| m.id));
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return Ok((sent, true));
+        }
+    }
+    Ok((sent, false))
 }
 
 fn has_label(msg: &GmailMessage, label: &str) -> bool {

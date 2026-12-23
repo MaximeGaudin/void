@@ -31,7 +31,8 @@ CREATE TABLE message (
     thread_originator_guid TEXT,
     date_edited INTEGER DEFAULT 0,
     date_retracted INTEGER DEFAULT 0,
-    item_type INTEGER DEFAULT 0
+    item_type INTEGER DEFAULT 0,
+    destination_caller_id TEXT
 );
 CREATE TABLE handle (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, service TEXT);
 CREATE TABLE chat (

@@ -379,6 +379,7 @@ fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
     let read = json!({});
     for (tool, args) in [
         ("contacts", read.clone()),
+        ("me", read.clone()),
         ("conversations", read.clone()),
         ("channels", read.clone()),
         ("calendar", read.clone()),

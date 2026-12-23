@@ -25,7 +25,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 ```
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
-void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | channels
+void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | me | channels
 void send | reply <id> | react <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
@@ -111,7 +111,35 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` (local days) |
 | `void message <ids...>` | Messages by ID, archived, snoozed and muted ones included. Accepts the same IDs as `void download` (void ID, external ID, Slack link). Same objects as `void inbox` plus `conversation_name`, in the order of the arguments. An ID that is not found gives a `{"message_id", "error"}` entry at its place and a non-zero exit code; the others are still returned |
 | `void contacts [search]` | List or search contacts |
+| `void me` | Who you are on each connection. See [Your own messages](#your-own-messages) |
 | `void channels [search]` | List channels and groups (excluding DMs) |
+
+### Your own messages
+
+Every message has `is_from_me`: `true` when you sent it, whatever the device, `false` when someone else did, and `null` when void does not know. Clients should show `null` as unknown, not as `false`. `metadata.is_from_me` is older and only there on some messages: read the top-level field. Calendar events are not messages and do not have it.
+
+It is `null` on messages stored by a version of void without this field, until `void sync` has started once and learnt who you are, and for good on a few old Telegram messages (posts signed by a channel, messages without sender). See [Who you are](connectors.md#who-you-are) for each service.
+
+`void me` lists your ids on each connection of the store. It makes no network call.
+
+```json
+{
+  "data": [
+    {
+      "connection_id": "whatsapp",
+      "connector": "whatsapp",
+      "ids": ["33600000000@s.whatsapp.net", "94004066660357@lid"],
+      "name": "Max",
+      "avatar_url": null
+    }
+  ],
+  "error": null
+}
+```
+
+- `connection_id` — the one of the messages: for Gmail, the address of the account.
+- `ids` — every id a message of yours may have as `sender`. `null` when void does not know them yet (start `void sync`), `[]` when the connection has no author on your side (feeds).
+- `name`, `avatar_url` — as the service gives them, else those of your latest message, else `null`.
 
 ### Search
 
@@ -122,7 +150,7 @@ Filters combine: a message must meet all of them. The query is optional when the
 | Flag | Keeps the messages |
 |------|--------------------|
 | `--from <name, address or ID>` | sent by this person: every word is in the name (`--from "alice mar"`), or the value is the address or ID (`alice@example.com`, `U0123ABC`), or a whole part of it (`33612345678`, `@example.com`). Case and accents do not matter |
-| `--from-me` | sent by you, when the connector marks your own messages (`metadata.is_from_me`: Gmail, WhatsApp, Telegram, iMessage, and Slack for messages seen live by the sync daemon). The others are not found |
+| `--from-me` | sent by you, on any connector ([`is_from_me`](#your-own-messages) is `true`). Messages whose author void does not know are not found |
 | `--conversation <id>` | of this conversation, even if it is muted |
 | `--since <date>`, `--until <date>` | of this period, both days included. See [Dates and times](#dates-and-times) |
 | `--has file\|image\|link` | with an attached file (images, audio and video too, not stickers), an attached image, or an `http(s)` link in the text. Several (`--has file,link`): all of them |

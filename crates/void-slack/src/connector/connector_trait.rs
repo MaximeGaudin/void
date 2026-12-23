@@ -45,6 +45,9 @@ impl Connector for SlackConnector {
             _ = cancel.cancelled() => return Ok(()),
             _ = self.load_self_user_id() => {}
         }
+        if let Err(e) = self.store_own_id(&db) {
+            warn!(connection_id = %self.connection_id, error = %e, "cannot tell which old messages are the user's");
+        }
 
         let needs_backfill = db
             .get_sync_state(&self.connection_id, "backfill_done")?

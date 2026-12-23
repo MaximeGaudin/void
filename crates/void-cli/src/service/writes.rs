@@ -439,16 +439,11 @@ pub async fn react(
             .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml"))?,
         None => connection_of_message(cfg, &msg)?,
     };
-    let own_message = msg
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("is_from_me"))
-        .and_then(Value::as_bool);
     let request = ReactionRequest {
         external_id: msg.external_id.clone(),
         conversation_external_id: conv.external_id,
         sender: msg.sender.clone(),
-        is_from_me: own_message.unwrap_or(false),
+        is_from_me: msg.is_from_me.unwrap_or(false),
         emoji: params.emoji.map(str::to_string),
         remove: params.remove,
     };

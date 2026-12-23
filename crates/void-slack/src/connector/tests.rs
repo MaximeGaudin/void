@@ -876,6 +876,7 @@ async fn catch_up_fetches_messages_since_latest() {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     };
     db.upsert_message(&existing_msg).unwrap();
 
@@ -1206,6 +1207,7 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     };
     db.upsert_message(&existing_msg).unwrap();
 
