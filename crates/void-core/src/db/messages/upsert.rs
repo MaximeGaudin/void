@@ -153,9 +153,9 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
     Ok(NOT_NEW)
 }
 
-/// Metadata keys written by void itself (file cache state), never by a
-/// connector's server data.
-const LOCAL_KEYS: &[&str] = &["local_path", "download_skipped"];
+/// Metadata keys written by void itself (file cache state, replies of a thread
+/// that void does not store), never by a connector's server data.
+const LOCAL_KEYS: &[&str] = &["local_path", "download_skipped", "replies_not_stored"];
 
 /// The connector's fresh metadata, with void's local keys carried over from the
 /// stored metadata wherever the fresh value does not set them.

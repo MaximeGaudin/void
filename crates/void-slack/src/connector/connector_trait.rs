@@ -241,6 +241,14 @@ impl Connector for SlackConnector {
         }
     }
 
+    async fn fetch_thread(
+        &self,
+        db: &Database,
+        message: &Message,
+    ) -> anyhow::Result<void_core::connector::FetchedThread> {
+        self.read_thread(db, message).await
+    }
+
     async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         let Some(emoji) = request.emoji.as_deref() else {
             anyhow::bail!("Slack needs --emoji to know which reaction to remove");

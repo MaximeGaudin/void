@@ -34,7 +34,7 @@ use crate::error::DbError;
 pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
 pub use identity::{ConnectionIdentity, Unattributed, IDENTITY_KEY};
 pub use message_changes::{ChangeAuthor, ChangeOutcome, ChangeTarget, MessageChange};
-pub use messages::PruneResult;
+pub use messages::{MessagePage, PageAt, PruneResult, StoredReplies};
 pub use remote_changes::{ChangeKind, NewChange, RemoteChange, Requested};
 pub use schema::SCHEMA_VERSION;
 pub use search::{Attached, Matched, SearchFilter, SearchHit, SearchSort};

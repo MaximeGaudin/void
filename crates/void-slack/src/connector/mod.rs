@@ -19,6 +19,7 @@ pub mod ids;
 mod mapping;
 mod socket_mode;
 mod sync;
+pub mod threads;
 mod users;
 
 #[cfg(test)]
@@ -39,6 +40,8 @@ mod socket_tests;
 mod sync_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod thread_tests;
 #[cfg(test)]
 mod users_tests;
 
