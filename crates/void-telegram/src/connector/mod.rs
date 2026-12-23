@@ -128,7 +128,7 @@ impl TelegramConnector {
         LiveGuard(&self.live)
     }
 
-    pub async fn download_media(
+    pub(crate) async fn download_by_id(
         &self,
         message_id: i32,
         chat_id: i64,

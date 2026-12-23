@@ -187,6 +187,19 @@ pub trait Connector: Send + Sync {
         anyhow::bail!("Forward is not supported for {}", self.connector_type())
     }
 
+    /// The bytes of the media of a message, for a service where only the
+    /// connection that syncs may read it. Default: refused.
+    async fn download_media(
+        &self,
+        _external_id: &str,
+        _conversation_external_id: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!(
+            "{} files are not downloaded through the sync daemon",
+            self.connector_type()
+        )
+    }
+
     /// Read the thread that holds `message` from the service and store in `db`
     /// the messages that are missing there. They are history: stored archived,
     /// without hooks. Default: refused.

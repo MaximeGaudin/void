@@ -9,7 +9,8 @@ mod server;
 mod tests;
 
 pub use client::{
-    download_media, download_media_to_file, forward_message, react, reply_message, send_message,
+    download_media, download_media_to_file, download_message, download_message_to_file,
+    forward_message, react, reply_message, send_message,
 };
 pub use protocol::{
     check_rpc_content, message_content_to_rpc, rpc_to_message_content, RpcContent,

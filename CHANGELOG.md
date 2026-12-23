@@ -138,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, after `linkedin_backfill_days` was raised, a new message in an old conversation no longer runs `new_message` hooks for the older messages read with it.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
 - **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.
+- **Telegram** — `void download` goes through the sync daemon when it runs, as for WhatsApp. It opened the same session in a second process, and each could overwrite what the other had saved of it. After an update, restart the daemon (`void sync --restart`).
 - **Slack** — a connection that Slack accepts and closes at once is opened again after a growing delay, not twice a second.
 - **Slack** — a conversation that Slack refuses to show no longer makes void read all the others four times at each connection.
 - **Slack** — messages missed while void was stopped are read even when none is stored, for example in a quiet workspace after `retention_days`.
