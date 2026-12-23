@@ -140,13 +140,17 @@ impl CalendarConnector {
         );
         progress.set_pages(pending.len() as u64);
 
+        let mut errors = Vec::new();
         for cal_id in pending {
-            let stored = self.bootstrap_calendar(&api, db, cal_id).await?;
-            progress.inc(stored);
+            match self.bootstrap_calendar(&api, db, cal_id).await {
+                Ok(stored) => progress.inc(stored),
+                Err(e) => errors.push(format!("{cal_id}: {e:#}")),
+            }
             progress.inc_page();
         }
 
         progress.finish();
+        calendars_result(errors)?;
         info!(connection_id = %self.connection_id, events = progress.items, "Calendar initial sync complete");
         Ok(())
     }
@@ -425,28 +429,49 @@ impl CalendarConnector {
     ) -> anyhow::Result<()> {
         let api = self.get_client().await?;
 
+        let mut errors = Vec::new();
         for cal_id in self
             .calendar_ids
             .iter()
             .filter(|c| cal_ids.contains(&c.as_str()))
         {
-            if self.sync_token(db, cal_id)?.is_none() {
-                debug!(calendar = %cal_id, "no sync_token, bootstrapping");
-                self.bootstrap_calendar(&api, db, cal_id).await?;
+            if let Err(e) = self.sync_calendar(&api, db, cal_id).await {
+                errors.push(format!("{cal_id}: {e:#}"));
             }
-            let Some(sync_token) = self.sync_token(db, cal_id)? else {
-                continue;
-            };
-
-            match self.apply_delta(&api, db, cal_id, &sync_token).await {
-                Ok(()) => {}
-                Err(CalendarError::SyncTokenExpired) => {
-                    self.resync_calendar(&api, db, cal_id).await?;
-                }
-                Err(e) => return Err(e.into()),
-            }
-            self.extend_window(&api, db, cal_id).await?;
         }
-        Ok(())
+        calendars_result(errors)
     }
+
+    async fn sync_calendar(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+    ) -> anyhow::Result<()> {
+        if self.sync_token(db, cal_id)?.is_none() {
+            debug!(calendar = %cal_id, "no sync_token, bootstrapping");
+            self.bootstrap_calendar(api, db, cal_id).await?;
+        }
+        let Some(sync_token) = self.sync_token(db, cal_id)? else {
+            return Ok(());
+        };
+
+        match self.apply_delta(api, db, cal_id, &sync_token).await {
+            Ok(()) => {}
+            Err(CalendarError::SyncTokenExpired) => {
+                self.resync_calendar(api, db, cal_id).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.extend_window(api, db, cal_id).await
+    }
+}
+
+/// One calendar that fails (deleted, no longer shared) does not stop the
+/// others: every one is tried, then the failures are reported together.
+fn calendars_result(errors: Vec<String>) -> anyhow::Result<()> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!("{}", errors.join("; "))
 }

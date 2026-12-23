@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **GitHub** — the first notification received after connecting an account with an empty inbox now fires `new_message` hooks.
 - **GitHub** — a review request no longer appears twice after GitHub returned only part of the list.
 - **GitHub** — archived notifications are marked as done on GitHub even when others cannot be (repository deleted, or an organization the token lost access to).
+- **Calendar** — a calendar that was deleted or is no longer shared with you no longer stops the sync and the search of the calendars listed after it in `calendar_ids`.
 
 ## [1.6.0] - 2026-12-23
 

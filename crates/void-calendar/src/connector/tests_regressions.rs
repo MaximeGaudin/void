@@ -776,3 +776,40 @@ async fn a_stop_does_not_wait_for_a_slow_request() {
         () = stop => {}
     }
 }
+
+// GP-7: a calendar that is gone does not stop the ones after it, and is still
+// reported.
+#[tokio::test]
+async fn a_failing_calendar_does_not_stop_the_others() {
+    let server = MockServer::start().await;
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    Mock::given(path("/calendar/v3/calendars/gone/events"))
+        .respond_with(google_error(404, "Not Found"))
+        .mount(&server)
+        .await;
+    Mock::given(path(EVENTS))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [timed_event("ev1", "Stand-up", &today)], "nextSyncToken": "tok"
+        })))
+        .mount(&server)
+        .await;
+    let c = conn(&server, &["gone", "primary"]);
+
+    for first_sync in [true, false] {
+        let db = Database::open_in_memory().unwrap();
+        let result = if first_sync {
+            c.initial_sync(&db).await
+        } else {
+            c.incremental_sync(&db).await
+        };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("gone") && !err.contains("primary"), "{err}");
+        assert_eq!(stored_titles(&db), ["Stand-up"], "{first_sync}");
+    }
+
+    let db = Database::open_in_memory().unwrap();
+    let (events, errors) = c.search_events("stand", None, None, &db).await.unwrap();
+    assert_eq!((events.len(), errors.len()), (1, 1));
+    let c = conn(&server, &["gone"]);
+    assert!(c.search_events("stand", None, None, &db).await.is_err());
+}
