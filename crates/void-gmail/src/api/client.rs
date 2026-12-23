@@ -11,13 +11,15 @@ use super::retry::{RetryPolicy, SendRetrying, SendRetryingNonIdempotent};
 
 use super::types::{
     AttachmentResponse, DraftListResponse, GmailDraft, GmailMessage, GmailProfile, GmailThread,
-    HistoryListResponse, HistoryRecord, LabelListResponse, MessageListResponse, SendAsAlias,
-    SendAsListResponse,
+    HistoryListResponse, HistoryRecord, LabelListResponse, MessageListResponse, RawDraft,
+    SendAsAlias, SendAsListResponse,
 };
 
 const DEFAULT_BASE_URL: &str = "https://gmail.googleapis.com";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// To download a whole message, attachments included (at most about 35 MB).
+const RAW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -128,7 +130,7 @@ impl GmailApiClient {
     }
 
     /// [`Self::send_json`] for requests Gmail cannot de-duplicate
-    /// (`messages.send`, `drafts.create`): retried only when the failure
+    /// (`messages.send`, `drafts.create`, `drafts.send`): retried only when the failure
     /// proves Google did not process them, never on a timeout or a 5xx.
     ///
     /// The timeout grows with the upload: a flat 30 s cut off large
@@ -531,6 +533,45 @@ impl GmailApiClient {
             )
             .await?;
         debug!(draft_id, "gmail: get_draft ok");
+        Ok(resp)
+    }
+
+    /// A draft's source, attachments included (`format=raw`).
+    pub async fn get_draft_raw(&self, draft_id: &str) -> Result<RawDraft, GmailError> {
+        debug!(draft_id, "gmail: get_draft_raw");
+        self.send_json(
+            quota::DRAFTS_GET_FULL,
+            self.http
+                .get(self.url(&format!("drafts/{}", seg(draft_id))))
+                .query(&[("format", "raw")])
+                .timeout(RAW_TIMEOUT),
+        )
+        .await
+    }
+
+    /// Send a draft as Gmail has it or, with `content` (its source, base64url,
+    /// and its thread), with that in place of what it holds.
+    pub async fn send_draft(
+        &self,
+        draft_id: &str,
+        content: Option<(&str, Option<&str>)>,
+    ) -> Result<GmailMessage, GmailError> {
+        info!(draft_id, "gmail: send_draft");
+        let mut body = serde_json::json!({ "id": draft_id });
+        if let Some((raw, thread_id)) = content {
+            body["message"] = serde_json::json!({ "raw": raw });
+            if let Some(tid) = thread_id {
+                body["message"]["threadId"] = tid.into();
+            }
+        }
+        let resp: GmailMessage = self
+            .send_json_once(
+                quota::DRAFTS_SEND,
+                self.http.post(self.url("drafts/send")).json(&body),
+                content.map_or(0, |(raw, _)| raw.len()),
+            )
+            .await?;
+        debug!(message_id = ?resp.id, "gmail: sent draft");
         Ok(resp)
     }
 

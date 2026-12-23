@@ -75,6 +75,7 @@ pub fn path(command: &Command) -> &'static str {
                 DraftAction::Create(_) => "gmail draft create",
                 DraftAction::Update(_) => "gmail draft update",
                 DraftAction::Delete(_) => "gmail draft delete",
+                DraftAction::Send(_) => "gmail draft send",
             },
             Gmail::Attachment(_) => "download",
             Gmail::Forward(_) => "forward",
@@ -322,6 +323,14 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                     "draft_delete",
                     HookAction {
                         object_id: Some(d.draft_id.clone()),
+                        ..Default::default()
+                    },
+                ),
+                // `object_id` becomes the message sent.
+                DraftAction::Send(s) => one(
+                    "draft_send",
+                    HookAction {
+                        detail: Some(format!("draft {}", s.draft_id)),
                         ..Default::default()
                     },
                 ),
@@ -598,6 +607,11 @@ mod tests {
             "gmail draft delete d1",
             "gmail draft delete",
             &["draft_delete"],
+        ),
+        (
+            "gmail draft send d1 --if-unchanged m1",
+            "gmail draft send",
+            &["draft_send"],
         ),
         ("config get hn", "config get", &[]),
         ("config set hn min_score 3", "config set", &["config_set"]),
