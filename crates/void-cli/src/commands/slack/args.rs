@@ -21,6 +21,8 @@ pub enum SlackCommand {
     Forward(ForwardArgs),
     /// Show messages saved for later (Slack Later view)
     Saved(super::saved::SavedArgs),
+    /// List the workspace's own emoji: name, image, alias
+    Emoji(super::emoji::EmojiArgs),
     /// Download file attachment(s) (hidden alias of `void download`)
     #[command(hide = true)]
     Download(DownloadArgs),

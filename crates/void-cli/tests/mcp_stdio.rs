@@ -274,6 +274,61 @@ fn read_tools_answer_with_an_envelope() {
 }
 
 /// Named tools, `run` and what `run` itself refuses all end in the journal.
+/// The search tool takes the filters of `void search`.
+#[test]
+fn search_tool_filters_like_the_command() {
+    use void_core::models::ConversationKind;
+    use void_core::test_fixtures::{make_conversation_named, make_message_with_sender};
+
+    let mut mcp = Mcp::start("", None);
+    let db = void_core::db::Database::open(&mcp.dir.path().join("store/void.db")).unwrap();
+    db.upsert_conversation(&make_conversation_named(
+        "c1",
+        "C1",
+        "general",
+        ConversationKind::Channel,
+    ))
+    .unwrap();
+    for (id, sender, archived, ts) in [("m1", "a@x.com", false, 1), ("m2", "b@x.com", true, 2)] {
+        let mut m = make_message_with_sender(id, "c1", sender, "see https://x.com now", ts);
+        m.is_archived = archived;
+        db.upsert_message(&m).unwrap();
+    }
+    for (args, expected) in [
+        (json!({ "from": "a@x.com" }), &["m1"][..]),
+        (
+            json!({ "query": "se", "prefix": true, "archived": true }),
+            &["m2"],
+        ),
+        (
+            json!({ "has": ["link"], "kind": "channel", "sort": "date" }),
+            &["m2", "m1"],
+        ),
+        (
+            json!({ "inbox": true, "conversation": "c1", "until": "10" }),
+            &["m1"],
+        ),
+    ] {
+        let found = mcp.call("search", args.clone());
+        let ids: Vec<&str> = found["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{args}: {found}"))
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected, "{args}");
+        assert_eq!(found["pagination"]["total_elements"], expected.len());
+    }
+    for (args, message) in [
+        (json!({}), "nothing to search for"),
+        (json!({ "archived": true, "inbox": true }), "together"),
+        (json!({ "query": "x", "since": "garbage" }), "--since"),
+    ] {
+        let error = error_of(&mcp.call("search", args));
+        assert!(error.contains(message), "{error}");
+    }
+}
+
 #[test]
 fn a_hook_run_journals_what_it_does_through_mcp() {
     use void_core::hooks::ActionOutcome as Outcome;
@@ -324,6 +379,7 @@ fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
     let read = json!({});
     for (tool, args) in [
         ("contacts", read.clone()),
+        ("me", read.clone()),
         ("conversations", read.clone()),
         ("channels", read.clone()),
         ("calendar", read.clone()),
@@ -367,4 +423,35 @@ fn react_is_a_tool_with_the_errors_of_the_command() {
     );
     let run = mcp.call("run", json!({ "args": ["react", "m1", "--remove"] }));
     assert!(error_of(&run).contains("cannot send reactions"), "{run}");
+}
+
+#[test]
+fn messages_takes_the_options_of_the_command() {
+    use void_core::test_fixtures::{make_conversation, make_message};
+    let mut mcp = Mcp::start("", None);
+    let db = void_core::db::Database::open(&mcp.dir.path().join("store").join("void.db")).unwrap();
+    db.upsert_conversation(&make_conversation("c1", "work", "C1"))
+        .unwrap();
+    for i in 1..=5 {
+        let id = format!("m{i}");
+        db.upsert_message(&make_message(&id, "c1", "work", "hi", 1_700_000_000 + i))
+            .unwrap();
+    }
+    let newest = mcp.call(
+        "messages",
+        json!({ "target": "c1", "order": "desc", "size": 1 }),
+    );
+    assert_eq!(newest["data"][0]["id"], "m5", "{newest}");
+    let around = mcp.call("messages", json!({ "around": "m3", "size": 2 }));
+    assert_eq!(around["data"].as_array().unwrap().len(), 3, "{around}");
+    // What the parser of the command line refuses.
+    for bad in [
+        json!({}),
+        json!({ "before": "m1", "after": "m2" }),
+        json!({ "before": "m1", "page": 2 }),
+        json!({ "target": "c1", "live": true }),
+        json!({ "target": "c1", "thread": "m1" }),
+    ] {
+        assert_ne!(error_of(&mcp.call("messages", bad.clone())), "", "{bad}");
+    }
 }

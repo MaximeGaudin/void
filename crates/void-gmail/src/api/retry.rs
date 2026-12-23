@@ -9,7 +9,7 @@
 //! Without this, a 429 surfaces as a fatal `GmailError::Http` and the caller loses
 //! a read that would have succeeded a second later.
 //!
-//! Sends are different: `messages.send` and `drafts.create` are not idempotent,
+//! Sends are different: `messages.send`, `drafts.create` and `drafts.send` are not idempotent,
 //! so they only retry failures that prove Google did not act on them (see
 //! [`Idempotency`]). Repeating a send after a timeout or a 5xx can deliver the
 //! same mail twice.
@@ -143,7 +143,7 @@ async fn buffer_body(
 /// Whether repeating a request can do harm.
 ///
 /// Reads, label changes and draft updates converge to the same state however
-/// often they are sent. `messages.send` and `drafts.create` do not: Gmail has
+/// often they are sent. `messages.send`, `drafts.create` and `drafts.send` do not: Gmail has
 /// no idempotency key, so a request that reached Google and lost its answer
 /// sends the mail (or creates the draft) a second time when repeated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -154,11 +154,11 @@ and `void doctor` shows each connection's last successful poll and last error.
 
 ## `[hooks]`
 
-What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void linkedin invitations accept` and `ignore`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` works. A hook can narrow these settings, and send to the recipients it lists, with its own [`[permissions]`](hooks.md#permissions), which can also let it [answer LinkedIn invitations](hooks.md#sorting-linkedin-invitations) unless `allow_send = false` here. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void gmail draft send`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void linkedin invitations accept` and `ignore`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` works. A hook can narrow these settings, and send to the recipients it lists, with its own [`[permissions]`](hooks.md#permissions), which can also let it [answer LinkedIn invitations](hooks.md#sorting-linkedin-invitations) unless `allow_send = false` here. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `allow_send` | absent | `true`: every hook's agent may send, reply and forward. `false`: none may, whatever its hook says. Absent: only those whose hook allows it, to the recipients it lists |
+| `allow_send` | absent | `true`: every hook's agent may send, reply and forward. `false`: none may, nor [unsubscribe](hooks.md#unsubscribing), whatever its hook says. Absent: only those whose hook allows it, to the recipients it lists |
 | `allowed_recipients` | `[]` | When non-empty, every recipient (including `cc` / `bcc`) must be on this list. Entries match an email address, phone number, Slack channel or user ID, or a void or connector-side conversation ID, case-insensitively, or an ntfy topic, exactly. Empty allows any recipient |
 | `log_retention_days` | `0` | Drop the prompt and the raw output of hook runs after this many days, and keep the rest (summary, error, actions) four times longer. `0`: whole runs are deleted after `[sync] retention_days` |
 
@@ -168,7 +168,7 @@ Guardrails for the [MCP server](mcp.md).
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `allowed_recipients` | `[]` | When non-empty, the MCP `send`, `reply`, `forward` and `edit` tools (and the matching commands through `run`) may only reach these recipients, matched as for `[hooks]`. Empty keeps the default: any recipient |
+| `allowed_recipients` | `[]` | When non-empty, the MCP `send`, `reply`, `forward` and `edit` tools (and the matching commands through `run`) may only reach these recipients, matched as for `[hooks]`. The web request of `gmail unsubscribe` is then refused. Empty keeps the default: any recipient |
 
 In [remote store mode](remote-store.md), commands are proxied over SSH before recipients can be resolved, so a send from a hook agent or MCP fails when the matching `allowed_recipients` list is set. Run the agent on the host that holds the store.
 

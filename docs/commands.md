@@ -25,12 +25,12 @@ Complete reference for every `void` command. For per-service credential setup, s
 ```
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
-void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | channels
+void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | me | channels
 void send | reply <id> | react <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
-void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
-void slack react|edit|schedule|open|saved
+void gmail search|thread|url|labels|label|batch-modify|unsubscribe|draft (list|create|update|delete|send)
+void slack react|edit|schedule|open|saved|emoji
 void calendar list|create|update|respond|delete|search|availability|calendars
 void hook list|show|create|edit|delete|enable|disable|test|push|log
 void remote status|refresh|update
@@ -78,7 +78,7 @@ Paginated commands (`inbox`, `conversations`, `messages`, …) return a `paginat
 
 ## Dates and times
 
-Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `slack schedule --at`, `calendar --start` / `--end` / `--day` / `--from` / `--to`, `messages --since` / `--until`, `archive --before`) uses one parser, in your local time zone:
+Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `slack schedule --at`, `calendar --start` / `--end` / `--day` / `--from` / `--to`, `messages` / `search --since` / `--until`, `archive --before`) uses one parser, in your local time zone:
 
 | Input | Meaning |
 |-------|---------|
@@ -106,20 +106,116 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | Command | Description |
 |---------|-------------|
 | `void inbox` | Unarchived messages across all connectors. `--all` includes archived items |
-| `void search <query>` | Full-text search (SQLite FTS5) across all messages |
+| `void search [query]` | Search all messages by text, sender, conversation, date, attachment... See [Search](#search) |
 | `void conversations` | List conversations |
-| `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` (local days) |
+| `void messages <id>` | Messages in a conversation, oldest first. `--since <date>`, `--until <date>` (local days), `--order desc`, `--before` / `--after` / `--around <message-id>`, `--thread <message-id>`. See [Reading a conversation](#reading-a-conversation) |
 | `void message <ids...>` | Messages by ID, archived, snoozed and muted ones included. Accepts the same IDs as `void download` (void ID, external ID, Slack link). Same objects as `void inbox` plus `conversation_name`, in the order of the arguments. An ID that is not found gives a `{"message_id", "error"}` entry at its place and a non-zero exit code; the others are still returned |
 | `void contacts [search]` | List or search contacts |
+| `void me` | Who you are on each connection. See [Your own messages](#your-own-messages) |
 | `void channels [search]` | List channels and groups (excluding DMs) |
+
+### Reading a conversation
+
+```bash
+void messages <conversation> --order desc -n 50   # the last 50 messages, newest first
+void messages --before <message-id> -n 50         # the 50 messages before that one
+void messages --after <message-id> -n 50          # the 50 messages after it
+void messages --around <message-id> -n 20         # that message, 10 before it and 10 after it
+void messages --thread <message-id>               # its whole thread
+```
+
+`--before`, `--after` and `--around` take the ID of a message, or a Slack link. Unlike page numbers, they do not shift when messages arrive: read back with `--before` and the oldest ID you have, and no message is missed or listed twice, even among messages of the same second. The conversation is optional, and must be the one of the message. They list oldest first too, unless `--order desc` is given. `--since` and `--until` go with `--before` and `--after`.
+
+- A cursor must still be in the store. When its message was deleted, or removed by `retention_days`, the command fails and says so: start again with `--order desc`, or from another message.
+- With `--order desc` or a cursor, each message is a row of its own. By default, `void messages` groups related messages in the row of the newest one, under `context` (`--no-context` gives one row each).
+- `pagination` has `has_more_before` (older messages exist) and `has_more_after` (newer ones exist). `has_more` is about the direction you read in; with `--around`, it is about both. With a cursor, `current_page` and `total_pages` are `null`.
+
+**Threads.** `--thread` takes any message of a Slack thread, of a Gmail thread or of the comments of a post (LinkedIn, Reddit, Hacker News), and returns all the messages of the thread, without pages. A message of another kind of conversation is an error. Next to `data`, `thread` has:
+
+- `conversation_id`, and `root_id`, the first message of a Slack thread, even when it is not stored (`null` for other services)
+- `complete`: `false` when messages are known to be missing, `true` when none is, `null` when void cannot tell. `missing` is their number, a minimum when the first message itself is missing
+- `reply_count` and `last_reply_at` (Slack)
+- `live`: what `--live` did, `null` without it
+
+The first message of a Slack thread has `reply_count` and `last_reply_at` in `void messages` and `void message` too. They come from Slack. When Slack never gave the count (a thread that started while `void sync` was running), they are those of the stored replies, and `complete` is `null`.
+
+**`--live`** (with `--thread`) reads the thread from Slack or Gmail first and stores what is missing. What it adds is history: it is stored archived and runs no hook. A message that the sync is still to deliver is not stored, so that it arrives in the inbox and runs its hooks: `left_to_sync` counts them, and `complete` is then `false`. For Gmail, these are the messages that are in the Gmail inbox; drafts, spam and deleted mail are left out. Other services refuse `--live`; for LinkedIn, void keeps the few requests it may make for the sync.
+
+### Your own messages
+
+Every message has `is_from_me`: `true` when you sent it, whatever the device, `false` when someone else did, and `null` when void does not know. Clients should show `null` as unknown, not as `false`. `metadata.is_from_me` is older and only there on some messages: read the top-level field. Calendar events are not messages and do not have it.
+
+It is `null` on messages stored by a version of void without this field, until `void sync` has started once and learnt who you are, and for good on a few old Telegram messages (posts signed by a channel, messages without sender). See [Who you are](connectors.md#who-you-are) for each service.
+
+`void me` lists your ids on each connection of the store. It makes no network call.
+
+```json
+{
+  "data": [
+    {
+      "connection_id": "whatsapp",
+      "connector": "whatsapp",
+      "ids": ["33600000000@s.whatsapp.net", "94004066660357@lid"],
+      "name": "Max",
+      "avatar_url": null
+    }
+  ],
+  "error": null
+}
+```
+
+- `connection_id` — the one of the messages: for Gmail, the address of the account.
+- `ids` — every id a message of yours may have as `sender`. `null` when void does not know them yet (start `void sync`), `[]` when the connection has no author on your side (feeds).
+- `name`, `avatar_url` — as the service gives them, else those of your latest message, else `null`.
+
+### Search
+
+`void search <query>` looks for messages that contain every word of the query, in the text or the name of the sender, and for the messages of conversations whose name contains every word. Case and accents do not matter. Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator.
+
+Filters combine: a message must meet all of them. The query is optional when there is at least one.
+
+| Flag | Keeps the messages |
+|------|--------------------|
+| `--from <name, address or ID>` | sent by this person: every word is in the name (`--from "alice mar"`), or the value is the address or ID (`alice@example.com`, `U0123ABC`), or a whole part of it (`33612345678`, `@example.com`). Case and accents do not matter |
+| `--from-me` | sent by you, on any connector ([`is_from_me`](#your-own-messages) is `true`). Messages whose author void does not know are not found |
+| `--conversation <id>` | of this conversation, even if it is muted |
+| `--since <date>`, `--until <date>` | of this period, both days included. See [Dates and times](#dates-and-times) |
+| `--has file\|image\|link` | with an attached file (images, audio and video too, not stickers), an attached image, or an `http(s)` link in the text. Several (`--has file,link`): all of them |
+| `--file-name <text>` | with an attached file whose name contains this text. The query itself does not search file names |
+| `--archived`, `--inbox` | archived, or not archived |
+| `--kind dm\|group\|channel\|thread\|self` | of this kind of conversation |
+| `--connector`, `--connection`, `--include-muted` | see [Common read flags](#common-read-flags) |
+
+`--sort relevance` (default with a query) puts the best matches first, then the matches on the name of the conversation. `--sort date` (default without a query) puts the newest first. With `--prefix`, the last word of the query may be the start of a longer one, to search while the user types: `void search "invo" --prefix` finds `invoice`. A phrase between quotes stays exact.
+
+```bash
+void search --from alice --has file --file-name pdf --since 2026-03-01 --until 2026-03-31
+void search invoice --conversation work-C0123ABC --sort date
+```
+
+Each result is a message as in `void inbox`, plus:
+
+- `matched`: where the query was found. `"body"`, else `"sender"` (only in the sender's name), else `"conversation"` (only in the conversation's name). `null` without a query.
+- `snippet`: the text around the first match, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
+
+```json
+"matched": "body",
+"snippet": {
+  "text": "Été : la crème brûlée",
+  "offset": 0,
+  "matches": [{ "start": 9, "end": 14 }]
+}
+```
+
+`text` is copied from `body` unchanged, starting at `offset`. `matches` are positions in `text`; `end` is the position after the last character. A match covers whole words, also with `--prefix`. All positions count characters (Unicode code points), not bytes: an accented letter is usually 1, a simple emoji 1, an emoji made of several (👩‍👧) more. In JavaScript, use `Array.from(text).slice(start, end)`, since string indexes there count UTF-16 units; Python string indexes work as they are.
 
 ## Acting
 
 | Command | Description |
 |---------|-------------|
-| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach, `--at <time>` to schedule delivery (Slack and ntfy only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
+| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at <time>` to schedule delivery (Slack and ntfy only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
 | `void send --via ntfy --message <text>` | Send a push notification. `--to <topic>` (default: the topic of the connection), `--subject` (title), `--priority min\|low\|default\|high\|urgent`, `--click <url>`, `--tags <list>`, `--at <time>` (up to 3 days ahead). See [ntfy](connectors.md#ntfy) |
-| `void reply <id> --message <text>` | Reply to a message. `--in-thread` for a threaded reply (Slack) or a quote (WhatsApp, LinkedIn), `--file` to attach, `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
+| `void reply <id> --message <text>` | Reply to a message. `--in-thread` for a threaded reply (Slack) or a quote (WhatsApp, LinkedIn), `--file` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
 | `void react <id> --emoji <emoji>` | Add your emoji reaction to a Slack, WhatsApp, Telegram or LinkedIn message; `--remove` takes it back. See [Reactions](#reactions). On another service it is an error |
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note (not on Telegram, whose forwards carry no text), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
 | `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media, iMessage attachments). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. `--convert jpeg` converts HEIC pictures and leaves other files unchanged (iMessage only). Uses the message's own connection unless `--connection` is given |
@@ -135,6 +231,32 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
 | `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
 | `void mute list` | Show muted conversations. `--connection`/`--connector` to scope |
+
+### Files
+
+`--file` attaches a file to `void send` and `void reply`. Repeat it for several files.
+
+```bash
+void reply <id> --message "Here they are" --file a.pdf --file b.pdf
+cat photo.jpg | void reply <id> --message "Here it is" --file - --file-name photo.jpg
+```
+
+**From stdin.** `--file -` reads the file from stdin. `--file-name` is required and is a plain name, without any folder. `--file-type image/jpeg` gives the MIME type; the default comes from the name. Slack, iMessage and LinkedIn with Unipile find the type themselves and do not use it. Stdin holds one file per command: for several, run one command per file, or use paths for the others. A stdin that is empty or too large is an error, and nothing is sent. Agents of hooks and MCP clients cannot use `--file -`.
+
+void copies stdin to `<store>/outgoing/`, which only you can read, and removes the copy when the command ends, also after an error or Ctrl-C. If void is killed, the next `void` command removes it.
+
+| Service | Files in one message | Largest file |
+|---------|----------------------|--------------|
+| Slack | 10 | 1 GB |
+| Gmail | all | 25 MB for all the files |
+| WhatsApp | 1 | 2 GB |
+| Telegram | 1 | 2000 MB; an image over 10 MB is sent as a document |
+| LinkedIn | 1 | 20 MB; no file in a reply to a comment |
+| iMessage | 1 | not checked: the limit is not documented |
+
+WhatsApp shows no text with a document or an audio file: send the text in its own message.
+
+When the files need several messages, the text goes with the first. `id` is the id of the first message, `ids` has them all, and `messages` has one entry per message: `files`, `id` (`null` when not sent), `status` (`sent`, `failed` or `not_sent`) and `error`. The first failure stops the rest. If messages were sent before it, `status` is `partial`, the top-level `error` says why, and the exit code is not 0. void sends nothing twice: run the command again with only the files that are missing.
 
 ## Calendar
 
@@ -167,14 +289,60 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void gmail labels` | List labels |
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
 | `void gmail batch-modify <ids...> --add <labels> --remove <labels>` | Batch-modify labels on multiple messages |
+| `void gmail unsubscribe <id>` | Leave the mailing list that sent a message. `--archive-all`, `--dry-run`, see [Unsubscribing](#unsubscribing) |
 | `void gmail draft list` | List drafts (`void gmail drafts` still works). `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
-| `void gmail draft create --subject <s> --message <text>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
+| `void gmail draft create --subject <s> --message <text>` | Create a draft (does not send it). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
 | `void gmail draft update <id> --to <t> --subject <s> --message <text>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
 | `void gmail draft delete <id>` | Delete a draft |
+| `void gmail draft send <id>` | Send a draft as it is in Gmail: thread, headers, attachments, formatting. Returns `{id, thread_id, status: "sent"}`; the draft is no longer in the drafts. `--if-unchanged <message-id>` refuses when the draft no longer has this `messageId` (from `gmail draft list`, `create` or `update`; Gmail gives a new one at each change). A draft without recipient is refused. It is not sent again when Gmail's answer is lost: the error then says to check the Sent folder |
 | `void send --via gmail --to <email> --message <text>` | Send a new email. `--subject`, `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void forward <id> --to <email>` | Forward a Gmail message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
 | `void download <id> --out <path>` | Save the attachments (`--index <N>` for one) |
+
+### Unsubscribing
+
+`void gmail unsubscribe <id>` reads the message in Gmail and follows its `List-Unsubscribe` header:
+
+1. `method: "one_click"` — the header accepts the one-click request (RFC 8058): void makes it.
+2. `method: "mailto"` — otherwise, if there is an email address: void sends it an email, from the address of the account that received the message. `email` shows `from`, `to`, `subject` and `body`, `sent_id` is the message sent.
+3. `method: "manual"` — otherwise, void does nothing. `url` and `mailto` are what the header holds, `reason` says why.
+
+```json
+{
+  "data": {
+    "message_id": "me@example.com-19c9ae5982d4b217",
+    "status": "requested",
+    "method": "one_click",
+    "url": "https://news.example.com/u?id=42",
+    "mailto": null,
+    "reason": null,
+    "sender": "news@example.com",
+    "list_id": "news.example.com",
+    "signed_by": "example.com"
+  },
+  "error": null
+}
+```
+
+`status` is `requested` (the server accepted the request, or the email was sent: the sender may take a few days), `manual`, `failed` (with an `error`, and exit code 1) or `dry_run`. After a failure void does not try the next method.
+
+Options:
+
+- `--dry-run` shows the method and contacts only Gmail. With `--archive-all`, `would_archive` lists messages.
+- `--archive-all` then archives the messages of the list that are in the inbox, as `void archive` does (whole threads). They are those with the same `List-Id`, or the same sender when the message has none (`archive_matched_by`); `archived` has the result of each. Nothing is archived when the status is `manual` or `failed`. A message synced before void stored `list_id` is found only if it has the same sender.
+- `--connection <id>` for a message that is not in the store.
+
+The header is written by the sender, so void is careful:
+
+- Gmail must have verified a DKIM signature that covers `List-Unsubscribe` (and `List-Unsubscribe-Post` for one-click). Only the result added by Gmail itself counts. Otherwise the status is `manual`. This says who wrote the link (`signed_by`), not that they are honest.
+- A message marked as spam is an error: unsubscribing would confirm that the address is read.
+- The request goes to an HTTPS host name, on port 443, whose addresses are all public. A private, loopback, link-local or other special address is refused, and the connection goes to the address that was checked. Redirects are not followed: RFC 8058 forbids them. The request has no cookie, proxy or user agent, lasts 15 seconds at most, and the body of the answer is not read. On a network that needs a proxy, or one that only has IPv6 with NAT64, it does not work.
+- The email goes to one address. Only the subject (250 characters) and the body (1,000) come from the link; a copy to someone else is left out.
+
+Messages also have what the header offers in `metadata.unsubscribe`: `{"one_click": true, "url": "https://…", "mailto": null}`, not checked, and the list in `metadata.list_id`. Both are absent without the headers, and for messages synced by an older version (`void gmail unsubscribe` works for them too).
+
+Agents: see [hooks](hooks.md#unsubscribing) and [MCP](mcp.md#full-cli-parity-the-run-tool). In remote store mode the server makes the request: update it too.
 
 ### HTML of a thread
 
@@ -228,6 +396,25 @@ Your reaction shows in `void messages` right away. `metadata.reactions` of a mes
 
 An entry without `is_from_me` is one void does not know about: stored by an earlier version, or a reaction with too many people for the service to name them all.
 
+## Edited and deleted messages
+
+When a message changes on its service, void changes its copy. Every message has two fields for it, RFC 3339 times or `null`:
+
+- `edited_at` — the author changed the text. `body` is the new one; the former one is not kept.
+- `deleted_at` — the message was deleted. The message stays, so that a conversation keeps its shape, but nothing is left of what it said: `body` and `media_type` are `null`, and the file details, the downloaded files, the reactions and the saved mark are gone. When the service does not say when it was deleted, it is the time void learned of it.
+
+A deleted message is archived, and is neither in `void inbox` nor in `void search`. If it was the last one of its thread, the inbox shows the one before it, or nothing when there is nothing else to handle. It can still be in the `context` of another message and in `void messages`. It cannot be reacted to nor forwarded, and `retention_days` deletes it like any other.
+
+An edit does not bring an archived message back to the inbox, and neither an edit nor a deletion runs a hook. If one arrives before its message, void keeps it for up to 14 days and applies it when the message arrives.
+
+| Service | |
+|---------|---|
+| WhatsApp | Edits and "delete for everyone", by the author; deletions by the admins of a group too. "Delete for me" is not followed |
+| Slack | Live. A deletion made while void is stopped is only seen for the head of a thread |
+| Telegram | Live |
+| iMessage | Edits and unsent messages |
+| LinkedIn | With Unipile, deleted messages, when the chat is read again |
+
 ## Slack
 
 All Slack subcommands accept `--connection <id>`.
@@ -239,6 +426,18 @@ All Slack subcommands accept `--connection <id>`.
 | `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
 | `void slack open --to <user>...` | Open a DM or group DM with one or more users |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |
+| `void slack emoji` | The workspace's own emoji. `--search <text>`, `--connection`, `--standard`. See below |
+
+`void slack emoji` prints every emoji, without pages, as `{"connection_id", "name", "url", "character", "alias_for"}`:
+
+- `name` is the `name` in `metadata.reactions`, and what `void react --emoji` takes.
+- `url` is the image. It is a plain link that needs no token.
+- `alias_for` is the emoji at the end of the chain when this one is an alias, `null` otherwise. `url` is then the image of that emoji. An alias of a standard emoji has no image: `character` gives it (`👍`).
+- `url` and `character` are both `null` for an alias of an emoji that no longer exists, or of itself.
+
+The list comes from the store, never from Slack: see [Custom emoji](connectors.md#custom-emoji) for the scope it needs and when it is read. When it is not there, the command fails and says why.
+
+`--standard` lists the standard emoji instead, in the same form, under every name Slack gives them (`thumbsup` has `alias_for` `+1`). A skin tone is not a separate entry: Slack adds `::skin-tone-2` to `::skin-tone-6` to the name, for the characters U+1F3FB to U+1F3FF, which go after the first character of the emoji.
 
 ## WhatsApp, Telegram, LinkedIn
 

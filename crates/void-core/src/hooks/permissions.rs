@@ -38,7 +38,8 @@ impl std::str::FromStr for InvitationAnswer {
 #[serde(deny_unknown_fields)]
 pub struct HookPermissions {
     /// Commands it may run: a full name (`gmail draft create`) or a group
-    /// (`gmail draft`).
+    /// (`gmail draft`, but see [`needs_own_name`]). Absent: all of them but
+    /// `gmail unsubscribe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<String>>,
     /// Connections (accounts) it may read and change, by id.
@@ -59,6 +60,19 @@ pub struct HookPermissions {
     /// Changes one run may make; `0` for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_actions: Option<u32>,
+}
+
+/// Commands a group does not include: a hook has to list them by their full
+/// name. `gmail draft` was given to hooks when nothing in it could send.
+pub fn needs_own_name(path: &str) -> bool {
+    path == "gmail draft send" || off_by_default(path)
+}
+
+/// Commands a hook may only run when it lists them, even if it has no
+/// `commands`. Unsubscribing follows a link written by the sender, and tells
+/// them that the address is read.
+fn off_by_default(path: &str) -> bool {
+    path == "gmail unsubscribe"
 }
 
 impl HookPermissions {
@@ -94,12 +108,15 @@ impl HookPermissions {
 
     /// Whether the command `path` (`gmail draft create`) may run.
     pub fn allows_command(&self, path: &str) -> bool {
-        self.commands.as_ref().is_none_or(|commands| {
-            commands.iter().any(|allowed| {
-                let mut words = path.split(' ');
-                let mut allowed = allowed.split_whitespace().peekable();
-                allowed.peek().is_some() && allowed.all(|word| words.next() == Some(word))
-            })
+        let Some(commands) = &self.commands else {
+            return !off_by_default(path);
+        };
+        commands.iter().any(|allowed| {
+            let mut words = path.split(' ');
+            let mut allowed = allowed.split_whitespace().peekable();
+            allowed.peek().is_some()
+                && allowed.all(|word| words.next() == Some(word))
+                && (words.next().is_none() || !needs_own_name(path))
         })
     }
 }
@@ -125,6 +142,12 @@ mod tests {
         for refused in ["send", "gmail", "gmail search", "inbox2", "messages"] {
             assert!(!p.allows_command(refused), "{refused}");
         }
+        assert!(!p.allows_command("gmail draft send"));
+        assert!(with_commands(&["gmail  draft send"]).allows_command("gmail draft send"));
+        let unsubscribe = "gmail unsubscribe";
+        assert!(!HookPermissions::default().allows_command(unsubscribe));
+        assert!(!with_commands(&["gmail", "inbox"]).allows_command(unsubscribe));
+        assert!(with_commands(&[unsubscribe]).allows_command(unsubscribe));
         assert!(!with_commands(&["message"]).allows_command("messages"));
         assert!(!with_commands(&[]).allows_command("inbox"));
         assert!(!with_commands(&[" "]).allows_command("inbox"));

@@ -49,7 +49,8 @@ pub struct FilterArgs {
 #[derive(Debug, Clone, Default, PartialEq, Args)]
 pub struct PermissionArgs {
     /// Only let the agent run this command, or group of commands: "archive",
-    /// "gmail draft create", "gmail draft". Repeatable
+    /// "gmail draft create", "gmail draft" (without "gmail draft send", which
+    /// needs its full name, as does "gmail unsubscribe"). Repeatable
     #[arg(long, value_name = "COMMAND")]
     pub allow_command: Vec<String>,
     /// Only let the agent read and change this connection (account), by its

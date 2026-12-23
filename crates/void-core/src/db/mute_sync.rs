@@ -140,6 +140,29 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// The value of `key` for each connection that has it, by connection id.
+    /// `connection_filter` is a `--connection` value.
+    pub fn sync_states_of_key(
+        &self,
+        key: &str,
+        connection_filter: Option<&str>,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let conn = self.conn()?;
+        let mut f = super::filter::Filter::new();
+        f.bind(" AND key = ?", key.to_string()).connection(
+            &conn,
+            "connection_id",
+            connection_filter,
+        )?;
+        let sql = format!(
+            "SELECT connection_id, value FROM sync_state WHERE 1=1{} ORDER BY connection_id",
+            f.sql()
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(f.params().as_slice(), |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Keep only the `sync_state` keys of `connection_id` that `keep` accepts.
     /// Returns the number of keys removed.
     pub fn retain_sync_state(

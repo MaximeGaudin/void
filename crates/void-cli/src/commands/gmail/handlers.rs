@@ -3,9 +3,9 @@ use void_core::connector::Connector;
 use crate::commands::connector_factory::build_gmail_connector;
 
 use super::{
-    to_gmail_id, AttachmentArgs, BatchModifyArgs, DraftAction, DraftCommand, DraftsArgs,
-    ForwardArgs, GmailArgs, GmailCommand, LabelModifyArgs, LabelsArgs, SearchArgs, ThreadArgs,
-    UrlArgs,
+    to_gmail_id, AttachmentArgs, BatchModifyArgs, DraftAction, DraftCommand, DraftSendArgs,
+    DraftsArgs, ForwardArgs, GmailArgs, GmailCommand, LabelModifyArgs, LabelsArgs, SearchArgs,
+    ThreadArgs, UrlArgs,
 };
 
 /// Print `data` in the standard `{"data": ..., "error": null}` envelope.
@@ -37,6 +37,7 @@ pub(super) async fn dispatch(args: &GmailArgs) -> anyhow::Result<()> {
         GmailCommand::Labels(a) => run_labels(a).await,
         GmailCommand::Label(a) => run_label_modify(a).await,
         GmailCommand::BatchModify(a) => run_batch_modify(a).await,
+        GmailCommand::Unsubscribe(a) => super::unsubscribe::run(a).await,
         GmailCommand::Drafts(a) => run_drafts(a).await,
         GmailCommand::Draft(a) => run_draft(a).await,
         GmailCommand::Attachment(a) => run_attachment(a).await,
@@ -280,7 +281,50 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
             print_data(serde_json::json!({ "deleted": true }))?;
             Ok(())
         }
+        DraftAction::Send(a) => run_draft_send(a).await,
     }
+}
+
+/// A draft sent by an agent is a message it sends: same guard, on the
+/// recipients the draft has in Gmail.
+async fn run_draft_send(args: &DraftSendArgs) -> anyhow::Result<()> {
+    use crate::service::{guard, journal};
+
+    const ACTION: &str = "gmail draft send";
+    let cfg = crate::context::config();
+    let agent = guard::AgentContext::detect();
+    guard::ensure_agent_may_send(cfg, &agent, ACTION)?;
+
+    let connector = build_gmail_connector(args.connection.as_deref())?;
+    journal::connection(connector.connection_id());
+    let if_unchanged = args
+        .if_unchanged
+        .as_deref()
+        .map(|id| to_gmail_id(id, connector.connection_id()));
+    let limited = guard::has_recipient_list(cfg, &agent);
+    let draft = connector
+        .draft_to_send(&args.draft_id, if_unchanged, limited)
+        .await?;
+    journal::recipient(&draft.shown_recipients);
+    if let Some(subject) = &draft.subject {
+        journal::subject(subject);
+    }
+    // Without a list they are not read one by one; a list then refuses.
+    let recipients: Vec<_> = draft
+        .recipients()
+        .unwrap_or_default()
+        .iter()
+        .map(|address| guard::Recipient::new([address]))
+        .collect();
+    guard::check_recipients(cfg, &agent, ACTION, &recipients)?;
+
+    let sent = connector.send_draft(&draft).await?;
+    journal::object(&sent.id);
+    print_data(serde_json::json!({
+        "id": sent.id,
+        "thread_id": sent.thread_id,
+        "status": "sent",
+    }))
 }
 
 /// `void gmail forward`: hidden alias of `void forward`.

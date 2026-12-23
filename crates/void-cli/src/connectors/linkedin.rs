@@ -24,6 +24,9 @@ inventory::submit! {
         aliases: &["linkedin", "li"],
         menu_label: "LinkedIn",
         badge: "LI",
+        files: Some(super::FileLimits::one_per_message(Some(
+            void_linkedin::voyager::MAX_UPLOAD_BYTES as u64,
+        ))),
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_reactions: true,

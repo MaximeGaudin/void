@@ -59,7 +59,8 @@ Calendar, LinkedIn, GitHub, HN, Google News, Reddit, …) into one local inbox.
    thread context; use `conversations` / `contacts` / `channels` to orient.
 3. **Act** — `reply`, `send`, `edit`, or `forward` when a response is needed,
    `react` when an emoji is enough (Slack, WhatsApp, Telegram, LinkedIn). Draft email via
-   `run` (e.g. `["gmail","draft","create",...]`). Use named `edit` to revise a
+   `run` (e.g. `["gmail","draft","create",...]`), and once the user approves it,
+   send it with `["gmail","draft","send",<id>,"--if-unchanged",<messageId>]`. Use named `edit` to revise a
    Slack message you already sent (void ID or Slack permalink).
 4. **Archive** — after handling, `archive` so the item leaves the inbox.
    Use `mute` for noisy channels you never want to see.
@@ -105,6 +106,8 @@ Do **not** pass global CLI flags (`--store`, `--config`, `--verbose`/`-v`, `--no
 
 **Blocked via `run`:** `void mcp` (recursion), `void setup` (interactive wizard), `void update` and `void remote update` (they replace a binary), every form of `void sync` except `void sync status` (a foreground `sync start` never returns; `start --daemon`, `stop`, `restart` and `clear`, and their old `--daemon`, `--stop`, `--restart`, `--clear` spellings, act on your daemon and data), and every `void hook` subcommand except `list`, `show` and `log`. A hook spawns an agent process on future messages, so `hook create`, `edit`, `delete`, `enable`, `disable`, `test` and `push` must be run from a terminal. A new top-level command is refused until it is added to the allow-list. The arguments are parsed with the CLI's own definition before anything runs, so the check sees the command the child would run: no flag order gets around it, and free text that happens to be `hook`, `setup` or `mcp` (`["search", "hook"]`, `--message mcp`) is not mistaken for a subcommand.
 
+**Unsubscribing.** `["gmail","unsubscribe","<id>"]` works through `run` and has no named tool. With `[mcp] allowed_recipients`, a list left by email needs its address there, and one left by a web request is refused. See [Unsubscribing](commands.md#unsubscribing).
+
 **Downloads by agents.** A download writes bytes chosen by whoever sent the message, so an agent (through `run`, or a hook agent with `VOID_HOOK` set) may only use `--out -` (stdout) or a **new** file under `<store>/downloads/` or the user's temporary directory (an existing directory there is fine for multi-file Slack downloads). Existing files, `..`, symlinks out of those directories, the directory holding `config.toml` and the hooks directory are refused. Before, an injected `["gmail","attachment",…,"--out","~/.config/void/hooks/x.toml"]` could plant a hook that runs any program, or overwrite `config.toml`.
 
 ## Named tools (convenience)
@@ -117,10 +120,11 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 |------|----------------|-------------|
 | `inbox` | `void inbox` | Recent unarchived messages |
 | `conversations` | `void conversations` | List conversations |
-| `messages` | `void messages` | Messages in a conversation or connector |
+| `messages` | `void messages` | Messages in a conversation or connector. `order: "desc"` starts with the newest; `before`, `after`, `around` and `thread` take a message ID, and `target` is then not needed; `live: true` with `thread` completes the thread from Slack or Gmail first (local store only). See [Reading a conversation](commands.md#reading-a-conversation) |
 | — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
-| `search` | `void search` | FTS5 search across messages |
+| `search` | `void search` | Search messages by text, or with the same filters as the command: `from`, `from_me`, `conversation`, `since`, `until`, `has` (list), `file_name`, `archived`, `inbox`, `kind`, `sort`, `prefix`. `query` is optional with a filter. See [Search](commands.md#search) |
 | `contacts` | `void contacts` | List contacts |
+| `me` | `void me` | Who the user is on each connection: ids, name, picture |
 | `channels` | `void channels` | List channels/groups |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
 | `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |
@@ -139,6 +143,8 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `unarchive` | `void unarchive` | Put archived messages back in the inbox |
 | `mute` | `void mute` | Mute/unmute conversations |
 
+`file` on `send` / `reply` is a path, or a list of paths for several files (see [Files](commands.md#files)). Stdin (`-`) is refused, also through `run`.
+
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
 
 ### Tool annotations and send guardrails
@@ -147,7 +153,7 @@ Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/speci
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
-- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit` (named tools and through `run`) and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
+- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit` (named tools and through `run`), `gmail draft send` and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
 - When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless the hook or `[hooks]` allows it, an answer to a LinkedIn invitation follows [`answer_invitations`](hooks.md#sorting-linkedin-invitations) of the hook, and every tool, named or through `run`, applies the hook's [permissions](hooks.md#permissions) (`health` counts as `doctor`). See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.

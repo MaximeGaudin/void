@@ -2,6 +2,7 @@
 
 mod args;
 mod handlers;
+mod unsubscribe;
 
 pub use args::*;
 

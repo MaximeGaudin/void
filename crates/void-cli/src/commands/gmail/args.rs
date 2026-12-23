@@ -20,10 +20,12 @@ pub enum GmailCommand {
     Label(LabelModifyArgs),
     /// Batch modify labels on multiple messages
     BatchModify(BatchModifyArgs),
+    /// Unsubscribe from the mailing list that sent a message
+    Unsubscribe(UnsubscribeArgs),
     /// List drafts (hidden: `void gmail draft list`)
     #[command(hide = true)]
     Drafts(DraftsArgs),
-    /// Drafts: list, create, update, delete
+    /// Drafts: list, create, update, delete, send
     Draft(DraftCommand),
     /// Download an attachment by id (hidden: use `void download <id> --index N`)
     #[command(hide = true)]
@@ -113,6 +115,25 @@ pub struct BatchModifyArgs {
     pub connection: Option<String>,
 }
 
+/// Follows the List-Unsubscribe header of the message: a one-click request, or
+/// else an email, when Gmail verified who wrote the header. Otherwise gives
+/// the link to open yourself (`status: "manual"`).
+#[derive(Debug, Args)]
+pub struct UnsubscribeArgs {
+    /// ID of a message of the list
+    pub message_id: String,
+    /// Then archive the messages of the same list that are in the inbox
+    /// (same List-Id, or same sender when there is none)
+    #[arg(long)]
+    pub archive_all: bool,
+    /// Only show what would be done
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Gmail connection to use, for a message that is not in the store
+    #[arg(long)]
+    pub connection: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq, Args)]
 pub struct DraftsArgs {
     /// Maximum number of results (paginates past Gmail's 500-per-page limit)
@@ -146,6 +167,8 @@ pub enum DraftAction {
     Update(DraftUpdateArgs),
     /// Delete a draft
     Delete(DraftDeleteArgs),
+    /// Send a draft as it is in Gmail (thread, attachments, formatting)
+    Send(DraftSendArgs),
 }
 
 #[derive(Debug, Args)]
@@ -225,6 +248,19 @@ pub struct DraftUpdateArgs {
 pub struct DraftDeleteArgs {
     /// Draft ID to delete
     pub draft_id: String,
+    /// Gmail connection to use
+    #[arg(long)]
+    pub connection: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DraftSendArgs {
+    /// Draft ID to send
+    pub draft_id: String,
+    /// Only send if the draft still has this message ID (`messageId` of
+    /// `gmail draft list`): Gmail gives it a new one at each change.
+    #[arg(long, value_name = "MESSAGE_ID")]
+    pub if_unchanged: Option<String>,
     /// Gmail connection to use
     #[arg(long)]
     pub connection: Option<String>,

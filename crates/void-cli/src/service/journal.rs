@@ -350,6 +350,93 @@ pub fn recipient(name: &str) {
     });
 }
 
+/// Subject of what is sent.
+pub fn subject(text: &str) {
+    note(|d| {
+        if let Some(action) = d.actions.first_mut() {
+            action.subject = Some(text.to_string());
+        }
+    });
+}
+
+/// The command's first action is done, whatever happens to the rest.
+pub fn done() {
+    note(|d| {
+        if let Some(action) = d.actions.first_mut() {
+            action.outcome = ActionOutcome::Done;
+        }
+    });
+}
+
+/// The command had nothing it could do.
+pub fn unchanged() {
+    note(|d| {
+        if let Some(action) = d.actions.first_mut() {
+            action.outcome = ActionOutcome::Unchanged;
+        }
+    });
+}
+
+/// Run `fut`, a further command made of `count` times `action`: its rows come
+/// after those of the command that runs it.
+pub async fn also<F: std::future::Future>(action: &str, count: usize, fut: F) -> F::Output {
+    let action = HookAction {
+        action: action.into(),
+        ..Default::default()
+    };
+    let inner: Shared = Arc::new(Mutex::new(Draft {
+        actions: vec![action; count],
+        more: Vec::new(),
+    }));
+    let output = CURRENT.scope(Arc::clone(&inner), fut).await;
+    let inner = std::mem::take(&mut *inner.lock().unwrap_or_else(|e| e.into_inner()));
+    note(|d| {
+        let along = inner.more.into_iter().map(|(_, action)| action);
+        let rows = inner.actions.into_iter().chain(along);
+        d.more.extend(rows.map(|action| (None, action)));
+    });
+    output
+}
+
+/// The other actions of the command are about what the first one is about.
+pub fn same_target() {
+    note(|d| {
+        let Some((first, others)) = d.actions.split_first_mut() else {
+            return;
+        };
+        for action in others {
+            action.message_id = first.message_id.clone();
+            action.conversation_id = first.conversation_id.clone();
+            action.connection_id = first.connection_id.clone();
+            action.recipient = first.recipient.clone();
+            action.subject = first.subject.clone();
+        }
+    });
+}
+
+/// How the `index`-th message of a command that sends several ended.
+pub fn delivery(index: usize, id: Option<&str>, error: Option<&str>) {
+    note(|d| {
+        if let Some(action) = d.actions.get_mut(index) {
+            action.object_id = id.map(String::from);
+            action.error = error.map(String::from);
+            action.outcome = match error {
+                Some(_) => ActionOutcome::Failed,
+                None => ActionOutcome::Done,
+            };
+        }
+    });
+}
+
+/// The command took `count` actions, fewer than it could have.
+pub fn unused_from(count: usize) {
+    note(|d| {
+        for action in d.actions.iter_mut().skip(count) {
+            action.outcome = ActionOutcome::Unchanged;
+        }
+    });
+}
+
 /// The change is made in void, but not on the service: why it waits.
 pub fn waiting(reason: String) {
     note(|d| {
@@ -403,4 +490,54 @@ pub fn batch_row(index: usize, row: &Value) {
             d.more.push((Some(0), row));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `gmail unsubscribe --archive-all`: archiving is noted in rows of its
+    /// own, and its failures are not those of the unsubscription.
+    #[tokio::test]
+    async fn a_command_run_by_another_has_its_own_rows() {
+        let named = |action: &str| HookAction {
+            action: action.into(),
+            ..Default::default()
+        };
+        let draft: Shared = Arc::new(Mutex::new(Draft {
+            actions: vec![named("unsubscribe")],
+            more: Vec::new(),
+        }));
+        let run = async {
+            recipient("news.example");
+            done();
+            also("archive", 2, async {
+                batch_row(
+                    0,
+                    &serde_json::json!({"is_archived": true, "archived_count": 1}),
+                );
+                batch_row(1, &serde_json::json!({"error": "no"}));
+            })
+            .await;
+        };
+        CURRENT.scope(Arc::clone(&draft), run).await;
+        let draft = draft.lock().unwrap();
+        let [action] = draft.actions.as_slice() else {
+            panic!("{:?}", draft.actions);
+        };
+        assert_eq!(action.outcome, ActionOutcome::Done);
+        assert_eq!(action.recipient.as_deref(), Some("news.example"));
+        let rows: Vec<_> = draft
+            .more
+            .iter()
+            .map(|(parent, a)| (*parent, a.action.as_str(), a.outcome))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (None, "archive", ActionOutcome::Done),
+                (None, "archive", ActionOutcome::Failed)
+            ]
+        );
+    }
 }

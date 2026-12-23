@@ -114,6 +114,21 @@ pub fn to_character(input: &str) -> anyhow::Result<String> {
     anyhow::bail!("\"{input}\" is not an emoji: give a character (👍) or a name (thumbsup)")
 }
 
+/// Every standard emoji by name: the character, the name, and for another name
+/// of the same emoji (`thumbsup`) the one Slack uses (`+1`).
+pub fn standard() -> impl Iterator<Item = (&'static str, &'static str, Option<&'static str>)> {
+    TABLE
+        .lines()
+        .filter(|line| !line.starts_with("# "))
+        .filter_map(|line| line.split_once(' '))
+        .flat_map(|(character, names)| {
+            let main = names.split(' ').next();
+            names
+                .split(' ')
+                .map(move |name| (character, name, main.filter(|m| *m != name)))
+        })
+}
+
 fn split_tone(name: &str) -> (&str, Option<&str>) {
     match name.split_once(TONE_SEPARATOR) {
         Some((base, tone)) => (base, Some(tone)),
@@ -165,6 +180,16 @@ mod tests {
         }
         for input in ["", "party_parrot", "okay", "é", "1"] {
             assert!(to_character(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn standard_names_say_what_they_are_an_alias_of() {
+        let find = |name| standard().find(|(_, n, _)| *n == name);
+        assert_eq!(find("+1"), Some(("👍", "+1", None)));
+        assert_eq!(find("thumbsup"), Some(("👍", "thumbsup", Some("+1"))));
+        for (_, name, _) in standard() {
+            assert!(to_character(name).is_ok(), "{name}");
         }
     }
 

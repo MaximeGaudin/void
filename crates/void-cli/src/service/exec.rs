@@ -223,6 +223,7 @@ pub(crate) fn check_run_command(command: &crate::Command) -> anyhow::Result<()> 
         | Command::Messages(_)
         | Command::Message(_)
         | Command::Contacts(_)
+        | Command::Me
         | Command::Channels(_)
         | Command::Search(_)
         | Command::Send(_)

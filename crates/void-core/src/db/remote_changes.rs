@@ -306,6 +306,10 @@ fn set_own_reaction(conn: &Connection, reaction: &OwnReaction, added: bool) -> R
     let Some(mut metadata) = stored_metadata(conn, &reaction.message_id)? else {
         return Ok(());
     };
+    // A late reaction must not add to a tombstone.
+    if crate::models::is_deleted(&metadata) {
+        return Ok(());
+    }
     let emoji = reaction.emoji.clone();
     ReactionChange::Own { emoji, added }.apply(&mut metadata);
     conn.execute(

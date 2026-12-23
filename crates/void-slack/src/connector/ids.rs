@@ -9,6 +9,7 @@
 
 use tracing::{info, warn};
 use void_core::db::Database;
+use void_core::models::Message;
 
 /// `sync_state` key recording that legacy message ids were migrated.
 const IDENTITY_MIGRATED_KEY: &str = "message_identity_v2";
@@ -21,6 +22,30 @@ pub fn message_external_id(channel_id: &str, ts: &str) -> String {
 /// Row id of the message `ts` in `channel_id`.
 pub fn message_row_id(connection_id: &str, channel_id: &str, ts: &str) -> String {
     format!("{connection_id}-{channel_id}-{ts}")
+}
+
+/// `context_id` of the messages of the thread started by the message `root_ts`.
+pub fn thread_context_id(connection_id: &str, root_ts: &str) -> String {
+    format!("{connection_id}-thread-{root_ts}")
+}
+
+/// The `ts` of the first message of the thread that holds `message`: its own
+/// when it is not a reply.
+pub fn thread_root_ts(message: &Message) -> &str {
+    let stored = message
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("thread_ts"))
+        .and_then(|v| v.as_str());
+    let from_context = || {
+        let context = message.context_id.as_deref()?;
+        context
+            .strip_prefix(&message.connection_id)?
+            .strip_prefix("-thread-")
+    };
+    stored
+        .or_else(from_context)
+        .unwrap_or_else(|| message_ts(&message.external_id))
 }
 
 /// The Slack `ts` of a message external id, whether it is `<channel>:<ts>`
@@ -155,6 +180,7 @@ mod tests {
             metadata: None,
             context_id: None,
             context: None,
+            is_from_me: None,
         }
     }
 

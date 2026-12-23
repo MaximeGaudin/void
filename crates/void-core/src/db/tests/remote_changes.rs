@@ -320,6 +320,16 @@ fn a_reaction_taken_back_before_it_left_makes_no_request() {
     react(&db, ChangeKind::Unreact);
 }
 
+/// The message is deleted while its reaction waits: the tombstone stays bare.
+#[test]
+fn a_reaction_made_late_leaves_a_tombstone_alone() {
+    let db = seeded();
+    let change = react(&db, ChangeKind::React);
+    db.mark_message_deleted("li-1", 300).unwrap();
+    db.change_done(&change).unwrap();
+    assert!(!shown(&db) && all_kinds(&db).is_empty());
+}
+
 #[test]
 fn a_reaction_that_may_have_left_is_taken_back_with_a_request() {
     let db = seeded();
@@ -399,13 +409,13 @@ fn reactions_follow_their_connection() {
 }
 
 #[test]
-fn v21_keeps_what_waits() {
+fn v22_keeps_what_waits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("void.db");
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
         .unwrap();
-    for migration in &schema::MIGRATIONS[..20] {
+    for migration in &schema::MIGRATIONS[..21] {
         migration(&conn).unwrap();
     }
     conn.execute_batch(

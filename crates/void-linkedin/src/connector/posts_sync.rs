@@ -456,7 +456,7 @@ async fn ingest_comment(
         profile.display_name
     };
 
-    let void_msg = comment_to_void(CommentVoidInput {
+    let mut void_msg = comment_to_void(CommentVoidInput {
         connection_id: ctx.connection_id,
         conv_id,
         conv_external_id,
@@ -467,6 +467,8 @@ async fn ingest_comment(
         avatar_url: &profile.avatar_url,
     });
 
+    let me = ctx.owner.identity();
+    void_msg.is_from_me = me.and_then(|me| me.is_sender(&void_msg.sender));
     ctx.db.upsert_message(&void_msg)?;
 
     let preview: String = void_msg

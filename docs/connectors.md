@@ -21,6 +21,22 @@ Most connectors need nothing but that wizard. Slack, Reddit, GitHub, Circleback 
 | [Withings](#withings) | Withings app OAuth | Withings API polling |
 | [ntfy](#ntfy) | A topic; access token if the topic is protected | None — send only |
 
+### Who you are
+
+void learns your own ids when `void sync` connects, keeps them in the store (`void me`) and uses them to say which messages are yours ([`is_from_me`](commands.md#your-own-messages)):
+
+| Connector | Your ids | Messages already stored |
+|-----------|----------|-------------------------|
+| WhatsApp | Phone number and LID | By sender |
+| iMessage | `me`, the `sender` of your messages, and the numbers and addresses you sent recent ones from | By sender |
+| Telegram | User id | By sender. Posts signed by a channel and messages without sender stay `null` |
+| Slack | User id. Messages of apps are not yours | By sender |
+| Gmail | Address of the account, and the aliases you wrote from | With Gmail's `SENT` label, read once |
+| LinkedIn | Member id, for messages and comments | By sender. Invitations you received are not yours |
+| Google Calendar | Address of the account | Events have no `is_from_me` |
+| GitHub | Your login | Always `false`: they are notices from GitHub, also about what you did |
+| Hacker News, Google News, Reddit, Circleback, Withings | None | Always `false`: nobody writes as you in a feed |
+
 ## WhatsApp
 
 No external credentials needed.
@@ -31,6 +47,8 @@ No external credentials needed.
 The sync daemon keeps the linked session in `unavailable` presence so contacts do not see you as permanently online (and phone push notifications keep working). Sending a message may briefly flip presence; void re-asserts unavailable shortly after.
 
 Reactions work in direct chats and groups (`void react`, see [Reactions](commands.md#reactions)), not in channels or on statuses.
+
+Edits and deletions of messages are followed: see [Edited and deleted messages](commands.md#edited-and-deleted-messages). When someone deletes the message of another member of a group, void asks WhatsApp who the admins are, at most once a minute per group, and ignores the deletion if the sender is not one of them or if WhatsApp does not answer.
 
 ## Telegram
 
@@ -65,6 +83,14 @@ A Slack app created with void 1.4.0 or earlier does not have these events:
 - Otherwise add them at <https://api.slack.com/apps>, and the scopes if they are missing. Reinstall the app when Slack asks for it; if that gives a new user token, put it in void with `void setup`.
 
 Without them, reactions are only read with the message when it is synced. `void react` works either way.
+
+### Custom emoji
+
+[`void slack emoji`](commands.md#slack) lists the workspace's own emoji. It needs the user scope `emoji:read`, which `void setup` asks for. An app created with void 1.6.0 or earlier does not have it: add it at <https://api.slack.com/apps> (**OAuth & Permissions → User Token Scopes**) and reinstall the app. If that gives a new user token, put it in void with `void setup`. Then run `void sync restart`. Until then `void doctor` says that the scope is missing, and everything else works.
+
+The sync daemon reads the list once a day, and within seconds of a change when the app subscribes to the event `emoji_changed`. As for reactions, the daemon adds the event itself with `app_id` and `config_refresh_token`; otherwise add it under **Event Subscriptions → Subscribe to events on behalf of users**.
+
+void stores the links to the images, not the images. They are on Slack's public image server (`emoji.slack-edge.com`) and open without a token. Slack's documentation does not promise it, so a client should show the name when an image does not load.
 
 ## Gmail & Google Calendar
 
@@ -143,6 +169,8 @@ Send messages with `void send --via linkedin --to <chat-id-or-linkedin-member-id
 
 In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs. A poll skips a post whose comment count is unchanged since its last full read; each post is read in full again at least every `linkedin_full_comment_walk_hours` (default 6), since the count may not include replies.
 
+Messages and comments of yours, also those written on linkedin.com or on your phone, have `is_from_me: true` and run no `new_message` hook.
+
 **Invitations to connect** you received are conversations too: see [Invitations](#linkedin-invitations).
 
 **Reactions and quotes** — `void react` adds or removes your reaction on a message, and `void reply --in-thread` quotes the message. Received reactions are stored when void reads their message. Unipile only lists new messages to void, so a reaction added later to an older message does not show. The reactions and quotes were not tried on a real account yet.
@@ -170,7 +198,7 @@ The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable 
 
 Conversation ids differ from Unipile's: a connection that changes mode keeps its old conversations and gets new ones.
 
-- **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB. Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
+- **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB, one per message (see [Files](commands.md#files)). Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
 - **Quotes** — `void reply <id> --in-thread` shows the message above your answer. For a message stored by void 1.6 or earlier, the date sent with the quote is exact to the second only. The messages of a page cannot be quoted. A received message that quotes another has its id in `reply_to_id`.
 - **Reactions** — `void react <id> --emoji 👍`, and `--remove --emoji 👍` to take it back: see [Reactions](commands.md#reactions). When LinkedIn cannot take it now, `void sync` makes it later: see [Changes that wait](#linkedin-changes-that-wait). Comments on posts and invitations take no reaction in void. Received reactions come with what void already reads, without another request: the last message of the most recent conversations at each poll, and the last messages of a conversation when it has something new. A reaction on an older message shows the next time void reads that message. LinkedIn does not say there who reacted.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.

@@ -11,8 +11,8 @@ use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::db::{ChangeAuthor, ChangeOutcome, ChangeTarget, Database, MessageChange};
+use void_core::models::{Conversation, ConversationKind, Identity, Message, EDITED_AT};
 
 use super::extract;
 use super::ids;
@@ -34,6 +34,12 @@ pub(super) async fn run_sync(
     let mut stream = stream.map_err(|e| anyhow::anyhow!("{e}"))?;
 
     info!(connection_id, "telegram live update stream started");
+
+    // Not worth stopping the sync for.
+    let learnt = cancel.run_until_cancelled(learn_own_id(client, db, connection_id));
+    if let Some(Err(e)) = learnt.await {
+        warn!(connection_id, error = %e, "cannot tell which old telegram messages are the user's");
+    }
 
     let backfill_task = async {
         let mut source = super::backfill::ClientHistory { client };
@@ -117,10 +123,11 @@ async fn handle_update(
     Ok(())
 }
 
-/// Remove deleted messages. A channel/supergroup deletion names its chat; a
+/// Leave a tombstone where messages were deleted. A channel/supergroup deletion names its chat; a
 /// deletion elsewhere carries only ids from the account-wide counter shared
 /// by private chats and basic groups, so it is looked up in those chats.
-/// Returns the number of rows removed.
+/// A message of a channel that is not stored yet becomes one on arrival; the
+/// chat of the others is not known. Returns the number of messages deleted.
 pub(crate) fn apply_deletion(
     db: &Database,
     connection_id: &str,
@@ -138,12 +145,27 @@ pub(crate) fn apply_deletion(
                 .collect()
         }
     };
+    // Telegram does not say when.
+    let at = chrono::Utc::now().timestamp();
     let mut removed = 0;
     for msg_id in msg_ids {
         for chat in &chats {
             let external_id = ids::message_external_id(connection_id, chat, *msg_id);
-            if db.delete_message_by_external_id(connection_id, &external_id)? {
-                removed += 1;
+            let stored = db.find_message_by_external_id(connection_id, &external_id)?;
+            if stored.is_none() && channel_id.is_none() {
+                continue;
+            }
+            let outcome = db.apply_message_change(
+                ChangeTarget {
+                    connection_id,
+                    external_id: &external_id,
+                    conversation_id: &ids::conversation_row_id(connection_id, chat),
+                },
+                &ChangeAuthor::Trusted,
+                &MessageChange::Deleted { at },
+            )?;
+            removed += usize::from(outcome == ChangeOutcome::Applied);
+            if stored.is_some() {
                 break;
             }
         }
@@ -230,6 +252,10 @@ async fn handle_new_message(
 
     let mut void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
     void_msg.sender_avatar_url = super::avatars::cached_url(db, connection_id, &void_msg.sender);
+    if edited {
+        let stored = db.get_message_exact(&void_msg.id)?;
+        keep_edit_date(&mut void_msg, stored.as_ref());
+    }
     db.upsert_message(&void_msg)?;
     avatars.spawn(client, db, connection_id, peer);
     if let Some(sender) = msg.sender().filter(|s| s.id() != peer.id()) {
@@ -259,6 +285,32 @@ async fn handle_new_message(
         "[telegram:{connection_id}] {time} ({direction}) {conv_name} — {sender_name}: {preview}"
     );
 
+    Ok(())
+}
+
+const OWN_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn learn_own_id(client: &Client, db: &Database, connection_id: &str) -> anyhow::Result<()> {
+    let me = tokio::time::timeout(OWN_ID_TIMEOUT, client.get_me()).await??;
+    let name = Some(me.full_name());
+    store_own_id(db, connection_id, &me.id().to_string(), name)
+}
+
+/// Remember the user's id, and say who sent the messages stored before
+/// `is_from_me` was. Those of a channel are signed by the channel, whoever
+/// posted them, and some have no sender: they stay unknown.
+fn store_own_id(
+    db: &Database,
+    connection_id: &str,
+    id: &str,
+    name: Option<String>,
+) -> anyhow::Result<()> {
+    let me = Identity::new([id.to_string()]).with_name(name);
+    let me = db.record_identity(connection_id, crate::CONNECTOR_ID, &me)?;
+    db.fill_is_from_me(connection_id, |m| {
+        let is_user = !m.sender.starts_with('-');
+        me.is_sender(m.sender).filter(|_| is_user)
+    })?;
     Ok(())
 }
 
@@ -299,7 +351,10 @@ impl TgMessageFields {
             reply_to: msg.reply_to_message_id(),
             text: extract::extract_text(msg),
             media_type: extract::extract_media_type(msg),
-            metadata: with_reactions(extract::extract_media_metadata(msg), &msg.raw),
+            metadata: with_edit_date(
+                with_reactions(extract::extract_media_metadata(msg), &msg.raw),
+                &msg.raw,
+            ),
         }
     }
 }
@@ -334,6 +389,34 @@ fn with_reactions(
     let mut meta = metadata.unwrap_or_else(|| serde_json::json!({}));
     meta["reactions"] = reactions.into();
     Some(meta)
+}
+
+/// Add when the message was last edited to its metadata. Telegram also moves
+/// that date for changes it asks clients not to show as an edit.
+fn with_edit_date(
+    metadata: Option<serde_json::Value>,
+    raw: &tl::enums::Message,
+) -> Option<serde_json::Value> {
+    let tl::enums::Message::Message(m) = raw else {
+        return metadata;
+    };
+    let Some(at) = m.edit_date.filter(|_| !m.edit_hide) else {
+        return metadata;
+    };
+    let mut meta = metadata.unwrap_or_else(|| serde_json::json!({}));
+    meta[EDITED_AT] = i64::from(at).into();
+    Some(meta)
+}
+
+/// A live update holds the current version: when Telegram hides the edit, keep
+/// the date of the last visible one, or the store takes it for an older version.
+fn keep_edit_date(msg: &mut Message, stored: Option<&Message>) {
+    if msg.edited_at().is_some() {
+        return;
+    }
+    if let Some(at) = stored.and_then(Message::edited_at) {
+        msg.metadata.get_or_insert_with(|| serde_json::json!({}))[EDITED_AT] = at.into();
+    }
 }
 
 /// Add `is_from_me: true` to an outgoing message's metadata, so
@@ -378,6 +461,7 @@ pub(crate) fn build_void_message(
         metadata: own_flag(f.metadata.clone(), f.outgoing),
         context_id: Some(ids::conversation_external_id(connection_id, chat_id)),
         context: None,
+        is_from_me: Some(f.outgoing),
     }
 }
 
@@ -432,6 +516,7 @@ mod tests {
             "tg-42",
         );
         assert_eq!(own.metadata.unwrap()["is_from_me"], true);
+        assert_eq!(own.is_from_me, Some(true));
         let other = build_void_message(
             &TgMessageFields {
                 id: 2,
@@ -442,6 +527,41 @@ mod tests {
             "tg-42",
         );
         assert!(other.metadata.is_none());
+        assert_eq!(other.is_from_me, Some(false));
+    }
+
+    /// GH-226: messages stored before `is_from_me` was. A channel signs for
+    /// whoever posted, and a message without sender says nothing.
+    #[test]
+    fn old_messages_are_attributed_by_sender_when_it_tells() {
+        let db = Database::open_in_memory().unwrap();
+        group(&db, "42");
+        let senders = [
+            (1, Some("777"), Some(true)),
+            (2, Some("888"), Some(false)),
+            (3, Some("-1001234567890"), None),
+            (4, None, None),
+        ];
+        let row = |id: i32| ids::message_row_id("tg", "42", id);
+        for (id, sender, _) in senders {
+            let fields = TgMessageFields {
+                id,
+                sender_id: sender.map(str::to_string),
+                ..Default::default()
+            };
+            let conv = ids::conversation_row_id("tg", "42");
+            let mut m = build_void_message(&fields, "tg", "42", &conv);
+            m.is_from_me = None;
+            db.upsert_message(&m).unwrap();
+        }
+        store_own_id(&db, "tg", "777", Some("Max".into())).unwrap();
+        for (id, _, expected) in senders {
+            let m = db.get_message(&row(id)).unwrap().unwrap();
+            assert_eq!(m.is_from_me, expected, "{id}");
+        }
+        let me = db.identity("tg").unwrap().unwrap();
+        assert_eq!(me.ids, ["777"]);
+        assert_eq!(me.name.as_deref(), Some("Max"));
     }
 
     /// TG-08: a channel deletion removes the message of that channel only.
@@ -456,8 +576,8 @@ mod tests {
             apply_deletion(&db, "tg", Some(1234567890), &[5]).unwrap(),
             1
         );
-        assert!(db.get_message(&a).unwrap().is_none());
-        assert!(db.get_message(&b).unwrap().is_some());
+        assert!(db.get_message(&a).unwrap().unwrap().is_deleted());
+        assert!(!db.get_message(&b).unwrap().unwrap().is_deleted());
     }
 
     /// TG-08: a non-channel deletion is found among private chats and basic
@@ -470,8 +590,33 @@ mod tests {
         let private = store(&db, "42", 7);
         let channel = store(&db, "-1001234567890", 7);
         assert_eq!(apply_deletion(&db, "tg", None, &[7]).unwrap(), 1);
-        assert!(db.get_message(&private).unwrap().is_none());
-        assert!(db.get_message(&channel).unwrap().is_some());
+        assert!(db.get_message(&private).unwrap().unwrap().is_deleted());
+        assert!(!db.get_message(&channel).unwrap().unwrap().is_deleted());
+    }
+
+    /// A deletion in a channel can come before the history page holding the
+    /// message; a hidden edit keeps the date of the visible one.
+    #[test]
+    fn early_channel_deletion_and_hidden_edit() {
+        let db = Database::open_in_memory().unwrap();
+        group(&db, "-1001234567890");
+        apply_deletion(&db, "tg", Some(1234567890), &[5]).unwrap();
+        let id = store(&db, "-1001234567890", 5);
+        assert!(db.get_message(&id).unwrap().unwrap().is_deleted());
+
+        let id = store(&db, "-1001234567890", 6);
+        db.mark_message_edited(&id, "v2", 50).unwrap();
+        let stored = db.get_message(&id).unwrap().unwrap();
+        let mut hidden = Message {
+            body: Some("v2 with a preview".into()),
+            metadata: None,
+            ..stored.clone()
+        };
+        keep_edit_date(&mut hidden, Some(&stored));
+        db.upsert_message(&hidden).unwrap();
+        let now = db.get_message(&id).unwrap().unwrap();
+        assert_eq!(now.body.as_deref(), Some("v2 with a preview"));
+        assert_eq!(now.edited_at(), Some(50));
     }
 
     /// TG-08: an edit keeps the conversation's last activity and unread

@@ -78,6 +78,10 @@ fn build_connection_status(
         .fold(
             std::collections::HashMap::<String, serde_json::Map<String, serde_json::Value>>::new(),
             |mut map, (conn_id, key, value)| {
+                // Thousands of links, listed by `void slack emoji`.
+                if key == void_slack::connector::EMOJI_KEY {
+                    return map;
+                }
                 map.entry(conn_id)
                     .or_default()
                     .insert(key, serde_json::Value::String(value));
@@ -127,6 +131,8 @@ mod tests {
         .unwrap();
         let db = void_core::db::Database::open_in_memory().unwrap();
         db.set_sync_state("hn", "supervisor_status", "running since 2026-01-01")
+            .unwrap();
+        db.set_sync_state("gh", void_slack::connector::EMOJI_KEY, "{}")
             .unwrap();
 
         let rows = build_connection_status(&cfg, Some(&db));

@@ -3,9 +3,12 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{debug, error};
 
 use crate::error::SlackError;
+
+/// Slack's error for a token without the scope of a method.
+pub(crate) const MISSING_SCOPE: &str = "missing_scope";
 
 /// Generic Slack response envelope (`{ ok, error, ...data }`).
 ///
@@ -39,7 +42,12 @@ impl SlackResponse {
             })
         } else {
             let err = self.error.unwrap_or_else(|| "unknown".into());
-            error!(error = %err, "slack: API error");
+            if err == MISSING_SCOPE {
+                // Not an accident: the caller says it, once.
+                debug!("slack: missing scope");
+            } else {
+                error!(error = %err, "slack: API error");
+            }
             Err(SlackError::Api(format!("Slack API error: {err}")))
         }
     }
@@ -52,6 +60,12 @@ pub struct AuthTestResponse {
     pub user: Option<String>,
     pub team_id: Option<String>,
     pub user_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EmojiListResponse {
+    #[serde(default)]
+    pub emoji: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,12 +126,25 @@ pub struct SlackMessage {
     /// returned by `conversations.history`. Absent on replies themselves.
     #[serde(default)]
     pub reply_count: Option<u32>,
+    /// `ts` of the last reply, next to `reply_count`.
+    #[serde(default)]
+    pub latest_reply: Option<String>,
     #[serde(default)]
     pub reactions: Vec<SlackReaction>,
     #[serde(default)]
     pub files: Vec<SlackFile>,
     #[serde(default)]
     pub attachments: Vec<SlackAttachment>,
+    /// Set once the author changed the text.
+    #[serde(default)]
+    pub edited: Option<SlackEdited>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackEdited {
+    /// When it was last edited.
+    #[serde(default)]
+    pub ts: Option<String>,
 }
 
 impl SlackMessage {

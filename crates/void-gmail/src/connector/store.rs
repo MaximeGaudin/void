@@ -20,6 +20,10 @@ pub(super) const META_TO: &str = "to";
 pub(super) const META_CC: &str = "cc";
 pub(super) const META_BCC: &str = "bcc";
 pub(super) const META_REPLY_TO: &str = "reply_to";
+/// The identifier of the mailing list (`List-Id`), in lower case.
+pub(super) const META_LIST_ID: &str = "list_id";
+/// What `List-Unsubscribe` offers: `{one_click, url, mailto}`.
+pub(super) const META_UNSUBSCRIBE: &str = "unsubscribe";
 
 /// Upper bound on messages fetched when loading a stored thread.
 const MAX_THREAD_MESSAGES: i64 = 500;
@@ -211,18 +215,20 @@ pub(super) fn gmail_message_from_store(msg: &Message, thread_id: &str) -> GmailM
         }
     }
 
-    let labels = if msg.is_archived {
-        None
-    } else {
-        Some(vec!["INBOX".into()])
-    };
+    let mut labels: Vec<String> = Vec::new();
+    if !msg.is_archived {
+        labels.push("INBOX".into());
+    }
+    if msg.is_from_me == Some(true) {
+        labels.push("SENT".into());
+    }
 
     GmailMessage {
         id: Some(msg.external_id.clone()),
         thread_id: Some(thread_id.to_string()),
         snippet,
         internal_date: Some((msg.timestamp * 1000).to_string()),
-        label_ids: labels,
+        label_ids: (!labels.is_empty()).then_some(labels),
         payload: Some(MessagePayload {
             mime_type: Some("multipart/mixed".into()),
             filename: None,
@@ -230,6 +236,7 @@ pub(super) fn gmail_message_from_store(msg: &Message, thread_id: &str) -> GmailM
             body: None,
             parts: Some(parts),
         }),
+        stored_from_me: Some(msg.is_from_me),
     }
 }
 
@@ -264,6 +271,7 @@ mod tests {
             metadata: Some(serde_json::Value::Object(metadata)),
             context_id: None,
             context: None,
+            is_from_me: None,
         }
     }
 

@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 21;
+pub const SCHEMA_VERSION: i32 = 22;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -38,6 +38,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v19,
     migrate_v20,
     migrate_v21,
+    migrate_v22,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -524,10 +525,41 @@ fn migrate_v20(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+/// `is_from_me` of every message. What a row says itself is copied here; the
+/// rest stays NULL until its connector knows the user's own ids and calls
+/// `Database::fill_is_from_me`, which the partial index makes cheap.
+fn migrate_v21(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v21: who sent each message");
+    conn.execute_batch(
+        "
+        ALTER TABLE messages ADD COLUMN is_from_me INTEGER;
+
+        UPDATE messages SET is_from_me = CASE
+                WHEN json_valid(metadata) AND json_type(metadata, '$.is_from_me') = 'true' THEN 1
+                WHEN json_valid(metadata) AND json_type(metadata, '$.is_from_me') = 'false' THEN 0
+                WHEN connector = 'imessage' THEN sender = 'me'
+                ELSE 0
+            END
+         WHERE connector IN ('imessage', 'circleback', 'github', 'googlenews', 'hackernews',
+                             'reddit', 'withings')
+            OR (json_valid(metadata)
+                AND (json_type(metadata, '$.is_from_me') IN ('true', 'false')
+                     -- Invitations received: the user wrote none of them.
+                     OR json_extract(metadata, '$.source') = 'linkedin_invitation'));
+
+        CREATE INDEX idx_messages_from_me_unknown
+            ON messages(connection_id) WHERE is_from_me IS NULL;
+
+        INSERT INTO schema_version (version) VALUES (21);
+    ",
+    )?;
+    Ok(())
+}
+
 /// One waiting change per reaction besides the one of its conversation: the
 /// primary key grows, so the table, which holds a few rows, is written again.
-fn migrate_v21(conn: &Connection) -> Result<(), DbError> {
-    debug!("running migration v21: reactions waiting for their service");
+fn migrate_v22(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v22: reactions waiting for their service");
     conn.execute_batch(
         "
         ALTER TABLE remote_changes RENAME TO remote_changes_old;
@@ -561,7 +593,7 @@ fn migrate_v21(conn: &Connection) -> Result<(), DbError> {
         CREATE INDEX idx_remote_changes_connection
             ON remote_changes(connection_id, queued_at);
 
-        INSERT INTO schema_version (version) VALUES (21);
+        INSERT INTO schema_version (version) VALUES (22);
     ",
     )?;
     Ok(())
