@@ -364,7 +364,10 @@ impl GmailConnector {
             .ok()
             .and_then(|c| c.refresh_token);
         let creds = auth::load_client_credentials(self.credentials_file.as_deref())?;
-        let scopes = auth::scopes_with_settings();
+        let mut scopes = auth::scopes_with_settings();
+        if self.push.is_some() {
+            scopes = format!("{scopes} {}", auth::MAIL_SCOPE);
+        }
         let mut cache = auth::authorize_interactive(&creds, Some(&scopes)).await?;
         cache.preserve_refresh_token(prior_refresh);
         cache.save(&token_path)?;

@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use void_core::config::{
-    self, empty_settings, settings_set_opt_string, ConnectionConfig, VoidConfig,
+    self, empty_settings, settings_set_opt_string, settings_set_string, ConnectionConfig,
+    VoidConfig,
 };
 use void_core::models::ConnectorType;
 
@@ -50,6 +51,9 @@ pub(crate) async fn setup_gmail(
 
     let mut settings = empty_settings();
     settings_set_opt_string(&mut settings, "credentials_file", custom_creds);
+    if ask_push()? {
+        settings_set_string(&mut settings, "push", void_gmail::connector::PUSH_IMAP_IDLE);
+    }
 
     let connection = ConnectionConfig {
         id: connection_id.clone(),
@@ -72,4 +76,18 @@ pub(crate) async fn setup_gmail(
 
     finish_setup(cfg, slot, connection);
     Ok(())
+}
+
+/// Offer the opt-in IMAP IDLE push. Off by default: it needs Google's
+/// broadest Gmail permission, which only this choice requests.
+fn ask_push() -> anyhow::Result<bool> {
+    eprintln!();
+    eprintln!("Optional: instant new mail (IMAP IDLE push).");
+    eprintln!("Void normally checks Gmail every 30 s. With push, the sync daemon keeps");
+    eprintln!("an IMAP connection to Gmail open and syncs as soon as mail arrives.");
+    eprintln!("It needs the extra Google permission \"Read, compose, send and permanently");
+    eprintln!("delete all your email from Gmail\" (https://mail.google.com/), because");
+    eprintln!("Gmail's IMAP server accepts no narrower one. Void still reads mail through");
+    eprintln!("the Gmail API; IMAP only says when to look.");
+    confirm("Enable instant push?")
 }

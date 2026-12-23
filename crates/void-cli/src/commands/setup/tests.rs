@@ -66,13 +66,29 @@ async fn whatsapp_and_telegram_setup_without_pairing() {
 #[tokio::test]
 async fn gmail_setup_with_builtin_credentials() {
     let mut cfg = VoidConfig::default();
-    script_input(&["", "perso", "n"]);
+    script_input(&["", "perso", "", "n"]);
     super::gmail::setup_gmail(&mut cfg, store(), true)
         .await
         .unwrap();
     let c = only(&cfg);
     assert_eq!(c.id, "perso");
     assert_eq!(settings_string(&c.settings, "credentials_file"), None);
+    // Push stays off unless asked for.
+    assert_eq!(settings_string(&c.settings, "push"), None);
+}
+
+#[tokio::test]
+async fn gmail_setup_can_enable_imap_push() {
+    let mut cfg = VoidConfig::default();
+    script_input(&["", "perso", "y", "n"]);
+    super::gmail::setup_gmail(&mut cfg, store(), true)
+        .await
+        .unwrap();
+    let c = only(&cfg);
+    assert_eq!(
+        settings_string(&c.settings, "push").as_deref(),
+        Some("imap_idle")
+    );
 }
 
 #[tokio::test]

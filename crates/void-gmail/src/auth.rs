@@ -13,6 +13,10 @@ const GMAIL_BASE_SCOPES: &str = "https://www.googleapis.com/auth/gmail.readonly 
 /// Extra scope for reading send-as HTML signatures (`--signature`).
 const GMAIL_SETTINGS_BASIC: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
 
+/// Full mail access, the only scope Gmail's IMAP server accepts. Requested
+/// only for connections with `push = "imap_idle"` (see `connector::push`).
+pub const MAIL_SCOPE: &str = "https://mail.google.com/";
+
 /// Google OAuth2 token state, cached to disk.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TokenCache {
@@ -146,6 +150,11 @@ pub fn scopes() -> &'static str {
 /// Base scopes plus `gmail.settings.basic` for `--signature` send-as lookups.
 pub fn scopes_with_settings() -> String {
     format!("{GMAIL_BASE_SCOPES} {GMAIL_SETTINGS_BASIC}")
+}
+
+/// Base scopes plus [`MAIL_SCOPE`], for a connection with IMAP IDLE push.
+pub fn scopes_with_push() -> String {
+    format!("{GMAIL_BASE_SCOPES} {MAIL_SCOPE}")
 }
 
 /// Run the full OAuth2 installed-app flow: open browser, listen on localhost
@@ -375,6 +384,15 @@ mod tests {
         assert!(scopes().contains("gmail.readonly"));
         assert!(scopes().contains("gmail.send"));
         assert!(scopes().contains("gmail.modify"));
+    }
+
+    #[test]
+    fn mail_scope_is_requested_only_with_push() {
+        assert!(!scopes().contains(MAIL_SCOPE));
+        assert!(!scopes_with_settings().contains(MAIL_SCOPE));
+        let push = scopes_with_push();
+        assert!(push.contains(MAIL_SCOPE));
+        assert!(push.contains("gmail.modify"));
     }
 
     #[test]

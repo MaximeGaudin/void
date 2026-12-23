@@ -63,7 +63,17 @@ A daemon reachable from the internet (a [remote-store server](deployment.md#cale
 
 Calendar keeps a window of events from 30 days ago to 90 days ahead, with recurring meetings expanded into one event per occurrence. Changes are picked up with `syncToken` polling, and the window rolls forward automatically when less than 60 days are left, so unchanged recurring meetings keep appearing.
 
-Gmail is polled every `gmail_poll_interval_secs` (default 30 s). For five minutes after new mail arrives the daemon polls every 15 s (never slower than the configured period), so a back-and-forth conversation shows up quickly. Gmail offers no push channel a local daemon can use without a public endpoint or a Google Cloud Pub/Sub project.
+Gmail is polled every `gmail_poll_interval_secs` (default 30 s). For five minutes after new mail arrives the daemon polls every 15 s (never slower than the configured period), so a back-and-forth conversation shows up quickly.
+
+### Instant new mail (IMAP IDLE push, opt-in)
+
+With `push = "imap_idle"` on a Gmail connection, `void sync` keeps an IMAP connection to `imap.gmail.com:993` open (TLS, XOAUTH2 with the connection's OAuth token) and IDLEs on INBOX. When Gmail reports a change (new, removed or re-flagged message), the daemon runs its usual Gmail API sync at once, so new mail shows up within a second or two instead of up to 30 s later. IMAP is only the trigger: messages are still read through the Gmail API.
+
+- **Permission.** Gmail's IMAP server accepts only the full-access scope `https://mail.google.com/` ("Read, compose, send and permanently delete all your email from Gmail"). `void setup` asks for it only when you answer yes to "Enable instant push?". Adding `push = "imap_idle"` to an existing connection by hand is not enough: re-run `void setup` for it (Replace) and accept push. Until then the daemon logs `re-run void setup to enable push` and keeps polling; it checks the token again every 30 minutes and on daemon start.
+- **Polling stays as a safety net.** While the IDLE connection is up, the API poll slows down to `push_poll_interval_secs` (default 300 s, never faster than `gmail_poll_interval_secs`). When the connection drops (network change, sleep, Gmail closing it), the normal poll period applies again, the daemon reconnects with backoff (2 s doubling up to 5 min) and runs one catch-up sync once IDLE is back.
+- IDLE is re-issued every 25 minutes, as the IMAP standard asks. A machine sleep is noticed on wake-up and the connection rebuilt.
+
+To turn push off, remove the `push` line (or set `push = "off"`); the extra permission can be revoked at <https://myaccount.google.com/permissions>, after which you re-run `void setup` without push.
 
 Gmail API calls from the CLI and the sync daemon share a per-account token bucket in the local store, counted in Gmail quota units (4,800 per minute, 80 % of Google's 6,000 per user; a full message read costs 60, a history poll 2) so they do not stampede after a quota error.
 
