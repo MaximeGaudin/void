@@ -477,7 +477,8 @@ impl Database {
     /// [`recent_messages_paginated`](Self::recent_messages_paginated), for the
     /// messages that mention the user or a user group the user is in. Each is
     /// listed, even when its thread went on. A connection where the user's own
-    /// ids are not known gives none.
+    /// ids are not known gives none. `unread`: only those known to be unread.
+    #[allow(clippy::too_many_arguments)]
     pub fn messages_mentioning_me(
         &self,
         connection_filter: Option<&str>,
@@ -486,6 +487,7 @@ impl Database {
         offset: i64,
         include_archived: bool,
         include_muted: bool,
+        unread: bool,
     ) -> Result<(Vec<Message>, i64), DbError> {
         let guard = self.conn()?;
         let conn: &Connection = &guard;
@@ -499,6 +501,9 @@ impl Database {
         )?;
         let mentions_me = mentions_me_condition(conn, &mut f)?;
         f.raw(&format!(" AND ({mentions_me})"));
+        if unread {
+            f.raw(" AND is_read = 0");
+        }
         Ok((
             messages::select_page(conn, &f, "timestamp DESC", limit, offset)?,
             messages::count(conn, &f)?,

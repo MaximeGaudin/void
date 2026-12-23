@@ -252,7 +252,7 @@ fn the_inbox_can_be_limited_to_what_mentions_me() {
     );
     let ids = |connector: Option<&str>| {
         let (rows, total) = db
-            .messages_mentioning_me(None, connector, 50, 0, false, false)
+            .messages_mentioning_me(None, connector, 50, 0, false, false, false)
             .unwrap();
         assert_eq!(rows.len() as i64, total);
         let mut ids: Vec<String> = rows.into_iter().map(|m| m.id).collect();
@@ -279,7 +279,7 @@ fn a_hook_limited_to_a_connection_sees_no_name_of_another() {
     assert!(msg[0].mentions.iter().flatten().all(|m| m.is_me.is_none()));
     assert_eq!(db.known_members("ws", "ws-c").unwrap(), None);
     let (rows, _) = db
-        .messages_mentioning_me(None, None, 50, 0, true, true)
+        .messages_mentioning_me(None, None, 50, 0, true, true, false)
         .unwrap();
     assert!(rows.is_empty());
 }

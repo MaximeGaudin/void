@@ -84,10 +84,11 @@ impl Database {
         resolve(&*self.conn()?, msg)
     }
 
-    /// `msg` with its `is_from_me` as it is stored.
+    /// `msg` with its `is_from_me` and `is_read` as they are stored.
     pub(super) fn with_is_from_me(&self, msg: &Message) -> Message {
         Message {
             is_from_me: self.is_from_me(msg).ok().flatten(),
+            is_read: self.is_read(&msg.id).ok().flatten(),
             ..msg.clone()
         }
     }

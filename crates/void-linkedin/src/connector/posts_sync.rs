@@ -532,7 +532,7 @@ fn post_to_conversation(
         name: Some(post.display_label()),
         kind: ConversationKind::Thread,
         last_message_at: Some(post_timestamp(post)),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: Some(serde_json::json!({
             "source": "linkedin_post",

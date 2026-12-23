@@ -1292,15 +1292,15 @@ async fn archive_by_ids(
 /// Results of a batch write, one row per item in order, noted in the hook
 /// journal as they come.
 #[derive(Default)]
-struct Batch(Vec<Value>);
+pub(super) struct Batch(Vec<Value>);
 
 impl Batch {
-    fn push(&mut self, row: Value) {
+    pub(super) fn push(&mut self, row: Value) {
         journal::batch_row(self.0.len(), &row);
         self.0.push(row);
     }
 
-    fn envelope(self) -> Value {
+    pub(super) fn envelope(self) -> Value {
         batch_envelope(self.0)
     }
 }
@@ -1597,12 +1597,12 @@ pub(crate) struct RemoteUpdate {
     error: Option<String>,
     /// Why it waits, and until when at least when that is known.
     waiting: Option<(Option<i64>, String)>,
-    /// A new message came before the archive.
-    overtaken: bool,
+    /// A new message came before the archive, or the read mark.
+    pub(super) overtaken: bool,
 }
 
 impl RemoteUpdate {
-    fn failed(error: String) -> Self {
+    pub(super) fn failed(error: String) -> Self {
         Self {
             error: Some(error),
             ..Self::default()
@@ -1617,6 +1617,11 @@ impl RemoteUpdate {
             }
             None => self.error = Some(error),
         }
+    }
+
+    /// The service has the change, or will.
+    pub(super) fn will_be_made(&self) -> bool {
+        self.error.is_none() && !self.overtaken
     }
 
     fn context(mut self, prefix: &str) -> Self {
@@ -1694,7 +1699,7 @@ pub(crate) fn local_time(ts: i64) -> Value {
     )
 }
 
-fn conversation_change(conv: &Conversation, kind: ChangeKind) -> NewChange {
+pub(super) fn conversation_change(conv: &Conversation, kind: ChangeKind) -> NewChange {
     NewChange {
         conversation_id: conv.id.clone(),
         connection_id: conv.connection_id.clone(),
@@ -1965,7 +1970,7 @@ mod tests {
             name: None,
             kind: ConversationKind::Channel,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })
@@ -2171,7 +2176,7 @@ mod tests {
             name: Some("Message yourself".into()),
             kind: ConversationKind::SelfChat,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })
@@ -2231,7 +2236,7 @@ type = "slack"
             name: Some(name.into()),
             kind: ConversationKind::Group,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })

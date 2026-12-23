@@ -252,6 +252,8 @@ pub struct ImessageRow {
     pub outgoing: OutgoingState,
     /// `cache_has_attachments`.
     pub has_attachments: bool,
+    /// Whether the user read it. `None` on a store without the column.
+    pub is_read: Option<bool>,
     /// Files attached by the sender, without stickers and link previews.
     pub attachments: Vec<Attachment>,
     /// The first sticker, link preview or app data left out of `attachments`.
@@ -275,6 +277,7 @@ const OPTIONAL_MESSAGE_COLUMNS: &[&str] = &[
     "date_edited",
     "date_retracted",
     "cache_has_attachments",
+    "is_read",
 ];
 
 /// Column names of `table`, empty when it does not exist.
@@ -549,6 +552,36 @@ pub fn fetch_changed_since(
     )
 }
 
+/// Whether each of these messages is read. Those the store no longer has are
+/// left out, and so are all when it does not say.
+pub fn read_states(conn: &rusqlite::Connection, guids: &[&str]) -> Result<Vec<(String, bool)>> {
+    if !columns(conn, "message")?.contains("is_read") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT is_read FROM message WHERE guid = ?1")?;
+    let mut states = Vec::new();
+    for guid in guids {
+        let mut rows = stmt.query([guid])?;
+        if let Some(is_read) = rows.next()?.map(|row| row.get::<_, Option<i64>>(0)) {
+            states.extend(is_read?.map(|v| (guid.to_string(), v != 0)));
+        }
+    }
+    Ok(states)
+}
+
+/// The newest messages received that are not read.
+pub fn newest_unread(conn: &rusqlite::Connection, limit: usize) -> Result<Vec<String>> {
+    if !columns(conn, "message")?.contains("is_read") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT guid FROM message WHERE is_read = 0 AND is_from_me = 0
+         ORDER BY ROWID DESC LIMIT ?1",
+    )?;
+    let guids = stmt.query_map([limit as i64], |row| row.get(0))?;
+    Ok(guids.collect::<Result<_, _>>()?)
+}
+
 fn fetch_where(
     conn: &rusqlite::Connection,
     condition: &str,
@@ -598,8 +631,9 @@ fn fetch_where(
                 date_edited_unix: opt_time(14)?,
                 date_retracted_unix: opt_time(15)?,
                 has_attachments: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
-                chat_participants: row.get(17)?,
-                outgoing: OutgoingState::from_row(row, 18)?,
+                is_read: row.get::<_, Option<i64>>(17)?.map(|v| v != 0),
+                chat_participants: row.get(18)?,
+                outgoing: OutgoingState::from_row(row, 19)?,
                 // Filled below for the rows that have attachments.
                 attachments: Vec::new(),
                 decoration: None,

@@ -242,6 +242,33 @@ fn every_read_says_who_is_mentioned() {
     assert_eq!(mine[0]["id"], "mentions");
 }
 
+/// Both filters apply: what is unread, among what mentions the user.
+#[test]
+fn unread_and_mentions_me_combine() {
+    let sb = SeededStore::new();
+    seed_slack(&sb, "<!subteam^S0BACK> look");
+    let db = sb.db();
+    let mut other = make_message("plain", "slack", "slack", "no mention", 1_700_000_500);
+    other.connector = "slack".into();
+    db.upsert_message(&other).unwrap();
+    let ids = |args: &[&str]| {
+        let rows = data(&sb, &[&["inbox", "--connection", "slack"], args].concat());
+        let rows = rows.as_array().unwrap().iter();
+        let mut ids: Vec<String> = rows.map(|m| m["id"].as_str().unwrap().into()).collect();
+        ids.sort();
+        ids
+    };
+    let both = ["--unread", "--mentions-me"];
+    assert!(ids(&both).is_empty(), "not known to be unread");
+    db.set_unread_count("slack", 2).unwrap();
+    assert_eq!(ids(&["--unread"]), ["mentions", "plain"]);
+    assert_eq!(ids(&both), ["mentions"]);
+    db.set_unread_count("slack", 1).unwrap();
+    assert_eq!(ids(&["--unread"]), ["plain"]);
+    assert!(ids(&both).is_empty());
+    assert_eq!(ids(&["--mentions-me"]), ["mentions"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_who_is_asked_for_is_notified() {
     let daemon = Daemon::start().await;

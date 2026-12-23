@@ -519,7 +519,7 @@ impl GmailConnector {
                 .as_deref()
                 .and_then(|d| d.parse().ok())
                 .map(|ms: i64| ms / 1000),
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         };
@@ -545,9 +545,9 @@ impl GmailConnector {
         if is_sent {
             metadata.insert("is_from_me".into(), serde_json::json!(true));
         }
-        // Read state as Gmail has it; the conversation's `unread_count` is
-        // derived from these flags.
-        metadata.insert("unread".into(), serde_json::json!(has_label(msg, "UNREAD")));
+        // Read state as Gmail has it, also in `is_read`.
+        let unread = has_label(msg, "UNREAD");
+        metadata.insert("unread".into(), serde_json::json!(unread));
         // Recipients, so reads served from the store keep To/Cc (#119). `to` is
         // always written (empty when absent): its presence marks a row synced
         // with recipients, see `store::stored_has_recipients`.
@@ -611,6 +611,7 @@ impl GmailConnector {
             context_id: Some(format!("{}-thread-{}", connection_id, thread_id)),
             context: None,
             is_from_me: Some(is_sent),
+            is_read: Some(!unread),
             mentions: None,
         };
         db.upsert_message(&message)?;
@@ -619,7 +620,9 @@ impl GmailConnector {
         if has_inbox_label(msg) {
             db.set_conversation_archived(&message.conversation_id, false)?;
         }
-        self.recount_unread(db, &message.conversation_id)?;
+        // A message already stored keeps its state through an upsert.
+        db.set_message_read(&message.id, !unread)?;
+        db.recount_unread(&message.conversation_id)?;
         Ok(())
     }
 
@@ -644,30 +647,8 @@ impl GmailConnector {
         }
         db.update_message_metadata(&msg.id, &metadata)?;
         debug!(message_id, unread, "gmail: read state updated");
-        self.recount_unread(db, &msg.conversation_id)
-    }
-
-    /// Set the conversation's `unread_count` to the number of its stored
-    /// messages Gmail marks `UNREAD`.
-    fn recount_unread(&self, db: &Database, conversation_id: &str) -> anyhow::Result<()> {
-        let Some(mut conv) = db.get_conversation(conversation_id)? else {
-            return Ok(());
-        };
-        let unread = db
-            .list_messages(conversation_id, 500, None, None)?
-            .iter()
-            .filter(|m| {
-                m.metadata
-                    .as_ref()
-                    .and_then(|v| v.get("unread"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            })
-            .count() as i64;
-        if conv.unread_count != unread {
-            conv.unread_count = unread;
-            db.upsert_conversation(&conv)?;
-        }
+        db.set_message_read(&msg.id, !unread)?;
+        db.recount_unread(&msg.conversation_id)?;
         Ok(())
     }
 }

@@ -193,7 +193,7 @@ mod tests {
             name: None,
             kind,
             last_message_at: Some(1),
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: Some(serde_json::json!({"kept": 1})),
         })

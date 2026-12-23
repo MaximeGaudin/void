@@ -254,7 +254,7 @@ fn find_slack_message_by_link_ignores_connection_naming() {
         name: Some("tech-platform-engineering".into()),
         kind: ConversationKind::Channel,
         last_message_at: Some(1_776_936_528),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     };
@@ -280,6 +280,7 @@ fn find_slack_message_by_link_ignores_connection_naming() {
         context_id: None,
         context: None,
         is_from_me: None,
+        is_read: None,
         mentions: None,
     };
     db.upsert_message(&msg).unwrap();
@@ -438,6 +439,9 @@ fn migrate_whatsapp_jid_connections_merges_jid_rows_into_config_name() {
             DROP TABLE changes;
             DROP INDEX IF EXISTS idx_messages_is_saved;
             DROP INDEX idx_messages_from_me_unknown;
+            DROP INDEX idx_messages_unread;
+            ALTER TABLE messages DROP COLUMN is_read;
+            ALTER TABLE conversations DROP COLUMN read_up_to;
             ALTER TABLE messages DROP COLUMN is_from_me;
             ALTER TABLE messages DROP COLUMN is_saved;
             ALTER TABLE messages DROP COLUMN archive_batch;
@@ -560,6 +564,7 @@ fn schema_snapshot_matches_expected() {
         "idx_messages_conv_ts",
         "idx_messages_from_me_unknown",
         "idx_messages_is_saved",
+        "idx_messages_unread",
         "idx_remote_changes_connection",
         "idx_snoozes_due",
         "messages",
@@ -608,14 +613,14 @@ fn schema_snapshot_core_table_columns_present() {
         "sender_avatar_url",
         // Dropped in v7, back in v21 with NULL for "not known".
         "is_from_me",
+        // Likewise, back in v23.
+        "is_read",
     ] {
         assert!(
             sql.contains(col),
             "messages table missing expected column `{col}`: {sql}"
         );
     }
-    // Columns dropped in migration v7 must be gone.
-    assert!(!sql.contains("is_read"), "is_read should be dropped (v7)");
     assert!(
         !sql.contains("account_id"),
         "account_id renamed to connection_id (v10)"
@@ -787,11 +792,11 @@ fn column_lists_match_the_row_mappers() {
     let count = |sql: &str| conn.prepare(sql).unwrap().column_count();
     assert_eq!(
         count(&format!("SELECT {MESSAGE_COLUMNS} FROM messages")),
-        18
+        19
     );
     assert_eq!(
         count(&format!("SELECT {MESSAGE_COLUMNS_M} FROM messages m")),
-        18
+        19
     );
     assert_eq!(
         count(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations")),

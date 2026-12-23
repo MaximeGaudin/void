@@ -118,8 +118,8 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 
 | Tool | CLI equivalent | Description |
 |------|----------------|-------------|
-| `inbox` | `void inbox` | Recent unarchived messages. `mentions_me: true` keeps those that mention you |
-| `conversations` | `void conversations` | List conversations |
+| `inbox` | `void inbox` | Recent unarchived messages. `unread: true` keeps those not read, `mentions_me: true` those that mention you |
+| `conversations` | `void conversations` | List conversations. `unread: true` keeps those with something not read |
 | `messages` | `void messages` | Messages in a conversation or connector. `order: "desc"` starts with the newest; `before`, `after`, `around` and `thread` take a message ID, and `target` is then not needed; `live: true` with `thread` completes the thread from Slack or Gmail first (local store only). See [Reading a conversation](commands.md#reading-a-conversation) |
 | — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
 | `search` | `void search` | Search messages by text, or with the same filters as the command: `from`, `from_me`, `conversation`, `since`, `until`, `has` (list), `file_name`, `archived`, `inbox`, `kind`, `sort`, `prefix`. `query` is optional with a filter. See [Search](commands.md#search) |
@@ -143,6 +143,8 @@ In `inbox`, `messages`, `search` and `slack_saved`, names take the place of [men
 | `edit` | `void edit` | Edit a message you sent on Slack, WhatsApp or Telegram. Accepts void message IDs or Slack permalinks; `connection` is for Slack only. Returns `id`, the void ID, and `message_id`, which is the `ts` of a Slack message. For a hook, a Slack message needs `edit` or `slack edit` in `commands`, any other `edit` |
 | `delete` | `void delete` | Delete a message you sent on Slack, WhatsApp or Telegram, for everyone, or only for you with `for_me: true` (Telegram private chats and small groups) |
 | `forward` | `void forward` | Forward a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` (signature sits between comment and quote) |
+| `read` | `void read` | Mark conversations as read up to a message, here and in the official app. On WhatsApp the sender sees a blue tick. See [Read and unread](commands.md#read-and-unread) |
+| `unread` | `void unread` | Mark as unread again (Slack, Gmail, Telegram) |
 | `archive` | `void archive` | Archive by IDs or bulk `--before` |
 | `unarchive` | `void unarchive` | Put archived messages back in the inbox |
 | `mute` | `void mute` | Mute/unmute conversations |
@@ -155,7 +157,7 @@ In `inbox`, `messages`, `search` and `slack_saved`, names take the place of [men
 
 ### Tool annotations and send guardrails
 
-Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `react`, `forward`, `edit`, `delete`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` changes the inbox but destroys nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.
+Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `react`, `forward`, `edit`, `delete`, `read`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` and `unread` change the inbox but destroy nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
@@ -164,7 +166,7 @@ An agent that reads your messages through MCP can be steered by their content (p
 
 The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
 
-In-process write tools (`send`, `reply`, `react`, `edit`, `delete`, `forward`, `archive`, `unarchive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
+In-process write tools (`send`, `reply`, `react`, `edit`, `delete`, `forward`, `read`, `unread`, `archive`, `unarchive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
 
 ## Architecture
 

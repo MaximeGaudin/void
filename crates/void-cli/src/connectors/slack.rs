@@ -18,6 +18,8 @@ inventory::submit! {
         badge: "SL",
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_reactions: true,
+        supports_read: true,
+        supports_unread: true,
         message_changes: Ok(()),
         supports_scheduling: true,
         files: Some(super::FileLimits {

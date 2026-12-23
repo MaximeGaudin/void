@@ -84,6 +84,8 @@ inventory::submit! {
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
         files: None, // or Some(FileLimits { .. }) when messages can carry files
+        supports_read: false,      // true when `Connector::mark_read` or `deferred_read` is implemented
+        supports_unread: false,    // true when `Connector::mark_unread` is implemented
         supports_reactions: false, // true when `Connector::react` or `deferred_reactions` is implemented
         writes_from_store: false, // true for `deferred_reactions` and `reply_quoting` (LinkedIn)
         // Ok(()) when `Connector::edit` and `delete` are implemented, else why not.

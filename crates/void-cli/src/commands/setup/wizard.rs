@@ -152,6 +152,8 @@ mod tests {
             supports_scheduling: base.supports_scheduling,
             files: base.files,
             supports_reactions: base.supports_reactions,
+            supports_read: base.supports_read,
+            supports_unread: base.supports_unread,
             message_changes: ConnectorPlugin::DEFAULTS.message_changes,
             writes_from_store: base.writes_from_store,
             reauth_prompt: base.reauth_prompt,

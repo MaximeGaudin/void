@@ -1,6 +1,7 @@
 //! Changes a service could not take yet (`remote_changes`): what the user
-//! wants there, one row per conversation, and one per emoji of a message for the
-//! user's reactions. See [`crate::remote_changes`].
+//! wants there. A conversation has one row for its place in the inbox (or the
+//! answer to its invitation), one for its read state, and one per emoji of a
+//! message for the user's reactions. See [`crate::remote_changes`].
 //!
 //! The CLI and the daemon share the rows. A process *claims* a row before it
 //! sends its change, so that no other sends the same one, and names both its
@@ -27,6 +28,7 @@ pub enum ChangeKind {
     Ignore,
     React,
     Unreact,
+    Read,
 }
 
 impl ChangeKind {
@@ -38,6 +40,7 @@ impl ChangeKind {
             Self::Ignore => "ignore",
             Self::React => "react",
             Self::Unreact => "unreact",
+            Self::Read => "read",
         }
     }
 
@@ -49,6 +52,7 @@ impl ChangeKind {
             Self::Ignore,
             Self::React,
             Self::Unreact,
+            Self::Read,
         ]
         .into_iter()
         .find(|k| k.as_str() == s)
@@ -84,7 +88,8 @@ pub struct NewChange {
     /// What else the connector needs.
     pub data: Option<serde_json::Value>,
     /// For an archive: the date of the newest archived message. A newer one in
-    /// the inbox means that the conversation is not archived any more.
+    /// the inbox means that the conversation is not archived any more. For a
+    /// read mark: the date of the message read, likewise.
     pub archived_up_to: i64,
     /// For an archive: whether the conversation was in the inbox until now.
     /// Taking the archive back before it is sent then leaves nothing to do.
@@ -130,13 +135,21 @@ impl RemoteChange {
 
     /// The two last columns of the key.
     fn subject(&self) -> (&str, &str) {
-        subject(self.reaction.as_ref())
+        subject(self.kind, self.reaction.as_ref())
     }
 }
 
-/// A change of the conversation itself has none.
-fn subject(reaction: Option<&OwnReaction>) -> (&str, &str) {
-    reaction.map_or(("", ""), |r| (&r.message_id, &r.emoji))
+/// The one of a change of the conversation itself.
+const INBOX: (&str, &str) = ("", "");
+/// The one of a read mark, which waits next to an archive.
+const READ_MARK: (&str, &str) = ("", "read");
+
+fn subject(kind: ChangeKind, reaction: Option<&OwnReaction>) -> (&str, &str) {
+    match reaction {
+        Some(r) => (&r.message_id, &r.emoji),
+        None if kind == ChangeKind::Read => READ_MARK,
+        None => INBOX,
+    }
 }
 
 /// What became of a wish.
@@ -144,7 +157,7 @@ fn subject(reaction: Option<&OwnReaction>) -> (&str, &str) {
 pub enum Requested {
     /// It takes back a change that was never sent.
     NothingToDo,
-    /// A new message brought the conversation back before its archive.
+    /// A new message came before the archive, or the read mark.
     Overtaken,
     /// The caller has to send it, then tell how it went.
     Claimed(RemoteChange),
@@ -191,9 +204,8 @@ fn new_id() -> String {
 fn get(
     conn: &Connection,
     conversation_id: &str,
-    reaction: Option<&OwnReaction>,
+    (message_id, emoji): (&str, &str),
 ) -> Result<Option<RemoteChange>, DbError> {
-    let (message_id, emoji) = subject(reaction);
     conn.query_row(
         &format!(
             "SELECT {COLUMNS} FROM remote_changes
@@ -319,6 +331,23 @@ fn set_own_reaction(conn: &Connection, reaction: &OwnReaction, added: bool) -> R
     Ok(())
 }
 
+/// A message came that a waiting read mark does not cover. It would mark it
+/// read too, on a service that only knows whole conversations: forget it.
+pub(super) fn cancel_read(
+    conn: &Connection,
+    conversation_id: &str,
+    timestamp: i64,
+    now: i64,
+) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM main.remote_changes
+         WHERE conversation_id = ?1 AND kind = 'read' AND claimed_until <= ?3
+           AND COALESCE(json_extract(data, '$.up_to'), 0) <= ?2",
+        params![conversation_id, timestamp, now],
+    )?;
+    Ok(())
+}
+
 impl Database {
     /// Store a wish, in place of the one the conversation (or the reaction)
     /// had. It is claimed for the caller to send at once, unless `hold_until`
@@ -346,7 +375,22 @@ impl Database {
                     return Ok(Requested::Overtaken);
                 }
             }
-            let stored = get(conn, &new.conversation_id, new.reaction.as_ref())?;
+            if new.kind == ChangeKind::Read {
+                // Stored since the caller looked: it would be marked read too.
+                let newer: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM messages
+                     WHERE conversation_id = ?1 AND timestamp > ?2
+                       AND is_from_me IS NOT 1 AND is_read IS NOT 1)",
+                    params![new.conversation_id, new.archived_up_to],
+                    |row| row.get(0),
+                )?;
+                if newer {
+                    cancel_read(conn, &new.conversation_id, i64::MAX, now)?;
+                    return Ok(Requested::Overtaken);
+                }
+            }
+            let subject = subject(new.kind, new.reaction.as_ref());
+            let stored = get(conn, &new.conversation_id, subject)?;
             let (known, claim_id, claimed_until) = match &stored {
                 Some(c) => (true, c.claim.clone(), c.claimed_until),
                 None => (false, None, 0),
@@ -369,7 +413,7 @@ impl Database {
                 _ => false,
             };
             if waiting.as_ref().is_some_and(|c| c.undoable && undoes(c)) {
-                let (message_id, emoji) = subject(new.reaction.as_ref());
+                let (message_id, emoji) = subject;
                 conn.execute(
                     "DELETE FROM main.remote_changes
                      WHERE conversation_id = ?1 AND message_id = ?2 AND emoji = ?3",
@@ -552,9 +596,15 @@ impl Database {
         rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
-    /// The change of a conversation, waiting or given up. Not its reactions.
+    /// The archive of a conversation, or the answer to its invitation, waiting
+    /// or given up. Not its read mark or its reactions.
     pub fn remote_change(&self, conversation_id: &str) -> Result<Option<RemoteChange>, DbError> {
-        get(&*self.conn()?, conversation_id, None)
+        get(&*self.conn()?, conversation_id, INBOX)
+    }
+
+    /// The read mark of a conversation, waiting or given up.
+    pub fn read_change(&self, conversation_id: &str) -> Result<Option<RemoteChange>, DbError> {
+        get(&*self.conn()?, conversation_id, READ_MARK)
     }
 
     /// Store every reaction of a message, as the service listed them at

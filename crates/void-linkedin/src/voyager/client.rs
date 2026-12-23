@@ -324,14 +324,37 @@ impl VoyagerClient {
             "removeCategory"
         };
         let path = format!("{CONVERSATIONS}?action={action}");
-        self.change(&path, |own_id| {
-            serde_json::json!({
-                "conversationUrns":
-                    [format!("urn:li:msg_conversation:(urn:li:fsd_profile:{own_id},{id})")],
+        self.change(|own_id| {
+            let payload = serde_json::json!({
+                "conversationUrns": [conversation_urn(own_id, id)],
                 "category": "ARCHIVE",
-            })
+            });
+            (path, payload)
         })
-        .await
+        .await?;
+        Ok(())
+    }
+
+    /// Mark a conversation as read, all of it: LinkedIn has no place in one.
+    /// As `linkedingo` does. Doing it twice changes nothing.
+    pub async fn mark_read(&self, id: &str) -> Result<(), LinkedInError> {
+        let answer = self
+            .change(|own_id| {
+                let urn = conversation_urn(own_id, id);
+                let path = format!("{CONVERSATIONS}?ids=List({})", encode(&urn));
+                let patch = serde_json::json!({"patch": {"$set": {"read": true}}});
+                (path, serde_json::json!({"entities": {urn: patch}}))
+            })
+            .await?;
+        // One status per conversation, in an answer that is itself a success.
+        let refused = answer["errors"].as_object().and_then(|e| e.values().next());
+        match refused {
+            Some(error) => {
+                let status = &error["status"];
+                Err(LinkedInError::Rejected(format!("status {status}")))
+            }
+            None => Ok(()),
+        }
     }
 
     /// Add the user's reaction to a message, or take it back. `id` is
@@ -347,19 +370,21 @@ impl VoyagerClient {
         } else {
             "unreactWithEmoji"
         };
-        self.change(
-            &format!("{REACT}{action}"),
-            |own_id| serde_json::json!({"messageUrn": message_urn(own_id, id), "emoji": emoji}),
-        )
-        .await
+        self.change(|own_id| {
+            let payload =
+                serde_json::json!({"messageUrn": message_urn(own_id, id), "emoji": emoji});
+            (format!("{REACT}{action}"), payload)
+        })
+        .await?;
+        Ok(())
     }
 
-    /// Make a change that can wait. `payload` gets the user's member id.
+    /// Make a change that can wait. `request` gets the user's member id, and
+    /// gives the path and the payload. Returns the answer.
     async fn change(
         &self,
-        path: &str,
-        payload: impl FnOnce(&str) -> Value,
-    ) -> Result<(), LinkedInError> {
+        request: impl FnOnce(&str) -> (String, Value),
+    ) -> Result<Value, LinkedInError> {
         let mut state = self.state.lock().await;
         // Before the request for `me`, which has its own limits.
         let now = chrono::Utc::now().timestamp_millis();
@@ -368,13 +393,13 @@ impl VoyagerClient {
             Some(id) => id,
             None => self.me_locked(&mut state).await?.id().to_string(),
         };
+        let (path, payload) = request(&own_id);
         let request = self
             .http
             .post(format!("{}{path}", self.base_url))
             .header("content-type", "text/plain;charset=UTF-8")
-            .body(payload(&own_id).to_string());
-        self.deliver(&mut state, Use::Change, request).await?;
-        Ok(())
+            .body(payload.to_string());
+        self.deliver(&mut state, Use::Change, request).await
     }
 
     /// Reply publicly to a comment of a post. `thread` is [`Post::thread`],
@@ -931,6 +956,10 @@ impl State {
 }
 
 /// A message, as the user's mailbox names it.
+fn conversation_urn(own_id: &str, id: &str) -> String {
+    format!("urn:li:msg_conversation:(urn:li:fsd_profile:{own_id},{id})")
+}
+
 fn message_urn(own_id: &str, id: &str) -> String {
     format!("urn:li:msg_message:(urn:li:fsd_profile:{own_id},{id})")
 }
@@ -1312,6 +1341,39 @@ mod tests {
                     ["urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c==)"]})
             );
         }
+    }
+
+    #[tokio::test]
+    async fn marking_as_read_names_the_conversation() {
+        let server = MockServer::start().await;
+        let urn = "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c==)";
+        let answer = serde_json::json!({"results": {urn: {"status": 204}}, "errors": {}});
+        let refused = serde_json::json!({"errors": {urn: {"status": 404}}});
+        for answer in [answer, refused] {
+            Mock::given(method("POST"))
+                .and(path(CONVERSATIONS))
+                .and(query_param("ids", format!("List({urn})")))
+                .and(header("csrf-token", "b"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let c = sender(&server, &dir);
+        c.mark_read("2-c==").await.unwrap();
+        let err = c.mark_read("2-c==").await.unwrap_err();
+        assert!(matches!(&err, LinkedInError::Rejected(e) if e.contains("404")));
+        for sent in sent_payloads(&server).await {
+            assert_eq!(
+                sent,
+                serde_json::json!({"entities": {urn: {"patch": {"$set": {"read": true}}}}})
+            );
+        }
+        // The colons and brackets of the id are escaped, those of the list not.
+        let requests = server.received_requests().await.unwrap();
+        let query = requests[0].url.query().unwrap();
+        assert!(query.starts_with("ids=List(urn%3Ali%3A"), "{query}");
     }
 
     #[tokio::test]

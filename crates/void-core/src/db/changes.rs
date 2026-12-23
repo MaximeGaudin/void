@@ -135,13 +135,9 @@ fn log_new_identity() -> String {
     )
 }
 
-/// The table, its first row and its triggers (a migration). Nothing is logged
-/// for what the store already holds.
-///
-/// It is schema v23: once released, change it with a new migration that drops
-/// and creates the triggers again.
-pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
-    let status_key = crate::sync::SUPERVISOR_STATUS_KEY;
+/// SQL: the trigger for the changes of a message. `also`: more SQL for what
+/// makes a `message.updated`.
+fn message_update_trigger(also: &str) -> String {
     let on_message = |kind: &str, condition: &str| {
         log(
             &format!("'{kind}'"),
@@ -163,17 +159,108 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
         metadata = "new.metadata IS NOT old.metadata",
         edited_at = differs(edited_at),
     );
-    let message_details = "new.conversation_id IS NOT old.conversation_id
+    let message_details = format!(
+        "new.conversation_id IS NOT old.conversation_id
         OR new.is_saved IS NOT old.is_saved
         OR new.media_type IS NOT old.media_type
         OR new.reply_to_id IS NOT old.reply_to_id
         OR new.context_id IS NOT old.context_id
-        OR old.is_from_me IS NOT NULL AND new.is_from_me IS NOT old.is_from_me";
+        OR old.is_from_me IS NOT NULL AND new.is_from_me IS NOT old.is_from_me
+        {also}"
+    );
     let new_details = format!(
         "new.metadata IS NOT old.metadata AND {}",
         differs(compared_metadata)
     );
+    format!(
+        "CREATE TRIGGER changes_message_update AFTER UPDATE ON messages
+        WHEN new.id IS old.id AND new.connection_id IS old.connection_id AND NOT {was_deleted}
+            AND (new.body IS NOT old.body
+                 OR new.metadata IS NOT old.metadata
+                 OR new.is_archived IS NOT old.is_archived
+                 OR {message_details})
+        BEGIN
+            {deleted}
+            {edited_row}
+            {reactions}
+            {archived}
+            {unarchived}
+            {updated}
+        END;",
+        was_deleted = deleted("old"),
+        deleted = on_message("message.deleted", &deleted("new")),
+        edited_row = on_message("message.edited", &format!("{alive} AND {edited}")),
+        reactions = on_message(
+            "message.reactions",
+            &format!(
+                "{alive} AND new.metadata IS NOT old.metadata AND {}",
+                differs(reactions)
+            )
+        ),
+        archived = on_message(
+            "message.archived",
+            &format!("{alive} AND new.is_archived != 0 AND old.is_archived = 0")
+        ),
+        unarchived = on_message(
+            "message.unarchived",
+            &format!("{alive} AND new.is_archived = 0 AND old.is_archived != 0")
+        ),
+        // A client reads the whole message again after an edit.
+        updated = on_message(
+            "message.updated",
+            &format!("{alive} AND NOT {edited} AND ({message_details} OR {new_details})")
+        ),
+    )
+}
 
+/// SQL: the trigger for the changes of a conversation.
+fn conversation_update_trigger() -> String {
+    let new_details = format!(
+        "new.metadata IS NOT old.metadata AND {}",
+        differs(compared_metadata)
+    );
+    format!(
+        "CREATE TRIGGER changes_conversation_update AFTER UPDATE ON conversations
+        WHEN new.id IS old.id AND new.connection_id IS old.connection_id
+            AND (new.name IS NOT old.name
+                 OR new.is_muted IS NOT old.is_muted
+                 OR new.unread_count IS NOT old.unread_count
+                 OR new.kind IS NOT old.kind
+                 OR {new_details})
+        BEGIN
+            {conversation_updated}
+        END;",
+        conversation_updated = log("'conversation.updated'", "new.id", "NULL", "1"),
+    )
+}
+
+/// Schema v24: `alter` adds the read state of messages and changes
+/// `conversations.unread_count`, which the triggers name.
+///
+/// As for `is_from_me`, learning what was not known is no news: the first
+/// look at a conversation does it for its whole history.
+pub(super) fn with_read_state(
+    conn: &Connection,
+    alter: impl FnOnce() -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    conn.execute_batch(
+        "DROP TRIGGER changes_message_update; DROP TRIGGER changes_conversation_update;",
+    )?;
+    alter()?;
+    conn.execute_batch(&message_update_trigger(
+        "OR old.is_read IS NOT NULL AND new.is_read IS NOT old.is_read",
+    ))?;
+    conn.execute_batch(&conversation_update_trigger())?;
+    Ok(())
+}
+
+/// The table, its first row and its triggers (a migration). Nothing is logged
+/// for what the store already holds.
+///
+/// It is schema v23: once released, change it with a new migration that drops
+/// and creates the triggers again.
+pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
+    let status_key = crate::sync::SUPERVISOR_STATUS_KEY;
     conn.execute_batch(&format!(
         "
         CREATE TABLE changes (
@@ -189,20 +276,7 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
             {inserted}
         END;
 
-        CREATE TRIGGER changes_message_update AFTER UPDATE ON messages
-        WHEN new.id IS old.id AND new.connection_id IS old.connection_id AND NOT {was_deleted}
-            AND (new.body IS NOT old.body
-                 OR new.metadata IS NOT old.metadata
-                 OR new.is_archived IS NOT old.is_archived
-                 OR {message_details})
-        BEGIN
-            {deleted}
-            {edited_row}
-            {reactions}
-            {archived}
-            {unarchived}
-            {updated}
-        END;
+        {message_update}
 
         CREATE TRIGGER changes_message_identity AFTER UPDATE OF id, connection_id ON messages
         WHEN new.id IS NOT old.id OR new.connection_id IS NOT old.connection_id
@@ -214,16 +288,7 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
             {conversation_inserted}
         END;
 
-        CREATE TRIGGER changes_conversation_update AFTER UPDATE ON conversations
-        WHEN new.id IS old.id AND new.connection_id IS old.connection_id
-            AND (new.name IS NOT old.name
-                 OR new.is_muted IS NOT old.is_muted
-                 OR new.unread_count IS NOT old.unread_count
-                 OR new.kind IS NOT old.kind
-                 OR {new_details})
-        BEGIN
-            {conversation_updated}
-        END;
+        {conversation_update}
 
         CREATE TRIGGER changes_conversation_identity AFTER UPDATE OF id, connection_id ON conversations
         WHEN new.id IS NOT old.id OR new.connection_id IS NOT old.connection_id
@@ -264,32 +329,10 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
             "new.id",
             "1"
         ),
-        was_deleted = deleted("old"),
-        deleted = on_message("message.deleted", &deleted("new")),
-        edited_row = on_message("message.edited", &format!("{alive} AND {edited}")),
-        reactions = on_message(
-            "message.reactions",
-            &format!(
-                "{alive} AND new.metadata IS NOT old.metadata AND {}",
-                differs(reactions)
-            )
-        ),
-        archived = on_message(
-            "message.archived",
-            &format!("{alive} AND new.is_archived != 0 AND old.is_archived = 0")
-        ),
-        unarchived = on_message(
-            "message.unarchived",
-            &format!("{alive} AND new.is_archived = 0 AND old.is_archived != 0")
-        ),
-        // A client reads the whole message again after an edit.
-        updated = on_message(
-            "message.updated",
-            &format!("{alive} AND NOT {edited} AND ({message_details} OR {new_details})")
-        ),
+        message_update = message_update_trigger(""),
+        conversation_update = conversation_update_trigger(),
         new_identity = log_new_identity(),
         conversation_inserted = log("'conversation.updated'", "new.id", "NULL", "1"),
-        conversation_updated = log("'conversation.updated'", "new.id", "NULL", "1"),
         snoozed = log(
             "'message.snoozed'",
             "new.conversation_id",

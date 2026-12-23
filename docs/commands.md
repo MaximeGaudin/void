@@ -28,6 +28,7 @@ void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
 void inbox | conversations | messages <conv> | message <ids…> | search <q> | watch | contacts | me | channels | members <conv>
 void send | reply <id> | react <id> | edit <id> | delete <id> | forward <id> | download <id>
+void read <ids…> | unread <ids…>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
 void gmail search|thread|url|labels|label|batch-modify|unsubscribe|draft (list|create|update|delete|send)
@@ -106,9 +107,9 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 
 | Command | Description |
 |---------|-------------|
-| `void inbox` | Unarchived messages across all connectors. `--all` includes archived items |
+| `void inbox` | Unarchived messages across all connectors. `--all` includes archived items, `--unread` keeps what you have [not read](#read-and-unread) |
 | `void search [query]` | Search all messages by text, sender, conversation, date, attachment... See [Search](#search) |
-| `void conversations` | List conversations |
+| `void conversations` | List conversations. `--unread` keeps those with something [not read](#read-and-unread) |
 | `void messages <id>` | Messages in a conversation, oldest first. `--since <date>`, `--until <date>` (local days), `--order desc`, `--before` / `--after` / `--around <message-id>`, `--thread <message-id>`. See [Reading a conversation](#reading-a-conversation) |
 | `void message <ids...>` | Messages by ID, archived, snoozed and muted ones included. Accepts the same IDs as `void download` (void ID, external ID, Slack link). Same objects as `void inbox` plus `conversation_name`, in the order of the arguments. An ID that is not found gives a `{"message_id", "error"}` entry at its place and a non-zero exit code; the others are still returned |
 | `void watch` | Print what changes in the store as it happens, one JSON object per line. See [Watching for changes](#watching-for-changes) |
@@ -274,13 +275,13 @@ A line says what to read again, not how it changed. Ids that do not apply are le
 | `message.archived`, `message.unarchived` | It left the inbox, or came back |
 | `message.snoozed` | It was snoozed, or snoozed again. `message.archived` comes first, for each message of its thread |
 | `message.resurfaced` | Its snooze ended, by time or by a new message. `message.unarchived` comes first. Only a running `void sync` ends snoozes. `void unsnooze` gives `message.unarchived` alone |
-| `message.updated` | Anything else in the message: saved, moved to another conversation, files, details in `metadata`, or the [delivery status](#delivery-and-read-status) of one you sent |
-| `conversation.updated` | A conversation is new, or its name, mute, unread count, kind or details changed. A new message does not count as one |
+| `message.updated` | Anything else in the message: saved, read or marked as unread, moved to another conversation, files, details in `metadata`, or the [delivery status](#delivery-and-read-status) of one you sent |
+| `conversation.updated` | A conversation is new, or its name, mute, unread count, kind or details changed. A new message counts as one only when it changes the unread count |
 | `sync.status` | `void sync` started, lost or stopped a connection. A daemon that is killed says nothing |
 | `reset` | Load everything again: what you know may be wrong |
 | `ping` | Nothing. One comes first, when the watch is on, then after every 30 seconds without a line (`--ping <seconds>`). Without any line for a minute, the connection is dead |
 
-Not told: the name and picture of a sender, the name of someone mentioned when void learns it later, `is_from_me` when void works it out later, and a new address of the same file, since these change on many messages at once. Messages deleted by `retention_days` are not told either: nobody deleted them, void no longer has them, and `void message` says "not found". Calendar events are not part of the watch.
+Not told: the name and picture of a sender, the name of someone mentioned when void learns it later, `is_from_me` when void works it out later, `is_read` when void did not know it (`unread_count` then changes), and a new address of the same file, since these change on many messages at once. Messages deleted by `retention_days` are not told either: nobody deleted them, void no longer has them, and `void message` says "not found". Calendar events are not part of the watch.
 
 **Reconnecting.** Keep the `seq` of the last line you handled, pings included, and give it to `--since`: everything after it comes first, once and in order, then the rest live. `seq` always grows, but numbers do not follow each other; take it as it is. void keeps the changes of the last 7 days, at most 200,000. When yours is not kept, or when the database was cleared or replaced by a backup, a `reset` comes instead, and the watch goes on from there. To start without a gap, start the watch first, then load the inbox.
 
@@ -306,12 +307,14 @@ The watch only reads, and holds no lock. It ends when its reader closes the pipe
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note (not on Telegram, whose forwards carry no text), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
 | `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media, iMessage attachments). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. `--convert jpeg` converts HEIC pictures and leaves other files unchanged (iMessage only). Uses the message's own connection unless `--connection` is given |
 | `void avatar <reference> --out <path>` | Save a profile picture kept in the store (`--out -` for stdout). `sender_avatar_url` of a message and `metadata.avatar_url` of a conversation hold either an `https://` link, to open directly, or a `void-avatar:...` reference for this command (iMessage, Telegram) |
+| `void read <ids...>` | Mark conversations as read, here and in the official app. On WhatsApp **the sender sees a blue tick**. See [Read and unread](#read-and-unread) |
+| `void unread <ids...>` | Mark as unread again: Slack, Gmail and Telegram |
 | `void archive <ids...>` | Archive one or more messages (mark as processed). Archiving an id dismisses its whole context group — Slack thread, Slack 1-hour channel group, Gmail thread — and reports `archived_count`. `--before <date>` and `--connector <type>` for bulk archiving |
 | `void unarchive <ids...>` | Put archived messages back in the inbox, undoing `archive` (Gmail: the `INBOX` label is put back; LinkedIn without Unipile: the conversation leaves the archived list). An id brings back the messages of its group that were archived by the same command, and reports `unarchived_count`; those archived earlier stay archived. A Gmail thread comes back whole, as in Gmail. Messages archived by an earlier version of void come back with all of their group archived then. Ends the snooze of a snoozed message. A message that is not archived is not an error (`unarchived_count` is 0) |
 | `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `void snooze list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
 
-`void archive`, `unarchive`, `snooze` and `unsnooze` say for each id whether the service was updated too: `remote_synced`, with `remote_error` when it was not and will not be. On LinkedIn, a change that cannot be made now has `remote_pending: true` instead, with `remote_retry_at` when it is known and a `note`: it is not an error, `void sync` makes it later. See [LinkedIn changes that wait](connectors.md#linkedin-changes-that-wait).
+`void archive`, `unarchive`, `snooze`, `unsnooze`, `read` and `unread` say for each id whether the service was updated too: `remote_synced`, with `remote_error` when it was not and will not be. On LinkedIn, a change that cannot be made now has `remote_pending: true` instead, with `remote_retry_at` when it is known and a `note`: it is not an error, `void sync` makes it later. See [LinkedIn changes that wait](connectors.md#linkedin-changes-that-wait).
 
 `void mute --unmute`, `void mute --list` and `void snooze --list` still work (hidden former spellings).
 | `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
@@ -547,6 +550,56 @@ An edit does not bring an archived message back to the inbox, and neither an edi
 | Telegram | Live |
 | iMessage | Edits and unsent messages |
 | LinkedIn | With Unipile, deleted messages, when the chat is read again |
+
+## Read and unread
+
+```bash
+void read <message-id>        # read up to this message, included
+void read <conversation-id>   # read up to the newest one
+void unread <message-id>      # unread from this message on
+void inbox --unread           # what you have not read
+void inbox --unread --mentions-me   # both filters apply
+void conversations --unread
+```
+
+`void read` clears the badge in the official app, and what you read there is read in void too. Nothing else marks as read: no listing, archive, reply or sync.
+
+Each id gives a row:
+
+```json
+{
+  "target": "work-C0123ABC",
+  "conversation_id": "work-C0123ABC",
+  "message_id": "work-C0123ABC-1700000000.000100",
+  "is_read": true,
+  "unread_count": 0,
+  "remote_synced": true
+}
+```
+
+- `remote_error` — the service was not told, and void changed nothing. The exit code is not 0.
+- `remote_pending` — LinkedIn takes it later, as for an archive. It is already read in void.
+- `warning` — it was done, with something you have to know (WhatsApp).
+- `note` — why nothing was marked, or why it waits.
+
+Messages have `is_read`, and conversations `unread_count`. Both are **`null` when void does not know**: show that as unknown, not as read. `--unread` leaves out what is unknown. Your own messages are read. `is_read` is what *you* read; whether others read yours is [another field](#delivery-and-read-status).
+
+| Service | `void read` | `void unread` | What you read elsewhere shows |
+|---------|-------------|---------------|-------------------------------|
+| Slack | yes, [with more scopes](connectors.md#read-state) | yes | in about 2 minutes |
+| Gmail | yes, the messages of the thread up to this one | yes | at the next poll |
+| Telegram | yes | yes, the whole chat, as "Mark as unread" does | at once |
+| WhatsApp | yes, **with a blue tick**, see below | no | at once |
+| LinkedIn | yes, the whole conversation | no | at the next poll |
+| iMessage | no: Messages gives other apps no way to | no | at the next poll |
+| GitHub, feeds, post comments, invitations | no | no | — |
+
+- **WhatsApp** — the sender sees the blue tick when read receipts are on in your WhatsApp settings (**Privacy**). When they are off, only your own devices are told. When void cannot read the setting, it does the same and adds a `warning`: it never sends a blue tick by surprise. void follows the setting in groups too, where the official apps always tell the author.
+- **Slack** — replies in threads have a state of their own that Slack does not give: `is_read` is `null`, they are not in `unread_count`, and `void read` refuses them.
+- **LinkedIn** — with the id of an older message, nothing is marked when a newer one is unread: LinkedIn would mark that one too. The row has a `note`; give the id of the conversation instead.
+- After an update from void 1.6 or earlier, Slack, WhatsApp, Telegram and iMessage conversations start at `null`. They get a count as void hears about them: at the next sync for iMessage, and for the active ones of Slack.
+
+For a hook, [name `read` or `unread` in its permissions](hooks.md#marking-as-read).
 
 ## Delivery and read status
 

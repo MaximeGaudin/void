@@ -258,6 +258,20 @@ impl UnipileClient {
         self.change(request).await
     }
 
+    pub async fn get_chat(&self, chat_id: &str) -> Result<UnipileChat, LinkedInError> {
+        let path = format!("chats/{}", urlencoding::encode(chat_id));
+        let value = self.get_json(&path, &[]).await?;
+        serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
+    }
+
+    /// Mark a chat as read, all of it.
+    /// <https://developer.unipile.com/reference/chatscontroller_patchchat>
+    pub async fn mark_read(&self, chat_id: &str) -> Result<(), LinkedInError> {
+        let url = self.url(&format!("chats/{}", urlencoding::encode(chat_id)));
+        let action = serde_json::json!({"action": "setReadStatus", "value": true});
+        self.change(self.http.patch(url).json(&action)).await
+    }
+
     /// Add the user's reaction to a message, or remove it.
     /// <https://developer.unipile.com/reference/messagescontroller_addreaction>
     /// and `messagescontroller_removereaction`.

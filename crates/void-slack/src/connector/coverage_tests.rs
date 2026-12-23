@@ -174,6 +174,7 @@ fn msg(ts: i64, thread: bool) -> Message {
         context_id: thread.then(|| "c-thread-1".to_string()),
         context: None,
         is_from_me: None,
+        is_read: None,
         mentions: None,
     }
 }

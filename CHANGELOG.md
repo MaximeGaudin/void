@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Messages** — `void read <ids...>` marks a conversation as read up to a message, in void and in the official app, on Slack, Gmail, Telegram, WhatsApp and LinkedIn; `void unread` marks it as unread again on Slack, Gmail and Telegram (#227). They take ids of messages or conversations. **On WhatsApp the sender sees a blue tick**, unless read receipts are off in your WhatsApp settings. Nothing else in void marks as read. Slack needs more scopes: see docs/connectors.md. Not tried on real accounts yet. See docs/commands.md.
+- **Messages** — messages have `is_read`, `void inbox` and `void conversations` have `--unread`, and what you read on another device is read in void too, on Slack, WhatsApp, Telegram, Gmail, LinkedIn and iMessage (#227).
+- **Hooks** — `read` and `unread` are refused to a hook that does not list them in `commands`, even one without `[permissions]`; `archive` does not include them (#227).
 - **Messages** — every message has `mentions`: who it mentions on Slack (people, user groups, channels, `@channel`), WhatsApp and Telegram, with the exact text to replace, the name, and `is_me` (#236). `--resolve-mentions` puts the names in `body`; the MCP tools and the prompts of hooks do it by default. Slack user groups need the new user scope `usergroups:read`: without it, `void doctor` says how to add it and the rest works. See [Mentions](docs/commands.md#mentions).
 - **Messages** — `void send`, `void reply` and `void slack schedule` notify people with `--mention <id>`, placed with `@{<id>}` in the text, on Slack, WhatsApp and Telegram, and a whole Slack channel with `--mention-everyone` (#236). Not tried on real accounts yet. See [Notifying people](docs/commands.md#notifying-people).
 - **Inbox and hooks** — `void inbox --mentions-me` and the hook filter `mentions_me` keep the messages that mention you, or a user group you are in (#236).
@@ -33,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Messages** — `unread_count` is `null` when void does not know, where it was 0 or a number that no reading elsewhere lowered (#227). Slack, WhatsApp, Telegram and iMessage conversations start at `null` after the update and get a count as they are synced. It is always `null` for GitHub and the feeds.
 - **Slack, Telegram** — a mention typed in the text of a message no longer notifies anyone: `<@U…>`, `<!channel>` and `<!subteam^…>` on Slack, `@username` on Telegram, are sent as plain text, with a warning (#236). The text can come from an agent, or be copied from someone else. If you write such markup on purpose, use `--mention` and `--mention-everyone`.
 - **Slack** — `void slack edit` is the former spelling of `void edit`. It updates the stored message, and refuses a message that void does not know as yours, such as one stored by an old version (#232).
 - **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.

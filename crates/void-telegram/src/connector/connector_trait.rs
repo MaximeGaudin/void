@@ -16,6 +16,7 @@ use void_core::mentions::{Member, MentionTarget};
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 
 use crate::mentions::with_entities;
 use crate::CONNECTOR_ID;
@@ -242,28 +243,40 @@ impl Connector for TelegramConnector {
         .await
     }
 
-    async fn mark_read(
-        &self,
-        _external_id: &str,
-        conversation_external_id: &str,
-    ) -> anyhow::Result<()> {
-        let raw_chat_id: i64 =
-            send::strip_telegram_prefix(conversation_external_id, &self.config_id)
-                .parse()
-                .map_err(|_| {
-                    anyhow::anyhow!("invalid conversation ID: {conversation_external_id}")
-                })?;
+    async fn mark_read(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        let external_id = &request.external_id;
+        let max_id = super::ids::parse_message_external_id(external_id, &self.config_id)
+            .map(|r| r.msg_id())
+            .ok_or_else(|| anyhow::anyhow!("invalid message ID: {external_id}"))?;
+        let chat_id = self.chat_id_of(&request.conversation_external_id)?;
 
         let conn = self.op_client()?;
         let client = &conn.client;
         within(OP_TIMEOUT, "mark as read", async {
-            let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
-            if let Ok(peer_ref) = send::peer_ref(&peer).await {
-                client.mark_as_read(peer_ref).await?;
-            }
-            Ok(())
+            let peer = send::resolve_numeric_peer(client, chat_id).await?;
+            let peer_ref = send::peer_ref(&peer).await?;
+            super::read_state::mark_read(client, peer_ref, max_id).await
         })
-        .await
+        .await?;
+        Ok(None)
+    }
+
+    async fn mark_unread(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        let chat_id = self.chat_id_of(&request.conversation_external_id)?;
+
+        let conn = self.op_client()?;
+        let client = &conn.client;
+        within(OP_TIMEOUT, "mark as unread", async {
+            let peer = send::resolve_numeric_peer(client, chat_id).await?;
+            let peer_ref = send::peer_ref(&peer).await?;
+            super::read_state::set_mark(client, peer_ref, true).await
+        })
+        .await?;
+        Ok(Some(
+            "Telegram marks the chat as unread, not its messages: the last one is shown as \
+             unread in void"
+                .into(),
+        ))
     }
 
     async fn forward(

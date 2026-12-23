@@ -7,7 +7,7 @@
 //! therefore makes those messages disappear for good. Every connection gets
 //! this handler, so whatever WhatsApp delivers to it is stored.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -21,6 +21,7 @@ use void_core::db::Database;
 use super::changes::{self, GroupAdmins};
 use super::lifecycle::TerminalReason;
 use super::presence::schedule_unavailable;
+use super::read_state;
 use super::receipts;
 use super::self_chat::OwnIdentity;
 use super::sync::{handle_message, render_qr, store_conversation};
@@ -47,6 +48,8 @@ pub(crate) struct EventSink {
     /// then insert) and fire their hooks in arbitrary order.
     live_gate: tokio::sync::Mutex<()>,
     group_admins: GroupAdmins,
+    /// What waited for void to connect has all come: events are of now.
+    live: AtomicBool,
 }
 
 impl EventSink {
@@ -67,6 +70,7 @@ impl EventSink {
             history_gate: tokio::sync::Mutex::new(()),
             live_gate: tokio::sync::Mutex::new(()),
             group_admins: GroupAdmins::default(),
+            live: AtomicBool::new(false),
         }
     }
 
@@ -232,6 +236,18 @@ impl EventSink {
                 if let Err(e) = receipts::apply(db, &self.config_id, receipt, &own_identity) {
                     warn!(connection_id = %self.config_id, error = %e, "failed to store the status of a sent WhatsApp message");
                 }
+                let live = self.live.load(Ordering::Relaxed);
+                let now = chrono::Utc::now().timestamp();
+                if let Err(e) = read_state::apply_receipt(
+                    db,
+                    &self.config_id,
+                    receipt,
+                    &own_identity,
+                    live,
+                    now,
+                ) {
+                    warn!(connection_id = %self.config_id, error = %e, "failed to store what was read on another WhatsApp device");
+                }
             }
             Event::MuteUpdate(mute) => {
                 debug!(
@@ -241,7 +257,16 @@ impl EventSink {
                     "WhatsApp mute update ignored (mute list is managed in config.toml)"
                 );
             }
+            Event::OfflineSyncCompleted(_) => self.live.store(true, Ordering::Relaxed),
+            Event::MarkChatAsReadUpdate(update) => {
+                let _guard = self.live_gate.lock().await;
+                let Some(db) = self.db.as_deref() else { return };
+                if let Err(e) = read_state::apply_mark(db, &self.config_id, update) {
+                    warn!(connection_id = %self.config_id, error = %e, "failed to store a WhatsApp chat marked as read or unread");
+                }
+            }
             Event::Disconnected(_) => {
+                self.live.store(false, Ordering::Relaxed);
                 warn!(connection_id = %self.config_id, "WhatsApp disconnected, waiting for reconnect");
             }
             _ => {

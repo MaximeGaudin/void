@@ -9,6 +9,7 @@ use void_core::mentions::{clean_name, Member};
 use void_core::models::*;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 
 use crate::CONNECTOR_ID;
 
@@ -168,19 +169,14 @@ impl Connector for SlackConnector {
         })
     }
 
-    async fn mark_read(
-        &self,
-        external_id: &str,
-        conversation_external_id: &str,
-    ) -> anyhow::Result<()> {
-        info!(connection_id = %self.connection_id, ts = %external_id, channel = %conversation_external_id, "marking Slack message as read");
-        self.api
-            .conversations_mark(
-                conversation_external_id,
-                super::ids::message_ts(external_id),
-            )
-            .await?;
-        Ok(())
+    async fn mark_read(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.mark_read_there(request).await?;
+        Ok(None)
+    }
+
+    async fn mark_unread(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.mark_unread_there(request).await?;
+        Ok(None)
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {

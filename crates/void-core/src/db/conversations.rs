@@ -16,7 +16,8 @@ impl Database {
     /// A connection with `ignore_conversations` patterns (set by the sync
     /// daemon through [`Self::set_ignore_patterns`]) stores a new matching
     /// conversation muted at once, and a rename re-evaluates the flag;
-    /// otherwise an existing row keeps its flag.
+    /// otherwise an existing row keeps its flag. A `None` unread count keeps the
+    /// stored one.
     pub fn upsert_conversation(&self, conv: &Conversation) -> Result<(), DbError> {
         let pattern_mute = self.pattern_mute(conv);
         debug!(conversation_id = %conv.id, "upserting conversation");
@@ -32,7 +33,7 @@ impl Database {
                 connector = excluded.connector,
                 kind = excluded.kind,
                 last_message_at = COALESCE(excluded.last_message_at, last_message_at),
-                unread_count = excluded.unread_count,
+                unread_count = COALESCE(excluded.unread_count, conversations.unread_count),
                 metadata = excluded.metadata",
             params![
                 conv.id,
@@ -63,6 +64,7 @@ impl Database {
         list_page(&conn, &f, limit, 0)
     }
 
+    /// `unread`: only those with something known to be unread.
     pub fn list_conversations_paginated(
         &self,
         connection_filter: Option<&str>,
@@ -70,9 +72,18 @@ impl Database {
         limit: i64,
         offset: i64,
         include_muted: bool,
+        unread: bool,
     ) -> Result<(Vec<Conversation>, i64), DbError> {
         let conn = self.conn()?;
-        let f = list_filter(&conn, connection_filter, connector_filter, include_muted)?;
+        let mut f = list_filter(&conn, connection_filter, connector_filter, include_muted)?;
+        if unread {
+            // The number may be unknown while a message is known to be unread.
+            f.raw(
+                " AND (unread_count > 0 OR (unread_count IS NULL AND EXISTS (
+                    SELECT 1 FROM messages u
+                    WHERE u.conversation_id = conversations.id AND u.is_read = 0)))",
+            );
+        }
         let rows = list_page(&conn, &f, limit, offset)?;
         let sql = format!("SELECT COUNT(*) FROM conversations WHERE 1=1{}", f.sql());
         let total = conn.query_row(&sql, f.params().as_slice(), |row| row.get(0))?;
@@ -171,12 +182,12 @@ impl Database {
             )?;
             conn.execute(
                 "UPDATE conversations SET
-                    unread_count = unread_count + (SELECT unread_count FROM conversations WHERE id = ?1),
                     last_message_at = MAX(COALESCE(last_message_at, 0),
                         COALESCE((SELECT last_message_at FROM conversations WHERE id = ?1), 0))
                  WHERE id = ?2",
                 params![from, into],
             )?;
+            super::read_state::merged(conn, from, into)?;
             conn.execute("DELETE FROM conversations WHERE id = ?1", params![from])?;
             super::changes::log_reset(conn, Some(&target.connection_id))?;
             Ok(true)
@@ -191,6 +202,7 @@ impl Database {
             if get(conn, into)?.is_none() {
                 return Ok(false);
             }
+            super::read_state::moved(conn, message_id, into)?;
             let moved = conn.execute(
                 "UPDATE messages SET conversation_id = ?2 WHERE id = ?1",
                 params![message_id, into],

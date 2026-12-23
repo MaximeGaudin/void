@@ -9,6 +9,7 @@ pub mod health;
 pub mod journal;
 pub mod members;
 pub mod mentions;
+pub mod read_state;
 pub mod reads;
 pub mod threads;
 pub mod writes;

@@ -25,6 +25,8 @@
 //! Writing a Gmail draft is deliberately not guarded: a human sends it. An agent
 //! that sends one is guarded, on the recipients the draft has in Gmail.
 //!
+//! `read` and `unread` are off for a hook that does not list them.
+//!
 //! `gmail unsubscribe` is off for a hook that does not list it. The email it
 //! may send is guarded like any other; its web request holds nothing of the
 //! user's, and [`check_unsubscribe_request`] covers it.
@@ -1223,6 +1225,9 @@ mod tests {
             ("forward", Guarded),
             ("download", No),
             ("avatar", No),
+            // Tells the sender on WhatsApp; has a permission of its own.
+            ("read", RemoteNoPayload),
+            ("unread", RemoteNoPayload),
             ("archive", RemoteNoPayload),
             ("unarchive", RemoteNoPayload),
             ("snooze list", No),
@@ -1477,6 +1482,24 @@ mod tests {
         let err = ensure_agent_may_send(&VoidConfig::default(), &ctx, "gmail draft send");
         let err = err.unwrap_err().to_string();
         assert!(!err.contains("gmail draft create"), "{err}");
+    }
+
+    #[test]
+    fn marking_as_read_is_off_unless_the_hook_lists_it() {
+        for permissions in [
+            "",
+            "allow_send = true",
+            "commands = [\"archive\", \"inbox\"]",
+            "commands = [\"unread\"]",
+        ] {
+            let err = refused(&ctx_with(permissions), "read m1").expect(permissions);
+            assert!(err.contains("\"read\" is not in"), "{err}");
+        }
+        assert!(refused(&ctx_with(""), "unread m1").is_some());
+        let own = ctx_with("commands = [\"read\"]\nmax_actions = 2");
+        assert_eq!(refused(&own, "read m1 c1"), None);
+        assert!(refused(&own, "unread m1").is_some());
+        assert_eq!(refused(&AgentContext::default(), "read m1"), None);
     }
 
     #[test]

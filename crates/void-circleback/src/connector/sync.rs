@@ -319,7 +319,7 @@ pub fn build_conversation(meeting: &Meeting, connection_id: &str) -> Conversatio
         name: Some(meeting_title(meeting)),
         kind: ConversationKind::Group,
         last_message_at: Some(meeting_end(meeting)),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: Some(serde_json::json!({
             "meeting_id": meeting.id,

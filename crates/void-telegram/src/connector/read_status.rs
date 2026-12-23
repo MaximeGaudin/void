@@ -103,7 +103,7 @@ mod tests {
             name: None,
             kind,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: Some(0),
             is_muted: false,
             metadata: None,
         })

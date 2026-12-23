@@ -137,7 +137,7 @@ mod tests {
             name: Some(name.into()),
             kind: ConversationKind::Channel,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         }

@@ -56,6 +56,8 @@ pub fn path(command: &Command) -> &'static str {
         Command::Forward(_) => "forward",
         Command::Download(_) => "download",
         Command::Avatar(_) => "avatar",
+        Command::Read(_) => "read",
+        Command::Unread(_) => "unread",
         Command::Archive(_) => "archive",
         Command::Unarchive(_) => "unarchive",
         Command::Snooze(a) if a.is_list() => "snooze list",
@@ -303,6 +305,8 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             },
         ),
         Command::Forward(a) => forward(a.clone()),
+        Command::Read(a) => each_message("read", &a.ids, None),
+        Command::Unread(a) => each_message("unread", &a.ids, None),
         Command::Archive(a) => match &a.before {
             Some(before) => one(
                 "archive",
@@ -628,6 +632,8 @@ mod tests {
         ),
         ("gmail attachment m1 a1 --out -", "download", &[]),
         ("avatar void-avatar:x --out -", "avatar", &[]),
+        ("read m1 c1", "read", &["read", "read"]),
+        ("unread m1", "unread", &["unread"]),
         ("archive m1 m2", "archive", &["archive", "archive"]),
         ("archive --before 2024-01-01", "archive", &["archive"]),
         ("unarchive m1 m2", "unarchive", &["unarchive", "unarchive"]),

@@ -180,7 +180,7 @@ mod tests {
             name: Some("Message yourself".into()),
             kind: ConversationKind::SelfChat,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })

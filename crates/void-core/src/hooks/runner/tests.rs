@@ -140,6 +140,7 @@ pub(super) fn message(id: &str, connector: &str, timestamp: i64) -> Message {
         context_id: None,
         context: None,
         is_from_me: None,
+        is_read: None,
         mentions: None,
     }
 }
@@ -305,6 +306,7 @@ async fn messages_the_store_knows_are_mine_do_not_fire() {
         "C1",
     ))
     .unwrap();
+    db.set_unread_count("c1", 0).unwrap();
     let from = |id: &str, sender: &str| Message {
         sender: sender.into(),
         ..message(id, "linkedin", NOW)
@@ -324,6 +326,9 @@ async fn messages_the_store_knows_are_mine_do_not_fire() {
     let calls = exec.calls.lock().unwrap();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(calls[0].1.contains("\"is_from_me\": false"), "{calls:?}");
+    for field in ["\"is_read\": false", "\"mentions\": "] {
+        assert!(calls[0].1.contains(field), "{field}: {calls:?}");
+    }
 }
 
 /// An agent must not answer what its author took back, and an edit is not a

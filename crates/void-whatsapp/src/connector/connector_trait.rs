@@ -11,6 +11,7 @@ use void_core::mentions::{Member, MentionTarget};
 use void_core::models::*;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 
 use crate::CONNECTOR_ID;
 
@@ -164,6 +165,11 @@ impl Connector for WhatsAppConnector {
         super::reaction::reaction_emoji(request)?;
         self.ensure_connected().await?;
         Ok(Some(self.react_via_sync(request).await?))
+    }
+
+    async fn mark_read(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.ensure_connected().await?;
+        self.mark_read_via_sync(request).await
     }
 
     async fn edit(&self, request: &EditRequest) -> anyhow::Result<EditedMessage> {

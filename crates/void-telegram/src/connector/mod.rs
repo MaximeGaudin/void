@@ -7,6 +7,7 @@ mod media;
 mod members;
 mod own_messages;
 mod reactions;
+mod read_state;
 mod read_status;
 mod send;
 mod sync;
@@ -49,6 +50,13 @@ pub struct TelegramConnector {
 }
 
 impl TelegramConnector {
+    /// Telegram's id of a stored conversation.
+    pub(crate) fn chat_id_of(&self, conversation: &str) -> anyhow::Result<i64> {
+        send::strip_telegram_prefix(conversation, &self.config_id)
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conversation}"))
+    }
+
     pub fn new(
         connection_id: &str,
         session_path: &str,

@@ -8,6 +8,7 @@ use crate::mentions::{Member, MentionTarget};
 use crate::models::{ConnectorType, HealthStatus, Identity, Message, MessageContent};
 use crate::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use crate::reactions::{ReactionChange, ReactionRequest};
+use crate::read_state::ReadRequest;
 use crate::remote_changes::ApplyChange;
 
 /// Options for [`Connector::forward`].
@@ -88,24 +89,31 @@ pub trait Connector: Send + Sync {
         anyhow::bail!("{} is a read-only connector", self.connector_type())
     }
 
-    /// Mark a message as read on the remote service.
-    /// `external_id` is the platform-specific message identifier.
-    /// `conversation_external_id` is the platform-specific conversation/channel ID.
-    async fn mark_read(
-        &self,
-        _external_id: &str,
-        _conversation_external_id: &str,
-    ) -> anyhow::Result<()> {
-        Ok(())
+    /// Tell the service that the user has read a conversation up to a message.
+    /// Only for `void read`: others may see it. Returns what the user has to
+    /// know about how it was done. Default: refused.
+    async fn mark_read(&self, _request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("{} cannot mark this as read", self.connector_type())
+    }
+
+    /// Mark a conversation as unread from a message on. Returns what the user
+    /// has to know about how it was done. Default: refused.
+    async fn mark_unread(&self, _request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("{} cannot mark this as unread", self.connector_type())
     }
 
     /// For a service whose limits can refuse a change that may as well be made
-    /// later: how to change `conversation_external_id` there. Its archive and
-    /// unarchive then go through [`crate::remote_changes::request`], and
+    /// later: how to change `conversation_external_id` there. Its archive
+    /// and unarchive then go through [`crate::remote_changes::request`], and
     /// [`Connector::archive`], [`Connector::archive_batch`] and
     /// [`Connector::unarchive`] are not called for it. `None`: they are.
     fn deferrable(&self, _conversation_external_id: &str) -> Option<Box<dyn ApplyChange>> {
         None
+    }
+
+    /// Likewise for its read mark, instead of [`Connector::mark_read`].
+    fn deferred_read(&self, conversation_external_id: &str) -> Option<Box<dyn ApplyChange>> {
+        self.deferrable(conversation_external_id)
     }
 
     /// Archive a message on the remote service (e.g., remove from inbox).
@@ -333,6 +341,8 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(react.to_string(), "feed cannot send reactions");
+        let error = feed.mark_read(&ReadRequest::default()).await.unwrap_err();
+        assert!(error.to_string().contains("cannot mark"), "{error}");
         let mention = feed
             .send_mentioning(
                 &MentionTarget::New {
@@ -362,7 +372,6 @@ mod tests {
         };
         let delete = feed.delete(&delete).await.unwrap_err();
         assert_eq!(delete.to_string(), "feed cannot delete messages");
-        feed.mark_read("m", "c").await.unwrap();
         feed.archive("m", "c").await.unwrap();
     }
 }

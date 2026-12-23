@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 23;
+pub const SCHEMA_VERSION: i32 = 24;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -40,6 +40,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v21,
     migrate_v22,
     migrate_v23,
+    migrate_v24,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -606,5 +607,37 @@ fn migrate_v23(conn: &Connection) -> Result<(), DbError> {
     debug!("running migration v23: log of changes");
     super::changes::create(conn)?;
     conn.execute_batch("INSERT INTO schema_version (version) VALUES (23);")?;
+    Ok(())
+}
+
+/// What is read. `NULL` where void does not know, in `messages.is_read` and
+/// now in `conversations.unread_count`: only Gmail and LinkedIn kept a true
+/// count. For the others it was a constant 0, or a number that no reading
+/// elsewhere ever lowered; the next sync fills it.
+fn migrate_v24(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v24: read state");
+    super::changes::with_read_state(conn, || {
+        conn.execute_batch(
+            "
+        ALTER TABLE messages ADD COLUMN is_read INTEGER;
+
+        UPDATE messages SET is_read =
+                json_type(metadata, '$.unread') = 'false'
+         WHERE connector = 'gmail' AND json_valid(metadata)
+           AND json_type(metadata, '$.unread') IN ('true', 'false');
+
+        CREATE INDEX idx_messages_unread ON messages(conversation_id) WHERE is_read = 0;
+
+        ALTER TABLE conversations ADD COLUMN known_unread INTEGER;
+        UPDATE conversations SET known_unread = unread_count
+         WHERE connector IN ('gmail', 'linkedin');
+        ALTER TABLE conversations DROP COLUMN unread_count;
+        ALTER TABLE conversations RENAME COLUMN known_unread TO unread_count;
+        ALTER TABLE conversations ADD COLUMN read_up_to TEXT;
+        ",
+        )?;
+        Ok(())
+    })?;
+    conn.execute_batch("INSERT INTO schema_version (version) VALUES (24);")?;
     Ok(())
 }

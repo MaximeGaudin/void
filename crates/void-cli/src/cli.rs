@@ -79,6 +79,16 @@ pub(crate) enum Command {
     Download(commands::download::DownloadArgs),
     /// Save a profile picture kept in the store (`void-avatar:...`) to a file
     Avatar(commands::avatar::AvatarArgs),
+    /// Mark conversations as read up to a message, here and on the service.
+    ///
+    /// Slack, Gmail, Telegram, WhatsApp and LinkedIn. Nothing else in void does
+    /// it: listing, replying or archiving marks nothing as read. On WhatsApp the
+    /// sender sees a blue tick, unless read receipts are off in your WhatsApp
+    /// privacy settings; if void cannot read that setting it sends none and says
+    /// so. LinkedIn marks the whole conversation.
+    Read(commands::read::ReadArgs),
+    /// Mark conversations as unread from a message on (Slack, Gmail, Telegram)
+    Unread(commands::read::UnreadArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
     /// Put archived messages back in the inbox (undoes `archive`)
@@ -471,6 +481,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Forward(args)) => commands::forward::run(args).await,
         Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Avatar(args)) => commands::avatar::run(args),
+        Some(Command::Read(args)) => commands::read::run(args).await,
+        Some(Command::Unread(args)) => commands::read::run_unread(args).await,
         Some(Command::Archive(args)) => commands::archive::run(args).await,
         Some(Command::Unarchive(args)) => commands::archive::run_unarchive(args).await,
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
@@ -600,6 +612,8 @@ mod tests {
             &["void", "snooze", "--list"][..],
             &["void", "unsnooze", "m1"][..],
             &["void", "unarchive", "m1", "m2"][..],
+            &["void", "read", "m1", "c2"][..],
+            &["void", "unread", "m1"][..],
         ] {
             let cli = parse(args);
             let cmd = cli.command.as_ref().expect("command");

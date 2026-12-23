@@ -82,6 +82,7 @@ void send --via ntfy --message "Build done" --priority high    # push notificati
 void reply <id> --message "Agreed" --in-thread
 void members <conversation>            # who is there, with the IDs for --mention
 void reply <id> --message "@{U012AB3CD} your turn" --mention U012AB3CD
+void read <id>                       # clears the badge in the official app; a blue tick on WhatsApp
 void react <id> --emoji 🚀             # --remove takes it back; Slack, WhatsApp, Telegram, LinkedIn
 void edit <id> --message "Fixed typo"  # your own messages; Slack, WhatsApp, Telegram
 void delete <id>                      # for everyone

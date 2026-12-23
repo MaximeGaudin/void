@@ -334,7 +334,8 @@ impl NativeLinkedInConnector {
         .await
     }
 
-    /// How to archive a conversation, answer an invitation or react.
+    /// How to archive a conversation or mark it as read, answer an invitation or
+    /// react.
     pub fn changes(&self) -> Box<dyn ApplyChange> {
         Box::new(FromCookies(self.cookies_file.clone()))
     }
@@ -717,7 +718,8 @@ impl Walk<'_> {
                 ConversationKind::Dm
             },
             last_message_at: Some(conversation.last_activity_at / 1000),
-            unread_count: conversation.unread(),
+            // Set once its messages are stored.
+            unread_count: None,
             is_muted: false,
             metadata: conversation
                 .is_request()
@@ -806,6 +808,7 @@ impl Walk<'_> {
         }
         let conv = self.store_conversation(conversation)?;
         if seen >= conversation.last_activity_at && !rewind {
+            self.db.set_unread_count(&conv.id, conversation.unread())?;
             return Ok(Synced::Unchanged);
         }
 
@@ -862,6 +865,7 @@ impl Walk<'_> {
                 self.store(message, &conv, conversation, archived, &participants)?;
             }
         }
+        self.db.set_unread_count(&conv.id, conversation.unread())?;
         if skipped > 0 {
             return Ok(Synced::Partly);
         }
@@ -1104,6 +1108,40 @@ pub(super) mod tests {
         walk(&client, &db).poll(15).await.unwrap();
         let after = server.received_requests().await.unwrap().len();
         assert_eq!(after - before, 1);
+    }
+
+    /// Reading on LinkedIn gives a conversation no new activity: its count
+    /// comes with the list.
+    #[tokio::test]
+    async fn what_is_read_on_linkedin_is_followed() {
+        let server = MockServer::start().await;
+        let at = chrono::Utc::now().timestamp_millis() - 60_000;
+        for (i, unread) in [1, 0].into_iter().enumerate() {
+            let element = json!({"lastActivityAt": at, "unreadCount": unread,
+                "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c)",
+                "conversationParticipants": [member("BOB", "Bob")]});
+            Mock::given(query_param_contains("queryId", "messengerConversations"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                    "messengerConversationsByCategoryQuery": {"elements": [element]}}})))
+                .up_to_n_times(1)
+                .with_priority(i as u8 + 1)
+                .mount(&server)
+                .await;
+        }
+        mount_message(&server, "2-c", at).await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let client = client(&server, 100);
+        for (count, read) in [(1, false), (0, true)] {
+            walk(&client, &db).poll(15).await.unwrap();
+            let conversation = db.get_conversation("li-2-c").unwrap().unwrap();
+            assert_eq!(conversation.unread_count, Some(count));
+            let message = db.get_message("li-m-2-c").unwrap().unwrap();
+            assert_eq!(message.is_read, Some(read));
+        }
+        // void itself never says that something was read.
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
     }
 
     /// GH-226: LinkedIn names the sender only; the member's id tells which

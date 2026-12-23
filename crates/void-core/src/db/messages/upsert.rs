@@ -3,7 +3,7 @@ use tracing::debug;
 
 use crate::db::message_changes::{self, MessageChange};
 use crate::db::row::{row_to_message, MESSAGE_COLUMNS};
-use crate::db::{delivery, identity, Database};
+use crate::db::{delivery, identity, read_state, Database};
 use crate::error::DbError;
 use crate::models::Message;
 use crate::reactions;
@@ -43,14 +43,15 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
     let now = chrono::Utc::now().timestamp();
     let said = identity::said_from_me(msg);
     let is_from_me = identity::resolve(conn, msg)?;
+    let is_read = read_state::of_new_message(conn, msg, is_from_me)?;
     let mut metadata = msg.metadata.clone();
     reactions::drop_empty(&mut metadata);
     // Cached: preparing a write compiles its triggers too, which costs more
     // than running it.
     let inserted = conn
         .prepare_cached(
-        "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id, is_from_me)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+        "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id, is_from_me, is_read)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(connection_id, external_id) DO NOTHING",
         )?
         .execute(params![
@@ -72,8 +73,18 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             metadata.map(|v| v.to_string()),
             msg.context_id,
             is_from_me,
+            is_read,
         ])?;
     if inserted > 0 {
+        read_state::stored(conn, &msg.conversation_id, is_read)?;
+        if is_from_me != Some(true) {
+            super::super::remote_changes::cancel_read(
+                conn,
+                &msg.conversation_id,
+                msg.timestamp,
+                now,
+            )?;
+        }
         if is_from_me == Some(true) && tombstone.is_none() {
             delivery::apply_waiting(conn, msg)?;
         }

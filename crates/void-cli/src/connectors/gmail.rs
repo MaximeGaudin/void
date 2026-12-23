@@ -23,6 +23,8 @@ inventory::submit! {
             total: true,
         }),
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
+        supports_read: true,
+        supports_unread: true,
         session_files,
         build,
         setup,

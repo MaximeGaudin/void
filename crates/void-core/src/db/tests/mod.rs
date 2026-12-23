@@ -20,6 +20,7 @@ mod permissions;
 mod prune;
 mod rate_limit;
 mod read_paths;
+mod read_state;
 mod remote_changes;
 mod rename;
 mod saved;

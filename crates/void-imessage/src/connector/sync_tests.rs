@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 use void_core::db::Database;
+use void_core::test_fixtures::make_conversation;
 
 use super::super::store::APPLE_EPOCH_OFFSET;
 use super::super::test_fixtures::{add_attachment, add_chat, add_handle, join_chat, make_chat_db};
@@ -870,7 +871,7 @@ fn group_names_use_contacts() {
         name: Some(name.into()),
         kind: ConversationKind::Group,
         last_message_at: Some(1),
-        unread_count: 2,
+        unread_count: Some(2),
         is_muted: true,
         metadata: None,
     };
@@ -880,9 +881,70 @@ fn group_names_use_contacts() {
     assert_eq!(apply_contact_names(&db, CONN, &contacts).unwrap(), 1);
     let a = db.get_conversation("a").unwrap().unwrap();
     assert_eq!(a.name.as_deref(), Some("Alice, +33700000000"));
-    assert_eq!((a.unread_count, a.is_muted), (2, true));
+    assert_eq!((a.unread_count, a.is_muted), (Some(2), true));
     let b = db.get_conversation("b").unwrap().unwrap();
     assert_eq!(b.name.as_deref(), Some("Famille"));
+}
+
+/// What is read, or marked as unread, in Messages is followed, even for rows
+/// the cursor is past.
+#[tokio::test]
+async fn read_state_follows_messages() {
+    let f = fixture();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=4 {
+        f.add_message(rowid, now - 100 + rowid, "x");
+    }
+    let set = |sql: &str| f.conn.execute(sql, []).unwrap();
+    set("UPDATE message SET is_from_me = 1 WHERE ROWID = 4");
+    set("UPDATE message SET is_read = 1 WHERE ROWID = 1");
+    let conv_id = format!("im_{CONN}_iMessage;-;+15551234567");
+    let state = |rowid: i64| {
+        let count = db.get_conversation(&conv_id).unwrap().unwrap().unread_count;
+        let id = format!("imessage_{CONN}_g{rowid}");
+        let message = db.find_message_by_external_id(CONN, &id).unwrap().unwrap();
+        (count, message.is_read)
+    };
+    poll(&db, &f.path, 15).await;
+    assert_eq!(state(1), (Some(2), Some(true)));
+    assert_eq!(state(2), (Some(2), Some(false)));
+    assert_eq!(state(4), (Some(2), Some(true)), "mine");
+
+    set("UPDATE message SET is_read = 1");
+    poll(&db, &f.path, 15).await;
+    assert_eq!(state(2), (Some(0), Some(true)));
+
+    set("UPDATE message SET is_read = 0 WHERE ROWID = 3");
+    poll(&db, &f.path, 15).await;
+    assert_eq!(state(3), (Some(1), Some(false)));
+
+    // Stored by a version that did not know.
+    let known = db.find_message_by_external_id(CONN, &format!("imessage_{CONN}_g3"));
+    let known = known.unwrap().unwrap();
+    let mut old = make_conversation("old", CONN, "old");
+    old.connector = CONNECTOR_ID.into();
+    old.unread_count = None;
+    db.upsert_conversation(&old).unwrap();
+    f.add_message(5, now - 10, "y");
+    save_cursor(&db, CONN, 5).unwrap();
+    db.upsert_message(&Message {
+        id: "old-5".into(),
+        external_id: format!("imessage_{CONN}_g5"),
+        conversation_id: "old".into(),
+        is_read: None,
+        ..known
+    })
+    .unwrap();
+    db.retain_sync_state(CONN, |key| key != "imessage_read_state_learnt")
+        .unwrap();
+    poll(&db, &f.path, 15).await;
+    assert_eq!(
+        db.get_message("old-5").unwrap().unwrap().is_read,
+        Some(false)
+    );
+    let old = db.get_conversation("old").unwrap().unwrap();
+    assert_eq!(old.unread_count, Some(1));
 }
 
 /// GH-236: the people of a group, named by Contacts, and the user.

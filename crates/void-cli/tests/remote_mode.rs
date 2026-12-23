@@ -326,6 +326,27 @@ fn react_is_proxied_to_the_server() {
     assert!(log.contains("react") && log.contains("👍"), "{log}");
 }
 
+/// A read mark is made by the server too, and the local snapshot is not
+/// changed.
+#[test]
+fn read_is_proxied_to_the_server() {
+    let r = Remote::new(None);
+    let mut message = r.server_db().get_message("m1").unwrap().unwrap();
+    message.id = "im1".into();
+    message.external_id = "im1".into();
+    message.connector = "imessage".into();
+    r.server_db().upsert_message(&message).unwrap();
+    for (command, expected) in [("read", "as read"), ("unread", "as unread")] {
+        let out = r.void(&[command, "im1"]);
+        assert_eq!(out.status.code(), Some(1));
+        let answer = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            answer.contains("iMessage messages") && answer.contains(expected),
+            "{answer}"
+        );
+    }
+}
+
 /// The server's store is followed live, over one connection that `ssh` holds
 /// alone. Nothing is written, so `proxy_writes = false` does not matter.
 #[test]

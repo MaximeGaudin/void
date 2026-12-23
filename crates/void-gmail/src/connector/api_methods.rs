@@ -6,6 +6,7 @@ use tracing::warn;
 use crate::api::GmailApiClient;
 use crate::auth;
 use void_core::db::Database;
+use void_core::read_state::ReadRequest;
 
 use super::GmailConnector;
 
@@ -185,6 +186,49 @@ impl GmailConnector {
             }
         }
         ids
+    }
+
+    /// Take the `UNREAD` label off the messages of a thread up to one of them,
+    /// or put it on those from that one on. The thread is read first: void may
+    /// not have all of it. The user's own messages are not marked unread.
+    pub(crate) async fn change_unread(
+        &self,
+        request: &ReadRequest,
+        unread: bool,
+    ) -> anyhow::Result<()> {
+        let api = self.get_client().await?;
+        let thread = api
+            .get_thread_minimal(&request.conversation_external_id)
+            .await?;
+        let messages = thread.messages.unwrap_or_default();
+        let ids: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| {
+                let id = m.id.as_deref()?;
+                let labels = m.label_ids.as_deref().unwrap_or_default();
+                let has = |label: &str| labels.iter().any(|l| l == label);
+                let date = m.internal_date.as_deref()?.parse::<i64>().ok()? / 1000;
+                let wanted = if unread {
+                    date >= request.timestamp && !has("SENT") && !has("DRAFT") && !has("UNREAD")
+                } else {
+                    date <= request.timestamp && has("UNREAD")
+                };
+                (wanted || id == request.external_id).then_some(id)
+            })
+            .collect();
+        if ids.is_empty() {
+            anyhow::bail!("the message is not in its Gmail thread any more");
+        }
+        tracing::info!(thread = %request.conversation_external_id, count = ids.len(), unread, "changing the read state of Gmail messages");
+        let (add, remove): (&[&str], &[&str]) = if unread {
+            (&["UNREAD"], &[])
+        } else {
+            (&[], &["UNREAD"])
+        };
+        for chunk in ids.chunks(1000) {
+            api.batch_modify_messages(chunk, add, remove).await?;
+        }
+        Ok(())
     }
 
     pub async fn get_attachment_data(
