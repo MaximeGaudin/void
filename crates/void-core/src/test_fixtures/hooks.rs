@@ -56,11 +56,7 @@ impl HookExecutor for CountingExecutor {
 /// message age, whose prompt is the message id. Attach it with
 /// `Database::set_hook_runner`.
 pub fn counting_hook_runner() -> (Arc<HookRunner>, Arc<CountingExecutor>) {
-    let mut hook = Hook::new(
-        "count",
-        Trigger::NewMessage { connector: None },
-        "{message_id}",
-    );
+    let mut hook = Hook::new("count", Trigger::new_message(None), "{message_id}");
     hook.max_message_age_secs = 0;
     let executor = Arc::new(CountingExecutor::default());
     let runner = HookRunner::new(vec![hook]).with_executor(executor.clone());

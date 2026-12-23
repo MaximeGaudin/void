@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Hooks** — `new_message` triggers can be filtered by account, sender, conversation, kind of conversation and text (`--connection`, `--from`, `--conversation`, `--kind`, `--match`, or the same keys in `[trigger]`). A message that does not match starts no agent, and `void hook test` says which filter rejected it (#180). See docs/hooks.md.
+
+### Changed
+
+- **Doctor** — the "has not run while new messages kept arriving" check only counts messages the hook should have run for: not your own, nor those of muted conversations, nor old messages of a history import.
+
+### Fixed
+
+- **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
+
 ### Fixed
 
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.

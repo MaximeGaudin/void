@@ -36,9 +36,7 @@ fn hook_roundtrip() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
-        trigger: Trigger::NewMessage {
-            connector: Some("gmail".into()),
-        },
+        trigger: Trigger::new_message(Some("gmail")),
         prompt: PromptConfig {
             text: "Hello {message_id}".into(),
         },
@@ -48,7 +46,7 @@ fn hook_roundtrip() {
     assert_eq!(parsed.name, "Test Hook");
     assert_eq!(parsed.max_turns, 5);
     assert!(
-        matches!(parsed.trigger, Trigger::NewMessage { connector: Some(ref c) } if c == "gmail")
+        matches!(parsed.trigger, Trigger::NewMessage { connector: Some(ref c), .. } if c == "gmail")
     );
     assert!(parsed.extra_args.is_empty());
 }
@@ -91,7 +89,7 @@ fn hook_extra_args_roundtrip() {
             "--dangerously-skip-permissions".into(),
         ],
         active_window: None,
-        trigger: Trigger::NewMessage { connector: None },
+        trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
     let toml_str = toml::to_string_pretty(&hook).unwrap();
@@ -159,7 +157,7 @@ fn hook_extra_args_omitted_when_empty() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
-        trigger: Trigger::NewMessage { connector: None },
+        trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
     let toml_str = toml::to_string_pretty(&hook).unwrap();
@@ -292,7 +290,7 @@ fn save_and_load_hook() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
-        trigger: Trigger::NewMessage { connector: None },
+        trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "test".into(),
         },
@@ -316,7 +314,7 @@ fn delete_hook_works() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
-        trigger: Trigger::NewMessage { connector: None },
+        trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "test".into(),
         },
@@ -340,7 +338,7 @@ fn find_hook_works() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
-        trigger: Trigger::NewMessage { connector: None },
+        trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "prompt".into(),
         },
@@ -374,7 +372,7 @@ fn active_window_roundtrip() {
             end: "21:00".into(),
             utc_offset_hours: Some(2),
         }),
-        trigger: Trigger::NewMessage { connector: None },
+        trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
     let toml_str = toml::to_string_pretty(&hook).unwrap();
@@ -407,7 +405,7 @@ fn active_window_omitted_when_none() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
-        trigger: Trigger::NewMessage { connector: None },
+        trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
     let toml_str = toml::to_string_pretty(&hook).unwrap();
@@ -572,7 +570,7 @@ fn update_hook_enabled_toggles() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
-        trigger: Trigger::NewMessage { connector: None },
+        trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
     save_hook(&dir, &hook).unwrap();
@@ -598,10 +596,13 @@ fn trigger_new_message_connector_deserializes_from_toml() {
         "#,
     )
     .unwrap();
-    assert!(matches!(with, Trigger::NewMessage { connector: Some(ref c) } if c == "slack"));
+    assert!(matches!(with, Trigger::NewMessage { connector: Some(ref c), .. } if c == "slack"));
 
     let without: Trigger = toml::from_str(r#"type = "new_message""#).unwrap();
-    assert!(matches!(without, Trigger::NewMessage { connector: None }));
+    assert!(matches!(
+        without,
+        Trigger::NewMessage { connector: None, ref filter } if filter.is_empty()
+    ));
 }
 
 // ---- Area D(b): cron scheduling (croner) ----
@@ -953,7 +954,7 @@ mod stub_agent {
 
         let dir = tempfile::tempdir().unwrap();
         let stub = hanging_stub(dir.path());
-        let mut hook = Hook::new("hang", Trigger::NewMessage { connector: None }, "p");
+        let mut hook = Hook::new("hang", Trigger::new_message(None), "p");
         hook.agent = stub.to_str().unwrap().to_string();
         hook.max_message_age_secs = 0;
         let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
@@ -1032,7 +1033,7 @@ fn validate_agent_rejects_relative_and_unknown() {
 // ---- Hooks are addressed by the file they live in (CORE-10) ----
 
 fn write_hook_file(dir: &std::path::Path, file: &str, name: &str, enabled: bool) {
-    let mut hook = Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+    let mut hook = Hook::new(name, Trigger::new_message(None), "p");
     hook.enabled = enabled;
     std::fs::write(dir.join(file), toml::to_string(&hook).unwrap()).unwrap();
 }
@@ -1060,7 +1061,7 @@ fn disable_and_delete_act_on_a_hand_named_file() {
 fn create_refuses_duplicates_and_empty_names() {
     use crate::hooks::create_hook;
     let dir = tempfile::tempdir().unwrap();
-    let hook = |name: &str| Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+    let hook = |name: &str| Hook::new(name, Trigger::new_message(None), "p");
 
     let path = create_hook(dir.path(), &hook("Slack triage"), false).unwrap();
     assert_eq!(path, dir.path().join("slack-triage.toml"));
@@ -1092,7 +1093,7 @@ fn load_hooks_is_sorted_by_file_name() {
 fn hook_files_are_written_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let hook = Hook::new("private", Trigger::NewMessage { connector: None }, "p");
+    let hook = Hook::new("private", Trigger::new_message(None), "p");
     let path = crate::hooks::create_hook(dir.path(), &hook, false).unwrap();
     let mode = std::fs::metadata(path).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "mode {mode:o}");

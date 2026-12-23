@@ -70,16 +70,10 @@ pub(crate) fn report(
     let mut issues = 0;
     for hook in &hooks {
         let last = runs.iter().find(|r| r.hook_name == hook.name);
-        let verdict = assess(
-            hook,
-            last,
-            created_at(&hook.name),
-            now,
-            |connector, since| {
-                db.and_then(|db| db.count_messages_synced_since(connector, since).ok())
-                    .unwrap_or(0)
-            },
-        );
+        let verdict = assess(hook, last, created_at(&hook.name), now, |since| {
+            db.and_then(|db| db.count_messages_for_hook(hook, since).ok())
+                .unwrap_or(0)
+        });
         let tag = match verdict {
             Verdict::Ok => "[OK]",
             Verdict::Disabled | Verdict::NotYet(_) => "[--]",
@@ -103,12 +97,14 @@ pub(crate) fn report(
     issues
 }
 
+/// `messages_since` counts the messages the hook should have run for (its
+/// filters applied) since a time.
 pub(crate) fn assess(
     hook: &Hook,
     last: Option<&HookRunSummary>,
     created_at: Option<i64>,
     now: i64,
-    messages_since: impl Fn(Option<&str>, i64) -> i64,
+    messages_since: impl Fn(i64) -> i64,
 ) -> Verdict {
     if !hook.enabled {
         return Verdict::Disabled;
@@ -121,7 +117,10 @@ pub(crate) fn assess(
     let last_at = last.map(|r| r.last_started_at);
 
     match &hook.trigger {
-        Trigger::NewMessage { connector } => {
+        Trigger::NewMessage { connector, filter } => {
+            if let Err(e) = filter.validate() {
+                return Verdict::Stale(format!("never runs: {e}"));
+            }
             if last_at.is_some_and(|t| now - t < stale_after) {
                 return Verdict::Ok;
             }
@@ -130,11 +129,15 @@ pub(crate) fn assess(
             let since = last_at.unwrap_or_else(|| {
                 created_at.map_or(now - stale_after, |c| c.max(now - stale_after))
             });
-            let pending = messages_since(connector.as_deref(), since);
+            let pending = messages_since(since);
             if pending == 0 {
                 return Verdict::Ok;
             }
-            let scope = connector.as_deref().unwrap_or("any connector");
+            let matching = if filter.is_empty() { "" } else { "matching " };
+            let scope = format!(
+                "{matching}{}",
+                connector.as_deref().unwrap_or("any connector")
+            );
             Verdict::Stale(match last_at {
                 Some(t) => format!(
                     "no run for {}h while {pending} new {scope} message(s) arrived — is the sync daemon loading this hook?",
@@ -187,8 +190,11 @@ pub(crate) fn assess(
 
 fn trigger_label(trigger: &Trigger) -> String {
     match trigger {
-        Trigger::NewMessage { connector: Some(c) } => format!("new_message:{c}"),
-        Trigger::NewMessage { connector: None } => "new_message".into(),
+        Trigger::NewMessage { connector, filter } => {
+            let connector = connector.as_deref().map(|c| format!(":{c}"));
+            let filtered = if filter.is_empty() { "" } else { ", filtered" };
+            format!("new_message{}{filtered}", connector.unwrap_or_default())
+        }
         Trigger::Schedule { cron } => format!("schedule '{cron}'"),
     }
 }
@@ -207,7 +213,7 @@ fn last_run_label(last: Option<&HookRunSummary>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use void_core::hooks::{ActiveWindow, PromptConfig, Weekday};
+    use void_core::hooks::{ActiveWindow, MessageFilter, PromptConfig, Weekday};
 
     const NOW: i64 = 1_790_000_000;
 
@@ -227,9 +233,7 @@ mod tests {
     }
 
     fn slack() -> Trigger {
-        Trigger::NewMessage {
-            connector: Some("slack".into()),
-        }
+        Trigger::new_message(Some("slack"))
     }
 
     fn run_at(t: i64) -> HookRunSummary {
@@ -245,14 +249,14 @@ mod tests {
     fn disabled_hook_is_not_assessed() {
         let mut h = hook(slack());
         h.enabled = false;
-        assert_eq!(assess(&h, None, None, NOW, |_, _| 100), Verdict::Disabled);
+        assert_eq!(assess(&h, None, None, NOW, |_| 100), Verdict::Disabled);
     }
 
     #[test]
     fn message_hook_recent_run_is_ok() {
         let last = run_at(NOW - 3600);
         assert_eq!(
-            assess(&hook(slack()), Some(&last), None, NOW, |_, _| 500),
+            assess(&hook(slack()), Some(&last), None, NOW, |_| 500),
             Verdict::Ok
         );
     }
@@ -261,26 +265,32 @@ mod tests {
     fn message_hook_stale_when_messages_pile_up() {
         let last = run_at(NOW - 12 * 24 * 3600);
         let seen = std::cell::Cell::new(None);
-        let verdict = assess(
-            &hook(slack()),
-            Some(&last),
-            None,
-            NOW,
-            |connector, since| {
-                seen.set(Some((connector.map(str::to_string), since)));
-                1551
-            },
-        );
+        let verdict = assess(&hook(slack()), Some(&last), None, NOW, |since| {
+            seen.set(Some(since));
+            1551
+        });
         assert!(matches!(verdict, Verdict::Stale(ref r) if r.contains("1551 new slack")));
-        assert_eq!(
-            seen.take(),
-            Some((Some("slack".to_string()), NOW - 12 * 24 * 3600))
-        );
+        assert_eq!(seen.take(), Some(NOW - 12 * 24 * 3600));
+    }
+
+    #[test]
+    fn invalid_filter_is_flagged_even_without_messages() {
+        let mut h = hook(slack());
+        h.trigger = Trigger::NewMessage {
+            connector: None,
+            filter: MessageFilter {
+                pattern: Some("(".into()),
+                ..Default::default()
+            },
+        };
+        let verdict = assess(&h, Some(&run_at(NOW - 60)), None, NOW, |_| 0);
+        assert!(matches!(verdict, Verdict::Stale(ref r) if r.contains("invalid regex")));
+        assert_eq!(trigger_label(&h.trigger), "new_message, filtered");
     }
 
     #[test]
     fn message_hook_never_ran_with_traffic_is_stale() {
-        let verdict = assess(&hook(slack()), None, None, NOW, |_, _| 3);
+        let verdict = assess(&hook(slack()), None, None, NOW, |_| 3);
         assert!(matches!(verdict, Verdict::Stale(ref r) if r.contains("never ran")));
     }
 
@@ -288,7 +298,7 @@ mod tests {
     fn message_hook_idle_without_messages_is_ok() {
         let last = run_at(NOW - 5 * 24 * 3600);
         assert_eq!(
-            assess(&hook(slack()), Some(&last), None, NOW, |_, _| 0),
+            assess(&hook(slack()), Some(&last), None, NOW, |_| 0),
             Verdict::Ok
         );
     }
@@ -303,7 +313,7 @@ mod tests {
             utc_offset_hours: Some(0),
         });
         let last = run_at(NOW - 48 * 3600);
-        assert_eq!(assess(&h, Some(&last), None, NOW, |_, _| 10), Verdict::Ok);
+        assert_eq!(assess(&h, Some(&last), None, NOW, |_| 10), Verdict::Ok);
     }
 
     #[test]
@@ -313,11 +323,11 @@ mod tests {
         });
         let last = run_at(NOW - 5 * 3600);
         assert!(matches!(
-            assess(&h, Some(&last), None, NOW, |_, _| 0),
+            assess(&h, Some(&last), None, NOW, |_| 0),
             Verdict::Stale(_)
         ));
         let recent = run_at(NOW - 30 * 60);
-        assert_eq!(assess(&h, Some(&recent), None, NOW, |_, _| 0), Verdict::Ok);
+        assert_eq!(assess(&h, Some(&recent), None, NOW, |_| 0), Verdict::Ok);
     }
 
     #[test]
@@ -326,7 +336,7 @@ mod tests {
             cron: "not a cron".into(),
         });
         assert!(matches!(
-            assess(&h, None, None, NOW, |_, _| 0),
+            assess(&h, None, None, NOW, |_| 0),
             Verdict::Stale(_)
         ));
     }
@@ -338,11 +348,11 @@ mod tests {
         });
         // Created one hour ago; the next 09:00 slot is still ahead or within
         // grace, whatever NOW's time of day.
-        let verdict = assess(&h, None, Some(NOW - 60), NOW, |_, _| 0);
+        let verdict = assess(&h, None, Some(NOW - 60), NOW, |_| 0);
         assert!(matches!(verdict, Verdict::NotYet(_)), "{verdict:?}");
         // Unknown creation time keeps the old 7-day lookback.
         assert!(matches!(
-            assess(&h, None, None, NOW, |_, _| 0),
+            assess(&h, None, None, NOW, |_| 0),
             Verdict::Stale(_)
         ));
     }
@@ -350,7 +360,7 @@ mod tests {
     #[test]
     fn new_message_hook_only_counts_messages_since_creation() {
         let seen = std::cell::Cell::new(0);
-        let verdict = assess(&hook(slack()), None, Some(NOW - 60), NOW, |_, since| {
+        let verdict = assess(&hook(slack()), None, Some(NOW - 60), NOW, |since| {
             seen.set(since);
             0
         });

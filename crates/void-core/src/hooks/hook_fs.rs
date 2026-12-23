@@ -56,6 +56,9 @@ pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
                     if let Err(e) = hook.validate() {
                         warn!(path = %path.display(), "hook will not run: {e}");
                     }
+                    for key in unknown_trigger_keys(&content, &hook) {
+                        warn!(path = %path.display(), "unknown key `{key}` in [trigger] is ignored");
+                    }
                     let slug = slugify(&hook.name);
                     if let Some((other, _)) = loaded.iter().find(|(_, h)| slugify(&h.name) == slug)
                     {
@@ -73,6 +76,24 @@ pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
         }
     }
     loaded
+}
+
+/// Keys of `[trigger]` that `hook` did not take from its file: a misspelled
+/// filter would otherwise silently widen the hook.
+fn unknown_trigger_keys(content: &str, hook: &Hook) -> Vec<String> {
+    let known = toml::Table::try_from(&hook.trigger).unwrap_or_default();
+    content
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|mut file| match file.remove("trigger") {
+            Some(toml::Value::Table(trigger)) => Some(trigger),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| !known.contains_key(key))
+        .collect()
 }
 
 /// Every valid hook in `dir`, sorted by file name.
@@ -183,5 +204,21 @@ pub fn update_hook_enabled(dir: &Path, name: &str, enabled: bool) -> Result<bool
         }
         Err(HookError::NotFound(_)) => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn misspelled_filters_are_found() {
+        let file = |trigger: &str| {
+            format!("name = \"h\"\n[trigger]\ntype = \"new_message\"\n{trigger}\n[prompt]\ntext = \"p\"\n")
+        };
+        let unknown =
+            |content: &str| unknown_trigger_keys(content, &toml::from_str(content).unwrap());
+        assert_eq!(unknown(&file("form = [\"a\"]")), ["form"]);
+        assert!(unknown(&file("from = [\"a\"]\nmatch = \"x\"\nkind = [\"dm\"]")).is_empty());
     }
 }
