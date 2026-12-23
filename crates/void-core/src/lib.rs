@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures;
 
+pub mod avatars;
 pub mod config;
 pub mod connector;
 pub mod db;

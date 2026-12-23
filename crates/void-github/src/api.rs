@@ -42,6 +42,8 @@ pub struct GhNotification {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhSearchUser {
     pub login: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -3,6 +3,7 @@
 //! SQL and row mapping live in submodules (`conversations`, `messages`, …); this file holds
 //! `Database` construction and the public type.
 
+mod avatars;
 mod conversations;
 mod directory;
 mod events;
@@ -25,6 +26,7 @@ use tracing::{debug, info};
 
 use crate::error::DbError;
 
+pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
 pub use messages::PruneResult;
 pub use schema::SCHEMA_VERSION;
 pub use search::fts5_escape;

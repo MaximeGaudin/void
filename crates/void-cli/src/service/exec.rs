@@ -210,6 +210,7 @@ fn check_run_command(command: &crate::Command) -> anyhow::Result<()> {
         | Command::Unmute(_)
         // Downloads: `--out` is confined for agents (check_download_target).
         | Command::Download(_)
+        | Command::Avatar(_)
         // Feed settings (keywords, scores): credentials cannot be set here.
         | Command::Config(_)
         | Command::Gmail(_)

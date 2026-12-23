@@ -53,6 +53,7 @@ pub(super) async fn run_sync(
             }
             Err(e) => warn!(connection_id, error = %e, "telegram backfill failed"),
         }
+        super::avatars::refresh_dialogs(client, db, connection_id).await;
         void_core::status!("[telegram:{connection_id}] listening for new messages");
     };
 
@@ -187,7 +188,7 @@ pub(crate) fn live_conversation(
 }
 
 async fn handle_new_message(
-    _client: &Client,
+    client: &Client,
     db: &Arc<Database>,
     connection_id: &str,
     msg: &TgMessage,
@@ -214,8 +215,13 @@ async fn handle_new_message(
     db.upsert_conversation(&conv)?;
     let conv_name = conv.name.clone().unwrap_or_else(|| "?".to_string());
 
-    let void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
+    let mut void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
+    void_msg.sender_avatar_url = super::avatars::cached_url(db, connection_id, &void_msg.sender);
     db.upsert_message(&void_msg)?;
+    super::avatars::spawn_refresh(client, db, connection_id, peer);
+    if let Some(sender) = msg.sender().filter(|s| s.id() != peer.id()) {
+        super::avatars::spawn_refresh(client, db, connection_id, sender);
+    }
 
     let sender_name = msg
         .sender()

@@ -6,7 +6,7 @@ mod contacts;
 mod context;
 mod crud;
 mod dedup;
-mod fixtures;
+pub(super) mod fixtures;
 mod hook_logs;
 mod lookup;
 mod migrations;

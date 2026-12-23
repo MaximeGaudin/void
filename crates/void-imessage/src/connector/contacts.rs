@@ -1,4 +1,4 @@
-//! Names from the macOS Contacts app.
+//! Names and pictures from the macOS Contacts app.
 //!
 //! `chat.db` only knows a person by handle (a phone number or an email
 //! address). The names live in the Contacts databases, one per account under
@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const DB_FILE: &str = "AddressBook-v22.abcddb";
@@ -19,30 +20,45 @@ pub(super) fn default_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join("Library/Application Support/AddressBook"))
 }
 
-/// Contact names by phone number and email address.
+/// A contact's thumbnail (JPEG or PNG).
+pub(super) type Picture = Arc<[u8]>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Card {
+    name: String,
+    picture: Option<Picture>,
+}
+
+/// Contact names and pictures by phone number and email address.
 #[derive(Debug, Default)]
 pub(super) struct Contacts {
     /// All digits of the number, country code included when it is known.
-    by_number: HashMap<String, String>,
+    by_number: HashMap<String, Card>,
     /// Digits without the leading 0, for numbers saved without a country
     /// code (`06 12 34 56 78`).
-    by_national: HashMap<String, String>,
-    by_email: HashMap<String, String>,
+    by_national: HashMap<String, Card>,
+    by_email: HashMap<String, Card>,
 }
 
 impl Contacts {
     /// The contact name for a Messages handle.
     pub(super) fn name(&self, handle: &str) -> Option<&str> {
+        self.card(handle).map(|c| c.name.as_str())
+    }
+
+    /// The contact's picture for a Messages handle.
+    pub(super) fn picture(&self, handle: &str) -> Option<&Picture> {
+        self.card(handle)?.picture.as_ref()
+    }
+
+    fn card(&self, handle: &str) -> Option<&Card> {
         let handle = handle.trim();
         if handle.contains('@') {
-            return self
-                .by_email
-                .get(&handle.to_lowercase())
-                .map(String::as_str);
+            return self.by_email.get(&handle.to_lowercase());
         }
         let number = Number::parse(handle)?;
-        if let Some(name) = self.by_number.get(&number.digits) {
-            return Some(name);
+        if let Some(card) = self.by_number.get(&number.digits) {
+            return Some(card);
         }
         // Only a handle with its country code can be compared to a number
         // saved without one.
@@ -50,7 +66,7 @@ impl Contacts {
             return None;
         }
         let national = number.digits.get(country_code_len(&number.digits)..)?;
-        self.by_national.get(national).map(String::as_str)
+        self.by_national.get(national)
     }
 
     /// Replace each handle of a comma-separated list by its contact name.
@@ -63,21 +79,31 @@ impl Contacts {
             .join(", ")
     }
 
-    pub(super) fn add_phone(&mut self, phone: &str, name: &str) {
+    pub(super) fn add_phone(&mut self, phone: &str, name: &str, picture: Option<Picture>) {
         let Some(number) = Number::parse(phone) else {
             return;
         };
         if !number.international {
             let national = number.digits.trim_start_matches('0');
             if national.len() >= MIN_NATIONAL_LEN {
-                insert(&mut self.by_national, national.to_string(), name);
+                insert(
+                    &mut self.by_national,
+                    national.to_string(),
+                    name,
+                    picture.clone(),
+                );
             }
         }
-        insert(&mut self.by_number, number.digits, name);
+        insert(&mut self.by_number, number.digits, name, picture);
     }
 
-    pub(super) fn add_email(&mut self, email: &str, name: &str) {
-        insert(&mut self.by_email, email.trim().to_lowercase(), name);
+    pub(super) fn add_email(&mut self, email: &str, name: &str, picture: Option<Picture>) {
+        insert(
+            &mut self.by_email,
+            email.trim().to_lowercase(),
+            name,
+            picture,
+        );
     }
 
     fn len(&self) -> usize {
@@ -89,16 +115,21 @@ impl Contacts {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        // A picture that cannot be read must not cost the names.
+        let pictures = pictures(&conn, path).unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "cannot read Contacts pictures");
+            HashMap::new()
+        });
         for (table, column, add) in [
             (
                 "ZABCDPHONENUMBER",
                 "ZFULLNUMBER",
-                Self::add_phone as fn(&mut Self, &str, &str),
+                Self::add_phone as fn(&mut Self, &str, &str, Option<Picture>),
             ),
             ("ZABCDEMAILADDRESS", "ZADDRESS", Self::add_email),
         ] {
             let mut stmt = conn.prepare(&format!(
-                "SELECT v.{column}, r.ZFIRSTNAME, r.ZLASTNAME, r.ZNICKNAME, r.ZORGANIZATION
+                "SELECT v.{column}, r.ZFIRSTNAME, r.ZLASTNAME, r.ZNICKNAME, r.ZORGANIZATION, r.Z_PK
                  FROM {table} v JOIN ZABCDRECORD r ON r.Z_PK = v.ZOWNER
                  WHERE v.{column} IS NOT NULL ORDER BY v.Z_PK"
             ))?;
@@ -119,7 +150,8 @@ impl Contacts {
                     .or(part(3)?)
                     .or(part(4)?);
                 if let Some(name) = name {
-                    add(self, &value, &name);
+                    let picture = pictures.get(&row.get::<_, i64>(5)?).cloned();
+                    add(self, &value, &name, picture);
                 }
             }
         }
@@ -127,19 +159,58 @@ impl Contacts {
     }
 }
 
-/// Two contacts can share a number (a landline, the same person in two
-/// accounts). Keep the longer form of one name, and show both people rather
-/// than pick one.
-fn insert(map: &mut HashMap<String, String>, key: String, name: &str) {
-    map.entry(key)
-        .and_modify(|known| {
-            if name.contains(known.as_str()) {
-                *known = name.to_string();
-            } else if !known.contains(name) {
-                *known = format!("{known} / {name}");
+/// Thumbnails by contact record. Core Data prefixes the image with 1 when it
+/// is stored in the row, or stores 2 and the name of a file kept next to the
+/// database.
+fn pictures(conn: &rusqlite::Connection, path: &Path) -> rusqlite::Result<HashMap<i64, Picture>> {
+    let external = path.with_file_name(".AddressBook-v22_SUPPORT/_EXTERNAL_DATA");
+    let mut stmt = conn.prepare(
+        "SELECT Z_PK, ZTHUMBNAILIMAGEDATA FROM ZABCDRECORD WHERE ZTHUMBNAILIMAGEDATA IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    let mut found = HashMap::new();
+    for row in rows {
+        let (id, data) = row?;
+        let picture = match data.split_first() {
+            Some((1, image)) => Some(image.to_vec()),
+            Some((2, name)) => {
+                external_file_name(name).and_then(|name| std::fs::read(external.join(name)).ok())
             }
-        })
-        .or_insert_with(|| name.to_string());
+            _ => None,
+        };
+        if let Some(picture) = picture.filter(|p| !p.is_empty()) {
+            found.insert(id, picture.into());
+        }
+    }
+    Ok(found)
+}
+
+/// The UUID naming an external image, checked to be nothing but a file name.
+fn external_file_name(raw: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(raw).ok()?.trim_end_matches('\0');
+    let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    valid.then_some(name)
+}
+
+/// Two contacts can share a number (a landline, the same person in two
+/// accounts). Keep the longer form of one name, and show both people, without
+/// a picture, rather than pick one.
+fn insert(map: &mut HashMap<String, Card>, key: String, name: &str, picture: Option<Picture>) {
+    let Some(known) = map.get_mut(&key) else {
+        let name = name.to_string();
+        map.insert(key, Card { name, picture });
+        return;
+    };
+    if name.contains(known.name.as_str()) {
+        known.name = name.to_string();
+    } else if !known.name.contains(name) {
+        known.name = format!("{} / {name}", known.name);
+        known.picture = None;
+        return;
+    }
+    if known.picture.is_none() {
+        known.picture = picture;
+    }
 }
 
 struct Number {
@@ -277,7 +348,7 @@ mod tests {
     fn contacts(phones: &[(&str, &str)]) -> Contacts {
         let mut c = Contacts::default();
         for (phone, name) in phones {
-            c.add_phone(phone, name);
+            c.add_phone(phone, name, None);
         }
         c
     }
@@ -318,7 +389,7 @@ mod tests {
     #[test]
     fn emails_ignore_case_and_lists_are_resolved() {
         let mut c = contacts(&[("+33612345678", "Alice")]);
-        c.add_email("Bob@Example.com", "Bob");
+        c.add_email("Bob@Example.com", "Bob", None);
         assert_eq!(c.name("bob@example.com"), Some("Bob"));
         assert_eq!(
             c.name_list("+33612345678, bob@example.com, +33700000000"),
@@ -332,6 +403,13 @@ mod tests {
         assert_eq!(same.name("+33612345678"), Some("Bob Smith"));
         let two = contacts(&[("+33388000000", "Alice"), ("+33388000000", "Bob")]);
         assert_eq!(two.name("+33388000000"), Some("Alice / Bob"));
+    }
+
+    #[test]
+    fn external_pictures_are_plain_file_names() {
+        assert_eq!(external_file_name(b"A0F6-12\0"), Some("A0F6-12"));
+        assert_eq!(external_file_name(b"../secret\0"), None);
+        assert_eq!(external_file_name(b"\0"), None);
     }
 
     #[test]

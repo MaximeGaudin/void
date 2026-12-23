@@ -272,7 +272,8 @@ async fn run_pass_with_names(
     Ok(())
 }
 
-/// Name the conversations and senders already stored after their contact.
+/// Give the conversations and senders already stored the name and picture of
+/// their contact.
 /// Returns the number of conversations and messages updated.
 fn apply_contact_names(
     db: &Database,
@@ -297,12 +298,32 @@ fn apply_contact_names(
             db.upsert_conversation(&conv)?;
             updated += 1;
         }
+        if conv.kind == ConversationKind::Dm {
+            let url = avatar_of(db, contacts, Some(chat_handle(&conv.external_id)))?;
+            updated += usize::from(db.set_conversation_avatar(&conv.id, url.as_deref())?);
+        }
     }
     updated += db.update_sender_names(connection_id, |sender| match sender {
         OWN_SENDER => Some(OWN_SENDER.to_string()),
         handle => contacts.name(handle).map(str::to_string),
     })?;
+    for sender in db.list_senders(connection_id)? {
+        let url = avatar_of(db, contacts, Some(&sender))?;
+        updated += db.set_sender_avatar(connection_id, &[sender], url.as_deref())?;
+    }
     Ok(updated)
+}
+
+/// Reference to the picture of the contact behind `handle`, stored if needed.
+fn avatar_of(
+    db: &Database,
+    contacts: &Contacts,
+    handle: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    match handle.and_then(|h| contacts.picture(h)) {
+        Some(picture) => Ok(db.save_avatar(picture)?),
+        None => Ok(None),
+    }
 }
 
 /// The handle a 1:1 chat GUID ends with.
@@ -567,7 +588,7 @@ fn plan_row(
         Some(conv) => Some(conv.clone()),
         None => db.get_conversation(&conv_id)?,
     };
-    let conv = conversation_for(
+    let mut conv = conversation_for(
         existing,
         connection_id,
         &conv_id,
@@ -575,7 +596,14 @@ fn plan_row(
         row,
         contacts,
     );
-    let message = build_message(connection_id, &conv_id, &conv_external, row, None, contacts);
+    let mut message = build_message(connection_id, &conv_id, &conv_external, row, None, contacts);
+    if !row.is_from_me {
+        message.sender_avatar_url = avatar_of(db, contacts, row.handle.as_deref())?;
+    }
+    if conv.kind == ConversationKind::Dm && conv.metadata.is_none() {
+        conv.metadata = avatar_of(db, contacts, Some(chat_handle(&conv_external)))?
+            .map(|url| serde_json::json!({ "avatar_url": url }));
+    }
     Ok(Some((conv, message)))
 }
 

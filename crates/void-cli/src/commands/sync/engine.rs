@@ -518,6 +518,9 @@ fn apply_retention(db: &Database, retention_days: u64, vacuum: bool) {
         return;
     }
     let cutoff = chrono::Utc::now().timestamp() - (retention_days as i64) * 86_400;
+    if let Err(e) = db.prune_avatars() {
+        warn!(error = %e, "could not delete unused avatars");
+    }
     let pruned = match db.prune_messages_before(cutoff) {
         Ok(pruned) => pruned,
         Err(e) => {

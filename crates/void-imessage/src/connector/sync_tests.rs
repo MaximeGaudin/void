@@ -717,14 +717,16 @@ fn contacts_dir(entries: &[(&str, &str, &str)]) -> tempfile::TempDir {
     let conn = rusqlite::Connection::open(source.join("AddressBook-v22.abcddb")).unwrap();
     conn.execute_batch(
         "CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZFIRSTNAME VARCHAR,
-             ZLASTNAME VARCHAR, ZNICKNAME VARCHAR, ZORGANIZATION VARCHAR);
+             ZLASTNAME VARCHAR, ZNICKNAME VARCHAR, ZORGANIZATION VARCHAR,
+             ZTHUMBNAILIMAGEDATA BLOB);
          CREATE TABLE ZABCDPHONENUMBER (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZFULLNUMBER VARCHAR);
          CREATE TABLE ZABCDEMAILADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZADDRESS VARCHAR);",
     )
     .unwrap();
     for (first, last, phone) in entries {
         conn.execute(
-            "INSERT INTO ZABCDRECORD (ZFIRSTNAME, ZLASTNAME) VALUES (?1, ?2)",
+            "INSERT INTO ZABCDRECORD (ZFIRSTNAME, ZLASTNAME, ZTHUMBNAILIMAGEDATA)
+             VALUES (?1, ?2, X'01FFD8FF')",
             [first, last],
         )
         .unwrap();
@@ -774,11 +776,18 @@ async fn contact_names_apply_to_new_and_stored_messages() {
         assert_eq!(m.sender_name.as_deref(), Some("Alice Martin"));
         // The handle stays the sender: replies are addressed to it.
         assert_eq!(m.sender, "+15551234567");
+        let picture = db.get_avatar(m.sender_avatar_url.as_deref().unwrap());
+        assert_eq!(picture.unwrap().unwrap(), [0xff, 0xd8, 0xff]);
     }
     assert_eq!(message(2).sender_name.as_deref(), Some("me"));
+    assert_eq!(message(2).sender_avatar_url, None);
     let conv = db.get_conversation(&conv_id).unwrap().unwrap();
     assert_eq!(conv.name.as_deref(), Some("Alice Martin"));
     assert_eq!(conv.external_id, "iMessage;-;+15551234567");
+    assert_eq!(
+        conv.metadata.unwrap()["avatar_url"].as_str(),
+        message(1).sender_avatar_url.as_deref()
+    );
     assert!(!book.refresh(), "unchanged contacts are not read again");
 }
 
@@ -788,7 +797,7 @@ async fn contact_names_apply_to_new_and_stored_messages() {
 fn group_names_use_contacts() {
     let db = Database::open_in_memory().unwrap();
     let mut contacts = Contacts::default();
-    contacts.add_phone("+33612345678", "Alice");
+    contacts.add_phone("+33612345678", "Alice", None);
     let group = |id: &str, name: &str| Conversation {
         id: id.into(),
         connection_id: CONN.into(),

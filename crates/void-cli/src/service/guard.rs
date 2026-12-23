@@ -570,6 +570,7 @@ mod tests {
             ("reply", Guarded),
             ("forward", Guarded),
             ("download", No),
+            ("avatar", No),
             ("archive", RemoteNoPayload),
             ("snooze list", No),
             ("unsnooze", RemoteNoPayload),

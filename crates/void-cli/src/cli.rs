@@ -63,6 +63,8 @@ pub(crate) enum Command {
     Forward(commands::forward::ForwardArgs),
     /// Save a message's media or attachments to a file
     Download(commands::download::DownloadArgs),
+    /// Save a profile picture kept in the store (`void-avatar:...`) to a file
+    Avatar(commands::avatar::AvatarArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
     /// Hide messages from the inbox until a given time (the sync daemon brings them back)
@@ -328,6 +330,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Reply(args)) => commands::reply::run(args).await,
         Some(Command::Forward(args)) => commands::forward::run(args).await,
         Some(Command::Download(args)) => commands::download::run(args).await,
+        Some(Command::Avatar(args)) => commands::avatar::run(args),
         Some(Command::Archive(args)) => commands::archive::run(args).await,
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
         Some(Command::Unsnooze(args)) => commands::snooze::run_unsnooze(args).await,

@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **WhatsApp** — messages carry the sender's profile picture in `sender_avatar_url`, and conversations the contact's or group's in `metadata.avatar_url` (#168). Pictures are fetched in the background by `void sync`, a few at a time, and their links, which expire, are renewed; a changed picture shows within 3 days.
+- **Avatars** — GitHub (user or repository owner), Reddit (author), iMessage (picture from the macOS Contacts app) and Telegram (sender and chat) messages also fill `sender_avatar_url`; GitHub, iMessage one-to-one and Telegram conversations fill `metadata.avatar_url`.
+- **Avatars** — `void avatar <reference> --out <path>` saves a picture kept in the store. iMessage and Telegram give no link to a picture, so their `avatar_url` is a `void-avatar:...` reference instead of a URL. Database schema v17: update the server and the client together in remote store mode.
 - **iMessage** — conversations and senders show the name saved in the macOS Contacts app instead of the phone number or email address. Messages already stored are renamed, and changes in Contacts are picked up while `void sync` runs. Your own messages are shown as sent by "me" instead of by the recipient. Uses the Full Disk Access already needed for Messages.
 
 ### Changed
@@ -21,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **WhatsApp** — a change of `config.toml` no longer makes the daemon report that "another client took over this WhatsApp session", nor cuts WhatsApp for a minute: the previous connection is closed before the new one opens (#167).
 - **iMessage** — the first send leaves 2 minutes, instead of 30 seconds, to answer the macOS prompt that lets void control Messages. The prompt disappeared with the failed send.
 - **GitHub** — `void setup` and `void doctor` check that the token can read notifications and say to create a classic one when it cannot; a fine-grained token was accepted, then every sync failed with a 403. "Re-authenticate a connection" now asks for a new GitHub token (#164).
 
