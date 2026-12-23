@@ -473,6 +473,8 @@ async fn ingest_comment(
             .db
             .last_message_in_conversation(conv_id)?
             .is_some_and(|m| m.is_archived);
+    let me = ctx.owner.identity();
+    void_msg.is_from_me = me.and_then(|me| me.is_sender(&void_msg.sender));
     ctx.db.upsert_message(&void_msg)?;
 
     let preview: String = void_msg

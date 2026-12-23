@@ -696,6 +696,7 @@ fn a_hook_only_sees_and_changes_its_connections() {
         &["search", "ZEBRAFISH"],
         &["search", "general-announcements"],
         &["contacts"],
+        &["me"],
         &["channels"],
         &["snooze", "list"],
         &["mute", "list"],

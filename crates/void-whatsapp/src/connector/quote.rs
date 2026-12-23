@@ -8,7 +8,6 @@ use void_core::db::Database;
 use void_core::models::Message;
 
 use super::jid_alias;
-use super::revision::is_mine;
 use super::self_chat::OwnIdentity;
 
 /// The quote of message `id` for a reply in `chat_jid`, sent to `to`.
@@ -89,4 +88,15 @@ fn author(
     } else {
         own_identity.phone_jid.clone()
     }
+}
+
+/// Whether I wrote `stored`, also when it was stored before my addresses were
+/// known (its sender is then the connection id).
+fn is_mine(connection_id: &str, stored: &Message, own_identity: &OwnIdentity) -> bool {
+    stored
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m["is_from_me"] == true)
+        || stored.sender == connection_id
+        || own_identity.is_own_address(&stored.sender)
 }

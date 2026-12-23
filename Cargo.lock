@@ -5347,6 +5347,7 @@ dependencies = [
  "futures-util",
  "html-to-markdown-rs",
  "http",
+ "mime_guess",
  "open",
  "reqwest",
  "serde",

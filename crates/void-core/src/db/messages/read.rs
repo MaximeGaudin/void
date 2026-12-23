@@ -30,7 +30,7 @@ fn conversation_filter(
 }
 
 /// Look a message up by its exact id (primary-key lookup).
-pub(super) fn get_exact(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
+pub(in crate::db) fn get_exact(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
     conn.query_row(
         &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"),
         params![id],
@@ -81,6 +81,9 @@ fn recent_filter(
     let mut f = Filter::new();
     if !include_archived {
         f.raw(" AND is_archived = 0");
+        // Archived when it was deleted, but a snooze or `void unarchive` can
+        // bring its thread back.
+        f.raw(&format!(" AND {}", row::not_deleted("messages")));
     }
     if !include_muted {
         f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = messages.conversation_id AND c.is_muted = 1)");

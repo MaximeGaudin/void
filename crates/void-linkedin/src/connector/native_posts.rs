@@ -313,6 +313,7 @@ fn store(
             "reply_counter": comment.reply_count(),
         })),
         context_id: Some(conv.external_id.clone()),
+        is_from_me: ctx.is_me(who.id()),
         ..Message::new(
             CONNECTOR_ID,
             ctx.connection_id,
@@ -454,7 +455,9 @@ mod tests {
         first.push(comment(7, "A question", 1));
         mount_comments(&server, "p12", 0, first, 1).await;
         mount_comments(&server, "p12", 10, vec![comment(8, "Late", 0)], 1).await;
-        mount_comments(&server, "c7", 0, vec![comment(9, "An answer", 0)], 1).await;
+        let mut own = comment(9, "An answer", 0);
+        own["commenter"]["actor"]["profileUrn"]["entityUrn"] = json!("urn:li:fsd_profile:ME");
+        mount_comments(&server, "c7", 0, vec![own], 1).await;
 
         let db = Database::open_in_memory().unwrap();
         let (client, me) = (client(&server), me());
@@ -481,6 +484,8 @@ mod tests {
         assert!(get("8").is_some());
         let answer = get("7.9").unwrap();
         assert_eq!(answer.reply_to_id.as_deref(), Some("linkedin_li_comment_7"));
+        assert_eq!(answer.is_from_me, Some(true));
+        assert_eq!(question.is_from_me, Some(false));
         let conv = db.get_conversation("li-post-ugcPost-12").unwrap().unwrap();
         assert_eq!(conv.name.as_deref(), Some("Big news"));
         for other in ["ugcPost-13", "ugcPost-14", "ugcPost-15"] {

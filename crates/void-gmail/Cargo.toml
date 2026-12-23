@@ -26,6 +26,7 @@ open = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }
 futures-util = { workspace = true }
+mime_guess = { workspace = true }
 # Already in the tree through reqwest; decodes non-UTF-8 message bodies.
 encoding_rs = "0.8"
 tokio-native-tls = { workspace = true }

@@ -774,6 +774,7 @@ async fn complete_stored_thread(
     for msg in stored_messages.iter_mut() {
         if let Some(remote) = remote_messages.iter().find(|r| r.id == msg.id) {
             msg.label_ids = remote.label_ids.clone();
+            msg.stored_from_me = None;
         }
     }
     Some(stored)

@@ -159,9 +159,20 @@ impl WhatsAppConnector {
             )
         });
         let msg = match &content {
-            MessageContent::File { path, caption, .. } => {
-                upload_and_build_media_message(&client, path, caption.as_deref(), context_info)
-                    .await?
+            MessageContent::File {
+                path,
+                caption,
+                mime_type,
+                ..
+            } => {
+                upload_and_build_media_message(
+                    &client,
+                    path,
+                    mime_type.as_deref(),
+                    caption.as_deref(),
+                    context_info,
+                )
+                .await?
             }
             _ => build_wa_message(&content, context_info)?,
         };

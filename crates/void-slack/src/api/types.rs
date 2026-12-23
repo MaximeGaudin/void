@@ -135,6 +135,16 @@ pub struct SlackMessage {
     pub files: Vec<SlackFile>,
     #[serde(default)]
     pub attachments: Vec<SlackAttachment>,
+    /// Set once the author changed the text.
+    #[serde(default)]
+    pub edited: Option<SlackEdited>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackEdited {
+    /// When it was last edited.
+    #[serde(default)]
+    pub ts: Option<String>,
 }
 
 impl SlackMessage {

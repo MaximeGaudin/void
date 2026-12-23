@@ -5,6 +5,7 @@ mod draft_send;
 mod push;
 mod store;
 mod sync;
+mod unsubscribe;
 
 #[cfg(test)]
 mod tests;
@@ -18,12 +19,18 @@ mod tests_html;
 mod tests_push;
 #[cfg(test)]
 mod tests_regressions;
+#[cfg(test)]
+mod tests_unsubscribe;
 
 use crate::auth;
 
 pub(crate) use sync::display_body;
 
 pub use draft_send::{OutgoingDraft, SentDraft};
+
+pub use unsubscribe::{
+    ListMessages, OneClickOutcome, UnsubscribeMail, UnsubscribeMethod, UnsubscribePlan,
+};
 
 pub use push::{
     load_push_status, PushPhase, PushSettings, PushStatus, DEFAULT_PUSH_POLL_SECS, PUSH_IMAP_IDLE,
@@ -37,7 +44,7 @@ pub use compose::{
     compose_rfc2822_ex, compose_rfc2822_with_attachment, compose_rfc2822_with_attachments,
     encode_rfc2047, html_to_markdown, looks_like_html, looks_like_html_for_compose,
     mailbox_address, parse_email_address, parse_email_name, ComposeRecipients, ComposeSignature,
-    DraftRecipients, OutgoingAttachment,
+    DraftRecipients, OutgoingAttachment, MAX_ATTACHMENTS_BYTES,
 };
 
 pub struct GmailConnector {
@@ -65,6 +72,9 @@ pub struct GmailConnector {
     /// skipping the token cache.
     #[cfg(test)]
     api_base_url: Option<String>,
+    /// Test-only: where one-click requests go.
+    #[cfg(test)]
+    fake_network: Option<unsubscribe::FakeNetwork>,
 }
 
 impl GmailConnector {
@@ -87,6 +97,8 @@ impl GmailConnector {
             push_state: push::PushState::default(),
             #[cfg(test)]
             api_base_url: None,
+            #[cfg(test)]
+            fake_network: None,
         }
     }
 
@@ -109,6 +121,12 @@ impl GmailConnector {
     #[cfg(test)]
     pub(crate) fn with_api_base_url(mut self, base_url: &str) -> Self {
         self.api_base_url = Some(base_url.to_string());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fake_network(mut self, network: unsubscribe::FakeNetwork) -> Self {
+        self.fake_network = Some(network);
         self
     }
 

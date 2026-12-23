@@ -517,7 +517,9 @@ async fn edited_and_unsent_messages_are_refreshed() {
     poll(&db, &f.path, 15).await;
 
     assert_eq!(message(&db, 1).body.as_deref(), Some("edited"));
+    assert_eq!(message(&db, 1).edited_at(), Some(watermark + 5));
     let unsent = message(&db, 2);
+    assert_eq!(unsent.deleted_at(), Some(watermark + 6));
     assert_eq!(unsent.body, None);
     assert_eq!(unsent.metadata.unwrap()["retracted"], true);
 }

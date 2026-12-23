@@ -268,6 +268,25 @@ fn columns(conn: &rusqlite::Connection, table: &str) -> Result<std::collections:
     Ok(names.collect::<Result<_, _>>()?)
 }
 
+/// Recent messages read by [`own_handles`].
+const OWN_HANDLE_ROWS: i64 = 20_000;
+
+/// Phone numbers and addresses the user's recent messages were sent from.
+/// Empty on a store that does not say.
+pub fn own_handles(conn: &rusqlite::Connection) -> Result<Vec<String>> {
+    if !columns(conn, "message")?.contains("destination_caller_id") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT destination_caller_id FROM message
+         WHERE ROWID > (SELECT COALESCE(MAX(ROWID), 0) FROM message) - ?1
+           AND is_from_me = 1 AND destination_caller_id != ''
+         ORDER BY 1",
+    )?;
+    let handles = stmt.query_map([OWN_HANDLE_ROWS], |row| row.get(0))?;
+    Ok(handles.collect::<Result<_, _>>()?)
+}
+
 fn message_select_list(conn: &rusqlite::Connection) -> Result<String> {
     let present = columns(conn, "message")?;
     Ok(OPTIONAL_MESSAGE_COLUMNS

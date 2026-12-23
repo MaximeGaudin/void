@@ -214,6 +214,7 @@ fn placeholder_test_message(body: &str) -> Message {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     }
 }
 

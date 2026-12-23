@@ -31,8 +31,8 @@ use crate::auth;
 use crate::CONNECTOR_ID;
 
 use super::compose::{
-    apply_signature_to_forward, build_forward_body, compose_rfc2822_ex,
-    compose_rfc2822_with_attachment, ComposeRecipients, ComposeSignature,
+    apply_signature_to_forward, attachments_of, build_forward_body, compose_rfc2822_ex,
+    compose_rfc2822_with_attachments, ComposeRecipients, ComposeSignature,
 };
 use super::sync::Refresh;
 use super::GmailConnector;
@@ -171,7 +171,6 @@ impl Connector for GmailConnector {
             MessageContent::File {
                 path,
                 caption,
-                mime_type,
                 subject,
                 ..
             } => {
@@ -183,7 +182,7 @@ impl Connector for GmailConnector {
                 let body =
                     super::api_methods::maybe_append_signature(self, &body, signature).await?;
                 info!(recipient = %to, subject = %subject, "sending Gmail message with attachment");
-                compose_rfc2822_with_attachment(
+                compose_rfc2822_with_attachments(
                     ComposeRecipients {
                         to,
                         cc: content.cc(),
@@ -191,8 +190,7 @@ impl Connector for GmailConnector {
                     },
                     subject,
                     &body,
-                    path,
-                    mime_type.as_deref(),
+                    &attachments_of(&content)?,
                     None,
                     None,
                 )?
@@ -205,6 +203,14 @@ impl Connector for GmailConnector {
         let message_id = sent_message_id(resp)?;
         debug!(message_id = %message_id, "Gmail message sent");
         Ok(message_id)
+    }
+
+    async fn fetch_thread(
+        &self,
+        db: &Database,
+        message: &Message,
+    ) -> anyhow::Result<void_core::connector::FetchedThread> {
+        self.read_thread(db, message).await
     }
 
     async fn mark_read(
@@ -417,16 +423,11 @@ impl GmailConnector {
                     None,
                 )?
             }
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
+            MessageContent::File { caption, .. } => {
                 let body = caption.clone().unwrap_or_default();
                 let body =
                     super::api_methods::maybe_append_signature(self, &body, signature).await?;
-                compose_rfc2822_with_attachment(
+                compose_rfc2822_with_attachments(
                     ComposeRecipients {
                         to: &target.to,
                         cc: content.cc(),
@@ -434,8 +435,7 @@ impl GmailConnector {
                     },
                     &subject,
                     &body,
-                    path,
-                    mime_type.as_deref(),
+                    &attachments_of(&content)?,
                     in_reply_to.as_deref(),
                     references,
                 )?

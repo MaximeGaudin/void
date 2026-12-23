@@ -60,6 +60,10 @@ impl Connector for MockConnector {
         &self.connection_id
     }
 
+    fn own_identity(&self) -> Option<crate::models::Identity> {
+        Some(crate::models::Identity::new(["UME".to_string()]))
+    }
+
     async fn authenticate(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -135,7 +139,10 @@ async fn run_calls_start_sync_on_every_connector() {
     let b_calls = Arc::clone(&b.start_sync_calls);
 
     let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
-    let engine = SyncEngine::new(vec![a as Arc<dyn Connector>, b as Arc<dyn Connector>], db);
+    let engine = SyncEngine::new(
+        vec![a as Arc<dyn Connector>, b as Arc<dyn Connector>],
+        Arc::clone(&db),
+    );
 
     let cancel = CancellationToken::new();
     let run = tokio::spawn({
@@ -145,6 +152,8 @@ async fn run_calls_start_sync_on_every_connector() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(a_calls.load(Ordering::SeqCst), 1, "connector a synced once");
     assert_eq!(b_calls.load(Ordering::SeqCst), 1, "connector b synced once");
+    let me = db.identity("a").unwrap().expect("recorded before the sync");
+    assert_eq!(me.ids, ["UME"]);
 
     cancel.cancel();
     run.await.unwrap();

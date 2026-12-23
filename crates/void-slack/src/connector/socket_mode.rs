@@ -8,8 +8,8 @@ use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::db::{ChangeAuthor, ChangeOutcome, ChangeTarget, Database, MessageChange};
+use void_core::models::{Conversation, ConversationKind, Identity, Message};
 use void_core::reactions::ReactionChange;
 use void_core::sync::{run_with_grace, IN_FLIGHT_GRACE};
 
@@ -508,8 +508,9 @@ impl SlackConnector {
                 let inner_subtype = inner.get("subtype").and_then(|v| v.as_str());
                 let ts = inner.get("ts").and_then(|v| v.as_str()).unwrap_or("");
                 let external_id = super::ids::message_external_id(channel_id, ts);
-                if inner_subtype == Some(TOMBSTONE) {
-                    self.delete_live_message(db, channel_id, ts);
+                if inner_subtype == Some(TOMBSTONE_SUBTYPE) {
+                    // The head of a thread: Slack keeps its place.
+                    self.delete_live_message(db, channel_id, ts, event_time(event));
                 } else if !is_ingestable_subtype(inner_subtype) {
                     debug!(subtype = ?inner_subtype, "ignoring message subtype");
                 } else if matches!(
@@ -523,7 +524,7 @@ impl SlackConnector {
             }
             Some("message_deleted") => {
                 if let Some(ts) = event.get("deleted_ts").and_then(|v| v.as_str()) {
-                    self.delete_live_message(db, channel_id, ts);
+                    self.delete_live_message(db, channel_id, ts, event_time(event));
                 }
             }
             st if is_ingestable_subtype(st) => {
@@ -562,36 +563,58 @@ impl SlackConnector {
         }
     }
 
-    /// Remove a message deleted in Slack (only if it belongs to `channel_id`).
-    pub(crate) fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str) {
+    /// Leave a tombstone where a message was deleted in Slack. One that is
+    /// not stored yet (its history page is on its way) becomes one on arrival.
+    fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str, deleted_at: i64) {
+        match self.delete_stored_message(db, channel_id, ts, deleted_at) {
+            Ok(true) => void_core::status!(
+                "[slack:{}] message {} deleted in {}",
+                self.connection_id,
+                ts,
+                channel_id
+            ),
+            Ok(false) => {
+                let waiting = db.apply_message_change(
+                    ChangeTarget {
+                        connection_id: &self.connection_id,
+                        external_id: &super::ids::message_external_id(channel_id, ts),
+                        conversation_id: &format!("{}-{}", self.connection_id, channel_id),
+                    },
+                    &ChangeAuthor::Trusted,
+                    &MessageChange::Deleted { at: deleted_at },
+                );
+                if let Err(e) = waiting {
+                    warn!(connection_id = %self.connection_id, ts, error = %e, "failed to record a Slack deletion");
+                }
+            }
+            Err(e) => {
+                warn!(connection_id = %self.connection_id, ts, error = %e, "failed to delete Slack message")
+            }
+        }
+    }
+
+    /// Returns `false` when the message is not stored in `channel_id`.
+    pub(crate) fn delete_stored_message(
+        &self,
+        db: &Database,
+        channel_id: &str,
+        ts: &str,
+        deleted_at: i64,
+    ) -> anyhow::Result<bool> {
         let conv_id = format!("{}-{}", self.connection_id, channel_id);
         let external_id = super::ids::message_external_id(channel_id, ts);
         // A row not yet migrated still carries the bare ts.
-        let found = db
-            .find_message_by_external_id(&self.connection_id, &external_id)
-            .and_then(|m| match m {
-                Some(m) => Ok(Some(m)),
-                None => db.find_message_by_external_id(&self.connection_id, ts),
-            });
-        match found {
-            Ok(Some(msg)) if msg.conversation_id == conv_id => {
-                match db.delete_message_by_external_id(&self.connection_id, &msg.external_id) {
-                    Ok(_) => void_core::status!(
-                        "[slack:{}] message {} deleted in {}",
-                        self.connection_id,
-                        ts,
-                        channel_id
-                    ),
-                    Err(e) => {
-                        warn!(connection_id = %self.connection_id, ts, error = %e, "failed to delete Slack message")
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warn!(connection_id = %self.connection_id, ts, error = %e, "failed to look up deleted Slack message")
-            }
+        let found = match db.find_message_by_external_id(&self.connection_id, &external_id)? {
+            Some(msg) => Some(msg),
+            None => db.find_message_by_external_id(&self.connection_id, ts)?,
+        };
+        let Some(msg) = found.filter(|m| m.conversation_id == conv_id) else {
+            return Ok(false);
+        };
+        if db.mark_message_deleted(&msg.id, deleted_at)? == ChangeOutcome::Applied {
+            self.uncount_deleted_reply(db, channel_id, &msg, ts)?;
         }
+        Ok(true)
     }
 
     /// Map a live `message` event through the same code as history, so a
@@ -642,6 +665,10 @@ impl SlackConnector {
                 meta.remove("reactions");
             }
         }
+        if slack_msg.reply_count.is_none() {
+            // Nor how many replies the message has.
+            self.keep_reply_state(db, &mut message);
+        }
         let mut batch = [message];
         self.assign_group_context(db, &conv.id, channel_id, &mut batch);
         let [message] = batch;
@@ -649,7 +676,12 @@ impl SlackConnector {
         // Store first; files are fetched by the background downloader, so
         // a large attachment never stalls the socket read loop.
         match self.upsert_slack_message(db, &message) {
-            Ok(_) => {
+            Ok(is_new) => {
+                if is_new {
+                    if let Err(e) = self.count_new_reply(db, channel_id, &slack_msg) {
+                        warn!(connection_id = %self.connection_id, error = %e, "failed to count a Slack reply");
+                    }
+                }
                 if let Err(e) = db.touch_conversation(&conv.id, message.timestamp) {
                     warn!(connection_id = %self.connection_id, error = %e, "failed to date the Slack conversation");
                 }
@@ -796,6 +828,7 @@ impl SlackConnector {
                 reaction["is_from_me"] = serde_json::Value::Bool(mine);
             }
         }
+        message.is_from_me = Some(*me == message.sender);
         if *me == message.sender {
             let meta = message
                 .metadata
@@ -805,6 +838,19 @@ impl SlackConnector {
             }
         }
         message
+    }
+
+    /// Remember the user's id, and say who sent the messages stored before
+    /// `is_from_me` was. Slack names the author of every message but those of
+    /// apps, which are not the user's.
+    pub(crate) fn store_own_id(&self, db: &Database) -> anyhow::Result<()> {
+        let Some(id) = self.self_user_id.get() else {
+            return Ok(());
+        };
+        let me = Identity::new([id.clone()]);
+        db.record_identity(&self.connection_id, crate::CONNECTOR_ID, &me)?;
+        db.fill_is_from_me(&self.connection_id, |m| Some(me.has_id(m.sender)))?;
+        Ok(())
     }
 
     /// Learn the authorizing user's id once (best effort).
@@ -828,10 +874,17 @@ impl SlackConnector {
     }
 }
 
-/// Subtype of what is left of a deleted message that has replies. Slack does
-/// not document it; clients report it in `message_changed` events, with the
-/// text "This message was deleted.".
-pub(crate) const TOMBSTONE: &str = "tombstone";
+/// What Slack leaves of the deleted head of a thread that has replies.
+pub(crate) const TOMBSTONE_SUBTYPE: &str = "tombstone";
+
+/// When an event happened (its own `ts`), else now.
+fn event_time(event: &serde_json::Value) -> i64 {
+    event
+        .get("ts")
+        .and_then(|v| v.as_str())
+        .and_then(super::mapping::parse_ts)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+}
 
 /// Message subtypes stored as messages (the rest are channel events).
 pub(crate) fn is_ingestable_subtype(subtype: Option<&str>) -> bool {

@@ -13,7 +13,7 @@ use tracing::info;
 use void_core::connector::Connector;
 use void_core::db::{ChangeKind, Database};
 use void_core::models::{
-    ConnectorType, Conversation, ConversationKind, HealthStatus, Message, MessageContent,
+    ConnectorType, Conversation, ConversationKind, HealthStatus, Identity, Message, MessageContent,
 };
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
 use void_core::remote_changes::{drain, unix_now, ApplyChange};
@@ -273,7 +273,15 @@ impl NativeLinkedInConnector {
         run_polling(spec, cancel, self.health.clone(), |ctx| async move {
             memory.inbox_read.store(false, Ordering::Relaxed);
             let poll = async {
-                let me = me.get_or_try_init(|| client.me()).await?;
+                let me = me
+                    .get_or_try_init(|| async {
+                        let me = client.me().await?;
+                        if let Some(identity) = own_identity(&me) {
+                            db.learn_identity(&self.connection_id, CONNECTOR_ID, &identity)?;
+                        }
+                        anyhow::Ok(me)
+                    })
+                    .await?;
                 Walk {
                     client,
                     db,
@@ -444,6 +452,11 @@ fn publish_api_warning(
         db.set_sync_state(connection_id, API_WARNING_KEY, &warning)?;
     }
     Ok(())
+}
+
+fn own_identity(me: &Me) -> Option<Identity> {
+    let id = me.id();
+    (!id.is_empty()).then(|| Identity::new([id.to_string()]).with_name(Some(me.name())))
 }
 
 /// Epoch milliseconds.
@@ -813,6 +826,11 @@ impl Walk<'_> {
             })?;
         }
         Ok(())
+    }
+
+    /// Whether the member wrote what `sender_id` did, from any device.
+    pub(super) fn is_me(&self, sender_id: &str) -> Option<bool> {
+        own_identity(self.me)?.is_sender(sender_id)
     }
 
     fn conversation_id(&self, conversation: &voyager::Conversation) -> String {
@@ -1327,6 +1345,7 @@ impl Walk<'_> {
             media_type: message.media_type().map(str::to_string),
             metadata: Some(metadata.into()),
             context_id: Some(conv.external_id.clone()),
+            is_from_me: self.is_me(sender_id),
             ..Message::new(
                 CONNECTOR_ID,
                 self.connection_id,
@@ -1791,6 +1810,40 @@ pub(super) mod tests {
         );
     }
 
+    /// GH-226: LinkedIn names the sender only; the member's id tells which
+    /// messages are theirs, whatever the device they wrote from.
+    #[tokio::test]
+    async fn own_messages_are_told_apart() {
+        let server = MockServer::start().await;
+        let at = chrono::Utc::now().timestamp_millis() - 60_000;
+        mount_inbox(&server, &["2-c"], at).await;
+        let message = |id: &str, sender: &str| {
+            json!({"entityUrn": format!("urn:li:msg_message:(urn:li:fsd_profile:ME,{id})"),
+                   "body": {"text": "hello"}, "deliveredAt": at,
+                   "sender": {"entityUrn":
+                       format!("urn:li:msg_messagingParticipant:urn:li:fsd_profile:{sender}")}})
+        };
+        Mock::given(method("GET"))
+            .and(query_param_contains("queryId", "messengerMessages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerMessagesByAnchorTimestamp": {"metadata": {"prevCursor": null},
+                    "elements": [message("phone", "ME"), message("bob", "BOB")]}}})))
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let client = client(&server, 100);
+        walk(&client, &db).poll(15).await.unwrap();
+
+        for (id, mine) in [("phone", true), ("bob", false)] {
+            let stored = db
+                .find_message_by_external_id("li", &format!("linkedin_li_{id}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.is_from_me, Some(mine), "{id}");
+        }
+    }
+
     /// A backfill larger than the budget goes on where it stopped.
     #[tokio::test]
     async fn a_walk_cut_by_the_budget_resumes() {
@@ -2238,6 +2291,7 @@ pub(super) mod tests {
         assert_eq!(c.poll_interval.as_secs(), MIN_POLL_INTERVAL_SECS);
         assert!(!c.health_check().await.unwrap().ok);
         let file = MessageContent::File {
+            more_files: Vec::new(),
             path: "/nonexistent/cv.pdf".into(),
             caption: None,
             mime_type: None,

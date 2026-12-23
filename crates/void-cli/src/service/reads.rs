@@ -2,14 +2,16 @@
 
 use chrono::{Datelike, Local};
 use serde_json::{json, Value};
-use void_core::db::{Attached, Database, SearchFilter, SearchSort};
+use void_core::db::{Attached, Database, PageAt, SearchFilter, SearchSort};
 use void_core::models::{ConversationKind, Message, Snooze};
 
+use crate::commands::messages::Order;
 use crate::commands::pagination::{build_meta, parse_page};
 use crate::commands::resolve::{resolve_message, resolve_messages_target, MessagesTarget};
 use crate::commands::time_args;
-use crate::output::{json_wrap, json_wrap_paginated, resolve_connector_filter};
+use crate::output::{json_wrap, json_wrap_paginated, resolve_connector_filter, PaginationMeta};
 use crate::service::guard::not_found;
+use crate::service::threads;
 use crate::service::writes::batch_envelope;
 
 pub struct InboxQuery<'a> {
@@ -67,12 +69,25 @@ pub struct ChannelsQuery<'a> {
     pub include_muted: bool,
 }
 
+#[derive(Default)]
 pub struct MessagesQuery<'a> {
-    pub target: &'a str,
+    pub target: Option<&'a str>,
     pub since: Option<&'a str>,
     pub until: Option<&'a str>,
     pub size: i64,
     pub page: i64,
+    pub order: Order,
+    /// Message ids, at most one of the four.
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+    pub around: Option<&'a str>,
+    pub thread: Option<&'a str>,
+}
+
+impl MessagesQuery<'_> {
+    fn cursor(&self) -> Option<&str> {
+        self.before.or(self.after).or(self.around)
+    }
 }
 
 pub struct SlackSavedQuery<'a> {
@@ -166,7 +181,19 @@ pub fn messages(
     query: &MessagesQuery<'_>,
     enrich_context: bool,
 ) -> anyhow::Result<Value> {
-    match resolve_messages_target(db, query.target)? {
+    let Some(target) = query.target else {
+        return message_page(db, query, None);
+    };
+    let paged = query.cursor().is_some() || query.order == Order::Desc;
+    match resolve_messages_target(db, target)? {
+        MessagesTarget::Link { .. } if paged => anyhow::bail!(
+            "a Slack link is one message: give it to --before, --after or --around, without a \
+             conversation"
+        ),
+        MessagesTarget::Connector { connector } if paged => anyhow::bail!(
+            "--order desc, --before, --after and --around need a conversation, not all of \
+             {connector} (which already starts with the newest messages)"
+        ),
         MessagesTarget::Link {
             message_id,
             conversation_id: _,
@@ -178,7 +205,7 @@ pub fn messages(
             if enrich_context {
                 db.enrich_with_context(&mut messages)?;
             }
-            Ok(json_wrap(&messages))
+            Ok(json_wrap(threads::with_reply_fields(db, &messages)?))
         }
         MessagesTarget::UnresolvedSlackLink {
             channel_id,
@@ -189,18 +216,13 @@ pub fn messages(
             The channel may not be synced yet, or the specific message hasn't been fetched — try `void sync` first."
         ),
         MessagesTarget::ConversationId(conv_id) => {
-            if db.get_conversation(&conv_id)?.is_none() {
+            let Some(conversation) = db.get_conversation(&conv_id)? else {
                 anyhow::bail!("Conversation not found: {conv_id}");
+            };
+            if paged {
+                return message_page(db, query, Some(conversation.id));
             }
-            let since = query
-                .since
-                .map(|s| time_args::range_start(s, "--since"))
-                .transpose()?;
-            // A day is inclusive; the store compares `timestamp <= until`.
-            let until = query
-                .until
-                .map(|s| time_args::range_end(s, "--until").map(|end| end - 1))
-                .transpose()?;
+            let (since, until) = message_times(query)?;
             let offset = parse_page(query.size, query.page)?;
 
             let (mut messages, total_elements) = db.list_messages_paginated(
@@ -215,7 +237,9 @@ pub fn messages(
                 db.enrich_with_context(&mut messages)?;
             }
             let meta = build_meta(query.page, query.size, total_elements);
-            Ok(json_wrap_paginated(&messages, meta))
+            let pagination = both_directions(meta, Order::Asc)?;
+            let rows = threads::with_reply_fields(db, &messages)?;
+            Ok(json!({ "data": rows, "pagination": pagination, "error": null }))
         }
         MessagesTarget::Connector { connector } => {
             let offset = parse_page(query.size, query.page)?;
@@ -233,9 +257,121 @@ pub fn messages(
                 db.enrich_with_context(&mut messages)?;
             }
             let meta = build_meta(query.page, query.size, total_elements);
-            Ok(json_wrap_paginated(&messages, meta))
+            // Its first page holds the newest messages.
+            let pagination = both_directions(meta, Order::Desc)?;
+            let rows = threads::with_reply_fields(db, &messages)?;
+            Ok(json!({ "data": rows, "pagination": pagination, "error": null }))
         }
     }
+}
+
+/// Refuse parameters that do not go together. The command line is already
+/// checked by its parser, an MCP client is not.
+pub fn check_messages_query(query: &MessagesQuery<'_>) -> anyhow::Result<()> {
+    let ids = [query.before, query.after, query.around, query.thread];
+    let given = ids.iter().flatten().count();
+    let times = query.since.is_some() || query.until.is_some();
+    if given > 1 {
+        anyhow::bail!("give only one of before, after, around and thread");
+    }
+    if given == 0 && query.target.is_none() {
+        anyhow::bail!("give a conversation (target), or one of before, after, around and thread");
+    }
+    if given == 1 && query.page != 1 {
+        anyhow::bail!("page does not go with before, after, around or thread");
+    }
+    if times && (query.around.is_some() || query.thread.is_some()) {
+        anyhow::bail!("since and until do not go with around or thread");
+    }
+    if query.thread.is_some() && query.target.is_some() {
+        anyhow::bail!("thread needs no conversation: leave target out");
+    }
+    Ok(())
+}
+
+/// `--since` / `--until` in unix seconds, both included.
+fn message_times(query: &MessagesQuery<'_>) -> anyhow::Result<(Option<i64>, Option<i64>)> {
+    let since = query
+        .since
+        .map(|s| time_args::range_start(s, "--since"))
+        .transpose()?;
+    // A day is inclusive; the store compares `timestamp <= until`.
+    let until = query
+        .until
+        .map(|s| time_args::range_end(s, "--until").map(|end| end - 1))
+        .transpose()?;
+    Ok((since, until))
+}
+
+/// `pagination` with what is left in each direction, in time: `has_more_before`
+/// (older messages) and `has_more_after` (newer ones).
+fn both_directions(meta: PaginationMeta, pages: Order) -> anyhow::Result<Value> {
+    let ahead = meta.has_more;
+    let behind = meta.current_page > 1 && meta.total_elements > 0;
+    let (before, after) = match pages {
+        Order::Asc => (behind, ahead),
+        Order::Desc => (ahead, behind),
+    };
+    let mut pagination = serde_json::to_value(meta)?;
+    pagination["has_more_before"] = json!(before);
+    pagination["has_more_after"] = json!(after);
+    Ok(pagination)
+}
+
+/// A page from the newest messages of a conversation, or from a message. Each
+/// message is a row of its own: with the related ones grouped in the row of the
+/// newest, as the default listing does, a reply that arrives would move its
+/// group out of the pages still to read.
+fn message_page(
+    db: &Database,
+    query: &MessagesQuery<'_>,
+    conversation: Option<String>,
+) -> anyhow::Result<Value> {
+    let skip = parse_page(query.size, query.page)?;
+    let (since, until) = message_times(query)?;
+    let cursor = query
+        .cursor()
+        .map(|id| cursor_message(db, id))
+        .transpose()?;
+    let conversation = conversation
+        .or_else(|| cursor.as_ref().map(|m| m.conversation_id.clone()))
+        .ok_or_else(|| anyhow::anyhow!("give a conversation"))?;
+    let at = match &cursor {
+        Some(m) if query.before.is_some() => PageAt::Before(&m.id),
+        Some(m) if query.after.is_some() => PageAt::After(&m.id),
+        Some(m) => PageAt::Around(&m.id),
+        None => PageAt::Newest { skip },
+    };
+    let mut page = db.page_messages(&conversation, at, query.size, since, until)?;
+    if query.order == Order::Desc {
+        page.messages.reverse();
+    }
+    let mut pagination =
+        both_directions(build_meta(query.page, query.size, page.total), Order::Desc)?;
+    if cursor.is_some() {
+        // The page has no number.
+        pagination["current_page"] = Value::Null;
+        pagination["total_pages"] = Value::Null;
+    }
+    pagination["has_more_before"] = json!(page.has_older);
+    pagination["has_more_after"] = json!(page.has_newer);
+    pagination["has_more"] = json!(match at {
+        PageAt::Newest { .. } | PageAt::Before(_) => page.has_older,
+        PageAt::After(_) => page.has_newer,
+        PageAt::Around(_) => page.has_older || page.has_newer,
+    });
+    let rows = threads::with_reply_fields(db, &page.messages)?;
+    Ok(json!({ "data": rows, "pagination": pagination, "error": null }))
+}
+
+/// The message a page starts from.
+fn cursor_message(db: &Database, id: &str) -> anyhow::Result<Message> {
+    resolve_message(db, id).map_err(|e| {
+        anyhow::anyhow!(
+            "{e}. A message deleted by its service or past the retention is not a cursor any \
+             more: start again with --order desc, or from another message"
+        )
+    })
 }
 
 /// The messages with these ids, in the order given: inbox rows plus
@@ -262,6 +398,7 @@ pub fn messages_by_id(
         let conv = db.get_conversation(&msg.conversation_id)?;
         row["conversation_name"] = json!(conv.and_then(|c| c.name));
     }
+    threads::add_reply_fields(db, &found, &mut rows)?;
     // Ascending positions: each insert puts the row back at its argument's.
     for (i, row) in failed {
         rows.insert(i, row);
@@ -370,6 +507,29 @@ pub fn search(
         .collect::<anyhow::Result<Vec<Value>>>()?;
     let meta = build_meta(query.page, query.size, total_elements);
     Ok(json_wrap_paginated(&rows, meta))
+}
+
+/// Who the user is on each connection of the store. `ids` is `null` until the
+/// connector knows them, and empty when the connection has no account.
+pub fn me(db: &Database) -> anyhow::Result<Value> {
+    let connections: Vec<Value> = db
+        .list_identities()?
+        .into_iter()
+        .map(|c| {
+            let (ids, name, avatar_url) = match c.identity {
+                Some(me) => (Some(me.ids), me.name, me.avatar_url),
+                None => (None, None, None),
+            };
+            serde_json::json!({
+                "connection_id": c.connection_id,
+                "connector": c.connector,
+                "ids": ids,
+                "name": name,
+                "avatar_url": avatar_url,
+            })
+        })
+        .collect();
+    Ok(json_wrap(connections))
 }
 
 pub fn contacts(db: &Database, query: &ContactsQuery<'_>) -> anyhow::Result<Value> {
@@ -858,11 +1018,11 @@ mod tests {
 
     fn messages_query<'a>(target: &'a str, since: Option<&'a str>) -> MessagesQuery<'a> {
         MessagesQuery {
-            target,
+            target: Some(target),
             since,
-            until: None,
             size: 50,
             page: 1,
+            ..Default::default()
         }
     }
 

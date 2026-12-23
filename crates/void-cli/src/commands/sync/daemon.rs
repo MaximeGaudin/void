@@ -570,6 +570,11 @@ mod tests {
         std::thread::sleep(Duration::from_secs(60));
     }
 
+    /// Only waited for in full when something is wrong: a busy machine can
+    /// take more than 20 seconds to start a process.
+    #[cfg(unix)]
+    const SLOW_MACHINE: Duration = Duration::from_secs(60);
+
     #[cfg(unix)]
     fn fake_daemon(store: &Path, stubborn: bool) -> std::process::Child {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
@@ -584,7 +589,7 @@ mod tests {
         }
         let child = cmd.spawn().unwrap();
         let up = || (daemon_pid(store) == Some(child.id())).then_some(());
-        wait_for(Duration::from_secs(20), up).expect("fake daemon up");
+        wait_for(SLOW_MACHINE, up).expect("fake daemon up");
         child
     }
 
@@ -607,8 +612,7 @@ mod tests {
                 fake_daemon(&store, true)
             })
         };
-        let long = Duration::from_secs(20);
-        let stopped = stop(&store, &limits(long, long)).unwrap();
+        let stopped = stop(&store, &limits(SLOW_MACHINE, SLOW_MACHINE)).unwrap();
         let mut new = supervisor.join().unwrap();
         // The new daemon ignores SIGTERM: it was not signalled at all.
         assert_eq!(new.try_wait().unwrap(), None);

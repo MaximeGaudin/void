@@ -9,7 +9,7 @@ use void_core::models::Message;
 
 use crate::api::SlackConversation;
 use crate::connector::mapping::{map_conversation, map_message_cached, CachedUser};
-use crate::connector::socket_mode::TOMBSTONE;
+use crate::connector::socket_mode::TOMBSTONE_SUBTYPE;
 use crate::connector::SlackConnector;
 use crate::error::SlackError;
 
@@ -297,8 +297,8 @@ impl SlackConnector {
             let mut known = Vec::with_capacity(all_messages.len());
             for msg in all_messages {
                 // Also after the cursor, which live messages do not move.
-                if msg.subtype.as_deref() == Some(TOMBSTONE) {
-                    self.delete_live_message(db, &conv.id, &msg.ts);
+                if msg.subtype.as_deref() == Some(TOMBSTONE_SUBTYPE) {
+                    self.delete_stored_message(db, &conv.id, &msg.ts, read_at)?;
                     continue;
                 }
                 if is_read(&msg.ts) {
@@ -331,9 +331,21 @@ impl SlackConnector {
                         .await
                     {
                         Ok(resp) => {
-                            // Skip the parent (already in `all_messages` or stored).
-                            for msg in resp.messages.into_iter().filter(|m| m.ts != *thread_ts) {
-                                all_messages.push(msg);
+                            // Skip the parent (already in `all_messages` or stored),
+                            // but keep what it says of its replies.
+                            for msg in resp.messages {
+                                if msg.ts != *thread_ts {
+                                    all_messages.push(msg);
+                                } else if replies_oldest.is_some() {
+                                    let id = super::ids::message_row_id(
+                                        &self.connection_id,
+                                        &conv.id,
+                                        thread_ts,
+                                    );
+                                    db.edit_message_metadata(&id, |metadata| {
+                                        super::threads::set_reply_state(metadata, &msg)
+                                    })?;
+                                }
                             }
                             reply_cursor = resp
                                 .response_metadata
@@ -395,6 +407,11 @@ impl SlackConnector {
                     void_core::hooks::without_hooks_sync(|| db.upsert_messages(&batch))?;
                 } else {
                     db.upsert_messages(&batch)?;
+                }
+                for msg in &all_messages {
+                    if msg.subtype.as_deref() == Some(TOMBSTONE_SUBTYPE) {
+                        self.delete_stored_message(db, &conv.id, &msg.ts, read_at)?;
+                    }
                 }
                 progress.inc_secondary(batch.len() as u64);
                 if let Some(last) = batch.iter().map(|m| m.timestamp).max() {
@@ -640,7 +657,7 @@ impl SlackConnector {
 
     /// Thread roots (`thread_ts`) of messages stored for this conversation in
     /// the last [`THREAD_REFRESH_DAYS`] days.
-    fn recent_local_threads(
+    pub(super) fn recent_local_threads(
         &self,
         db: &Database,
         conversation_id: &str,

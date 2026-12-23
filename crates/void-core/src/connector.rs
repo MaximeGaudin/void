@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
-use crate::models::{ConnectorType, HealthStatus, Message, MessageContent};
+use crate::models::{ConnectorType, HealthStatus, Identity, Message, MessageContent};
 use crate::reactions::{ReactionChange, ReactionRequest};
 use crate::remote_changes::ApplyChange;
 
@@ -32,10 +32,29 @@ impl<'a> ForwardOptions<'a> {
     }
 }
 
+/// What [`Connector::fetch_thread`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FetchedThread {
+    /// Messages that were missing and are now stored.
+    pub stored: usize,
+    /// Messages missing here that were not stored, because the sync is to
+    /// deliver them: as new messages, with their hooks.
+    pub left_to_sync: usize,
+}
+
 #[async_trait]
 pub trait Connector: Send + Sync {
     fn connector_type(&self) -> ConnectorType;
     fn connection_id(&self) -> &str;
+
+    /// The user's own ids, when they are known without asking the service.
+    /// Recorded by the engine when the sync starts. An identity without ids is
+    /// for a connector nobody writes through (feeds): none of its messages is
+    /// the user's. Default: `None`; the connector calls
+    /// [`Database::learn_identity`] once the service told it.
+    fn own_identity(&self) -> Option<Identity> {
+        None
+    }
 
     /// Run the interactive authentication flow. Default: nothing to do
     /// (public feeds, or credentials taken from the config as they are).
@@ -166,6 +185,20 @@ pub trait Connector: Send + Sync {
         _options: ForwardOptions<'_>,
     ) -> anyhow::Result<String> {
         anyhow::bail!("Forward is not supported for {}", self.connector_type())
+    }
+
+    /// Read the thread that holds `message` from the service and store in `db`
+    /// the messages that are missing there. They are history: stored archived,
+    /// without hooks. Default: refused.
+    async fn fetch_thread(
+        &self,
+        _db: &Database,
+        _message: &Message,
+    ) -> anyhow::Result<FetchedThread> {
+        anyhow::bail!(
+            "void cannot read a thread again from {}: it only has what the sync stored",
+            self.connector_type()
+        )
     }
 
     /// Add or remove the user's emoji reaction on a message. Returns what

@@ -194,7 +194,8 @@ impl Database {
         tx.execute(
             "UPDATE messages SET
                  is_archived = MAX(is_archived, (SELECT is_archived FROM messages WHERE id = ?1)),
-                 is_saved = MAX(is_saved, (SELECT is_saved FROM messages WHERE id = ?1))
+                 is_saved = MAX(is_saved, (SELECT is_saved FROM messages WHERE id = ?1)),
+                 is_from_me = COALESCE(is_from_me, (SELECT is_from_me FROM messages WHERE id = ?1))
              WHERE id = ?2",
             params![old_id, kept],
         )?;
@@ -278,6 +279,7 @@ mod tests {
             metadata: None,
             context_id: None,
             context: None,
+            is_from_me: None,
         })
         .unwrap();
     }

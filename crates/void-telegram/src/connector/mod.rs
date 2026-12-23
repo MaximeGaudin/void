@@ -14,6 +14,8 @@ mod update_loop;
 #[cfg(test)]
 mod tests;
 
+pub use media::MAX_UPLOAD_BYTES;
+
 use std::sync::Arc;
 use std::time::Duration;
 

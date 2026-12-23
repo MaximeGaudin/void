@@ -484,8 +484,6 @@ async fn a_tombstone_deletes_the_message() {
         "channel": "C1", "message": {"type": "message", "subtype": "tombstone",
             "ts": "1741700000.000100", "user": "USLACKBOT", "text": "This message was deleted."}}});
     connector.handle_socket_event(&deleted, &db).await;
-    assert!(db
-        .get_message("test-slack-C1-1741700000.000100")
-        .unwrap()
-        .is_none());
+    let stored = db.get_message("test-slack-C1-1741700000.000100").unwrap();
+    assert!(stored.unwrap().is_deleted());
 }

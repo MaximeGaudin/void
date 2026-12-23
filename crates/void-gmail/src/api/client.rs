@@ -230,6 +230,22 @@ impl GmailApiClient {
         .await
     }
 
+    /// A message with only its header `name`.
+    pub async fn get_message_header(
+        &self,
+        message_id: &str,
+        name: &str,
+    ) -> Result<GmailMessage, GmailError> {
+        debug!(message_id, name, "gmail: get_message_header");
+        self.send_json(
+            quota::MESSAGES_GET_METADATA,
+            self.http
+                .get(self.url(&format!("messages/{}", seg(message_id))))
+                .query(&[("format", "metadata"), ("metadataHeaders", name)]),
+        )
+        .await
+    }
+
     pub async fn list_history(
         &self,
         start_history_id: &str,

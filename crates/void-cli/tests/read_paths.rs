@@ -178,6 +178,69 @@ fn message_reads_by_id_whatever_the_state() {
     assert_eq!(v["data"][3]["id"], "m2");
 }
 
+/// GH-226: every command that prints a message says who sent it, and `void me`
+/// says who the user is, `null` when void does not know.
+#[test]
+fn messages_say_who_sent_them_and_me_says_who_i_am() {
+    use void_core::models::Identity;
+    let store = SeededStore::new();
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = store.cmd().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let flag = |args: &[&str], id: &str| {
+        let found = json(args)["data"].as_array().unwrap().iter().find_map(|m| {
+            (m["id"] == id).then(|| m.get("is_from_me").expect("always there").clone())
+        });
+        found.unwrap_or_else(|| panic!("{id} not in {args:?}"))
+    };
+    let shows = [
+        (&["inbox"][..], "m1"),
+        (&["messages", "c-dm"], "m1"),
+        (&["message", "m1"], "m1"),
+        (&["search", "ZEBRAFISH"], "m1"),
+        (&["search", "--inbox"], "m1"),
+    ];
+    for (args, id) in shows {
+        assert_eq!(flag(args, id), serde_json::Value::Null, "{args:?}");
+    }
+    let connection = store.db().get_message("m1").unwrap().unwrap().connection_id;
+    let me = json(&["me"]);
+    assert_eq!(me["error"], serde_json::Value::Null);
+    let mine = |me: &serde_json::Value| {
+        let all = me["data"].as_array().unwrap();
+        let one = all
+            .iter()
+            .find(|c| c["connection_id"] == connection.as_str());
+        one.unwrap().clone()
+    };
+    assert_eq!(mine(&me)["ids"], serde_json::Value::Null);
+
+    let connector = store.db().get_message("m1").unwrap().unwrap().connector;
+    let identity = Identity::new(["alice@example.com".to_string(), "UALICE".to_string()])
+        .with_name(Some("Alice".into()));
+    store
+        .db()
+        .learn_identity(&connection, &connector, &identity)
+        .unwrap();
+    for (args, id) in shows {
+        assert_eq!(flag(args, id), true, "{args:?}");
+    }
+    assert_eq!(flag(&["message", "m2"], "m2"), false);
+    let found = json(&["search", "--from-me"]);
+    assert_eq!(found["pagination"]["total_elements"], 1);
+    assert_eq!(found["data"][0]["id"], "m1");
+    let me = mine(&json(&["me"]));
+    assert_eq!(me["connector"], connector.as_str());
+    assert_eq!(
+        me["ids"],
+        serde_json::json!(["alice@example.com", "UALICE"])
+    );
+    assert_eq!(me["name"], "Alice");
+    assert_eq!(me["avatar_url"], serde_json::Value::Null);
+}
+
 fn search_json(sb: &SeededStore, args: &[&str]) -> serde_json::Value {
     let out = sb.cmd().arg("search").args(args).output().unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");

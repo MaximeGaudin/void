@@ -248,6 +248,7 @@ pub(super) fn store(
             "author_profile_url": invitation.profile_url,
         })),
         context_id: Some(external_id),
+        is_from_me: Some(false),
         ..Message::new(
             CONNECTOR_ID,
             connection_id,
