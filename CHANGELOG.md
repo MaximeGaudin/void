@@ -30,13 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — your own direct messages and comments, sent from void, linkedin.com or your phone, no longer run `new_message` hooks (#226). They did, as void could not tell them from those of others.
 - **Search** — double quotes in a query make an exact phrase (`'"weekly report"'`); they were ignored (#231).
 - **Search** — accents no longer matter when the query is searched in the names of conversations (#231).
-- **MCP** — in remote store mode, a message archived through the `run` tool leaves the `inbox` tool at once. It could stay for 30 seconds.
-- **Setup** — "Edit config file" also keeps a `config.toml` that is a symbolic link.
-- **Send** — `--to "#name"` finds the conversation even when more than ten others have a name that contains it, and is an error when several conversations of the account have exactly that name: void sent to the most recent one without a word.
-- **Sync daemon** — stopping, or applying a change of `config.toml`, no longer waits ten seconds for the check of a service that does not answer.
-- **Sync** — `--allow-broken` also starts when every connection fails its check, for example at a boot without network, and syncs each one once it works.
-- **Snooze** — a snoozed Slack message that gets a first reply in a thread comes back, at once if the thread is in the inbox. Its snooze ended without it, and the message stayed archived.
-- **WhatsApp** — a muted contact whose two conversations are merged stays muted; the next start of the daemon showed it again. `void unmute` works on it too.
 
 ### Fixed
 
@@ -171,6 +164,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Messages** — `void send` and `void reply` take a file from stdin, with `--file - --file-name photo.jpg` and optionally `--file-type image/jpeg`, on Slack, Gmail, WhatsApp, Telegram, LinkedIn and iMessage (#229). It works with a remote store, and no copy is left, on either machine. Agents of hooks and MCP clients cannot use it. See [Files](docs/commands.md#files).
 - **Messages** — `--file` can be repeated on `void send` and `void reply` (#229). Slack and Gmail put the files in one message; the other services get one message per file, the text with the first. The result then has `ids` and `messages`; when a message fails after others were sent, `status` is `partial` and the exit code is not 0. The MCP tools take a list in `file`.
 - **Messages** — `--file` on a service that cannot carry files, such as Reddit, is an error; the file was dropped without a word (#229).
+- **MCP** — in remote store mode, a message archived through the `run` tool leaves the `inbox` tool at once. It could stay for 30 seconds.
+- **Setup** — "Edit config file" also keeps a `config.toml` that is a symbolic link.
+- **Send** — `--to "#name"` finds the conversation even when more than ten others have a name that contains it, and is an error when several conversations of the account have exactly that name: void sent to the most recent one without a word.
+- **Sync daemon** — stopping, or applying a change of `config.toml`, no longer waits ten seconds for the check of a service that does not answer.
+- **Sync** — `--allow-broken` also starts when every connection fails its check, for example at a boot without network, and syncs each one once it works.
+- **Snooze** — a snoozed Slack message that gets a first reply in a thread comes back, at once if the thread is in the inbox. Its snooze ended without it, and the message stayed archived.
+- **WhatsApp** — a muted contact whose two conversations are merged stays muted; the next start of the daemon showed it again. `void unmute` works on it too.
 
 ## [1.6.0] - 2026-12-23
 
