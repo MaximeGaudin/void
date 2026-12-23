@@ -216,9 +216,39 @@ impl Connector for NativeLinkedInConnector {
         let id = super::send::chat_id_from_conv_external(&self.connection_id, &conversation)?;
         self.send(Recipient::Conversation(&id), &content).await
     }
+
+    async fn archive(&self, _message: &str, conversation: &str) -> anyhow::Result<()> {
+        self.set_archived(conversation, true).await
+    }
+
+    /// LinkedIn archives whole conversations: one request for all messages.
+    async fn archive_batch(&self, _messages: &[&str], conversation: &str) -> anyhow::Result<()> {
+        self.set_archived(conversation, true).await
+    }
+
+    async fn unarchive(&self, _message: &str, conversation: &str) -> anyhow::Result<()> {
+        self.set_archived(conversation, false).await
+    }
+}
+
+/// The LinkedIn id of a conversation that can be archived there. The comments
+/// of a post cannot, nor can conversations synced through Unipile, whose ids
+/// are not LinkedIn's: those are archived in void only.
+fn archivable<'a>(connection_id: &str, conversation: &'a str) -> Option<&'a str> {
+    conversation
+        .strip_prefix(&format!("linkedin_{connection_id}_"))
+        .filter(|id| id.starts_with("2-"))
 }
 
 impl NativeLinkedInConnector {
+    async fn set_archived(&self, conversation: &str, archived: bool) -> anyhow::Result<()> {
+        if let Some(id) = archivable(&self.connection_id, conversation) {
+            let client = VoyagerClient::from_file(&self.cookies_file)?;
+            client.set_archived(id, archived).await?;
+        }
+        Ok(())
+    }
+
     async fn send(
         &self,
         recipient: Recipient<'_>,
@@ -660,6 +690,18 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{method, query_param_contains};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn only_linkedin_conversations_are_archived_there() {
+        assert_eq!(archivable("li", "linkedin_li_2-abc=="), Some("2-abc=="));
+        for other in [
+            "linkedin_li_post_ugcPost-12",
+            "linkedin_li_UnipileChat",
+            "linkedin_other_2-abc",
+        ] {
+            assert_eq!(archivable("li", other), None, "{other}");
+        }
+    }
 
     fn client(server: &MockServer, per_hour: usize) -> VoyagerClient {
         let limits = Limits {

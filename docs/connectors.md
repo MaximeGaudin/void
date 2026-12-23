@@ -148,13 +148,13 @@ Conversation ids differ from Unipile's: a connection that changes mode keeps its
 - **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB. Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it.
-- **Archived conversations** are stored as archived, so they stay out of `void inbox`.
+- **Archive** — `void archive` archives the whole conversation on LinkedIn too, and a snooze that ends puts it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated, the result has a `remote_error`: run the same command again. Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
 
 Limits, which cannot be raised in the configuration:
 
 - one request at a time, 5 to 12 seconds apart;
 - at most 40 requests per hour and 250 per day; a long first sync stops there and resumes later;
-- at most 20 messages or downloads per hour and 80 per day, counted apart so that a long sync does not hold back a reply;
+- at most 20 messages, downloads or archived conversations per hour and 80 per day, counted apart so that a long sync does not hold back a reply;
 - one poll of the focused inbox every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new; "Other" conversations and post comments every 2 hours, archived ones once a day;
 - if LinkedIn limits a request, a pause of 2 hours, doubled each time in a row up to 48;
 - if LinkedIn refuses the session, no request until you re-authenticate.

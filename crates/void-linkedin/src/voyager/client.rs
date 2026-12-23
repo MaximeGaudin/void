@@ -20,6 +20,7 @@ pub const BASE_URL: &str = "https://www.linkedin.com";
 
 const SEND_MESSAGE: &str =
     "/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage";
+const CONVERSATIONS: &str = "/voyager/api/voyagerMessagingDashMessengerConversations";
 const MESSAGING_GRAPHQL: &str = "/voyager/api/voyagerMessagingGraphQL/graphql";
 
 // Ids of the queries built into LinkedIn's own web client; they change when
@@ -256,6 +257,41 @@ impl VoyagerClient {
         }
         state.recorder.record("sent", &issues, true, None);
         Ok(sent.map_or(token, |sent| sent.value.id().to_string()))
+    }
+
+    /// Move a conversation to the archived list, or back to the inbox.
+    /// `linkedingo` stars conversations with the same request.
+    ///
+    /// Doing it twice changes nothing, so an uncertain answer is a plain
+    /// connection error, not [`LinkedInError::Unconfirmed`].
+    pub async fn set_archived(&self, id: &str, archived: bool) -> Result<(), LinkedInError> {
+        let mut state = self.state.lock().await;
+        let own_id = match state.session.member_id.clone() {
+            Some(id) => id,
+            None => self.me_locked(&mut state).await?.id().to_string(),
+        };
+        let action = if archived {
+            "addCategory"
+        } else {
+            "removeCategory"
+        };
+        let payload = serde_json::json!({
+            "conversationUrns":
+                [format!("urn:li:msg_conversation:(urn:li:fsd_profile:{own_id},{id})")],
+            "category": "ARCHIVE",
+        });
+        let request = self
+            .http
+            .post(format!("{}{CONVERSATIONS}?action={action}", self.base_url))
+            .header("content-type", "text/plain;charset=UTF-8")
+            .body(payload.to_string());
+        match self.deliver(&mut state, Use::Send, request).await {
+            Ok(_) => Ok(()),
+            Err(LinkedInError::Unconfirmed(e) | LinkedInError::Rejected(e)) => Err(
+                LinkedInError::Connection(format!("the conversation was not moved: {e}")),
+            ),
+            Err(e) => Err(e),
+        }
     }
 
     /// Reply publicly to a comment of a post. `thread` is [`Post::thread`],
@@ -1038,6 +1074,53 @@ mod tests {
         let sent = sent_payloads(&server).await;
         assert_eq!(sent[0]["conversationState"], "ACCEPTED");
         assert!(sent[1].get("conversationState").is_none());
+    }
+
+    #[tokio::test]
+    async fn archiving_moves_the_conversation_and_back() {
+        let server = MockServer::start().await;
+        for action in ["addCategory", "removeCategory"] {
+            Mock::given(method("POST"))
+                .and(path(CONVERSATIONS))
+                .and(query_param("action", action))
+                .and(header("csrf-token", "b"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let c = sender(&server, &dir);
+        c.set_archived("2-c==", true).await.unwrap();
+        c.set_archived("2-c==", false).await.unwrap();
+        for sent in sent_payloads(&server).await {
+            assert_eq!(
+                sent,
+                serde_json::json!({"category": "ARCHIVE", "conversationUrns":
+                    ["urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c==)"]})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_archive_does_not_speak_of_a_message() {
+        for status in [400, 403, 429, 500] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let c = sender(&server, &dir);
+            let err = c.set_archived("2-c", true).await.unwrap_err();
+            let expected = match status {
+                429 => matches!(err, LinkedInError::Throttled),
+                _ => matches!(err, LinkedInError::Connection(_)),
+            };
+            assert!(expected, "{status}: {err:?}");
+            assert_eq!(c.check_limits().await.is_err(), status == 429, "{status}");
+        }
     }
 
     /// The user must know whether the message left, and it is never sent
