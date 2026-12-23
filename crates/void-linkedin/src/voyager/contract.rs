@@ -344,6 +344,8 @@ pub(super) struct PageSpec {
     /// Whether the cursor of the request was kept for long: a refusal is then
     /// about it, and not reported as a change of the API.
     pub old_cursor: bool,
+    /// Whether a page of which nothing can be read may be about its content.
+    pub may_be_odd: bool,
 }
 
 pub(super) const CONVERSATIONS: PageSpec = PageSpec {
@@ -354,6 +356,7 @@ pub(super) const CONVERSATIONS: PageSpec = PageSpec {
     ordered_by: Some("lastActivityAt"),
     essential: true,
     old_cursor: false,
+    may_be_odd: false,
 };
 /// The same list, read past the recent conversations.
 pub(super) const OLDER_CONVERSATIONS: PageSpec = PageSpec {
@@ -385,6 +388,7 @@ pub(super) const POSTS: PageSpec = PageSpec {
     ordered_by: None,
     essential: false,
     old_cursor: false,
+    may_be_odd: false,
 };
 /// Same.
 pub(super) const INVITATIONS: PageSpec = PageSpec {
@@ -395,6 +399,7 @@ pub(super) const INVITATIONS: PageSpec = PageSpec {
     ordered_by: None,
     essential: false,
     old_cursor: false,
+    may_be_odd: false,
 };
 pub(super) const COMMENTS: PageSpec = PageSpec {
     name: "comments",
@@ -404,6 +409,7 @@ pub(super) const COMMENTS: PageSpec = PageSpec {
     ordered_by: None,
     essential: false,
     old_cursor: false,
+    may_be_odd: false,
 };
 pub(super) const MESSAGES_BEFORE: PageSpec = PageSpec {
     name: "messages",
@@ -413,6 +419,7 @@ pub(super) const MESSAGES_BEFORE: PageSpec = PageSpec {
     ordered_by: None,
     essential: true,
     old_cursor: false,
+    may_be_odd: true,
 };
 pub(super) const MESSAGES_PREVIOUS: PageSpec = PageSpec {
     name: "previous_messages",
@@ -422,6 +429,7 @@ pub(super) const MESSAGES_PREVIOUS: PageSpec = PageSpec {
     ordered_by: None,
     essential: true,
     old_cursor: false,
+    may_be_odd: true,
 };
 
 pub(super) enum Page<T> {

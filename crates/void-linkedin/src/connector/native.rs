@@ -1118,7 +1118,7 @@ impl Walk<'_> {
         loop {
             skipped += page.skipped;
             let reached = page.elements.iter().any(|m| m.delivered_at < span.since);
-            let empty = page.elements.is_empty();
+            let empty = page.elements.is_empty() && page.skipped == 0;
             messages.extend(page.elements);
             let previous = page.metadata.prev_cursor.filter(|c| !c.is_empty());
             let Some(previous) =

@@ -35,6 +35,10 @@ const QUERY_MESSAGES_PREVIOUS: &str = "messengerMessages.34c9888be71c8010fecfb57
 /// Responses without data in a row that are no longer put down to a limit.
 const NO_DATA_STRIKES: u32 = 3;
 
+/// Pages of messages in a row that void cannot read at all, which are no
+/// longer put down to one conversation.
+const UNREADABLE_STRIKES: u32 = 3;
+
 /// Not in `linkedingo`, which has no posts. Same for the paths below.
 const QUERY_COMMENTS: &str = "voyagerSocialDashComments.59bca422f480a4cc0ce56ccd81181488";
 const ADD_COMMENT: &str = "/voyager/api/voyagerSocialDashNormComments\
@@ -98,6 +102,8 @@ pub(super) struct State {
     source: Option<Source>,
     limiter: Limiter,
     pub(super) recorder: Recorder,
+    /// Pages in a row of which nothing could be read.
+    unreadable: u32,
 }
 
 struct Source {
@@ -190,6 +196,7 @@ impl VoyagerClient {
                 }),
                 limiter: Limiter::new(limits, cookies_file),
                 recorder: Recorder::new(cookies_file),
+                unreadable: 0,
             }),
         })
     }
@@ -716,7 +723,15 @@ impl VoyagerClient {
                     .recorder
                     .record(spec.name, &issues, conclusive, Some(&root));
                 if page.elements.is_empty() && page.skipped > 0 {
-                    return Err(state.changed(&issues, spec.essential));
+                    // A conversation may hold nothing but one odd message.
+                    state.unreadable += 1;
+                    if !spec.may_be_odd || state.unreadable >= UNREADABLE_STRIKES {
+                        return Err(state.changed(&issues, spec.essential));
+                    }
+                    return Ok(page);
+                }
+                if conclusive {
+                    state.unreadable = 0;
                 }
                 state.limiter.succeeded();
                 Ok(page)
@@ -1275,6 +1290,31 @@ mod tests {
         let renewed = Session::parse("li_at=renewed; JSESSIONID=b").ok().unwrap();
         renewed.save_renewed(&file).unwrap();
         assert!(c.me().await.is_ok());
+    }
+
+    /// A conversation with nothing but a message void does not know says little
+    /// about the others; several in a row do.
+    #[tokio::test]
+    async fn one_unreadable_conversation_pauses_nothing() {
+        let odd = serde_json::json!({"entityUrn": "urn:li:msg_message:(a,b)", "sentAt": 1});
+        let body = serde_json::json!({"data": {
+            "messengerMessagesByAnchorTimestamp": {"elements": [odd]}}});
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(u64::from(UNREADABLE_STRIKES))
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        for _ in 1..UNREADABLE_STRIKES {
+            let page = c.messages_before("urn:c", 1).await.unwrap();
+            assert_eq!((page.elements.len(), page.skipped), (0, 1));
+            assert!(c.check_limits().await.is_ok());
+        }
+        assert!(c.api_report().await.is_breaking());
+        let refused = c.messages_before("urn:c", 1).await;
+        assert!(matches!(refused, Err(LinkedInError::ApiChanged(_))));
+        assert!(c.check_limits().await.is_err());
     }
 
     /// Every HTTP status is either retried later, a pause, a refusal or a
