@@ -205,20 +205,8 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                 }
                 issues += usize::from(push.problem);
             }
-            if let Some(poll) = db
-                .as_ref()
-                .and_then(|db| crate::service::health::last_poll(db, &conn_config.id))
-            {
-                let line = crate::service::health::poll_line(&poll);
-                if poll.consecutive_failures > 0 {
-                    say!("         [WARN] {line}");
-                } else if ui::styled() {
-                    ui::detail(0, &line);
-                } else {
-                    eprintln!("         {line}");
-                }
-            }
             if let Some(db) = &db {
+                report_last_poll(db, &conn_config.id, "");
                 report_waiting_changes(db, &conn_config.id);
                 report_emoji(db, &conn_config.id);
             }
@@ -333,6 +321,21 @@ fn report_waiting_changes(db: &Database, connection_id: &str) {
     }
 }
 
+/// `prefix` names the connection where the line does not follow it.
+fn report_last_poll(db: &Database, connection_id: &str, prefix: &str) {
+    let Some(poll) = crate::service::health::last_poll(db, connection_id) else {
+        return;
+    };
+    let line = format!("{prefix}{}", crate::service::health::poll_line(&poll));
+    if poll.consecutive_failures > 0 {
+        say!("         [WARN] {line}");
+    } else if ui::styled() {
+        ui::detail(0, &line);
+    } else {
+        eprintln!("         {line}");
+    }
+}
+
 /// Not an issue either: the rest of the connection works.
 fn report_emoji(db: &Database, connection_id: &str) {
     if let Some(warning) = crate::service::health::emoji_warning(db, connection_id) {
@@ -415,6 +418,7 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
                 eprintln!("  Conversations: {conv_count}");
             }
             for connection in &crate::context::config().connections {
+                report_last_poll(&db, &connection.id, &format!("{}: ", connection.id));
                 report_waiting_changes(&db, &connection.id);
                 report_emoji(&db, &connection.id);
             }

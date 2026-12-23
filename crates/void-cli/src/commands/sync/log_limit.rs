@@ -1,6 +1,6 @@
 //! Keep the daemon's log from filling the disk.
 //!
-//! The daemon writes to stderr, which `void sync --daemon` or a service
+//! The daemon writes to stderr, which `void sync start --daemon` or a service
 //! manager points at a file. That file is inherited and stays open, so it
 //! cannot be renamed away: past the limit it is copied to `<log>.1`, replacing
 //! the previous copy, then emptied in place.

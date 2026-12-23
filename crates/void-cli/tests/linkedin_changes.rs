@@ -83,7 +83,7 @@ fn a_change_that_waits_is_not_an_error() {
         let wait = at.timestamp() - chrono::Utc::now().timestamp();
         assert!((3_500..=3_602).contains(&wait), "{row}");
         let note = row["note"].as_str().unwrap();
-        assert!(note.contains("void sync --daemon"), "{note}");
+        assert!(note.contains("void sync start --daemon"), "{note}");
     }
 
     // Taken back before it was sent: nothing is left to do.

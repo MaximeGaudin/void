@@ -641,17 +641,21 @@ pub fn standard_emoji(search: Option<&str>) -> Value {
     json_wrap(rows)
 }
 
-pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result<Value> {
-    let connector = resolve_connector_filter(query.connector)?;
-    let offset = parse_page(query.size, query.page)?;
-
+/// `[start, end)` of the events `query` asks for, as Unix timestamps.
+pub fn calendar_window(query: &CalendarQuery<'_>) -> anyhow::Result<(i64, i64)> {
     // `week`: Monday to Sunday of the current week, as whole days.
     let week = query.week.then(|| week_days(Local::now().date_naive()));
     let (day, from, to) = match &week {
         Some((monday, sunday)) => (None, Some(monday.as_str()), Some(sunday.as_str())),
         None => (query.day, query.from, query.to),
     };
-    let (start, end) = time_args::calendar_window_at(day, from, to, &Local::now())?;
+    time_args::calendar_window_at(day, from, to, &Local::now())
+}
+
+pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result<Value> {
+    let connector = resolve_connector_filter(query.connector)?;
+    let offset = parse_page(query.size, query.page)?;
+    let (start, end) = calendar_window(query)?;
     // Both the window and the store's comparison are half-open
     // (`start_at < to`): pass the exclusive end as is.
     let (events, total) = db.list_events_paginated(

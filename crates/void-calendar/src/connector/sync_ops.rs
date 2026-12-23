@@ -26,31 +26,17 @@ impl CalendarConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(CalendarApiClient::with_base_url("test-token", base_url));
         }
-        let cached = self
+        super::migrate_legacy_token(&self.store_path, &self.connection_id);
+        let token = self
             .token
-            .lock()
-            .expect("token mutex")
-            .clone()
-            .filter(|t| !t.expires_within(60));
-        let token = match cached {
-            Some(token) => token,
-            None => {
-                super::migrate_legacy_token(&self.store_path, &self.connection_id);
-                let token = void_gmail::auth::fresh_token_at(
-                    &self.http,
-                    &super::calendar_token_path(&self.store_path, &self.connection_id),
-                    &self.connection_id,
-                    self.credentials_file.as_deref(),
-                )
-                .await?;
-                *self.token.lock().expect("token mutex") = Some(token.clone());
-                token
-            }
-        };
-        Ok(CalendarApiClient::with_http(
-            self.http.clone(),
-            &token.access_token,
-        ))
+            .get(
+                &self.http,
+                &super::calendar_token_path(&self.store_path, &self.connection_id),
+                &self.connection_id,
+                self.credentials_file.as_deref(),
+            )
+            .await?;
+        Ok(CalendarApiClient::with_http(self.http.clone(), &token))
     }
 
     /// Remember the account's address, which is the primary calendar's id, for
@@ -524,6 +510,10 @@ impl CalendarConnector {
             .filter(|c| cal_ids.contains(&c.as_str()))
         {
             if let Err(e) = self.sync_calendar(&api, db, cal_id).await {
+                let status = e.downcast_ref::<CalendarError>().and_then(|e| e.status());
+                if status == Some(reqwest::StatusCode::UNAUTHORIZED) {
+                    self.token.refused();
+                }
                 errors.push(format!("{cal_id}: {e:#}"));
             }
         }

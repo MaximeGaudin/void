@@ -61,9 +61,7 @@ pub struct GmailConnector {
     http: reqwest::Client,
     /// The store backing the shared rate limiter, opened once.
     limiter_store: std::sync::OnceLock<Option<std::sync::Arc<void_core::db::Database>>>,
-    /// The current access token, so a poll does not re-read the token file
-    /// until it is about to expire.
-    token: std::sync::Mutex<Option<auth::TokenCache>>,
+    token: auth::AccessToken,
     /// Opt-in IMAP IDLE push trigger (`push = "imap_idle"`); `None` = poll only.
     push: Option<PushSettings>,
     /// What the push task shares with the sync loop.
@@ -92,7 +90,7 @@ impl GmailConnector {
             account: std::sync::Mutex::new(None),
             http: crate::api::build_http_client(),
             limiter_store: std::sync::OnceLock::new(),
-            token: std::sync::Mutex::new(None),
+            token: auth::AccessToken::default(),
             push: None,
             push_state: push::PushState::default(),
             #[cfg(test)]

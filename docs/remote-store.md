@@ -10,7 +10,7 @@ Configure and run sync as usual:
 
 ```bash
 void setup
-void sync --daemon
+void sync start --daemon
 ```
 
 A starter server config lives at [`scripts/server-config.toml.example`](../scripts/server-config.toml.example).

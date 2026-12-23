@@ -91,7 +91,7 @@ Wire `build` to your connector's `::new()`, `setup` to `commands::setup::acme::s
 
 - `parse_settings` — validate required keys at config load
 - `show_config` — redacted display for `void setup` (use `redact_token` for secrets)
-- `session_files` — paths to rename/delete on connection rename or `--clear-connector`, always in the same order
+- `session_files` — paths to rename/delete on connection rename or `void sync clear --connector`, always in the same order
 
 "Re-authenticate a connection" runs `authenticate()` again by default. Set `reauth_prompt` to ask for a new token kept in the settings (GitHub, Slack), or `reauth` to run the whole flow when credentials live in a session file (LinkedIn's browser mode).
 

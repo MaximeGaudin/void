@@ -90,6 +90,15 @@ pub(crate) fn save_numbered(
             files.len()
         );
     }
+    if void_core::store::is_staged_download(dir) {
+        // For a client of this store, which pulls back one file. Without this
+        // its user reads that files were saved, in a folder of this machine.
+        anyhow::bail!(
+            "in remote store mode a message with several files is downloaded one file at a \
+             time: pass --index N, from 0 to {}",
+            files.len().saturating_sub(1)
+        );
+    }
     // Before the directory is created, which an agent may not do anywhere.
     crate::service::guard::check_download_target(dir)?;
     std::fs::create_dir_all(dir)?;
@@ -219,6 +228,20 @@ mod tests {
             assert!(err.contains("--index"), "{err}");
         }
         assert!(!std::path::Path::new("-").exists());
+    }
+
+    /// A client of a remote store pulls back one file: say so before any other
+    /// file is reported as saved.
+    #[test]
+    fn several_files_are_refused_to_a_remote_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let out = staging.join("0b9a3c1e-7f0e-4d8e-9a53-2f1f6f0f7c11-photos");
+        let file = || ("a.txt".to_string(), Ok(b"x".to_vec()));
+        let result = save_numbered(out.to_str().unwrap(), vec![file(), file()]);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("--index N, from 0 to 1"), "{error}");
+        assert!(!staging.exists());
     }
 
     #[test]

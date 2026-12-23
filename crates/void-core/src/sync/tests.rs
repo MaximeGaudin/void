@@ -246,13 +246,19 @@ async fn cancellation_stops_the_connectors() {
 }
 
 #[tokio::test]
-async fn run_with_no_connectors_returns() {
+async fn run_with_no_connectors_waits_for_the_stop() {
     let dir = temp_store_dir("empty");
     let db = Arc::new(Database::open_in_memory().unwrap());
 
     let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
     let engine = SyncEngine::new(vec![], db);
-    engine.run_supervised(CancellationToken::new(), &lock).await;
+    let cancel = CancellationToken::new();
+    let run = engine.run_supervised(cancel.clone(), &lock);
+    tokio::pin!(run);
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut run).await;
+    assert!(early.is_err(), "snoozes still have to end");
+    cancel.cancel();
+    run.await;
 
     std::fs::remove_dir_all(&dir).ok();
 }

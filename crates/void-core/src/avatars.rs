@@ -51,7 +51,7 @@ pub struct Round {
     pub spacing: Duration,
 }
 
-/// Pseudo-connection holding the answers, so that `void sync --status` does
+/// Pseudo-connection holding the answers, so that `void sync status` does
 /// not list one entry per contact.
 fn namespace(connection_id: &str) -> String {
     format!("{connection_id}/avatar")

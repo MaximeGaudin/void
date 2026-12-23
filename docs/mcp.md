@@ -18,7 +18,7 @@ void --store /path/to/store --config /path/to/config.toml mcp
 
 **Important:** stdout is reserved for the JSON-RPC stream. Do not wrap `void mcp` in scripts that print to stdout.
 
-Ensure `void sync --daemon` is running so the local SQLite cache stays current.
+Ensure `void sync start --daemon` is running so the local SQLite cache stays current.
 
 ## Client configuration
 
@@ -71,7 +71,7 @@ Calendar, LinkedIn, GitHub, HN, Google News, Reddit, …) into one local inbox.
 - Confirm with the user before sending external messages or deleting anything.
 - For commands without a named tool, use `run` with a CLI args array
   (e.g. `["calendar","create",...]`, `["hook","list"]`).
-- Reads come from a local cache kept fresh by `void sync --daemon`.
+- Reads come from a local cache kept fresh by `void sync start --daemon`.
 
 Start by calling `inbox` and summarize what needs attention.
 Optional focus: prioritize anything related to <connector or topic>.

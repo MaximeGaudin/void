@@ -235,6 +235,33 @@ async fn a_connection_down_at_a_restart_is_synced_later() {
     daemon.await.unwrap().unwrap();
 }
 
+/// A config left without a usable connection does not hold back the snoozes of
+/// the one it had.
+#[tokio::test]
+async fn snoozes_end_while_no_connection_is_usable() {
+    use void_core::test_fixtures::{make_conversation, make_message};
+    let (h, params) = Harness::new(&config_text(&[("hn", "hackernews")], ""));
+    h.db.upsert_conversation(&make_conversation("c1", "hn", "c1"))
+        .unwrap();
+    let message = make_message("m1", "c1", "hn", "x", chrono::Utc::now().timestamp());
+    h.db.upsert_message(&message).unwrap();
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:hn").await;
+    // Due once the connection is gone.
+    let now = chrono::Utc::now().timestamp();
+    h.db.archive_until(&message, now, now + 5).unwrap();
+    write_config(&h.config, &config_text(&[("broken-gh", "github")], ""));
+    h.wait_for("stop:hn").await;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while h.db.get_message("m1").unwrap().unwrap().is_archived {
+        assert!(Instant::now() < deadline, "the snooze did not end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h.shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+}
+
 /// At start, it is an error without --allow-broken.
 #[tokio::test]
 async fn a_connection_down_at_start_needs_allow_broken() {
