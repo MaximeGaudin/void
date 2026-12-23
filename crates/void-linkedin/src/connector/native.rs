@@ -57,6 +57,11 @@ const FROM_KEY: &str = "linkedin_native_from_";
 const REST_KEY: &str = "linkedin_native_rest_";
 const SHOWN_KEY: &str = "linkedin_native_shown_";
 
+/// A conversation cut after that many pages goes on from there, even if some
+/// messages could not be read: starting over could take all the requests of
+/// each hour, and never end.
+const MANY_PAGES: u32 = 10;
+
 /// Pages of older archived conversations looked at each day, to find those
 /// archived on LinkedIn since void read them.
 const OLDER_ARCHIVED_PAGES: u32 = 5;
@@ -1064,6 +1069,7 @@ impl Walk<'_> {
         let mut page = self.client.messages_before(urn, span.before).await?;
         let mut cursor: Option<String> = None;
         let mut skipped = 0;
+        let mut pages = 1;
         let mut is_cut = false;
         let mut stopped = None;
         loop {
@@ -1082,7 +1088,10 @@ impl Walk<'_> {
                 break;
             }
             match self.client.messages_previous(urn, &previous).await {
-                Ok(next) => page = next,
+                Ok(next) => {
+                    page = next;
+                    pages += 1;
+                }
                 Err(e) => {
                     is_cut = true;
                     stopped = Some(e.into());
@@ -1094,7 +1103,11 @@ impl Walk<'_> {
         messages.sort_by_key(|m| m.delivered_at);
         let first = messages.first().map(|m| m.delivered_at);
         self.store_messages(reading, &messages, span, old)?;
-        let left = if skipped > 0 {
+        let goes_on = is_cut && pages >= MANY_PAGES;
+        if skipped > 0 && goes_on {
+            tracing::warn!(skipped, "LinkedIn messages that void cannot read are left out");
+        }
+        let left = if skipped > 0 && !goes_on {
             Left::Unreadable
         } else if is_cut {
             Left::Rest(Rest {
@@ -1821,6 +1834,11 @@ pub(super) mod tests {
 
     /// `count` messages of `2-c`, one a minute, the last one at `last`, by pages of 20.
     async fn mount_long_conversation(server: &MockServer, count: i64, last: i64) {
+        mount_odd_conversation(server, count, last, 0).await;
+    }
+
+    /// The same, where void does not understand the message of `odd`.
+    async fn mount_odd_conversation(server: &MockServer, count: i64, last: i64, odd: i64) {
         mount_inbox(server, &["2-c"], last).await;
         Mock::given(method("GET"))
             .and(query_param_contains("queryId", "messengerMessages"))
@@ -1837,9 +1855,10 @@ pub(super) mod tests {
                 let elements: Vec<_> = page
                     .iter()
                     .map(|at| {
+                        let time = if *at == odd { "sentAt" } else { "deliveredAt" };
                         json!({"entityUrn":
                                    format!("urn:li:msg_message:(urn:li:fsd_profile:ME,m{at})"),
-                               "body": {"text": "hello"}, "deliveredAt": at})
+                               "body": {"text": "hello"}, time: at})
                     })
                     .collect();
                 let cursor = page.last().map(i64::to_string);
@@ -1893,6 +1912,25 @@ pub(super) mod tests {
         walk(&client(&server, 4), &db).poll(15).await.unwrap();
         let after = server.received_requests().await.unwrap().len();
         assert_eq!(after - before, 1);
+    }
+
+    /// A message void does not understand must not have hundreds of others read
+    /// again each hour.
+    #[tokio::test]
+    async fn a_long_conversation_with_an_unreadable_message_ends() {
+        let server = MockServer::start().await;
+        let last = chrono::Utc::now().timestamp_millis() - 1_000;
+        mount_odd_conversation(&server, 500, last, last - 60_000).await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let mut hours = 1;
+        // The list of conversations, then 14 of the 25 pages.
+        while walk(&client(&server, 15), &db).poll(15).await.is_err() {
+            hours += 1;
+            assert!(hours < 5);
+        }
+        let stored = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
+        assert_eq!((stored.len(), hours), (499, 2));
     }
 
     /// More new messages than the requests left: the others are new too when
