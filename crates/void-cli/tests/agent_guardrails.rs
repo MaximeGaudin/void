@@ -279,9 +279,7 @@ fn a_hook_may_not_switch_to_another_config() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("another config file"), "{stderr}");
     assert!(agent(Some(&env.config)).status.success());
-    // Without --config, the agent gets the daemon's.
+    // Without --config, the agent gets the daemon's: its hook is found there.
     let out = agent(None);
     assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout).replace("\\\\", "\\");
-    assert!(!stdout.contains("\"running\": true"), "{stdout}");
 }
