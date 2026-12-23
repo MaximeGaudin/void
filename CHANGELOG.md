@@ -137,6 +137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, after `linkedin_backfill_days` was raised, a new message in an old conversation no longer runs `new_message` hooks for the older messages read with it.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
 - **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.
+- **Slack** — messages missed while void was stopped are read even when none is stored, for example in a quiet workspace after `retention_days`.
 - **Slack** — hooks run for messages sent during the first import, and for those missed in a new conversation when another one can never be read.
 - **Slack** — a message that is edited while void catches up keeps its new text.
 - **Slack** — a message without replies that was deleted while void was stopped or offline becomes a deleted message at the next start or reconnection. It stayed in the inbox with its text. A thread deleted meanwhile no longer makes void read its conversation again and again.

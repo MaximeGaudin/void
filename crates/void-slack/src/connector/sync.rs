@@ -130,14 +130,12 @@ impl SlackConnector {
     /// failed) start from the older of the newest stored message and the
     /// 7-day backfill window.
     pub(crate) async fn catch_up(&self, db: &Database) -> anyhow::Result<usize> {
+        let window_start = self.backfill_window_start();
+        // Nothing stored: a quiet workspace, or all past retention.
         let latest = db.latest_message_timestamp(&self.connection_id, "slack")?;
-        let oldest_ts = match latest {
-            Some(ts) => ts.min(self.backfill_window_start()).to_string(),
-            None => {
-                info!(connection_id = %self.connection_id, "no previous messages found, skipping catch-up");
-                return Ok(0);
-            }
-        };
+        let oldest_ts = latest
+            .map_or(window_start, |ts| ts.min(window_start))
+            .to_string();
 
         info!(connection_id = %self.connection_id, since = %oldest_ts, "catching up missed Slack messages");
         self.fetch_history(db, &oldest_ts, "catch-up").await
