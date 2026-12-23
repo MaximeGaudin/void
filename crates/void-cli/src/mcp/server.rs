@@ -82,7 +82,7 @@ macro_rules! tool_try {
 /// in remote mode when the snapshot may be stale), so a long-running server
 /// applies the current `[mcp]` rules and connections.
 fn live() -> Result<std::sync::Arc<void_core::store::ResolvedContext>, CallToolResult> {
-    crate::context::current().map_err(tool_err)
+    crate::context::current().map_err(tool_failure)
 }
 
 fn require_local_store_for_writes() -> Option<CallToolResult> {
@@ -239,10 +239,23 @@ fn tool_err(err: impl std::fmt::Display) -> CallToolResult {
     json_result(serde_json::json!({ "data": serde_json::Value::Null, "error": err.to_string() }))
 }
 
+/// [`tool_err`] with the causes, as the CLI prints them.
+fn tool_failure(err: anyhow::Error) -> CallToolResult {
+    let mut text = err.to_string();
+    for cause in err.chain().skip(1).map(|c| c.to_string()) {
+        // Many errors quote their cause already.
+        if !text.contains(&cause) {
+            text.push_str(": ");
+            text.push_str(&cause);
+        }
+    }
+    tool_err(text)
+}
+
 fn service_result(result: anyhow::Result<serde_json::Value>) -> CallToolResult {
     match result {
         Ok(value) => json_result(value),
-        Err(e) => tool_err(e),
+        Err(e) => tool_failure(e),
     }
 }
 
@@ -440,7 +453,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(result) => Ok(exec_to_tool_result(result)),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -466,7 +479,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(result) => Ok(json_result(result.envelope())),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -492,7 +505,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(result) => Ok(json_result(result.envelope())),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -518,7 +531,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(data) => Ok(tool_ok(data)),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -544,7 +557,7 @@ impl VoidMcpServer {
             Ok(ts) => Ok(tool_ok(serde_json::json!({
                 "message_id": ts, "ts": ts, "id": params.0.message_id
             }))),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -570,7 +583,7 @@ impl VoidMcpServer {
         .await
         {
             Ok(id) => Ok(json_result(OutboundResult::immediate(id).envelope())),
-            Err(e) => Ok(tool_err(e)),
+            Err(e) => Ok(tool_failure(e)),
         }
     }
 
@@ -1107,6 +1120,23 @@ mod tests {
             child_store_arg(false, None, "/local/store".into()),
             Some(PathBuf::from("/local/store"))
         );
+    }
+
+    #[test]
+    fn a_failure_says_why_once() {
+        let text = |err| {
+            let result = serde_json::to_value(tool_failure(err)).unwrap();
+            let envelope = result["content"][0]["text"].as_str().unwrap();
+            let envelope: serde_json::Value = serde_json::from_str(envelope).unwrap();
+            envelope["error"].as_str().unwrap().to_string()
+        };
+        let missing = || std::io::Error::other("no such file");
+        assert_eq!(
+            text(anyhow::Error::from(missing()).context("failed to stat file x")),
+            "failed to stat file x: no such file"
+        );
+        let quoted = void_core::error::ConfigError::from(missing());
+        assert_eq!(text(quoted.into()), "I/O error: no such file");
     }
 
     #[test]

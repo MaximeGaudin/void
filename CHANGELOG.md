@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Forward** — a message is only forwarded from the account that received it, as replies are. When that account is no longer in `config.toml` it is an error; void tried another account of the same service.
 - **MCP** — `slack_saved` takes `limit`, as the other read tools do; it was ignored.
 - **MCP** — `run` returns the rows of a batch where some items failed (`archive`, `snooze`, `message`…), with `error` set; they were text inside `error`.
+- **MCP** — errors say what caused them, as on the command line ("failed to stat file x: No such file or directory").
 
 ## [1.6.0] - 2026-12-23
 
