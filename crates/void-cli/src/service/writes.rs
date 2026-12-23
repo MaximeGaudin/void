@@ -520,7 +520,7 @@ fn store_reaction(db: &Database, message_id: &str, change: Option<&ReactionChang
 /// connection with a session waits for the endpoint, up to `daemon.wait`. The
 /// endpoint comes back before the connection does: a refusal because it is not
 /// connected yet is waited for too, since nothing was sent.
-async fn via_daemon_or_direct<T, R, RF, D, DF>(
+pub(crate) async fn via_daemon_or_direct<T, R, RF, D, DF>(
     daemon: Daemon<'_>,
     rpc: R,
     direct: D,
@@ -552,7 +552,7 @@ where
             Err(e) if tokio::time::Instant::now() >= give_up => {
                 return Err(e.context(format!(
                     "the sync daemon is running but did not answer within {}s, so nothing was \
-                     sent. It may be starting: try again, or run `void sync restart`",
+                     done. It may be starting: try again, or run `void sync restart`",
                     daemon.wait.as_secs()
                 )));
             }
@@ -570,7 +570,7 @@ const DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The daemon a write may go through.
-struct Daemon<'a> {
+pub(crate) struct Daemon<'a> {
     store_path: &'a Path,
     /// Whether the connection keeps a session that two processes must not
     /// use at once.
@@ -585,9 +585,17 @@ impl<'a> Daemon<'a> {
     ) -> Self {
         let connector = connection.connector_type.as_str();
         Self {
-            store_path,
             has_session: [void_whatsapp::CONNECTOR_ID, void_telegram::CONNECTOR_ID]
                 .contains(&connector),
+            ..Self::with_session(store_path)
+        }
+    }
+
+    /// For a connection known to keep a session.
+    pub(crate) fn with_session(store_path: &'a Path) -> Self {
+        Self {
+            store_path,
+            has_session: true,
             wait: DAEMON_WAIT,
         }
     }
