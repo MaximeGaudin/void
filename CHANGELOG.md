@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **WhatsApp** — messages edited or deleted for everyone after they were received are updated or deleted in the store too. A group message deleted by an admin is deleted once WhatsApp confirms that they are an admin.
 - **WhatsApp** — the text sent with a document (`--file` and `--message`) is no longer lost: it is the document's caption. With an audio file, which cannot have one, it follows as a second message.
+- **WhatsApp** — a quoted reply (`void reply --in-thread`) carries the author and the text of the message it quotes.
 - **WhatsApp** — the reactions of messages imported with the history are imported too.
 - **WhatsApp** — history received while messages arrive no longer resets the name, date and unread count of a conversation.
 - **WhatsApp** — group messages that WhatsApp sends again together with an encryption key are no longer dropped.

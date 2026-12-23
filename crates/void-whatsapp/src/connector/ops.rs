@@ -11,10 +11,11 @@ use void_core::reactions::{ReactionChange, ReactionRequest};
 use wa_rs::client::Client;
 use wa_rs::send::SendOptions;
 use wa_rs::Jid;
-use wa_rs_proto::whatsapp::{ContextInfo, Message as WaMessage};
+use wa_rs_proto::whatsapp::Message as WaMessage;
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, text_after_file, upload_and_build_media_message};
+use super::quote::quote_context;
 use super::reaction::{build_reaction, own_reaction, reaction_emoji};
 use super::self_chat::OwnIdentity;
 use super::send::{address_dm_by_phone, build_wa_message, normalize_recipient, parse_jid};
@@ -146,9 +147,16 @@ impl WhatsAppConnector {
         let self_chat = identity.should_route_as_self_chat(target);
         let (chat_jid, jid) = self.address(&client, &identity, target).await?;
 
-        let context_info = quote.map(|id| ContextInfo {
-            stanza_id: Some(id),
-            ..Default::default()
+        let db = self.store_db.lock().expect("mutex").clone();
+        let context_info = quote.map(|id| {
+            quote_context(
+                db.as_deref(),
+                &self.config_id,
+                &identity,
+                &chat_jid,
+                &jid,
+                id,
+            )
         });
         let msg = match &content {
             MessageContent::File { path, caption, .. } => {

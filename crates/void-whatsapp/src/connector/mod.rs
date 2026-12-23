@@ -11,6 +11,7 @@ mod lifecycle;
 mod media;
 mod ops;
 mod presence;
+mod quote;
 mod reaction;
 mod revision;
 mod self_chat;

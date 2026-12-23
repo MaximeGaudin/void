@@ -2791,3 +2791,32 @@ fn only_the_text_of_an_audio_file_is_sent_apart() {
         assert_eq!(after(file, Some("look")), None, "{file}");
     }
 }
+
+// -- quoted replies --
+
+#[test]
+fn a_quote_names_the_author_and_the_text() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    live(&db, "DM", BOB, BOB, &text_msg("lunch?"));
+    live(&db, "DM-ME", BOB, ME, &text_msg("sure"));
+    live(&db, "G", GROUP, CAROL, &text_msg("hello all"));
+    live(&db, "G-ME", GROUP, ME, &text_msg("hi"));
+
+    let my_lid = own_identity().lid_jid.unwrap();
+    let quote = |id: &str, chat: &str| {
+        let to = parse_jid(chat).unwrap();
+        let ctx = quote::quote_context(Some(&db), "c", &own_identity(), chat, &to, id.to_string());
+        assert_eq!(ctx.stanza_id.as_deref(), Some(id));
+        let text = ctx.quoted_message.and_then(|m| m.conversation);
+        (ctx.participant, text)
+    };
+    let known = |author: &str, text: &str| (Some(author.to_string()), Some(text.to_string()));
+    assert_eq!(quote("DM", BOB), known(BOB, "lunch?"));
+    assert_eq!(quote("DM-ME", BOB), known(ME, "sure"));
+    assert_eq!(quote("G", GROUP), known(CAROL, "hello all"));
+    assert_eq!(quote("G-ME", GROUP), known(&my_lid, "hi"));
+
+    // Not stored, or in another chat: its text must not leak into this one.
+    assert_eq!(quote("UNKNOWN", BOB), (None, None));
+    assert_eq!(quote("G", BOB), (None, None));
+}
