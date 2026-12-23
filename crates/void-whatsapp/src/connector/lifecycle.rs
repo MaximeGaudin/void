@@ -100,9 +100,59 @@ pub(crate) fn classify_bot_exit(
     }
 }
 
+/// Longest wait for each step of [`close`]. A daemon being stopped has 30 s
+/// in total.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Disconnect a client and wait for its connection task to end. The task is
+/// detached: dropping its handle would leave it connected.
+pub(crate) async fn close(
+    disconnect: impl std::future::Future<Output = ()>,
+    task: &mut tokio::task::JoinHandle<()>,
+) {
+    if tokio::time::timeout(CLOSE_TIMEOUT, disconnect)
+        .await
+        .is_err()
+    {
+        tracing::warn!("WhatsApp did not disconnect in time");
+    }
+    if task.is_finished() {
+        return;
+    }
+    if tokio::time::timeout(CLOSE_TIMEOUT, &mut *task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("WhatsApp connection still running after disconnect, aborting it");
+        task.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #167: the run must not return while its connection is still open.
+    #[tokio::test(start_paused = true)]
+    async fn close_waits_for_the_connection_task() {
+        let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut task = tokio::spawn({
+            let (stop, ended) = (stop.clone(), ended.clone());
+            async move {
+                stop.notified().await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        close(async { stop.notify_one() }, &mut task).await;
+        assert!(ended.load(std::sync::atomic::Ordering::SeqCst));
+
+        // A connection that does not end is aborted.
+        let mut stuck = tokio::spawn(std::future::pending::<()>());
+        close(async {}, &mut stuck).await;
+        assert!(stuck.await.unwrap_err().is_cancelled());
+    }
     use wa_rs::types::events::{
         ClientOutdated, ConnectFailure, ConnectFailureReason, LoggedOut, StreamReplaced,
         TempBanReason, TemporaryBan,

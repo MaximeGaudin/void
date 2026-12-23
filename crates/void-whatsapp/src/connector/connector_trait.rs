@@ -54,16 +54,21 @@ impl Connector for WhatsAppConnector {
             cancel.clone(),
         );
 
-        let bot_future = bot.run().await?;
+        let mut bot_task = bot.run().await?;
 
         let (cancelled, task_result) = tokio::select! {
-            result = bot_future => (false, result),
+            result = &mut bot_task => (false, result),
             _ = cancel.cancelled() => {
                 info!("WhatsApp sync cancelled");
                 (true, Ok(()))
             }
         };
-        *self.client.lock().await = None;
+        // Return only once the connection is closed: after a config change the
+        // next run connects right away, and two connections with one session
+        // make WhatsApp drop the first with "stream replaced" (#167).
+        if let Some(client) = self.client.lock().await.take() {
+            super::lifecycle::close(client.disconnect(), &mut bot_task).await;
+        }
         task_result.map_err(|e| anyhow::anyhow!("WhatsApp bot error: {e}"))?;
         let terminal = self.terminal.lock().expect("mutex").clone();
         classify_bot_exit(terminal.as_ref(), cancelled)
