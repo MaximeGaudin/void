@@ -149,8 +149,8 @@ impl Database {
     }
 
     /// Merge conversation `from` into `into`: move every message (and
-    /// snooze), fold its unread count and last activity into `into`, then
-    /// delete `from`. One transaction. Returns whether anything was merged
+    /// snooze), fold its unread count, last activity and mute into `into`,
+    /// then delete `from`. One transaction. Returns whether anything was merged
     /// (a no-op when either conversation does not exist).
     pub fn merge_conversation(&self, from: &str, into: &str) -> Result<bool, DbError> {
         let conn = self.conn()?;
@@ -168,6 +168,7 @@ impl Database {
             )?;
             conn.execute(
                 "UPDATE conversations SET
+                    is_muted = MAX(is_muted, (SELECT is_muted FROM conversations WHERE id = ?1)),
                     unread_count = unread_count + (SELECT unread_count FROM conversations WHERE id = ?1),
                     last_message_at = MAX(COALESCE(last_message_at, 0),
                         COALESCE((SELECT last_message_at FROM conversations WHERE id = ?1), 0))

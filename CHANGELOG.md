@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup** — renaming a connection keeps the pictures of its contacts and, for WhatsApp, which ids are the same person: such a contact could get a second conversation.
 - **Contacts** — `void contacts` shows the newest name and picture of a contact, not those of an older message.
 - **Sync** — `void sync clear --connector` also deletes the snoozes, and the sync position of a connection that has no message left: it did not read its history again.
+- **WhatsApp** — a muted conversation stays muted when void merges it with the other one of the same contact.
 
 ## [1.6.0] - 2026-12-23
 

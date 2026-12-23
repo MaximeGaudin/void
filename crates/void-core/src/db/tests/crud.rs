@@ -792,3 +792,15 @@ fn clear_connector_data_forgets_cursors_and_snoozes() {
     assert!(db.list_active_snoozes().unwrap().is_empty());
     assert!(db.get_sync_state("other", "cursor").unwrap().is_some());
 }
+
+#[test]
+fn merging_conversations_keeps_a_mute() {
+    let db = test_db();
+    for id in ["from", "into"] {
+        db.upsert_conversation(&make_conversation(id, "acc", id))
+            .unwrap();
+    }
+    db.update_conversation_mute("from", true).unwrap();
+    assert!(db.merge_conversation("from", "into").unwrap());
+    assert!(db.get_conversation("into").unwrap().unwrap().is_muted);
+}
