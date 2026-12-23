@@ -473,3 +473,19 @@ async fn an_edit_of_an_unknown_message_is_ignored() {
     let all = db.list_messages("test-slack-C1", 10, None, None).unwrap();
     assert_eq!(all.len(), 1);
 }
+
+/// CH-17: a deleted message with replies leaves a tombstone.
+#[tokio::test]
+async fn a_tombstone_deletes_the_message() {
+    let connector = test_connector("http://127.0.0.1:9");
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    let deleted = serde_json::json!({"event": {"type": "message", "subtype": "message_changed",
+        "channel": "C1", "message": {"type": "message", "subtype": "tombstone",
+            "ts": "1741700000.000100", "user": "USLACKBOT", "text": "This message was deleted."}}});
+    connector.handle_socket_event(&deleted, &db).await;
+    assert!(db
+        .get_message("test-slack-C1-1741700000.000100")
+        .unwrap()
+        .is_none());
+}

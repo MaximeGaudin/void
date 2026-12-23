@@ -503,7 +503,9 @@ impl SlackConnector {
                 let inner_subtype = inner.get("subtype").and_then(|v| v.as_str());
                 let ts = inner.get("ts").and_then(|v| v.as_str()).unwrap_or("");
                 let external_id = super::ids::message_external_id(channel_id, ts);
-                if !is_ingestable_subtype(inner_subtype) {
+                if inner_subtype == Some(TOMBSTONE) {
+                    self.delete_live_message(db, channel_id, ts);
+                } else if !is_ingestable_subtype(inner_subtype) {
                     debug!(subtype = ?inner_subtype, "ignoring message subtype");
                 } else if matches!(
                     db.message_exists(&self.connection_id, &external_id),
@@ -824,6 +826,11 @@ impl SlackConnector {
         }
     }
 }
+
+/// Subtype of what is left of a deleted message that has replies. Slack does
+/// not document it; clients report it in `message_changed` events, with the
+/// text "This message was deleted.".
+pub(crate) const TOMBSTONE: &str = "tombstone";
 
 /// Message subtypes stored as messages (the rest are channel events).
 pub(crate) fn is_ingestable_subtype(subtype: Option<&str>) -> bool {
