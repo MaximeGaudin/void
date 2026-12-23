@@ -58,6 +58,13 @@ pub struct ThreadArgs {
     /// Skip the local store and fetch the live Gmail thread.
     #[arg(long)]
     pub live: bool,
+    /// Add the HTML body of each message as `html`, and `content_id` / `inline`
+    /// to the attachments. Read live from Gmail (implies --live).
+    ///
+    /// The HTML is what the sender wrote, not cleaned: show it in a sandbox,
+    /// without scripts.
+    #[arg(long)]
+    pub html: bool,
     /// Gmail connection to use
     #[arg(long)]
     pub connection: Option<String>,

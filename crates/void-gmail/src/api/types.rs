@@ -76,6 +76,18 @@ pub struct FileAttachment {
     pub attachment_id: String,
 }
 
+/// How an attachment is used by the HTML body. Kept out of [`FileAttachment`],
+/// which is also what the store holds.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Embedding {
+    /// The part's `Content-ID` without the angle brackets: what a `cid:` link
+    /// of the HTML names.
+    pub content_id: Option<String>,
+    /// Shown in the body (`Content-Disposition: inline`, or a `Content-ID`
+    /// and no disposition) rather than offered as a file.
+    pub inline: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryListResponse {

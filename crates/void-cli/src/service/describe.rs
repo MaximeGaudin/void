@@ -558,6 +558,7 @@ mod tests {
         ("unmute a", "unmute", &["unmute"]),
         ("gmail search x", "gmail search", &[]),
         ("gmail thread t1", "gmail thread", &[]),
+        ("gmail thread t1 --html", "gmail thread", &[]),
         ("gmail url t1", "gmail url", &[]),
         ("gmail labels", "gmail labels", &[]),
         ("gmail label t1 --add A", "gmail label", &["label"]),

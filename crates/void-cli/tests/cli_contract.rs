@@ -184,7 +184,8 @@ fn gmail_search_and_thread_help_include_live() {
         .args(["gmail", "thread", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("--live"));
+        .stdout(predicate::str::contains("--live"))
+        .stdout(predicate::str::contains("--html"));
 }
 
 #[test]

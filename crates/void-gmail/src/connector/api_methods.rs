@@ -120,6 +120,23 @@ impl GmailConnector {
         get_thread_resolving_message_id(&api, thread_id).await
     }
 
+    /// The HTML body of each message of `thread`, in order: `Ok(None)` when it
+    /// has none, an error when it has one that cannot be read. `thread` must
+    /// come from the API (`get_thread(_, true)`): the store keeps no HTML.
+    pub async fn thread_html(
+        &self,
+        thread: &crate::api::GmailThread,
+    ) -> anyhow::Result<Vec<anyhow::Result<Option<String>>>> {
+        use futures_util::stream::{self, StreamExt};
+
+        let api = &self.get_client().await?;
+        Ok(stream::iter(thread.messages.as_deref().unwrap_or_default())
+            .map(|msg| read_html(api, msg))
+            .buffered(HTML_FETCH_CONCURRENCY)
+            .collect()
+            .await)
+    }
+
     /// Messages to un-INBOX so archiving `external_ids` takes their thread out
     /// of the Gmail inbox: the requested ids plus every thread message still
     /// labelled INBOX that is not newer than the newest requested one. Newer
@@ -779,6 +796,35 @@ pub(crate) async fn get_thread_resolving_message_id(
         }
         other => other.map_err(Into::into),
     }
+}
+
+/// Parallel fetches of large HTML bodies for `thread_html`.
+const HTML_FETCH_CONCURRENCY: usize = 8;
+
+async fn read_html(
+    api: &GmailApiClient,
+    msg: &crate::api::GmailMessage,
+) -> anyhow::Result<Option<String>> {
+    use crate::api::HtmlSource;
+
+    let (attachment_id, charset) = match msg.html_source()? {
+        None => return Ok(None),
+        Some(HtmlSource::Inline(html)) => return Ok(Some(html)),
+        Some(HtmlSource::External {
+            attachment_id,
+            charset,
+        }) => (attachment_id, charset),
+    };
+    let message_id = msg
+        .id
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("message has no id; cannot fetch its HTML body"))?;
+    let bytes = api
+        .get_attachment(message_id, &attachment_id)
+        .await
+        .and_then(|resp| resp.bytes())
+        .map_err(|e| anyhow::anyhow!("failed to fetch the HTML body: {e}"))?;
+    Ok(Some(crate::api::decode_text(&bytes, charset.as_deref())))
 }
 
 /// Add the `INBOX` label back to a thread (end of a snooze). Labelling the

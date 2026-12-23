@@ -1,7 +1,11 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 
-use super::types::{FileAttachment, GmailMessage, MessageHeader, MessagePart, MessagePartBody};
+use super::types::{
+    Embedding, FileAttachment, GmailMessage, MessageHeader, MessagePart, MessagePartBody,
+    MessagePayload,
+};
+use crate::error::GmailError;
 
 impl GmailMessage {
     pub fn get_header(&self, name: &str) -> Option<String> {
@@ -74,11 +78,7 @@ impl GmailMessage {
     /// The first part of type `mime`, the root payload included.
     fn body_part(&self, mime: &str) -> Option<PartView<'_>> {
         let payload = self.payload.as_ref()?;
-        let root = PartView {
-            mime_type: payload.mime_type.as_deref(),
-            headers: payload.headers.as_deref(),
-            body: payload.body.as_ref(),
-        };
+        let root = PartView::from(payload);
         if root.mime_type == Some(mime) {
             return Some(root);
         }
@@ -90,38 +90,117 @@ impl GmailMessage {
     }
 
     /// Extract all file attachments (parts with a non-empty filename and an attachment_id).
+    ///
+    /// A single-part message can itself be the attachment (a bare PDF sent
+    /// with no text): its root carries the filename.
     pub fn file_attachments(&self) -> Vec<FileAttachment> {
         let mut result = Vec::new();
         if let Some(payload) = &self.payload {
-            // A single-part message can itself be the attachment (a bare
-            // PDF sent with no text): its root carries the filename.
-            if let (Some(filename), Some(aid)) = (
-                payload.filename.as_ref().filter(|f| !f.is_empty()),
-                payload.body.as_ref().and_then(|b| b.attachment_id.as_ref()),
-            ) {
-                result.push(FileAttachment {
-                    filename: filename.clone(),
-                    mime_type: payload.mime_type.clone(),
-                    size: payload.body.as_ref().and_then(|b| b.size),
-                    attachment_id: aid.clone(),
-                });
-            }
-            if let Some(parts) = &payload.parts {
-                for part in parts {
-                    collect_file_attachments(part, &mut result);
+            collect_attachments(PartView::from(payload), &mut |_, file| {
+                if !file.filename.is_empty() {
+                    result.push(file);
                 }
-            }
+            });
         }
         result
     }
+
+    /// The file attachments, plus the embedded files that have no name (an
+    /// image known only by its `Content-ID`), each with what a client needs to
+    /// resolve the `cid:` links of the HTML body.
+    pub fn attachments_with_embedding(&self) -> Vec<(FileAttachment, Embedding)> {
+        let mut result = Vec::new();
+        if let Some(payload) = &self.payload {
+            collect_attachments(PartView::from(payload), &mut |part, file| {
+                let embedding = part.embedding();
+                if !file.filename.is_empty() || (embedding.content_id.is_some() && !part.is_text())
+                {
+                    result.push((file, embedding));
+                }
+            });
+        }
+        result
+    }
+
+    /// Where the HTML body is, `None` when the message has none.
+    ///
+    /// Unlike [`Self::html_body`], an attached `.html` file or the HTML of an
+    /// attached message is not taken for the body, and an unreadable part is
+    /// an error rather than an absent one.
+    pub(crate) fn html_source(&self) -> Result<Option<HtmlSource>, GmailError> {
+        let Some(part) = self
+            .payload
+            .as_ref()
+            .and_then(|p| find_html_body(PartView::from(p)))
+        else {
+            return Ok(None);
+        };
+        if let Some(data) = part.body.and_then(|b| b.data.as_deref()) {
+            let bytes = decode_base64url(data)
+                .map_err(|e| GmailError::Parse(format!("invalid HTML body data: {e}")))?;
+            return Ok(Some(HtmlSource::Inline(decode_text(
+                &bytes,
+                part.charset().as_deref(),
+            ))));
+        }
+        if let Some(attachment_id) = part.external_attachment_id() {
+            return Ok(Some(HtmlSource::External {
+                attachment_id,
+                charset: part.charset(),
+            }));
+        }
+        match part.body.and_then(|b| b.size) {
+            Some(size) if size > 0 => Err(GmailError::Parse("HTML body has no data".into())),
+            _ => Ok(Some(HtmlSource::Inline(String::new()))),
+        }
+    }
+}
+
+/// The HTML body of a message, as found in its MIME tree.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HtmlSource {
+    /// In the message, already decoded.
+    Inline(String),
+    /// Too large for the message: to read with `messages.attachments.get`.
+    External {
+        attachment_id: String,
+        charset: Option<String>,
+    },
 }
 
 /// The fields of a MIME node that body decoding needs. `MessagePayload` (the
 /// root) and `MessagePart` carry the same ones.
+#[derive(Clone, Copy)]
 struct PartView<'a> {
     mime_type: Option<&'a str>,
+    filename: Option<&'a str>,
     headers: Option<&'a [MessageHeader]>,
     body: Option<&'a MessagePartBody>,
+    parts: &'a [MessagePart],
+}
+
+impl<'a> From<&'a MessagePayload> for PartView<'a> {
+    fn from(p: &'a MessagePayload) -> Self {
+        Self {
+            mime_type: p.mime_type.as_deref(),
+            filename: p.filename.as_deref(),
+            headers: p.headers.as_deref(),
+            body: p.body.as_ref(),
+            parts: p.parts.as_deref().unwrap_or_default(),
+        }
+    }
+}
+
+impl<'a> From<&'a MessagePart> for PartView<'a> {
+    fn from(p: &'a MessagePart) -> Self {
+        Self {
+            mime_type: p.mime_type.as_deref(),
+            filename: p.filename.as_deref(),
+            headers: p.headers.as_deref(),
+            body: p.body.as_ref(),
+            parts: p.parts.as_deref().unwrap_or_default(),
+        }
+    }
 }
 
 impl PartView<'_> {
@@ -139,22 +218,71 @@ impl PartView<'_> {
         body.attachment_id.clone()
     }
 
-    fn charset(&self) -> Option<String> {
-        let content_type = self
-            .headers?
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers?
             .iter()
-            .find(|h| h.name.eq_ignore_ascii_case("Content-Type"))?;
-        charset_param(&content_type.value)
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str())
     }
+
+    fn charset(&self) -> Option<String> {
+        charset_param(self.header("Content-Type")?)
+    }
+
+    fn is_text(&self) -> bool {
+        self.mime_type.is_some_and(|m| m.starts_with("text/"))
+    }
+
+    /// `inline` or `attachment`, without the parameters.
+    fn disposition(&self) -> Option<&str> {
+        self.header("Content-Disposition")?
+            .split(';')
+            .next()
+            .map(str::trim)
+    }
+
+    /// A file sent with the message, not a part of what it says.
+    fn is_file(&self) -> bool {
+        self.filename.is_some_and(|f| !f.is_empty())
+            || self.mime_type == Some("message/rfc822")
+            || self
+                .disposition()
+                .is_some_and(|d| d.eq_ignore_ascii_case("attachment"))
+    }
+
+    fn embedding(&self) -> Embedding {
+        let content_id = self
+            .header("Content-ID")
+            .map(|v| {
+                v.trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .trim()
+            })
+            .filter(|v| !v.is_empty())
+            .map(String::from);
+        let inline = match self.disposition() {
+            Some(d) => d.eq_ignore_ascii_case("inline"),
+            None => content_id.is_some(),
+        };
+        Embedding { content_id, inline }
+    }
+}
+
+/// The `text/html` part that is the body, attached files left out.
+fn find_html_body(part: PartView<'_>) -> Option<PartView<'_>> {
+    if part.is_file() {
+        return None;
+    }
+    if part.mime_type == Some("text/html") {
+        return Some(part);
+    }
+    part.parts.iter().find_map(|p| find_html_body(p.into()))
 }
 
 fn find_part<'a>(part: &'a MessagePart, mime: &str) -> Option<PartView<'a>> {
     if part.mime_type.as_deref() == Some(mime) {
-        return Some(PartView {
-            mime_type: part.mime_type.as_deref(),
-            headers: part.headers.as_deref(),
-            body: part.body.as_ref(),
-        });
+        return Some(part.into());
     }
     part.parts
         .as_deref()?
@@ -179,7 +307,7 @@ fn charset_param(content_type: &str) -> Option<String> {
 /// the sender's charset, so an ISO-8859-1 or Shift-JIS part is not UTF-8.
 /// Unknown or missing charsets fall back to UTF-8, lossily: a body with a
 /// few bad bytes is still a body, never `None`.
-fn decode_text(bytes: &[u8], charset: Option<&str>) -> String {
+pub(crate) fn decode_text(bytes: &[u8], charset: Option<&str>) -> String {
     if let Some(encoding) = charset.and_then(|c| encoding_rs::Encoding::for_label(c.as_bytes())) {
         let (text, _, _) = encoding.decode(bytes);
         return text.into_owned();
@@ -200,23 +328,20 @@ pub fn decode_attachment_data(data: &str, charset: Option<&str>) -> Option<Strin
     Some(decode_text(&bytes, charset))
 }
 
-fn collect_file_attachments(part: &MessagePart, out: &mut Vec<FileAttachment>) {
-    if let Some(filename) = &part.filename {
-        if !filename.is_empty() {
-            if let Some(aid) = part.body.as_ref().and_then(|b| b.attachment_id.as_ref()) {
-                out.push(FileAttachment {
-                    filename: filename.clone(),
-                    mime_type: part.mime_type.clone(),
-                    size: part.body.as_ref().and_then(|b| b.size),
-                    attachment_id: aid.clone(),
-                });
-            }
-        }
+/// Every part Gmail keeps as a separate attachment, in message order. A part
+/// without a filename gets an empty one.
+fn collect_attachments(part: PartView<'_>, out: &mut dyn FnMut(&PartView<'_>, FileAttachment)) {
+    if let Some(attachment_id) = part.body.and_then(|b| b.attachment_id.clone()) {
+        let file = FileAttachment {
+            filename: part.filename.unwrap_or_default().to_string(),
+            mime_type: part.mime_type.map(String::from),
+            size: part.body.and_then(|b| b.size),
+            attachment_id,
+        };
+        out(&part, file);
     }
-    if let Some(sub_parts) = &part.parts {
-        for sub in sub_parts {
-            collect_file_attachments(sub, out);
-        }
+    for sub in part.parts {
+        collect_attachments(sub.into(), out);
     }
 }
 
@@ -314,5 +439,74 @@ mod tests {
         );
         assert_eq!(charset_param("text/html; format=flowed"), None);
         assert_eq!(charset_param("text/html"), None);
+    }
+
+    fn message(payload: serde_json::Value) -> GmailMessage {
+        serde_json::from_value(serde_json::json!({"id": "m1", "payload": payload})).unwrap()
+    }
+
+    /// GH-216: an attached page or message is not the body of the email.
+    #[test]
+    fn html_source_ignores_attached_html() {
+        let html = serde_json::json!({"data": URL_SAFE_NO_PAD.encode("<p>x</p>")});
+        let text = serde_json::json!({"mimeType": "text/plain", "body": {"data": "aGk"}});
+        for attached in [
+            serde_json::json!({"mimeType": "text/html", "filename": "report.html",
+                               "body": {"attachmentId": "A1", "size": 9}}),
+            serde_json::json!({"mimeType": "text/html", "filename": "", "body": html,
+                "headers": [{"name": "Content-Disposition", "value": "attachment"}]}),
+            serde_json::json!({"mimeType": "message/rfc822", "filename": "",
+                "parts": [{"mimeType": "text/html", "body": html}]}),
+        ] {
+            let msg = message(serde_json::json!({
+                "mimeType": "multipart/mixed", "parts": [text, attached]}));
+            assert_eq!(msg.html_source().unwrap(), None, "{attached}");
+        }
+    }
+
+    #[test]
+    fn html_source_tells_empty_from_unreadable() {
+        let source = |body| {
+            message(serde_json::json!({"mimeType": "text/html", "body": body})).html_source()
+        };
+        assert_eq!(
+            source(serde_json::json!({"size": 0})).unwrap(),
+            Some(HtmlSource::Inline(String::new()))
+        );
+        assert!(source(serde_json::json!({"size": 12})).is_err());
+        assert!(source(serde_json::json!({"data": "!!!"})).is_err());
+    }
+
+    #[test]
+    fn embedding_reads_content_id_and_disposition() {
+        let part = |headers: serde_json::Value| {
+            message(
+                serde_json::json!({"mimeType": "image/png", "filename": "", "headers": headers,
+                "body": {"attachmentId": "A1", "size": 3}}),
+            )
+        };
+        let cid = serde_json::json!({"name": "Content-Id", "value": " <logo@x> "});
+        let disposition = |v: &str| serde_json::json!({"name": "Content-Disposition", "value": v});
+        let read = |headers| {
+            part(headers)
+                .attachments_with_embedding()
+                .into_iter()
+                .map(|(_, e)| (e.content_id, e.inline))
+                .collect::<Vec<_>>()
+        };
+        let logo = Some("logo@x".to_string());
+        assert_eq!(read(serde_json::json!([cid])), [(logo.clone(), true)]);
+        assert_eq!(
+            read(serde_json::json!([cid, disposition("INLINE; filename=a")])),
+            [(logo.clone(), true)]
+        );
+        assert_eq!(
+            read(serde_json::json!([cid, disposition("attachment")])),
+            [(logo, false)]
+        );
+        // Neither a name nor a Content-ID: nothing to show, nothing to match.
+        assert_eq!(read(serde_json::json!([])), []);
+        // The plain list never had nameless parts.
+        assert!(part(serde_json::json!([cid])).file_attachments().is_empty());
     }
 }
