@@ -1,7 +1,9 @@
 //! Per-message identity changes needed by connectors: delete one message
 //! (remote deletion) and re-key one message (identity format migration).
 
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use std::collections::HashMap;
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::Database;
 use crate::error::DbError;
@@ -53,13 +55,9 @@ impl Database {
         name: impl Fn(&str) -> Option<String>,
     ) -> Result<usize, DbError> {
         super::in_immediate_tx(&*self.conn()?, |conn| {
-            let senders = conn
-                .prepare("SELECT DISTINCT sender FROM messages WHERE connection_id = ?1")?
-                .query_map(params![connection_id], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
             let mut changed = 0;
-            for sender in senders {
-                if let Some(name) = name(&sender) {
+            for (sender, stored) in values_by_sender(conn, connection_id, "sender_name")? {
+                if let Some(name) = name(&sender).filter(|n| differs(&stored, Some(n))) {
                     changed += conn.execute(
                         "UPDATE messages SET sender_name = ?3
                          WHERE connection_id = ?1 AND sender = ?2 AND sender_name IS NOT ?3",
@@ -101,6 +99,27 @@ impl Database {
             }
             Ok(changed)
         })
+    }
+
+    /// [`Self::set_sender_avatar`] for many senders, each with its picture.
+    /// Reads the messages once, then writes only to the senders whose picture
+    /// changed.
+    pub fn set_sender_avatars(
+        &self,
+        connection_id: &str,
+        avatars: &[(&str, Option<&str>)],
+    ) -> Result<usize, DbError> {
+        if avatars.is_empty() {
+            return Ok(0);
+        }
+        let stored = values_by_sender(&*self.conn()?, connection_id, "sender_avatar_url")?;
+        let mut changed = 0;
+        for (sender, url) in avatars {
+            if stored.get(*sender).is_some_and(|s| differs(s, *url)) {
+                changed += self.set_sender_avatar(connection_id, &[sender.to_string()], *url)?;
+            }
+        }
+        Ok(changed)
     }
 
     /// Give a stored message a new `id`, `external_id` and `reply_to_id`
@@ -197,6 +216,30 @@ impl Database {
     }
 }
 
+/// The different values of `column` in the messages of each sender. There is
+/// no index on the sender: looking them up one by one reads every message of
+/// the connection each time.
+fn values_by_sender(
+    conn: &Connection,
+    connection_id: &str,
+    column: &str,
+) -> Result<HashMap<String, Vec<Option<String>>>, DbError> {
+    let mut out: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT sender, {column} FROM messages WHERE connection_id = ?1"
+    ))?;
+    let mut rows = stmt.query(params![connection_id])?;
+    while let Some(row) = rows.next()? {
+        out.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(out)
+}
+
+/// Whether a message of a sender has another value than `wanted`.
+fn differs(stored: &[Option<String>], wanted: Option<&str>) -> bool {
+    stored.iter().any(|value| value.as_deref() != wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::db::Database;
@@ -248,6 +291,34 @@ mod tests {
         assert!(!db.delete_message_by_external_id("c", "e1").unwrap());
         assert!(db.get_message("c-1").unwrap().is_none());
         assert!(db.get_message("c-2").unwrap().is_some());
+    }
+
+    /// One read of the messages, whatever the number of senders: it took one
+    /// per sender, every ten minutes, to change nothing.
+    #[test]
+    fn pictures_already_shown_are_not_written_again() {
+        let db = Database::open_in_memory().unwrap();
+        for n in 0..3 {
+            seed(&db, &format!("m{n}"), &format!("e{n}"));
+        }
+        let run = |sql: &str| db.conn().unwrap().execute(sql, []).unwrap();
+        run("UPDATE messages SET sender = 'x' WHERE id = 'm2'");
+        let set = |url| db.set_sender_avatars("c", &[("s", url), ("x", None), ("gone", url)]);
+        assert_eq!(set(Some("https://a")).unwrap(), 2);
+        assert_eq!(set(Some("https://a")).unwrap(), 0);
+        // A message stored since has none yet.
+        seed(&db, "m3", "e3");
+        run(
+            "CREATE TRIGGER once BEFORE UPDATE ON messages WHEN old.id != 'm3'
+             BEGIN SELECT RAISE(ABORT, 'written again'); END",
+        );
+        assert_eq!(set(Some("https://a")).unwrap(), 1);
+        run("DROP TRIGGER once");
+        assert_eq!(set(None).unwrap(), 3);
+
+        let name = |s: &str| (s == "s").then(|| "Sam".to_string());
+        assert_eq!(db.update_sender_names("c", name).unwrap(), 3);
+        assert_eq!(db.update_sender_names("c", name).unwrap(), 0);
     }
 
     fn snooze(db: &Database, id: &str) {

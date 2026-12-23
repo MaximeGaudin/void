@@ -308,10 +308,16 @@ fn apply_contact_names(
         OWN_SENDER => Some(OWN_SENDER.to_string()),
         handle => contacts.name(handle).map(str::to_string),
     })?;
+    let mut avatars = Vec::new();
     for sender in db.list_senders(connection_id)? {
         let url = avatar_of(db, contacts, Some(&sender))?;
-        updated += db.set_sender_avatar(connection_id, &[sender], url.as_deref())?;
+        avatars.push((sender, url));
     }
+    let avatars: Vec<_> = avatars
+        .iter()
+        .map(|(sender, url)| (sender.as_str(), url.as_deref()))
+        .collect();
+    updated += db.set_sender_avatars(connection_id, &avatars)?;
     Ok(updated)
 }
 
