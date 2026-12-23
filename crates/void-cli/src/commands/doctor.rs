@@ -3,7 +3,7 @@ use clap::Args;
 use crate::commands::mute::run_one_time_legacy_mute_migration;
 use crate::commands::setup::prompt::{back_is_no, confirm_default_yes};
 use crate::connectors;
-use crate::service::health::{start_checks, Outcome};
+use crate::service::health::{is_healthy, start_checks, Outcome};
 use crate::ui::{self, say, UiArgs};
 use void_core::config::{ConnectionConfig, VoidConfig};
 use void_core::db::Database;
@@ -244,6 +244,12 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                             .await
                             {
                                 say!("  ✗ Error during re-authentication: {}", e);
+                            }
+                            // Not "it succeeded": the user can also leave it half-way.
+                            let conn = &cfg_mut.connections[idx];
+                            let healthy = is_healthy(conn, &store_path);
+                            if ui::busy("Checking the connection again…", healthy).await {
+                                issues -= 1;
                             }
                         }
                     }

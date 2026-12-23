@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup** — a minimum score or a number of days that is not a number is asked again; the suggested value was used without a word.
 - **Setup** — on Windows, characters typed with AltGr (`@`, `#`, `\` and others on many keyboards) are no longer dropped.
 - **Logs** — `NO_COLOR` and `--no-tui` also remove the colours of log lines on a terminal.
+- **Doctor** — a connection repaired by signing in again during `void doctor` is no longer counted as a problem at the end.
 
 ## [1.6.0] - 2026-12-23
 

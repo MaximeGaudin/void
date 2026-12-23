@@ -1,10 +1,12 @@
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Local, TimeZone};
 use tokio::task::JoinSet;
 use void_core::config::{settings_str, ConnectionConfig, VoidConfig};
+use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::HealthStatus;
 
@@ -141,15 +143,22 @@ pub fn start_checks(cfg: &VoidConfig, store_path: &Path) -> JoinSet<(usize, Outc
     let mut checks = JoinSet::new();
     for (idx, conn_config) in cfg.connections.iter().enumerate() {
         let built = connector_factory::build_connector(conn_config, store_path);
-        checks.spawn(async move {
-            let outcome = match built {
-                Err(e) => Outcome::bad("ERROR BUILDING", e),
-                Ok(connector) => within(HEALTH_CHECK_TIMEOUT, connector.health_check()).await,
-            };
-            (idx, outcome)
-        });
+        checks.spawn(async move { (idx, check(built).await) });
     }
     checks
+}
+
+/// Whether one connection works now.
+pub async fn is_healthy(conn_config: &ConnectionConfig, store_path: &Path) -> bool {
+    let built = connector_factory::build_connector(conn_config, store_path);
+    check(built).await.ok
+}
+
+async fn check(built: anyhow::Result<Arc<dyn Connector>>) -> Outcome {
+    match built {
+        Err(e) => Outcome::bad("ERROR BUILDING", e),
+        Ok(connector) => within(HEALTH_CHECK_TIMEOUT, connector.health_check()).await,
+    }
 }
 
 async fn within(
