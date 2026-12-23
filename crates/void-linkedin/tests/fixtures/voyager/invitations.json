@@ -45,7 +45,24 @@
               "lastName": "Me"
             }
           },
-          "insights": []
+          "insights": [
+            {
+              "sharedInsight": {
+                "com.linkedin.voyager.relationships.shared.SharedConnectionsInsight": {
+                  "totalCount": 4,
+                  "connections": [
+                    {
+                      "entityUrn": "urn:li:fs_miniProfile:ID7",
+                      "firstName": "Ada",
+                      "lastName": "Roe",
+                      "occupation": "Engineer",
+                      "publicIdentifier": "id7"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
         },
         {
           "entityUrn": "urn:li:fs_relInvitationView:2",

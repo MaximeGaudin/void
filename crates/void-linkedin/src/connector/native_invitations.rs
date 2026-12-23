@@ -21,10 +21,11 @@ pub(super) async fn walk(ctx: &Walk<'_>) -> anyhow::Result<()> {
         all_read &= page.skipped == 0;
         // Newsletters, pages and events have their own invitations.
         for view in page.elements.iter().filter(|v| v.is_connection()) {
-            let Some(invitation) = read(&view.invitation) else {
+            let Some(mut invitation) = read(&view.invitation) else {
                 all_read = false;
                 continue;
             };
+            invitation.mutual = view.mutual_connections();
             invitations::store(ctx.db, ctx.connection_id, &invitation)?;
             listed.insert(invitation.id);
         }
@@ -67,6 +68,7 @@ fn read(received: &ReceivedInvitation) -> Option<Invitation> {
         avatar_url: from.avatar_url(),
         note: received.message.as_deref().and_then(text),
         sent_at: received.sent_time.map(|ms| ms / 1000),
+        mutual: None,
     })
 }
 

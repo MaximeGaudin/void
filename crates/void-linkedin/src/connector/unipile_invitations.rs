@@ -84,6 +84,7 @@ fn read(item: UnipileInvitation) -> Invitation {
             .parsed_datetime
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
             .map(|at| at.timestamp()),
+        mutual: None,
     }
 }
 

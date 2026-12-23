@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **LinkedIn** — an invitation to connect shows the headline of its author, your mutual connections (their number and the one LinkedIn names) and the profile address in `void inbox`, before the note. `void linkedin invitations list` has `mutual_connections` too. Those already stored are completed at the next listing, without more requests. Mutual connections are not available with Unipile.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added

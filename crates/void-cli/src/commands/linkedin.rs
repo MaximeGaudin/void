@@ -97,6 +97,7 @@ fn shown_invitation(invitation: &Conversation) -> Value {
         "profile_url": metadata["profile_url"],
         "avatar_url": metadata["avatar_url"],
         "member_id": metadata["member_id"],
+        "mutual_connections": metadata["mutual_connections"],
         "note": metadata["note"],
         "sent_at": sent_at.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
     })

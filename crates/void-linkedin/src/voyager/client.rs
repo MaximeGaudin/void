@@ -1336,7 +1336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invitations_are_read_with_their_picture() {
+    async fn invitations_are_read_with_their_picture_and_mutual_connections() {
         let picture = serde_json::json!({"com.linkedin.common.VectorImage": {
             "rootUrl": "https://m/", "artifacts": [
                 {"width": 100, "fileIdentifyingUrlPathSegment": "s"},
@@ -1346,10 +1346,16 @@ mod tests {
             serde_json::json!({"paging": {"total": 1}, "elements": [{"invitation": {
                 "entityUrn": "urn:li:fs_relInvitation:7001", "sharedSecret": "s",
                 "sentTime": 1_750_000_000_000_i64,
-                "fromMember": {"entityUrn": "urn:li:fs_miniProfile:ACoBOB", "picture": picture}}}]}),
+                "fromMember": {"entityUrn": "urn:li:fs_miniProfile:ACoBOB", "picture": picture}},
+                "insights": [{"sharedInsight": {
+                    "com.linkedin.voyager.relationships.shared.SharedConnectionsInsight": {
+                        "totalCount": 4,
+                        "connections": [{"firstName": "Ada", "lastName": "Roe"}]}}}]}]}),
         )
         .await;
         let page = client(&server).invitations(0).await.unwrap();
+        let mutual = page.elements[0].mutual_connections().unwrap();
+        assert_eq!((mutual.count, mutual.names), (4, vec!["Ada Roe".into()]));
         assert_eq!(page.metadata.total, Some(1));
         let invitation = &page.elements[0].invitation;
         assert_eq!(
