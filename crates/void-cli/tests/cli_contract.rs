@@ -119,7 +119,7 @@ fn send_without_recipient_fails_with_message() {
         .arg("--message")
         .arg("hi")
         .assert()
-        .failure()
+        .code(2)
         .stderr(predicate::str::contains("required"))
         .stderr(predicate::str::contains("--to"))
         .stderr(predicate::str::contains("--conversation"));

@@ -25,6 +25,7 @@ FLOORS = {
     "void-hackernews": 60.0,
     "void-imessage": 38.0,
     "void-linkedin": 55.0,
+    "void-ntfy": 91.0,
     "void-reddit": 73.0,
     "void-slack": 52.0,
     "void-telegram": 41.0,

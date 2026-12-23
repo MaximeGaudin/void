@@ -66,6 +66,7 @@ Line coverage per crate (`cargo llvm-cov --workspace`, December 2026) and the fl
 | void-reddit | 1,197 | 76.0 % | 73 % |
 | void-gmail | 3,390 | 76.6 % | 73 % |
 | void-withings | 2,383 | 76.6 % | 73 % |
+| void-ntfy | 489 | 94.9 % | 91 % |
 | **workspace** | 35,965 | 61.0 % | 58 % |
 
 The least covered code is what runs unattended: the sync daemon start-up and supervision (`void-cli/src/commands/sync/`), connector sync loops, and the remote-store paths.

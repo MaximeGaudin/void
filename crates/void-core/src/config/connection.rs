@@ -48,10 +48,11 @@ impl std::fmt::Debug for ConnectionConfig {
 struct SettingsDebug<'a>(&'a toml::Table);
 
 /// Whether a settings key holds a secret (`app_token`, `client_secret`,
-/// `client_id`, `api_key`, `api_hash`, `password`, …).
+/// `client_id`, `api_key`, `api_hash`, `password`, an ntfy `topic`, …).
 pub(crate) fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     key == "client_id"
+        || key == "topic"
         || ["token", "secret", "key", "hash", "password"]
             .iter()
             .any(|word| key.contains(word))

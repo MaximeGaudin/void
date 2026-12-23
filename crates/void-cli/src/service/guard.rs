@@ -70,6 +70,9 @@ impl AgentContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
     aliases: Vec<String>,
+    /// An ntfy topic: compared exactly (topics are case-sensitive) and
+    /// redacted in errors (it works like a password).
+    topic: bool,
 }
 
 impl Recipient {
@@ -86,11 +89,38 @@ impl Recipient {
                 }
             }
         }
-        Self { aliases: out }
+        Self {
+            aliases: out,
+            topic: false,
+        }
     }
 
-    fn display(&self) -> &str {
-        self.aliases.first().map(String::as_str).unwrap_or("")
+    /// An ntfy topic, already validated.
+    pub fn topic(topic: &str) -> Self {
+        Self {
+            aliases: vec![topic.to_string()],
+            topic: true,
+        }
+    }
+
+    fn display(&self) -> String {
+        let name = self.aliases.first().map(String::as_str).unwrap_or("");
+        if self.topic {
+            void_core::config::redact_token(name)
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn matches(&self, allowed: &str) -> bool {
+        let allowed = allowed.trim();
+        self.aliases.iter().any(|a| {
+            if self.topic {
+                a == allowed
+            } else {
+                a.eq_ignore_ascii_case(allowed)
+            }
+        })
     }
 }
 
@@ -343,12 +373,7 @@ fn check_allow_list(
         anyhow::bail!("`void {action}` refused: no recipient to check against {key}");
     }
     for r in recipients {
-        let ok = r.aliases.iter().any(|a| {
-            allowed
-                .iter()
-                .any(|allowed| allowed.trim().eq_ignore_ascii_case(a))
-        });
-        if !ok {
+        if !allowed.iter().any(|a| r.matches(a)) {
             anyhow::bail!(
                 "`void {action}` refused: recipient '{}' is not in {key}. \
                  Create a draft instead with `void gmail draft create`, or add it to {key} in config.toml.",
@@ -465,6 +490,15 @@ mod tests {
             .to_string();
         assert!(err.contains("attacker@evil.com"), "{err}");
         assert!(err.contains("[hooks] allowed_recipients"), "{err}");
+    }
+
+    #[test]
+    fn ntfy_topics_match_exactly_and_are_redacted() {
+        let cfg = cfg_with(true, &["alerts-0123456789abcdef"], &[]);
+        let check = |t| check_recipients(&cfg, &hook_ctx(), "send", &[Recipient::topic(t)]);
+        assert!(check("alerts-0123456789abcdef").is_ok());
+        let err = check("ALERTS-0123456789abcdef").unwrap_err().to_string();
+        assert!(!err.contains("0123456789"), "{err}");
     }
 
     #[test]

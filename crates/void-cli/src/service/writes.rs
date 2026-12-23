@@ -31,6 +31,9 @@ pub struct SendParams<'a> {
     pub bcc: Option<&'a str>,
     pub file: Option<&'a str>,
     pub at: Option<&'a str>,
+    pub priority: Option<&'a str>,
+    pub click: Option<&'a str>,
+    pub tags: &'a [String],
 }
 
 pub struct ReplyParams<'a> {
@@ -126,6 +129,18 @@ pub async fn send(
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", params.via))?;
 
     let target_type = connector_type.to_string();
+    if target_type == void_ntfy::CONNECTOR_ID {
+        return send_ntfy(cfg, &agent, params).await;
+    }
+    for (flag, given) in [
+        ("--priority", params.priority.is_some()),
+        ("--click", params.click.is_some()),
+        ("--tags", !params.tags.is_empty()),
+    ] {
+        if given {
+            anyhow::bail!("{flag} is only supported for ntfy, not for {target_type}");
+        }
+    }
     let SendTarget { connection, to } = resolve_send(
         db,
         cfg,
@@ -140,7 +155,7 @@ pub async fn send(
 
     if params.at.is_some() {
         if !plugin.supports_scheduling {
-            anyhow::bail!("Scheduled sending (--at) is only supported for Slack.");
+            anyhow::bail!("Scheduled sending (--at) is only supported for Slack and ntfy.");
         }
         reject_unschedulable(params.file, params.subject, params.cc, params.bcc)?;
     }
@@ -206,6 +221,59 @@ pub async fn send(
     )
     .await?;
     Ok(OutboundResult::immediate(msg_id))
+}
+
+/// `send` for ntfy. It has fields no other connector has, a default recipient
+/// and its own delayed delivery. It keeps no session, so it never goes
+/// through the daemon.
+async fn send_ntfy(
+    cfg: &VoidConfig,
+    agent: &AgentContext,
+    params: SendParams<'_>,
+) -> anyhow::Result<OutboundResult> {
+    for (flag, given) in [
+        ("--conversation", params.conversation.is_some()),
+        ("--file", params.file.is_some()),
+        ("--cc", params.cc.is_some()),
+        ("--bcc", params.bcc.is_some()),
+        ("--signature", params.signature),
+        ("--signature-from", params.signature_from.is_some()),
+    ] {
+        if given {
+            anyhow::bail!("{flag} is not supported for ntfy");
+        }
+    }
+
+    let connection = connection_for_send(cfg, void_ntfy::CONNECTOR_ID, params.connection)?;
+    let ntfy = connectors::build_ntfy(connection)?;
+    // One valid topic: a comma-separated list is refused here, so the
+    // recipient checked below is the one that gets the notification.
+    let topic = match params.to {
+        Some(to) => void_ntfy::validate_topic(to)?,
+        None => ntfy.topic(),
+    };
+    guard::check_recipients(cfg, agent, "send", &[Recipient::topic(topic)])?;
+
+    let deliver_at = params
+        .at
+        .map(crate::commands::slack::parse_schedule_time)
+        .transpose()?;
+    let notification = void_ntfy::Notification {
+        message: params.message,
+        title: params.subject,
+        priority: params
+            .priority
+            .map(void_ntfy::Priority::parse)
+            .transpose()?,
+        tags: params.tags,
+        click: params.click,
+        deliver_at,
+    };
+    let id = ntfy.publish(topic, &notification).await?;
+    Ok(OutboundResult {
+        id,
+        scheduled_at: deliver_at,
+    })
 }
 
 pub async fn reply(
@@ -639,17 +707,22 @@ pub(crate) fn resolve_send<'c>(
         });
     }
 
-    let connection = cfg
-        .connections
-        .iter()
-        .find(|a| {
-            a.connector_type.as_str() == connector_type
-                && explicit_connection.is_none_or(|n| a.id == n)
-        })
-        .ok_or_else(|| anyhow::anyhow!("No {connector_type} connection found in config.toml"))?;
+    let connection = connection_for_send(cfg, connector_type, explicit_connection)?;
     let to = to.ok_or_else(|| anyhow::anyhow!("Either --to or --conversation is required"))?;
     let to = resolve_channel_name(db, to, connector_type, Some(&connection.id))?;
     Ok(SendTarget { connection, to })
+}
+
+/// The connection named `explicit`, or the first one of the type.
+fn connection_for_send<'c>(
+    cfg: &'c VoidConfig,
+    connector_type: &str,
+    explicit: Option<&str>,
+) -> anyhow::Result<&'c void_core::config::ConnectionConfig> {
+    cfg.connections
+        .iter()
+        .find(|a| a.connector_type.as_str() == connector_type && explicit.is_none_or(|n| a.id == n))
+        .ok_or_else(|| anyhow::anyhow!("No {connector_type} connection found in config.toml"))
 }
 
 fn conversation_for_send(
@@ -1531,6 +1604,9 @@ type = "slack"
             bcc: None,
             file,
             at: Some("2999-01-01 09:00"),
+            priority: None,
+            click: None,
+            tags: &[],
         };
         let store = std::env::temp_dir();
         let err = run(send(&db, &cfg, &store, params(Some("q3.pdf"), None)))
