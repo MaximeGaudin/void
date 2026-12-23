@@ -124,6 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, `void setup` refuses to re-authenticate a connection with another LinkedIn account, which mixed the messages of both in one connection. Add a connection with another name instead.
 - **LinkedIn** — without Unipile, after `linkedin_backfill_days` was raised, a new message in an old conversation no longer runs `new_message` hooks for the older messages read with it.
 - **LinkedIn** — `new_message` hooks no longer run for the messages and comments you write yourself, nor for the replies of a hook, which could answer itself without end. `void search --from-me` finds them. With and without Unipile, for messages synced from now on.
+- **LinkedIn** — without Unipile, `void unarchive` while the sync reads the archived conversations is no longer undone by it.
 - **LinkedIn** — without Unipile, a message that came just before a poll is no longer missed when the clock of the computer is late.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
 

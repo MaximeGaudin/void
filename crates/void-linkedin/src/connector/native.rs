@@ -1,6 +1,6 @@
 //! Beta: LinkedIn connector on LinkedIn's own web API, without Unipile.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -739,9 +739,13 @@ impl Walk<'_> {
                 .filter(|c| c.last_activity_at >= since && !c.id().is_empty())
                 .collect();
             // Before the requests for messages: the list is of now.
+            let mut in_inbox = HashSet::new();
             if is_archive {
                 for conversation in &page.elements {
                     self.follow_archive(conversation)?;
+                    if !self.is_out_of_inbox(conversation)? {
+                        in_inbox.insert(conversation.id());
+                    }
                 }
             }
             for conversation in &recent {
@@ -752,7 +756,8 @@ impl Walk<'_> {
                     Synced::Unchanged | Synced::Failed | Synced::Cut => {}
                     Synced::Read => {
                         read += 1;
-                        if is_archive {
+                        // Otherwise the user may be bringing it back.
+                        if in_inbox.contains(conversation.id()) {
                             self.follow_archive(conversation)?;
                         }
                     }
@@ -1230,6 +1235,13 @@ impl Walk<'_> {
             return Ok(imported.is_some() && !was_opened(reading.conversation));
         }
         Ok(out_of_inbox || !was_opened(reading.conversation))
+    }
+
+    /// Whether void has the conversation, but not in the inbox.
+    fn is_out_of_inbox(&self, conversation: &voyager::Conversation) -> anyhow::Result<bool> {
+        let id = self.conversation_id(conversation);
+        let last = self.db.last_message_in_conversation(&id)?;
+        Ok(last.is_some_and(|message| message.is_archived))
     }
 
     /// Archive a conversation that was archived on LinkedIn, once void has all
@@ -1712,6 +1724,36 @@ pub(super) mod tests {
             assert!(is_archived(&db, &format!("m-{at}")));
             assert!(!is_archived(&db, &format!("m-{}", at + 60_000)));
         }
+    }
+
+    /// `void unarchive` while the messages of the list are read: what LinkedIn
+    /// said of it before is no longer true.
+    #[tokio::test]
+    async fn a_conversation_brought_back_during_the_walk_stays() {
+        let server = MockServer::start().await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let before = days_ago(0) - 200_000;
+        known(&db, &["2-c"], before);
+        db.set_conversation_archived("li-2-c", true).unwrap();
+        // The user had answered on LinkedIn.
+        let at = before + 50_000;
+        mount_archive(&server, &[&[("2-c", at, true)]]).await;
+        let user = db.clone();
+        Mock::given(query_param_contains("queryId", "messengerMessages"))
+            .respond_with(move |_: &wiremock::Request| {
+                user.set_conversation_archived("li-2-c", false).unwrap();
+                let message = json!({
+                    "entityUrn": "urn:li:msg_message:(urn:li:fsd_profile:ME,answer)",
+                    "body": {"text": "hello"}, "deliveredAt": at, "sender":
+                        {"entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ME"}});
+                ResponseTemplate::new(200).set_body_json(json!({"data": {
+                    "messengerMessagesByAnchorTimestamp": {"elements": [message]}}}))
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        walk_archive(&server, &db).await;
+        assert!(!is_archived(&db, &format!("2-c-{before}")));
     }
 
     /// Archived on LinkedIn once void had read them, whatever their place.
