@@ -8,7 +8,7 @@ use void_core::db::Database;
 use void_core::models::Message;
 
 use crate::api::SlackConversation;
-use crate::connector::mapping::{map_conversation, map_message_cached, parse_ts, CachedUser};
+use crate::connector::mapping::{map_conversation, map_message_cached, CachedUser};
 use crate::connector::SlackConnector;
 use crate::error::SlackError;
 
@@ -308,10 +308,8 @@ impl SlackConnector {
                     db.upsert_messages(&batch)?;
                 }
                 progress.inc_secondary(batch.len() as u64);
-                if let Some(last) = all_messages.first() {
-                    let mut conv_update = conversation.clone();
-                    conv_update.last_message_at = parse_ts(&last.ts);
-                    db.upsert_conversation(&conv_update)?;
+                if let Some(last) = batch.iter().map(|m| m.timestamp).max() {
+                    db.touch_conversation(&conversation.id, last)?;
                 }
             }
 

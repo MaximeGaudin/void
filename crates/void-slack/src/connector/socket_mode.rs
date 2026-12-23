@@ -632,6 +632,9 @@ impl SlackConnector {
         // a large attachment never stalls the socket read loop.
         match self.upsert_slack_message(db, &message) {
             Ok(_) => {
+                if let Err(e) = db.touch_conversation(&conv.id, message.timestamp) {
+                    warn!(connection_id = %self.connection_id, error = %e, "failed to date the Slack conversation");
+                }
                 if message
                     .metadata
                     .as_ref()

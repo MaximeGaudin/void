@@ -436,3 +436,26 @@ async fn own_messages_are_flagged_although_the_start_was_offline() {
     let (result, ()) = tokio::join!(connector.start_sync(db.clone(), cancel.clone()), check);
     result.unwrap();
 }
+
+/// CH-16: a live message moves its conversation up, an older one does not
+/// move it back.
+#[tokio::test]
+async fn live_messages_date_their_conversation() {
+    let connector = test_connector("http://127.0.0.1:9");
+    connector.users.insert(
+        "U1",
+        super::mapping::CachedUser {
+            name: "Bob".into(),
+            avatar_url: None,
+        },
+    );
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    for ts in ["1741700050.000100", "1741700020.000100"] {
+        let event = serde_json::json!({"event": {"type": "message", "channel": "C1",
+            "ts": ts, "user": "U1", "text": "x"}});
+        connector.handle_socket_event(&event, &db).await;
+    }
+    let conv = db.get_conversation("test-slack-C1").unwrap().unwrap();
+    assert_eq!(conv.last_message_at, Some(1_741_700_050));
+}
