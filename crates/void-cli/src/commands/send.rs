@@ -7,6 +7,7 @@ use tracing::info;
 use void_core::config::VoidConfig;
 use void_core::db::Database;
 
+use crate::service::attach::FileArgs;
 use crate::service::writes::{self, OutboundResult, SendParams};
 
 /// `void send` parameters, also the MCP `send` tool's (one definition, so
@@ -46,9 +47,9 @@ pub struct SendArgs {
     #[serde(default, deserialize_with = "crate::output::de_list")]
     #[schemars(with = "Option<String>", transform = crate::output::no_schema_default)]
     pub bcc: Vec<String>,
-    /// File to attach
-    #[arg(long)]
-    pub file: Option<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub files: FileArgs,
     /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"; Slack and ntfy only)
     #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: Option<String>,
@@ -121,7 +122,7 @@ impl SendArgs {
             signature_from: self.signature_from.as_deref(),
             cc: cc.as_deref(),
             bcc: bcc.as_deref(),
-            file: self.file.as_deref(),
+            files: &self.files,
             at: self.at.as_deref(),
             priority: self.priority.as_deref(),
             click: self.click.as_deref(),
@@ -148,13 +149,10 @@ pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
     if let Some(post_at) = result.scheduled_at {
         let dt = writes::format_scheduled_at(post_at);
         eprintln!("Message scheduled for {dt} (id: {})", result.id);
-    } else {
+    } else if result.failure.is_none() {
         eprintln!("Message sent (id: {})", result.id);
     }
-    crate::output::emit(crate::output::outbound_data(
-        &result.id,
-        result.scheduled_at,
-    ))
+    crate::output::emit_envelope(&result.cli_envelope())
 }
 
 #[cfg(test)]

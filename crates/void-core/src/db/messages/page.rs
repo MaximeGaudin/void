@@ -43,7 +43,8 @@ pub struct MessagePage {
     pub has_newer: bool,
 }
 
-/// Stored replies of a thread, its first message not counted.
+/// Stored replies of a thread. Its first message and the deleted ones are not
+/// counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoredReplies {
     pub count: i64,
@@ -232,11 +233,13 @@ impl Database {
         let ids = serde_json::to_string(context_ids).map_err(|e| DbError::Other(e.to_string()))?;
         let guard = self.conn()?;
         // The first message of a thread has itself as `reply_to_id`.
-        let mut stmt = guard.prepare(
+        let mut stmt = guard.prepare(&format!(
             "SELECT conversation_id, context_id, COUNT(*), MAX(timestamp) FROM messages
              WHERE context_id IN (SELECT value FROM json_each(?1)) AND id IS NOT reply_to_id
+               AND {}
              GROUP BY conversation_id, context_id",
-        )?;
+            row::not_deleted("messages")
+        ))?;
         let rows = stmt.query_map(params![ids], |r| {
             Ok((
                 (r.get(0)?, r.get(1)?),

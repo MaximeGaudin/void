@@ -4,7 +4,9 @@
 //! touching anyone's actual database: the tests must run on CI, on Linux, and
 //! without Full Disk Access.
 
-use super::store::{apple_time_to_unix, fetch_since, open_read_only, resolve_body, StoreError};
+use super::store::{
+    apple_time_to_unix, fetch_since, open_read_only, own_handles, resolve_body, StoreError,
+};
 use super::test_fixtures::make_chat_db;
 
 const ASCII_BLOB: &[u8] = include_bytes!("fixtures/ts_ascii.bin");
@@ -117,6 +119,34 @@ fn reads_rows_after_the_cursor_only() {
         Some("iMessage;-;+15551234567")
     );
     assert_eq!(rows[2].rowid, 5, "rows must come back oldest first");
+}
+
+/// GH-226: the addresses the user writes from, not those of others.
+#[test]
+fn own_handles_are_those_my_messages_were_sent_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    for (rowid, mine, address) in [
+        (1, 1, Some("+33600000000")),
+        (2, 1, Some("me@icloud.com")),
+        (3, 1, Some("+33600000000")),
+        (4, 1, None),
+        (5, 0, Some("other@icloud.com")),
+    ] {
+        conn.execute(
+            "INSERT INTO message (ROWID, guid, is_from_me, date, destination_caller_id)
+             VALUES (?1, ?1, ?2, 0, ?3)",
+            rusqlite::params![rowid, mine, address],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        own_handles(&conn).unwrap(),
+        ["+33600000000", "me@icloud.com"]
+    );
+    conn.execute_batch("ALTER TABLE message DROP COLUMN destination_caller_id")
+        .unwrap();
+    assert!(own_handles(&conn).unwrap().is_empty());
 }
 
 #[test]

@@ -219,6 +219,11 @@ fn a_thread_is_its_replies_and_its_first_message() {
             last_at: 13
         }
     );
+    // A deleted reply stays in the thread, but is no longer counted.
+    db.mark_message_deleted("r2", 20).unwrap();
+    assert_eq!(ids(&thread()), ["root", "r1", "r2"]);
+    let replies = db.stored_replies(&["t".into()]).unwrap();
+    assert_eq!(replies[&("c".to_string(), "t".to_string())].count, 1);
 }
 
 /// A hook limited to other connections has no cursor in this one.

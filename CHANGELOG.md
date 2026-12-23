@@ -9,9 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Messages** — every message has `is_from_me` at its top level: `true` when you sent it, from any device, `false` when someone else did, `null` when void does not know (#226). It is in `inbox`, `messages`, `message`, `search`, `gmail search`, `gmail thread`, the MCP tools and the `{message}` of hooks. `metadata.is_from_me` stays as it was. Messages already stored get it too, the next time `void sync` starts. See docs/commands.md.
+- **`void me`** — who you are on each connection: `ids` (Slack user id, WhatsApp phone and LID, mail addresses...), `name` and `avatar_url`, read from the store without any network call (#226). Also an MCP tool, `me`, and a hook permission (`--allow-command me`).
+- **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages with `is_from_me: true`. See docs/commands.md.
+- **Messages** — `edited_at` and `deleted_at`, `null` when it did not happen, in the JSON of every message (#233). See [Edited and deleted messages](docs/commands.md#edited-and-deleted-messages).
+
+### Changed
+
+- **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
+- **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).
+
+### Fixed
+
+- **WhatsApp** — a message edited or deleted by its author is updated in void, in direct chats and groups, yours included (#233). A change is only accepted from the author, or from an admin of the group for a deletion. Not tried on a real account yet.
+- **WhatsApp** — a member of a group can no longer replace the stored text of someone else's message by sending one with the same id (#233).
+- **Slack, Telegram** — a deletion that arrives before its message is applied when the message arrives, and history read before an edit or a deletion does not bring the old text back (#233). Deleting the first message of a Slack thread is taken into account too.
+- **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages of the connectors that mark yours. See docs/commands.md.
+- **Search** — each result says where the query was found (`matched`: `body`, `sender` or `conversation`) and has a `snippet` with the positions of the matches, in characters (#231).
+- **Slack** — `void slack emoji` lists the workspace's own emoji with the link to their image, aliases resolved, so that a client can show them in reactions and offer them (#237). `--search` and `--connection` filter, `--standard` lists the standard emoji under every name Slack gives them. The list is read from the store; `void sync` reads it from Slack once a day and when it changes. This needs the user scope `emoji:read`: without it, `void doctor` says how to add it and the rest works as before. See [Custom emoji](docs/connectors.md#custom-emoji).
 - **Gmail** — `void gmail draft send <draft-id>` sends a draft as it is in Gmail, with its thread, attachments and formatting, and Gmail removes it from the drafts (#235). `--if-unchanged <message-id>` refuses when the draft was changed since you read it. No new login is needed. For a hook it is a send: it needs `allow_send`, its recipients (To, Cc and Bcc) must be allowed, and a hook that lists `gmail draft` in `commands` does not get it; list `gmail draft send`. See docs/hooks.md.
 - **Messages** — `void messages <conversation> --order desc` starts with the last messages, and `--before`, `--after` and `--around <message-id>` page from a message, without duplicate or gap while messages arrive (#230). `pagination` has `has_more_before` and `has_more_after`. The default output keeps its order. Also in the MCP `messages` tool, where `target` is now optional.
 - **Threads** — `void messages --thread <message-id>` reads one Slack thread, Gmail thread or post with its comments, and says when it is incomplete (#230). `--live` first completes it from Slack or Gmail; what it adds is stored archived and runs no hook, and hook agents may not use it. The first message of a Slack thread has `reply_count` and `last_reply_at`. See docs/commands.md.
+- **Messages** — `void send` and `void reply` take a file from stdin, with `--file - --file-name photo.jpg` and optionally `--file-type image/jpeg`, on Slack, Gmail, WhatsApp, Telegram, LinkedIn and iMessage (#229). It works with a remote store, and no copy is left, on either machine. Agents of hooks and MCP clients cannot use it. See [Files](docs/commands.md#files).
+- **Messages** — `--file` can be repeated on `void send` and `void reply` (#229). Slack and Gmail put the files in one message; the other services get one message per file, the text with the first. The result then has `ids` and `messages`; when a message fails after others were sent, `status` is `partial` and the exit code is not 0. The MCP tools take a list in `file`.
+
+### Changed
+
+- **Messages** — the size of files is checked against the limit of the service before anything is sent, and the error gives the limit (#229).
+- **Gmail** — an attachment has the MIME type of its file name, not `application/octet-stream` (#229).
+- **Telegram** — an image over 10 MB is sent as a document, because Telegram refuses it as a photo (#229).
+- **Hooks** — a command that sends several messages counts for as many changes in `max_actions` (#229).
+
+### Fixed
+
+- **Messages** — `--file` on a service that cannot carry files, such as Reddit, is an error; the file was dropped without a word (#229).
+
+### Changed
+
+- **LinkedIn** — your own direct messages and comments, sent from void, linkedin.com or your phone, no longer run `new_message` hooks (#226). They did, as void could not tell them from those of others.
+- **Search** — double quotes in a query make an exact phrase (`'"weekly report"'`); they were ignored (#231).
+- **Search** — accents no longer matter when the query is searched in the names of conversations (#231).
 
 ## [1.6.0] - 2026-12-23
 

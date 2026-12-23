@@ -53,6 +53,8 @@ pub(crate) enum Command {
     Message(commands::messages::MessageArgs),
     /// List contacts across all connectors
     Contacts(commands::contacts::ContactsArgs),
+    /// Show who you are on each connection: your ids, name and picture
+    Me,
     /// List channels and groups (excluding DMs)
     Channels(commands::channels::ChannelsArgs),
     /// Full-text search across messages (--no-context: without related messages)
@@ -284,11 +286,16 @@ pub fn run() -> anyhow::Result<()> {
         cli.local_store,
     )?;
 
+    if !context::is_remote() {
+        crate::service::attach::sweep(&context::store_path());
+    }
+
     // What a hook's agent does is checked against the hook's permissions and
     // recorded in the journal of its run.
     let recorder =
         crate::service::journal::Recorder::begin(cli.command.as_ref(), context::open_db_writable)?;
     let result = crate::service::container::check_command(cli.command.as_ref(), &matches)
+        .and_then(|()| crate::service::attach::check_command(cli.command.as_ref()))
         .and_then(|()| dispatch(cli, &recorder));
     recorder.finish(&result);
     result
@@ -337,12 +344,10 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
                 // Local times are resolved on the client, whose time zone
                 // the remote host may not share.
                 let times = client_resolved_times(cmd)?;
-                if !times.is_empty() {
-                    context::proxy_current_command_with(|args| {
-                        commands::time_args::rewrite_flag_values(args, &times)
-                    })?;
-                }
-                context::proxy_current_command()?;
+                context::proxy_current_command(|args| {
+                    let args = commands::time_args::rewrite_flag_values(args, &times);
+                    crate::service::attach::proxied_args(cmd, args)
+                })?;
             }
         }
     }
@@ -419,6 +424,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context).await,
         Some(Command::Message(args)) => commands::messages::run_by_id(args, !cli.no_context),
         Some(Command::Contacts(args)) => commands::contacts::run(args),
+        Some(Command::Me) => commands::me::run(),
         Some(Command::Channels(args)) => commands::channels::run(args),
         Some(Command::Search(args)) => commands::search::run(args, !cli.no_context),
         Some(Command::Send(args)) => commands::send::run(args).await,
@@ -948,6 +954,14 @@ mod tests {
         let cli = parse(&["void", "slack", "saved"]);
         let cmd = cli.command.as_ref().expect("command");
         assert!(context::runs_with_local_cache(cmd));
+    }
+
+    #[test]
+    fn slack_emoji_uses_local_cache() {
+        let cli = parse(&["void", "slack", "emoji", "--search", "blob"]);
+        assert!(context::runs_with_local_cache(
+            cli.command.as_ref().unwrap()
+        ));
     }
 
     #[test]

@@ -10,8 +10,8 @@ use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use super::path::endpoint_path;
 use super::protocol::{
-    message_content_to_rpc, RpcDownloadParams, RpcEmailFields, RpcMethod, RpcRequest, RpcResponse,
-    RpcResponseBody, RpcResult,
+    message_content_to_rpc, RpcContent, RpcDownloadParams, RpcEmailFields, RpcMethod, RpcRequest,
+    RpcResponse, RpcResponseBody, RpcResult,
 };
 
 pub async fn send_message(
@@ -27,7 +27,7 @@ pub async fn send_message(
             content: message_content_to_rpc(&content),
         },
     };
-    match call(store_path, request).await? {
+    match call_content(store_path, request).await? {
         RpcResult::MessageId { message_id } => Ok(message_id),
         other => anyhow::bail!("unexpected RPC result for send: {other:?}"),
     }
@@ -48,10 +48,39 @@ pub async fn reply_message(
             in_thread,
         },
     };
-    match call(store_path, request).await? {
+    match call_content(store_path, request).await? {
         RpcResult::MessageId { message_id } => Ok(message_id),
         other => anyhow::bail!("unexpected RPC result for reply: {other:?}"),
     }
+}
+
+/// [`call`] for a message. A daemon hangs up on a content it does not know,
+/// without sending anything.
+async fn call_content(store_path: &Path, request: RpcRequest) -> anyhow::Result<RpcResult> {
+    let several_files = matches!(
+        &request.method,
+        RpcMethod::Send {
+            content: RpcContent::Files { .. },
+            ..
+        } | RpcMethod::Reply {
+            content: RpcContent::Files { .. },
+            ..
+        }
+    );
+    call(store_path, request).await.map_err(|e| {
+        let hung_up = e
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(serde_json::Error::is_eof);
+        if several_files && hung_up {
+            anyhow::anyhow!(
+                "the sync daemon hung up without an answer. If it runs an older version of void, \
+                 it cannot send several files in one message, and nothing was sent: restart it \
+                 with `void sync --restart`"
+            )
+        } else {
+            e
+        }
+    })
 }
 
 /// Forward a stored message through the daemon's connection.

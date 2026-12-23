@@ -161,8 +161,14 @@ mod tests {
                     "config",
                     "index",
                     "file_index",
+                    // Of a file on stdin, refused with `--file -`.
+                    "file_name",
+                    "file_type",
                     "reference",
                     "convert",
+                    // `search`: text compared with stored names.
+                    "has",
+                    "file_name",
                 ];
                 if about_files && !FILE_OPTIONS.contains(&id) && !known.contains(&id) {
                     unknown.push(format!("{} {id}: {help}", cmd.get_name()));

@@ -67,6 +67,29 @@ impl SlackConnector {
         Ok(())
     }
 
+    /// Take a reply that was just deleted off the count of the stored first
+    /// message, or the thread would look incomplete until Slack sends a new
+    /// count. `reply` is the message as it was before.
+    pub(super) fn uncount_deleted_reply(
+        &self,
+        db: &Database,
+        channel_id: &str,
+        reply: &Message,
+        reply_ts: &str,
+    ) -> anyhow::Result<()> {
+        let root_ts = ids::thread_root_ts(reply);
+        if root_ts == reply_ts {
+            return Ok(());
+        }
+        let root_id = ids::message_row_id(&self.connection_id, channel_id, root_ts);
+        db.edit_message_metadata(&root_id, |metadata| {
+            if let Some(count) = metadata[META_REPLY_COUNT].as_u64() {
+                metadata[META_REPLY_COUNT] = json!(count.saturating_sub(1));
+            }
+        })?;
+        Ok(())
+    }
+
     /// Carry over to `message` what is stored of its replies.
     pub(super) fn keep_reply_state(&self, db: &Database, message: &mut Message) {
         let stored = db.get_message_exact(&message.id).ok().flatten();

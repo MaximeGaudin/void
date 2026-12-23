@@ -55,7 +55,7 @@ fn local_paths(
     Ok(paths)
 }
 
-fn collect_local_paths(value: &Value, out: &mut Vec<String>) {
+pub(in crate::db) fn collect_local_paths(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             if let Some(path) = map.get("local_path").and_then(|v| v.as_str()) {

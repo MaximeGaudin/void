@@ -303,7 +303,9 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Full-text search across synced messages",
+        description = "Search synced messages by text, sender, conversation, date, attachment or link. \
+                       Filters combine and work without a query. Each result has `matched` \
+                       (body, sender or conversation) and `snippet` (text around the match)",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search(
@@ -328,6 +330,15 @@ impl VoidMcpServer {
             reads::contacts(&db, &params.0.query())
         })
         .await)
+    }
+
+    #[tool(
+        description = "Who the user is on each connection: their own ids, name and picture. Messages say it too, in is_from_me.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn me(&self) -> Result<CallToolResult, McpError> {
+        let db = tool_try!(open_db());
+        Ok(read_as(&["me"], async { reads::me(&db) }).await)
     }
 
     #[tool(
@@ -693,6 +704,7 @@ pub async fn run_server() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::search::{HasArg, KindArg};
 
     #[test]
     fn void_mcp_server_tool_router_has_catalog() {
@@ -705,6 +717,7 @@ mod tests {
             "messages",
             "search",
             "contacts",
+            "me",
             "channels",
             "calendar",
             "health",
@@ -748,7 +761,7 @@ mod tests {
                     "include_muted",
                     "enrich_context",
                 ][..],
-                &[][..],
+                &[] as &[&str],
             ),
             (
                 "conversations",
@@ -778,14 +791,26 @@ mod tests {
                 "search",
                 &[
                     "query",
+                    "prefix",
                     "connection",
                     "connector",
+                    "from",
+                    "from_me",
+                    "conversation",
+                    "since",
+                    "until",
+                    "has",
+                    "file_name",
+                    "archived",
+                    "inbox",
+                    "kind",
+                    "sort",
                     "size",
                     "page",
                     "include_muted",
                     "enrich_context",
                 ][..],
-                &["query"][..],
+                &[][..],
             ),
             (
                 "contacts",
@@ -849,6 +874,14 @@ mod tests {
         let search: SearchToolParams =
             serde_json::from_value(serde_json::json!({"query": "x"})).unwrap();
         assert_eq!(search.args.size, 50);
+        assert_eq!(search.args.query.as_deref(), Some("x"));
+        assert!(!search.args.query().archived && search.args.sort.is_none());
+        let filters: SearchToolParams = serde_json::from_value(serde_json::json!({
+            "from": "Alice", "has": ["file", "link"], "kind": "self", "sort": "date",
+        }))
+        .unwrap();
+        assert_eq!(filters.args.has, [HasArg::File, HasArg::Link]);
+        assert_eq!(filters.args.kind, Some(KindArg::SelfChat));
         let contacts: ContactsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(contacts.size, 100);
         let channels: ChannelsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -932,7 +965,7 @@ mod tests {
             crate::output::join_list(&send.bcc).as_deref(),
             Some("d@x.com")
         );
-        assert_eq!(send.file.as_deref(), Some("/tmp/f.pdf"));
+        assert_eq!(send.files.file, ["/tmp/f.pdf"]);
         assert_eq!(send.at.as_deref(), Some("tomorrow 9:00"));
         // Minimal payload: optional fields absent or null, defaults as before.
         let send: SendArgs = serde_json::from_value(json!({
@@ -953,7 +986,7 @@ mod tests {
             (reply.message_id.as_str(), reply.message.as_str()),
             ("m1", "ok")
         );
-        assert_eq!(reply.file.as_deref(), Some("f"));
+        assert_eq!(reply.files.file, ["f"]);
         assert!(reply.in_thread && reply.signature);
         assert_eq!(reply.signature_from.as_deref(), Some("s"));
         assert_eq!(
@@ -1073,6 +1106,7 @@ mod tests {
             "messages",
             "search",
             "contacts",
+            "me",
             "channels",
             "calendar",
             "health",

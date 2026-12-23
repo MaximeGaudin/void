@@ -120,8 +120,9 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `conversations` | `void conversations` | List conversations |
 | `messages` | `void messages` | Messages in a conversation or connector. `order: "desc"` starts with the newest; `before`, `after`, `around` and `thread` take a message ID, and `target` is then not needed; `live: true` with `thread` completes the thread from Slack or Gmail first (local store only). See [Reading a conversation](commands.md#reading-a-conversation) |
 | — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
-| `search` | `void search` | FTS5 search across messages |
+| `search` | `void search` | Search messages by text, or with the same filters as the command: `from`, `from_me`, `conversation`, `since`, `until`, `has` (list), `file_name`, `archived`, `inbox`, `kind`, `sort`, `prefix`. `query` is optional with a filter. See [Search](commands.md#search) |
 | `contacts` | `void contacts` | List contacts |
+| `me` | `void me` | Who the user is on each connection: ids, name, picture |
 | `channels` | `void channels` | List channels/groups |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
 | `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |
@@ -139,6 +140,8 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `archive` | `void archive` | Archive by IDs or bulk `--before` |
 | `unarchive` | `void unarchive` | Put archived messages back in the inbox |
 | `mute` | `void mute` | Mute/unmute conversations |
+
+`file` on `send` / `reply` is a path, or a list of paths for several files (see [Files](commands.md#files)). Stdin (`-`) is refused, also through `run`.
 
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
 

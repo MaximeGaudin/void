@@ -53,7 +53,11 @@ pub fn read(
     let mut missing = None;
     if is_slack {
         missing = match root {
-            Some(i) => missing_replies(&messages[i], messages.len() as i64 - 1),
+            Some(i) => {
+                let replies = messages.iter().enumerate();
+                let stored = replies.filter(|(j, m)| *j != i && !m.is_deleted()).count();
+                missing_replies(&messages[i], stored as i64)
+            }
             // Its first message at least.
             None => Some(1),
         };

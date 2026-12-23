@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 use serde_json::json;
+use void_core::models::Identity;
 
 use super::{ListResponse, UnipileClient};
 use crate::error::LinkedInError;
@@ -25,6 +26,12 @@ pub struct AccountOwnerProfile {
 }
 
 impl AccountOwnerProfile {
+    /// `None` when Unipile did not give the member's id.
+    pub fn identity(&self) -> Option<Identity> {
+        let id = self.provider_id.clone();
+        (!id.is_empty()).then(|| Identity::new([id]).with_name(Some(self.display_name())))
+    }
+
     pub fn display_name(&self) -> String {
         match (&self.first_name, &self.last_name) {
             (Some(a), Some(b)) if !a.is_empty() || !b.is_empty() => {

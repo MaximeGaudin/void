@@ -287,6 +287,14 @@ async fn a_live_reply_is_counted_once_on_the_first_message() {
     c.handle_socket_event(&changed(edited), &db).await;
     assert_eq!(row(&db, ROOT).unwrap().body.as_deref(), Some("edited"));
     assert_eq!(root_metadata(&db, "reply_count"), 6);
+
+    // A deleted reply leaves the count, once.
+    let deleted = json!({"event": {"type": "message", "channel": "C1",
+        "subtype": "message_deleted", "deleted_ts": "1741700030.000100"}});
+    for _ in 0..2 {
+        c.handle_socket_event(&deleted, &db).await;
+    }
+    assert_eq!(root_metadata(&db, "reply_count"), 5);
 }
 
 /// The catch-up reads again a thread whose first message is out of its window:

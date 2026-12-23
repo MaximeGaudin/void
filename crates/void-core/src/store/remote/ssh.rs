@@ -184,6 +184,33 @@ impl SshTarget {
             .map_err(|e| ConfigError::Remote(format!("ssh failed: {e}")))
     }
 
+    /// Like [`Self::run_remote_with_stdio`], with all of `input` sent in frames
+    /// (see `stdin_frames`).
+    pub fn run_remote_with_frames(
+        &self,
+        remote_command: &str,
+        mut input: Box<dyn std::io::Read + Send>,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> Result<ExitStatus, ConfigError> {
+        let failed = |e| ConfigError::Remote(format!("ssh failed: {e}"));
+        let mut child = self
+            .command(remote_command)
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .map_err(failed)?;
+        let mut to_remote = child.stdin.take().expect("stdin is piped");
+        // Not joined: the command can end while `input` still has more, or
+        // waits for more. A failure here cuts the frames, and the command says
+        // so.
+        std::thread::spawn(move || {
+            let _ = crate::store::stdin_frames::write_frames(&mut input, &mut to_remote);
+        });
+        child.wait().map_err(failed)
+    }
+
     /// Run `remote_command` with its stdout streamed into `out` (created or
     /// truncated), so a large payload never sits in memory. Returns the exit
     /// status and the captured stderr.

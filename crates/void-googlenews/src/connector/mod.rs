@@ -57,6 +57,11 @@ impl Connector for GoogleNewsConnector {
         &self.config_id
     }
 
+    /// Nobody writes through this connection: no message is the user's.
+    fn own_identity(&self) -> Option<void_core::models::Identity> {
+        Some(void_core::models::Identity::default())
+    }
+
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         let searches = sync::Searches {
             connection_id: &self.config_id,
