@@ -176,6 +176,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup** — "Edit config file" keeps what the sync daemon wrote in `config.toml` while the editor was open. It put back a former Slack refresh token, which no longer works.
 - **Calendar** — in remote store mode, `void calendar list --refresh` lists the days of your time zone, not of the server's.
 - **Download** — in remote store mode, `void download` of a message with several files says at once to pass `--index`. It first listed files as saved, in a folder of the server.
+- **Doctor** — `void doctor` also shows the last successful poll of each connection in remote store mode.
 
 ## [1.6.0] - 2026-12-23
 
