@@ -5,6 +5,7 @@ pub mod context;
 mod mcp;
 pub mod output;
 mod service;
+mod tui;
 
 pub(crate) use cli::Command;
 

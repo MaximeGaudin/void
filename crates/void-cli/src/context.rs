@@ -238,7 +238,8 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
     use crate::Command;
 
     match command {
-        Command::Inbox(_)
+        Command::Tui
+        | Command::Inbox(_)
         | Command::Conversations(_)
         | Command::Messages(_)
         | Command::Contacts(_)

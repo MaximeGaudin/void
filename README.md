@@ -11,6 +11,7 @@
 
 It is built for terminals, shell scripts, and AI agents:
 
+- **An interface** — `void` opens it all in your terminal: read, reply, archive and snooze from the keyboard
 - **One inbox** — `void inbox` shows every unprocessed message across all your accounts
 - **Local-first** — a background daemon syncs everything into SQLite; reads are instant and work offline
 - **Full-text search** — FTS5 across every message on every service
@@ -51,6 +52,14 @@ void snooze <id> --until tomorrow                     # not now; back at 08:00
 ```
 
 WhatsApp and Telegram connect by scanning a QR code. iMessage reads the Messages app of the Mac it runs on, once you grant Full Disk Access. Gmail and Calendar ship with built-in OAuth credentials — no Google Cloud project required. Slack, Reddit, GitHub, Circleback and Withings need credentials you register once with that service, which takes a few minutes the first time. Step-by-step per service: [Connector setup](docs/connectors.md).
+
+## The interface
+
+Run `void` on its own:
+
+![void interface](docs/assets/tui.png)
+
+Move with the arrows, <kbd>↵</kbd> to open then reply, <kbd>e</kbd> to archive, <kbd>u</kbd> to undo, <kbd>h</kbd> to snooze, <kbd>/</kbd> to search, <kbd>?</kbd> for all the keys. It adapts to narrow terminals and light themes. Scripts and agents keep using the commands below.
 
 ## The Inbox Zero loop
 

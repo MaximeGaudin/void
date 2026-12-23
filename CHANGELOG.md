@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Interface** — `void` without a command, in a terminal, opens the inbox full screen (also `void tui`): conversations of every service, the selected one next to them, and the agenda on wide screens. Reply, archive (with undo), snooze, forward, mute, search and write from the keyboard; `:` runs any other `void` command and `?` lists the keys. Every command works as before, and `void` alone still prints the status when its output is not a terminal.
 - **LinkedIn** — **beta** read-only connection without Unipile: `void setup` guides you to paste a request copied from your browser, and "Re-authenticate a connection" replaces an expired session. It uses LinkedIn's private web API, which LinkedIn does not allow and may restrict your account for; requests are spaced and capped per hour and per day, and stop when LinkedIn limits or refuses them. Every response is checked, and `void inbox` and `void doctor` warn when LinkedIn changed its API. See docs/connectors.md.
 
 ### Changed

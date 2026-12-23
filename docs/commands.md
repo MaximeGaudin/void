@@ -111,6 +111,26 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void contacts [search]` | List or search contacts |
 | `void channels [search]` | List channels and groups (excluding DMs) |
 
+## Interface
+
+`void` without a command opens a full-screen interface when run in a terminal; `void tui` does the same and says why when it cannot. Otherwise `void` prints its status.
+
+| Key | Action |
+|---|---|
+| `↑` `↓` / `j` `k` | Move in the list, or scroll the open conversation |
+| `↵` | Open the conversation, then reply |
+| `⇥`, `←` `→`, `1`-`9` | Change service |
+| `r` / `e` / `u` | Reply / archive / undo the last archive (5 seconds) |
+| `h` / `f` / `M` | Snooze / forward / mute |
+| `o` / `c` | Open the last link / write a new message |
+| `/` / `a` | Search everything / show muted conversations |
+| `:` | Run any `void` command and show its output |
+| `R` / `?` / `q` | Refresh / all keys / quit |
+
+In a reply, `↵` sends and `⌥↵` or `Ctrl+J` starts a new line. An archive is only sent to the service once its undo time is over, or when you quit. Everything goes through the same commands as below, so remote mode and `allowed_recipients` apply.
+
+Colours follow `COLORTERM` and `NO_COLOR`. On a light background, set `VOID_THEME=light` if your terminal does not announce it.
+
 ## Acting
 
 | Command | Description |

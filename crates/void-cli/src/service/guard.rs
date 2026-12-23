@@ -554,6 +554,8 @@ mod tests {
         use Outbound::*;
         &[
             ("setup", No),
+            // Sends by running `void send`, `reply`..., each guarded.
+            ("tui", No),
             ("sync start", No),
             ("sync stop", No),
             ("sync restart", No),

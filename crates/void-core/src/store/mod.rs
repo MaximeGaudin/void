@@ -266,6 +266,11 @@ impl ResolvedContext {
         }
     }
 
+    /// Host of the remote store, in remote mode.
+    pub fn remote_host(&self) -> Option<String> {
+        self.remote.as_ref().map(|r| r.ssh.host.clone())
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.store_path().join("void.db")
     }

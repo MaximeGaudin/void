@@ -2,6 +2,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::commands;
 use crate::context;
+use crate::tui;
 
 /// Void: unified communication CLI (the full connector list is
 /// added at runtime by `output::patch_connector_arg_help`).
@@ -39,6 +40,8 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Interactive setup wizard — configure all connectors
     Setup,
+    /// Open the inbox as a full-screen interface (also `void` alone, in a terminal)
+    Tui,
     /// Sync messages in the background: start, stop, restart, status, clear
     Sync(commands::sync::SyncCli),
     /// Check configuration and connectivity
@@ -317,7 +320,21 @@ pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
-    let base_level = if cli.verbose { "debug" } else { "warn" };
+    let tui_options = tui::Options {
+        config: cli.config.clone(),
+        store: cli.store.clone(),
+    };
+    let interface = match &cli.command {
+        Some(Command::Tui) => true,
+        None => tui::available(),
+        _ => false,
+    };
+    // Log lines would be drawn over the interface.
+    let base_level = match (interface, cli.verbose) {
+        (true, _) => "off",
+        (false, true) => "debug",
+        (false, false) => "warn",
+    };
     let filter = format!("{base_level},wa_rs::handlers::notification=error,html5ever=error");
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -365,6 +382,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Mcp(args)) => commands::mcp::run(args).await,
         Some(Command::Update(args)) => commands::update::run(args).await,
+        Some(Command::Tui) => tui::run(&tui_options),
+        None if tui::available() && context::client_config_path().exists() => {
+            tui::run(&tui_options)
+        }
         None => {
             commands::status::run();
             Ok(())

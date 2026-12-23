@@ -56,6 +56,9 @@ sha2 = { workspace = true }
 # Ed25519 verification of signed release checksums (`void update`); already
 # in the dependency tree through rustls.
 ring = "0.17"
+# Terminal interface (`void` without a command), on the crossterm version
+# already in the tree.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_28"] }
 
 [dev-dependencies]
 async-trait = { workspace = true }
