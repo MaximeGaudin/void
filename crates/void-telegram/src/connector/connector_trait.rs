@@ -52,11 +52,13 @@ impl Connector for TelegramConnector {
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         let mut conn = self.open()?;
 
-        let authorized = within(OP_TIMEOUT, "the authorization check", async {
+        let check = within(OP_TIMEOUT, "the authorization check", async {
             Ok(conn.client.is_authorized().await?)
-        })
-        .await?;
-        if !authorized {
+        });
+        let Some(authorized) = cancel.run_until_cancelled(check).await else {
+            return Ok(());
+        };
+        if !authorized? {
             anyhow::bail!(
                 "Telegram connection '{}' is not authenticated. Run `void setup` first.",
                 self.config_id

@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — when the agent program is missing, `void hook test` and the hook log name it and the `PATH` that was searched, instead of `No such file or directory` (#183).
 - **Hooks** — Ctrl+C on `void hook test` stops the agent too.
 - **iMessage** — stickers and link previews are no longer listed as attachments of a message; messages already stored are corrected at the next `void sync` (#184).
+- **Sync daemon** — stops within seconds: requests of Calendar, Telegram, WhatsApp and Slack no longer hold it back, nor does a stop asked while connectors restart after a change of `config.toml`, which was ignored. What is still running after 5 seconds is named in the log, and a stuck connector is aborted after 10 (#185).
+- **Sync daemon** — `void sync stop` succeeds when launchd or systemd starts another daemon at once, and gives its PID, instead of reporting "still running after SIGKILL". `void sync restart` and `void update` let the supervisor start the new daemon instead of failing on a second one. See docs/deployment.md (#185).
 - **Hooks** — `--active-utc-offset` accepts negative values (`-5`).
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.

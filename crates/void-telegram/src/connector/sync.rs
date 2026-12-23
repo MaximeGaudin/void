@@ -26,10 +26,11 @@ pub(super) async fn run_sync(
 ) -> anyhow::Result<()> {
     // Start the live update stream BEFORE backfill so that real-time messages
     // arriving during backfill are not lost. Duplicates are handled by upsert.
-    let mut stream = client
-        .stream_updates(updates, UpdatesConfiguration { catch_up: true })
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let opening = client.stream_updates(updates, UpdatesConfiguration { catch_up: true });
+    let Some(stream) = cancel.run_until_cancelled(opening).await else {
+        return Ok(());
+    };
+    let mut stream = stream.map_err(|e| anyhow::anyhow!("{e}"))?;
 
     info!(connection_id, "telegram live update stream started");
 

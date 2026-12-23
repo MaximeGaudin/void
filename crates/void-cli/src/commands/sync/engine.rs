@@ -22,7 +22,7 @@ use void_core::config::{ConnectionConfig, VoidConfig};
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::hooks::{AgentExecutor, HookRunner};
-use void_core::sync::{supervise, Backoff, FileLock, SyncEngine};
+use void_core::sync::{supervise, Backoff, FileLock, RunningTask, ShutdownHandler, SyncEngine};
 use void_whatsapp::connector::WhatsAppConnector;
 use void_whatsapp::rpc::Server as WhatsAppRpcServer;
 
@@ -34,7 +34,7 @@ use super::reload::{apply_mute_rules, ConfigWatch};
 use super::SyncArgs;
 
 /// How long shutdown waits for killed hook agents to be logged.
-const HOOK_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+const HOOK_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     let cfg = crate::context::config();
@@ -52,8 +52,8 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     super::daemon::create_private_dir(&store_path)?;
 
     let lock_path = store_path.join(void_core::sync::LOCK_FILE);
-    if args.restart && void_core::sync::daemon_running(&store_path) {
-        super::daemon::stop_for_restart();
+    if args.restart && super::daemon::stop_for_restart(args, &store_path)? {
+        return Ok(());
     }
 
     // Claim single-instance ownership before touching anything the running
@@ -314,7 +314,7 @@ pub(super) struct DaemonParams {
     pub lock: FileLock,
     pub hook_runner: Option<Arc<HookRunner>>,
     pub factory: Arc<dyn ConnectorFactory>,
-    /// Stops the daemon (tests; SIGINT/SIGTERM are handled by the engine).
+    /// Stops the daemon: cancelled on SIGINT/SIGTERM, or by tests.
     pub shutdown: CancellationToken,
     /// Called once the first set of connectors is about to start.
     pub on_ready: Box<dyn FnOnce() + Send>,
@@ -372,6 +372,10 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     apply_mute_rules(&db, &initial);
     apply_retention(&db, &store_path, &initial, true);
 
+    // From here to the end, also while connectors are rebuilt after a change
+    // of config.toml. Before, a signal ends the process at once.
+    let _signals = ShutdownHandler::install(shutdown.clone());
+
     if let Some(runner) = &hook_runner {
         db.set_hook_runner(Arc::clone(runner));
         runner.start_schedules(shutdown.clone());
@@ -399,8 +403,11 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         let gen = match generation.take() {
             Some(gen) => gen,
             None => {
-                let gen =
-                    build_generation(&running_cfg, filter, factory.as_ref(), &store_path).await;
+                // The health checks wait for the network.
+                let build = build_generation(&running_cfg, filter, factory.as_ref(), &store_path);
+                let Some(gen) = shutdown.run_until_cancelled(build).await else {
+                    break Ok(());
+                };
                 for msg in &gen.broken {
                     eprintln!("[error] {msg}");
                 }
@@ -456,6 +463,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     // Kill running hook agents and wait for their log rows, so a stopped
     // daemon leaves no orphan agent behind.
     if let Some(runner) = &hook_runner {
+        let _running = RunningTask::new("hooks");
         if !runner.shutdown(HOOK_SHUTDOWN_GRACE).await {
             warn!("hook tasks still running after {HOOK_SHUTDOWN_GRACE:?}, exiting anyway");
         }

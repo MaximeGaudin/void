@@ -7,6 +7,7 @@ use tracing::{debug, error, info, warn};
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::*;
+use void_core::sync::{run_with_grace, IN_FLIGHT_GRACE};
 
 use crate::CONNECTOR_ID;
 
@@ -69,19 +70,23 @@ impl Connector for CalendarConnector {
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
-        // A failed first sync (no network at daemon start) is not fatal:
-        // every poll bootstraps the calendars that still have no token.
-        if let Err(e) = self.initial_sync(&db).await {
-            warn!(connection_id = %self.connection_id, "Calendar initial sync failed, will retry: {e}");
-        }
-
-        match self.push.clone() {
-            Some(push) => self.run_with_push(&db, cancel, &push).await,
-            None => {
-                self.stop_stored_channels(&db).await;
-                self.run_polling(&db, cancel).await;
+        let sync = async {
+            // A failed first sync (no network at daemon start) is not fatal:
+            // every poll bootstraps the calendars that still have no token.
+            if let Err(e) = self.initial_sync(&db).await {
+                warn!(connection_id = %self.connection_id, "Calendar initial sync failed, will retry: {e}");
             }
-        }
+
+            match self.push.clone() {
+                Some(push) => self.run_with_push(&db, cancel.clone(), &push).await,
+                None => {
+                    self.stop_stored_channels(&db).await;
+                    self.run_polling(&db, cancel.clone()).await;
+                }
+            }
+        };
+        // The requests above, and their retries, do not follow `cancel`.
+        run_with_grace(&cancel, IN_FLIGHT_GRACE, sync).await;
         Ok(())
     }
 

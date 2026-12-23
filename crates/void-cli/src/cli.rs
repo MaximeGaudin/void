@@ -333,14 +333,28 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
         }
     }
 
-    runtime()?.block_on(recorder.track(async_main(cli)))
+    block_on(recorder.track(async_main(cli)))
+}
+
+/// Run `main` to its end on a new [`runtime`].
+///
+/// Dropping a runtime waits for the blocking calls it started (a request of
+/// the WhatsApp client, a read of the Messages database), however long they
+/// take: leave them 2 seconds. Nothing waits for their result any more.
+pub(crate) fn block_on(
+    main: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let result = runtime.block_on(main);
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
 }
 
 /// Void waits on the network nearly all the time: one thread per core, the
 /// default, only costs memory (each one spreads its allocations over pages of
 /// its own). Two, so that a long database call does not stop everything else.
 /// `TOKIO_WORKER_THREADS` still overrides it.
-pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         builder.worker_threads(2);
