@@ -176,6 +176,17 @@ pub async fn send(
         reject_unschedulable(params.file, params.subject, params.cc, params.bcc)?;
     }
 
+    check_gmail_options(
+        &target_type,
+        &[
+            ("--subject", params.subject),
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
+
     // Gmail accepts `a@x.com,b@y.com`: check each address on its own.
     let mut recipients = if to.contains(',') {
         guard::recipients_from_list(Some(&to))
@@ -312,6 +323,16 @@ pub async fn reply(
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
 
+    check_gmail_options(
+        &msg.connector,
+        &[
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
+
     let mut recipients = vec![reply_recipient(&msg, &conv)];
     journal::recipient(&recipients[0].display());
     recipients.extend(guard::recipients_from_list(params.cc));
@@ -410,15 +431,7 @@ pub async fn react(
 
     let name = match connectors::by_id(&msg.connector) {
         Some(plugin) if plugin.supports_reactions => plugin.menu_label,
-        // "iMessage (macOS)" is "iMessage" here.
-        Some(plugin) => anyhow::bail!(
-            "{} cannot send reactions",
-            plugin
-                .menu_label
-                .split_once(" (")
-                .map_or(plugin.menu_label, |(name, _)| name)
-        ),
-        None => anyhow::bail!("{} cannot send reactions", msg.connector),
+        _ => anyhow::bail!("{} cannot send reactions", service_name(&msg.connector)),
     };
     if params.emoji.is_none() && !params.remove {
         anyhow::bail!("give the emoji to react with (--emoji), or --remove");
@@ -625,6 +638,15 @@ pub async fn forward(
     if params.comment.is_some() {
         check_comment_supported(&msg.connector)?;
     }
+    check_gmail_options(
+        &msg.connector,
+        &[
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
 
     let conv = db
         .get_conversation(&msg.conversation_id)?
@@ -1509,6 +1531,36 @@ fn check_comment_supported(connector: &str) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Refuse what only an email has on another service, whose connector would
+/// drop it silently. An empty value asks for nothing.
+fn check_gmail_options(
+    connector: &str,
+    options: &[(&str, Option<&str>)],
+    signature: bool,
+) -> anyhow::Result<()> {
+    if connector == void_gmail::CONNECTOR_ID {
+        return Ok(());
+    }
+    let given = options
+        .iter()
+        .find(|(_, value)| value.is_some_and(|v| !v.trim().is_empty()))
+        .map(|(flag, _)| *flag)
+        .or(signature.then_some("--signature"));
+    match given {
+        Some(flag) => anyhow::bail!(
+            "{flag} is only supported for Gmail, not for {}",
+            service_name(connector)
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Name of a service in a sentence: "iMessage", not "iMessage (macOS)".
+fn service_name(connector: &str) -> &str {
+    let label = connectors::by_id(connector).map_or(connector, |p| p.menu_label);
+    label.split_once(" (").map_or(label, |(name, _)| name)
 }
 
 /// An alias without the signature it is for would be dropped silently.

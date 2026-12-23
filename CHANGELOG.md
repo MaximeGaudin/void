@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Send, reply, forward** — `--cc`, `--bcc`, `--signature`, `--signature-from` and `--subject` are an error on services that do not have them (`--subject` is for Gmail and ntfy), before anything is sent. They were ignored and the message left without them. The MCP tools do the same.
+
 ### Fixed
 
 - **Downloads** — `void download` of a message with several files fails (`error` set, exit code 1) when one of them could not be downloaded; it reported success, even when none was saved. The other files are still saved.

@@ -440,3 +440,31 @@ fn forward_refuses_a_comment_telegram_would_drop() {
     let error = error_of(&envelope);
     assert!(error.contains("cannot carry a comment"), "{envelope}");
 }
+
+/// Options only an email has are refused before anything is sent elsewhere.
+#[test]
+fn gmail_options_are_refused_on_other_services() {
+    let mut mcp = Mcp::start("[[connections]]\nid = \"tg\"\ntype = \"telegram\"\n", None);
+    mcp.seed("telegram", "tg");
+    let base = |tool: &str| match tool {
+        "send" => json!({ "via": "telegram", "to": "42", "message": "x" }),
+        "reply" => json!({ "message_id": "telegram-m1", "message": "x" }),
+        _ => json!({ "message_id": "telegram-m1", "to": "42" }),
+    };
+    for (tool, option, value) in [
+        ("send", "subject", json!("S")),
+        ("send", "cc", json!("bob@x.com")),
+        ("send", "bcc", json!("bob@x.com")),
+        ("send", "signature", json!(true)),
+        ("reply", "cc", json!("bob@x.com")),
+        ("reply", "signature", json!(true)),
+        ("forward", "bcc", json!("bob@x.com")),
+        ("forward", "signature", json!(true)),
+    ] {
+        let mut args = base(tool);
+        args[option] = value;
+        let expected = format!("--{option} is only supported for Gmail, not for Telegram");
+        let envelope = mcp.call(tool, args);
+        assert_eq!(error_of(&envelope), expected, "{tool}");
+    }
+}
