@@ -368,3 +368,48 @@ fn react_is_a_tool_with_the_errors_of_the_command() {
     let run = mcp.call("run", json!({ "args": ["react", "m1", "--remove"] }));
     assert!(error_of(&run).contains("cannot send reactions"), "{run}");
 }
+
+/// What clap refuses on the command line, the named tools refuse too: they
+/// kept one of the two and ignored the other.
+#[test]
+fn contradictory_parameters_are_refused() {
+    let mut mcp = Mcp::start("", None);
+    for (tool, args, expected) in [
+        (
+            "archive",
+            json!({ "message_ids": ["m1"], "before": "2026-12-01" }),
+            "--before cannot be combined",
+        ),
+        (
+            "archive",
+            json!({ "message_ids": ["m1"], "connector": "slack" }),
+            "--connector requires --before",
+        ),
+        (
+            "send",
+            json!({ "via": "gmail", "to": "a@x.com", "conversation": "c1", "message": "x" }),
+            "--to cannot be combined",
+        ),
+        (
+            "send",
+            json!({ "via": "gmail", "to": "a@x.com", "signature_from": "b@x.com", "message": "x" }),
+            "--signature-from requires --signature",
+        ),
+        (
+            "reply",
+            json!({ "message_id": "m1", "signature_from": "b@x.com", "message": "x" }),
+            "--signature-from requires --signature",
+        ),
+        (
+            "forward",
+            json!({ "message_id": "m1", "to": "a@x.com", "signature_from": "b@x.com" }),
+            "--signature-from requires --signature",
+        ),
+    ] {
+        let envelope = mcp.call(tool, args.clone());
+        assert!(
+            error_of(&envelope).contains(expected),
+            "{tool} {args}: {envelope}"
+        );
+    }
+}

@@ -135,6 +135,10 @@ pub async fn send(
 ) -> anyhow::Result<OutboundResult> {
     let agent = AgentContext::detect();
     guard::ensure_agent_may_send(cfg, &agent, "send")?;
+    if params.to.is_some() && params.conversation.is_some() {
+        anyhow::bail!("--to cannot be combined with --conversation");
+    }
+    check_signature_from(params.signature, params.signature_from)?;
 
     let connector_type = parse_connector_type(params.via)
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", params.via))?;
@@ -299,6 +303,7 @@ pub async fn reply(
 ) -> anyhow::Result<OutboundResult> {
     let agent = AgentContext::detect();
     guard::ensure_agent_may_send(cfg, &agent, "reply")?;
+    check_signature_from(params.signature, params.signature_from)?;
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
@@ -613,6 +618,7 @@ pub async fn forward(
     params: ForwardParams<'_>,
 ) -> anyhow::Result<String> {
     guard::check_outbound_lists(cfg, "forward", &[Some(params.to), params.cc, params.bcc])?;
+    check_signature_from(params.signature, params.signature_from)?;
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
@@ -666,6 +672,13 @@ pub async fn archive(
     store_path: &Path,
     params: ArchiveParams<'_>,
 ) -> anyhow::Result<Value> {
+    // clap refuses these on the command line; the MCP tool comes here directly.
+    if params.before.is_some() && !params.message_ids.is_empty() {
+        anyhow::bail!("--before cannot be combined with message IDs");
+    }
+    if params.connector.is_some() && params.before.is_none() {
+        anyhow::bail!("--connector requires --before");
+    }
     if let Some(before) = params.before {
         return archive_bulk_before(db, before, params.connector);
     }
@@ -1491,6 +1504,14 @@ async fn sync_remote_unarchive(
         remote.unarchive(db, conn, &m.external_id, &conv).await?;
     }
     Ok(remote.context("remote unarchive failed: "))
+}
+
+/// An alias without the signature it is for would be dropped silently.
+fn check_signature_from(signature: bool, signature_from: Option<&str>) -> anyhow::Result<()> {
+    if signature_from.is_some() && !signature {
+        anyhow::bail!("--signature-from requires --signature");
+    }
+    Ok(())
 }
 
 /// `--at` schedules a plain Slack text message: refuse the options it would
