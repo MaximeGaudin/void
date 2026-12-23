@@ -247,11 +247,14 @@ async fn saved_sign_in_pages_are_downloaded_again() {
     let db = Database::open_in_memory().unwrap();
     seed_message(&db, "C1", "1741700000.000100");
     std::fs::create_dir_all(c.files_dir()).unwrap();
-    for (ts, name, content) in [
-        ("1741700001.000100", "F1_big.bin", SIGN_IN),
-        ("1741700002.000100", "F2_big.bin", "data"),
+    let size = SIGN_IN.len() as u64;
+    for (ts, name, content, size) in [
+        ("1741700001.000100", "F1_big.bin", SIGN_IN, 10),
+        ("1741700002.000100", "F2_big.bin", "data", 10),
+        // R2-CH-6: someone shared this page, without the extension.
+        ("1741700003.000100", "F3_page", SIGN_IN, size),
     ] {
-        c.handle_socket_event(&file_event(ts, 10), &db).await;
+        c.handle_socket_event(&file_event(ts, size), &db).await;
         let path = c.files_dir().join(name);
         std::fs::write(&path, content).unwrap();
         db.edit_message_metadata(&format!("test-slack-C1-{ts}"), |m| {
@@ -265,5 +268,7 @@ async fn saved_sign_in_pages_are_downloaded_again() {
         .is_none());
     assert!(!c.files_dir().join("F1_big.bin").exists());
     assert!(file_entry(&db, "1741700002.000100")["local_path"].is_string());
+    assert!(file_entry(&db, "1741700003.000100")["local_path"].is_string());
+    assert!(c.files_dir().join("F3_page").exists());
     assert_eq!(c.drop_saved_sign_in_pages(&db).unwrap(), 0);
 }

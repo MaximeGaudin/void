@@ -64,7 +64,7 @@ impl SlackConnector {
         if db.get_sync_state(id, PAGES_DROPPED_KEY)?.is_some() {
             return Ok(0);
         }
-        let pages: std::collections::HashSet<std::path::PathBuf> =
+        let mut pages: std::collections::HashSet<std::path::PathBuf> =
             std::fs::read_dir(self.files_dir())
                 .into_iter()
                 .flatten()
@@ -73,24 +73,42 @@ impl SlackConnector {
                 .filter(|path| is_misnamed_page(path))
                 .collect();
         if !pages.is_empty() {
-            let is_page = |file: &serde_json::Value| {
-                let path = file["local_path"].as_str().map(std::path::Path::new);
-                !is_html(file) && path.is_some_and(|p| pages.contains(p))
+            // A page someone shared has the size Slack gives.
+            let is_shared = |file: &serde_json::Value, path: &std::path::Path| {
+                let len = std::fs::metadata(path).ok().map(|m| m.len());
+                is_html(file) || (len.is_some() && file["size"].as_u64() == len)
             };
+            let mut shared = Vec::new();
             for conv in db.list_conversations(Some(id), Some("slack"), i64::MAX, true)? {
                 for msg in db.list_messages(&conv.id, i64::MAX, None, None)? {
                     let files = msg.metadata.as_ref().and_then(|m| m["files"].as_array());
-                    if !files.into_iter().flatten().any(is_page) {
+                    let mut any_page = false;
+                    for file in files.into_iter().flatten() {
+                        let path = file["local_path"].as_str().map(std::path::Path::new);
+                        let Some(path) = path.filter(|p| pages.contains(*p)) else {
+                            continue;
+                        };
+                        if is_shared(file, path) {
+                            shared.push(path.to_path_buf());
+                        } else {
+                            any_page = true;
+                        }
+                    }
+                    if !any_page {
                         continue;
                     }
                     db.edit_message_metadata(&msg.id, |meta| {
                         for file in meta["files"].as_array_mut().into_iter().flatten() {
-                            if is_page(file) {
+                            let path = file["local_path"].as_str().map(std::path::Path::new);
+                            if path.is_some_and(|p| pages.contains(p) && !is_shared(file, p)) {
                                 file.as_object_mut().map(|f| f.remove("local_path"));
                             }
                         }
                     })?;
                 }
+            }
+            for path in &shared {
+                pages.remove(path);
             }
             for page in &pages {
                 let _ = std::fs::remove_file(page);
