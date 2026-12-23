@@ -565,6 +565,17 @@ async fn sync_chat_messages(
             .await?;
 
         for msg in page.items {
+            if msg.deleted.unwrap_or(false) && !msg.id.is_empty() {
+                // LinkedIn does not say when.
+                let external_id = format!("linkedin_{}_{}", ctx.connection_id, msg.id);
+                let stored = ctx
+                    .db
+                    .find_message_by_external_id(ctx.connection_id, &external_id)?;
+                if let Some(stored) = stored {
+                    let now = chrono::Utc::now().timestamp();
+                    ctx.db.mark_message_deleted(&stored.id, now)?;
+                }
+            }
             if !msg.is_syncable() {
                 continue;
             }
@@ -829,6 +840,53 @@ pub(crate) mod poll_tests {
         .await
         .unwrap();
         assert_eq!(runs.settled_runs().await, vec!["li-a2".to_string()]);
+    }
+
+    /// A message deleted on LinkedIn leaves a tombstone; one never stored
+    /// leaves nothing.
+    #[tokio::test]
+    async fn a_deleted_message_leaves_a_tombstone() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[("a1", &iso_ago(60))]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let deleted = |id: &str| {
+            serde_json::json!({"id": id, "chat_id": "A", "text": "hello", "deleted": 1,
+                               "timestamp": iso_ago(60), "sender_id": "ACo1", "is_sender": 0})
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"items": [deleted("a1"), deleted("a2")]})),
+            )
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut cache = ProfileCache::default();
+        let ctx = PollContext {
+            catching_up: false,
+            last_success: None,
+            cancel: CancellationToken::new(),
+        };
+        let c = client(&server);
+        for _ in 0..2 {
+            let window = PostsWindow::days(15);
+            poll_once(&c, "acc", &db, "li", window, &mut cache, &ctx)
+                .await
+                .unwrap();
+        }
+        let stored = db
+            .find_message_by_external_id("li", "linkedin_li_a1")
+            .unwrap()
+            .unwrap();
+        assert!(stored.is_deleted());
+        assert_eq!(stored.body, None);
+        assert!(!db.message_exists("li", "linkedin_li_a2").unwrap());
     }
 
     /// A larger `linkedin_backfill_days` reads the missing period, silently.

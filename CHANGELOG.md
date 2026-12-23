@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Messages** — `edited_at` and `deleted_at`, `null` when it did not happen, in the JSON of every message (#233). See [Edited and deleted messages](docs/commands.md#edited-and-deleted-messages).
+
+### Changed
+
+- **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
+- **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).
+
+### Fixed
+
+- **WhatsApp** — a message edited or deleted by its author is updated in void, in direct chats and groups, yours included (#233). A change is only accepted from the author, or from an admin of the group for a deletion. Not tried on a real account yet.
+- **WhatsApp** — a member of a group can no longer replace the stored text of someone else's message by sending one with the same id (#233).
+- **Slack, Telegram** — a deletion that arrives before its message is applied when the message arrives, and history read before an edit or a deletion does not bring the old text back (#233). Deleting the first message of a Slack thread is taken into account too.
+
 ## [1.6.0] - 2026-12-23
 
 ### Changed

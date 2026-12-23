@@ -93,8 +93,11 @@ async fn cli_side_connection_stores_incoming_messages() {
         conversation: Some("hello while the daemon was down".into()),
         ..Default::default()
     };
-    sink.store(&wa_rs::types::events::Event::Message(Box::new(msg), info))
-        .await;
+    sink.store(
+        &wa_rs::types::events::Event::Message(Box::new(msg), info),
+        false,
+    )
+    .await;
 
     let stored = db
         .find_message_by_external_id("c", "MSG1")

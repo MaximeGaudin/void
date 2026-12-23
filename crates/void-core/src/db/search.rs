@@ -100,6 +100,8 @@ impl Database {
             );
         }
         f.raw(&format!(" AND {matcher}"));
+        // A deleted message still matches by its sender or conversation name.
+        f.raw(&format!(" AND {}", row::not_deleted("m")));
         if !include_muted {
             f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.is_muted = 1)");
         }

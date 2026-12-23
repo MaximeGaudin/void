@@ -1,12 +1,25 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
+use crate::db::message_changes::{self, MessageChange};
+use crate::db::row::{row_to_message, MESSAGE_COLUMNS};
 use crate::db::Database;
 use crate::error::DbError;
 use crate::models::Message;
 use crate::reactions;
 
-/// Insert or update a message. Returns `true` if the row was newly inserted.
+struct Upserted {
+    is_new: bool,
+    /// The stored message, when it is not the one given.
+    changed: Option<Message>,
+}
+
+const NOT_NEW: Upserted = Upserted {
+    is_new: false,
+    changed: None,
+};
+
+/// Insert or update a message. `is_new` if the row was newly inserted.
 ///
 /// Newness comes from the write itself: the `INSERT ... DO NOTHING` changes one
 /// row only when no message with this `(connection_id, external_id)` exists, so
@@ -15,12 +28,18 @@ use crate::reactions;
 ///
 /// A new message in the inbox cancels the archive its conversation is waiting
 /// for, in the same transaction.
-fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
+///
+/// A new message that was changed on its service before it arrived comes back
+/// as it was stored, for the hooks.
+fn upsert_row(conn: &Connection, msg: &Message) -> Result<Upserted, DbError> {
     super::super::in_immediate_tx(conn, |conn| upsert_row_in_tx(conn, msg))
 }
 
-fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
+fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbError> {
     debug!(message_id = %msg.id, "upserting message");
+    let deleted_at = msg.deleted_at();
+    let tombstone = deleted_at.map(|at| message_changes::tombstone_of(msg, at));
+    let msg = tombstone.as_ref().unwrap_or(msg);
     let now = chrono::Utc::now().timestamp();
     let mut metadata = msg.metadata.clone();
     reactions::drop_empty(&mut metadata);
@@ -49,20 +68,45 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
         ],
     )?;
     if inserted > 0 {
-        if !msg.is_archived {
+        let changed = message_changes::apply_waiting(conn, msg)?.or_else(|| tombstone.clone());
+        if !changed.as_ref().unwrap_or(msg).is_archived {
             super::super::remote_changes::cancel_archive(conn, &msg.conversation_id, now)?;
         }
-        return Ok(true);
+        return Ok(Upserted {
+            is_new: true,
+            changed,
+        });
     }
-    let stored: Option<String> = conn
+    let stored: Option<Message> = conn
         .query_row(
-            "SELECT metadata FROM messages WHERE connection_id = ?1 AND external_id = ?2",
+            &format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages WHERE connection_id = ?1 AND external_id = ?2"
+            ),
             params![msg.connection_id, msg.external_id],
-            |row| row.get(0),
+            row_to_message,
         )
-        .optional()?
-        .flatten();
-    let stored: Option<serde_json::Value> = stored.and_then(|s| serde_json::from_str(&s).ok());
+        .optional()?;
+    if let Some(stored) = stored
+        .as_ref()
+        .filter(|s| s.conversation_id == msg.conversation_id)
+    {
+        if let Some(at) = deleted_at {
+            // Files are left to the sync's cleanup.
+            let change = MessageChange::Deleted { at };
+            let mut stored = stored.clone();
+            message_changes::add_kept_metadata(&mut stored, msg);
+            message_changes::apply(conn, &stored, &change, &mut Vec::new())?;
+            return Ok(NOT_NEW);
+        }
+        if stored.is_deleted() {
+            return Ok(NOT_NEW);
+        }
+        if stored.edited_at() > msg.edited_at() {
+            debug!(message_id = %msg.id, "kept the edited message over an older version");
+            return Ok(NOT_NEW);
+        }
+    }
+    let stored = stored.and_then(|s| s.metadata);
     let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
     reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
     let metadata = metadata.map(|v| v.to_string());
@@ -100,7 +144,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             "message id already stored for another conversation, not overwriting it"
         );
     }
-    Ok(false)
+    Ok(NOT_NEW)
 }
 
 /// Metadata keys written by void itself (file cache state), never by a
@@ -166,29 +210,29 @@ impl Database {
     /// Insert or update a message. Returns `true` if the message was newly
     /// inserted, in which case the attached hook runner fires.
     pub fn upsert_message(&self, msg: &Message) -> Result<bool, DbError> {
-        let is_new = upsert_row(&*self.conn()?, msg)?;
-        if is_new {
-            self.fire_new_message_hooks([msg]);
+        let upserted = upsert_row(&*self.conn()?, msg)?;
+        if upserted.is_new {
+            self.fire_new_message_hooks([upserted.changed.as_ref().unwrap_or(msg)]);
         }
-        Ok(is_new)
+        Ok(upserted.is_new)
     }
 
     /// Insert or update many messages in one `BEGIN IMMEDIATE` transaction (one
     /// commit instead of one per message). Returns, per message, whether it was
     /// newly inserted. Hooks fire for new messages after the commit.
     pub fn upsert_messages(&self, msgs: &[Message]) -> Result<Vec<bool>, DbError> {
-        let flags = super::super::in_immediate_tx(&*self.conn()?, |conn| {
+        let upserted = super::super::in_immediate_tx(&*self.conn()?, |conn| {
             msgs.iter()
                 .map(|m| upsert_row(conn, m))
                 .collect::<Result<Vec<_>, _>>()
         })?;
         self.fire_new_message_hooks(
             msgs.iter()
-                .zip(&flags)
-                .filter(|(_, new)| **new)
-                .map(|(m, _)| m),
+                .zip(&upserted)
+                .filter(|(_, u)| u.is_new)
+                .map(|(m, u)| u.changed.as_ref().unwrap_or(m)),
         );
-        Ok(flags)
+        Ok(upserted.into_iter().map(|u| u.is_new).collect())
     }
 
     fn fire_new_message_hooks<'a>(&self, msgs: impl IntoIterator<Item = &'a Message>) {

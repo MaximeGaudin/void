@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::models::{Conversation, ConversationKind, Message, DELETED_AT, EDITED_AT};
 use void_core::poll;
 use void_core::reactions::ReactionChange;
 
@@ -734,10 +734,11 @@ fn build_message(
             .collect();
     }
     if row.date_edited_unix > 0 {
-        metadata["edited_at"] = row.date_edited_unix.into();
+        metadata[EDITED_AT] = row.date_edited_unix.into();
     }
     if row.date_retracted_unix > 0 {
         metadata["retracted"] = true.into();
+        metadata[DELETED_AT] = row.date_retracted_unix.into();
     }
     if let Some(reactions) = previous.and_then(|m| m.get("reactions")) {
         metadata["reactions"] = reactions.clone();

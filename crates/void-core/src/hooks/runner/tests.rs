@@ -283,6 +283,74 @@ async fn own_messages_do_not_fire() {
     assert!(exec.names().is_empty());
 }
 
+/// An agent must not answer what its author took back, and an edit is not a
+/// second message.
+#[tokio::test(start_paused = true)]
+async fn hooks_run_once_with_what_the_message_says_now() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+    db.upsert_conversation(&crate::test_fixtures::make_conversation(
+        "c1", "gmail-1", "C1",
+    ))
+    .unwrap();
+    let mut hook = message_hook("any", None);
+    hook.prompt.text = "{message}".into();
+    let r = Arc::new(
+        HookRunner::new(vec![hook])
+            .with_db(Arc::clone(&db))
+            .with_executor(Arc::clone(&exec) as Arc<dyn HookExecutor>)
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+    db.set_hook_runner(Arc::clone(&r));
+    let store = |id: &str| {
+        let mut msg = message(id, "gmail", NOW);
+        msg.body = Some("first version".into());
+        db.upsert_message(&msg).unwrap()
+    };
+    let early = |id: &str, change: crate::db::MessageChange| {
+        let target = crate::db::ChangeTarget {
+            connection_id: "gmail-1",
+            external_id: &format!("ext-{id}"),
+            conversation_id: "c1",
+        };
+        db.apply_message_change(target, &crate::db::ChangeAuthor::Trusted, &change)
+            .unwrap();
+    };
+    let edited = || crate::db::MessageChange::Edited {
+        body: "second version".into(),
+        at: NOW,
+    };
+
+    // Changed before the queued run starts, then before the message came.
+    assert!(store("edited"));
+    db.mark_message_edited("edited", "second version", NOW)
+        .unwrap();
+    assert!(store("deleted"));
+    db.mark_message_deleted("deleted", NOW).unwrap();
+    early("early-edit", edited());
+    assert!(store("early-edit"));
+    early(
+        "early-deletion",
+        crate::db::MessageChange::Deleted { at: NOW },
+    );
+    assert!(store("early-deletion"));
+    settle(&r).await;
+    // Changed after.
+    db.mark_message_edited("edited", "third version", NOW + 1)
+        .unwrap();
+    assert!(!store("edited"));
+    settle(&r).await;
+
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for ((_, prompt), id) in calls.iter().zip(["edited", "early-edit"]) {
+        assert!(prompt.contains(&format!("\"id\": \"{id}\"")), "{prompt}");
+        assert!(prompt.contains("second version"), "{prompt}");
+        assert!(!prompt.contains("first version"), "{prompt}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn muted_conversations_do_not_fire() {
     let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());

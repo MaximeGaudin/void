@@ -9,6 +9,7 @@ mod dedup;
 pub(super) mod fixtures;
 mod hook_logs;
 mod lookup;
+mod message_changes;
 mod migrations;
 mod mute;
 mod permissions;
