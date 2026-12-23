@@ -145,3 +145,26 @@ fn doctor_reports_unknown_and_mistyped_config_keys() {
         );
     }
 }
+
+/// Only a closed stdin or "Done" leaves setup, not an action that failed.
+#[test]
+fn an_editor_that_does_not_run_goes_back_to_the_setup_menu() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).expect("create store dir");
+    let output = void()
+        .env("VISUAL", "void-no-such-editor --wait")
+        .arg("--store")
+        .arg(&store)
+        .arg("--config")
+        .arg(dir.path().join("config.toml"))
+        .arg("setup")
+        // Edit config file, then Done.
+        .write_stdin("4\n5\n")
+        .output()
+        .expect("run setup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("ditor"), "{stderr}");
+    assert!(stderr.contains("Setup complete."), "{stderr}");
+}

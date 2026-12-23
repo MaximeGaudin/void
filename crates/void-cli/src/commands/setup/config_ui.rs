@@ -97,14 +97,39 @@ fn run_editor(path: &Path) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     let fallback_editor = "vi";
 
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| fallback_editor.into());
-    let status = std::process::Command::new(&editor).arg(path).status()?;
+    let set = |name: &str| std::env::var(name).ok().filter(|e| !e.trim().is_empty());
+    let editor = set("VISUAL").or_else(|| set("EDITOR"));
+    let editor = editor.unwrap_or_else(|| fallback_editor.into());
+    let status = editor_command(&editor)
+        .arg(path)
+        .status()
+        .map_err(|e| anyhow::anyhow!("cannot run the editor `{editor}`: {e}"))?;
     if !status.success() {
         anyhow::bail!("Editor exited with status: {}", status);
     }
     Ok(())
+}
+
+/// `$EDITOR` may hold arguments (`code --wait`): like git, let the shell read
+/// it, unless it is the path of a program.
+fn editor_command(editor: &str) -> std::process::Command {
+    use std::process::Command;
+    if Path::new(editor).is_file() {
+        return Command::new(editor);
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("{editor} \"$@\""), editor]);
+        command
+    }
+    #[cfg(windows)]
+    {
+        let mut words = editor.split_whitespace();
+        let mut command = Command::new(words.next().unwrap_or(editor));
+        command.args(words);
+        command
+    }
 }
 
 /// Parse the edited copy; only if it is a valid config, move it over
@@ -119,6 +144,23 @@ pub(crate) fn apply_edited_config(config_path: &Path, edited: &Path) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_editor_may_have_arguments_or_spaces_in_its_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("my editor");
+        std::fs::write(&program, "#!/bin/sh\necho \"$#:$1\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |editor: &str| {
+            let out = editor_command(editor).arg("a file").output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let path = program.to_str().unwrap();
+        assert_eq!(run(path), "1:a file\n");
+        assert_eq!(run(&format!("'{path}' --wait")), "2:--wait\n");
+    }
 
     #[test]
     fn invalid_edit_leaves_config_untouched() {
