@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, a reply to a message request no longer fails to accept it when the sync is updating its files at that moment.
 - **LinkedIn** — your own reply or comment, read by the sync after you archived or snoozed the conversation, no longer brings it back in the inbox nor cancels an archive that waits. With and without Unipile.
 - **LinkedIn** — the sync no longer archives a conversation on LinkedIn when it could not first check that no new message came.
+- **LinkedIn** — without Unipile, one conversation or list that LinkedIn fails to give no longer stops the reading of the others, and a message void does not understand no longer makes it read the whole period again at every poll.
+- **LinkedIn** — without Unipile, a conversation with hundreds of messages to read is now read over several hours instead of starting over each hour, and the reading of the history really keeps to half of the requests.
 
 ## [1.6.0] - 2026-12-23
 

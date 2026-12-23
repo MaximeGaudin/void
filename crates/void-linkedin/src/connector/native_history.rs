@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use void_core::models::Conversation;
 
-use super::native::{days_ago, is_request, Synced, Walk, DAY_MS};
+use super::native::{days_ago, is_request, Failures, Synced, Walk, DAY_MS, HOUR_MS};
 use crate::error::LinkedInError;
 use crate::voyager::Category;
 use crate::CONNECTOR_ID;
@@ -117,6 +117,11 @@ pub(super) async fn run(ctx: &Walk<'_>, backfill_days: u64) -> anyhow::Result<()
                     forget(ctx, Some(now + DAY_MS))?;
                     return Err(e);
                 }
+                Some(LinkedInError::Connection(_)) => {
+                    tracing::warn!(error = %e, "cannot read older LinkedIn conversations");
+                    ctx.set_number(RETRY_KEY, now + 2 * HOUR_MS)?;
+                    return Ok(());
+                }
                 _ => return Err(e),
             },
         }
@@ -170,6 +175,7 @@ async fn read_page(
     // Archived requests are out of the inbox: they are not looked for.
     let inbox = category != Category::Archived;
     let mut left_out = 0;
+    let mut failures = Failures::default();
     for conversation in page.elements.iter().filter(|c| !c.id().is_empty()) {
         let request = inbox && conversation.is_request();
         if inbox {
@@ -185,9 +191,19 @@ async fn read_page(
         if !ctx.client.has_spare_reads().await {
             return Ok(false);
         }
-        let synced = ctx.sync_conversation(conversation, category, pass.oldest, true);
-        pass.complete &= !matches!(synced.await?, Synced::Partly);
+        let synced = ctx
+            .try_conversation(conversation, category, pass.oldest, true, &mut failures)
+            .await?;
+        match synced {
+            Synced::Cut => return Ok(false),
+            Synced::Partly => pass.complete = false,
+            Synced::Unchanged | Synced::Read | Synced::Failed => {}
+        }
     }
+    if ctx.memory.count(&failures) {
+        return Ok(false);
+    }
+    pass.complete &= failures.ids.is_empty();
     pass.complete &= page.skipped == 0;
     if inbox {
         pass.left_out += left_out;

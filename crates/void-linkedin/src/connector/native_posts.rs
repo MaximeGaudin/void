@@ -23,7 +23,7 @@ struct Seen {
 }
 
 /// Read the comments of the posts published since `oldest`.
-pub(super) async fn walk(ctx: &Walk<'_>, oldest: i64) -> anyhow::Result<()> {
+pub(super) async fn walk(ctx: &Walk<'_>, oldest: i64) -> anyhow::Result<bool> {
     let own_urn = ctx.me.mini_profile.object_urn.as_deref();
     let mut recent = HashSet::new();
     let mut complete = true;
@@ -63,7 +63,7 @@ pub(super) async fn walk(ctx: &Walk<'_>, oldest: i64) -> anyhow::Result<()> {
                 .is_none_or(|thread| recent.contains(thread))
         })?;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn sync_post(ctx: &Walk<'_>, post: &Post, thread: &str) -> anyhow::Result<()> {
@@ -342,6 +342,7 @@ mod tests {
             db: &db,
             connection_id: "li",
             me: &me,
+            memory: &Default::default(),
         };
         // Twice: nothing changed, so only the list of posts is read again.
         for _ in 0..2 {
