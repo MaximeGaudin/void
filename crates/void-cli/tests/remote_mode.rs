@@ -259,3 +259,19 @@ fn linkedin_invitations_are_listed_here_and_answered_there() {
     assert!(stderr(&out).contains("not found"), "{}", stderr(&out));
     assert!(r.ssh_log().contains("invitations"), "{}", r.ssh_log());
 }
+
+/// The HTML is read by the server, which holds the Gmail account.
+#[test]
+fn gmail_thread_html_is_read_by_the_server() {
+    let r = Remote::new(None);
+    let out = r.void(&["gmail", "thread", "t1", "--html"]);
+    // The server has no Gmail connection: it is the one that says so.
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("No Gmail connection"),
+        "{}",
+        stderr(&out)
+    );
+    let log = r.ssh_log();
+    assert!(log.contains("--html") && log.contains("thread"), "{log}");
+}

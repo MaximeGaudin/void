@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Gmail** — `void gmail thread <id> --html` adds the HTML of each message as `html` (`null` when it has none, with `html_error` when it cannot be read), and `content_id` and `inline` to the attachments, to show embedded images (#216). The HTML is not cleaned: isolate it before you show it. See docs/commands.md.
+
 ## [1.3.1] - 2026-12-23
 
 ### Changed

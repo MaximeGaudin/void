@@ -94,7 +94,7 @@ Docs: [commands](docs/commands.md#gmail) · [setup](docs/connectors.md#gmail--go
 
 ```bash
 void gmail search "from:boss newer_than:7d"
-void gmail thread <id>
+void gmail thread <id>              # --html adds the HTML of each message
 
 # Send, reply, or draft (optional --cc / --bcc / --signature)
 void send --via gmail --to alice@x.com --subject "Q3" --message "LGTM."

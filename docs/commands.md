@@ -158,7 +158,7 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | Command | Description |
 |---------|-------------|
 | `void gmail search <query>` | Search with Gmail query syntax (`from:`, `newer_than:7d`, …). `-n`/`--limit <N>` (`--max` still works). Reads the local INBOX store when a usable body is already synced; `--live` forces the Gmail API. `date` / `timestamp` are RFC 3339 UTC (from Gmail `internalDate`) |
-| `void gmail thread <id>` | View a full email thread. Serves the local INBOX mirror when it holds every message of the thread (checked with one cheap Gmail call, which also supplies the real labels) and each has a usable stored body; otherwise, or with `--live`, fetches from Gmail |
+| `void gmail thread <id>` | View a full email thread. Serves the local INBOX mirror when it holds every message of the thread (checked with one cheap Gmail call, which also supplies the real labels) and each has a usable stored body; otherwise, or with `--live`, fetches from Gmail. `--html` adds the HTML of each message, see [HTML of a thread](#html-of-a-thread) |
 | `void gmail url <id>` | Generate the Gmail web URL for a thread |
 | `void gmail labels` | List labels |
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
@@ -171,6 +171,30 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void forward <id> --to <email>` | Forward a Gmail message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
 | `void download <id> --out <path>` | Save the attachments (`--index <N>` for one) |
+
+### HTML of a thread
+
+`void gmail thread <id> --html` is for clients that show an email as its sender designed it. The thread is always read live from Gmail (the local store keeps no HTML), and each message has more fields:
+
+```json
+{
+  "id": "19c9ae5982d4b217",
+  "body": "Your invoice is ready",
+  "html": "<p>Your invoice is ready</p><img src=\"cid:logo@shop\">",
+  "attachments": [
+    { "filename": "logo.png", "mime_type": "image/png", "size": 5120, "attachment_id": "ANGjdJ8...", "content_id": "logo@shop", "inline": true }
+  ]
+}
+```
+
+- `html` — the `text/html` part of the message, converted to UTF-8 from the charset of the part. A `<meta charset>` inside it may still name the old charset. `null` when the message has no HTML part; an attached `.html` file is not one.
+- `html_error` — only when the message has an HTML part that could not be read: `html` is then `null` and this field says why. The other messages are not affected.
+- `content_id` — the name used by the `cid:` links of the HTML (which may be percent-encoded there), `null` when the part has none. Get the file with `void gmail attachment <message id> <attachment_id> --out <path>`.
+- `inline` — whether the part is meant to be shown in the body. Embedded images without a file name are listed too, with an empty `filename`.
+
+**The HTML is untrusted.** It is what the sender wrote, not cleaned: it can hold scripts, forms and misleading links. The client must isolate it, for example in an `<iframe sandbox>` without `allow-scripts`, and with a strict Content-Security-Policy. Remote images tell the sender that the email was opened, so the client must also decide whether to load them.
+
+In remote store mode the server reads the thread: update it too (`void remote update`), older versions do not know `--html`.
 
 ## Slack
 
