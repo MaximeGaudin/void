@@ -11,6 +11,7 @@ mod jid_alias;
 mod lifecycle;
 mod media;
 mod ops;
+mod own_messages;
 mod presence;
 mod reaction;
 mod receipts;

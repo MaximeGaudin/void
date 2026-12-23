@@ -281,6 +281,30 @@ fn gmail_thread_html_is_read_by_the_server() {
     assert!(log.contains("--html") && log.contains("thread"), "{log}");
 }
 
+/// The server holds the sessions: a sent message is changed, and stored, there.
+#[test]
+fn edit_and_delete_are_proxied_to_the_server() {
+    let r = Remote::new(None);
+    let mut message = r.server_db().get_message("m1").unwrap().unwrap();
+    message.id = "im1".into();
+    message.external_id = "im1".into();
+    message.connector = "imessage".into();
+    r.server_db().upsert_message(&message).unwrap();
+    for (args, error) in [
+        (
+            &["edit", "im1", "--message", "new"][..],
+            "cannot edit iMessage",
+        ),
+        (&["delete", "im1", "--for-me"], "cannot delete iMessage"),
+    ] {
+        let out = r.void(args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains(error), "{}", stderr(&out));
+    }
+    let log = r.ssh_log();
+    assert!(log.contains("edit") && log.contains("--for-me"), "{log}");
+}
+
 /// The server holds the sessions: a reaction is sent, and stored, there.
 #[test]
 fn react_is_proxied_to_the_server() {

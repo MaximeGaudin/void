@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use crate::CONNECTOR_ID;
@@ -243,14 +244,8 @@ impl Connector for TelegramConnector {
 
     async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         let reaction = super::reactions::wanted_reaction(request)?;
-        let external_id = &request.external_id;
-        let raw_msg_id = super::ids::parse_message_external_id(external_id, &self.config_id)
-            .map(|r| r.msg_id())
-            .ok_or_else(|| anyhow::anyhow!("invalid message ID: {external_id}"))?;
-        let conversation = &request.conversation_external_id;
-        let raw_chat_id: i64 = send::strip_telegram_prefix(conversation, &self.config_id)
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conversation}"))?;
+        let (raw_chat_id, raw_msg_id) =
+            self.numeric_ids(&request.conversation_external_id, &request.external_id)?;
 
         let conn = self.op_client()?;
         let client = &conn.client;
@@ -258,6 +253,32 @@ impl Connector for TelegramConnector {
             let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
             let peer_ref = send::peer_ref(&peer).await?;
             super::reactions::send(client, peer_ref, raw_msg_id, reaction).await
+        })
+        .await
+    }
+
+    async fn edit(&self, request: &EditRequest) -> anyhow::Result<EditedMessage> {
+        let (raw_chat_id, raw_msg_id) =
+            self.numeric_ids(&request.conversation_external_id, &request.external_id)?;
+        let conn = self.op_client()?;
+        let client = &conn.client;
+        within(OP_TIMEOUT, "the edit", async {
+            let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
+            let peer_ref = send::peer_ref(&peer).await?;
+            super::own_messages::edit(client, peer_ref, raw_msg_id, &request.text).await
+        })
+        .await
+    }
+
+    async fn delete(&self, request: &DeleteRequest) -> anyhow::Result<()> {
+        let (raw_chat_id, raw_msg_id) =
+            self.numeric_ids(&request.conversation_external_id, &request.external_id)?;
+        let conn = self.op_client()?;
+        let client = &conn.client;
+        within(OP_TIMEOUT, "the deletion", async {
+            let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
+            let peer_ref = send::peer_ref(&peer).await?;
+            super::own_messages::delete(client, peer_ref, raw_msg_id, request.for_me).await
         })
         .await
     }
@@ -325,6 +346,19 @@ impl Connector for TelegramConnector {
                 .unwrap_or_else(|| "forwarded".to_string()))
         })
         .await
+    }
+}
+
+impl TelegramConnector {
+    /// Telegram's numbers for a stored conversation and one of its messages.
+    fn numeric_ids(&self, conversation: &str, message: &str) -> anyhow::Result<(i64, i32)> {
+        let msg_id = super::ids::parse_message_external_id(message, &self.config_id)
+            .map(|r| r.msg_id())
+            .ok_or_else(|| anyhow::anyhow!("invalid message ID: {message}"))?;
+        let chat_id = send::strip_telegram_prefix(conversation, &self.config_id)
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conversation}"))?;
+        Ok((chat_id, msg_id))
     }
 }
 

@@ -12,6 +12,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 - [Calendar](#calendar)
 - [Gmail](#gmail)
 - [Reactions](#reactions)
+- [Editing and deleting your messages](#editing-and-deleting-your-messages)
 - [Slack](#slack)
 - [WhatsApp, Telegram, LinkedIn](#whatsapp-telegram-linkedin)
 - [Connection settings](#connection-settings)
@@ -26,7 +27,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
 void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | me | channels
-void send | reply <id> | react <id> | forward <id> | download <id>
+void send | reply <id> | react <id> | edit <id> | delete <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
 void gmail search|thread|url|labels|label|batch-modify|unsubscribe|draft (list|create|update|delete|send)
@@ -97,7 +98,7 @@ A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:
 
 Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
 
-Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
+Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `edit` `{"message_id", "edited": true}`, `delete` `{"message_id", "deleted": true, "for_me"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
 
 One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--tags`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
 
@@ -217,6 +218,8 @@ Each result is a message as in `void inbox`, plus:
 | `void send --via ntfy --message <text>` | Send a push notification. `--to <topic>` (default: the topic of the connection), `--subject` (title), `--priority min\|low\|default\|high\|urgent`, `--click <url>`, `--tags <list>`, `--at <time>` (up to 3 days ahead). See [ntfy](connectors.md#ntfy) |
 | `void reply <id> --message <text>` | Reply to a message. `--in-thread` for a threaded reply (Slack) or a quote (WhatsApp, LinkedIn), `--file` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
 | `void react <id> --emoji <emoji>` | Add your emoji reaction to a Slack, WhatsApp, Telegram or LinkedIn message; `--remove` takes it back. See [Reactions](#reactions). On another service it is an error |
+| `void edit <id> --message <text>` | Change the text of a message you sent on Slack, WhatsApp or Telegram. See [Editing and deleting](#editing-and-deleting-your-messages) |
+| `void delete <id>` | Delete, for everyone, a message you sent on Slack, WhatsApp or Telegram. `--for-me`: only for you, on Telegram |
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note (not on Telegram, whose forwards carry no text), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
 | `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media, iMessage attachments). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. `--convert jpeg` converts HEIC pictures and leaves other files unchanged (iMessage only). Uses the message's own connection unless `--connection` is given |
 | `void avatar <reference> --out <path>` | Save a profile picture kept in the store (`--out -` for stdout). `sender_avatar_url` of a message and `metadata.avatar_url` of a conversation hold either an `https://` link, to open directly, or a `void-avatar:...` reference for this command (iMessage, Telegram) |
@@ -396,6 +399,31 @@ Your reaction shows in `void messages` right away. `metadata.reactions` of a mes
 
 An entry without `is_from_me` is one void does not know about: stored by an earlier version, or a reaction with too many people for the service to name them all.
 
+## Editing and deleting your messages
+
+```bash
+void edit <id> --message "The meeting is at 3 pm"
+void delete <id>              # for everyone
+void delete <id> --for-me     # only for you, Telegram only
+```
+
+`<id>` is a void message ID, or a Slack permalink. Only messages void knows as yours can be changed: void has no moderation, even if you are an admin. When it does not know who wrote a message (one stored by an old version), it refuses.
+
+| Service | Edit | Delete for everyone | `--for-me` |
+|---------|------|---------------------|------------|
+| Slack | as long as your workspace allows it | as your workspace allows it | no |
+| WhatsApp | text messages, for 15 minutes after sending | for 2 days and 12 hours after sending | no |
+| Telegram | for 48 hours in most chats | yes, unless the chat forbids it | in private chats and small groups. Channels and large groups have no such thing |
+
+On any other service it is an error. A sent email cannot be changed or taken back, and Messages (iMessage) gives other apps no way to do it. On LinkedIn, use its website or app.
+
+- `--message` replaces the whole text. On Slack and Telegram, the files of the message stay. Formatting that is not in the new text is lost.
+- WhatsApp works in direct chats and groups only. A change is made through the connection of the sync daemon when it runs, like a send.
+- When it is too late, or when the service refuses, the command fails and says why, and the stored message stays as it was.
+- After a success, `void messages` shows the change right away, as described [below](#edited-and-deleted-messages). `--for-me` also leaves a deleted message in void.
+
+An agent started by a hook may edit where it may send, and needs [`allow_delete`](hooks.md#deleting-sent-messages) to delete.
+
 ## Edited and deleted messages
 
 When a message changes on its service, void changes its copy. Every message has two fields for it, RFC 3339 times or `null`:
@@ -451,7 +479,7 @@ All Slack subcommands accept `--connection <id>`.
 | Command | Description |
 |---------|-------------|
 | `void slack react <id> --emoji <name>` | Former spelling of [`void react`](#reactions), which can also remove a reaction |
-| `void slack edit <id> --message <text>` | Edit a message you sent |
+| `void slack edit <id> --message <text>` | Former spelling of [`void edit`](#editing-and-deleting-your-messages), Slack only. `--connection` picks the workspace |
 | `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
 | `void slack open --to <user>...` | Open a DM or group DM with one or more users |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |

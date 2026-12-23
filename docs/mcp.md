@@ -137,7 +137,8 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `send` | `void send` | Send a message. Optional Gmail-only `cc` / `bcc` (comma-separated) and `signature` / `signature_from` (append the account HTML send-as signature). With `via: "ntfy"`, `to` is optional and `priority`, `click` and `tags` are available |
 | `reply` | `void reply` | Reply to a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` |
 | `react` | `void react` | Add an emoji reaction (`emoji`), or remove yours (`remove: true`, with `emoji` on Slack and LinkedIn). Slack, WhatsApp, Telegram and LinkedIn; an error on other services. On LinkedIn, `remote_pending: true` means that `void sync` makes it later |
-| `edit` | `void slack edit` | Edit a Slack message you sent (`chat.update`). Accepts void message IDs (`{connection}-{channel}-{ts}`) or Slack permalinks. Slack-only. |
+| `edit` | `void edit` | Edit a message you sent on Slack, WhatsApp or Telegram. Accepts void message IDs or Slack permalinks; `connection` is for Slack only. Returns `id`, the void ID, and `message_id`, which is the `ts` of a Slack message. For a hook, a Slack message needs `edit` or `slack edit` in `commands`, any other `edit` |
+| `delete` | `void delete` | Delete a message you sent on Slack, WhatsApp or Telegram, for everyone, or only for you with `for_me: true` (Telegram private chats and small groups) |
 | `forward` | `void forward` | Forward a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` (signature sits between comment and quote) |
 | `archive` | `void archive` | Archive by IDs or bulk `--before` |
 | `unarchive` | `void unarchive` | Put archived messages back in the inbox |
@@ -149,16 +150,16 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 
 ### Tool annotations and send guardrails
 
-Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `react`, `forward`, `edit`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` changes the inbox but destroys nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.
+Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `react`, `forward`, `edit`, `delete`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` changes the inbox but destroys nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
-- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit` (named tools and through `run`), `gmail draft send` and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
-- When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless the hook or `[hooks]` allows it, an answer to a LinkedIn invitation follows [`answer_invitations`](hooks.md#sorting-linkedin-invitations) of the hook, and every tool, named or through `run`, applies the hook's [permissions](hooks.md#permissions) (`health` counts as `doctor`). See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit`, `delete` (named tools and through `run`), `gmail draft send` and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
+- When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless the hook or `[hooks]` allows it, a deletion unless the hook has `allow_delete`, an answer to a LinkedIn invitation follows [`answer_invitations`](hooks.md#sorting-linkedin-invitations) of the hook, and every tool, named or through `run`, applies the hook's [permissions](hooks.md#permissions) (`health` counts as `doctor`). See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
 
-In-process write tools (`send`, `reply`, `react`, `edit`, `forward`, `archive`, `unarchive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
+In-process write tools (`send`, `reply`, `react`, `edit`, `delete`, `forward`, `archive`, `unarchive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
 
 ## Architecture
 

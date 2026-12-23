@@ -89,18 +89,23 @@ pub(crate) async fn download(
     super::download::save_numbered(out, downloaded)
 }
 
-/// `void slack react`: `void react` with an explicit workspace.
-async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
-    let db = crate::context::open_db()?;
-    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
+/// The former spellings only take Slack messages.
+fn ensure_slack_message(db: &void_core::db::Database, message_id: &str) -> anyhow::Result<()> {
+    let msg = super::resolve::resolve_message(db, message_id)?;
     if msg.connector != "slack" {
         crate::service::journal::message(0, &msg);
         anyhow::bail!(
-            "Message {} is from connector '{}', not slack.",
-            args.message_id,
+            "Message {message_id} is from connector '{}', not slack.",
             msg.connector
         );
     }
+    Ok(())
+}
+
+/// `void slack react`: `void react` with an explicit workspace.
+async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
+    let db = crate::context::open_db()?;
+    ensure_slack_message(&db, &args.message_id)?;
     let params = crate::service::writes::ReactParams {
         message_id: &args.message_id,
         emoji: Some(&args.emoji),
@@ -117,11 +122,22 @@ async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
     )
 }
 
+/// `void slack edit`: `void edit` with an explicit workspace.
 async fn run_edit(args: &EditArgs) -> anyhow::Result<()> {
-    let cfg = load_config();
-    let db = crate::context::open_db()?;
+    use crate::service::{guard, writes};
 
-    let ts = args.execute(&db, cfg).await?;
+    let cfg = load_config();
+    guard::ensure_agent_may_send(cfg, &guard::AgentContext::detect(), "slack edit")?;
+    let db = crate::context::open_db()?;
+    ensure_slack_message(&db, &args.message_id)?;
+    let params = writes::EditParams {
+        message_id: &args.message_id,
+        message: &args.message,
+        connection: args.connection.as_deref(),
+        action: "slack edit",
+    };
+    let msg = writes::edit(&db, cfg, &crate::context::store_path(), params).await?;
+    let ts = void_slack::connector::ids::message_ts(&msg.external_id);
 
     eprintln!("Message updated (ts: {ts}).");
     crate::output::emit(serde_json::json!({ "message_id": args.message_id, "ts": ts }))

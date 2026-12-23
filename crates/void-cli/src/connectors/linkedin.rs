@@ -37,6 +37,7 @@ inventory::submit! {
         setup,
         parse_settings,
         show_config,
+        message_changes: Err("LinkedIn gives void no safe way to do it: use its website or app"),
         ..ConnectorPlugin::DEFAULTS
     }
 }

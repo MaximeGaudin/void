@@ -52,6 +52,8 @@ Edits and deletions of messages are followed: see [Edited and deleted messages](
 
 Messages you sent show whether they arrived and were read: see [Delivery and read status](commands.md#delivery-and-read-status).
 
+`void edit` and `void delete` change messages you sent in direct chats and groups, within WhatsApp's time limits: see [Editing and deleting](commands.md#editing-and-deleting-your-messages).
+
 ## Telegram
 
 No external credentials are required to start.
@@ -76,6 +78,10 @@ type = "slack"
 app_token = "xapp-1-..."
 user_token = "xoxp-..."
 ```
+
+### Editing and deleting
+
+`void edit` and `void delete` need the user scope `chat:write`, the one that sends messages: there is nothing to add. The time limits, and whether members may delete their messages, are settings of the workspace. See [Editing and deleting](commands.md#editing-and-deleting-your-messages).
 
 ### Reactions
 

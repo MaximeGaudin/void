@@ -21,9 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages with `is_from_me: true`. See docs/commands.md.
 - **Messages** — `edited_at` and `deleted_at`, `null` when it did not happen, in the JSON of every message (#233). See [Edited and deleted messages](docs/commands.md#edited-and-deleted-messages).
 - **WhatsApp, Telegram, iMessage, LinkedIn (Unipile)** — a message you sent has `delivery`: `{status, at, read_by}`, with the status `sent`, `delivered`, `read` or `failed`, and who read it in WhatsApp groups (#240). It follows messages sent with void or from another device, and changes without a new sync. `delivered` does not mean "not read": the person may have turned read receipts off. void sends no receipt for it. Not tried on real accounts yet. See [Delivery and read status](docs/commands.md#delivery-and-read-status).
+- **Messages** — `void edit <id> --message <text>` changes a message you sent, and `void delete <id>` takes it back for everyone, on Slack, WhatsApp and Telegram (#232). `--for-me` deletes it only for you, in Telegram private chats and small groups. When it is too late, or the service does not allow it, the error says so and the stored message does not change. Only for messages void knows as yours. Not tried on real accounts yet. See [Editing and deleting](docs/commands.md#editing-and-deleting-your-messages).
+- **Hooks** — `allow_delete` in `[permissions]` (`--allow-delete`) lets a hook delete messages you sent (#232). It is off by default, whatever else the hook may do. `void edit` is guarded like a send.
+- **MCP** — a `delete` tool, and `edit` also takes WhatsApp and Telegram messages (#232).
 
 ### Changed
 
+- **Slack** — `void slack edit` is the former spelling of `void edit`. It updates the stored message, and refuses a message that void does not know as yours, such as one stored by an old version (#232).
 - **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
 - **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).
 
