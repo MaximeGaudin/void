@@ -43,7 +43,7 @@ pub const CONNECTOR_ID: &str = "acme";
 
 Return `ConnectorType::from_static(CONNECTOR_ID)` from `connector_type()`.
 
-A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), and `react` ("acme cannot send reactions").
+A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), `react` ("acme cannot send reactions"), `edit` and `delete`.
 
 Say who sent each message, so that `is_from_me` is right and `new_message` hooks skip the user's own:
 
@@ -78,6 +78,8 @@ inventory::submit! {
         files: None, // or Some(FileLimits { .. }) when messages can carry files
         supports_reactions: false, // true when `Connector::react` or `deferred_reactions` is implemented
         writes_from_store: false, // true for `deferred_reactions` and `reply_quoting` (LinkedIn)
+        // Ok(()) when `Connector::edit` and `delete` are implemented, else why not.
+        message_changes: Err("Acme has no way to do it"),
         session_files,
         build,
         setup,

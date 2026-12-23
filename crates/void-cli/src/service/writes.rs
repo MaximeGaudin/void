@@ -6,8 +6,10 @@ use std::path::Path;
 use serde_json::{json, Value};
 use void_core::config::VoidConfig;
 use void_core::connector::Connector;
-use void_core::db::Database;
-use void_core::models::{Conversation, MessageContent};
+use void_core::db::{ChangeOutcome, Database};
+use void_core::error::DbError;
+use void_core::models::{Conversation, Message, MessageContent};
+use void_core::own_messages::{DeleteRequest, EditRequest};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange, OwnReaction};
 use void_core::sync::is_daemon_running;
@@ -70,11 +72,18 @@ pub struct ForwardParams<'a> {
     pub bcc: Option<&'a str>,
 }
 
-/// Slack-only edit (`chat.update`). Accepts void message IDs or Slack permalinks.
 pub struct EditParams<'a> {
     pub message_id: &'a str,
     pub message: &'a str,
+    /// Connection to edit from, when not the message's own.
     pub connection: Option<&'a str>,
+    /// The command, for the guardrails: `edit` or its former spelling.
+    pub action: &'static str,
+}
+
+pub struct DeleteParams<'a> {
+    pub message_id: &'a str,
+    pub for_me: bool,
 }
 
 pub struct ArchiveParams<'a> {
@@ -402,7 +411,7 @@ pub async fn reply(
 }
 
 /// Refuse to act on a tombstone.
-fn ensure_not_deleted(msg: &void_core::models::Message) -> anyhow::Result<()> {
+fn ensure_not_deleted(msg: &Message) -> anyhow::Result<()> {
     anyhow::ensure!(
         !msg.is_deleted(),
         "message {} was deleted by its author or an admin: nothing is left of it",
@@ -437,14 +446,7 @@ pub async fn react(
 
     let (name, from_store) = match connectors::by_id(&msg.connector) {
         Some(plugin) if plugin.supports_reactions => (plugin.menu_label, plugin.writes_from_store),
-        // "iMessage (macOS)" is "iMessage" here.
-        Some(plugin) => anyhow::bail!(
-            "{} cannot send reactions",
-            plugin
-                .menu_label
-                .split_once(" (")
-                .map_or(plugin.menu_label, |(name, _)| name)
-        ),
+        Some(plugin) => anyhow::bail!("{} cannot send reactions", service_name(plugin)),
         None => anyhow::bail!("{} cannot send reactions", msg.connector),
     };
     if params.emoji.is_none() && !params.remove {
@@ -453,13 +455,7 @@ pub async fn react(
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
-    let connection = match params.connection {
-        Some(id) => cfg
-            .find_connection(id)
-            .filter(|c| c.connector_type.as_str() == msg.connector)
-            .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml"))?,
-        None => connection_of_message(cfg, &msg)?,
-    };
+    let connection = connection_to_change(cfg, &msg, params.connection, name)?;
     if from_store {
         let conn = connector_factory::build_outbound_connector(connection, store_path)?;
         let remote = react_or_wait(db, conn.as_ref(), &msg, &conv, &params).await?;
@@ -531,6 +527,29 @@ async fn react_or_wait(
         applied => remote.add(applied),
     }
     Ok(remote)
+}
+
+/// "iMessage" for "iMessage (macOS)".
+fn service_name(plugin: &connectors::ConnectorPlugin) -> &'static str {
+    let label = plugin.menu_label;
+    label.split_once(" (").map_or(label, |(name, _)| name)
+}
+
+/// The connection named `explicit`, of the message's service (`name`), or the
+/// message's own.
+fn connection_to_change<'c>(
+    cfg: &'c VoidConfig,
+    msg: &Message,
+    explicit: Option<&str>,
+    name: &str,
+) -> anyhow::Result<&'c void_core::config::ConnectionConfig> {
+    match explicit {
+        Some(id) => cfg
+            .find_connection(id)
+            .filter(|c| c.connector_type.as_str() == msg.connector)
+            .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml")),
+        None => connection_of_message(cfg, msg),
+    }
 }
 
 /// Apply to the store a reaction the service accepted. A failure is only
@@ -644,44 +663,139 @@ fn slack_thread_root_ts(msg: &void_core::models::Message) -> &str {
         .unwrap_or_else(|| void_slack::connector::ids::message_ts(&msg.external_id))
 }
 
-/// Edit a Slack message body via `chat.update`.
-///
-/// Resolves `message_id` the same way as `reply` / `forward` (void internal ID or
-/// Slack permalink). Returns the Slack message `ts` from the update response.
-pub async fn edit(
+/// Whether the user wrote `msg`; `None` when void does not know.
+fn written_by_me(msg: &Message) -> Option<bool> {
+    msg.is_from_me
+        .or_else(|| void_core::hooks::is_own_message(msg).then_some(true))
+}
+
+/// A message `edit` and `delete` may touch: not deleted, on a service that
+/// allows it, and the user's own. Not known to be is a refusal: an admin's
+/// account can delete the messages of others.
+fn message_to_change(
     db: &Database,
-    cfg: &VoidConfig,
-    params: EditParams<'_>,
-) -> anyhow::Result<String> {
-    let agent = AgentContext::detect();
-    guard::ensure_agent_may_send(cfg, &agent, "slack edit")?;
-
-    let msg = resolve_message(db, params.message_id)?;
+    message_id: &str,
+    verb: &str,
+) -> anyhow::Result<(Message, Conversation, &'static str)> {
+    let msg = resolve_message(db, message_id)?;
     journal::message(0, &msg);
-
-    if msg.connector != "slack" {
-        anyhow::bail!(
-            "Message {} is from connector '{}', not slack.",
-            params.message_id,
-            msg.connector
-        );
+    ensure_not_deleted(&msg)?;
+    let plugin = connectors::by_id(&msg.connector)
+        .ok_or_else(|| anyhow::anyhow!("void cannot {verb} messages of {}", msg.connector))?;
+    let name = service_name(plugin);
+    if let Err(why) = plugin.message_changes {
+        anyhow::bail!("void cannot {verb} {name} messages: {why}");
     }
-
+    match written_by_me(&msg) {
+        Some(true) => {}
+        Some(false) => anyhow::bail!(
+            "message {} is not yours: void can only {verb} messages you sent",
+            msg.id
+        ),
+        None => anyhow::bail!(
+            "void does not know message {} as yours: it can only {verb} messages you sent",
+            msg.id
+        ),
+    }
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
+    Ok((msg, conv, name))
+}
 
+/// Give a message the user sent a new text, on the service then in the store.
+/// Returns the message as it was.
+///
+/// Guarded like a send: people read what an agent writes there.
+pub async fn edit(
+    db: &Database,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    params: EditParams<'_>,
+) -> anyhow::Result<Message> {
+    let agent = AgentContext::detect();
+    guard::ensure_agent_may_send(cfg, &agent, params.action)?;
+
+    let (msg, conv, name) = message_to_change(db, params.message_id, "edit")?;
     let recipient = conversation_recipient(&conv);
     journal::recipient(&recipient.display());
-    guard::check_recipients(cfg, &agent, "slack edit", &[recipient])?;
+    guard::check_recipients(cfg, &agent, params.action, &[recipient])?;
+    anyhow::ensure!(
+        !params.message.trim().is_empty(),
+        "the new text is empty: use `void delete` to take the message back"
+    );
 
-    // The message's own workspace unless told otherwise, so multi-workspace
-    // configs edit with the right token.
-    let connection = params.connection.unwrap_or(&msg.connection_id);
-    let connector = connector_factory::build_slack_connector(Some(connection), cfg)?;
-    connector
-        .edit_message(&conv.external_id, &msg.external_id, params.message)
-        .await
+    let connection = connection_to_change(cfg, &msg, params.connection, name)?;
+    let request = EditRequest {
+        external_id: msg.external_id.clone(),
+        conversation_external_id: conv.external_id,
+        sent_at: msg.timestamp,
+        media_type: msg.media_type.clone(),
+        text: params.message.to_string(),
+    };
+    let edited = via_daemon_or_direct(
+        is_daemon_running(store_path),
+        || void_whatsapp::rpc::edit(store_path, &connection.id, request.clone()),
+        || async {
+            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+            conn.edit(&request).await
+        },
+    )
+    .await?;
+    let body = edited.body.as_deref().unwrap_or(params.message);
+    // The service took this edit just now: it is later than the stored one,
+    // whatever the clocks say.
+    let at = edited
+        .at
+        .unwrap_or_else(unix_now)
+        .max(msg.edited_at().unwrap_or(0));
+    warn_if_not_stored(&msg.id, db.mark_message_edited(&msg.id, body, at));
+    Ok(msg)
+}
+
+/// Delete a message the user sent, on the service then in the store, where a
+/// tombstone stays. Returns the message as it was.
+pub async fn delete(
+    db: &Database,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    params: DeleteParams<'_>,
+) -> anyhow::Result<Message> {
+    let agent = AgentContext::detect();
+    guard::ensure_agent_may_delete(cfg, &agent)?;
+
+    let (msg, conv, _) = message_to_change(db, params.message_id, "delete")?;
+    let recipient = conversation_recipient(&conv);
+    journal::recipient(&recipient.display());
+    guard::check_delete(cfg, &agent, recipient)?;
+
+    let connection = connection_of_message(cfg, &msg)?;
+    let request = DeleteRequest {
+        external_id: msg.external_id.clone(),
+        conversation_external_id: conv.external_id,
+        sent_at: msg.timestamp,
+        for_me: params.for_me,
+    };
+    via_daemon_or_direct(
+        is_daemon_running(store_path),
+        || void_whatsapp::rpc::delete(store_path, &connection.id, request.clone()),
+        || async {
+            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+            conn.delete(&request).await
+        },
+    )
+    .await?;
+    warn_if_not_stored(&msg.id, db.mark_message_deleted(&msg.id, unix_now()));
+    Ok(msg)
+}
+
+/// The service accepted the change, so a failure to store it is only
+/// reported: failing the command would make its caller do it again.
+fn warn_if_not_stored(message_id: &str, stored: Result<ChangeOutcome, DbError>) {
+    if let Err(e) = stored {
+        warn!(message_id, error = %e, "failed to store a change of a message");
+        eprintln!("Warning: the change was made on the service but not stored: {e}");
+    }
 }
 
 pub async fn forward(

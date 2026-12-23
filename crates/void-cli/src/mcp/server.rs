@@ -12,6 +12,7 @@ use crate::commands::archive::{ArchiveArgs, UnarchiveArgs};
 use crate::commands::calendar::ListArgs;
 use crate::commands::channels::ChannelsArgs;
 use crate::commands::contacts::ContactsArgs;
+use crate::commands::delete::DeleteArgs;
 use crate::commands::forward::ForwardArgs;
 use crate::commands::inbox::{ConversationsArgs, InboxArgs};
 use crate::commands::messages::MessagesArgs;
@@ -544,7 +545,7 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Edit a Slack message you sent (chat.update). Accepts void message IDs or Slack permalinks. Slack-only.",
+        description = "Edit a message you sent, on Slack, WhatsApp (within 15 minutes) or Telegram. Accepts void message IDs or Slack permalinks. `connection` is for Slack only.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -557,11 +558,62 @@ impl VoidMcpServer {
         }
         let ctx = tool_try!(live());
         let db = tool_try!(open_db());
-        let command = Command::Slack(SlackArgs {
-            command: SlackCommand::Edit(params.0.clone()),
-        });
-        match recorded(&command, params.0.execute(&db, ctx.config())).await {
-            Ok(ts) => Ok(tool_ok(serde_json::json!({ "message_id": ts }))),
+        let args = params.0;
+        // A Slack message is edited as `slack edit`, which a hook allowed to
+        // use `edit` may run too: this tool was that command only.
+        let slack_ts = crate::commands::resolve::resolve_message(&db, &args.message_id)
+            .ok()
+            .filter(|m| m.connector == void_slack::CONNECTOR_ID)
+            .map(|m| void_slack::connector::ids::message_ts(&m.external_id).to_string());
+        let (action, command) = if slack_ts.is_some() {
+            let command = SlackCommand::Edit(args.clone());
+            ("slack edit", Command::Slack(SlackArgs { command }))
+        } else {
+            let edit = crate::commands::edit::EditArgs {
+                message_id: args.message_id.clone(),
+                message: args.message.clone(),
+            };
+            ("edit", Command::Edit(edit))
+        };
+        let edit = writes::EditParams {
+            message_id: &args.message_id,
+            message: &args.message,
+            connection: args.connection.as_deref(),
+            action,
+        };
+        let store_path = ctx.store_path();
+        match recorded(&command, writes::edit(&db, ctx.config(), &store_path, edit)).await {
+            // `message_id` has always been the `ts` of the Slack message.
+            Ok(msg) => Ok(tool_ok(serde_json::json!({
+                "id": msg.id,
+                "message_id": slack_ts.as_deref().unwrap_or(&msg.id),
+            }))),
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Delete a message you sent, for everyone: Slack, WhatsApp (within 2 days and 12 hours) or Telegram. for_me=true deletes it only for you, in Telegram private chats and small groups. This cannot be undone.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn delete(&self, params: Parameters<DeleteArgs>) -> Result<CallToolResult, McpError> {
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        let command = Command::Delete(params.0.clone());
+        match recorded(
+            &command,
+            params.0.execute(&db, ctx.config(), &ctx.store_path()),
+        )
+        .await
+        {
+            Ok(data) => Ok(tool_ok(data)),
             Err(e) => Ok(tool_err(e)),
         }
     }
@@ -727,6 +779,7 @@ mod tests {
             "reply",
             "react",
             "edit",
+            "delete",
             "forward",
             "archive",
             "unarchive",
@@ -1117,13 +1170,13 @@ mod tests {
             assert_ne!(a.destructive_hint, Some(true), "{name} destructive_hint");
         }
         for name in [
-            "send", "reply", "react", "forward", "edit", "archive", "mute", "run",
+            "send", "reply", "react", "forward", "edit", "delete", "archive", "mute", "run",
         ] {
             let a = annotations(name);
             assert_eq!(a.read_only_hint, Some(false), "{name} read_only_hint");
             assert_eq!(a.destructive_hint, Some(true), "{name} destructive_hint");
         }
-        for name in ["send", "reply", "react", "forward", "run"] {
+        for name in ["send", "reply", "react", "edit", "delete", "forward", "run"] {
             assert_eq!(
                 annotations(name).open_world_hint,
                 Some(true),

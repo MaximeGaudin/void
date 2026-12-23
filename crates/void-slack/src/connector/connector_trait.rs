@@ -6,6 +6,7 @@ use tracing::{debug, info, warn};
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::*;
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use crate::CONNECTOR_ID;
@@ -272,6 +273,31 @@ impl Connector for SlackConnector {
             added: !request.remove,
             changed,
         }))
+    }
+
+    async fn edit(&self, request: &EditRequest) -> anyhow::Result<EditedMessage> {
+        info!(connection_id = %self.connection_id, message_id = %request.external_id, "editing Slack message");
+        let ts = super::ids::message_ts(&request.external_id);
+        let updated = self
+            .api
+            .chat_update(&request.conversation_external_id, ts, &request.text)
+            .await
+            .map_err(super::own_messages::refusal)?;
+        Ok(super::own_messages::edited(updated))
+    }
+
+    async fn delete(&self, request: &DeleteRequest) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !request.for_me,
+            "Slack has no deletion only for you: leave out --for-me to delete the message for \
+             everyone"
+        );
+        info!(connection_id = %self.connection_id, message_id = %request.external_id, "deleting Slack message");
+        let ts = super::ids::message_ts(&request.external_id);
+        self.api
+            .chat_delete(&request.conversation_external_id, ts)
+            .await
+            .map_err(super::own_messages::refusal)
     }
 
     async fn forward(
