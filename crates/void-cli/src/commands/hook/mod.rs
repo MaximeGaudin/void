@@ -202,8 +202,8 @@ pub enum HookCommand {
         /// [default: 3600]
         #[arg(long)]
         max_message_age_secs: Option<u64>,
-        /// Agent to run: claude, or an absolute path to an executable that
-        /// accepts the same command line (see docs/hooks.md)
+        /// Agent to run: claude, codex, gemini, or an absolute path to an
+        /// executable that accepts claude's command line (see docs/hooks.md)
         #[arg(long, default_value = "claude")]
         agent: String,
         /// Argument passed as is to the agent, e.g. --extra-arg --model
@@ -268,7 +268,7 @@ pub enum HookCommand {
     /// Copy local hook files to the remote host (store.mode = "remote" only)
     ///
     /// The remote sync daemon loads hooks from its own config directory and
-    /// never reads this machine's hooks. Restart the remote daemon afterwards.
+    /// never reads this machine's hooks. It picks them up within seconds.
     Push {
         /// Hook names (or slugs) to push; all local hooks when omitted
         names: Vec<String>,
