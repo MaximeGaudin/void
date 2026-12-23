@@ -128,7 +128,8 @@ impl SeededStore {
         let mut c = Command::cargo_bin("void").expect("void binary");
         c.env_remove("VOID_HOOK")
             .env_remove("VOID_HOOK_RUN")
-            .env_remove("VOID_HOOK_CONFIG");
+            .env_remove("VOID_HOOK_CONFIG")
+            .env_remove("VOID_HOOK_STORE");
         c.arg("--store")
             .arg(&self.store)
             .arg("--config")

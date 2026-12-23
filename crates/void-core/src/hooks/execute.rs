@@ -22,6 +22,11 @@ pub const HOOK_RUN_ENV_VAR: &str = "VOID_HOOK_RUN";
 /// and the `[hooks]` settings; they refuse another `--config`.
 pub const HOOK_CONFIG_ENV_VAR: &str = "VOID_HOOK_CONFIG";
 
+/// Environment variable holding the store directory in use, set next to
+/// [`HOOK_ENV_VAR`]: the daemon may have been given another one than the
+/// config file names. The agent's void commands refuse another `--store`.
+pub const HOOK_STORE_ENV_VAR: &str = "VOID_HOOK_STORE";
+
 /// Set by void on the commands it runs for an agent in a container: their
 /// arguments must not name a file of this machine.
 pub const HOOK_CONTAINER_ENV_VAR: &str = "VOID_HOOK_CONTAINER";
@@ -58,6 +63,8 @@ pub struct HookExecOptions {
     pub run_id: String,
     /// Config file exported as [`HOOK_CONFIG_ENV_VAR`]; not set when `None`.
     pub config: Option<std::path::PathBuf>,
+    /// Store exported as [`HOOK_STORE_ENV_VAR`]; not set when `None`.
+    pub store: Option<std::path::PathBuf>,
     /// Wall-clock limit for the agent process. `None` waits forever. On
     /// expiry the agent (and every process it started) is killed and the run
     /// is reported as failed.
@@ -131,10 +138,15 @@ pub(crate) async fn execute_hook(
     } else {
         cmd.env(HOOK_RUN_ENV_VAR, &opts.run_id);
     }
-    match &opts.config {
-        Some(path) => cmd.env(HOOK_CONFIG_ENV_VAR, path),
-        None => cmd.env_remove(HOOK_CONFIG_ENV_VAR),
-    };
+    for (name, path) in [
+        (HOOK_CONFIG_ENV_VAR, &opts.config),
+        (HOOK_STORE_ENV_VAR, &opts.store),
+    ] {
+        match path {
+            Some(path) => cmd.env(name, path),
+            None => cmd.env_remove(name),
+        };
+    }
 
     run_agent(cmd, agent, kind, prompt, opts.timeout, cancel).await
 }

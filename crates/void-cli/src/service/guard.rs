@@ -30,7 +30,7 @@ use void_core::config::VoidConfig;
 use void_core::db::Database;
 use void_core::hooks::{
     self, Hook, HookPermissions, InvitationAnswer, RunTrigger, TriggerKind, HOOK_CONFIG_ENV_VAR,
-    HOOK_ENV_VAR, HOOK_RUN_ENV_VAR,
+    HOOK_ENV_VAR, HOOK_RUN_ENV_VAR, HOOK_STORE_ENV_VAR,
 };
 
 use crate::service::describe;
@@ -145,6 +145,30 @@ pub fn hook_config(given: Option<&str>) -> anyhow::Result<Option<String>> {
         let same = std::fs::canonicalize(&path).ok() == std::fs::canonicalize(&daemon).ok();
         if !same {
             refuse!("a hook's agent may not use another config file (`--config {given}`)");
+        }
+    }
+    Ok(Some(daemon.to_string_lossy().into_owned()))
+}
+
+/// The `--store` to use. For a hook's agent it is the daemon's, named in
+/// `VOID_HOOK_STORE`: the run and its journal are there, and another database,
+/// which an agent can write (downloads), could give an allowed recipient's ID
+/// to someone else. `--local-store` is only for the SSH proxy.
+pub fn hook_store(given: Option<&str>, local_store: bool) -> anyhow::Result<Option<String>> {
+    if std::env::var_os(HOOK_ENV_VAR).is_none() {
+        return Ok(given.map(String::from));
+    }
+    if local_store {
+        refuse!("a hook's agent may not use `--local-store`");
+    }
+    let Some(daemon) = std::env::var_os(HOOK_STORE_ENV_VAR) else {
+        return Ok(given.map(String::from));
+    };
+    if let Some(given) = given {
+        let path = void_core::config::expand_tilde(given);
+        let same = std::fs::canonicalize(&path).ok() == std::fs::canonicalize(&daemon).ok();
+        if !same {
+            refuse!("a hook's agent may not use another store (`--store {given}`)");
         }
     }
     Ok(Some(daemon.to_string_lossy().into_owned()))

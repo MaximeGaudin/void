@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — a display name that looks like an address, or that holds an escaped quote and a comma, can no longer change who a message goes to: `"É <victim@z.com>" <x@y.com>` is written with its last address only.
 - **Agent guardrails** — an address accepted by `allowed_recipients` is the only one written in the header of the Gmail message. `<other@y.com> <allowed@x.com>` was accepted, with both addresses in it.
 - **Agent guardrails** — a Gmail reply of an agent is checked against the addresses it goes to (`Reply-To`, or the recipients of a message you sent), and refused when one is not on `allowed_recipients`. Only the sender was checked, so a mail with a forged `From` and another `Reply-To` could get a reply out. The hook journal shows these addresses.
+- **Hooks** — the void commands of an agent use the store of the daemon that started it, also when it runs with `--store`; they used the one of the config file, so their changes were refused or missing from the log. Another `--store`, and `--local-store`, are refused: they put changes out of sight of the hook log and of the recipient list.
 
 ## [1.6.0] - 2026-12-23
 

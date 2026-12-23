@@ -274,9 +274,10 @@ pub fn run() -> anyhow::Result<()> {
 
     let refresh = refresh_policy_for_cli(&cli);
     let config = crate::service::guard::hook_config(cli.config.as_deref())?;
+    let store = crate::service::guard::hook_store(cli.store.as_deref(), cli.local_store)?;
     context::init(
         config.as_deref(),
-        cli.store.as_deref(),
+        store.as_deref(),
         refresh,
         cli.local_store,
     )?;

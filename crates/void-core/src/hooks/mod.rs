@@ -21,7 +21,7 @@ pub use container::{remove_leftover_containers, CommandOutput, HookCommands};
 pub use cron::{next_cron_fire, next_cron_fire_in};
 pub use execute::{
     HookExecOptions, HookExecResult, HOOK_CONFIG_ENV_VAR, HOOK_CONTAINER_ENV_VAR, HOOK_ENV_VAR,
-    HOOK_RUN_ENV_VAR,
+    HOOK_RUN_ENV_VAR, HOOK_STORE_ENV_VAR,
 };
 pub use filter::{MessageFilter, MessageMatcher, Rejection};
 pub use hook_fs::{

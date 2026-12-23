@@ -35,6 +35,8 @@ pub trait HookExecutor: Send + Sync {
 pub struct AgentExecutor {
     /// Config file the agent's void commands must use (absolute path).
     pub config: Option<std::path::PathBuf>,
+    /// Store they must use (absolute path).
+    pub store: Option<std::path::PathBuf>,
     /// Runs the void commands of agents in containers; such a hook fails
     /// without it.
     pub commands: Option<Arc<dyn HookCommands>>,
@@ -62,6 +64,7 @@ impl HookExecutor for AgentExecutor {
             hook_name: hook.name.clone(),
             run_id: run_id.to_string(),
             config: self.config.clone(),
+            store: self.store.clone(),
             timeout: hook.timeout(),
         };
         execute_hook(&hook.agent, prompt, hook.max_turns, &opts, cancel).await
