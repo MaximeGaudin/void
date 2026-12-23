@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
+
 ### Changed
 
 - **Slack, Telegram** — the text of messages is no longer written to the log of the daemon, as for WhatsApp. `-v` still shows the beginning of each message.
@@ -20,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Slack** — deleting a message that has replies removes it from void too.
 - **Slack** — the first reply to a message, sent while the daemon was stopped, is no longer missed. Edits, reactions and deletions of the two days before the last message read are picked up too.
 - **Slack** — a file that cannot be downloaded is given up after five attempts, also when its message is synced again in between.
+- **Slack** — Slack's sign-in page is no longer saved in place of a file when the app may not read files: `void download` and the daemon say which scope is missing. The pages already saved are removed, and the files downloaded once the scope is there.
 
 ## [1.6.0] - 2026-12-23
 

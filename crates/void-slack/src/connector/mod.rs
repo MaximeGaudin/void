@@ -70,6 +70,8 @@ pub struct SlackConnector {
     pub(crate) downloads_wanted: tokio::sync::Notify,
     /// One download pass at a time (catch-up and the live downloader).
     pub(crate) download_lock: tokio::sync::Mutex<()>,
+    /// The missing permission to read files was reported once.
+    pub(crate) no_file_access_reported: AtomicBool,
     /// Replaces `https://files.slack.com` in tests.
     pub(crate) files_host_override: Option<String>,
 }
@@ -131,6 +133,7 @@ impl SlackConnector {
             self_user_id: std::sync::OnceLock::new(),
             downloads_wanted: tokio::sync::Notify::new(),
             download_lock: tokio::sync::Mutex::new(()),
+            no_file_access_reported: AtomicBool::new(false),
             files_host_override: None,
         })
     }
@@ -400,12 +403,20 @@ impl SlackConnector {
                 }
                 match self
                     .api
-                    .download_file_to(&url, &dest, size, MAX_DOWNLOAD_BYTES)
+                    .download_file_to(&url, &dest, size, MAX_DOWNLOAD_BYTES, files::is_html(file))
                     .await
                 {
                     Ok(_) => {
                         file["local_path"] =
                             serde_json::Value::String(dest.to_string_lossy().into_owned());
+                    }
+                    // Not the fault of this file: the same for all of them,
+                    // until the user changes the app.
+                    Err(e) if matches!(e.downcast_ref(), Some(SlackError::NoFileAccess)) => {
+                        if !self.no_file_access_reported.swap(true, Ordering::SeqCst) {
+                            void_core::status!("[slack:{}] Warning: {e}", self.connection_id);
+                        }
+                        return;
                     }
                     Err(e) => {
                         let err_str = e.to_string();
@@ -455,7 +466,9 @@ impl SlackConnector {
         }
         let url = files::resolve_download_url(file)
             .ok_or_else(|| anyhow::anyhow!("file has no downloadable URL"))?;
-        self.api.download_file(url).await
+        self.api
+            .download_file(&self.file_url(url), files::is_html(file))
+            .await
     }
 
     /// Upload a file and share it in `channel`.

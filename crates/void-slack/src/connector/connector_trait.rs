@@ -41,6 +41,15 @@ impl Connector for SlackConnector {
         if let Err(e) = super::ids::migrate_message_identity(&db, &self.connection_id) {
             warn!(connection_id = %self.connection_id, error = %e, "slack message id migration failed");
         }
+        match self.drop_saved_sign_in_pages(&db) {
+            Ok(0) => {}
+            Ok(files) => {
+                info!(connection_id = %self.connection_id, files, "Slack files to download again")
+            }
+            Err(e) => {
+                warn!(connection_id = %self.connection_id, error = %e, "cannot check the saved Slack files")
+            }
+        }
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             _ = self.load_self_user_id() => {}

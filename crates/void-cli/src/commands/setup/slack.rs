@@ -71,6 +71,7 @@ pub(crate) async fn setup_slack(
     say!("    channels:history    — View messages in public channels");
     say!("    channels:read       — View basic channel info");
     say!("    chat:write          — Send messages as you");
+    say!("    files:read          — Download shared files");
     say!("    files:write         — Upload and share files");
     say!("    groups:history      — View messages in private channels");
     say!("    groups:read         — View basic info about private channels");
