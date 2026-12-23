@@ -61,14 +61,19 @@ async fn run_search(args: &SearchArgs) -> anyhow::Result<()> {
 async fn run_thread(args: &ThreadArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
     let thread_id = to_gmail_id(&args.thread_id, connector.connection_id());
-    let thread = connector.get_thread(thread_id, args.live).await?;
+    let thread = connector
+        .get_thread(thread_id, args.live || args.html)
+        .await?;
 
-    let msgs: Vec<_> = thread
-        .messages
-        .iter()
-        .flatten()
-        .map(void_gmail::api::MessageView::full)
-        .collect();
+    let messages = thread.messages.iter().flatten();
+    let msgs: Vec<_> = if args.html {
+        messages
+            .zip(connector.thread_html(&thread).await?)
+            .map(|(m, html)| void_gmail::api::MessageView::with_html(m, html))
+            .collect()
+    } else {
+        messages.map(void_gmail::api::MessageView::full).collect()
+    };
     print_data(serde_json::json!({
         "threadId": thread.id,
         "messages": msgs,

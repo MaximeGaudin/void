@@ -3,7 +3,27 @@
 
 use serde::Serialize;
 
-use super::{FileAttachment, GmailMessage};
+use super::{Embedding, FileAttachment, GmailMessage};
+
+/// The HTML body as printed by `gmail thread --html`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HtmlView {
+    /// `null` when the message has no HTML part, or when it was not readable.
+    pub html: Option<String>,
+    /// Only when the message has an HTML part that could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_error: Option<String>,
+}
+
+/// An attachment as printed by the CLI.
+#[derive(Debug, Clone, Serialize)]
+pub struct AttachmentView {
+    #[serde(flatten)]
+    pub file: FileAttachment,
+    /// `content_id` and `inline`; only with `gmail thread --html`.
+    #[serde(flatten)]
+    pub embedding: Option<Embedding>,
+}
 
 /// A Gmail message as printed by the CLI. Field names are the ones the
 /// commands always printed (`threadId` in camelCase, the rest as is).
@@ -25,7 +45,10 @@ pub struct MessageView {
     /// The readable body; only in full views (`gmail thread`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    pub attachments: Vec<FileAttachment>,
+    /// `html` and `html_error`; only with `gmail thread --html`.
+    #[serde(flatten)]
+    pub html: Option<HtmlView>,
+    pub attachments: Vec<AttachmentView>,
 }
 
 impl MessageView {
@@ -45,7 +68,15 @@ impl MessageView {
             snippet: m.snippet.clone(),
             labels: m.label_ids.clone(),
             body: None,
-            attachments: m.file_attachments(),
+            html: None,
+            attachments: m
+                .file_attachments()
+                .into_iter()
+                .map(|file| AttachmentView {
+                    file,
+                    embedding: None,
+                })
+                .collect(),
         }
     }
 
@@ -54,6 +85,33 @@ impl MessageView {
         Self {
             body: m.display_body(),
             ..Self::summary(m)
+        }
+    }
+
+    /// The full view plus the HTML body, given by
+    /// [`GmailConnector::thread_html`](crate::connector::GmailConnector::thread_html).
+    pub fn with_html(m: &GmailMessage, html: anyhow::Result<Option<String>>) -> Self {
+        let html = match html {
+            Ok(html) => HtmlView {
+                html,
+                html_error: None,
+            },
+            Err(e) => HtmlView {
+                html: None,
+                html_error: Some(format!("{e:#}")),
+            },
+        };
+        Self {
+            html: Some(html),
+            attachments: m
+                .attachments_with_embedding()
+                .into_iter()
+                .map(|(file, embedding)| AttachmentView {
+                    file,
+                    embedding: Some(embedding),
+                })
+                .collect(),
+            ..Self::full(m)
         }
     }
 }
@@ -122,5 +180,32 @@ mod tests {
         assert_eq!(keys(&full), expected);
         assert_eq!(full.subject.as_deref(), Some("Hello"));
         assert_eq!(full.date, full.timestamp);
+    }
+
+    /// GH-216: the exact text printed before `--html` existed.
+    #[test]
+    fn views_without_html_are_unchanged() {
+        let mut m = message();
+        m.payload = serde_json::from_value(serde_json::json!({
+            "mimeType": "multipart/mixed", "parts": [
+                {"mimeType": "text/plain", "body": {"data": "aGVsbG8"}},
+                {"mimeType": "image/png", "filename": "a.png",
+                 "headers": [{"name": "Content-ID", "value": "<a>"}],
+                 "body": {"attachmentId": "A1", "size": 3}},
+                {"mimeType": "image/png", "filename": "",
+                 "headers": [{"name": "Content-ID", "value": "<b>"}],
+                 "body": {"attachmentId": "A2", "size": 3}}]
+        }))
+        .unwrap();
+        let head = r#"{"id":"m1","threadId":"t1","from":null,"to":null,"cc":null,"bcc":null,"subject":null,"date":"2023-11-14T22:13:20Z","timestamp":"2023-11-14T22:13:20Z","snippet":"hi","labels":["INBOX"],"#;
+        let tail = r#""attachments":[{"filename":"a.png","mime_type":"image/png","size":3,"attachment_id":"A1"}]}"#;
+        assert_eq!(
+            serde_json::to_string(&MessageView::summary(&m)).unwrap(),
+            format!("{head}{tail}")
+        );
+        assert_eq!(
+            serde_json::to_string(&MessageView::full(&m)).unwrap(),
+            format!(r#"{head}"body":"hello",{tail}"#)
+        );
     }
 }
