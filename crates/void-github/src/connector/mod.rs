@@ -1,3 +1,4 @@
+mod done;
 mod sync;
 
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus};
+use void_core::models::{ConnectorType, HealthStatus, Message};
 use void_core::poll::PollHealth;
 
 use crate::reasons::DEFAULT_REASONS;
@@ -18,6 +19,9 @@ pub struct GitHubConnector {
     username: String,
     poll_interval_secs: u64,
     reasons: Vec<&'static str>,
+    archive_marks_done: bool,
+    /// Threads marked as done by this instance, for [`done::archived`].
+    marked: tokio::sync::Mutex<usize>,
     health: PollHealth,
 }
 
@@ -34,6 +38,8 @@ impl GitHubConnector {
             username,
             poll_interval_secs,
             reasons: DEFAULT_REASONS.to_vec(),
+            archive_marks_done: true,
+            marked: tokio::sync::Mutex::new(0),
             health: PollHealth::new(),
         }
     }
@@ -41,6 +47,13 @@ impl GitHubConnector {
     /// Notification reasons to sync, from [`crate::reasons::parse_reasons`].
     pub fn with_reasons(mut self, reasons: Vec<&'static str>) -> Self {
         self.reasons = reasons;
+        self
+    }
+
+    /// Whether archiving marks the notification as done on GitHub, and a
+    /// notification handled on GitHub is archived. Default: `true`.
+    pub fn with_archive_marks_done(mut self, on: bool) -> Self {
+        self.archive_marks_done = on;
         self
     }
 
@@ -106,11 +119,27 @@ impl Connector for GitHubConnector {
             &self.config_id,
             &crate::api::GitHubClient::new(&self.token),
             &self.reasons,
+            self.archive_marks_done,
             self.poll_interval_secs,
             self.health.clone(),
             cancel,
         )
         .await
+    }
+
+    // `archive` and `unarchive` keep their no-op: a snooze calls them too, and
+    // GitHub has no way back from "done".
+    async fn archived_for_good(&self, db: &Database, messages: &[Message]) -> anyhow::Result<()> {
+        if !self.archive_marks_done {
+            return Ok(());
+        }
+        let client = crate::api::GitHubClient::new(&self.token);
+        let mut marked = self.marked.lock().await;
+        done::archived(&client, db, &self.config_id, messages, &mut marked).await
+    }
+
+    fn remote_archive_is_final(&self) -> bool {
+        self.archive_marks_done
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {

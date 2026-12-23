@@ -9,6 +9,7 @@ use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 
+use super::done;
 use crate::api::{
     repo_full_name_from_url, sso_warning, GhNotification, GitHubClient, InvalidToken,
 };
@@ -25,11 +26,13 @@ const SSO_ORGS_KEY: &str = "github_sso_unauthorized_orgs";
 /// Poll GitHub every `poll_interval_secs` on the shared loop
 /// (`void_core::poll`). A rejected token ends the loop with an error so the
 /// supervisor reports it, instead of failing every two minutes forever.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_sync(
     db: &Arc<Database>,
     connection_id: &str,
     client: &GitHubClient,
     reasons: &[&str],
+    archive_marks_done: bool,
     poll_interval_secs: u64,
     health: PollHealth,
     cancel: CancellationToken,
@@ -51,6 +54,24 @@ pub(super) async fn run_sync(
         let asked = poll_github(client, db, connection_id, reasons, &ctx.cancel)
             .await
             .map_err(|e| if e.is::<InvalidToken>() { fatal(e) } else { e })?;
+        // After the poll: a thread with a new message is open again.
+        if archive_marks_done {
+            let synced = async {
+                done::push(client, db, connection_id).await?;
+                done::pull(client, db, connection_id).await
+            };
+            // The poll itself worked: this does not make it a failed one.
+            match synced.await {
+                Err(e) if e.is::<InvalidToken>() => return Err(fatal(e)),
+                Err(e) => warn!(
+                    connection_id,
+                    "could not compare the archive with GitHub, will retry: {e:#}"
+                ),
+                Ok(()) => {}
+            }
+        } else {
+            done::forget_all(db, connection_id)?;
+        }
         // Never poll more often than GitHub's `X-Poll-Interval` asks.
         Ok(match asked {
             Some(secs) if secs > poll_interval_secs => {
@@ -231,6 +252,7 @@ async fn sync_review_requests(
             )
         };
         db.upsert_message(&msg)?;
+        done::track(db, connection_id, &external_id)?;
         log_new_message(
             connection_id,
             &repo_full_name,
@@ -356,6 +378,7 @@ async fn sync_notifications(
             )
         };
         db.upsert_message(&msg)?;
+        done::track(db, connection_id, &external_id)?;
         log_new_message(
             connection_id,
             &repo_full_name,
@@ -455,7 +478,7 @@ fn fill_missing_avatars(db: &Database, connection_id: &str) -> anyhow::Result<()
     Ok(())
 }
 
-fn parse_github_timestamp(value: &str) -> i64 {
+pub(super) fn parse_github_timestamp(value: &str) -> i64 {
     DateTime::parse_from_rfc3339(value)
         .map(|dt| dt.timestamp())
         .unwrap_or_else(|_| Utc::now().timestamp())
@@ -499,6 +522,7 @@ mod loop_tests {
                 "gh",
                 &client,
                 DEFAULT_REASONS,
+                true,
                 120,
                 health.clone(),
                 CancellationToken::new(),

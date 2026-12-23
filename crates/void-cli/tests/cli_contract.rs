@@ -207,3 +207,42 @@ fn calendar_update_rejects_unknown_visibility() {
         .failure()
         .stderr(predicate::str::contains("private"));
 }
+
+/// #190: GitHub has no way back from "done"; saying so is not an error.
+#[test]
+fn unarchive_says_when_only_void_restored_the_message() {
+    use void_core::models::{Conversation, ConversationKind, Message};
+    let sb = Sandbox::new();
+    std::fs::write(
+        &sb.config,
+        "[[connections]]\nid = \"gh\"\ntype = \"github\"\ntoken = \"t\"\nusername = \"u\"\n",
+    )
+    .unwrap();
+    let path = std::path::Path::new(&sb.store).join("void.db");
+    let db = void_core::db::Database::open(&path).unwrap();
+    db.upsert_conversation(&Conversation {
+        id: "c".into(),
+        connection_id: "gh".into(),
+        connector: "github".into(),
+        external_id: "github_gh_o/r".into(),
+        name: Some("o/r".into()),
+        kind: ConversationKind::Channel,
+        last_message_at: None,
+        unread_count: 0,
+        is_muted: false,
+        metadata: None,
+    })
+    .unwrap();
+    db.upsert_message(&Message {
+        is_archived: true,
+        ..Message::new("github", "gh", "c", "m1", "github_gh_notification_1")
+    })
+    .unwrap();
+
+    let out = sb.cmd().args(["unarchive", "m1"]).assert().success();
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let row = &json["data"][0];
+    assert_eq!(row["unarchived_count"], 1, "{json}");
+    assert_eq!(row["remote_synced"], false);
+    assert!(row["note"].as_str().unwrap().contains("void only"));
+}
