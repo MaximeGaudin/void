@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.
+
 ## [1.2.0] - 2026-12-23
 
 ### Added

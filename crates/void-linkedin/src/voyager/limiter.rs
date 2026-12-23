@@ -25,7 +25,7 @@ pub struct Limits {
     pub jitter: Duration,
     pub per_hour: usize,
     pub per_day: usize,
-    /// Messages and downloads the user asks for: few and wanted now, they are
+    /// Messages, downloads and archiving the user asks for: few and wanted now, they are
     /// counted apart so that reading a long history does not hold them back.
     pub sends_per_hour: usize,
     pub sends_per_day: usize,
@@ -68,7 +68,7 @@ struct State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Use {
     Read,
-    /// What the user asks for: sending, or downloading a file.
+    /// What the user asks for: sending, downloading a file, archiving.
     Send,
     /// The next requests of one such action (its file, then the message),
     /// made at once as the browser does.
