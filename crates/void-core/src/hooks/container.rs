@@ -45,6 +45,8 @@ const PID_LABEL: &str = "dev.void.hook.pid";
 /// Limit for one command of the container runtime.
 const RUNTIME_TIMEOUT: Duration = Duration::from_secs(60);
 const GATEWAY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for the removal of a run's containers when void is stopping.
+const CANCELLED_CLEANUP: Duration = Duration::from_secs(3);
 
 /// Void commands of one run executed at the same time.
 const MAX_CONCURRENT_COMMANDS: usize = 4;
@@ -108,7 +110,13 @@ pub(crate) async fn execute(
         secrets: secrets(&runner.env)?,
     };
     let result = run.execute(prompt, commands, cancel).await;
-    run.remove().await;
+    if cancel.is_cancelled() {
+        // Void is stopping and waits a few seconds for the run to be recorded.
+        // The runtime finishes what it was asked; the next daemon the rest.
+        let _ = tokio::time::timeout(CANCELLED_CLEANUP, run.remove()).await;
+    } else {
+        run.remove().await;
+    }
     result.map(|result| run.redact(result))
 }
 
@@ -152,10 +160,22 @@ impl Run<'_> {
         commands: &Arc<dyn HookCommands>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult> {
-        let gateway = self.start_gateway(commands).await?;
-        self.create_agent().await?;
-
         let agent = &self.hook.agent;
+        let setup = async {
+            let gateway = self.start_gateway(commands).await?;
+            self.create_agent().await?;
+            anyhow::Ok(gateway)
+        };
+        let gateway = tokio::select! {
+            gateway = setup => gateway?,
+            _ = cancel.cancelled() => return Ok(HookExecResult {
+                input_prompt: prompt.to_string(),
+                raw_output: String::new(),
+                result_summary: String::new(),
+                status: RunStatus::Interrupted,
+                error: Some(format!("{agent} was not started: void is shutting down")),
+            }),
+        };
         let mut start = Command::new(&self.runtime);
         start.args(["start", "--attach", "--interactive"]);
         start.arg(self.container("agent"));
@@ -621,6 +641,40 @@ mod tests {
             });
             hook
         }
+    }
+
+    struct NoCommands;
+
+    #[async_trait]
+    impl HookCommands for NoCommands {
+        async fn run(&self, _: &str, _: &str, _: Vec<String>) -> CommandOutput {
+            CommandOutput::default()
+        }
+    }
+
+    /// Void waits 5 seconds for its hooks when it stops, whatever the runtime
+    /// is busy with: here, both the creation and the removal hang.
+    #[tokio::test]
+    async fn a_run_that_is_starting_can_be_cancelled() {
+        let fake = FakeRuntime::new("case $1 in create|rm) exec sleep 60 ;; esac");
+        let hook = fake.hook();
+        let runner = hook.runner.container().unwrap();
+        let commands: Arc<dyn HookCommands> = Arc::new(NoCommands);
+        let cancel = CancellationToken::new();
+        let stop = async {
+            while !fake.log().contains("hook-gateway") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+            std::time::Instant::now()
+        };
+        let run = execute(&hook, runner, "p", "run1", Some(&commands), &cancel);
+        let (result, stopped) = tokio::join!(run, stop);
+        assert_eq!(result.unwrap().status, RunStatus::Interrupted);
+        assert!(stopped.elapsed() < Duration::from_secs(5));
+        assert!(fake
+            .log()
+            .contains("rm --force --volumes void-hook-run1-agent"));
     }
 
     /// The run of a live void is left alone, also before its gateway runs.
