@@ -32,6 +32,9 @@ const RETRY_KEY: &str = "linkedin_native_history_retry_ms";
 /// since the poll before.
 const LOST_KEY: &str = "linkedin_native_history_lost";
 
+/// Passes in a row that could not read everything.
+const INCOMPLETE_KEY: &str = "linkedin_native_history_incomplete";
+
 const CHECK_EVERY_MS: i64 = 7 * DAY_MS;
 
 /// With the key that says that their first sync is over.
@@ -137,8 +140,13 @@ pub(super) async fn run(ctx: &Walk<'_>, backfill_days: u64) -> anyhow::Result<()
         );
     }
     if !pass.complete {
-        return forget(ctx, Some(now + DAY_MS));
+        // Again, but less and less often: it reads all the lists.
+        let failed = ctx.number(INCOMPLETE_KEY)?.unwrap_or(0);
+        ctx.set_number(INCOMPLETE_KEY, failed + 1)?;
+        let wait = (DAY_MS << failed.clamp(0, 3)).min(CHECK_EVERY_MS);
+        return forget(ctx, Some(now + wait));
     }
+    ctx.set_number(INCOMPLETE_KEY, 0)?;
     for conversation in stored_requests(ctx)? {
         let id = conversation.id.strip_prefix(ctx.connection_id);
         let id = id.and_then(|id| id.strip_prefix('-')).unwrap_or_default();
