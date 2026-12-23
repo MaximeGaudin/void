@@ -32,7 +32,7 @@ impl Database {
 
     /// Whether `conv` matches its connection's `ignore_conversations`
     /// patterns, or `None` when the patterns of that connection are unknown.
-    pub(super) fn pattern_mute(&self, conv: &Conversation) -> Option<bool> {
+    pub fn pattern_mute(&self, conv: &Conversation) -> Option<bool> {
         let guard = self.ignore_patterns.read().ok()?;
         let patterns = guard.get(&conv.connection_id)?;
         Some(conversation_matches_ignore(

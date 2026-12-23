@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Hacker News** — each story is its own conversation, named after the story, instead of a message of one "Hacker News" conversation (#163). Stories already stored are moved at the first poll and keep their ids and their archived, saved and snoozed state. A feed muted with `void mute` stays muted; to mute all stories, add `hackernews_<connection id>_feed` to `ignore_conversations`.
+- **Setup** — "Re-authenticate a connection" checks new Slack or GitHub tokens before saving them, so a refused token no longer replaces the stored one.
+
+### Fixed
+
+- **GitHub** — `void setup` and `void doctor` check that the token can read notifications and say to create a classic one when it cannot; a fine-grained token was accepted, then every sync failed with a 403. "Re-authenticate a connection" now asks for a new GitHub token (#164).
+
 ## [1.0.1] - 2026-12-23
 
 ### Fixed

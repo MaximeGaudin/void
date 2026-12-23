@@ -179,6 +179,36 @@ impl Database {
         })
     }
 
+    /// Move one message, with its snooze, to another conversation of the
+    /// store. The message keeps its id and its archived and saved state.
+    /// Returns `false` when the message or the target does not exist.
+    pub fn move_message(&self, message_id: &str, into: &str) -> Result<bool, DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            if get(conn, into)?.is_none() {
+                return Ok(false);
+            }
+            let moved = conn.execute(
+                "UPDATE messages SET conversation_id = ?2 WHERE id = ?1",
+                params![message_id, into],
+            )?;
+            conn.execute(
+                "UPDATE snoozes SET conversation_id = ?2 WHERE message_id = ?1",
+                params![message_id, into],
+            )?;
+            Ok(moved > 0)
+        })
+    }
+
+    /// Delete a conversation that holds no message. Returns whether it was
+    /// deleted.
+    pub fn delete_empty_conversation(&self, id: &str) -> Result<bool, DbError> {
+        Ok(self.conn()?.execute(
+            "DELETE FROM conversations WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ?1)",
+            params![id],
+        )? > 0)
+    }
+
     /// Number of conversations (muted included), without loading them.
     pub fn count_conversations(&self) -> Result<i64, DbError> {
         Ok(self

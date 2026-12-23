@@ -54,22 +54,85 @@ pub(super) async fn run_sync(
     .await
 }
 
-fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::Result<()> {
-    let conv_external_id = format!("hackernews_{connection_id}_feed");
-    let conv = Conversation {
-        id: format!("{connection_id}-feed"),
+/// The conversation (thread) of one story.
+///
+/// Its external id starts with the one of the single feed conversation used
+/// before 1.0.2 (`hackernews_<connection>_feed`). `ignore_conversations`
+/// patterns match a part of it, so muting that value silences every story, and
+/// a feed muted before the upgrade stays muted.
+fn build_story_conversation(
+    connection_id: &str,
+    id: u64,
+    title: &str,
+    url: &str,
+    timestamp: i64,
+) -> Conversation {
+    Conversation {
+        id: format!("{connection_id}-post-{id}"),
         connection_id: connection_id.to_string(),
         connector: "hackernews".to_string(),
-        external_id: conv_external_id,
-        name: Some("Hacker News".to_string()),
-        kind: ConversationKind::Channel,
-        last_message_at: None,
+        external_id: format!("hackernews_{connection_id}_feed_post_{id}"),
+        name: Some(title.to_string()),
+        kind: ConversationKind::Thread,
+        last_message_at: Some(timestamp),
         unread_count: 0,
         is_muted: false,
-        metadata: None,
+        metadata: Some(serde_json::json!({
+            "hn_id": id,
+            "url": url,
+            "hn_url": format!("{HN_BASE}{id}"),
+        })),
+    }
+}
+
+/// Move the stories stored in the single feed conversation (before 1.0.2) to
+/// one conversation each, then drop the empty feed. Messages keep their ids,
+/// so nothing comes back as new and no hook fires. Does nothing once the feed
+/// conversation is gone; an interrupted run is completed by the next one.
+fn split_feed_conversation(db: &Database, connection_id: &str) -> anyhow::Result<usize> {
+    let feed_id = format!("{connection_id}-feed");
+    let Some(feed) = db.get_conversation(&feed_id)? else {
+        return Ok(0);
     };
-    db.upsert_conversation(&conv)?;
-    Ok(())
+    let mut moved = 0;
+    let mut unmuted = false;
+    for msg in db.list_messages(&feed_id, i64::MAX, None, None)? {
+        let meta = |key: &str| msg.metadata.as_ref().and_then(|m| m.get(key));
+        let Some(id) = meta("hn_id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        // The title is the first line of the body (see `build_message`).
+        let title = msg
+            .body
+            .as_deref()
+            .and_then(|b| b.lines().next())
+            .unwrap_or("(untitled)");
+        let url = meta("url").and_then(|v| v.as_str()).unwrap_or("");
+        let conv = Conversation {
+            is_muted: feed.is_muted,
+            ..build_story_conversation(connection_id, id, title, url, msg.timestamp)
+        };
+        db.upsert_conversation(&conv)?;
+        if db.move_message(&msg.id, &conv.id)? {
+            moved += 1;
+        }
+        unmuted |= db.pattern_mute(&conv) == Some(false);
+    }
+    db.delete_empty_conversation(&feed_id)?;
+    if feed.is_muted && unmuted {
+        warn!(
+            connection_id,
+            "the Hacker News feed was muted by name; each story is now its own conversation: \
+             add \"hackernews_{connection_id}_feed\" to ignore_conversations to keep all of them muted"
+        );
+    }
+    if moved > 0 {
+        info!(
+            connection_id,
+            moved, "moved Hacker News stories to their own conversations"
+        );
+    }
+    Ok(moved)
 }
 
 /// One Hacker News poll: store the top stories that match the filters.
@@ -107,11 +170,12 @@ async fn poll_stories_stored(
         keywords,
         min_score,
     } = *feed;
+    if let Err(e) = split_feed_conversation(db, connection_id) {
+        warn!(connection_id, error = %e, "could not split the Hacker News feed conversation, retrying at the next poll");
+    }
     // A failure here used to become an empty list and a "successful" poll.
     let story_ids = client.top_stories().await?;
     let total = story_ids.len() as u64;
-
-    let conv_id = format!("{connection_id}-feed");
 
     let mut progress = show_progress.then(|| {
         let mut p = BackfillProgress::new(&format!("hackernews:{connection_id}"), "stories")
@@ -169,11 +233,8 @@ async fn poll_stories_stored(
             Filter::NotYet => continue,
         }
 
-        let msg = build_message(&item, connection_id, &conv_id);
-        // Re-asserted before every insert: the daily retention prune deletes
-        // a conversation left empty, and the insert would then hit the
-        // foreign key until the daemon restarts.
-        ensure_feed_conversation(db, connection_id)?;
+        let (conv, msg) = build_story_thread(&item, connection_id);
+        db.upsert_conversation(&conv)?;
         db.upsert_message(&msg)?;
         if let Some(ref mut p) = progress {
             p.inc_secondary(1);
@@ -264,6 +325,23 @@ fn save_rejected(
     };
     db.set_sync_state(connection_id, REJECTED_KEY, &serde_json::to_string(&value)?)?;
     Ok(())
+}
+
+/// The conversation of a story and its first message, the story itself.
+fn build_story_thread(item: &HnItem, connection_id: &str) -> (Conversation, Message) {
+    let timestamp = item.time.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let conv = build_story_conversation(
+        connection_id,
+        item.id,
+        item.title.as_deref().unwrap_or("(untitled)"),
+        item.url.as_deref().unwrap_or(""),
+        timestamp,
+    );
+    let msg = Message {
+        timestamp,
+        ..build_message(item, connection_id, &conv.id)
+    };
+    (conv, msg)
 }
 
 fn build_message(item: &HnItem, connection_id: &str, conv_id: &str) -> Message {
@@ -466,7 +544,118 @@ mod loop_tests {
         assert!(db.get_sync_state("hn", LAST_SYNC_KEY).unwrap().is_none());
     }
 
-    /// POLL-01: the retention prune deletes the empty feed conversation; the
+    /// #163: each story is its own thread, named after it.
+    #[tokio::test]
+    async fn each_story_gets_its_own_conversation() {
+        let server = hn_server(&[(1, "Rust 2.0"), (2, "SQLite 4")]).await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &CancellationToken::new(), false)
+            .await
+            .unwrap();
+        for (id, title) in [(1, "Rust 2.0"), (2, "SQLite 4")] {
+            let conv = db
+                .get_conversation(&format!("hn-post-{id}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(conv.name.as_deref(), Some(title));
+            assert_eq!(conv.kind, ConversationKind::Thread);
+            assert_eq!(conv.metadata.unwrap()["hn_id"], id);
+            let msgs = db.list_messages(&conv.id, 10, None, None).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].id, format!("hn-{id}"));
+        }
+        assert!(db.get_conversation("hn-feed").unwrap().is_none());
+    }
+
+    fn old_feed(db: &Database, name: &str, is_muted: bool) {
+        db.upsert_conversation(&Conversation {
+            id: "hn-feed".into(),
+            connection_id: "hn".into(),
+            connector: "hackernews".into(),
+            external_id: "hackernews_hn_feed".into(),
+            name: Some(name.into()),
+            kind: ConversationKind::Channel,
+            last_message_at: None,
+            unread_count: 0,
+            is_muted,
+            metadata: None,
+        })
+        .unwrap();
+        for (id, title) in [(1, "Archived one"), (2, "Snoozed one")] {
+            let item = HnItem {
+                id,
+                title: Some(title.into()),
+                url: Some("https://example.com".into()),
+                score: Some(10),
+                by: Some("pg".into()),
+                time: Some(1_700_000_000 + id as i64),
+                item_type: Some("story".into()),
+                descendants: None,
+            };
+            let msg = Message {
+                is_archived: id == 1,
+                is_saved: id == 1,
+                ..build_message(&item, "hn", "hn-feed")
+            };
+            db.upsert_message(&msg).unwrap();
+        }
+    }
+
+    /// #163: stories already stored move to their own thread with what the
+    /// user did to them, and do not fire hooks.
+    #[tokio::test]
+    async fn splitting_the_old_feed_keeps_message_state() {
+        let db = Database::open_in_memory().unwrap();
+        old_feed(&db, "Hacker News", false);
+        let snoozed = db.get_message("hn-2").unwrap().unwrap();
+        db.snooze_message(&snoozed, 1, i64::MAX).unwrap();
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+
+        assert_eq!(split_feed_conversation(&db, "hn").unwrap(), 2);
+        assert!(runs.settled_runs().await.is_empty());
+        assert!(db.get_conversation("hn-feed").unwrap().is_none());
+        let first = db.get_message("hn-1").unwrap().unwrap();
+        assert_eq!(first.conversation_id, "hn-post-1");
+        assert!(first.is_archived && first.is_saved);
+        let conv = db.get_conversation("hn-post-1").unwrap().unwrap();
+        assert_eq!(conv.name.as_deref(), Some("Archived one"));
+        assert_eq!(conv.last_message_at, Some(1_700_000_001));
+        assert_eq!(conv.metadata.unwrap()["url"], "https://example.com");
+        assert_eq!(
+            db.list_active_snoozes().unwrap()[0].conversation_id,
+            "hn-post-2"
+        );
+        assert_eq!(split_feed_conversation(&db, "hn").unwrap(), 0);
+    }
+
+    /// #163: a feed muted before the upgrade stays muted, new stories included.
+    #[test]
+    fn a_muted_feed_mutes_every_story() {
+        let db = Database::open_in_memory().unwrap();
+        let patterns = vec!["hackernews_hn_feed".to_string()];
+        db.set_ignore_patterns([("hn".to_string(), patterns.clone())].into());
+        old_feed(&db, "Hacker News", true);
+        split_feed_conversation(&db, "hn").unwrap();
+        db.upsert_conversation(&build_story_conversation("hn", 3, "New", "", 1))
+            .unwrap();
+        db.sync_ignore_conversations("hn", &patterns).unwrap();
+        for id in 1..=3 {
+            let conv = db
+                .get_conversation(&format!("hn-post-{id}"))
+                .unwrap()
+                .unwrap();
+            assert!(conv.is_muted, "story {id}");
+        }
+    }
+
+    /// POLL-01: the retention prune deletes emptied conversations; the
     /// next story must still be stored (it used to hit the foreign key).
     #[tokio::test]
     async fn a_story_after_the_retention_prune_is_still_stored() {
@@ -573,7 +762,7 @@ mod tests {
             Filter::Keep
         );
         // Message build round-trips the fields.
-        let msg = build_message(&item, "hn", "hn-feed");
+        let msg = build_message(&item, "hn", "hn-post-1");
         assert!(msg.body.as_ref().unwrap().contains("111 points"));
         assert!(msg.body.as_ref().unwrap().contains("71 comments"));
     }
@@ -609,7 +798,7 @@ mod tests {
         assert_eq!(matches_filters(&item, &[], 0), Filter::Keep);
         assert_ne!(matches_filters(&item, &[], 1), Filter::Keep);
         // build_message tolerates missing score/descendants.
-        let msg = build_message(&item, "hn", "hn-feed");
+        let msg = build_message(&item, "hn", "hn-post-1");
         assert!(msg.body.as_ref().unwrap().contains("0 points"));
     }
 
@@ -637,7 +826,7 @@ mod tests {
             Filter::Keep
         );
         // build_message falls back to placeholders and HN url (no external url).
-        let msg = build_message(&item, "hn", "hn-feed");
+        let msg = build_message(&item, "hn", "hn-post-1");
         let body = msg.body.as_ref().unwrap();
         assert!(body.contains("(untitled)"));
         assert!(body.contains("https://news.ycombinator.com/item?id=200"));
@@ -660,7 +849,7 @@ mod tests {
     #[test]
     fn build_message_includes_all_fields() {
         let item = make_item(42, "Show HN: Cool Tool", 350);
-        let msg = build_message(&item, "hn", "hn-feed");
+        let msg = build_message(&item, "hn", "hn-post-1");
         assert_eq!(msg.id, "hn-42");
         assert_eq!(msg.sender, "author");
         assert!(msg.body.as_ref().unwrap().contains("Show HN: Cool Tool"));
