@@ -52,7 +52,7 @@ struct HealthToolParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SlackSavedToolParams {
     connection: Option<String>,
-    #[serde(default = "default_size")]
+    #[serde(default = "default_size", alias = "limit")]
     size: i64,
     #[serde(default = "default_page")]
     page: i64,
@@ -829,6 +829,9 @@ mod tests {
         // The CLI spelling of the page size is accepted too.
         let limit: ContactsArgs = serde_json::from_value(serde_json::json!({"limit": 7})).unwrap();
         assert_eq!(limit.size, 7);
+        let saved: SlackSavedToolParams =
+            serde_json::from_value(serde_json::json!({"limit": 7})).unwrap();
+        assert_eq!(saved.size, 7);
     }
 
     /// CLI-23: the write tools take the CLI's parameter structs. Every

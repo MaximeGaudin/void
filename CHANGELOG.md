@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP** — `archive` refuses `message_ids` together with `before`; it ignored the IDs and archived everything before the date. `connector` without `before`, `send` with both `to` and `conversation`, and `signature_from` without `signature` are errors too, as on the command line.
 - **MCP** — `forward` refuses a `comment` for a Telegram message, as `void forward` does; it answered that the message was sent, without the comment.
 - **Forward** — a message is only forwarded from the account that received it, as replies are. When that account is no longer in `config.toml` it is an error; void tried another account of the same service.
+- **MCP** — `slack_saved` takes `limit`, as the other read tools do; it was ignored.
 
 ## [1.6.0] - 2026-12-23
 
