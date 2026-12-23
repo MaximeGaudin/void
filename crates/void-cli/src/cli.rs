@@ -416,7 +416,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Doctor(args)) => commands::doctor::run(args).await,
         Some(Command::Inbox(args)) => commands::inbox::run(args, !cli.no_context),
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
-        Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context),
+        Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context).await,
         Some(Command::Message(args)) => commands::messages::run_by_id(args, !cli.no_context),
         Some(Command::Contacts(args)) => commands::contacts::run(args),
         Some(Command::Channels(args)) => commands::channels::run(args),
@@ -743,6 +743,38 @@ mod tests {
                 .as_ref()
                 .unwrap()
         ));
+    }
+
+    #[test]
+    fn messages_takes_a_conversation_or_one_message_id() {
+        for ok in [
+            &["c", "--order", "desc", "--page", "2"][..],
+            &["c", "--before", "m", "-n", "5", "--since", "today"],
+            &["--after", "m"],
+            &["--around", "m", "--order", "desc"],
+            &["--thread", "m", "--live"],
+        ] {
+            let argv = ["void", "messages"].iter().chain(ok);
+            assert!(Cli::try_parse_from(argv).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            &[][..],
+            &["c", "--order", "newest"],
+            &["c", "--before", "m", "--after", "n"],
+            &["c", "--before", "m", "--page", "2"],
+            &["c", "--around", "m", "--since", "today"],
+            &["c", "--thread", "m"],
+            &["--thread", "m", "-n", "5"],
+            &["c", "--live"],
+        ] {
+            let argv = ["void", "messages"].iter().chain(bad);
+            let err = Cli::try_parse_from(argv).expect_err(&format!("{bad:?}"));
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+        // `--live` stores what it reads, so a remote store runs it.
+        let local = |args: &[&str]| context::runs_with_local_cache(&parse(args).command.unwrap());
+        assert!(local(&["void", "messages", "--thread", "m"]));
+        assert!(!local(&["void", "messages", "--thread", "m", "--live"]));
     }
 
     /// SURF-13: `hook create --trigger` is checked by the parser (exit 2,

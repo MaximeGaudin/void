@@ -29,7 +29,7 @@ use tracing::{debug, info};
 use crate::error::DbError;
 
 pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
-pub use messages::PruneResult;
+pub use messages::{MessagePage, PageAt, PruneResult, StoredReplies};
 pub use remote_changes::{ChangeKind, NewChange, RemoteChange, Requested};
 pub use schema::SCHEMA_VERSION;
 pub use search::fts5_escape;

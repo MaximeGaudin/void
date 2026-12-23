@@ -367,7 +367,7 @@ max_actions = 50
 
 An absent key limits nothing, and a hook without `[permissions]` works as before; `void doctor` points it out. A refused command fails with a message that names the hook and the missing permission, and shows in [the run's actions](#what-a-run-did). `void hook show` prints `effective_permissions`: the hook's combined with the `[hooks]` settings (`null` means no limit).
 
-Some commands are refused to every hook agent, with or without `[permissions]`, because they act on void itself: `setup`, `update`, `sync`, `config`, `hook` and `remote`. Their read-only forms stay available, since a hook may watch over void: `sync status`, `config get`, `hook list`, `hook show`, `hook log` and `remote status`. An agent can therefore never change its own permissions.
+Some commands are refused to every hook agent, with or without `[permissions]`, because they act on void itself: `setup`, `update`, `sync`, `config`, `hook` and `remote`. Their read-only forms stay available, since a hook may watch over void: `sync status`, `config get`, `hook list`, `hook show`, `hook log` and `remote status`. An agent can therefore never change its own permissions. `void messages --thread <id> --live` is refused too: it writes to the store. Without `--live`, the agent reads the thread as stored.
 
 void fails closed. If the hook named in `VOID_HOOK` cannot be found or read (deleted, renamed or broken during the run), everything is refused. A misspelled key in `[permissions]` makes the file invalid; an empty list stops the hook from running. The agent's void commands use the config file of the daemon (`VOID_HOOK_CONFIG`) and refuse another `--config`. If `max_actions` cannot be counted, changes are refused.
 

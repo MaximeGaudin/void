@@ -562,6 +562,10 @@ impl SlackConnector {
                 meta.remove("reactions");
             }
         }
+        if slack_msg.reply_count.is_none() {
+            // Nor how many replies the message has.
+            self.keep_reply_state(db, &mut message);
+        }
         let mut batch = [message];
         self.assign_group_context(db, &conv.id, channel_id, &mut batch);
         let [message] = batch;
@@ -569,7 +573,12 @@ impl SlackConnector {
         // Store first; files are fetched by the background downloader, so
         // a large attachment never stalls the socket read loop.
         match self.upsert_slack_message(db, &message) {
-            Ok(_) => {
+            Ok(is_new) => {
+                if is_new {
+                    if let Err(e) = self.count_new_reply(db, channel_id, &slack_msg) {
+                        warn!(connection_id = %self.connection_id, error = %e, "failed to count a Slack reply");
+                    }
+                }
                 if message
                     .metadata
                     .as_ref()

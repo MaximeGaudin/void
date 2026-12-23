@@ -368,3 +368,34 @@ fn react_is_a_tool_with_the_errors_of_the_command() {
     let run = mcp.call("run", json!({ "args": ["react", "m1", "--remove"] }));
     assert!(error_of(&run).contains("cannot send reactions"), "{run}");
 }
+
+#[test]
+fn messages_takes_the_options_of_the_command() {
+    use void_core::test_fixtures::{make_conversation, make_message};
+    let mut mcp = Mcp::start("", None);
+    let db = void_core::db::Database::open(&mcp.dir.path().join("store").join("void.db")).unwrap();
+    db.upsert_conversation(&make_conversation("c1", "work", "C1"))
+        .unwrap();
+    for i in 1..=5 {
+        let id = format!("m{i}");
+        db.upsert_message(&make_message(&id, "c1", "work", "hi", 1_700_000_000 + i))
+            .unwrap();
+    }
+    let newest = mcp.call(
+        "messages",
+        json!({ "target": "c1", "order": "desc", "size": 1 }),
+    );
+    assert_eq!(newest["data"][0]["id"], "m5", "{newest}");
+    let around = mcp.call("messages", json!({ "around": "m3", "size": 2 }));
+    assert_eq!(around["data"].as_array().unwrap().len(), 3, "{around}");
+    // What the parser of the command line refuses.
+    for bad in [
+        json!({}),
+        json!({ "before": "m1", "after": "m2" }),
+        json!({ "before": "m1", "page": 2 }),
+        json!({ "target": "c1", "live": true }),
+        json!({ "target": "c1", "thread": "m1" }),
+    ] {
+        assert_ne!(error_of(&mcp.call("messages", bad.clone())), "", "{bad}");
+    }
+}

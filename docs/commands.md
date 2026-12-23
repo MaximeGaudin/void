@@ -108,10 +108,37 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void inbox` | Unarchived messages across all connectors. `--all` includes archived items |
 | `void search <query>` | Full-text search (SQLite FTS5) across all messages |
 | `void conversations` | List conversations |
-| `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` (local days) |
+| `void messages <id>` | Messages in a conversation, oldest first. `--since <date>`, `--until <date>` (local days), `--order desc`, `--before` / `--after` / `--around <message-id>`, `--thread <message-id>`. See [Reading a conversation](#reading-a-conversation) |
 | `void message <ids...>` | Messages by ID, archived, snoozed and muted ones included. Accepts the same IDs as `void download` (void ID, external ID, Slack link). Same objects as `void inbox` plus `conversation_name`, in the order of the arguments. An ID that is not found gives a `{"message_id", "error"}` entry at its place and a non-zero exit code; the others are still returned |
 | `void contacts [search]` | List or search contacts |
 | `void channels [search]` | List channels and groups (excluding DMs) |
+
+### Reading a conversation
+
+```bash
+void messages <conversation> --order desc -n 50   # the last 50 messages, newest first
+void messages --before <message-id> -n 50         # the 50 messages before that one
+void messages --after <message-id> -n 50          # the 50 messages after it
+void messages --around <message-id> -n 20         # that message, 10 before it and 10 after it
+void messages --thread <message-id>               # its whole thread
+```
+
+`--before`, `--after` and `--around` take the ID of a message, or a Slack link. Unlike page numbers, they do not shift when messages arrive: read back with `--before` and the oldest ID you have, and no message is missed or listed twice, even among messages of the same second. The conversation is optional, and must be the one of the message. They list oldest first too, unless `--order desc` is given. `--since` and `--until` go with `--before` and `--after`.
+
+- A cursor must still be in the store. When its message was deleted, or removed by `retention_days`, the command fails and says so: start again with `--order desc`, or from another message.
+- With `--order desc` or a cursor, each message is a row of its own. By default, `void messages` groups related messages in the row of the newest one, under `context` (`--no-context` gives one row each).
+- `pagination` has `has_more_before` (older messages exist) and `has_more_after` (newer ones exist). `has_more` is about the direction you read in; with `--around`, it is about both. With a cursor, `current_page` and `total_pages` are `null`.
+
+**Threads.** `--thread` takes any message of a Slack thread, of a Gmail thread or of the comments of a post (LinkedIn, Reddit, Hacker News), and returns all the messages of the thread, without pages. A message of another kind of conversation is an error. Next to `data`, `thread` has:
+
+- `conversation_id`, and `root_id`, the first message of a Slack thread, even when it is not stored (`null` for other services)
+- `complete`: `false` when messages are known to be missing, `true` when none is, `null` when void cannot tell. `missing` is their number, a minimum when the first message itself is missing
+- `reply_count` and `last_reply_at` (Slack)
+- `live`: what `--live` did, `null` without it
+
+The first message of a Slack thread has `reply_count` and `last_reply_at` in `void messages` and `void message` too. They come from Slack. When Slack never gave the count (a thread that started while `void sync` was running), they are those of the stored replies, and `complete` is `null`.
+
+**`--live`** (with `--thread`) reads the thread from Slack or Gmail first and stores what is missing. What it adds is history: it is stored archived and runs no hook. A message that the sync is still to deliver is not stored, so that it arrives in the inbox and runs its hooks: `left_to_sync` counts them, and `complete` is then `false`. For Gmail, these are the messages that are in the Gmail inbox; drafts, spam and deleted mail are left out. Other services refuse `--live`; for LinkedIn, void keeps the few requests it may make for the sync.
 
 ## Acting
 

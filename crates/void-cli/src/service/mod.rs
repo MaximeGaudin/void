@@ -7,6 +7,7 @@ pub mod guard;
 pub mod health;
 pub mod journal;
 pub mod reads;
+pub mod threads;
 pub mod writes;
 
 use serde_json::Value;

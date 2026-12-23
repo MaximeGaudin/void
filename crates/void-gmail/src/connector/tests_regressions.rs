@@ -292,6 +292,62 @@ async fn stored_thread_missing_own_reply_is_read_live() {
     assert_eq!(ids, ["m1", "m2", "m3"]);
 }
 
+/// `void messages --thread --live`: the answers of the account, which sync does
+/// not store, are added as history. What is in the inbox is the sync's.
+#[tokio::test]
+async fn a_thread_read_again_stores_what_never_was_in_the_inbox() {
+    use void_core::connector::FetchedThread;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("void.db")).unwrap();
+    let c = connector(&server, dir.path());
+    let client = "Client <client@example.com>";
+    let me = "Me <me@example.com>";
+    let none = || serde_json::json!([]);
+    let m1 = msg_json("m1", &["INBOX"], client, none());
+    c.store_message(&db, &serde_json::from_value(m1.clone()).unwrap())
+        .unwrap();
+    let before = db.get_conversation("gmail-t1").unwrap().unwrap();
+    let mut answer = msg_json("m2", &["SENT"], me, none());
+    answer["internalDate"] = serde_json::json!("1741600000000");
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "id": "t1", "messages": [
+            m1,
+            answer,
+            msg_json("m3", &["DRAFT"], me, none()),
+            msg_json("m4", &["TRASH"], client, none()),
+            msg_json("m5", &["INBOX", "UNREAD"], client, none()),
+        ]})))
+        .mount(&server)
+        .await;
+
+    let stored = db.get_message_exact("gmail-m1").unwrap().unwrap();
+    let done = c.fetch_thread(&db, &stored).await.unwrap();
+    assert_eq!(
+        done,
+        FetchedThread {
+            stored: 1,
+            left_to_sync: 1
+        }
+    );
+    let answer = db.get_message_exact("gmail-m2").unwrap().unwrap();
+    assert!(answer.is_archived);
+    assert_eq!(answer.metadata.unwrap()["is_from_me"], true);
+    for id in ["gmail-m3", "gmail-m4", "gmail-m5"] {
+        assert!(db.get_message_exact(id).unwrap().is_none(), "{id}");
+    }
+    assert!(
+        !db.get_message_exact("gmail-m1")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+    let after = db.get_conversation("gmail-t1").unwrap().unwrap();
+    assert_eq!(after.last_message_at, before.last_message_at);
+}
+
 // GML-03: a complete stored thread is served from the store with Gmail's labels.
 #[tokio::test]
 async fn complete_stored_thread_keeps_real_labels() {

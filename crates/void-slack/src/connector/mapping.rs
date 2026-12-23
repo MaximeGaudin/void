@@ -75,6 +75,9 @@ pub(crate) fn map_message_cached(
     if let (Some(meta), Some(tts)) = (metadata.as_mut(), msg.thread_ts.as_deref()) {
         meta["thread_ts"] = serde_json::Value::String(tts.to_string());
     }
+    if let Some(meta) = metadata.as_mut() {
+        super::threads::set_reply_state(meta, msg);
+    }
     // History lists every reaction: none means that they were all removed.
     if let (Some(meta), true) = (metadata.as_mut(), msg.reactions.is_empty()) {
         meta["reactions"] = serde_json::json!([]);
@@ -140,7 +143,7 @@ pub(crate) fn map_message_cached(
     let context_id = msg
         .thread_ts
         .as_ref()
-        .map(|thread_ts| format!("{connection_id}-thread-{thread_ts}"));
+        .map(|thread_ts| super::ids::thread_context_id(connection_id, thread_ts));
 
     Some(Message {
         id: super::ids::message_row_id(connection_id, &conv.id, &msg.ts),

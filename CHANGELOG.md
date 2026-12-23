@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Gmail** — `void gmail draft send <draft-id>` sends a draft as it is in Gmail, with its thread, attachments and formatting, and Gmail removes it from the drafts (#235). `--if-unchanged <message-id>` refuses when the draft was changed since you read it. No new login is needed. For a hook it is a send: it needs `allow_send`, its recipients (To, Cc and Bcc) must be allowed, and a hook that lists `gmail draft` in `commands` does not get it; list `gmail draft send`. See docs/hooks.md.
+- **Messages** — `void messages <conversation> --order desc` starts with the last messages, and `--before`, `--after` and `--around <message-id>` page from a message, without duplicate or gap while messages arrive (#230). `pagination` has `has_more_before` and `has_more_after`. The default output keeps its order. Also in the MCP `messages` tool, where `target` is now optional.
+- **Threads** — `void messages --thread <message-id>` reads one Slack thread, Gmail thread or post with its comments, and says when it is incomplete (#230). `--live` first completes it from Slack or Gmail; what it adds is stored archived and runs no hook, and hook agents may not use it. The first message of a Slack thread has `reply_count` and `last_reply_at`. See docs/commands.md.
 
 ## [1.6.0] - 2026-12-23
 

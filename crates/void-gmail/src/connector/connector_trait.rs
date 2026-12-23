@@ -187,6 +187,14 @@ impl Connector for GmailConnector {
         Ok(message_id)
     }
 
+    async fn fetch_thread(
+        &self,
+        db: &Database,
+        message: &Message,
+    ) -> anyhow::Result<void_core::connector::FetchedThread> {
+        self.read_thread(db, message).await
+    }
+
     async fn mark_read(
         &self,
         external_id: &str,

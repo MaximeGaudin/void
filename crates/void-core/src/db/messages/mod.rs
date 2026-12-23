@@ -3,6 +3,7 @@
 mod archive;
 mod inbox;
 mod lookup;
+mod page;
 mod prune;
 mod read;
 mod saved;
@@ -92,6 +93,7 @@ pub(super) fn reconcile_flag(
     Ok((set_in, set_out))
 }
 
+pub use page::{MessagePage, PageAt, StoredReplies};
 pub use prune::PruneResult;
 #[cfg(test)]
 pub(crate) use prune::CONVERSATION_DELETE_SQL;

@@ -32,6 +32,16 @@ impl<'a> ForwardOptions<'a> {
     }
 }
 
+/// What [`Connector::fetch_thread`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FetchedThread {
+    /// Messages that were missing and are now stored.
+    pub stored: usize,
+    /// Messages missing here that were not stored, because the sync is to
+    /// deliver them: as new messages, with their hooks.
+    pub left_to_sync: usize,
+}
+
 #[async_trait]
 pub trait Connector: Send + Sync {
     fn connector_type(&self) -> ConnectorType;
@@ -166,6 +176,20 @@ pub trait Connector: Send + Sync {
         _options: ForwardOptions<'_>,
     ) -> anyhow::Result<String> {
         anyhow::bail!("Forward is not supported for {}", self.connector_type())
+    }
+
+    /// Read the thread that holds `message` from the service and store in `db`
+    /// the messages that are missing there. They are history: stored archived,
+    /// without hooks. Default: refused.
+    async fn fetch_thread(
+        &self,
+        _db: &Database,
+        _message: &Message,
+    ) -> anyhow::Result<FetchedThread> {
+        anyhow::bail!(
+            "void cannot read a thread again from {}: it only has what the sync stored",
+            self.connector_type()
+        )
     }
 
     /// Add or remove the user's emoji reaction on a message. Returns what

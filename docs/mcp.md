@@ -118,7 +118,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 |------|----------------|-------------|
 | `inbox` | `void inbox` | Recent unarchived messages |
 | `conversations` | `void conversations` | List conversations |
-| `messages` | `void messages` | Messages in a conversation or connector |
+| `messages` | `void messages` | Messages in a conversation or connector. `order: "desc"` starts with the newest; `before`, `after`, `around` and `thread` take a message ID, and `target` is then not needed; `live: true` with `thread` completes the thread from Slack or Gmail first (local store only). See [Reading a conversation](commands.md#reading-a-conversation) |
 | — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
 | `search` | `void search` | FTS5 search across messages |
 | `contacts` | `void contacts` | List contacts |

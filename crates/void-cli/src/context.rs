@@ -261,7 +261,6 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
     match command {
         Command::Inbox(_)
         | Command::Conversations(_)
-        | Command::Messages(_)
         | Command::Message(_)
         | Command::Contacts(_)
         | Command::Avatar(_)
@@ -271,6 +270,8 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Remote(_)
         | Command::Mcp(_)
         | Command::Update(_) => true,
+        // `--live` stores what it reads: in remote mode the server does it.
+        Command::Messages(args) => !args.live,
         Command::Calendar(args) => calendar_reads_local_cache(args),
         Command::Config(args) => args.request().is_read_only(),
         Command::Hn(args) => args.request().is_read_only(),

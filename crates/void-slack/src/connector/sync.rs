@@ -241,9 +241,21 @@ impl SlackConnector {
                         .await
                     {
                         Ok(resp) => {
-                            // Skip the parent (already in `all_messages` or stored).
-                            for msg in resp.messages.into_iter().filter(|m| m.ts != *thread_ts) {
-                                all_messages.push(msg);
+                            // Skip the parent (already in `all_messages` or stored),
+                            // but keep what it says of its replies.
+                            for msg in resp.messages {
+                                if msg.ts != *thread_ts {
+                                    all_messages.push(msg);
+                                } else if replies_oldest.is_some() {
+                                    let id = super::ids::message_row_id(
+                                        &self.connection_id,
+                                        &conv.id,
+                                        thread_ts,
+                                    );
+                                    db.edit_message_metadata(&id, |metadata| {
+                                        super::threads::set_reply_state(metadata, &msg)
+                                    })?;
+                                }
                             }
                             reply_cursor = resp
                                 .response_metadata
@@ -529,7 +541,7 @@ impl SlackConnector {
 
     /// Thread roots (`thread_ts`) of messages stored for this conversation in
     /// the last [`THREAD_REFRESH_DAYS`] days.
-    fn recent_local_threads(
+    pub(super) fn recent_local_threads(
         &self,
         db: &Database,
         conversation_id: &str,
