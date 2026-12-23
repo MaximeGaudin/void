@@ -364,7 +364,7 @@ max_actions = 50
 | `connections` | `--allow-connection` (repeatable) | The only connections (accounts) it may read and change, by `id`. The others do not exist for it: `inbox`, `search`, `conversations` and `contacts` leave them out, and their messages are "not found". `doctor` and `hook log`, which cover all of them, are refused |
 | `allow_send`, `allowed_recipients` | `--allow-send`, `--allow-recipient` (repeatable) | See [Security: hooks and sending](#security-hooks-and-sending) |
 | `answer_invitations` | `--allow-invitation-answer` (repeatable) | Answers it may give to LinkedIn invitations, `accept` and `ignore`, without being allowed to send. See [Sorting LinkedIn invitations](#sorting-linkedin-invitations). Absent: guarded like sending |
-| `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts, even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
+| `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts (several files can take [several messages](commands.md#files)), even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
 
 `void hook edit` replaces a list with the one given, and `--clear-permissions` removes every permission but those given with it.
 

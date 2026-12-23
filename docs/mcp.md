@@ -141,6 +141,8 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `unarchive` | `void unarchive` | Put archived messages back in the inbox |
 | `mute` | `void mute` | Mute/unmute conversations |
 
+`file` on `send` / `reply` is a path, or a list of paths for several files (see [Files](commands.md#files)). Stdin (`-`) is refused, also through `run`.
+
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
 
 ### Tool annotations and send guardrails

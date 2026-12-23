@@ -1084,6 +1084,7 @@ pub(super) mod tests {
         assert_eq!(c.poll_interval.as_secs(), MIN_POLL_INTERVAL_SECS);
         assert!(!c.health_check().await.unwrap().ok);
         let file = MessageContent::File {
+            more_files: Vec::new(),
             path: "/nonexistent/cv.pdf".into(),
             caption: None,
             mime_type: None,

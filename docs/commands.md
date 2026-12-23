@@ -186,9 +186,9 @@ Each result is a message as in `void inbox`, plus:
 
 | Command | Description |
 |---------|-------------|
-| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach, `--at <time>` to schedule delivery (Slack and ntfy only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
+| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at <time>` to schedule delivery (Slack and ntfy only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
 | `void send --via ntfy --message <text>` | Send a push notification. `--to <topic>` (default: the topic of the connection), `--subject` (title), `--priority min\|low\|default\|high\|urgent`, `--click <url>`, `--tags <list>`, `--at <time>` (up to 3 days ahead). See [ntfy](connectors.md#ntfy) |
-| `void reply <id> --message <text>` | Reply to a message. `--in-thread` for threaded replies, `--file` to attach, `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
+| `void reply <id> --message <text>` | Reply to a message. `--in-thread` for threaded replies, `--file` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
 | `void react <id> --emoji <emoji>` | Add your emoji reaction to a Slack, WhatsApp or Telegram message; `--remove` takes it back. See [Reactions](#reactions). On another service it is an error |
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note (not on Telegram, whose forwards carry no text), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
 | `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media, iMessage attachments). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. `--convert jpeg` converts HEIC pictures and leaves other files unchanged (iMessage only). Uses the message's own connection unless `--connection` is given |
@@ -204,6 +204,32 @@ Each result is a message as in `void inbox`, plus:
 | `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
 | `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
 | `void mute list` | Show muted conversations. `--connection`/`--connector` to scope |
+
+### Files
+
+`--file` attaches a file to `void send` and `void reply`. Repeat it for several files.
+
+```bash
+void reply <id> --message "Here they are" --file a.pdf --file b.pdf
+cat photo.jpg | void reply <id> --message "Here it is" --file - --file-name photo.jpg
+```
+
+**From stdin.** `--file -` reads the file from stdin. `--file-name` is required and is a plain name, without any folder. `--file-type image/jpeg` gives the MIME type; the default comes from the name. Slack, iMessage and LinkedIn with Unipile find the type themselves and do not use it. Stdin holds one file per command: for several, run one command per file, or use paths for the others. A stdin that is empty or too large is an error, and nothing is sent. Agents of hooks and MCP clients cannot use `--file -`.
+
+void copies stdin to `<store>/outgoing/`, which only you can read, and removes the copy when the command ends, also after an error or Ctrl-C. If void is killed, the next `void` command removes it.
+
+| Service | Files in one message | Largest file |
+|---------|----------------------|--------------|
+| Slack | 10 | 1 GB |
+| Gmail | all | 25 MB for all the files |
+| WhatsApp | 1 | 2 GB |
+| Telegram | 1 | 2000 MB; an image over 10 MB is sent as a document |
+| LinkedIn | 1 | 20 MB; no file in a reply to a comment |
+| iMessage | 1 | not checked: the limit is not documented |
+
+WhatsApp shows no text with a document or an audio file: send the text in its own message.
+
+When the files need several messages, the text goes with the first. `id` is the id of the first message, `ids` has them all, and `messages` has one entry per message: `files`, `id` (`null` when not sent), `status` (`sent`, `failed` or `not_sent`) and `error`. The first failure stops the rest. If messages were sent before it, `status` is `partial`, the top-level `error` says why, and the exit code is not 0. void sends nothing twice: run the command again with only the files that are missing.
 
 ## Calendar
 

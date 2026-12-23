@@ -13,6 +13,7 @@ fn linkedin_connector_new_sets_ids() {
 
 fn file_content(path: std::path::PathBuf) -> void_core::models::MessageContent {
     void_core::models::MessageContent::File {
+        more_files: Vec::new(),
         path,
         caption: Some("see attached".into()),
         mime_type: None,
