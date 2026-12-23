@@ -24,7 +24,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -39,6 +39,8 @@ use super::runner_config::ContainerRunner;
 const LABEL: &str = "dev.void.hook";
 /// `gateway` or `agent`.
 const ROLE_LABEL: &str = "dev.void.hook.role";
+/// Process ID of the void that started the run.
+const PID_LABEL: &str = "dev.void.hook.pid";
 
 /// Limit for one command of the container runtime.
 const RUNTIME_TIMEOUT: Duration = Duration::from_secs(60);
@@ -82,9 +84,6 @@ impl CommandOutput {
 pub trait HookCommands: Send + Sync {
     async fn run(&self, hook: &str, run_id: &str, args: Vec<String>) -> CommandOutput;
 }
-
-/// The setup of a run (read) must not be taken for a leftover (write).
-static SETUP: RwLock<()> = RwLock::const_new(());
 
 /// Run `hook`'s agent with `prompt` in a container.
 pub(crate) async fn execute(
@@ -153,9 +152,7 @@ impl Run<'_> {
         commands: &Arc<dyn HookCommands>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult> {
-        let setup = SETUP.read().await;
         let gateway = self.start_gateway(commands).await?;
-        drop(setup);
         self.create_agent().await?;
 
         let agent = &self.hook.agent;
@@ -190,6 +187,7 @@ impl Run<'_> {
         cmd.args(["--name", &self.container(role)]);
         cmd.args(["--label", &format!("{LABEL}={}", self.run_id)]);
         cmd.args(["--label", &format!("{ROLE_LABEL}={role}")]);
+        cmd.args(["--label", &pid_label()]);
         cmd.args(["--user", USER, "--read-only", "--cap-drop", "ALL"]);
         cmd.args(["--security-opt", "no-new-privileges"]);
         cmd.args(["--pids-limit", pids, "--memory", memory]);
@@ -208,6 +206,7 @@ impl Run<'_> {
         let mut create = Command::new(&self.runtime);
         create.args(["volume", "create", "--driver", "local"]);
         create.args(["--label", &format!("{LABEL}={}", self.run_id)]);
+        create.args(["--label", &pid_label()]);
         create.args(["--opt", "type=tmpfs", "--opt", "device=tmpfs"]);
         create.args(["--opt", &options, &volume]);
         succeed(create, "cannot create the volume of the hook's container").await?;
@@ -492,12 +491,17 @@ async fn remove(runtime: &str, containers: &[String], volume: &str) {
     }
 }
 
+fn pid_label() -> String {
+    format!("{PID_LABEL}={}", std::process::id())
+}
+
 /// Remove what a void that crashed left behind. A run is over when its
-/// gateway is, and a gateway ends with the void that started it: the runs of
-/// other void processes are left alone.
+/// gateway does not run and the void that started it is gone, for which
+/// `is_alive` is asked: the runs of other void processes are left alone,
+/// those whose gateway is not started yet included.
 ///
 /// Does nothing unless one of `hooks` runs in a container.
-pub async fn remove_leftover_containers(hooks: &[Hook]) {
+pub async fn remove_leftover_containers(hooks: &[Hook], is_alive: impl Fn(u32) -> bool) {
     let mut seen = Vec::new();
     for runner in hooks.iter().filter_map(|h| h.runner.container()) {
         let Ok(runtime) = runtime(runner).await else {
@@ -506,49 +510,143 @@ pub async fn remove_leftover_containers(hooks: &[Hook]) {
         if seen.contains(&runtime) {
             continue;
         }
-        if let Err(e) = remove_leftovers(&runtime).await {
+        if let Err(e) = remove_leftovers(&runtime, &is_alive).await {
             warn!("cannot look for leftover hook containers: {e}");
         }
         seen.push(runtime);
     }
 }
 
-async fn remove_leftovers(runtime: &str) -> anyhow::Result<()> {
-    let _no_setup = SETUP.write().await;
+async fn remove_leftovers(runtime: &str, is_alive: &impl Fn(u32) -> bool) -> anyhow::Result<()> {
     let filter = format!("label={LABEL}");
     let mut list = Command::new(runtime);
-    let format = format!(
-        "{{{{.Label \"{LABEL}\"}}}} {{{{.Label \"{ROLE_LABEL}\"}}}} {{{{.State}}}} {{{{.ID}}}}"
-    );
+    let label = |name: &str| format!("{{{{.Label \"{name}\"}}}}");
+    let format = [
+        label(LABEL),
+        label(ROLE_LABEL),
+        "{{.State}}".into(),
+        "{{.ID}}".into(),
+        label(PID_LABEL),
+    ];
+    let format = format.join("|");
     list.args(["ps", "--all", "--filter", &filter, "--format", &format]);
     let containers = succeed(list, "cannot list containers").await?;
-    // Run, role, state and ID of each.
-    let containers: Vec<[&str; 4]> = containers
+    // Run, role, state, ID and void's process of each.
+    let containers: Vec<[&str; 5]> = containers
         .lines()
-        .filter_map(|line| line.split_whitespace().collect::<Vec<_>>().try_into().ok())
+        .filter_map(|line| {
+            let fields = line.split('|').map(str::trim);
+            fields.collect::<Vec<_>>().try_into().ok()
+        })
         .collect();
     let mut list = Command::new(runtime);
     list.args(["volume", "ls", "--filter", &filter]);
     list.args(["--format", "{{.Name}}"]);
     let volumes = succeed(list, "cannot list volumes").await?;
 
-    let alive = |run: &str| {
-        let gateway = |c: &[&str; 4]| c[..3] == [run, "gateway", "running"];
-        containers.iter().any(gateway)
-    };
     let mut runs: Vec<&str> = volumes
         .lines()
         .filter_map(|name| name.trim().strip_prefix("void-hook-"))
         .chain(containers.iter().map(|c| c[0]))
-        .filter(|run| !alive(run))
         .collect();
     runs.sort_unstable();
     runs.dedup();
     for run in runs {
-        let of_run = containers.iter().filter(|c| c[0] == run);
-        let ids: Vec<String> = of_run.map(|c| c[3].to_string()).collect();
-        remove(runtime, &ids, &format!("void-hook-{run}")).await;
+        let of_run: Vec<_> = containers.iter().filter(|c| c[0] == run).collect();
+        if of_run.iter().any(|c| c[1..3] == ["gateway", "running"]) {
+            continue;
+        }
+        let volume = format!("void-hook-{run}");
+        // Only the volume exists at the very start of a run.
+        let pid = match of_run.first() {
+            Some(container) => container[4].to_string(),
+            None => {
+                let mut inspect = Command::new(runtime);
+                let format = format!("{{{{index .Labels \"{PID_LABEL}\"}}}}");
+                inspect.args(["volume", "inspect", "--format", &format, &volume]);
+                succeed(inspect, "cannot inspect a volume")
+                    .await
+                    .unwrap_or_default()
+            }
+        };
+        if pid.parse().is_ok_and(is_alive) {
+            continue;
+        }
+        let ids: Vec<String> = of_run.iter().map(|c| c[3].to_string()).collect();
+        remove(runtime, &ids, &volume).await;
         info!(run, "removed the leftover containers of a hook run");
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::hooks::{Runner, Trigger};
+
+    /// A `docker` that notes its command lines in the `log` next to it, then
+    /// runs `script`.
+    struct FakeRuntime(tempfile::TempDir);
+
+    impl FakeRuntime {
+        fn new(script: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let fake = Self(tempfile::tempdir().unwrap());
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n",
+                fake.0.path().join("log").display()
+            );
+            // Renamed, not written in place: another test may fork while the
+            // file is open for writing, which makes it impossible to run.
+            let tmp = fake.0.path().join("tmp");
+            std::fs::write(&tmp, script).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(tmp, fake.path()).unwrap();
+            fake
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            self.0.path().join("docker")
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.0.path().join("log")).unwrap_or_default()
+        }
+
+        fn hook(&self) -> Hook {
+            let mut hook = Hook::new("boxed", Trigger::new_message(None), "p");
+            hook.runner = Runner::Container(ContainerRunner {
+                runtime: Some(self.path().to_str().unwrap().into()),
+                ..ContainerRunner::new("image")
+            });
+            hook
+        }
+    }
+
+    /// The run of a live void is left alone, also before its gateway runs.
+    #[tokio::test]
+    async fn only_the_runs_of_a_void_that_is_gone_are_leftovers() {
+        let fake = FakeRuntime::new(
+            r#"case "$*" in
+  "ps "*) printf '%s\n' 'starting|gateway|created|id1|1' 'crashed|agent|running|id2|2' \
+          'running|gateway|running|id3|2' 'old|gateway|exited|id4|' ;;
+  "volume ls "*) printf 'void-hook-%s\n' starting crashed running old first lost ;;
+  "volume inspect "*void-hook-first) echo 1 ;;
+  "volume inspect "*) echo 2 ;;
+esac"#,
+        );
+        remove_leftover_containers(&[fake.hook()], |pid| pid == 1).await;
+        let log = fake.log();
+        let removed: Vec<&str> = log.lines().filter(|l| l.contains("rm --force")).collect();
+        assert_eq!(
+            removed,
+            [
+                "rm --force --volumes id2",
+                "volume rm --force void-hook-crashed",
+                "volume rm --force void-hook-lost",
+                "rm --force --volumes id4",
+                "volume rm --force void-hook-old",
+            ]
+        );
+    }
 }

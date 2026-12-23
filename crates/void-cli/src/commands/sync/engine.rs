@@ -94,7 +94,10 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     let enabled = runner.hooks().iter().filter(|h| h.enabled).count();
     eprintln!("Loaded {enabled} hook(s) from {}", hooks_dir.display());
     let hooks = runner.hooks();
-    tokio::spawn(async move { void_core::hooks::remove_leftover_containers(&hooks).await });
+    tokio::spawn(async move {
+        let is_alive = super::daemon::is_void_process;
+        void_core::hooks::remove_leftover_containers(&hooks, is_alive).await
+    });
 
     run_daemon(DaemonParams {
         initial: cfg.clone(),

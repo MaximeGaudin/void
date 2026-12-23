@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — a change to a hook file in the seconds before a scheduled run no longer makes void skip that run, for any hook. A scheduled run that waits for others to end uses the hook as it is when it starts: disabled or edited meanwhile, it ran as before.
 - **Hooks** — `void hook enable`, `disable` and `edit` write only what they change: comments and unknown sections of a hand-written hook file are kept. A misspelled `[permission]` vanished with its content, warning included.
 - **Doctor** — a hook file that cannot be read (a syntax error, a misspelled key in `[permissions]`) is named with its error and counts as an issue: the hook was left out of the list, and on a terminal nothing said so. An enabled hook whose agent, `[runner]` or active window is invalid is an issue too.
+- **Hooks** — a sync daemon that starts while `void hook test` prepares its container no longer removes it.
 
 ## [1.6.0] - 2026-12-23
 
