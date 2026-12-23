@@ -68,6 +68,11 @@ pub struct SlackSavedQuery<'a> {
     pub page: i64,
 }
 
+pub struct SlackEmojiQuery<'a> {
+    pub connection: Option<&'a str>,
+    pub search: Option<&'a str>,
+}
+
 pub struct CalendarQuery<'a> {
     pub day: Option<&'a str>,
     pub from: Option<&'a str>,
@@ -314,6 +319,74 @@ pub fn slack_saved(db: &Database, query: &SlackSavedQuery<'_>) -> anyhow::Result
     messages.reverse();
     let meta = build_meta(query.page, query.size, total_elements);
     Ok(json_wrap_paginated(&messages, meta))
+}
+
+/// Whether `--search` keeps an emoji.
+fn emoji_matches(search: Option<&str>, name: &str, alias_for: Option<&str>) -> bool {
+    let Some(search) = search else { return true };
+    let wanted = search.trim().trim_matches(':').to_lowercase();
+    [Some(name), alias_for]
+        .into_iter()
+        .flatten()
+        .any(|n| n.to_lowercase().contains(&wanted))
+}
+
+/// The custom emoji in the store, and what to tell about connections whose
+/// list cannot be read. An error when there is no list at all.
+pub fn slack_emoji(
+    db: &Database,
+    query: &SlackEmojiQuery<'_>,
+) -> anyhow::Result<(Value, Vec<String>)> {
+    use void_slack::connector::{custom_emoji, resolve_emoji, EMOJI_STATUS_KEY};
+
+    let notes: Vec<String> = db
+        .sync_states_of_key(EMOJI_STATUS_KEY, query.connection)?
+        .iter()
+        .filter_map(|(id, _)| super::health::emoji_warning(db, id))
+        .collect();
+    let lists = custom_emoji(db, query.connection)?;
+    if lists.is_empty() {
+        if notes.is_empty() {
+            anyhow::bail!(
+                "no custom emoji in the store for {}: `void sync` reads them from Slack",
+                query.connection.unwrap_or("any connection")
+            );
+        }
+        anyhow::bail!("{}", notes.join("\n"));
+    }
+    let mut rows = Vec::new();
+    for (connection_id, list) in &lists {
+        for (name, value) in list {
+            let emoji = resolve_emoji(list, value);
+            if emoji_matches(query.search, name, emoji.alias_for.as_deref()) {
+                rows.push(json!({
+                    "connection_id": connection_id,
+                    "name": name,
+                    "url": emoji.url,
+                    "character": emoji.character,
+                    "alias_for": emoji.alias_for,
+                }));
+            }
+        }
+    }
+    Ok((json_wrap(rows), notes))
+}
+
+/// The standard emoji, under every name Slack gives them.
+pub fn standard_emoji(search: Option<&str>) -> Value {
+    let rows: Vec<Value> = void_core::emoji::standard()
+        .filter(|(_, name, alias_for)| emoji_matches(search, name, *alias_for))
+        .map(|(character, name, alias_for)| {
+            json!({
+                "connection_id": null,
+                "name": name,
+                "url": null,
+                "character": character,
+                "alias_for": alias_for,
+            })
+        })
+        .collect();
+    json_wrap(rows)
 }
 
 pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result<Value> {
@@ -616,6 +689,64 @@ mod tests {
             .clone();
         assert!(row["snoozed_until"].is_null());
         assert_eq!(row["resurfaced_at"], "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn slack_emoji_lists_what_is_stored_or_says_what_is_missing() {
+        use void_slack::connector::{EMOJI_KEY, EMOJI_STATUS_KEY};
+        let db = Database::open_in_memory().unwrap();
+        let ask = |connection, search| slack_emoji(&db, &SlackEmojiQuery { connection, search });
+        let names = |value: &Value| -> Vec<String> {
+            let rows = value["data"].as_array().unwrap().iter();
+            rows.map(|r| r["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let error = ask(None, None).unwrap_err().to_string();
+        assert!(error.contains("void sync"), "{error}");
+
+        db.set_sync_state(
+            "work",
+            EMOJI_KEY,
+            r#"{"blob":"https://e/blob.gif","party":"alias:blob","yes":"alias:+1"}"#,
+        )
+        .unwrap();
+        let (value, notes) = ask(None, None).unwrap();
+        assert!(notes.is_empty());
+        assert_eq!(names(&value), ["blob", "party", "yes"]);
+        assert_eq!(
+            value["data"][1],
+            json!({
+                "connection_id": "work", "name": "party", "url": "https://e/blob.gif",
+                "character": null, "alias_for": "blob",
+            })
+        );
+        assert_eq!(value["data"][2]["character"], "👍");
+        assert_eq!(value["data"][2]["url"], Value::Null);
+        assert_eq!(
+            names(&ask(None, Some(":BLOB:")).unwrap().0),
+            ["blob", "party"]
+        );
+
+        db.set_sync_state(
+            "home",
+            EMOJI_STATUS_KEY,
+            r#"{"checked_at":1,"refreshed_at":null,"error":"missing_scope"}"#,
+        )
+        .unwrap();
+        let error = ask(Some("home"), None).unwrap_err().to_string();
+        assert!(
+            error.contains("home") && error.contains("emoji:read"),
+            "{error}"
+        );
+        let (value, notes) = ask(None, None).unwrap();
+        assert_eq!((names(&value).len(), notes.len()), (3, 1));
+    }
+
+    #[test]
+    fn standard_emoji_has_every_name_of_slack() {
+        let value = standard_emoji(Some("thumbsup"));
+        assert_eq!(value["data"][0]["character"], "👍");
+        assert_eq!(value["data"][0]["alias_for"], "+1");
     }
 
     #[test]

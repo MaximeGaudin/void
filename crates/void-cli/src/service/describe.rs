@@ -96,6 +96,7 @@ pub fn path(command: &Command) -> &'static str {
             Slack::Open(_) => "slack open",
             Slack::Forward(_) => "forward",
             Slack::Saved(_) => "slack saved",
+            Slack::Emoji(_) => "slack emoji",
             Slack::Download(_) => "download",
         },
         Command::Whatsapp(_) => "download",
@@ -365,7 +366,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 },
             ),
             Slack::Forward(f) => forward(f.generic()),
-            Slack::Saved(_) | Slack::Download(_) => Vec::new(),
+            Slack::Saved(_) | Slack::Emoji(_) | Slack::Download(_) => Vec::new(),
         },
         Command::Telegram(a) => match &a.command {
             Telegram::Forward(f) => forward(f.generic()),
@@ -620,6 +621,7 @@ mod tests {
         ),
         ("slack open --to U1", "slack open", &["conversation_open"]),
         ("slack saved", "slack saved", &[]),
+        ("slack emoji --search x", "slack emoji", &[]),
         ("calendar", "calendar list", &[]),
         ("calendar week", "calendar list", &[]),
         (

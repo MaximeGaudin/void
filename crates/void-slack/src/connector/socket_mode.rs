@@ -110,7 +110,8 @@ impl SlackConnector {
         };
         let worker = self.reconnect_worker(db, &stop, &work);
         let downloader = self.download_worker(db, &stop);
-        let (result, (), ()) = tokio::join!(socket, worker, downloader);
+        let emoji = self.emoji_worker(db, &stop);
+        let (result, (), (), ()) = tokio::join!(socket, worker, downloader, emoji);
         result
     }
 
@@ -414,6 +415,10 @@ impl SlackConnector {
         let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if event_type == "user_change" || event_type == "team_join" {
             self.apply_user_event(event);
+            return;
+        }
+        if event_type == "emoji_changed" {
+            self.emoji_changed.notify_one();
             return;
         }
         if event_type == "reaction_added" || event_type == "reaction_removed" {

@@ -1087,6 +1087,7 @@ mod tests {
             ("slack schedule", Guarded),
             ("slack open", RemoteNoPayload),
             ("slack saved", No),
+            ("slack emoji", No),
             // An answer to someone, in the user's name and for good. The note
             // of an invitation is written by who wants it accepted.
             ("linkedin invitations list", No),
