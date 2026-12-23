@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Snooze** — a snooze that ends while the daemon does not sync its connection (`--connectors`, broken connection) waits for it. A Gmail thread came back in void only, and was archived again by the next sync.
 - **Sync** — a connection that is down when `config.toml` changes is tried again until it works. It was left out until the next change. The same with `--allow-broken`, which no longer skips a broken connection for good. `void sync status` says why a connection does not run.
 - **Sync** — a change to `config.toml` made while the daemon starts is applied. It was ignored until the next change.
+- **Sync daemon** — lines logged while the log is copied to `<log>.1` are no longer lost.
 
 ## [1.6.0] - 2026-12-23
 
