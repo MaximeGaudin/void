@@ -815,11 +815,13 @@ pub fn mute(
             let changed = if mute {
                 cfg.add_ignore_conversation(&conv.connection_id, conv.external_id.clone())
             } else {
-                cfg.remove_ignore_conversation(
-                    &conv.connection_id,
-                    &conv.external_id,
-                    conv.name.as_deref(),
-                )
+                let name = conv.name.as_deref();
+                let mut removed =
+                    cfg.remove_ignore_conversation(&conv.connection_id, &conv.external_id, name);
+                if let Some(id) = db.merged_external_id(&conv.connection_id, &conv.external_id)? {
+                    removed |= cfg.remove_ignore_conversation(&conv.connection_id, &id, None);
+                }
+                removed
             };
             config_changed |= changed;
             affected_connections.insert(conv.connection_id.clone());
@@ -2166,6 +2168,31 @@ type = "slack"
         let target = resolve_send(&db, &cfg, "slack", None, Some("#general"), None).unwrap();
         assert_eq!(target.connection.id, "slack-a");
         assert_eq!(target.to, "ext-a-general");
+    }
+
+    #[test]
+    fn unmute_forgets_the_conversation_merged_into_the_target() {
+        let db = test_db();
+        let mut cfg = two_account_config();
+        seed_conv(&db, "a-old", "slack-a", "slack", "old");
+        seed_conv(&db, "a-new", "slack-a", "slack", "new");
+        cfg.add_ignore_conversation("slack-a", "ext-a-old".into());
+        db.sync_ignore_conversations("slack-a", &["ext-a-old".into()])
+            .unwrap();
+        db.merge_conversation("a-old", "a-new").unwrap();
+        assert!(db.get_conversation("a-new").unwrap().unwrap().is_muted);
+
+        let dir = tempfile::tempdir().unwrap();
+        let params = MuteParams {
+            targets: &["a-new".into()],
+            unmute: true,
+            connection: None,
+            connector: None,
+        };
+        mute(&db, &mut cfg, &dir.path().join("config.toml"), params).unwrap();
+        assert!(!db.get_conversation("a-new").unwrap().unwrap().is_muted);
+        let slack = cfg.find_connection("slack-a").unwrap();
+        assert!(slack.ignore_conversations.is_empty());
     }
 
     /// More than ten names that contain it hid the exact one, and the text was

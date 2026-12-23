@@ -155,6 +155,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sync daemon** — stopping, or applying a change of `config.toml`, no longer waits ten seconds for the check of a service that does not answer.
 - **Sync** — `--allow-broken` also starts when every connection fails its check, for example at a boot without network, and syncs each one once it works.
 - **Snooze** — a snoozed Slack message that gets a first reply in a thread comes back, at once if the thread is in the inbox. Its snooze ended without it, and the message stayed archived.
+- **WhatsApp** — a muted contact whose two conversations are merged stays muted; the next start of the daemon showed it again. `void unmute` works on it too.
 
 ## [1.6.0] - 2026-12-23
 

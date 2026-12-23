@@ -318,3 +318,31 @@ fn upsert_with_patterns_keeps_flag_unless_renamed() {
     db.upsert_conversation(&conv).unwrap();
     assert!(!db.get_conversation("c1").unwrap().unwrap().is_muted);
 }
+
+/// `config.toml` names the conversation that was merged into another one: the
+/// next look at it (daemon start, `void mute`) unmuted the merged one.
+#[test]
+fn a_merged_conversation_stays_muted_by_its_former_id() {
+    let db = test_db();
+    let mut kept = make_conversation("pn", "wa", "336@s.whatsapp.net");
+    kept.name = Some("Bob".into());
+    db.upsert_conversation(&kept).unwrap();
+    db.upsert_conversation(&make_conversation("lid", "wa", "9@lid"))
+        .unwrap();
+    let muted = || db.get_conversation("pn").unwrap().unwrap().is_muted;
+    let patterns = vec!["9@lid".to_string()];
+    db.sync_ignore_conversations("wa", &patterns).unwrap();
+    db.merge_conversation("lid", "pn").unwrap();
+    assert!(muted());
+
+    db.sync_ignore_conversations("wa", &patterns).unwrap();
+    assert!(muted());
+    // A new name evaluates the patterns again.
+    db.set_ignore_patterns([("wa".to_string(), patterns)].into());
+    kept.name = Some("Bobby".into());
+    db.upsert_conversation(&kept).unwrap();
+    assert!(muted());
+
+    db.sync_ignore_conversations("wa", &[]).unwrap();
+    assert!(!muted());
+}

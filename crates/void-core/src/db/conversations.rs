@@ -163,7 +163,10 @@ impl Database {
     /// (a no-op when either conversation does not exist).
     pub fn merge_conversation(&self, from: &str, into: &str) -> Result<bool, DbError> {
         let conn = self.conn()?;
-        if from == into || get(&conn, from)?.is_none() || get(&conn, into)?.is_none() {
+        let (Some(former), Some(kept)) = (get(&conn, from)?, get(&conn, into)?) else {
+            return Ok(false);
+        };
+        if from == into {
             return Ok(false);
         }
         super::in_immediate_tx(&conn, |conn| {
@@ -185,6 +188,15 @@ impl Database {
                 params![from, into],
             )?;
             conn.execute("DELETE FROM conversations WHERE id = ?1", params![from])?;
+            // `ignore_conversations` in config.toml still names `from`.
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)",
+                params![
+                    super::mute_sync::merged_namespace(&kept.connection_id),
+                    kept.external_id,
+                    former.external_id
+                ],
+            )?;
             Ok(true)
         })
     }
