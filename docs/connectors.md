@@ -185,7 +185,7 @@ With and without Unipile, each invitation to connect you received is a conversat
 - `void archive` only takes the invitation out of the void inbox. It stays pending on LinkedIn and in the list.
 - One that was answered or withdrawn elsewhere leaves the inbox at the next listing. Nothing leaves it when the list could not be read completely.
 - The first import runs no hook. Later, a new invitation triggers the `new_message` hooks. `--conversation "linkedin_*_invitation_*"` selects them; a hook on LinkedIn without a filter runs for them too.
-- Agents need the same permission as for sending a message: see [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+- An agent of a hook needs a permission to answer them, which does not let it send messages: see [Sorting LinkedIn invitations](hooks.md#sorting-linkedin-invitations).
 
 > **Answers were not tried on a real account yet**; reading the list without Unipile was. void reads and answers invitations as Unipile documents it and, without Unipile, as two open-source clients do ([open-linkedin-api](https://github.com/EseToni/open-linkedin-api) and [LinkedinMechaWarrior](https://github.com/MarcZX10/LinkedinMechaWarrior)). If that turns out to be wrong, the messages go on without the invitations. The sync log says why, and `void inbox` too when the response has another form; without Unipile, so does `void doctor`. Please report it.
 

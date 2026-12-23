@@ -79,7 +79,7 @@ Key flags for `void hook create`:
 | `--max-message-age-secs <N>` | For `new_message`: ignore older messages (default: 3600, `0` = any age) |
 | `--extra-arg <arg>` | Argument passed to the agent, repeatable: `--extra-arg --model --extra-arg haiku` (the `extra_args` of the hook file) |
 | `--runner`, `--image`, `--allow-host`, `--pass-env`, `--memory`, `--runtime` | Where the agent runs. See [Running the agent in a container](#running-the-agent-in-a-container) |
-| `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient`, `--max-actions` | What the agent may do through void. See [Permissions](#permissions) |
+| `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient`, `--allow-invitation-answer`, `--max-actions` | What the agent may do through void. See [Permissions](#permissions) |
 | `--active-days`, `--active-start`, `--active-end`, `--active-utc-offset` | Restrict when the hook may fire |
 
 ### Editing a hook
@@ -275,7 +275,7 @@ allowed_recipients = ["me@example.com", "wa_whatsapp_94004066660357@lid"]
 
 A recipient must be on every list that exists, the one of `[hooks]` and the one of the hook: a hook never reaches someone that `[hooks] allowed_recipients` leaves out.
 
-When `allowed_recipients` is non-empty, every recipient must be on it, including `cc` and `bcc`. Entries match an email address, phone number, Slack channel or user ID, a void conversation ID or a connector-side conversation ID (case-insensitive), or an ntfy topic (exact). For an answer to a LinkedIn invitation, they match the member id of its author (`ACo…`) or its conversation ID. A Gmail reply is checked against the original sender, since that is who it goes to. See [`[hooks]`](configuration.md#hooks).
+When `allowed_recipients` is non-empty, every recipient must be on it, including `cc` and `bcc`. Entries match an email address, phone number, Slack channel or user ID, a void conversation ID or a connector-side conversation ID (case-insensitive), or an ntfy topic (exact). For an answer to a LinkedIn invitation, they match the member id of its author (`ACo…`) or its conversation ID; to answer people you do not know yet, use [`answer_invitations`](#sorting-linkedin-invitations) instead. A Gmail reply is checked against the original sender, since that is who it goes to. See [`[hooks]`](configuration.md#hooks).
 
 Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void from sending, not other tools the agent might have (a shell with `curl`, a browser, another MCP server). The marker counts as soon as the variable exists, even empty (`VOID_HOOK=` does not turn the check off), but it is an environment variable: an agent that can run arbitrary shell commands can remove it with `env -u VOID_HOOK void send …`. Do not give a hook agent a generic shell if sending must be impossible; allow only specific `void` subcommands (`Bash(void inbox:*)`), and no `env`, `sh -c` or similar. Or [run it in a container](#running-the-agent-in-a-container), where the shell reaches nothing else.
 
@@ -290,6 +290,37 @@ void hook create --name urgent --trigger new_message --connector gmail \
 ```
 
 Leave `--to` out of the prompt: the notification goes to the topic of the connection, which is checked against the list, and the agent does not need to know it. If the hook file restricts the agent's tools, allow this command: `extra_args = ["--allowedTools", "Bash(void send --via ntfy:*)"]`.
+
+### Sorting LinkedIn invitations
+
+Each invitation comes from someone new, so no list of recipients can name them. `answer_invitations` lets a hook answer [LinkedIn invitations](connectors.md#linkedin-invitations) without letting it send anything:
+
+```bash
+void hook create --name sort-invitations --trigger new_message --connector linkedin \
+  --conversation "linkedin_*_invitation_*" --max-message-age-secs 0 \
+  --allow-command "linkedin invitations" \
+  --allow-invitation-answer accept --allow-invitation-answer ignore \
+  --prompt 'New LinkedIn invitation: {message}
+If its author works in robotics or is a former colleague, run: void linkedin invitations accept {message_id}
+If it is a sales pitch or spam, run: void linkedin invitations ignore {message_id}
+In any other case or if you are not sure, do nothing: I will answer it myself.'
+```
+
+The same in the hook file:
+
+```toml
+[permissions]
+commands = ["linkedin invitations"]
+answer_invitations = ["accept", "ignore"]
+```
+
+- List only what you need. Accepting gives the author access to your network, and ignoring cannot be undone.
+- In a `new_message` hook, the agent may only answer the invitation that started its run. The author writes the headline and the note: a prompt injection there can only change the answer to their own invitation. A run started by any other message answers nothing.
+- A `schedule` hook has no such invitation: it may answer any pending one, up to `max_actions`, which it must have.
+- It allows neither `send`, `reply` nor any other command, and does not need `allow_send`. When it is there, it alone decides for answers: `allow_send` and `allowed_recipients` of the hook, and `[hooks] allowed_recipients`, do not apply to them. `[hooks] allow_send = false` still forbids everything, and `[mcp] allowed_recipients` still applies to an agent that goes through `void mcp`.
+- `--max-message-age-secs 0` matters: the age counts from the day the invitation was sent, and void lists invitations every 2 hours only.
+
+void reads what started the run from its own record of it, not from the agent. As for the other permissions, an agent on the host with a free shell can get around it: [run it in a container](#running-the-agent-in-a-container) if it has one.
 
 ## Permissions
 
@@ -309,7 +340,10 @@ max_actions = 50
 | `commands` | `--allow-command` (repeatable) | The only void commands it may run. A group allows all of its commands: `gmail draft`. Hidden former spellings count as the command they stand for (`gmail forward` is `forward`) |
 | `connections` | `--allow-connection` (repeatable) | The only connections (accounts) it may read and change, by `id`. The others do not exist for it: `inbox`, `search`, `conversations` and `contacts` leave them out, and their messages are "not found". `doctor` and `hook log`, which cover all of them, are refused |
 | `allow_send`, `allowed_recipients` | `--allow-send`, `--allow-recipient` (repeatable) | See [Security: hooks and sending](#security-hooks-and-sending) |
+| `answer_invitations` | `--allow-invitation-answer` (repeatable) | Answers it may give to LinkedIn invitations, `accept` and `ignore`, without being allowed to send. See [Sorting LinkedIn invitations](#sorting-linkedin-invitations). Absent: guarded like sending |
 | `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts, even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
+
+`void hook edit` replaces a list with the one given, and `--clear-permissions` removes every permission but those given with it.
 
 An absent key limits nothing, and a hook without `[permissions]` works as before; `void doctor` points it out. A refused command fails with a message that names the hook and the missing permission, and shows in [the run's actions](#what-a-run-did). `void hook show` prints `effective_permissions`: the hook's combined with the `[hooks]` settings (`null` means no limit).
 
@@ -467,7 +501,7 @@ void records every change a hook's agent makes through it, by command or through
 }
 ```
 
-- `action`: `archive`, `unarchive`, `snooze`, `unsnooze`, `mute`, `unmute`, `send`, `reply`, `forward`, `edit`, `react`, `conversation_open`, `label`, `draft_create`, `draft_update`, `draft_delete`, `calendar_create`, `calendar_update`, `calendar_respond`, `calendar_delete`, and the command's name with underscores for settings and administration (`config_set`, `hook_edit`…). A refused command that only reads is recorded under its name too.
+- `action`: `archive`, `unarchive`, `snooze`, `unsnooze`, `mute`, `unmute`, `send`, `reply`, `forward`, `edit`, `react`, `conversation_open`, `label`, `draft_create`, `draft_update`, `draft_delete`, `invitation_accept`, `invitation_ignore`, `calendar_create`, `calendar_update`, `calendar_respond`, `calendar_delete`, and the command's name with underscores for settings and administration (`config_set`, `hook_edit`…). A refused command that only reads is recorded under its name too.
 - `outcome`: `done`, `unchanged` (it was already so), `failed`, `refused`, or `pending` when the command was killed before it could say. `done` with an `error` means done in void but not on the remote service.
 - There is one row per message. When archiving a message takes the others of its thread along, each has its own row, with the `parent_id` of the first.
 - `object_id` is the draft, event or sent message; `detail` holds labels, an emoji, a date or a setting's name. The text of messages is never recorded.

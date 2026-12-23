@@ -112,7 +112,7 @@ pub(crate) fn report(
 /// Mistakes in the `[permissions]` of a hand-written hook file.
 fn permission_problems(hook: &Hook) -> Vec<String> {
     let mut problems = Vec::new();
-    if let Err(e) = hook.permissions.validate() {
+    if let Err(e) = hook.validate_permissions() {
         problems.push(format!("never runs: {e}"));
     }
     for name in hook.permissions.commands.iter().flatten() {
@@ -433,5 +433,10 @@ mod tests {
         assert!(problems[0].contains("'inbx'"));
         h.permissions.commands = Some(Vec::new());
         assert!(permission_problems(&h)[0].contains("never runs"));
+        let mut h = hook(Trigger::Schedule {
+            cron: "0 8 * * *".into(),
+        });
+        h.permissions.answer_invitations = Some(vec![void_core::hooks::InvitationAnswer::Accept]);
+        assert!(permission_problems(&h)[0].contains("max_actions"));
     }
 }

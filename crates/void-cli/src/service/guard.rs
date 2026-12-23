@@ -8,7 +8,8 @@
 //! - **Hook agents** (`VOID_HOOK` set by the hook executor) are refused unless
 //!   `[hooks] allow_send = true`, or their own hook allows it for the
 //!   recipients it lists. A non-empty `[hooks] allowed_recipients` then
-//!   restricts who they may write to.
+//!   restricts who they may write to. An answer to a LinkedIn invitation has a
+//!   permission of its own, `answer_invitations` ([`check_answer`]).
 //! - **MCP** (`void mcp`, and subprocesses of its `run` tool via `VOID_MCP`)
 //!   keeps its current behavior unless `[mcp] allowed_recipients` is set.
 //!
@@ -26,7 +27,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use void_core::config::VoidConfig;
-use void_core::hooks::{self, Hook, HookPermissions, HOOK_CONFIG_ENV_VAR, HOOK_ENV_VAR};
+use void_core::db::Database;
+use void_core::hooks::{
+    self, Hook, HookPermissions, InvitationAnswer, RunTrigger, TriggerKind, HOOK_CONFIG_ENV_VAR,
+    HOOK_ENV_VAR, HOOK_RUN_ENV_VAR,
+};
 
 use crate::service::describe;
 use crate::Command;
@@ -450,6 +455,114 @@ pub fn check_recipients(
     Ok(())
 }
 
+/// Start of the `action` of an answer to an invitation.
+const ANSWER_ACTION: &str = "linkedin invitations ";
+
+/// The hook's name, permissions and own `answer_invitations`, when it has one.
+fn own_answers(ctx: &AgentContext) -> Option<(&str, &HookPermissions, &[InvitationAnswer])> {
+    let hook = ctx.hook.as_ref()?;
+    let own = hook.permissions.as_ref().ok()?;
+    Some((&hook.name, own, own.answer_invitations.as_deref()?))
+}
+
+/// Refuse to `answer` invitations outright when a hook agent may not. Called
+/// before any lookup; [`check_answer`] then decides for one invitation.
+///
+/// `answer_invitations` of the hook decides alone when it is there. Without
+/// it, an answer is guarded like a message to the author.
+pub fn ensure_agent_may_answer(
+    cfg: &VoidConfig,
+    ctx: &AgentContext,
+    answer: InvitationAnswer,
+) -> anyhow::Result<()> {
+    let answer = answer.as_str();
+    let action = format!("{ANSWER_ACTION}{answer}");
+    let Some((name, _, allowed)) = own_answers(ctx) else {
+        return ensure_agent_may_send(cfg, ctx, &action);
+    };
+    if cfg.hooks.allow_send == Some(false) {
+        refuse!(
+            "`void {action}` refused: `[hooks] allow_send = false` in config.toml forbids it to \
+             every hook, `answer_invitations` of the hook '{name}' included"
+        );
+    }
+    if !allowed.iter().any(|a| a.as_str() == answer) {
+        refuse!(
+            "`void {action}` refused: \"{answer}\" is not in `answer_invitations` of the \
+             [permissions] of the hook '{name}'"
+        );
+    }
+    Ok(())
+}
+
+/// Check an `answer` to `invitation`, a conversation ID, sent by `author`.
+/// Also enforces [`ensure_agent_may_answer`].
+///
+/// With `answer_invitations`, a run started by a message may only answer the
+/// invitation this message is. Its text is written by a stranger, so what
+/// started the run is never taken from the agent: it is read from the run's
+/// row in the store, which only the void that runs the hook writes.
+pub fn check_answer(
+    cfg: &VoidConfig,
+    ctx: &AgentContext,
+    run_id: Option<&str>,
+    db: &Database,
+    answer: InvitationAnswer,
+    invitation: &str,
+    author: Recipient,
+) -> anyhow::Result<()> {
+    ensure_agent_may_answer(cfg, ctx, answer)?;
+    let action = format!("{ANSWER_ACTION}{}", answer.as_str());
+    let author = [author];
+    let Some((name, own, _)) = own_answers(ctx) else {
+        return check_recipients(cfg, ctx, &action, &author);
+    };
+    let run = match run_id {
+        Some(id) => db.hook_run_trigger(id, name)?,
+        None => None,
+    };
+    match run {
+        None => refuse!(
+            "`void {action}` refused: cannot tell what started this run of the hook '{name}' \
+             ({HOOK_RUN_ENV_VAR} is not the ID of one in progress)"
+        ),
+        Some(RunTrigger {
+            message_id: Some(id),
+            ..
+        }) => {
+            let message = db.get_message_exact(&id)?;
+            if message.is_none_or(|m| m.conversation_id != invitation) {
+                refuse!(
+                    "`void {action}` refused: the hook '{name}' may only answer the invitation \
+                     that started its run, and this one was started by the message '{id}'"
+                );
+            }
+        }
+        Some(RunTrigger { trigger_type, .. }) => {
+            // `void hook test` needs a message, except for a schedule.
+            let schedule = [TriggerKind::Schedule, TriggerKind::Test]
+                .iter()
+                .any(|kind| kind.as_str() == trigger_type);
+            // Counted before the command began (`journal::Recorder`).
+            if !schedule || own.max_actions.is_none() {
+                refuse!(
+                    "`void {action}` refused: no invitation started this run of the hook \
+                     '{name}', which then needs a schedule and `max_actions` in its [permissions]"
+                );
+            }
+        }
+    }
+    if ctx.mcp {
+        check_allow_list(
+            &cfg.mcp.allowed_recipients,
+            "[mcp] allowed_recipients",
+            &action,
+            &author,
+        )?;
+    }
+    Ok(())
+}
+
 /// Detect the agent context and check `action` to explicit recipient lists
 /// (each entry comma-separated, e.g. `--to`, `--cc`, `--bcc`).
 pub fn check_outbound_lists(
@@ -479,6 +592,13 @@ pub fn check_before_proxy(
     ctx: &AgentContext,
     action: &str,
 ) -> anyhow::Result<()> {
+    if let Some((name, ..)) = own_answers(ctx).filter(|_| action.starts_with(ANSWER_ACTION)) {
+        refuse!(
+            "`void {action}` refused: `answer_invitations` in the [permissions] of the hook \
+             '{name}' cannot be checked in remote store mode; run the agent on the host that \
+             holds the store."
+        );
+    }
     ensure_agent_may_send(cfg, ctx, action)?;
     let hook_list = own_recipients(ctx).is_some()
         || ctx.hook.is_some() && !cfg.hooks.allowed_recipients.is_empty();
@@ -628,11 +748,19 @@ pub fn effective_permissions(cfg: &VoidConfig, hook: &Hook) -> serde_json::Value
             Some(own.iter().filter(|r| listed(r)).cloned().collect())
         }
     };
+    let may_send = ensure_agent_may_send(cfg, &ctx, "send").is_ok();
+    let answers = match &hook.permissions.answer_invitations {
+        Some(own) if cfg.hooks.allow_send != Some(false) => Some(own.as_slice()),
+        // Guarded like sending.
+        None if may_send => None,
+        _ => Some(&[][..]),
+    };
     serde_json::json!({
         "commands": hook.permissions.commands,
         "connections": hook.permissions.connections,
-        "allow_send": ensure_agent_may_send(cfg, &ctx, "send").is_ok(),
+        "allow_send": may_send,
         "allowed_recipients": recipients.map(|r: Vec<String>| redact_topics(cfg, r)),
+        "answer_invitations": answers,
         "max_actions": hook.permissions.max_actions,
     })
 }
@@ -1258,6 +1386,117 @@ mod tests {
         assert!(!check(Some(true), &[], "allowed_recipients = []", receipts));
     }
 
+    /// Every way an answer is decided, for a run started by the invitation
+    /// `li-invitation-1`, by another message, by a schedule or by nothing known.
+    #[test]
+    fn an_answer_is_limited_to_what_started_the_run() {
+        use void_core::hooks::HookRunStart;
+        use void_core::test_fixtures::{make_conversation, make_message};
+        use InvitationAnswer::{Accept, Ignore};
+
+        let db = Database::open_in_memory().unwrap();
+        for id in ["li-invitation-1", "li-invitation-2", "chat"] {
+            db.upsert_conversation(&make_conversation(id, "li", id))
+                .unwrap();
+            let message = make_message(&format!("{id}-message"), id, "li", "x", 1);
+            db.upsert_message(&message).unwrap();
+        }
+        let start = |run_id, hook_name, kind: TriggerKind, message_id| {
+            let run = HookRunStart {
+                run_id,
+                hook_name,
+                trigger_type: kind.as_str(),
+                started_at: 1,
+                message_id,
+                input_prompt: "p",
+            };
+            db.start_hook_run(&run).unwrap();
+        };
+        let invitation = Some("li-invitation-1-message");
+        start("run", "triage", TriggerKind::NewMessage, invitation);
+        start("tested", "triage", TriggerKind::Test, invitation);
+        start("over", "triage", TriggerKind::NewMessage, invitation);
+        db.finish_hook_run("over", 1, &Err(anyhow::anyhow!("x")))
+            .unwrap();
+        start("other-hook", "other", TriggerKind::NewMessage, invitation);
+        let chat = Some("chat-message");
+        start("chat", "triage", TriggerKind::NewMessage, chat);
+        start("gone", "triage", TriggerKind::NewMessage, Some("deleted"));
+        start("nothing", "triage", TriggerKind::NewMessage, None);
+        start("schedule", "triage", TriggerKind::Schedule, None);
+
+        let check_as = |cfg: &VoidConfig, ctx: &AgentContext, run, answer, id: &str| {
+            let author = Recipient::new([id, "ACoBOB"]);
+            let checked = check_answer(cfg, ctx, run, &db, answer, id, author);
+            if let Err(e) = &checked {
+                assert!(is_refusal(e), "{e}");
+            }
+            checked.is_ok()
+        };
+        let default = VoidConfig::default();
+        let both = "answer_invitations = [\"accept\", \"ignore\"]";
+        let check =
+            |toml: &str, run, answer, id| check_as(&default, &ctx_with(toml), run, answer, id);
+        let (one, two) = ("li-invitation-1", "li-invitation-2");
+
+        for run in ["run", "tested"] {
+            assert!(check(both, Some(run), Accept, one), "{run}");
+            assert!(check(both, Some(run), Ignore, one), "{run}");
+            assert!(!check(both, Some(run), Accept, two), "{run}");
+            assert!(!check("", Some(run), Accept, one), "no permission");
+        }
+        let accept = "answer_invitations = [\"accept\"]";
+        assert!(check(accept, Some("run"), Accept, one));
+        assert!(!check(accept, Some("run"), Ignore, one));
+        for run in ["over", "other-hook", "chat", "gone", "nothing", "forged"] {
+            assert!(!check(both, Some(run), Accept, one), "{run}");
+        }
+        assert!(!check(both, None, Accept, one));
+        // `max_actions` does not free a run that a message started.
+        let limited = format!("{both}\nmax_actions = 5");
+        assert!(!check(&limited, Some("run"), Accept, two));
+        assert!(!check(&limited, Some("nothing"), Accept, two));
+        assert!(check(&limited, Some("schedule"), Accept, two));
+        assert!(!check(both, Some("schedule"), Accept, two), "no limit");
+
+        // config.toml: its refusal wins, and what it opens stays narrowed.
+        let global = |allow| cfg_with(allow, &[], &[]);
+        let hook = ctx_with(accept);
+        assert!(!check_as(&global(false), &hook, Some("run"), Accept, one));
+        assert!(!check_as(&global(true), &hook, Some("run"), Ignore, one));
+        assert!(!check_as(&global(true), &hook, Some("run"), Accept, two));
+        assert!(check_as(&global(true), &hook_ctx(), None, Accept, two));
+
+        // It is not a permission to send.
+        for action in ["send", "reply", "forward"] {
+            assert!(ensure_agent_may_send(&default, &hook, action).is_err());
+        }
+
+        // Through MCP, its own list applies too.
+        let mcp = AgentContext { mcp: true, ..hook };
+        let listed = |r| cfg_with(true, &[], &[r]);
+        assert!(check_as(&listed("acobob"), &mcp, Some("run"), Accept, one));
+        assert!(!check_as(&listed("x"), &mcp, Some("run"), Accept, one));
+    }
+
+    #[test]
+    fn effective_answers_follow_the_config() {
+        let answers = |global: Option<bool>, toml: &str| {
+            let mut hook = Hook::new("h", hooks::Trigger::new_message(None), "p");
+            hook.permissions = permissions(toml);
+            let mut cfg = VoidConfig::default();
+            cfg.hooks.allow_send = global;
+            effective_permissions(&cfg, &hook)["answer_invitations"].take()
+        };
+        let own = "answer_invitations = [\"accept\"]";
+        let (none, accept) = (serde_json::json!([]), serde_json::json!(["accept"]));
+        assert_eq!(answers(None, own), accept);
+        assert_eq!(answers(Some(true), own), accept);
+        assert_eq!(answers(Some(false), own), none);
+        assert_eq!(answers(None, ""), none);
+        assert_eq!(answers(Some(true), ""), serde_json::Value::Null);
+    }
+
     #[test]
     fn effective_permissions_combine_both_levels() {
         let mut hook = Hook::new("h", hooks::Trigger::new_message(None), "p");
@@ -1287,5 +1526,15 @@ mod tests {
         assert!(!check("connections = [\"a\"]", "gmail search x"));
         assert!(!check("max_actions = 3", "archive m1"));
         assert!(check("max_actions = 3", "gmail search x"));
+
+        // The server does not know what started the run.
+        let own = ctx_with("answer_invitations = [\"accept\"]");
+        for cfg in [VoidConfig::default(), cfg_with(true, &[], &[])] {
+            let error = check_before_proxy(&cfg, &own, "linkedin invitations accept");
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("remote store mode"), "{error}");
+        }
+        assert!(check_before_proxy(&cfg_with(true, &[], &[]), &own, "send").is_ok());
+        assert!(check_before_proxy(&VoidConfig::default(), &own, "send").is_err());
     }
 }

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Hooks** — `answer_invitations = ["accept", "ignore"]` in `[permissions]` (`--allow-invitation-answer`) lets a hook answer LinkedIn invitations without letting it send: only the one that started the run, or up to `max_actions` for a schedule (#215). `[hooks] allow_send = false` still forbids it. See docs/hooks.md.
 - **Gmail** — `void gmail thread <id> --html` adds the HTML of each message as `html` (`null` when it has none, with `html_error` when it cannot be read), and `content_id` and `inline` to the attachments, to show embedded images (#216). The HTML is not cleaned: isolate it before you show it. See docs/commands.md.
 
 ## [1.3.1] - 2026-12-23

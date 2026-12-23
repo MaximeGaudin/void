@@ -134,8 +134,7 @@ async fn answer_invitation(args: &AnswerInvitationArgs, answer: Answer) -> anyho
 
     let cfg = crate::context::config();
     let agent = guard::AgentContext::detect();
-    let action = format!("linkedin invitations {}", answer.as_str());
-    guard::ensure_agent_may_send(cfg, &agent, &action)?;
+    guard::ensure_agent_may_answer(cfg, &agent, answer)?;
 
     let db = crate::context::open_db()?;
     let invitation = find_invitation(&db, &args.id, args.connection.as_deref())?;
@@ -144,7 +143,17 @@ async fn answer_invitation(args: &AnswerInvitationArgs, answer: Answer) -> anyho
     journal::connection(&invitation.connection_id);
     journal::recipient(member);
     let aliases = [&invitation.id, &invitation.external_id, member];
-    guard::check_recipients(cfg, &agent, &action, &[guard::Recipient::new(aliases)])?;
+    let run_id = journal::run_id();
+    let author = guard::Recipient::new(aliases);
+    guard::check_answer(
+        cfg,
+        &agent,
+        run_id.as_deref(),
+        &db,
+        answer,
+        &invitation.id,
+        author,
+    )?;
 
     let connection = cfg
         .find_connection(&invitation.connection_id)
