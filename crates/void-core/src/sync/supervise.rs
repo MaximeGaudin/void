@@ -10,6 +10,13 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use super::shutdown::{run_with_grace, RunningTask};
+
+/// How long a task may take to end once cancelled; then it is aborted, so
+/// that one stuck connector delays neither the stop of the daemon nor a
+/// change of configuration.
+pub const STOP_LIMIT: Duration = Duration::from_secs(10);
+
 /// Restart policy of [`supervise`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backoff {
@@ -68,6 +75,8 @@ pub enum SuperviseEvent {
 /// not cancelled is also a failure: a sync loop is not supposed to end on its
 /// own. Consecutive failures back off per `backoff` (with up to 10 % jitter);
 /// the supervisor never gives up.
+///
+/// Once cancelled, an attempt still running after [`STOP_LIMIT`] is aborted.
 pub async fn supervise<F, Fut>(
     name: &str,
     cancel: CancellationToken,
@@ -78,6 +87,7 @@ pub async fn supervise<F, Fut>(
     F: FnMut() -> Fut,
     Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    let _running = RunningTask::new(name);
     let mut failures = 0u32;
     let mut attempt = 0u32;
     loop {
@@ -88,13 +98,26 @@ pub async fn supervise<F, Fut>(
         on_event(&SuperviseEvent::Started { attempt, failures });
         info!(task = name, attempt, "starting");
         let mut handle = tokio::spawn(task());
-        let joined = tokio::select! {
-            joined = &mut handle => joined,
-            _ = tokio::time::sleep(backoff.stable_after) => {
-                failures = 0;
-                on_event(&SuperviseEvent::Stable);
-                handle.await
+        let joined = run_with_grace(&cancel, STOP_LIMIT, async {
+            tokio::select! {
+                joined = &mut handle => joined,
+                _ = tokio::time::sleep(backoff.stable_after) => {
+                    failures = 0;
+                    on_event(&SuperviseEvent::Stable);
+                    (&mut handle).await
+                }
             }
+        })
+        .await;
+        let Some(joined) = joined else {
+            warn!(
+                task = name,
+                "still running {STOP_LIMIT:?} after it was told to stop, aborting it"
+            );
+            handle.abort();
+            // Let it drop what it holds, unless it is in a blocking call.
+            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+            break;
         };
         let error = match joined {
             _ if cancel.is_cancelled() => break,
@@ -316,5 +339,39 @@ mod tests {
             .expect("supervisor stops during back-off")
             .unwrap();
         assert_eq!(log.lock().unwrap().last(), Some(&SuperviseEvent::Stopped));
+    }
+
+    /// #185: a task that ignores the cancellation is listed while it is
+    /// waited for, then aborted.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_does_not_stop_is_named_then_aborted() {
+        let cancel = CancellationToken::new();
+        let held = Arc::new(());
+        let handle = tokio::spawn({
+            let (cancel, held) = (cancel.clone(), Arc::clone(&held));
+            async move {
+                let task = || {
+                    let held = Arc::clone(&held);
+                    async move {
+                        std::future::pending::<()>().await;
+                        drop(held);
+                        Ok(())
+                    }
+                };
+                supervise("stuck-task", cancel, Backoff::default(), task, |_| {}).await
+            }
+        });
+        let listed = || super::super::running_tasks().contains(&"stuck-task".to_string());
+        // Past `stable_after`, where the attempt is awaited on another path.
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        cancel.cancel();
+        tokio::time::sleep(STOP_LIMIT - Duration::from_secs(1)).await;
+        assert!(listed());
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("the supervisor returns")
+            .unwrap();
+        assert!(!listed());
+        assert_eq!(Arc::strong_count(&held), 1, "the task was dropped");
     }
 }

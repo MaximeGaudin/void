@@ -748,3 +748,31 @@ async fn calendar_token_moves_to_its_own_file() {
         "ya29.shared"
     );
 }
+
+/// #185: a request in flight does not hold back a stop.
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_slow_request() {
+    use void_core::connector::Connector;
+    let server = MockServer::start().await;
+    let slow = std::time::Duration::from_secs(60);
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_delay(slow))
+        .mount(&server)
+        .await;
+    let db = std::sync::Arc::new(Database::open_in_memory().unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let calendar = conn(&server, &["primary"]);
+    let stop = async {
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+        let limit = void_core::sync::IN_FLIGHT_GRACE * 3;
+        tokio::time::sleep(limit).await;
+        panic!("still running {limit:?} after the stop");
+    };
+    tokio::select! {
+        result = calendar.start_sync(db, cancel.clone()) => result.unwrap(),
+        () = stop => {}
+    }
+}

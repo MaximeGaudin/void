@@ -41,7 +41,11 @@ impl Connector for WhatsAppConnector {
         super::jid_alias::merge_known_duplicates(&db, &self.config_id);
         *self.terminal.lock().expect("mutex") = None;
 
-        let host = self.host(Some(Arc::clone(&db)), None).await?;
+        let opening = self.host(Some(Arc::clone(&db)), None);
+        let Some(host) = cancel.run_until_cancelled(opening).await else {
+            return Ok(());
+        };
+        let host = host?;
 
         super::presence::spawn_unavailable_refresher(Arc::clone(&self.client), cancel.clone());
         super::avatars::spawn_refresher(
@@ -51,7 +55,14 @@ impl Connector for WhatsAppConnector {
             cancel.clone(),
         );
 
-        let mut bot_task = host.run().await?;
+        // Starting asks WhatsApp for its current version: a stop must not
+        // wait for that. An interrupted start leaves an unusable client.
+        let Some(started) = cancel.run_until_cancelled(host.run()).await else {
+            self.client.lock().await.take();
+            super::host::forget(&self.session_db_path).await;
+            return Ok(());
+        };
+        let mut bot_task = started?;
 
         let (cancelled, task_result) = tokio::select! {
             result = &mut bot_task => (false, result),

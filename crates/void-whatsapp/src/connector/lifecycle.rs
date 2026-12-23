@@ -100,9 +100,9 @@ pub(crate) fn classify_bot_exit(
     }
 }
 
-/// Longest wait for each step of [`close`]. A daemon being stopped has 30 s
-/// in total.
-const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Longest wait for each of the two steps of [`close`]; together they stay
+/// below [`STOP_LIMIT`](void_core::sync::STOP_LIMIT).
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Disconnect a client and wait for its connection task to end. The task is
 /// detached: dropping its handle would leave it connected. Returns `false`

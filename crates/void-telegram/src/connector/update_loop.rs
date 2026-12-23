@@ -8,6 +8,7 @@ use std::time::Duration;
 use grammers_mtsender::InvocationError;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use void_core::sync::{run_with_grace, IN_FLIGHT_GRACE};
 
 /// Where updates come from: the grammers update stream in production, a
 /// scripted fake in tests.
@@ -131,7 +132,12 @@ where
                 let update = Arc::new(update);
                 let mut attempt = 0u32;
                 loop {
-                    match handle(update.clone()).await {
+                    // Not persisted when interrupted: replayed at the next start.
+                    let handled = run_with_grace(cancel, IN_FLIGHT_GRACE, handle(update.clone()));
+                    let Some(handled) = handled.await else {
+                        return Ok(());
+                    };
+                    match handled {
                         Ok(()) => break,
                         Err(e) if attempt < HANDLE_RETRIES => {
                             attempt += 1;
@@ -426,5 +432,35 @@ pub(crate) mod tests {
         assert!(started.elapsed() >= Duration::from_millis(60));
         // persisted once on cancel, never after the errors
         assert_eq!(src.persisted, 1);
+    }
+
+    /// #185: an update whose handling waits for the network does not hold
+    /// back a stop; it is not marked as read, so it comes back.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_interrupts_a_slow_update() {
+        let mut src = FakeSource::new(vec![Ok(1)]);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let run = async {
+            loop {
+                // The cancelled token may win over the queued update.
+                if src.queue.is_empty() {
+                    break;
+                }
+                run_update_loop(
+                    &mut src,
+                    |_| std::future::pending(),
+                    &cancel,
+                    Backoff::default(),
+                    Duration::from_secs(3600),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        tokio::time::timeout(IN_FLIGHT_GRACE * 2, run)
+            .await
+            .expect("the loop ends");
+        assert_eq!(src.persisted, 0);
     }
 }

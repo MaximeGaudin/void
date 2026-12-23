@@ -253,8 +253,8 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | `void setup` | Interactive wizard — add, configure, and rename connections. Move with the arrow keys, answer with Enter, leave a step with Esc |
 | `void sync start` | Run sync in the foreground (Ctrl+C to stop); `void sync` alone does the same. `--daemon` to start the background daemon, `--connectors <list>` to sync only some connectors (repeat or comma-separate), `--allow-broken` to keep syncing when a connector fails |
 | `void sync status` | Show daemon status and per-connector sync info |
-| `void sync stop` | Stop the daemon |
-| `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`) |
+| `void sync stop` | Stop the daemon that is running. When launchd or systemd starts another one, says so with its PID and exits 0 |
+| `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`). Under launchd or systemd, the supervisor starts it again |
 | `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram) |
 | `void doctor` | Check configuration and connectivity. `--non-interactive` for scripts/CI |
 
