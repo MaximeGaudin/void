@@ -277,6 +277,7 @@ impl Connector for NtfyConnector {
             message,
             last_sync: None,
             message_count: None,
+            warning: None,
         })
     }
 
