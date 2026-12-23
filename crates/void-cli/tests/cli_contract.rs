@@ -63,6 +63,7 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "reply",
     "forward",
     "archive",
+    "unarchive",
     "mute",
     "gmail",
     "slack",

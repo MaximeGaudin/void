@@ -422,3 +422,84 @@ fn set_conversation_archived_touches_only_that_conversation() {
     assert!(!db.get_message("m2").unwrap().unwrap().is_archived);
     assert!(db.get_message("m3").unwrap().unwrap().is_archived);
 }
+
+fn restored_ids(db: &crate::db::Database, id: &str) -> Vec<String> {
+    let mut ids: Vec<String> = db
+        .unarchive_message_with_context(id)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A thread archived in two steps: m1 and m2, then m3 once it arrived.
+fn thread_archived_in_two_steps(connector: &str) -> crate::db::Database {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c1", "acct", "C1"))
+        .unwrap();
+    let add = |id: &str, ts: i64| {
+        let mut msg = make_message_with_context(id, "c1", "acct", "text", ts, Some("t1"));
+        msg.connector = connector.into();
+        db.upsert_message(&msg).unwrap();
+    };
+    add("m1", 1_000);
+    add("m2", 2_000);
+    db.mark_message_archived_with_context("m2").unwrap();
+    add("m3", 3_000);
+    db
+}
+
+#[test]
+fn unarchive_restores_only_what_was_archived_together() {
+    let db = thread_archived_in_two_steps("slack");
+    db.mark_message_archived_with_context("m3").unwrap();
+    assert_eq!(restored_ids(&db, "m3"), ["m3"]);
+    assert_eq!(restored_ids(&db, "m3"), [""; 0], "no longer archived");
+    assert_eq!(restored_ids(&db, "m1"), ["m1", "m2"]);
+}
+
+/// Archiving an already archived message takes its newer siblings; undoing
+/// that from the same id brings them back.
+#[test]
+fn unarchive_undoes_an_archive_named_by_an_archived_message() {
+    let db = thread_archived_in_two_steps("slack");
+    let archived = db.mark_message_archived_with_context("m1").unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(restored_ids(&db, "m1"), ["m1", "m3"]);
+}
+
+#[test]
+fn unarchive_restores_the_whole_gmail_thread() {
+    let db = thread_archived_in_two_steps("gmail");
+    db.mark_message_archived_with_context("m3").unwrap();
+    assert_eq!(restored_ids(&db, "m3"), ["m1", "m2", "m3"]);
+}
+
+#[test]
+fn unarchive_after_a_bulk_archive_restores_the_thread_only() {
+    let db = thread_archived_in_two_steps("slack");
+    let mut other = make_message("solo", "c1", "acct", "text", 1_500);
+    other.synced_at = Some(1);
+    db.upsert_message(&other).unwrap();
+    let far = chrono::Utc::now().timestamp() + 60;
+    assert_eq!(db.bulk_archive_before(far, None).unwrap().len(), 2);
+    assert_eq!(restored_ids(&db, "m3"), ["m3"]);
+    assert!(db.get_message("solo").unwrap().unwrap().is_archived);
+    assert_eq!(restored_ids(&db, "solo"), ["solo"]);
+}
+
+/// Rows stored as archived have no batch: they come back together.
+#[test]
+fn unarchive_treats_rows_without_a_batch_as_one() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c1", "acct", "C1"))
+        .unwrap();
+    for id in ["m1", "m2"] {
+        let mut msg = make_message_with_context(id, "c1", "acct", "text", 1, Some("t1"));
+        msg.is_archived = true;
+        db.upsert_message(&msg).unwrap();
+    }
+    assert_eq!(restored_ids(&db, "m1"), ["m1", "m2"]);
+}

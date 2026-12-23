@@ -1924,3 +1924,58 @@ async fn move_thread_to_inbox_adds_inbox_label_to_thread() {
         .await
         .unwrap();
 }
+
+/// `void archive` then `void unarchive` before the daemon polls: the history
+/// carries both label changes, and neither that poll nor the hourly inbox
+/// reconciliation archives the thread again.
+#[tokio::test]
+async fn sync_keeps_an_unarchived_thread_in_the_inbox() {
+    let server = MockServer::start().await;
+    let change = serde_json::json!([
+        {"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["INBOX"]}
+    ]);
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "history": [{"labelsRemoved": change}, {"labelsAdded": change}],
+            "historyId": "200"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(full_inbox_message("m1")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1",
+            "messages": [{"id": "m1", "threadId": "t1", "labelIds": ["INBOX"]}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "messages": [{"id": "m1", "threadId": "t1"}]
+        })))
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    seed_gmail_message_in(&db, "m0", "t1", false);
+    seed_gmail_message_in(&db, "m1", "t1", false);
+    db.mark_message_archived_with_context("test-gmail-m1")
+        .unwrap();
+    db.unarchive_message_with_context("test-gmail-m1").unwrap();
+
+    run_incremental(&server, &db).await;
+    assert!(!archived(&db, "test-gmail-m0") && !archived(&db, "test-gmail-m1"));
+    test_connector()
+        .with_api_base_url(&server.uri())
+        .refresh_inbox(&db)
+        .await
+        .unwrap();
+    assert!(!archived(&db, "test-gmail-m0") && !archived(&db, "test-gmail-m1"));
+}

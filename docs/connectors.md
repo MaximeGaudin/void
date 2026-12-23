@@ -148,7 +148,7 @@ Conversation ids differ from Unipile's: a connection that changes mode keeps its
 - **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB. Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it.
-- **Archive** — `void archive` archives the whole conversation on LinkedIn too, and a snooze that ends puts it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated, the result has a `remote_error`: run the same command again. Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
+- **Archive** — `void archive` archives the whole conversation on LinkedIn too; `void unarchive` and a snooze that ends put it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated, the result has a `remote_error`: run the same command again. Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
 
 Limits, which cannot be raised in the configuration:
 

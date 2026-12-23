@@ -177,7 +177,7 @@ fn every_outbound_tool_is_guarded_under_a_hook() {
     }
     for tool in &outbound {
         let name = tool["name"].as_str().unwrap();
-        if name == "archive" {
+        if name == "archive" || name == "unarchive" {
             // Archiving changes the user's own mailbox, not a recipient's.
             continue;
         }
