@@ -5,31 +5,43 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use super::Database;
 use crate::error::DbError;
+use crate::models::Snooze;
+
+/// Key of the snooze of a message without context.
+fn own_key(message_id: &str) -> String {
+    Snooze::group_key_for(message_id, None)
+}
 
 impl Database {
     /// Delete the message stored under `(connection_id, external_id)`.
-    /// Returns `true` if a row was removed.
+    /// and the snooze it leaves without any message. Returns `true` if a row
+    /// was removed.
     pub fn delete_message_by_external_id(
         &self,
         connection_id: &str,
         external_id: &str,
     ) -> Result<bool, DbError> {
-        let conn = self.conn()?;
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM messages WHERE connection_id = ?1 AND external_id = ?2",
-                params![connection_id, external_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(id) = id else {
-            return Ok(false);
-        };
-        conn.execute(
-            "DELETE FROM snoozes WHERE group_key = ?1 AND message_id = ?1",
-            params![id],
-        )?;
-        Ok(conn.execute("DELETE FROM messages WHERE id = ?1", params![id])? > 0)
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let found: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT id, context_id FROM messages
+                     WHERE connection_id = ?1 AND external_id = ?2",
+                    params![connection_id, external_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((id, context_id)) = found else {
+                return Ok(false);
+            };
+            conn.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+            conn.execute(
+                "DELETE FROM snoozes WHERE group_key = ?1
+                    OR (context_id = ?2
+                        AND NOT EXISTS (SELECT 1 FROM messages WHERE context_id = ?2))",
+                params![own_key(&id), context_id],
+            )?;
+            Ok(true)
+        })
     }
 
     /// Set the display name of the senders of a connection. `name` maps a
@@ -126,7 +138,7 @@ impl Database {
         if changed > 0 && old_id != new_id {
             tx.execute(
                 "UPDATE snoozes SET group_key = ?2 WHERE group_key = ?1",
-                params![old_id, new_id],
+                params![own_key(old_id), own_key(new_id)],
             )?;
             tx.execute(
                 "UPDATE snoozes SET message_id = ?2 WHERE message_id = ?1",
@@ -169,9 +181,12 @@ impl Database {
         )?;
         tx.execute(
             "UPDATE OR IGNORE snoozes SET group_key = ?2 WHERE group_key = ?1",
-            params![old_id, kept],
+            params![own_key(old_id), own_key(&kept)],
         )?;
-        tx.execute("DELETE FROM snoozes WHERE group_key = ?1", params![old_id])?;
+        tx.execute(
+            "DELETE FROM snoozes WHERE group_key = ?1",
+            params![own_key(old_id)],
+        )?;
         tx.execute(
             "UPDATE snoozes SET message_id = ?2 WHERE message_id = ?1",
             params![old_id, kept],
@@ -233,6 +248,53 @@ mod tests {
         assert!(!db.delete_message_by_external_id("c", "e1").unwrap());
         assert!(db.get_message("c-1").unwrap().is_none());
         assert!(db.get_message("c-2").unwrap().is_some());
+    }
+
+    fn snooze(db: &Database, id: &str) {
+        let msg = db.get_message_exact(id).unwrap().unwrap();
+        db.snooze_message(&msg, 1, 1_000).unwrap();
+    }
+
+    fn active(db: &Database) -> Vec<(String, String)> {
+        let active = db.list_active_snoozes().unwrap().into_iter();
+        active.map(|s| (s.group_key, s.message_id)).collect()
+    }
+
+    #[test]
+    fn a_snooze_follows_its_message() {
+        let db = Database::open_in_memory().unwrap();
+        for (id, external_id) in [("old", "e1"), ("dup", "e2"), ("kept", "e3")] {
+            seed(&db, id, external_id);
+        }
+        snooze(&db, "old");
+        assert!(db.rekey_message("old", "new", "e9", None).unwrap());
+        assert_eq!(active(&db), [("msg:new".into(), "new".into())]);
+        let new = db.get_message_exact("new").unwrap().unwrap();
+        assert!(db.snooze_for_message(&new).unwrap().is_some());
+
+        assert!(db.delete_message_by_external_id("c", "e9").unwrap());
+        assert!(active(&db).is_empty());
+
+        snooze(&db, "dup");
+        assert!(db.merge_duplicate_message("dup", "e3").unwrap());
+        assert_eq!(active(&db), [("msg:kept".into(), "kept".into())]);
+    }
+
+    #[test]
+    fn the_snooze_of_a_group_goes_with_its_last_message() {
+        let db = Database::open_in_memory().unwrap();
+        for (id, external_id) in [("a", "e1"), ("b", "e2")] {
+            seed(&db, id, external_id);
+        }
+        let conn = db.conn().unwrap();
+        conn.execute("UPDATE messages SET context_id = 'x'", [])
+            .unwrap();
+        drop(conn);
+        snooze(&db, "a");
+        db.delete_message_by_external_id("c", "e1").unwrap();
+        assert_eq!(active(&db).len(), 1);
+        db.delete_message_by_external_id("c", "e2").unwrap();
+        assert!(active(&db).is_empty());
     }
 
     #[test]
