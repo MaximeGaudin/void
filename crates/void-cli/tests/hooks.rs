@@ -415,6 +415,28 @@ fn a_test_run_is_recorded_with_its_actions() {
     assert_eq!(detail["actions"][2]["outcome"], "refused");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_test_run_that_fails_exits_with_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = SeededStore::new();
+    let agent = sb.dir().join("agent.sh");
+    std::fs::write(&agent, "#!/bin/sh\ncat > /dev/null\necho out\nexit 3\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sb.cmd()
+        .args(["hook", "create", "--name", "bad", "--prompt", "p"])
+        .args(["--trigger", "schedule", "--cron", "0 8 * * *"])
+        .args(["--agent", agent.to_str().unwrap()])
+        .assert()
+        .success();
+    sb.cmd()
+        .args(["hook", "test", "bad"])
+        .assert()
+        .code(1)
+        .stdout("out\n\n")
+        .stderr(predicate::str::contains("hook failed: "));
+}
+
 #[test]
 fn a_missing_agent_program_is_named_with_the_path_searched() {
     let sb = SeededStore::new();

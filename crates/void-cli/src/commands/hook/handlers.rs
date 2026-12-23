@@ -382,15 +382,14 @@ pub(crate) async fn cmd_test(
     .await;
     ctrl_c.abort();
     let exec = result?;
-    if exec.success() {
-        println!("{}", exec.result_summary);
-    } else {
-        eprintln!(
-            "Hook failed: {}",
+    if !exec.success() {
+        println!("{}", exec.raw_output);
+        anyhow::bail!(
+            "hook failed: {}",
             exec.error.as_deref().unwrap_or("unknown error")
         );
-        println!("{}", exec.raw_output);
     }
+    println!("{}", exec.result_summary);
     Ok(())
 }
 

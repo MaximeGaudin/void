@@ -385,6 +385,7 @@ no unset env -u VOID_HOOK VOID_HOOK=other void contacts
         sb.cmd()
             .args(["hook", "test", "slow"])
             .assert()
+            .failure()
             .stderr(predicate::str::contains("timed out after 3s"));
         assert!(start.elapsed() < Duration::from_secs(25));
         assert_eq!(last_run(&sb)["status"], "timeout");

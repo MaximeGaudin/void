@@ -474,7 +474,7 @@ void hook log --hook email-triage --before 420   # the page before #420
 void hook log --id 42                            # prompt, raw output and actions
 ```
 
-`void hook test` is not a dry run: the agent really runs, and what it archives, drafts or sends is archived, drafted or sent. The run is logged with `trigger_type: "test"`; `void doctor` ignores it. If the agent program cannot be found, the error names it and the `PATH` that was searched, which is often shorter under launchd or systemd than in your terminal.
+`void hook test` is not a dry run: the agent really runs, and what it archives, drafts or sends is archived, drafted or sent. The run is logged with `trigger_type: "test"`; `void doctor` ignores it. The exit code is 1 when the agent fails or is stopped at the time limit. If the agent program cannot be found, the error names it and the `PATH` that was searched, which is often shorter under launchd or systemd than in your terminal.
 
 Each execution has a `status`: `running`, `success`, `failed`, `timeout` (killed at `timeout_secs`) or `interrupted` (void stopped before the end; the daemon marks what a crash left behind when it starts). `success` is `true` for the status `success` only, so it is `false` while a run is in progress. A run dropped because the queue was full is `failed`, with the reason in `error`.
 
