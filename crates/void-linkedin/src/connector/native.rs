@@ -1333,7 +1333,8 @@ impl Walk<'_> {
             });
             metadata.insert("attachments".into(), attachments.collect());
         }
-        let stored = Message {
+        let own = sender_id == self.me.id();
+        let mut stored = Message {
             is_archived: archived,
             sender: sender_id.to_string(),
             sender_name: name.clone(),
@@ -1351,13 +1352,12 @@ impl Walk<'_> {
                 external_id,
             )
         };
+        if own {
+            super::mark_own(&mut stored);
+        }
         let new = self.db.upsert_message(&stored)?;
         if new {
-            let direction = if sender_id == self.me.id() {
-                "sent"
-            } else {
-                "new"
-            };
+            let direction = if own { "sent" } else { "new" };
             let preview: String = body
                 .as_deref()
                 .unwrap_or("[attachment]")
@@ -1542,6 +1542,8 @@ pub(super) mod tests {
         mount_conversation(&server, &messages[..1]).await;
         walk(&client, &db).poll(15).await.unwrap();
 
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
         db.set_conversation_archived("li-2-c", true).unwrap();
         let archive = NewChange {
             conversation_id: "li-2-c".into(),
@@ -1562,6 +1564,8 @@ pub(super) mod tests {
         walk(&client, &db).poll(15).await.unwrap();
         assert!(!is_archived(&db, "bob-2") && !is_archived(&db, "me-2"));
         assert!(db.remote_change("li-2-c").unwrap().is_none());
+        // Nor does it run the hooks, which may have sent it.
+        assert_eq!(runs.settled_runs().await, ["li-bob-2"]);
     }
 
     /// The pages of the archived list, of conversations `(id, at, read)`, each

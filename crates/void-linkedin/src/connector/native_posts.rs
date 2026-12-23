@@ -290,13 +290,14 @@ fn store(
     }
     let who = &comment.commenter;
     // A comment of the user does not bring the post back in the inbox.
-    let archived = who.id() == ctx.me.id()
+    let own = who.id() == ctx.me.id();
+    let archived = own
         && ctx
             .db
             .last_message_in_conversation(&conv.id)?
             .is_some_and(|m| m.is_archived);
     let name = Some(who.title.text.trim()).filter(|n| !n.is_empty());
-    let message = Message {
+    let mut message = Message {
         is_archived: archived,
         sender: who.id().to_string(),
         sender_name: name.map(str::to_string),
@@ -321,12 +322,11 @@ fn store(
             external_id,
         )
     };
+    if own {
+        super::mark_own(&mut message);
+    }
     if ctx.db.upsert_message(&message)? {
-        let direction = if who.id() == ctx.me.id() {
-            "sent"
-        } else {
-            "new"
-        };
+        let direction = if own { "sent" } else { "new" };
         let preview: String = message
             .body
             .as_deref()
@@ -396,13 +396,15 @@ mod tests {
                 "totalSocialActivityCounts": {"numComments": count}}})
     }
 
+    /// Comment 9 is the member's.
     fn comment(id: u32, text: &str, replies: i64) -> serde_json::Value {
+        let who = if id == 9 { "ME" } else { "BOB" };
         json!({
             "entityUrn": format!("urn:li:fsd_comment:({id},urn:li:ugcPost:12)"),
             "createdAt": 1_750_000_000_000_i64 + i64::from(id),
             "commentary": {"text": text},
             "commenter": {"title": {"text": "Bob Lee"}, "urn": "urn:li:member:2",
-                "actor": {"profileUrn": {"entityUrn": "urn:li:fsd_profile:BOB"}}},
+                "actor": {"profileUrn": {"entityUrn": format!("urn:li:fsd_profile:{who}")}}},
             "socialDetail": {
                 "entityUrn": format!("urn:li:fsd_socialDetail:(c{id})"),
                 "totalSocialActivityCounts": {"numComments": replies}}})
@@ -481,6 +483,8 @@ mod tests {
         assert!(get("8").is_some());
         let answer = get("7.9").unwrap();
         assert_eq!(answer.reply_to_id.as_deref(), Some("linkedin_li_comment_7"));
+        assert_eq!(answer.metadata.unwrap()["is_from_me"], true);
+        assert!(question.metadata.unwrap().get("is_from_me").is_none());
         let conv = db.get_conversation("li-post-ugcPost-12").unwrap().unwrap();
         assert_eq!(conv.name.as_deref(), Some("Big news"));
         for other in ["ugcPost-13", "ugcPost-14", "ugcPost-15"] {

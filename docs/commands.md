@@ -123,7 +123,7 @@ Filters combine: a message must meet all of them. The query is optional when the
 | Flag | Keeps the messages |
 |------|--------------------|
 | `--from <name, address or ID>` | sent by this person: every word is in the name (`--from "alice mar"`), or the value is the address or ID (`alice@example.com`, `U0123ABC`), or a whole part of it (`33612345678`, `@example.com`). Case and accents do not matter |
-| `--from-me` | sent by you, when the connector marks your own messages (`metadata.is_from_me`: Gmail, WhatsApp, Telegram, iMessage, and Slack for messages seen live by the sync daemon). The others are not found |
+| `--from-me` | sent by you, when the connector marks your own messages (`metadata.is_from_me`: Gmail, WhatsApp, Telegram, iMessage, LinkedIn, and Slack for messages seen live by the sync daemon). The others are not found |
 | `--conversation <id>` | of this conversation, even if it is muted |
 | `--since <date>`, `--until <date>` | of this period, both days included. See [Dates and times](#dates-and-times) |
 | `--has file\|image\|link` | with an attached file (images, audio and video too, not stickers), an attached image, or an `http(s)` link in the text. Several (`--has file,link`): all of them |

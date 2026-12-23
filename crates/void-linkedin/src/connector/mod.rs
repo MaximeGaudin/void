@@ -20,11 +20,12 @@ mod tests;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::models::{ConnectorType, HealthStatus, Message, MessageContent};
 use void_core::poll::PollHealth;
 use void_core::remote_changes::ApplyChange;
 
@@ -97,6 +98,13 @@ impl LinkedInConnector {
     ) -> Result<Vec<u8>, LinkedInError> {
         media::download_media(&self.client(), message_id, attachment_id).await
     }
+}
+
+/// Mark a message of the user as such: hooks do not run for it, and
+/// `void search --from-me` finds it.
+fn mark_own(message: &mut Message) {
+    let metadata = message.metadata.get_or_insert_with(|| json!({}));
+    metadata["is_from_me"] = true.into();
 }
 
 fn hours_to_secs(hours: u64) -> i64 {

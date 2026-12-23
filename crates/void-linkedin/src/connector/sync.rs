@@ -627,6 +627,9 @@ async fn ingest_message(
     let own = msg.is_sender == Some(true);
     void_msg.is_archived =
         last.is_some_and(|m| m.is_archived && (own || void_msg.timestamp < m.timestamp - 86_400));
+    if own {
+        super::mark_own(&mut void_msg);
+    }
     ctx.db.upsert_message(&void_msg)?;
     if repair {
         return Ok(());
@@ -884,7 +887,15 @@ pub(crate) mod poll_tests {
             };
             match known {
                 3 => assert!(!is_archived("bob1")),
-                2 => assert!(is_archived("me1")),
+                2 => {
+                    assert!(is_archived("me1"));
+                    let own = |id: &str| {
+                        let id = format!("linkedin_li_{id}");
+                        let message = db.find_message_by_external_id("li", &id).unwrap();
+                        message.unwrap().metadata.unwrap()["is_from_me"] == true
+                    };
+                    assert!(own("me1") && !own("bob1"));
+                }
                 _ => assert!(!is_archived("bob2")),
             }
             if known == 3 {
