@@ -296,11 +296,12 @@ impl SlackConnector {
             // are updated: the others were not wanted, or are past retention.
             let mut known = Vec::with_capacity(all_messages.len());
             for msg in all_messages {
+                // Also after the cursor, which live messages do not move.
+                if msg.subtype.as_deref() == Some(TOMBSTONE) {
+                    self.delete_live_message(db, &conv.id, &msg.ts);
+                    continue;
+                }
                 if is_read(&msg.ts) {
-                    if msg.subtype.as_deref() == Some(TOMBSTONE) {
-                        self.delete_live_message(db, &conv.id, &msg.ts);
-                        continue;
-                    }
                     let external_id = super::ids::message_external_id(&conv.id, &msg.ts);
                     if !db.message_exists(&self.connection_id, &external_id)? {
                         continue;

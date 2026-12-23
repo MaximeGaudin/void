@@ -463,9 +463,11 @@ async fn catch_up_reads_again_what_is_just_before_the_cursor() {
     let ts = |ago: i64| format!("{}.000100", now - ago);
     let (parent, quiet, gone, unknown) = (ts(9_000), ts(8_000), ts(7_000), ts(6_000));
     let (cursor, reply) = (ts(5_000), ts(600));
+    // Received live: the cursor is still before it.
+    let gone_live = ts(4_000);
 
     let db = Database::open_in_memory().unwrap();
-    for stored in [&parent, &quiet, &gone, &cursor] {
+    for stored in [&parent, &quiet, &gone, &cursor, &gone_live] {
         seed_message(&db, "C1", stored);
     }
     let key = history_cursor_key("C1");
@@ -476,6 +478,7 @@ async fn catch_up_reads_again_what_is_just_before_the_cursor() {
     Mock::given(path("/conversations.history"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "ok": true, "messages": [
+                {"ts": gone_live, "user": "USLACKBOT", "subtype": "tombstone", "text": "deleted"},
                 {"ts": cursor, "user": "U1", "text": "last"},
                 {"ts": unknown, "user": "U1", "text": "unknown"},
                 {"ts": gone, "user": "USLACKBOT", "subtype": "tombstone", "text": "deleted"},
@@ -504,9 +507,14 @@ async fn catch_up_reads_again_what_is_just_before_the_cursor() {
     assert_eq!(body(&reply).as_deref(), Some("first reply"));
     assert_eq!(body(&quiet).as_deref(), Some("edited"));
     assert_eq!(body(&gone), None);
+    assert_eq!(body(&gone_live), None);
     assert_eq!(body(&unknown), None);
     let after = db.get_sync_state("test-slack", &key).unwrap();
-    assert_eq!(after.as_deref(), Some(cursor.as_str()), "never moves back");
+    assert_eq!(
+        after.as_deref(),
+        Some(gone_live.as_str()),
+        "never moves back"
+    );
 }
 
 /// CH-9: a busy conversation is not read again over the whole two days.
