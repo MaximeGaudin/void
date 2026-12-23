@@ -58,6 +58,9 @@ const USER: &str = "65532:65532";
 /// shorter one is not a secret, and could match anywhere.
 const MIN_SECRET_LEN: usize = 8;
 
+/// Longest account of a run's refused connections in the logs.
+const MAX_NETWORK_CHARS: usize = 1000;
+
 /// What a void command run for a hook printed.
 #[derive(Debug, Default)]
 pub struct CommandOutput {
@@ -190,7 +193,13 @@ impl Run<'_> {
         .await?;
         let network = gateway.stop().await;
         let network: BTreeSet<&str> = network.lines().map(str::trim).collect();
-        let network = Vec::from_iter(network).join(", ");
+        // The agent chooses the names it asks for: they may hold a secret, and
+        // be many.
+        let mut network = hide(&self.secrets, Vec::from_iter(network).join(", "));
+        if let Some((end, _)) = network.char_indices().nth(MAX_NETWORK_CHARS) {
+            network.truncate(end);
+            network.push('…');
+        }
         if !network.is_empty() {
             info!(hook = %self.hook.name, "connections of the hook's container: {network}");
             if let (RunStatus::Failed, Some(error)) = (result.status, &mut result.error) {
@@ -326,19 +335,36 @@ impl Run<'_> {
     /// Hide the values of `env`, which an agent can print, from what is
     /// logged.
     fn redact(&self, mut result: HookExecResult) -> HookExecResult {
-        for (name, value) in &self.secrets {
-            let value = value.to_string_lossy();
-            if value.len() < MIN_SECRET_LEN {
-                continue;
-            }
-            let hidden = format!("[{name}]");
-            let texts = [&mut result.raw_output, &mut result.result_summary];
-            for text in texts.into_iter().chain(&mut result.error) {
-                *text = text.replace(&*value, &hidden);
-            }
+        let texts = [&mut result.raw_output, &mut result.result_summary];
+        for text in texts.into_iter().chain(&mut result.error) {
+            *text = hide(&self.secrets, std::mem::take(text));
         }
         result
     }
+}
+
+/// `text` with the name of each of `secrets` in place of its value.
+fn hide(secrets: &[(&str, OsString)], mut text: String) -> String {
+    for (name, value) in secrets {
+        let value = value.to_string_lossy();
+        if value.len() < MIN_SECRET_LEN {
+            continue;
+        }
+        // Agents print JSON, where a quote or a new line of the value is
+        // escaped, twice when a tool's own JSON is quoted in it.
+        let once = json_escaped(&value);
+        let twice = json_escaped(&once);
+        for form in [twice.as_str(), once.as_str(), &value] {
+            text = text.replace(form, &format!("[{name}]"));
+        }
+    }
+    text
+}
+
+/// `text` as in a JSON string, without the quotes around it.
+fn json_escaped(text: &str) -> String {
+    let json = serde_json::Value::from(text).to_string();
+    json[1..json.len() - 1].to_string()
 }
 
 /// A running gateway. Dropping it ends the channel, and the commands that
@@ -640,6 +666,25 @@ mod tests {
                 ..ContainerRunner::new("image")
             });
             hook
+        }
+    }
+
+    #[test]
+    fn a_secret_is_hidden_as_json_writes_it_too() {
+        let key = "{\"key\": \"a\\nb\"}\n";
+        let secrets = [
+            ("KEY", OsString::from(key)),
+            ("ID", OsString::from("short")),
+        ];
+        let line = |text: &str| serde_json::json!({ "result": text }).to_string();
+        let shown = line(&format!("raw {key} short"));
+        let quoted = line(&shown);
+        for (text, expected) in [
+            (key.to_string(), "[KEY]".to_string()),
+            (shown, line("raw [KEY] short")),
+            (quoted, line(&line("raw [KEY] short"))),
+        ] {
+            assert_eq!(hide(&secrets, text), expected);
         }
     }
 
