@@ -12,6 +12,7 @@ mod media;
 mod ops;
 mod presence;
 mod reaction;
+mod revision;
 mod self_chat;
 mod send;
 mod sync;

@@ -2498,3 +2498,162 @@ fn history_chat(
         ..Default::default()
     }
 }
+
+// -- edits and "delete for everyone" --
+
+const BOB: &str = "33611111111@s.whatsapp.net";
+const CAROL: &str = "33633333333@s.whatsapp.net";
+const GROUP: &str = "120363@g.us";
+
+fn protocol_msg(
+    target: &str,
+    kind: wa_rs_proto::whatsapp::message::protocol_message::Type,
+    edited: Option<WaMessage>,
+) -> WaMessage {
+    WaMessage {
+        protocol_message: Some(Box::new(wa_rs_proto::whatsapp::message::ProtocolMessage {
+            key: Some(wa_rs_proto::whatsapp::MessageKey {
+                id: Some(target.into()),
+                ..Default::default()
+            }),
+            r#type: Some(kind as i32),
+            edited_message: edited.map(Box::new),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn revoke_msg(target: &str) -> WaMessage {
+    use wa_rs_proto::whatsapp::message::protocol_message::Type;
+    protocol_msg(target, Type::Revoke, None)
+}
+
+/// An edit, in the wrapper WhatsApp puts around it.
+fn edit_msg(target: &str, content: WaMessage) -> WaMessage {
+    use wa_rs_proto::whatsapp::message::protocol_message::Type;
+    WaMessage {
+        edited_message: Some(Box::new(
+            wa_rs_proto::whatsapp::message::FutureProofMessage {
+                message: Some(Box::new(protocol_msg(
+                    target,
+                    Type::MessageEdit,
+                    Some(content),
+                ))),
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+/// Handle a live message of connection `c` sent by `sender` (me: `ME`).
+fn live(db: &void_core::db::Database, id: &str, chat: &str, sender: &str, msg: &WaMessage) {
+    let identity = own_identity();
+    let me = identity.is_own_address(sender);
+    let info = live_info(id, chat, sender, me, "x");
+    sync::handle_message(db, "c", msg, &info, &identity).unwrap();
+}
+
+fn stored(db: &void_core::db::Database, id: &str) -> Option<void_core::models::Message> {
+    db.find_message_by_external_id("c", id).unwrap()
+}
+
+const ME: &str = "33600000000@s.whatsapp.net";
+
+#[test]
+fn a_message_deleted_by_its_author_is_deleted() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    for (id, chat, author) in [
+        ("DM", BOB, BOB),
+        ("MINE", BOB, ME),
+        ("GROUP", GROUP, BOB),
+        ("MINE-G", GROUP, ME),
+    ] {
+        live(&db, id, chat, author, &text_msg("oops"));
+        assert!(stored(&db, id).is_some());
+        live(&db, "DEL", chat, author, &revoke_msg(id));
+        assert!(stored(&db, id).is_none(), "{id}");
+        assert!(stored(&db, "DEL").is_none());
+    }
+    // A message that is not stored: nothing to do.
+    live(&db, "DEL", BOB, BOB, &revoke_msg("UNKNOWN"));
+}
+
+#[test]
+fn a_message_is_kept_when_someone_else_deletes_it() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    live(&db, "G", GROUP, BOB, &text_msg("bob"));
+    live(&db, "MINE", BOB, ME, &text_msg("mine"));
+    live(&db, "THEIRS", BOB, BOB, &text_msg("theirs"));
+
+    // Another member of the group, not known to be an admin.
+    live(&db, "D", GROUP, CAROL, &revoke_msg("G"));
+    // The other person of a direct chat, and me for theirs.
+    live(&db, "D", BOB, BOB, &revoke_msg("MINE"));
+    live(&db, "D", BOB, ME, &revoke_msg("THEIRS"));
+    // The author, but from another chat.
+    live(&db, "D", BOB, BOB, &revoke_msg("G"));
+    for id in ["G", "MINE", "THEIRS"] {
+        assert!(stored(&db, id).is_some(), "{id}");
+    }
+
+    let info = live_info("D", GROUP, CAROL, false, "Carol");
+    let revoke = |by_admin| {
+        revision::apply(&db, "c", &revoke_msg("G"), &info, &own_identity(), by_admin).unwrap()
+    };
+    assert_eq!(revoke(false), revision::Outcome::NeedsAdmin);
+    assert_eq!(revoke(true), revision::Outcome::Applied);
+    assert!(stored(&db, "G").is_none());
+
+    // My phone only lets me do it as an admin.
+    live(&db, "G2", GROUP, BOB, &text_msg("bob"));
+    live(&db, "D", GROUP, ME, &revoke_msg("G2"));
+    assert!(stored(&db, "G2").is_none());
+}
+
+#[tokio::test]
+async fn an_edit_updates_the_stored_message_and_nothing_else() {
+    let (db, exec) = db_with_counting_hook();
+    live(&db, "M", GROUP, BOB, &text_msg("helo"));
+    live(&db, "R", GROUP, CAROL, &reaction_msg("M", "👍"));
+    let before = stored(&db, "M").unwrap();
+    db.mark_message_archived(&before.id).unwrap();
+
+    live(&db, "E1", GROUP, BOB, &edit_msg("M", text_msg("hello")));
+    let after = stored(&db, "M").unwrap();
+    assert_eq!(after.body.as_deref(), Some("hello"));
+    assert!(after.is_archived);
+    assert_eq!(after.timestamp, before.timestamp);
+    assert!(after.metadata.unwrap()["edited_at"].is_i64());
+    assert_eq!(reactions_of(&db, "M")[0]["emoji"], "👍");
+
+    // Not by the author, from another chat, of a message that is not stored.
+    live(&db, "E2", GROUP, CAROL, &edit_msg("M", text_msg("forged")));
+    live(&db, "E3", BOB, BOB, &edit_msg("M", text_msg("forged")));
+    live(&db, "E4", GROUP, BOB, &edit_msg("GONE", text_msg("new")));
+    assert_eq!(stored(&db, "M").unwrap().body.as_deref(), Some("hello"));
+    for id in ["E1", "E2", "E3", "E4", "GONE"] {
+        assert!(stored(&db, id).is_none(), "{id}");
+    }
+    assert_eq!(hook_runs_after_settling(&exec).await, 1, "only for M");
+}
+
+/// The edited caption of a photo may come without the photo's keys.
+#[test]
+fn an_edited_caption_keeps_the_download_metadata() {
+    let photo = |caption: &str, media_key| WaMessage {
+        image_message: Some(Box::new(wa_rs_proto::whatsapp::message::ImageMessage {
+            caption: Some(caption.into()),
+            media_key,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    live(&db, "P", BOB, BOB, &photo("sunst", Some(vec![1])));
+    live(&db, "E", BOB, BOB, &edit_msg("P", photo("sunset", None)));
+    let message = stored(&db, "P").unwrap();
+    assert_eq!(message.body.as_deref(), Some("sunset"));
+    assert_eq!(message.media_type.as_deref(), Some("image"));
+    assert!(message.metadata.unwrap()["media_key"].is_string());
+}

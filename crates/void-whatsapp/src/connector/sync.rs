@@ -14,6 +14,7 @@ use super::avatars;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
 use super::jid_alias;
 use super::reaction::own_reaction;
+use super::revision;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 
 /// Returns true for system/protocol messages that have no user-visible content.
@@ -220,6 +221,13 @@ pub(super) fn handle_message(
     info: &MessageInfo,
     own_identity: &OwnIdentity,
 ) -> anyhow::Result<Option<StoredMessageInfo>> {
+    if revision::change_of(msg).is_some() {
+        let outcome = revision::apply(db, connection_id, msg, info, own_identity, false)?;
+        if outcome == revision::Outcome::NeedsAdmin {
+            debug!(msg_id = %info.id, "not deleting a message for someone who is not known to be a group admin");
+        }
+        return Ok(None);
+    }
     if is_system_message(msg) {
         debug!(msg_id = %info.id, "skipping system message");
         return Ok(None);
@@ -232,7 +240,6 @@ pub(super) fn handle_message(
         return Ok(None);
     }
 
-    let raw_chat_jid = info.source.chat.to_string();
     // `sender` carries the device suffix of the stanza's `from`; store the
     // bare user JID, and the same value for my own messages on every path.
     let sender_jid = if info.source.is_from_me {
@@ -241,20 +248,8 @@ pub(super) fn handle_message(
         info.source.sender.to_non_ad().to_string()
     };
     let is_group = info.source.is_group;
-    let is_self = own_identity.is_self_chat(&raw_chat_jid);
-    let chat_jid = if is_group || is_self {
-        raw_chat_jid
-    } else {
-        // The other identity of the chat: the sender's for an inbound DM,
-        // the recipient's for my own.
-        let alt = if info.source.is_from_me {
-            info.source.recipient_alt.as_ref()
-        } else {
-            info.source.sender_alt.as_ref()
-        }
-        .map(|j| j.to_non_ad().to_string());
-        jid_alias::canonical_chat_jid(db, connection_id, &raw_chat_jid, alt.as_deref())
-    };
+    let is_self = own_identity.is_self_chat(&info.source.chat.to_string());
+    let chat_jid = chat_jid_of(db, connection_id, info, own_identity);
 
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
     let msg_ts = info.timestamp.timestamp();
@@ -327,6 +322,28 @@ pub(super) fn handle_message(
         body_preview,
         timestamp: msg_ts,
     }))
+}
+
+/// The JID a live message's chat is filed under.
+pub(super) fn chat_jid_of(
+    db: &Database,
+    connection_id: &str,
+    info: &MessageInfo,
+    own_identity: &OwnIdentity,
+) -> String {
+    let raw_chat_jid = info.source.chat.to_string();
+    if info.source.is_group || own_identity.is_self_chat(&raw_chat_jid) {
+        return raw_chat_jid;
+    }
+    // The other identity of the chat: the sender's for an inbound DM, the
+    // recipient's for my own.
+    let alt = if info.source.is_from_me {
+        info.source.recipient_alt.as_ref()
+    } else {
+        info.source.sender_alt.as_ref()
+    }
+    .map(|j| j.to_non_ad().to_string());
+    jid_alias::canonical_chat_jid(db, connection_id, &raw_chat_jid, alt.as_deref())
 }
 
 pub(super) struct LiveConversationInput<'a> {
