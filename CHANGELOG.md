@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Telegram** — the profile picture of someone who removed it goes away.
 - **Telegram** — a message that Telegram sends again after a restart no longer counts twice as unread.
 - **Telegram** — text messages that Telegram announces in its short form (private chats and small groups), and those sent with `void send` while the daemon runs, are stored. They were dropped, without a trace in the log.
+- **Telegram** — after a long time offline, the messages that Telegram does not send because there are too many are read from the history of each chat: the last 500 per chat and 5,000 in all. They were skipped silently.
 
 ## [1.6.0] - 2026-12-23
 

@@ -2,6 +2,7 @@ mod avatars;
 mod backfill;
 mod connector_trait;
 mod extract;
+mod gaps;
 mod ids;
 mod media;
 mod people;

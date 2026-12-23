@@ -64,10 +64,14 @@ pub(super) async fn run_sync(
     let avatars = super::avatars::Refresher::default();
     let avatars = &avatars;
     let people = &People::default();
+    let gaps = super::gaps::GapWatch::start(db, connection_id, chrono::Utc::now().timestamp());
+    let gaps = &gaps;
     let updates_task = super::update_loop::run_update_loop(
         &mut stream,
         |update: Arc<Update>| async move {
-            handle_update(client, db, connection_id, avatars, people, &update).await
+            handle_update(client, db, connection_id, avatars, people, &update).await?;
+            gaps.seen(chrono::Utc::now().timestamp());
+            Ok(())
         },
         cancel,
         super::update_loop::Backoff::default(),
@@ -76,12 +80,16 @@ pub(super) async fn run_sync(
 
     // The backfill runs alongside the live stream; a fatal stream error ends
     // the sync right away instead of waiting for the backfill.
+    let mut history = super::backfill::ClientHistory { client };
+    let gaps_task = gaps.fill(&mut history, history_cutoff);
+    tokio::pin!(gaps_task);
     tokio::pin!(backfill_task);
     tokio::pin!(updates_task);
     let mut backfill_running = true;
     loop {
         tokio::select! {
             _ = &mut backfill_task, if backfill_running => backfill_running = false,
+            () = &mut gaps_task => {}
             result = &mut updates_task => return result,
         }
     }
