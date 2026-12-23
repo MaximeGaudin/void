@@ -890,9 +890,12 @@ impl Walk<'_> {
             // does a conversation read there.
             for older in page.elements.iter().filter(|c| c.last_activity_at < since) {
                 self.refresh_request(older)?;
-                if !self.is_behind(older, oldest)? {
-                    self.db
-                        .set_unread_count(&self.conversation_id(older), older.unread())?;
+                let id = self.conversation_id(older);
+                let stored = self.db.get_conversation(&id)?;
+                let is_known = |c: Conversation| c.unread_count == Some(older.unread());
+                // Otherwise the count is of messages void has yet to read.
+                if !stored.is_none_or(is_known) && !self.is_behind(older, oldest)? {
+                    self.db.set_unread_count(&id, older.unread())?;
                 }
             }
             complete &= page.skipped == 0;
@@ -2119,6 +2122,32 @@ pub(super) mod tests {
         // void itself never says that something was read.
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    /// The same long after its last message, as long as it is in the page of
+    /// the list that each poll reads.
+    #[tokio::test]
+    async fn an_older_conversation_read_on_linkedin_is_followed() {
+        let server = MockServer::start().await;
+        let at = days_ago(2);
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        known(&db, &["2-c"], at);
+        db.set_unread_count("li-2-c", 1).unwrap();
+        for (key, value) in [("backfill_done", 1), ("after_ms", days_ago(1))] {
+            let key = format!("linkedin_native_{key}");
+            db.set_sync_state("li", &key, &value.to_string()).unwrap();
+        }
+        let element = json!({"lastActivityAt": at, "unreadCount": 0,
+            "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c)"});
+        Mock::given(query_param_contains("queryId", "messengerConversations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerConversationsByCategoryQuery": {"elements": [element]}}})))
+            .mount(&server)
+            .await;
+        walk(&client(&server, 100), &db).poll(15).await.unwrap();
+        let conversation = db.get_conversation("li-2-c").unwrap().unwrap();
+        assert_eq!(conversation.unread_count, Some(0));
     }
 
     /// GH-226: LinkedIn names the sender only; the member's id tells which
