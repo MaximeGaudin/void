@@ -172,6 +172,8 @@ pub(super) async fn run_agent(
         let program = cmd.as_std().get_program().to_string_lossy();
         spawn_error(&program, e)
     })?;
+    // Unknown once the agent has been waited for.
+    let pid = child.id();
     let stdin_writer = child.stdin.take().map(|mut stdin| {
         let prompt = prompt.as_bytes().to_vec();
         tokio::spawn(async move {
@@ -195,8 +197,11 @@ pub(super) async fn run_agent(
         _ = limit => Ended::TimedOut,
         _ = cancel.cancelled() => Ended::Cancelled,
     };
+    // Also after a normal end: what the agent left in the background must not
+    // go on acting for a run that is over.
+    kill_group(pid);
     if !matches!(ended, Ended::Exited(_)) {
-        kill_process_tree(&mut child).await;
+        let _ = child.kill().await;
     }
 
     if let Some(writer) = stdin_writer {
@@ -332,17 +337,19 @@ pub(super) async fn drain(mut reader: Reader) -> String {
     String::from_utf8_lossy(&kept[start..]).into_owned()
 }
 
-/// Kill the agent and, on Unix, every process in its process group.
-async fn kill_process_tree(child: &mut tokio::process::Child) {
+/// Kill every process left in the group of the agent `pid` (Unix).
+fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    if let Some(pid) = pid {
         // The agent leads its own group (`process_group(0)`), so its pid is
-        // the group id. SAFETY: killpg only sends a signal.
+        // the group id, which is not reused while the group has a process.
+        // SAFETY: killpg only sends a signal.
         unsafe {
             libc::killpg(pid as libc::pid_t, libc::SIGKILL);
         }
     }
-    let _ = child.kill().await;
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// Pull a human-readable error message out of a stream-json stdout stream.
