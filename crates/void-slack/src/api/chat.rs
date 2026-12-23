@@ -67,6 +67,21 @@ impl SlackApiClient {
         Ok(result)
     }
 
+    /// Delete a message for everyone. One that Slack no longer has counts as
+    /// deleted: a retried request finds what the first one did.
+    pub async fn chat_delete(&self, channel: &str, ts: &str) -> Result<(), SlackError> {
+        debug!(channel, ts, "slack: chat.delete");
+        let body = serde_json::json!({ "channel": channel, "ts": ts });
+        let url = format!("{}/chat.delete", self.base_url);
+        match self
+            .post_with_retry::<serde_json::Value>(&url, &body, "chat.delete")
+            .await
+        {
+            Err(SlackError::Api(error)) if error.ends_with("message_not_found") => Ok(()),
+            other => other.map(drop),
+        }
+    }
+
     /// Call apps.connections.open with an app-level token to get a WebSocket URL for Socket Mode.
     ///
     /// Goes through the retry helper (429, 5xx, transport errors): opening a

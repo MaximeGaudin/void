@@ -17,6 +17,7 @@ mod emoji;
 mod files;
 pub mod ids;
 mod mapping;
+mod own_messages;
 mod socket_mode;
 mod sync;
 mod users;
@@ -29,6 +30,8 @@ mod download_tests;
 mod emoji_tests;
 #[cfg(test)]
 mod mapping_tests;
+#[cfg(test)]
+mod own_message_tests;
 #[cfg(test)]
 mod reaction_tests;
 #[cfg(test)]
@@ -292,19 +295,6 @@ impl SlackConnector {
             .lock()
             .map(|token| token.is_some())
             .unwrap_or(false)
-    }
-
-    pub async fn edit_message(
-        &self,
-        channel: &str,
-        ts: &str,
-        text: &str,
-    ) -> anyhow::Result<String> {
-        let resp = self
-            .api
-            .chat_update(channel, ids::message_ts(ts), text)
-            .await?;
-        Ok(resp.ts.unwrap_or_default())
     }
 
     pub async fn schedule_message(

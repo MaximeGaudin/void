@@ -21,6 +21,7 @@ inventory::submit! {
         build,
         setup,
         show_config,
+        message_changes: Err("Messages gives other apps no way to do it"),
         ..ConnectorPlugin::DEFAULTS
     }
 }

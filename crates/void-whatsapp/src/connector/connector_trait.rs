@@ -8,6 +8,7 @@ use wa_rs::types::events::Event;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::*;
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use crate::CONNECTOR_ID;
@@ -145,5 +146,17 @@ impl Connector for WhatsAppConnector {
         super::reaction::reaction_emoji(request)?;
         self.ensure_connected().await?;
         Ok(Some(self.react_via_sync(request).await?))
+    }
+
+    async fn edit(&self, request: &EditRequest) -> anyhow::Result<EditedMessage> {
+        super::own_messages::check_edit(request, chrono::Utc::now().timestamp())?;
+        self.ensure_connected().await?;
+        self.edit_via_sync(request).await
+    }
+
+    async fn delete(&self, request: &DeleteRequest) -> anyhow::Result<()> {
+        super::own_messages::check_delete(request, chrono::Utc::now().timestamp())?;
+        self.ensure_connected().await?;
+        self.delete_via_sync(request).await
     }
 }

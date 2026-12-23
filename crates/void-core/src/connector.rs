@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
 use crate::models::{ConnectorType, HealthStatus, Message, MessageContent};
+use crate::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use crate::reactions::{ReactionChange, ReactionRequest};
 use crate::remote_changes::ApplyChange;
 
@@ -175,6 +176,17 @@ pub trait Connector: Send + Sync {
     async fn react(&self, _request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         anyhow::bail!("{} cannot send reactions", self.connector_type())
     }
+
+    /// Give a message the user sent a new text. Default: refused.
+    async fn edit(&self, _request: &EditRequest) -> anyhow::Result<EditedMessage> {
+        anyhow::bail!("{} cannot edit messages", self.connector_type())
+    }
+
+    /// Delete a message the user sent, for everyone unless
+    /// [`DeleteRequest::for_me`]. Default: refused.
+    async fn delete(&self, _request: &DeleteRequest) -> anyhow::Result<()> {
+        anyhow::bail!("{} cannot delete messages", self.connector_type())
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +254,23 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(react.to_string(), "feed cannot send reactions");
+        let edit = EditRequest {
+            external_id: "m".into(),
+            conversation_external_id: "c".into(),
+            sent_at: 1,
+            media_type: None,
+            text: "new".into(),
+        };
+        let edit = feed.edit(&edit).await.unwrap_err();
+        assert_eq!(edit.to_string(), "feed cannot edit messages");
+        let delete = DeleteRequest {
+            external_id: "m".into(),
+            conversation_external_id: "c".into(),
+            sent_at: 1,
+            for_me: false,
+        };
+        let delete = feed.delete(&delete).await.unwrap_err();
+        assert_eq!(delete.to_string(), "feed cannot delete messages");
         feed.mark_read("m", "c").await.unwrap();
         feed.archive("m", "c").await.unwrap();
     }

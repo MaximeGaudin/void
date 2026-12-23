@@ -34,6 +34,8 @@ Reactions work in direct chats and groups (`void react`, see [Reactions](command
 
 Edits and deletions of messages are followed: see [Edited and deleted messages](commands.md#edited-and-deleted-messages). When someone deletes the message of another member of a group, void asks WhatsApp who the admins are, at most once a minute per group, and ignores the deletion if the sender is not one of them or if WhatsApp does not answer.
 
+`void edit` and `void delete` change messages you sent in direct chats and groups, within WhatsApp's time limits: see [Editing and deleting](commands.md#editing-and-deleting-your-messages).
+
 ## Telegram
 
 No external credentials are required to start.
@@ -56,6 +58,10 @@ type = "slack"
 app_token = "xapp-1-..."
 user_token = "xoxp-..."
 ```
+
+### Editing and deleting
+
+`void edit` and `void delete` need the user scope `chat:write`, the one that sends messages: there is nothing to add. The time limits, and whether members may delete their messages, are settings of the workspace. See [Editing and deleting](commands.md#editing-and-deleting-your-messages).
 
 ### Reactions
 

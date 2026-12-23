@@ -180,7 +180,7 @@ fn every_outbound_tool_is_guarded_under_a_hook() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    for expected in ["send", "reply", "forward", "edit"] {
+    for expected in ["send", "reply", "forward", "edit", "delete"] {
         assert!(
             names.contains(&expected),
             "{expected} missing from {names:?}"
@@ -404,7 +404,7 @@ fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
 }
 
 #[test]
-fn react_is_a_tool_with_the_errors_of_the_command() {
+fn react_edit_and_delete_have_the_errors_of_the_command() {
     use void_core::test_fixtures::{make_conversation, make_message};
     let mut mcp = Mcp::start("[[connections]]\nid = \"im\"\ntype = \"imessage\"\n", None);
     let db = void_core::db::Database::open(&mcp.dir.path().join("store").join("void.db")).unwrap();
@@ -422,4 +422,12 @@ fn react_is_a_tool_with_the_errors_of_the_command() {
     );
     let run = mcp.call("run", json!({ "args": ["react", "m1", "--remove"] }));
     assert!(error_of(&run).contains("cannot send reactions"), "{run}");
+
+    let edit = mcp.call("edit", json!({ "message_id": "m1", "message": "x" }));
+    assert!(error_of(&edit).contains("cannot edit iMessage"), "{edit}");
+    let delete = mcp.call("delete", json!({ "message_id": "m1" }));
+    assert!(
+        error_of(&delete).contains("cannot delete iMessage"),
+        "{delete}"
+    );
 }

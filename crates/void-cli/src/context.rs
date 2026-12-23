@@ -286,6 +286,8 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Send(_)
         | Command::Reply(_)
         | Command::React(_)
+        | Command::Edit(_)
+        | Command::Delete(_)
         | Command::Forward(_)
         | Command::Archive(_)
         | Command::Unarchive(_)

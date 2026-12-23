@@ -43,7 +43,7 @@ pub const CONNECTOR_ID: &str = "acme";
 
 Return `ConnectorType::from_static(CONNECTOR_ID)` from `connector_type()`.
 
-A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), and `react` ("acme cannot send reactions").
+A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), `react` ("acme cannot send reactions"), `edit` and `delete`.
 
 When the service says that a message was edited or deleted, keep the row (see `db/message_changes.rs`):
 
@@ -70,6 +70,8 @@ inventory::submit! {
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
         supports_reactions: false, // true when `Connector::react` is implemented
+        // Ok(()) when `Connector::edit` and `delete` are implemented, else why not.
+        message_changes: Err("Acme has no way to do it"),
         session_files,
         build,
         setup,

@@ -6,14 +6,16 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tracing::{debug, info, warn};
 use void_core::models::MessageContent;
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 use wa_rs::client::Client;
-use wa_rs::send::SendOptions;
+use wa_rs::send::{RevokeType, SendOptions};
 use wa_rs::Jid;
 use wa_rs_proto::whatsapp::ContextInfo;
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, upload_and_build_media_message};
+use super::own_messages::{check_chat, check_delete, check_edit};
 use super::reaction::{build_reaction, own_reaction, reaction_emoji};
 use super::self_chat::OwnIdentity;
 use super::send::{address_dm_by_phone, build_wa_message, normalize_recipient, parse_jid};
@@ -75,6 +77,14 @@ impl WhatsAppConnector {
                 Ok(RpcResult::Reacted {
                     change: Some(change),
                 })
+            }
+            RpcMethod::Edit { request } => {
+                let edited = self.edit_via_sync(&request).await?;
+                Ok(RpcResult::Edited { edited })
+            }
+            RpcMethod::Delete { request } => {
+                self.delete_via_sync(&request).await?;
+                Ok(RpcResult::Deleted)
             }
             RpcMethod::DownloadMedia { params } => {
                 let data = self
@@ -234,6 +244,66 @@ impl WhatsAppConnector {
         confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
         super::presence::schedule_unavailable(Arc::clone(&client));
         Ok(own_reaction(&identity, &self.config_id, None, emoji))
+    }
+
+    /// Give a message the user sent a new text.
+    pub(crate) async fn edit_via_sync(
+        &self,
+        request: &EditRequest,
+    ) -> anyhow::Result<EditedMessage> {
+        check_edit(request, chrono::Utc::now().timestamp())?;
+        let content = build_wa_message(&MessageContent::from_text(&request.text), None)?;
+        info!(connection_id = %self.config_id, message_id = %request.external_id, "editing a WhatsApp message via sync");
+        self.change_own_message(
+            &request.conversation_external_id,
+            &request.external_id,
+            |client, jid| async move {
+                client
+                    .edit_message(jid, &request.external_id, content)
+                    .await
+                    .map(drop)
+            },
+        )
+        .await?;
+        Ok(EditedMessage::default())
+    }
+
+    /// Delete a message the user sent, for everyone.
+    pub(crate) async fn delete_via_sync(&self, request: &DeleteRequest) -> anyhow::Result<()> {
+        check_delete(request, chrono::Utc::now().timestamp())?;
+        info!(connection_id = %self.config_id, message_id = %request.external_id, "deleting a WhatsApp message via sync");
+        self.change_own_message(
+            &request.conversation_external_id,
+            &request.external_id,
+            |client, jid| async move {
+                client
+                    .revoke_message(jid, &request.external_id, RevokeType::Sender)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// The send sequence of [`Self::send_to`], for a change of the message
+    /// `message_id` of `chat`.
+    async fn change_own_message<F>(
+        &self,
+        chat: &str,
+        message_id: &str,
+        change: impl FnOnce(Arc<Client>, Jid) -> F,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        let client = self.require_sync_client().await?;
+        let identity = self.own_identity.lock().expect("mutex").clone();
+        precheck(&client, &self.config_id).await?;
+        let (_, jid) = self.address(&client, &identity, chat).await?;
+        check_chat(&jid)?;
+        with_send_timeout(&self.config_id, change(Arc::clone(&client), jid)).await?;
+        confirm_stream_past_write(&client, &self.config_id, message_id).await?;
+        super::presence::schedule_unavailable(client);
+        Ok(())
     }
 
     pub async fn download_media_via_sync(

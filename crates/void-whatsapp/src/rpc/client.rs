@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use void_core::models::MessageContent;
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use super::path::endpoint_path;
@@ -88,21 +89,63 @@ pub async fn react(
         connection_id: connection_id.to_string(),
         method: RpcMethod::React { request },
     };
-    match call(store_path, request).await {
-        Ok(RpcResult::Reacted { change }) => Ok(change),
-        Ok(other) => anyhow::bail!("unexpected RPC result for react: {other:?}"),
-        // A daemon hangs up on a method it does not know.
-        Err(e)
-            if e.downcast_ref::<serde_json::Error>()
-                .is_some_and(serde_json::Error::is_eof) =>
-        {
-            anyhow::bail!(
-                "the sync daemon cannot send reactions: it runs an older version of void. \
-                 Restart it with `void sync --restart`."
-            )
-        }
-        Err(e) => Err(e),
+    match call_recent(store_path, request, "send reactions").await? {
+        RpcResult::Reacted { change } => Ok(change),
+        other => anyhow::bail!("unexpected RPC result for react: {other:?}"),
     }
+}
+
+/// Edit a message the user sent through the daemon's connection.
+pub async fn edit(
+    store_path: &Path,
+    connection_id: &str,
+    request: EditRequest,
+) -> anyhow::Result<EditedMessage> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::Edit { request },
+    };
+    match call_recent(store_path, request, "edit messages").await? {
+        RpcResult::Edited { edited } => Ok(edited),
+        other => anyhow::bail!("unexpected RPC result for edit: {other:?}"),
+    }
+}
+
+/// Delete a message the user sent through the daemon's connection.
+pub async fn delete(
+    store_path: &Path,
+    connection_id: &str,
+    request: DeleteRequest,
+) -> anyhow::Result<()> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::Delete { request },
+    };
+    match call_recent(store_path, request, "delete messages").await? {
+        RpcResult::Deleted => Ok(()),
+        other => anyhow::bail!("unexpected RPC result for delete: {other:?}"),
+    }
+}
+
+/// [`call`] with a method that daemons of an earlier version do not know: they
+/// hang up on it. `what` completes "the sync daemon cannot".
+async fn call_recent(
+    store_path: &Path,
+    request: RpcRequest,
+    what: &str,
+) -> anyhow::Result<RpcResult> {
+    call(store_path, request).await.map_err(|e| {
+        let hung_up = e
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(serde_json::Error::is_eof);
+        if !hung_up {
+            return e;
+        }
+        anyhow::anyhow!(
+            "the sync daemon cannot {what}: it runs an older version of void. \
+             Restart it with `void sync --restart`."
+        )
+    })
 }
 
 pub async fn download_media(

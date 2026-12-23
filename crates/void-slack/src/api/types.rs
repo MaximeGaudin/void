@@ -231,6 +231,9 @@ pub struct ChatUpdateResponse {
     pub channel: Option<String>,
     pub ts: Option<String>,
     pub text: Option<String>,
+    /// The new version. Left as it is: the edit is done, whatever its shape.
+    #[serde(default)]
+    pub message: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]

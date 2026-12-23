@@ -55,6 +55,9 @@ pub struct ConnectorPlugin {
     pub supports_scheduling: bool,
     /// The connector implements `Connector::react`.
     pub supports_reactions: bool,
+    /// Whether the connector implements `Connector::edit` and
+    /// `Connector::delete`; `Err` says in a sentence why it cannot.
+    pub message_changes: Result<(), &'static str>,
     /// Asks the user for new credentials during "Re-authenticate a
     /// connection" and stores them in the connection's settings. `None`:
     /// the generic flow (OAuth, pairing) re-runs authentication.
@@ -72,7 +75,7 @@ pub struct ConnectorPlugin {
 impl ConnectorPlugin {
     /// Defaults for the optional parts of a plugin, for struct-update syntax
     /// in `inventory::submit!` (`..ConnectorPlugin::DEFAULTS`): no session
-    /// files, no settings to validate, nothing extra to show, no scheduling or reactions,
+    /// files, no settings to validate, nothing extra to show, no scheduling, reactions or changes to sent messages,
     /// no daemon RPC, generic re-authentication. `id`, `aliases`,
     /// `menu_label`, `badge`, `build` and `setup` must always be given.
     pub const DEFAULTS: ConnectorPlugin = ConnectorPlugin {
@@ -84,6 +87,7 @@ impl ConnectorPlugin {
         reply_id_style: ReplyIdStyle::MsgOnly,
         supports_scheduling: false,
         supports_reactions: false,
+        message_changes: Err("void has no way to do it on this service"),
         reauth_prompt: None,
         reauth: None,
         session_files: |_, _| Vec::new(),

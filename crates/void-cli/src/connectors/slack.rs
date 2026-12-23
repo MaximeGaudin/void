@@ -18,6 +18,7 @@ inventory::submit! {
         badge: "SL",
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_reactions: true,
+        message_changes: Ok(()),
         supports_scheduling: true,
         reauth_prompt: Some(reauth_prompt),
         build,
