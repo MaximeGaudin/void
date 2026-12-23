@@ -284,11 +284,16 @@ pub fn run() -> anyhow::Result<()> {
         cli.local_store,
     )?;
 
+    if !context::is_remote() {
+        crate::service::attach::sweep(&context::store_path());
+    }
+
     // What a hook's agent does is checked against the hook's permissions and
     // recorded in the journal of its run.
     let recorder =
         crate::service::journal::Recorder::begin(cli.command.as_ref(), context::open_db_writable)?;
     let result = crate::service::container::check_command(cli.command.as_ref(), &matches)
+        .and_then(|()| crate::service::attach::check_command(cli.command.as_ref()))
         .and_then(|()| dispatch(cli, &recorder));
     recorder.finish(&result);
     result
@@ -337,12 +342,10 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
                 // Local times are resolved on the client, whose time zone
                 // the remote host may not share.
                 let times = client_resolved_times(cmd)?;
-                if !times.is_empty() {
-                    context::proxy_current_command_with(|args| {
-                        commands::time_args::rewrite_flag_values(args, &times)
-                    })?;
-                }
-                context::proxy_current_command()?;
+                context::proxy_current_command(|args| {
+                    let args = commands::time_args::rewrite_flag_values(args, &times);
+                    crate::service::attach::proxied_args(cmd, args)
+                })?;
             }
         }
     }

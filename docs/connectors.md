@@ -176,7 +176,7 @@ The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable 
 
 Conversation ids differ from Unipile's: a connection that changes mode keeps its old conversations and gets new ones.
 
-- **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB. Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
+- **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB, one per message (see [Files](commands.md#files)). Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it.
 - **Message requests** — unanswered requests are kept whatever their age, and `retention_days` does not delete them. Their conversation and their messages have `message_request: true` in `metadata` until they are answered. The ones older than `linkedin_backfill_days` are looked for after the first sync, in the focused and "Other" lists; a request answered on linkedin.com loses the mark within a week.

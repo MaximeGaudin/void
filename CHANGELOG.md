@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Slack** — `void slack emoji` lists the workspace's own emoji with the link to their image, aliases resolved, so that a client can show them in reactions and offer them (#237). `--search` and `--connection` filter, `--standard` lists the standard emoji under every name Slack gives them. The list is read from the store; `void sync` reads it from Slack once a day and when it changes. This needs the user scope `emoji:read`: without it, `void doctor` says how to add it and the rest works as before. See [Custom emoji](docs/connectors.md#custom-emoji).
 - **Gmail** — `void gmail draft send <draft-id>` sends a draft as it is in Gmail, with its thread, attachments and formatting, and Gmail removes it from the drafts (#235). `--if-unchanged <message-id>` refuses when the draft was changed since you read it. No new login is needed. For a hook it is a send: it needs `allow_send`, its recipients (To, Cc and Bcc) must be allowed, and a hook that lists `gmail draft` in `commands` does not get it; list `gmail draft send`. See docs/hooks.md.
+- **Messages** — `void send` and `void reply` take a file from stdin, with `--file - --file-name photo.jpg` and optionally `--file-type image/jpeg`, on Slack, Gmail, WhatsApp, Telegram, LinkedIn and iMessage (#229). It works with a remote store, and no copy is left, on either machine. Agents of hooks and MCP clients cannot use it. See [Files](docs/commands.md#files).
+- **Messages** — `--file` can be repeated on `void send` and `void reply` (#229). Slack and Gmail put the files in one message; the other services get one message per file, the text with the first. The result then has `ids` and `messages`; when a message fails after others were sent, `status` is `partial` and the exit code is not 0. The MCP tools take a list in `file`.
+
+### Changed
+
+- **Messages** — the size of files is checked against the limit of the service before anything is sent, and the error gives the limit (#229).
+- **Gmail** — an attachment has the MIME type of its file name, not `application/octet-stream` (#229).
+- **Telegram** — an image over 10 MB is sent as a document, because Telegram refuses it as a photo (#229).
+- **Hooks** — a command that sends several messages counts for as many changes in `max_actions` (#229).
+
+### Fixed
+
+- **Messages** — `--file` on a service that cannot carry files, such as Reddit, is an error; the file was dropped without a word (#229).
 
 ## [1.6.0] - 2026-12-23
 

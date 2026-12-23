@@ -20,7 +20,7 @@ mod sync;
 mod tests;
 
 // Re-export public API for external crates
-pub use media::MAX_TRANSFER_TIMEOUT;
+pub use media::{MAX_TRANSFER_TIMEOUT, MAX_UPLOAD_BYTES};
 pub use self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 pub use send::{normalize_phone, normalize_recipient, parse_jid};
 

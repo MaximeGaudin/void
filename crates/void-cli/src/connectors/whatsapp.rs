@@ -13,6 +13,9 @@ inventory::submit! {
         aliases: &["whatsapp", "wa"],
         menu_label: "WhatsApp",
         badge: "WA",
+        files: Some(super::FileLimits::one_per_message(Some(
+            void_whatsapp::connector::MAX_UPLOAD_BYTES,
+        ))),
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_reactions: true,
         session_files,

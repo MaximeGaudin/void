@@ -15,6 +15,9 @@ inventory::submit! {
         aliases: &["telegram", "tg"],
         menu_label: "Telegram",
         badge: "TG",
+        files: Some(super::FileLimits::one_per_message(Some(
+            void_telegram::connector::MAX_UPLOAD_BYTES,
+        ))),
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_reactions: true,
         session_files,

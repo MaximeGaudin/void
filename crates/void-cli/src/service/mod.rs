@@ -1,5 +1,6 @@
 //! Shared business logic for CLI commands and the upcoming MCP server.
 
+pub mod attach;
 pub mod container;
 pub mod describe;
 pub mod exec;

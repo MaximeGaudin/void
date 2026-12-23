@@ -322,3 +322,14 @@ fn a_hook_may_not_switch_to_another_config() {
     let out = agent(None);
     assert!(out.status.success(), "{out:?}");
 }
+
+/// An agent has no business sending its stdin, whatever its hook allows.
+#[test]
+fn a_file_on_stdin_is_refused_to_agents() {
+    let env = env_with_config("[hooks]\nallow_send = true\n");
+    let file = ["--file", "-", "--file-name", "a.txt"];
+    for args in [SEND, REPLY] {
+        let (ok, err) = run(&env, Some("h"), &[args, &file].concat());
+        assert!(!ok && err.contains("`--file -` refused"), "{err}");
+    }
+}

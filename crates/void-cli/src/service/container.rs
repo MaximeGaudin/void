@@ -161,6 +161,9 @@ mod tests {
                     "config",
                     "index",
                     "file_index",
+                    // Of a file on stdin, refused with `--file -`.
+                    "file_name",
+                    "file_type",
                     "reference",
                     "convert",
                 ];

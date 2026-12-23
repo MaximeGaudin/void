@@ -72,6 +72,7 @@ Noise never reaches the inbox in the first place: `void mute` (or `ignore_conver
 void send --via slack --to "#general" --message "Hello team"
 void send --via whatsapp --to "Alice" --message "Running 5 min late"
 void send --via telegram --to "Notes" --file ./screenshot.png
+cat photo.jpg | void reply <id> --message "Here it is" --file - --file-name photo.jpg
 void send --via imessage --to "+33612345678" --message "On my way"
 void send --via ntfy --message "Build done" --priority high    # push notification
 

@@ -10,8 +10,7 @@ use super::WhatsAppConnector;
 
 /// Maps a file name to the wa_rs MediaType and the MIME announced for it.
 ///
-/// Callers never pass a MIME type (no CLI path sets one), so the extension
-/// alone decides.
+/// See [`name_for_type`] for a file whose MIME type is given.
 pub(crate) fn determine_media_type(filename: &str) -> (WaMediaType, &'static str) {
     let ext = std::path::Path::new(filename)
         .extension()
@@ -47,6 +46,30 @@ pub(crate) fn determine_media_type(filename: &str) -> (WaMediaType, &'static str
         "wav" => (WaMediaType::Document, "audio/wav"),
         "pdf" => (WaMediaType::Document, "application/pdf"),
         _ => (WaMediaType::Document, "application/octet-stream"),
+    }
+}
+
+/// The name that [`determine_media_type`] must go by: the file's own, or one
+/// with the extension of the given MIME type. A type WhatsApp does not show
+/// inline gives a name without extension, so a document.
+pub(crate) fn name_for_type<'a>(
+    filename: &'a str,
+    mime_type: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    const EXTENSIONS: [&str; 12] = [
+        "jpg", "png", "gif", "webp", "heic", "heif", "mp4", "3gp", "ogg", "mp3", "m4a", "pdf",
+    ];
+    let Some(mime) = mime_type else {
+        return filename.into();
+    };
+    let mime = mime.split(';').next().unwrap_or_default().trim();
+    let known = EXTENSIONS.iter().find(|ext| {
+        let own = determine_media_type(&format!("f.{ext}")).1;
+        own.split(';').next() == Some(mime) || format!("image/{ext}") == mime
+    });
+    match known {
+        Some(ext) => format!("file.{ext}").into(),
+        None => "file".into(),
     }
 }
 
@@ -206,7 +229,7 @@ pub(crate) fn transfer_timeout(bytes: u64) -> std::time::Duration {
 
 /// Largest file WhatsApp accepts (documents; 2 GB). Checked before reading
 /// the file: the whole file is held in memory for encryption and upload.
-pub(crate) const MAX_UPLOAD_BYTES: u64 = 2_000_000_000;
+pub const MAX_UPLOAD_BYTES: u64 = 2_000_000_000;
 
 /// What will be uploaded, and as what.
 #[derive(Debug)]
@@ -281,6 +304,7 @@ pub(crate) fn prepare_media(filename: &str, data: Vec<u8>) -> PreparedMedia {
 pub(crate) async fn upload_and_build_media_message(
     client: &Client,
     path: &std::path::Path,
+    mime_type: Option<&str>,
     caption: Option<&str>,
     context_info: Option<ContextInfo>,
 ) -> anyhow::Result<WaMessage> {
@@ -303,11 +327,14 @@ pub(crate) async fn upload_and_build_media_message(
     let PreparedMedia {
         media_type,
         data,
-        mime,
+        mut mime,
         width,
         height,
         thumbnail,
-    } = prepare_media(filename, data);
+    } = prepare_media(&name_for_type(filename, mime_type), data);
+    if let Some(given) = mime_type.filter(|_| media_type == WaMediaType::Document) {
+        mime = given.to_string();
+    }
 
     let limit = transfer_timeout(data.len() as u64);
     let upload = tokio::time::timeout(limit, client.upload(data, media_type))

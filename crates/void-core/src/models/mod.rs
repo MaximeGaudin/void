@@ -11,7 +11,7 @@ pub use calendar::CalendarEvent;
 pub use connector::ConnectorType;
 pub use contact::{Contact, SyncState};
 pub use conversation::{Conversation, ConversationKind};
-pub use health::{HealthStatus, MessageContent};
+pub use health::{AttachedFile, HealthStatus, MessageContent};
 pub use message::{parse_reply_id, Message};
 pub use snooze::Snooze;
 

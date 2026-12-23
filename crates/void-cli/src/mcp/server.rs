@@ -902,7 +902,7 @@ mod tests {
             crate::output::join_list(&send.bcc).as_deref(),
             Some("d@x.com")
         );
-        assert_eq!(send.file.as_deref(), Some("/tmp/f.pdf"));
+        assert_eq!(send.files.file, ["/tmp/f.pdf"]);
         assert_eq!(send.at.as_deref(), Some("tomorrow 9:00"));
         // Minimal payload: optional fields absent or null, defaults as before.
         let send: SendArgs = serde_json::from_value(json!({
@@ -923,7 +923,7 @@ mod tests {
             (reply.message_id.as_str(), reply.message.as_str()),
             ("m1", "ok")
         );
-        assert_eq!(reply.file.as_deref(), Some("f"));
+        assert_eq!(reply.files.file, ["f"]);
         assert!(reply.in_thread && reply.signature);
         assert_eq!(reply.signature_from.as_deref(), Some("s"));
         assert_eq!(
