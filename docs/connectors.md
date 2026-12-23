@@ -518,7 +518,7 @@ Each stream is one conversation:
 - **Devices** — one message per linked device, rewritten on each poll: model, kind, battery level
   (`high`/`medium`/`low`, Withings gives no percentage) and last session
 
-Every raw field is kept in the message metadata, so `void messages --json` gives you the numbers
+Every raw field is kept in the message metadata, so `void messages <conversation-id>` gives you the numbers
 without re-parsing the rendered line.
 
 Measurements a scale could not attribute to a user (someone else stepped on it) are skipped. The
