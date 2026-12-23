@@ -224,6 +224,7 @@ pub const SYNC_DEFAULTS: &[(&str, u64)] = &[
     ("reddit_poll_interval_secs", 3600),
     ("linkedin_poll_interval_secs", 30 * 60),
     ("linkedin_backfill_days", 15),
+    ("linkedin_full_comment_walk_hours", 6),
     ("github_poll_interval_secs", 120),
     ("retention_days", 15),
 ];
@@ -276,6 +277,14 @@ impl SyncConfig {
     /// Days of LinkedIn history fetched on the first sync (default 15).
     pub fn linkedin_backfill_days(&self) -> u64 {
         self.u64_or_default("linkedin_backfill_days")
+    }
+
+    /// Hours after which every LinkedIn post's comments are walked again even
+    /// when its `comment_counter` did not change (default 6). Between two full
+    /// walks a post whose counter is unchanged is skipped. `0` walks every
+    /// post on every poll.
+    pub fn linkedin_full_comment_walk_hours(&self) -> u64 {
+        self.u64_or_default("linkedin_full_comment_walk_hours")
     }
 
     /// Delete stored messages older than this many days. `0` keeps everything.

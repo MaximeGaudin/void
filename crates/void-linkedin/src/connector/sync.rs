@@ -46,6 +46,7 @@ pub(super) async fn run_sync(
     connection_id: &str,
     poll_interval_secs: u64,
     backfill_days: u64,
+    full_comment_walk_secs: i64,
     health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
@@ -63,7 +64,10 @@ pub(super) async fn run_sync(
             account_id,
             db,
             connection_id,
-            backfill_days,
+            PostsWindow {
+                backfill_days,
+                full_comment_walk_secs,
+            },
             &mut profile_cache,
             &ctx,
         )
@@ -77,15 +81,35 @@ pub(super) async fn run_sync(
     .await
 }
 
+/// How far back posts are read, and how often an unchanged post is walked
+/// again (POLL-17).
+#[derive(Clone, Copy)]
+pub(super) struct PostsWindow {
+    pub backfill_days: u64,
+    pub full_comment_walk_secs: i64,
+}
+
+#[cfg(test)]
+impl PostsWindow {
+    /// `days` of posts, full walks at the default interval.
+    pub(super) fn days(backfill_days: u64) -> Self {
+        Self {
+            backfill_days,
+            full_comment_walk_secs: 6 * 3600,
+        }
+    }
+}
+
 async fn poll_once(
     client: &UnipileClient,
     account_id: &str,
     db: &Arc<Database>,
     connection_id: &str,
-    backfill_days: u64,
+    window: PostsWindow,
     profile_cache: &mut ProfileCache,
     ctx: &PollContext,
 ) -> anyhow::Result<()> {
+    let backfill_days = window.backfill_days;
     let cancel = &ctx.cancel;
     if db.get_sync_state(connection_id, "backfill_done")?.is_none() {
         info!(
@@ -119,7 +143,7 @@ async fn poll_once(
             account_id,
             db,
             connection_id,
-            backfill_days,
+            window,
             profile_cache,
             cancel,
         )
@@ -132,7 +156,7 @@ async fn poll_once(
             db,
             connection_id,
             after.as_deref(),
-            backfill_days,
+            window,
             profile_cache,
             cancel,
         )
@@ -226,10 +250,11 @@ async fn catch_up_all(
     account_id: &str,
     db: &Arc<Database>,
     connection_id: &str,
-    backfill_days: u64,
+    window: PostsWindow,
     profile_cache: &mut ProfileCache,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
+    let backfill_days = window.backfill_days;
     let after = effective_after_iso(db, connection_id, backfill_days)
         .unwrap_or_else(|| backfill_cutoff_iso(backfill_days));
     void_core::status!("[linkedin:{connection_id}] catch-up — syncing chats since {after}");
@@ -250,7 +275,7 @@ async fn catch_up_all(
         account_id,
         db,
         connection_id,
-        backfill_days,
+        window,
         profile_cache,
         cancel,
     )
@@ -356,10 +381,11 @@ async fn sync_incremental(
     db: &Arc<Database>,
     connection_id: &str,
     after: Option<&str>,
-    backfill_days: u64,
+    window: PostsWindow,
     profile_cache: &mut ProfileCache,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
+    let backfill_days = window.backfill_days;
     // The same chat walk as a catch-up, without the progress bar.
     let after = after
         .map(str::to_string)
@@ -381,7 +407,7 @@ async fn sync_incremental(
         account_id,
         db,
         connection_id,
-        backfill_days,
+        window,
         profile_cache,
         cancel,
     )
@@ -630,7 +656,7 @@ pub(crate) mod poll_tests {
             &db,
             "li",
             after.as_deref(),
-            15,
+            PostsWindow::days(15),
             &mut cache,
             &cancel,
         )
@@ -673,13 +699,13 @@ pub(crate) mod poll_tests {
         };
         let c = client(&server);
 
-        poll_once(&c, "acc", &db, "li", 15, &mut cache, &ctx(true))
+        poll_once(&c, "acc", &db, "li", PostsWindow::days(15), &mut cache, &ctx(true))
             .await
             .unwrap();
         assert!(db.message_exists("li", "linkedin_li_a1").unwrap());
         assert!(runs.settled_runs().await.is_empty());
 
-        poll_once(&c, "acc", &db, "li", 15, &mut cache, &ctx(false))
+        poll_once(&c, "acc", &db, "li", PostsWindow::days(15), &mut cache, &ctx(false))
             .await
             .unwrap();
         assert_eq!(runs.settled_runs().await, vec!["li-a2".to_string()]);
@@ -721,7 +747,7 @@ pub(crate) mod poll_tests {
             &db,
             "li",
             after.as_deref(),
-            15,
+            PostsWindow::days(15),
             &mut cache,
             &cancel,
         )
@@ -734,7 +760,7 @@ pub(crate) mod poll_tests {
             after.as_str() <= b_ts.as_str(),
             "cursor {after} skips B's message {b_ts}"
         );
-        sync_incremental(&c, "acc", &db, "li", Some(&after), 15, &mut cache, &cancel)
+        sync_incremental(&c, "acc", &db, "li", Some(&after), PostsWindow::days(15), &mut cache, &cancel)
             .await
             .unwrap();
         assert!(db.message_exists("li", "linkedin_li_b1").unwrap());

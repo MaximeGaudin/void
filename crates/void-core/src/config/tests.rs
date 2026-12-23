@@ -477,6 +477,7 @@ fn sync_config_linkedin_defaults() {
     let sync = SyncConfig::default();
     assert_eq!(sync.poll_interval_secs("linkedin", 1800), 30 * 60);
     assert_eq!(sync.linkedin_backfill_days(), 15);
+    assert_eq!(sync.linkedin_full_comment_walk_hours(), 6);
 }
 
 #[test]

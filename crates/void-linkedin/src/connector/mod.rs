@@ -29,8 +29,12 @@ pub struct LinkedInConnector {
     account_id: String,
     poll_interval_secs: u64,
     backfill_days: u64,
+    full_comment_walk_secs: i64,
     health: PollHealth,
 }
+
+/// Default for [`LinkedInConnector::with_full_comment_walk_hours`].
+pub const DEFAULT_FULL_COMMENT_WALK_HOURS: u64 = 6;
 
 impl LinkedInConnector {
     pub fn new(
@@ -48,8 +52,19 @@ impl LinkedInConnector {
             account_id: account_id.to_string(),
             poll_interval_secs,
             backfill_days,
+            full_comment_walk_secs: hours_to_secs(DEFAULT_FULL_COMMENT_WALK_HOURS),
             health: PollHealth::new(),
         }
+    }
+
+    /// Walk every post's comments at least once per `hours`, even when its
+    /// `comment_counter` did not change (`linkedin_full_comment_walk_hours`).
+    /// Unipile does not say whether that counter includes replies, so the
+    /// counter alone cannot be trusted to announce every new reply. `0`
+    /// walks every post on every poll.
+    pub fn with_full_comment_walk_hours(mut self, hours: u64) -> Self {
+        self.full_comment_walk_secs = hours_to_secs(hours);
+        self
     }
 
     fn client(&self) -> UnipileClient {
@@ -63,6 +78,10 @@ impl LinkedInConnector {
     ) -> Result<Vec<u8>, LinkedInError> {
         media::download_media(&self.client(), message_id, attachment_id).await
     }
+}
+
+fn hours_to_secs(hours: u64) -> i64 {
+    i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX)
 }
 
 #[async_trait]
@@ -101,6 +120,7 @@ impl Connector for LinkedInConnector {
             &self.config_id,
             self.poll_interval_secs,
             self.backfill_days,
+            self.full_comment_walk_secs,
             self.health.clone(),
             cancel,
         )

@@ -206,7 +206,10 @@ fn check_sync(value: &toml::Value, known_connectors: &[&str], out: &mut Vec<Conf
     let min_poll = crate::poll::MIN_POLL_INTERVAL.as_secs() as i64;
     for (key, v) in table {
         let path = format!("sync.{key}");
-        if key == "retention_days" || key == "linkedin_backfill_days" {
+        if matches!(
+            key.as_str(),
+            "retention_days" | "linkedin_backfill_days" | "linkedin_full_comment_walk_hours"
+        ) {
             check_value(out, &path, v, Kind::Int(0));
             continue;
         }

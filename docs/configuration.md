@@ -39,6 +39,7 @@ hackernews_poll_interval_secs = 3600
 reddit_poll_interval_secs = 3600
 linkedin_poll_interval_secs = 1800
 linkedin_backfill_days = 15
+linkedin_full_comment_walk_hours = 6
 retention_days = 15
 github_poll_interval_secs = 120
 circleback_poll_interval_secs = 900
@@ -133,6 +134,7 @@ An interval below 10 seconds (including `0`) is raised to 10 seconds, with a war
 | `reddit_poll_interval_secs` | 3600 |
 | `linkedin_poll_interval_secs` | 1800 |
 | `linkedin_backfill_days` | 15 |
+| `linkedin_full_comment_walk_hours` | 6 (a LinkedIn post whose comment count did not change is not re-read between two full walks; `0` re-reads every post on every poll) |
 | `retention_days` | 15 |
 | `github_poll_interval_secs` | 120 (GitHub's `X-Poll-Interval` wins when it is longer) |
 | `circleback_poll_interval_secs` | 900 |

@@ -62,7 +62,8 @@ pub(crate) fn build_linkedin(
         &account_id,
         sync.poll_interval_secs(void_linkedin::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS),
         sync.linkedin_backfill_days(),
-    ))
+    )
+    .with_full_comment_walk_hours(sync.linkedin_full_comment_walk_hours()))
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {
