@@ -57,6 +57,11 @@ const FROM_KEY: &str = "linkedin_native_from_";
 const REST_KEY: &str = "linkedin_native_rest_";
 const SHOWN_KEY: &str = "linkedin_native_shown_";
 
+/// A conversation cut after that many pages goes on from there, even if some
+/// messages could not be read: starting over could take all the requests of
+/// each hour, and never end.
+const MANY_PAGES: u32 = 10;
+
 /// Pages of older archived conversations looked at each day, to find those
 /// archived on LinkedIn since void read them.
 const OLDER_ARCHIVED_PAGES: u32 = 5;
@@ -478,6 +483,9 @@ struct Rest {
     /// Left by the reading of the history, which only uses spare requests.
     #[serde(default)]
     history: bool,
+    /// Messages that came since the conversation was last read.
+    #[serde(default)]
+    news: bool,
 }
 
 /// What the daemon remembers from a poll to the next, until it stops.
@@ -528,6 +536,8 @@ struct Reading<'a> {
     history: bool,
     /// Whether nothing of it was read before.
     first: bool,
+    /// Messages before that time are history, whenever they are read.
+    news_from: i64,
 }
 
 /// What a reading leaves.
@@ -681,9 +691,15 @@ impl Walk<'_> {
         let started = chrono::Utc::now().timestamp_millis();
         let watermark_key = format!("{key}_after_ms");
         let (recent_key, unreadable_key) = (format!("{key}_recent_ms"), unreadable_key(key));
-        let since = self
-            .number(&watermark_key)?
-            .map_or(oldest, |mark| mark.max(oldest));
+        let mark = self.number(&watermark_key)?;
+        // The first time, the rest of a larger window is left to
+        // `native_history`, which goes on page by page: each poll of this walk
+        // starts with the first one, and would have too many to get through.
+        let oldest = match mark {
+            Some(_) => oldest,
+            None => oldest.max(days_ago(DEFAULT_BACKFILL_DAYS)),
+        };
+        let since = mark.map_or(oldest, |mark| mark.max(oldest));
         let recent = match self.number(&unreadable_key)? {
             Some(until) if until > started => self.number(&recent_key)?,
             _ => None,
@@ -951,6 +967,7 @@ impl Walk<'_> {
             category,
             history,
             first,
+            news_from: if first { self.last_walk(category)? } else { 0 },
         };
         let newer = !(history && !first) && seen < conversation.last_activity_at;
         if !newer && !rewind && !has_rest {
@@ -963,12 +980,14 @@ impl Walk<'_> {
                     before: seen + 1,
                     since: oldest,
                     history,
+                    news: false,
                 }
             } else {
                 Rest {
                     before: chrono::Utc::now().timestamp_millis(),
                     since: oldest.max(seen.saturating_sub(OVERLAP_MS)),
                     history,
+                    news: !first,
                 }
             };
             let (left, stopped) = self.read(&reading, span, rewind).await?;
@@ -999,9 +1018,12 @@ impl Walk<'_> {
             if history && !self.client.has_spare_reads().await {
                 return Ok(Synced::Cut);
             }
-            // Old by now: no hook.
             let read = self.read(&reading, rests[i], true);
-            let (left, stopped) = void_core::hooks::without_hooks(read).await?;
+            let (left, stopped) = if rests[i].news {
+                read.await?
+            } else {
+                void_core::hooks::without_hooks(read).await?
+            };
             match left {
                 Left::Unreadable => return stopped.map_or(Ok(Synced::Partly), Err),
                 Left::Nothing => {
@@ -1018,6 +1040,18 @@ impl Walk<'_> {
             }
         }
         Ok(Synced::Read)
+    }
+
+    /// When the list was last read to its end. A conversation of the period
+    /// before, that void does not know, is one the history has yet to read.
+    fn last_walk(&self, category: Category) -> anyhow::Result<i64> {
+        let mut parts = SCHEDULE.iter();
+        let list = parts.find(|s| s.part == Part::Conversations(category));
+        let mark = match list {
+            Some(list) => self.number(&format!("{}_after_ms", list.key))?,
+            None => None,
+        };
+        Ok(mark.unwrap_or_else(|| days_ago(1)))
     }
 
     fn rests(&self, id: &str) -> anyhow::Result<Vec<Rest>> {
@@ -1043,8 +1077,8 @@ impl Walk<'_> {
     /// has to stop after the first page, what was read is stored, and the
     /// error, if there is one, comes with the rest.
     ///
-    /// `old`: they come after more recent ones, and change nothing of where
-    /// the conversation is.
+    /// `old`: they are read after more recent ones, and change nothing of
+    /// where the conversation is.
     async fn read(
         &self,
         reading: &Reading<'_>,
@@ -1056,6 +1090,7 @@ impl Walk<'_> {
         let mut page = self.client.messages_before(urn, span.before).await?;
         let mut cursor: Option<String> = None;
         let mut skipped = 0;
+        let mut pages = 1;
         let mut is_cut = false;
         let mut stopped = None;
         loop {
@@ -1074,7 +1109,10 @@ impl Walk<'_> {
                 break;
             }
             match self.client.messages_previous(urn, &previous).await {
-                Ok(next) => page = next,
+                Ok(next) => {
+                    page = next;
+                    pages += 1;
+                }
                 Err(e) => {
                     is_cut = true;
                     stopped = Some(e.into());
@@ -1086,7 +1124,14 @@ impl Walk<'_> {
         messages.sort_by_key(|m| m.delivered_at);
         let first = messages.first().map(|m| m.delivered_at);
         self.store_messages(reading, &messages, span, old)?;
-        let left = if skipped > 0 {
+        let goes_on = is_cut && pages >= MANY_PAGES;
+        if skipped > 0 && goes_on {
+            tracing::warn!(
+                skipped,
+                "LinkedIn messages that void cannot read are left out"
+            );
+        }
+        let left = if skipped > 0 && !goes_on {
             Left::Unreadable
         } else if is_cut {
             Left::Rest(Rest {
@@ -1128,15 +1173,24 @@ impl Walk<'_> {
             if !wanted(message.delivered_at) || message.is_recalled() || message.id().is_empty() {
                 continue;
             }
-            let quiet = old || message.sender.id() == self.me.id();
-            let archived = if quiet {
+            let own = message.sender.id() == self.me.id();
+            // It came once the list was read, which says nothing about it.
+            let since_list = message.delivered_at > conversation.last_activity_at + 1000;
+            let archived = if old && span.news && !own {
+                // As the more recent ones, unless the user archived them since.
+                out_of_inbox
+            } else if old || own {
                 archived_there || out_of_inbox
             } else {
-                hidden
+                hidden && !since_list
             };
-            if self.store(message, reading.conv, conversation, archived, &participants)?
-                && !archived
-            {
+            let store = || self.store(message, reading.conv, conversation, archived, &participants);
+            let new = if message.delivered_at < reading.news_from {
+                void_core::hooks::without_hooks_sync(store)?
+            } else {
+                store()?
+            };
+            if new && !archived {
                 out_of_inbox = false;
                 shown = archived_there;
             }
@@ -1609,6 +1663,36 @@ pub(super) mod tests {
         assert!(is_archived(&db, &format!("2-void-{at}")));
     }
 
+    /// The list is read, then the messages of its conversations, some minutes
+    /// later: Bob may write in between.
+    #[tokio::test]
+    async fn a_message_that_comes_during_the_walk_is_not_archived() {
+        let server = MockServer::start().await;
+        let db = Database::open_in_memory().unwrap();
+        let before = days_ago(0) - 200_000;
+        known(&db, &["2-c"], before);
+        let at = before + 50_000;
+        mount_archive(&server, &[&[("2-c", at, true)]]).await;
+        let message = |at: i64| {
+            json!({"entityUrn": format!("urn:li:msg_message:(urn:li:fsd_profile:ME,m-{at})"),
+                   "body": {"text": "hello"}, "deliveredAt": at, "sender":
+                       {"entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:BOB"}})
+        };
+        Mock::given(query_param_contains("queryId", "messengerMessages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerMessagesByAnchorTimestamp": {
+                    "elements": [message(at), message(at + 60_000)]}}})))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // The next walk still finds the former list.
+        for _ in 0..2 {
+            walk_archive(&server, &db).await;
+            assert!(is_archived(&db, &format!("m-{at}")));
+            assert!(!is_archived(&db, &format!("m-{}", at + 60_000)));
+        }
+    }
+
     /// Archived on LinkedIn once void had read them, whatever their place.
     #[tokio::test]
     async fn an_archive_made_on_linkedin_is_followed() {
@@ -1778,6 +1862,11 @@ pub(super) mod tests {
 
     /// `count` messages of `2-c`, one a minute, the last one at `last`, by pages of 20.
     async fn mount_long_conversation(server: &MockServer, count: i64, last: i64) {
+        mount_odd_conversation(server, count, last, 0).await;
+    }
+
+    /// The same, where void does not understand the message of `odd`.
+    async fn mount_odd_conversation(server: &MockServer, count: i64, last: i64, odd: i64) {
         mount_inbox(server, &["2-c"], last).await;
         Mock::given(method("GET"))
             .and(query_param_contains("queryId", "messengerMessages"))
@@ -1794,9 +1883,10 @@ pub(super) mod tests {
                 let elements: Vec<_> = page
                     .iter()
                     .map(|at| {
+                        let time = if *at == odd { "sentAt" } else { "deliveredAt" };
                         json!({"entityUrn":
                                    format!("urn:li:msg_message:(urn:li:fsd_profile:ME,m{at})"),
-                               "body": {"text": "hello"}, "deliveredAt": at})
+                               "body": {"text": "hello"}, time: at})
                     })
                     .collect();
                 let cursor = page.last().map(i64::to_string);
@@ -1850,6 +1940,132 @@ pub(super) mod tests {
         walk(&client(&server, 4), &db).poll(15).await.unwrap();
         let after = server.received_requests().await.unwrap().len();
         assert_eq!(after - before, 1);
+    }
+
+    /// The window was made larger, and Bob writes in an old conversation before
+    /// the history was read up to there.
+    #[tokio::test]
+    async fn the_history_of_a_new_conversation_runs_no_hook() {
+        let server = MockServer::start().await;
+        let last = chrono::Utc::now().timestamp_millis() - 1_000;
+        mount_conversation(
+            &server,
+            &[
+                ("old-1", "BOB", days_ago(40)),
+                ("old-2", "BOB", days_ago(39)),
+                ("new", "BOB", last),
+            ],
+        )
+        .await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        for (key, value) in [("backfill_done", 1), ("after_ms", last - HOUR_MS)] {
+            let key = format!("linkedin_native_{key}");
+            db.set_sync_state("li", &key, &value.to_string()).unwrap();
+        }
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        walk(&client(&server, 100), &db).poll(90).await.unwrap();
+        let stored = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(runs.settled_runs().await, ["li-new"]);
+    }
+
+    /// A window with more pages of conversations than the requests of an hour.
+    #[tokio::test]
+    async fn a_first_sync_of_a_large_window_ends() {
+        let server = MockServer::start().await;
+        let last = days_ago(0) - HOUR_MS;
+        // One conversation a day.
+        Mock::given(query_param_contains("queryId", "messengerConversations"))
+            .respond_with(move |r: &wiremock::Request| {
+                let query = r.url.query_pairs().find(|(k, _)| k == "variables");
+                let variables = query.unwrap().1.into_owned();
+                let cursor = variables.split("nextCursor:c").nth(1);
+                let page = cursor.map_or(0, |c| c.trim_end_matches(')').parse::<i64>().unwrap());
+                let elements: Vec<_> = (page * 5..page * 5 + 5)
+                    .map(|i| {
+                        json!({"entityUrn":
+                                   format!("urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-{i})"),
+                               "lastActivityAt": last - i * DAY_MS})
+                    })
+                    .collect();
+                let next = (page < 11).then(|| format!("c{}", page + 1));
+                ResponseTemplate::new(200).set_body_json(json!({"data": {
+                    "messengerConversationsByCategoryQuery": {
+                        "metadata": {"nextCursor": next}, "elements": elements}}}))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(query_param_contains("queryId", "messengerMessages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerMessagesByAnchorTimestamp": {"elements": []}}})))
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        for schedule in &SCHEDULE[1..] {
+            let key = format!("{}_backfill_done", schedule.key);
+            db.set_sync_state("li", &key, "1").unwrap();
+        }
+        let number = |key: &str| db.get_sync_state("li", key).unwrap();
+        let mut hours = 0;
+        while number("linkedin_native_history_from_ms").is_none() {
+            hours += 1;
+            assert!(hours < 60, "the first sync does not end");
+            let polled = walk(&client(&server, 10), &db).poll(60).await;
+            if hours == 3 {
+                assert!(polled.is_ok(), "new messages are waited for");
+            }
+        }
+        let all = db.list_conversations(Some("li"), None, i64::MAX, true);
+        assert_eq!(all.unwrap().len(), 60);
+    }
+
+    /// A message void does not understand must not have hundreds of others read
+    /// again each hour.
+    #[tokio::test]
+    async fn a_long_conversation_with_an_unreadable_message_ends() {
+        let server = MockServer::start().await;
+        let last = chrono::Utc::now().timestamp_millis() - 1_000;
+        mount_odd_conversation(&server, 500, last, last - 60_000).await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let mut hours = 1;
+        // The list of conversations, then 14 of the 25 pages.
+        while walk(&client(&server, 15), &db).poll(15).await.is_err() {
+            hours += 1;
+            assert!(hours < 5);
+        }
+        let stored = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
+        assert_eq!((stored.len(), hours), (499, 2));
+    }
+
+    /// More new messages than the requests left: the others are new too when
+    /// they are read, for the hooks and in the inbox.
+    #[tokio::test]
+    async fn new_messages_read_in_two_goes_are_all_new() {
+        for category in [Category::Primary, Category::Archived] {
+            let server = MockServer::start().await;
+            let last = chrono::Utc::now().timestamp_millis() - 1_000;
+            let before = last - 50 * 60_000;
+            let db = Database::open_in_memory().unwrap();
+            known(&db, &["2-c"], before);
+            let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+            db.set_hook_runner(runner);
+            // 50 since then, of someone else.
+            mount_long_conversation(&server, 50, last).await;
+            for (hour, stored) in [(1, 40), (2, 50)] {
+                let client = client(&server, 3);
+                let walk = walk(&client, &db);
+                let read = walk.walk(category, "key", days_ago(15)).await;
+                assert_eq!(read.is_ok(), hour == 2);
+                let all = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
+                assert_eq!(all.len(), 1 + stored);
+                assert!(all.iter().all(|m| !m.is_archived), "{category:?}");
+            }
+            assert_eq!(runs.settled_runs().await.len(), 50, "{category:?}");
+        }
     }
 
     /// The history leaves half of the requests, also within a conversation.

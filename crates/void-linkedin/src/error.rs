@@ -22,6 +22,9 @@ pub enum LinkedInError {
     /// The connection failed once the message was on its way.
     #[error("no confirmation from LinkedIn ({0}): the message may have been sent, check on linkedin.com before sending it again")]
     Unconfirmed(String),
+    /// The cookies work, but are of another member than those of the connection.
+    #[error("this session is the one of {0}, but the connection is of another LinkedIn account")]
+    OtherAccount(String),
     /// void's own limits: the request was not made.
     #[error("no LinkedIn request for {} min: {reason}", wait.as_secs() / 60 + 1)]
     Paused {

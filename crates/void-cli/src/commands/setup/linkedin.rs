@@ -130,6 +130,16 @@ pub(crate) async fn ask_browser_session(cookies_file: &Path) -> anyhow::Result<b
                 say!("  ✗ LinkedIn refused this session. Reload the page, check that you are");
                 say!("    still logged in, then copy a new request.");
             }
+            Err(LinkedInError::OtherAccount(name)) => {
+                say!("  ✗ This is the session of {name}, but this connection already holds the");
+                say!(
+                    "    messages of another LinkedIn account. Nothing was changed. Log in to the"
+                );
+                say!(
+                    "    first account and copy a new request, or press Enter to cancel, then add"
+                );
+                say!("    a connection with another name for this one.");
+            }
             // Trying again now would only make it worse.
             Err(e) => {
                 say!("  ✗ {e}");
