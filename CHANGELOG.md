@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Hooks** — `new_message` triggers can be filtered by account, sender, conversation, kind of conversation and text (`--connection`, `--from`, `--conversation`, `--kind`, `--match`, or the same keys in `[trigger]`). A message that does not match starts no agent, and `void hook test` says which filter rejected it (#180). See docs/hooks.md.
+- **Hooks** — `void hook edit <name>` changes the given fields of a hook and keeps the others (enabled state, extra arguments, age limit…), and can rename it without losing its execution log. `void hook create` accepts `--extra-arg` and `--max-message-age-secs` (#181).
 
 ### Changed
 
@@ -17,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Hooks** — `--active-utc-offset` accepts negative values (`-5`).
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
 
 ### Fixed

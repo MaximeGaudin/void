@@ -606,6 +606,7 @@ mod tests {
             ("calendar availability", No),
             ("hook list", No),
             ("hook create", No),
+            ("hook edit", No),
             ("hook show", No),
             ("hook delete", No),
             ("hook enable", No),

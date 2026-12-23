@@ -152,6 +152,43 @@ pub fn create_hook(dir: &Path, hook: &Hook, force: bool) -> Result<PathBuf, Hook
     Ok(path)
 }
 
+/// Replace the hook `name` by `hook`, in the file it was loaded from, and
+/// return its path.
+///
+/// `hook` may carry another name, which must not be in use. A file named
+/// after the former name is then renamed too. The content is replaced
+/// atomically first, so a daemon following `dir` always loads exactly one
+/// complete version.
+pub fn replace_hook(dir: &Path, name: &str, hook: &Hook) -> Result<PathBuf, HookError> {
+    let slug = slugify(&hook.name);
+    if slug.is_empty() {
+        return Err(empty_slug(&hook.name));
+    }
+    let (path, current) = find_hook_file(dir, name)?;
+    let former = slugify(&current.name);
+    if slug != former {
+        if let Ok((other, found)) = find_hook_file(dir, &hook.name) {
+            return Err(HookError::Other(format!(
+                "a hook named '{}' already exists in {}",
+                found.name,
+                other.display()
+            )));
+        }
+    }
+    write_hook(&path, hook)?;
+    let target = dir.join(format!("{slug}.toml"));
+    let named_after_hook = path.file_stem().and_then(|s| s.to_str()) == Some(former.as_str());
+    // The file name has no meaning: when it cannot follow, the edit is done.
+    if slug != former
+        && named_after_hook
+        && !target.exists()
+        && std::fs::rename(&path, &target).is_ok()
+    {
+        return Ok(target);
+    }
+    Ok(path)
+}
+
 fn empty_slug(name: &str) -> HookError {
     HookError::Other(format!(
         "invalid hook name '{name}': it needs at least one letter or digit"
@@ -210,6 +247,37 @@ pub fn update_hook_enabled(dir: &Path, name: &str, enabled: bool) -> Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_hook_renames_the_file_unless_it_was_named_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let hook = |name: &str| Hook::new(name, super::super::Trigger::new_message(None), "p");
+        let names = || {
+            let files = hook_files(dir);
+            let name = |p: &PathBuf| p.file_name().unwrap().to_str().unwrap().to_string();
+            files.iter().map(name).collect::<Vec<_>>()
+        };
+        create_hook(dir, &hook("one"), false).unwrap();
+        replace_hook(dir, "one", &hook("Two")).unwrap();
+        assert_eq!(names(), ["two.toml"]);
+        assert_eq!(find_hook(dir, "two").unwrap().name, "Two");
+
+        std::fs::rename(dir.join("two.toml"), dir.join("mine.toml")).unwrap();
+        replace_hook(dir, "two", &hook("three")).unwrap();
+        assert_eq!(names(), ["mine.toml"]);
+
+        // A file that is not this hook's is never overwritten.
+        create_hook(dir, &hook("four"), false).unwrap();
+        std::fs::write(dir.join("five.toml"), "broken").unwrap();
+        replace_hook(dir, "four", &hook("five")).unwrap();
+        assert_eq!(names(), ["five.toml", "four.toml", "mine.toml"]);
+        assert_eq!(std::fs::read(dir.join("five.toml")).unwrap(), b"broken");
+
+        assert!(replace_hook(dir, "five", &hook("Three")).is_err());
+        assert!(replace_hook(dir, "five", &hook("!!")).is_err());
+        assert!(find_hook(dir, "five").is_ok());
+    }
 
     #[test]
     fn misspelled_filters_are_found() {
