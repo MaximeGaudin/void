@@ -172,6 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Snooze** — a snoozed Slack message that gets a first reply in a thread comes back, at once if the thread is in the inbox. Its snooze ended without it, and the message stayed archived.
 - **WhatsApp** — a muted contact whose two conversations are merged stays muted; the next start of the daemon showed it again. `void unmute` works on it too.
 - **Snooze** — a snoozed Slack message that moves to a thread no longer leaves a snooze behind for a deleted message of its former group.
+- **Config** — when `config.toml` is a symbolic link to a file that is missing (a volume not mounted), void says so instead of replacing the link with a new default file.
 
 ## [1.6.0] - 2026-12-23
 
