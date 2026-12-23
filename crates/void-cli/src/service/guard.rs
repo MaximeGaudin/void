@@ -1184,7 +1184,7 @@ mod tests {
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
         assert_eq!(
-            guarded, 11,
+            guarded, 12,
             "update tests/agent_guardrails.rs for a new guarded command"
         );
     }
