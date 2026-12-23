@@ -22,6 +22,7 @@ tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+void-core = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 serde_json = { workspace = true }

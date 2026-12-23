@@ -112,8 +112,7 @@ impl SlackConnector {
         let oldest_ts = backfill_window_start().to_string();
 
         info!(connection_id = %self.connection_id, since = %oldest_ts, "starting Slack backfill (last 7 days)");
-        // A week of history is not news: no `new_message` hooks for it.
-        void_core::hooks::without_hooks(self.fetch_history(db, &oldest_ts, "backfill")).await
+        self.fetch_history(db, &oldest_ts, "backfill").await
     }
 
     /// Fetch what was missed since the last sync.
@@ -373,7 +372,9 @@ impl SlackConnector {
                     message.synced_at = Some(read_at);
                 }
                 if stored_cursor.is_none() && !backfill_done {
-                    // Still the import of the first week: not news.
+                    // Still the import of the first week: not news. What
+                    // comes after the cursor of a conversation is, also while
+                    // another one keeps the import from being complete.
                     void_core::hooks::without_hooks_sync(|| db.upsert_messages(&batch))?;
                 } else {
                     db.upsert_messages(&batch)?;

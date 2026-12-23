@@ -569,3 +569,44 @@ async fn new_messages_are_read_before_a_long_overlap() {
     let cursor = db.get_sync_state("test-slack", &key).unwrap();
     assert_eq!(cursor.as_deref(), Some("1741700020.000100"));
 }
+
+/// R2-CH-2: a conversation that always fails keeps the first import from being
+/// complete, so it starts over at each start of the daemon. Messages missed in
+/// the other conversations are still news.
+#[tokio::test]
+async fn an_incomplete_import_does_not_silence_new_messages() {
+    let server = MockServer::start().await;
+    let channels = ["C1", "C2", "C3"].map(|id| channel_json(id, id));
+    mount_users_and_channels(&server, channels.to_vec()).await;
+    let now = chrono::Utc::now().timestamp();
+    let (cursor, missed) = (format!("{}.000100", now - 900), format!("{now}.000100"));
+    for channel in ["C1", "C2"] {
+        Mock::given(path("/conversations.history"))
+            .and(query_param("channel", channel))
+            .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![(&missed, "m")])))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/conversations.history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "not_in_channel"})),
+        )
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    // C1 was imported by an earlier start, C2 was not.
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), &cursor)
+        .unwrap();
+    let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+    db.set_hook_runner(runner);
+    assert_eq!(
+        test_connector(&server.uri()).backfill(&db).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        runs.settled_runs().await,
+        vec![format!("test-slack-C1-{missed}")]
+    );
+}
