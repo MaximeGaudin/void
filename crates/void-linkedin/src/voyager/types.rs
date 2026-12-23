@@ -26,6 +26,8 @@ pub struct Collection<T> {
 pub struct Cursors {
     pub next_cursor: Option<String>,
     pub prev_cursor: Option<String>,
+    /// Number of elements of all pages, when LinkedIn gives it.
+    pub total: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,6 +53,10 @@ impl Conversation {
     /// The thread id, without the mailbox it is seen from.
     pub fn id(&self) -> &str {
         urn_tail(&self.entity_urn)
+    }
+
+    pub fn is_request(&self) -> bool {
+        self.state.as_deref() == Some("PENDING")
     }
 
     pub fn unread(&self) -> i64 {
@@ -441,6 +447,80 @@ pub struct ImageDetail {
 #[serde(default, rename_all = "camelCase")]
 pub struct ProfilePicture {
     pub vector_image: Option<VectorImage>,
+}
+
+/// A received invitation, as LinkedIn lists it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InvitationView {
+    #[serde(deserialize_with = "nullable")]
+    pub invitation: ReceivedInvitation,
+    pub generic_invitation_type: Option<String>,
+}
+
+impl InvitationView {
+    /// Not one to follow a page, or to attend an event.
+    pub fn is_connection(&self) -> bool {
+        [
+            &self.generic_invitation_type,
+            &self.invitation.generic_invitation_type,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|t| t == "CONNECTION")
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReceivedInvitation {
+    #[serde(deserialize_with = "nullable")]
+    pub entity_urn: String,
+    /// Sent back with the answer.
+    pub shared_secret: Option<String>,
+    /// Epoch milliseconds.
+    pub sent_time: Option<i64>,
+    /// The note of the inviter.
+    pub message: Option<String>,
+    pub generic_invitation_type: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub from_member: Inviter,
+}
+
+impl ReceivedInvitation {
+    pub fn id(&self) -> &str {
+        urn_tail(&self.entity_urn)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Inviter {
+    #[serde(deserialize_with = "nullable")]
+    pub entity_urn: String,
+    #[serde(deserialize_with = "nullable")]
+    pub first_name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub last_name: String,
+    /// The headline.
+    pub occupation: Option<String>,
+    pub public_identifier: Option<String>,
+    pub picture: Option<ProfilePicture>,
+}
+
+impl Inviter {
+    pub fn id(&self) -> &str {
+        urn_tail(&self.entity_urn)
+    }
+
+    pub fn profile_url(&self) -> Option<String> {
+        let id = self.public_identifier.as_ref().filter(|id| !id.is_empty());
+        id.map(|id| format!("https://www.linkedin.com/in/{id}/"))
+    }
+
+    pub fn avatar_url(&self) -> Option<String> {
+        self.picture.as_ref()?.vector_image.as_ref()?.largest_url()
+    }
 }
 
 /// Where to put a file before sending it.

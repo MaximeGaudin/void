@@ -106,6 +106,8 @@ fn hook_marker_blocks_connector_specific_forwards() {
             "--at",
             "1",
         ][..],
+        &["linkedin", "invitations", "accept", "7"][..],
+        &["linkedin", "invitations", "ignore", "7"][..],
     ] {
         let (ok, stderr) = run(&env, Some("h"), args);
         assert!(!ok, "{args:?} must fail under a hook");

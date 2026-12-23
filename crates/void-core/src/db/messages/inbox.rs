@@ -98,7 +98,7 @@ impl Database {
         let guard = self.conn()?;
         let conn: &Connection = &guard;
         let updated = conn.execute(
-            "UPDATE messages SET is_archived = ?2 WHERE conversation_id = ?1 AND is_archived != ?2",
+            "UPDATE main.messages SET is_archived = ?2 WHERE conversation_id = ?1 AND is_archived != ?2",
             params![conversation_id, archived as i32],
         )?;
         debug!(

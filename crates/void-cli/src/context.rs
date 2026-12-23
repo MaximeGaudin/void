@@ -277,6 +277,7 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         Command::Gn(args) => args.request().is_read_only(),
         Command::Reddit(args) => args.request().is_read_only(),
         Command::Slack(args) => slack_reads_local_cache(args),
+        Command::Linkedin(args) => linkedin_reads_local_cache(args),
         Command::Hook(args) => hook_runs_locally(args),
         Command::Sync(args) => args.is_status(),
         // Exhaustive on purpose: a new command must be classified here, not
@@ -294,8 +295,7 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Download(_)
         | Command::Gmail(_)
         | Command::Whatsapp(_)
-        | Command::Telegram(_)
-        | Command::Linkedin(_) => false,
+        | Command::Telegram(_) => false,
     }
 }
 
@@ -324,6 +324,15 @@ fn slack_reads_local_cache(args: &crate::commands::slack::SlackArgs) -> bool {
     use crate::commands::slack::SlackCommand;
 
     matches!(args.command, SlackCommand::Saved(_))
+}
+
+fn linkedin_reads_local_cache(args: &crate::commands::linkedin::LinkedInArgs) -> bool {
+    use crate::commands::linkedin::{InvitationsCommand, LinkedInCommand};
+
+    match &args.command {
+        LinkedInCommand::Invitations(i) => matches!(i.command, InvitationsCommand::List(_)),
+        LinkedInCommand::Download(_) => false,
+    }
 }
 
 pub fn mode_label() -> &'static str {

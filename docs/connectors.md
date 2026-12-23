@@ -127,6 +127,10 @@ Send messages with `void send --via linkedin --to <chat-id-or-linkedin-member-id
 
 In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs. A poll skips a post whose comment count is unchanged since its last full read; each post is read in full again at least every `linkedin_full_comment_walk_hours` (default 6), since the count may not include replies.
 
+**Invitations to connect** you received are conversations too: see [Invitations](#linkedin-invitations).
+
+Raising `linkedin_backfill_days` after the first sync reads the missing period, without running hooks. Raise `retention_days` too, or older messages are deleted again. Unipile does not say which chats are message requests, so those older than the window are only read by raising it.
+
 ### Without Unipile (beta)
 
 void can use LinkedIn with your own browser session instead of Unipile: messages with their files, in the focused, "Other" and archived lists, and the comments on your posts. It uses the private API of linkedin.com, mostly ported from [mautrix-linkedin](https://github.com/mautrix/linkedin).
@@ -151,22 +155,38 @@ Conversation ids differ from Unipile's: a connection that changes mode keeps its
 - **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB. Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it.
+- **Message requests** — unanswered requests are kept whatever their age, and `retention_days` does not delete them. Their conversation and their messages have `message_request: true` in `metadata` until they are answered. The ones older than `linkedin_backfill_days` are looked for after the first sync, in the focused and "Other" lists; a request answered on linkedin.com loses the mark within a week.
+- **History** — the first sync reads the last `linkedin_backfill_days` (15 by default), and the sync log then says how many conversations were left out. Raise the setting at any time to read the missing period: the session is kept, and no hook runs for it. Raise `retention_days` too, for all connectors, or older messages are deleted again. This takes hours on a large mailbox: it only uses half of the hourly and daily requests, so that new messages keep coming.
+- **Invitations** — see [below](#linkedin-invitations).
 - **Archive** — `void archive` archives the whole conversation on LinkedIn too; `void unarchive` and a snooze that ends put it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated, the result has a `remote_error`: run the same command again. Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
 
 Limits, which cannot be raised in the configuration:
 
 - one request at a time, 5 to 12 seconds apart;
 - at most 40 requests per hour and 250 per day; a long first sync stops there and resumes later;
-- at most 20 messages, downloads or archived conversations per hour and 80 per day, counted apart so that a long sync does not hold back a reply;
-- one poll of the focused inbox every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new; "Other" conversations and post comments every 2 hours, archived ones once a day;
+- at most 20 messages, downloads, archived conversations or answered invitations per hour and 80 per day, counted apart so that a long sync does not hold back a reply;
+- one poll of the focused inbox every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new; "Other" conversations, post comments and invitations every 2 hours, archived ones once a day;
 - if LinkedIn limits a request, a pause of 2 hours, doubled each time in a row up to 48;
 - if LinkedIn refuses the session, no request until you re-authenticate.
 
 This state is kept in the store, so a restart does not reset it.
 
-LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When something can no longer be read, `void inbox` (with a remote store too), `void doctor` and the sync log say so, and nothing unread is marked as synced: it comes once void is updated. Requests pause when messages are concerned; comments, "Other" and archived conversations are only left alone for a day. Smaller changes only show in `void doctor`. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` in the store directory; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
+LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When something can no longer be read, `void inbox` (with a remote store too), `void doctor` and the sync log say so, and nothing unread is marked as synced: it comes once void is updated. Requests pause when messages are concerned; comments, invitations, "Other" and archived conversations are only left alone for a day. Smaller changes only show in `void doctor`. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` in the store directory; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
 
-Not supported: quoting the message replied to, reactions, adding a first-level comment, and message requests that LinkedIn filtered as spam.
+Not supported: quoting the message replied to, reactions, adding a first-level comment, message requests that LinkedIn filtered as spam, sending or withdrawing invitations, and invitations to follow a page or a newsletter or to attend an event.
+
+### LinkedIn invitations
+
+With and without Unipile, each invitation to connect you received is a conversation with one message: the name of its author, their headline and profile address in `metadata`, their picture (not given by Unipile), the note when there is one, and the date. `metadata.source` is `linkedin_invitation`, on the conversation and on the message.
+
+- All the pending ones are read, whatever `linkedin_backfill_days` says, every 2 hours. `retention_days` does not delete them while they are pending.
+- `void linkedin invitations list` shows them, `accept <id>` and `ignore <id>` answer. void sends an answer once: when LinkedIn does not confirm it, void says so and you check on linkedin.com.
+- `void archive` only takes the invitation out of the void inbox. It stays pending on LinkedIn and in the list.
+- One that was answered or withdrawn elsewhere leaves the inbox at the next listing. Nothing leaves it when the list could not be read completely.
+- The first import runs no hook. Later, a new invitation triggers the `new_message` hooks. `--conversation "linkedin_*_invitation_*"` selects them; a hook on LinkedIn without a filter runs for them too.
+- Agents need the same permission as for sending a message: see [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+
+> **Not tried on a real account yet.** void reads and answers invitations as Unipile documents it and, without Unipile, as two open-source clients do ([open-linkedin-api](https://github.com/EseToni/open-linkedin-api) and [LinkedinMechaWarrior](https://github.com/MarcZX10/LinkedinMechaWarrior)). If that turns out to be wrong, the messages go on without the invitations. The sync log says why, and `void inbox` too when the response has another form; without Unipile, so does `void doctor`. Please report it.
 
 ## Hacker News
 

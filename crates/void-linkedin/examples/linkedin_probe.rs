@@ -1,8 +1,8 @@
 //! Check a cookies file against LinkedIn without touching void's store:
 //! `cargo run -p void-linkedin --example linkedin_probe -- <cookies> [dir]`.
 //!
-//! Makes six requests: the profile, the three lists of conversations, one
-//! conversation and the posts, then the comments of a post. With `dir`, saves
+//! Makes seven requests: the profile, the three lists of conversations, one
+//! conversation, the posts and the received invitations, then the comments of a post. With `dir`, saves
 //! the shape of the responses there, without their content, to refresh
 //! `tests/fixtures/voyager`.
 //!
@@ -48,6 +48,11 @@ async fn main() -> anyhow::Result<()> {
     }
     let posts = client.posts(me.id(), 0, None).await?;
     println!("{} posts and reposts", posts.elements.len());
+    // Known from other clients only: the rest is worth reading without them.
+    match client.invitations(0).await {
+        Ok(page) => println!("{} invitations", page.elements.len()),
+        Err(e) => println!("Invitations: {e}"),
+    }
     if let Some(post) = posts.elements.iter().max_by_key(|p| p.comment_count()) {
         let page = client
             .comments(&post.social_detail.dash_entity_urn, 0)
