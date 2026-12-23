@@ -5275,11 +5275,13 @@ dependencies = [
  "void-hackernews",
  "void-imessage",
  "void-linkedin",
+ "void-ntfy",
  "void-reddit",
  "void-slack",
  "void-telegram",
  "void-whatsapp",
  "void-withings",
+ "wiremock",
 ]
 
 [[package]]
@@ -5435,6 +5437,22 @@ dependencies = [
  "tracing",
  "urlencoding",
  "uuid",
+ "void-core",
+ "wiremock",
+]
+
+[[package]]
+name = "void-ntfy"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "url",
  "void-core",
  "wiremock",
 ]

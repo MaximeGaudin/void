@@ -233,11 +233,30 @@ fn client_resolved_times(cmd: &Command) -> anyhow::Result<Vec<(&'static str, Str
     Ok(out)
 }
 
+/// The error clap gave when it required a recipient for every connector;
+/// `--via ntfy` can do without one, which clap cannot express.
+fn missing_send_recipient() -> clap::Error {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let send = cmd.find_subcommand_mut("send").expect("`send` exists");
+    send.error(
+        clap::error::ErrorKind::MissingRequiredArgument,
+        "the following required arguments were not provided:\n  \
+         <--to <TO>|--conversation <CONVERSATION>>",
+    )
+}
+
 pub fn run() -> anyhow::Result<()> {
     let mut cmd = Cli::command();
     crate::output::patch_connector_arg_help(&mut cmd);
     let matches = cmd.get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
+
+    if let Some(Command::Send(args)) = &cli.command {
+        if args.lacks_recipient() {
+            missing_send_recipient().exit();
+        }
+    }
 
     let refresh = refresh_policy_for_cli(&cli);
     context::init(

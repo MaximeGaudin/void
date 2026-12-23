@@ -98,7 +98,7 @@ Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "e
 
 Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
 
-One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
+One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--tags`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
 
 ## Reading
 
@@ -115,7 +115,8 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 
 | Command | Description |
 |---------|-------------|
-| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach, `--at <time>` to schedule delivery (Slack only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
+| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach, `--at <time>` to schedule delivery (Slack and ntfy only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
+| `void send --via ntfy --message <text>` | Send a push notification. `--to <topic>` (default: the topic of the connection), `--subject` (title), `--priority min\|low\|default\|high\|urgent`, `--click <url>`, `--tags <list>`, `--at <time>` (up to 3 days ahead). See [ntfy](connectors.md#ntfy) |
 | `void reply <id> --message <text>` | Reply to a message. `--in-thread` for threaded replies, `--file` to attach, `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note (not on Telegram, whose forwards carry no text), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
 | `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. Uses the message's own connection unless `--connection` is given |
@@ -207,6 +208,7 @@ Change a connection's settings without editing `config.toml` (comments and layou
 | `github` | `username` |
 | `circleback` | `backfill_days` |
 | `withings` | `streams` (list), `backfill_days` |
+| `ntfy` | `default_priority` |
 | `gmail` | `push` (`imap_idle` or `off`; needs the permission granted by `void setup`, see [Gmail push](connectors.md#instant-new-mail-imap-idle-push-opt-in)), `push_poll_interval_secs` (default 300, at least 1) |
 | `calendar` | `calendar_ids` (list), `push_listen` then `push_url` (opt-in push, see [Calendar push notifications](deployment.md#calendar-push-notifications-optional); `push_url` needs `push_listen`, so set `push_listen` first and clear `push_url` first) |
 
@@ -255,7 +257,7 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 
 On a terminal, `void setup`, `void doctor` and `void update` use colours, lists and live fields. `--no-tui` gives plain text and line-based questions instead, as does `VOID_NO_TUI=1` for good; so do `--verbose`, `TERM=dumb`, and output that is not a terminal. `NO_COLOR` only removes the colours (and the animation of the logo), and `VOID_THEME=light` or `dark` sets the background when it is not detected.
 
-While the daemon runs, `send`, `reply` and `forward` go through its connection for every connector it syncs (one session per account: Telegram and WhatsApp no longer open a second connection on the same session file). A connection the daemon does not run (filtered out with `--connectors`, or skipped with `--allow-broken`) is used directly.
+While the daemon runs, `send`, `reply` and `forward` go through its connection for every connector it syncs (one session per account: Telegram and WhatsApp no longer open a second connection on the same session file). A connection the daemon does not run (filtered out with `--connectors`, or skipped with `--allow-broken`) is used directly, as is ntfy, which has no session.
 
 The former flags still work: `void sync --daemon`, `--status`, `--stop`, `--restart`, `--clear`, `--clear-connector <type>`, `--connectors <list>`, `--allow-broken`. Contradictory combinations (`--status --stop`, `--stop --clear`, ...) and unknown connector names are now rejected instead of silently keeping one flag.
 

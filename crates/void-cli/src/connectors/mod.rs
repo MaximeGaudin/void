@@ -8,6 +8,7 @@ mod googlenews;
 mod hackernews;
 mod imessage;
 pub(crate) mod linkedin;
+mod ntfy;
 mod reddit;
 mod slack;
 mod telegram;
@@ -175,6 +176,7 @@ pub fn validate_all_connections(cfg: &VoidConfig) -> anyhow::Result<()> {
 
 pub(crate) use calendar::build_calendar;
 pub(crate) use gmail::build_gmail;
+pub(crate) use ntfy::build_ntfy;
 pub(crate) use slack::build_slack;
 pub(crate) use telegram::build_telegram;
 pub(crate) use whatsapp::{build_whatsapp, build_whatsapp_owned};
@@ -195,7 +197,11 @@ mod tests {
         with_prompt.sort_unstable();
         assert_eq!(
             with_prompt,
-            [void_github::CONNECTOR_ID, void_slack::CONNECTOR_ID]
+            [
+                void_github::CONNECTOR_ID,
+                void_ntfy::CONNECTOR_ID,
+                void_slack::CONNECTOR_ID
+            ]
         );
     }
 

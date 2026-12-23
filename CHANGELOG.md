@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **ntfy** — new send-only connector for push notifications to your phone, on ntfy.sh or your own server: `void send --via ntfy --message "..."` (#182). `--to` is optional and defaults to the connection's topic, `--subject` is the title, `--at` delays the delivery, and the new `--priority`, `--click` and `--tags` options set the ntfy fields. Hook agents can be allowed to notify you and nobody else. See docs/connectors.md.
+
 ### Fixed
 
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.
