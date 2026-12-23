@@ -415,7 +415,7 @@ mod tests {
     #[test]
     fn message_content_round_trip_file_with_caption() {
         let original = MessageContent::File {
-            path: "/tmp/pic.jpg".into(),
+            path: std::env::temp_dir().join("pic.jpg"),
             caption: Some("look".into()),
             mime_type: Some("image/jpeg".into()),
             subject: None,
@@ -431,7 +431,7 @@ mod tests {
                 mime_type,
                 ..
             } => {
-                assert_eq!(path, std::path::PathBuf::from("/tmp/pic.jpg"));
+                assert_eq!(path, std::env::temp_dir().join("pic.jpg"));
                 assert_eq!(caption.as_deref(), Some("look"));
                 // The daemon detects the type from the file itself.
                 assert!(mime_type.is_none());
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn message_content_round_trip_file_without_optionals() {
         let original = MessageContent::File {
-            path: "/tmp/doc.pdf".into(),
+            path: std::env::temp_dir().join("doc.pdf"),
             caption: None,
             mime_type: None,
             subject: None,
@@ -459,7 +459,7 @@ mod tests {
                 mime_type,
                 ..
             } => {
-                assert_eq!(path, std::path::PathBuf::from("/tmp/doc.pdf"));
+                assert_eq!(path, std::env::temp_dir().join("doc.pdf"));
                 assert!(caption.is_none());
                 assert!(mime_type.is_none());
             }
