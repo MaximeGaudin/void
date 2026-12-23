@@ -75,7 +75,7 @@ async fn call_content(store_path: &Path, request: RpcRequest) -> anyhow::Result<
             anyhow::anyhow!(
                 "the sync daemon hung up without an answer. If it runs an older version of void, \
                  it cannot send several files in one message, and nothing was sent: restart it \
-                 with `void sync --restart`"
+                 with `void sync restart`"
             )
         } else {
             e
@@ -127,7 +127,7 @@ pub async fn react(
         {
             anyhow::bail!(
                 "the sync daemon cannot send reactions: it runs an older version of void. \
-                 Restart it with `void sync --restart`."
+                 Restart it with `void sync restart`."
             )
         }
         Err(e) => Err(e),
@@ -239,7 +239,7 @@ async fn call_download(
         if hung_up {
             anyhow::anyhow!(
                 "the sync daemon cannot download this file: it runs an older version of void. \
-                 Restart it with `void sync --restart`."
+                 Restart it with `void sync restart`."
             )
         } else {
             e
@@ -261,7 +261,7 @@ pub(crate) async fn call_with_deadline(
         .map_err(|_| {
             anyhow::anyhow!(
                 "the sync daemon did not answer within {}s. \
-                 Delivery is unknown; check `void sync --status` and the daemon log.",
+                 Delivery is unknown; check `void sync status` and the daemon log.",
                 deadline.as_secs()
             )
         })??;

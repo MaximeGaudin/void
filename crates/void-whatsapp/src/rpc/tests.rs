@@ -283,7 +283,7 @@ async fn client_react_names_an_outdated_daemon() {
     });
 
     let err = react(&dir, "c", reaction()).await.unwrap_err();
-    assert!(err.to_string().contains("void sync --restart"), "{err}");
+    assert!(err.to_string().contains("void sync restart"), "{err}");
     let request = RpcRequest::decode_line(&old.await.unwrap()).unwrap();
     assert_eq!(
         request.method,

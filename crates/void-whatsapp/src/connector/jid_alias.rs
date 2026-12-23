@@ -8,7 +8,7 @@
 //! the answer under the LID.
 //!
 //! Every PN <-> LID pair seen is remembered in `sync_state` (under the
-//! pseudo-connection `<connection>/jid-alias`, so `void sync --status` does not
+//! pseudo-connection `<connection>/jid-alias`, so `void sync status` does not
 //! list one entry per contact), and a 1:1 chat is
 //! filed under the form that already has a conversation. When neither has
 //! one, the JID as received is used. This is correct whichever form WhatsApp
