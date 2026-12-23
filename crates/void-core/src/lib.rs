@@ -13,6 +13,7 @@ pub mod links;
 pub mod log;
 pub mod models;
 pub mod oauth;
+pub mod own_messages;
 pub mod poll;
 pub mod progress;
 pub mod reactions;

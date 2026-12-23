@@ -80,6 +80,8 @@ void send --via ntfy --message "Build done" --priority high    # push notificati
 # Threads, reactions, edits, scheduled messages
 void reply <id> --message "Agreed" --in-thread
 void react <id> --emoji 🚀             # --remove takes it back; Slack, WhatsApp, Telegram, LinkedIn
+void edit <id> --message "Fixed typo"  # your own messages; Slack, WhatsApp, Telegram
+void delete <id>                      # for everyone
 void slack schedule --to "#standup" --message "OOO today" --at "2026-06-12 09:00"
 
 # Forward an email, save an attachment

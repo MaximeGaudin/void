@@ -70,6 +70,16 @@ pub struct PermissionArgs {
     /// Only let the agent send to this recipient or conversation. Repeatable
     #[arg(long, value_name = "RECIPIENT")]
     pub allow_recipient: Vec<String>,
+    /// Let the agent delete messages you sent (in the conversations of
+    /// --allow-recipient only, when there are any)
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub allow_delete: Option<bool>,
     /// Let the agent give this answer to LinkedIn invitations: accept or
     /// ignore. Only to the one that started the run; a schedule hook needs
     /// --max-actions instead. Repeatable

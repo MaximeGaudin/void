@@ -49,6 +49,8 @@ pub fn path(command: &Command) -> &'static str {
         Command::Send(_) => "send",
         Command::Reply(_) => "reply",
         Command::React(_) => "react",
+        Command::Edit(_) => "edit",
+        Command::Delete(_) => "delete",
         Command::Forward(_) => "forward",
         Command::Download(_) => "download",
         Command::Avatar(_) => "avatar",
@@ -268,6 +270,21 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                     (Some(emoji), true) => format!("remove {emoji}"),
                     (None, _) => "remove".into(),
                 }),
+                ..Default::default()
+            },
+        ),
+        Command::Edit(a) => one(
+            "edit",
+            HookAction {
+                message_id: Some(a.message_id.clone()),
+                ..Default::default()
+            },
+        ),
+        Command::Delete(a) => one(
+            "delete",
+            HookAction {
+                message_id: Some(a.message_id.clone()),
+                detail: a.for_me.then(|| "for me".into()),
                 ..Default::default()
             },
         ),
@@ -566,6 +583,9 @@ mod tests {
         ("reply m1 --message x", "reply", &["reply"]),
         ("react m1 --emoji eyes", "react", &["react"]),
         ("react m1 --remove", "react", &["react"]),
+        ("edit m1 --message x", "edit", &["edit"]),
+        ("delete m1", "delete", &["delete"]),
+        ("delete m1 --for-me", "delete", &["delete"]),
         ("forward m1 --to a@x.com", "forward", &["forward"]),
         ("gmail forward m1 --to a@x.com", "forward", &["forward"]),
         ("slack forward m1 --to C1", "forward", &["forward"]),
@@ -734,6 +754,7 @@ mod tests {
             "reply m1 --message SECRET",
             "forward m1 --to a@x.com --comment SECRET",
             "slack edit m1 --message SECRET",
+            "edit m1 --message SECRET",
             "gmail draft create --to a@x.com --subject s --body SECRET",
             "calendar create --title t --start 2099-01-01 --description SECRET",
             "calendar respond e1 --status declined --comment SECRET",
