@@ -630,16 +630,7 @@ pub async fn forward(
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
 
-    let connection = cfg
-        .find_connection(&msg.connection_id)
-        .or_else(|| cfg.find_connection_by_connector(&msg.connector))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No {} connection found in config for message {}",
-                msg.connector,
-                msg.id
-            )
-        })?;
+    let connection = connection_of_message(cfg, &msg)?;
 
     let options = void_core::connector::ForwardOptions {
         comment: params.comment,
@@ -2105,6 +2096,29 @@ type = "slack"
         let scheduled = OutboundResult::scheduled("Q1".into(), 1_900_000_000).envelope();
         assert_eq!(scheduled["data"]["status"], "scheduled");
         assert_eq!(scheduled["data"]["scheduled_at"], "2030-03-17T17:46:40Z");
+    }
+
+    #[tokio::test]
+    async fn a_forward_never_leaves_from_another_account() {
+        let db = test_db();
+        seed_conv(&db, "c1", "removed", "slack", "general");
+        let mut msg = make_message("m1", "c1", "removed", "hi", 1);
+        msg.connector = "slack".into();
+        db.upsert_message(&msg).unwrap();
+        let params = ForwardParams {
+            message_id: "m1",
+            to: "C9",
+            comment: None,
+            signature: false,
+            signature_from: None,
+            cc: None,
+            bcc: None,
+        };
+        let store = tempfile::tempdir().unwrap();
+        let err = forward(&db, &two_account_config(), store.path(), params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("'removed'"), "{err}");
     }
 
     #[test]
