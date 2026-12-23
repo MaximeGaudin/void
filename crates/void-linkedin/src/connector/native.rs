@@ -505,7 +505,8 @@ impl Memory {
             let (times, until) = trouble.entry(id.clone()).or_default();
             *times += 1;
             if *times >= TOO_MANY_FAILURES {
-                *until = now + UNREADABLE_RETRY_MS;
+                // Over when the period is walked again.
+                *until = now + UNREADABLE_RETRY_MS - HOUR_MS;
             } else {
                 again = true;
             }
