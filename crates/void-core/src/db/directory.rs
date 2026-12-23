@@ -66,8 +66,13 @@ impl Database {
         let conn = self.conn()?;
         let f = contacts_filter(&conn, connection_filter, connector_filter, search)?;
         let (tail, params) = f.page("last_ts DESC", &limit, &offset);
+        // The newest known name and picture: a fixed-width timestamp in front
+        // makes MAX pick them. A bare column would come from any row, since
+        // there is more than one MAX.
         let sql = format!(
-            "SELECT sender, sender_name, connection_id, connector, COUNT(*) as msg_count, MAX(timestamp) as last_ts, MAX(sender_avatar_url) as avatar_url
+            "SELECT sender, substr(MAX(printf('%020d', timestamp) || sender_name), 21),
+                    connection_id, connector, COUNT(*) as msg_count, MAX(timestamp) as last_ts,
+                    substr(MAX(printf('%020d', timestamp) || sender_avatar_url), 21)
              FROM messages WHERE 1=1{} GROUP BY sender, connection_id{tail}",
             f.sql()
         );
