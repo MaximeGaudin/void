@@ -140,6 +140,7 @@ It is `null` on messages stored by a version of void without this field, until `
 - `connection_id` — the one of the messages: for Gmail, the address of the account.
 - `ids` — every id a message of yours may have as `sender`. `null` when void does not know them yet (start `void sync`), `[]` when the connection has no author on your side (feeds).
 - `name`, `avatar_url` — as the service gives them, else those of your latest message, else `null`.
+
 ### Search
 
 `void search <query>` looks for messages that contain every word of the query, in the text or the name of the sender, and for the messages of conversations whose name contains every word. Case and accents do not matter. Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator.
