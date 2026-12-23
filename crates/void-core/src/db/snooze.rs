@@ -25,7 +25,7 @@ const GROUP_CLAUSE: &str = "((?1 IS NOT NULL AND context_id = ?1) OR (?1 IS NULL
 /// leaves its one-hour group for a thread at the first reply. When the former
 /// group is snoozed the message was hidden with it, and nothing would bring it
 /// back: snooze its new group until the same time. The former snooze stays for
-/// the messages it still covers. An active snooze of the new group is kept.
+/// the messages it still covers, if one is not deleted. An active snooze of the new group is kept.
 pub(super) fn follow_context(
     conn: &Connection,
     id: &str,
@@ -57,7 +57,11 @@ pub(super) fn follow_context(
     )?;
     let left: Option<String> = conn
         .query_row(
-            "SELECT id FROM messages WHERE context_id = ?1 ORDER BY timestamp DESC, id DESC LIMIT 1",
+            &format!(
+                "SELECT id FROM messages WHERE context_id = ?1 AND {}
+                 ORDER BY timestamp DESC, id DESC LIMIT 1",
+                super::row::not_deleted("messages")
+            ),
             params![from],
             |row| row.get(0),
         )
