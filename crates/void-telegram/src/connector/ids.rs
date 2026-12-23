@@ -120,9 +120,9 @@ pub(crate) fn migrate_message_identity(
                     connection_id,
                     old = %msg.external_id,
                     new = %new_ext,
-                    "telegram message already stored under its new id, dropping legacy row"
+                    "telegram message already stored under its new id, merging legacy row"
                 );
-                db.delete_message_by_external_id(connection_id, &msg.external_id)?;
+                db.merge_duplicate_message(&msg.id, &new_ext)?;
                 dropped += 1;
             }
         }

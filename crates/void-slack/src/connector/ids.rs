@@ -42,7 +42,7 @@ pub fn ts_from_row_id<'a>(row_id: &'a str, connection_id: &str) -> Option<&'a st
 /// Rewrite messages stored with the legacy identity (bare `ts`) so that
 /// they carry their channel id. Runs once per connection; returns the
 /// number of rows rewritten. A legacy row whose new identity is already
-/// taken (stored again since) is dropped as a duplicate.
+/// taken (stored again since) is merged into it, keeping its archived state.
 pub(crate) fn migrate_message_identity(
     db: &Database,
     connection_id: &str,
@@ -82,9 +82,9 @@ pub(crate) fn migrate_message_identity(
                     connection_id,
                     old = %msg.external_id,
                     new = %new_ext,
-                    "slack message already stored under its new id, dropping legacy row"
+                    "slack message already stored under its new id, merging legacy row"
                 );
-                db.delete_message_by_external_id(connection_id, &msg.external_id)?;
+                db.merge_duplicate_message(&msg.id, &new_ext)?;
             }
         }
     }
@@ -175,6 +175,21 @@ mod tests {
         }
         assert_eq!(db.list_messages(&a, 10, None, None).unwrap().len(), 1);
         assert_eq!(db.list_messages(&b, 10, None, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_merges_a_message_stored_again_without_unarchiving_it() {
+        let db = Database::open_in_memory().unwrap();
+        let a = conv(&db, "C1");
+        let mut legacy = msg("sl-1.1", &a, "1.1", None);
+        legacy.is_archived = true;
+        db.upsert_message(&legacy).unwrap();
+        db.upsert_message(&msg("sl-C1-1.1", &a, "C1:1.1", None))
+            .unwrap();
+
+        migrate_message_identity(&db, "sl").unwrap();
+        assert!(db.get_message("sl-1.1").unwrap().is_none());
+        assert!(db.get_message("sl-C1-1.1").unwrap().unwrap().is_archived);
     }
 
     #[test]

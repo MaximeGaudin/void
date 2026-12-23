@@ -548,8 +548,11 @@ fn created_config_notice(path: &Path, explicit: bool) -> String {
 
 /// `daemon.running` from `void sync --status` JSON output.
 fn parse_daemon_running(stdout: &[u8]) -> Option<bool> {
-    serde_json::from_slice::<serde_json::Value>(stdout)
-        .ok()?
+    let status = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    // Servers before 1.0 print the status without the `data` envelope.
+    status
+        .get("data")
+        .unwrap_or(&status)
         .get("daemon")?
         .get("running")?
         .as_bool()
@@ -667,6 +670,10 @@ mod tests {
         assert_eq!(
             parse_daemon_running(br#"{"daemon":{"running":false}}"#),
             Some(false)
+        );
+        assert_eq!(
+            parse_daemon_running(br#"{"data":{"daemon":{"running":true,"pid":4}}}"#),
+            Some(true)
         );
         assert_eq!(parse_daemon_running(b"error: unknown flag"), None);
     }

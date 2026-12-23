@@ -1,7 +1,7 @@
 //! Per-message identity changes needed by connectors: delete one message
 //! (remote deletion) and re-key one message (identity format migration).
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 use super::Database;
 use crate::error::DbError;
@@ -43,7 +43,10 @@ impl Database {
         reply_to_id: Option<&str>,
     ) -> Result<bool, DbError> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        // Take the write lock up front: a transaction that starts by reading
+        // fails at once with "database is locked", whatever the busy timeout,
+        // when another connection commits between its read and its write.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let taken: bool = tx
             .query_row(
                 "SELECT 1 FROM messages m, messages o
@@ -73,6 +76,50 @@ impl Database {
         }
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    /// Drop `old_id`, a second copy of the message stored under
+    /// `new_external_id` on the same connection. What the user did to the old
+    /// copy (archived, saved, snoozed) is carried over to the kept one.
+    /// Returns `false`, changing nothing, when either row is missing.
+    pub fn merge_duplicate_message(
+        &self,
+        old_id: &str,
+        new_external_id: &str,
+    ) -> Result<bool, DbError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let kept: Option<String> = tx
+            .query_row(
+                "SELECT m.id FROM messages m, messages o
+                 WHERE o.id = ?1 AND m.id != ?1
+                   AND m.connection_id = o.connection_id AND m.external_id = ?2",
+                params![old_id, new_external_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(kept) = kept else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE messages SET
+                 is_archived = MAX(is_archived, (SELECT is_archived FROM messages WHERE id = ?1)),
+                 is_saved = MAX(is_saved, (SELECT is_saved FROM messages WHERE id = ?1))
+             WHERE id = ?2",
+            params![old_id, kept],
+        )?;
+        tx.execute(
+            "UPDATE OR IGNORE snoozes SET group_key = ?2 WHERE group_key = ?1",
+            params![old_id, kept],
+        )?;
+        tx.execute("DELETE FROM snoozes WHERE group_key = ?1", params![old_id])?;
+        tx.execute(
+            "UPDATE snoozes SET message_id = ?2 WHERE message_id = ?1",
+            params![old_id, kept],
+        )?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", params![old_id])?;
+        tx.commit()?;
+        Ok(true)
     }
 }
 
@@ -127,6 +174,57 @@ mod tests {
         assert!(!db.delete_message_by_external_id("c", "e1").unwrap());
         assert!(db.get_message("c-1").unwrap().is_none());
         assert!(db.get_message("c-2").unwrap().is_some());
+    }
+
+    #[test]
+    fn rekey_survives_another_connection_writing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("void.db");
+        let db = Database::open(&path).unwrap();
+        for i in 0..300 {
+            seed(&db, &format!("c-{i}"), &format!("e{i}"));
+        }
+        let other = Database::open(&path).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    other.set_sync_state("x", "n", &n.to_string()).unwrap();
+                }
+            });
+            let results: Vec<_> = (0..300)
+                .map(|i| {
+                    db.rekey_message(&format!("c-{i}"), &format!("n-{i}"), &format!("x{i}"), None)
+                })
+                .collect();
+            stop.store(true, Ordering::Relaxed);
+            for r in results {
+                assert!(r.unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn merge_duplicate_keeps_archived_and_saved_state() {
+        let db = Database::open_in_memory().unwrap();
+        seed(&db, "old", "e1");
+        seed(&db, "new", "ex1");
+        db.conn()
+            .unwrap()
+            .execute(
+                "UPDATE messages SET is_archived = 1, is_saved = 1 WHERE id = 'old'",
+                [],
+            )
+            .unwrap();
+        assert!(!db.merge_duplicate_message("old", "absent").unwrap());
+        assert!(db.merge_duplicate_message("old", "ex1").unwrap());
+        assert!(db.get_message("old").unwrap().is_none());
+        let kept = db.get_message("new").unwrap().unwrap();
+        assert!(kept.is_archived && kept.is_saved);
+        assert!(!db.merge_duplicate_message("old", "ex1").unwrap());
     }
 
     #[test]
