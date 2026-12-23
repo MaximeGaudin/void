@@ -16,6 +16,7 @@ pub mod oauth;
 pub mod poll;
 pub mod progress;
 pub mod reactions;
+pub mod remote_changes;
 pub mod store;
 pub mod sync;
 pub mod time;

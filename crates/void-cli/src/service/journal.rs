@@ -350,6 +350,16 @@ pub fn recipient(name: &str) {
     });
 }
 
+/// The change is made in void, but not on the service: why it waits.
+pub fn waiting(reason: String) {
+    note(|d| {
+        if let Some(action) = d.actions.first_mut() {
+            action.outcome = ActionOutcome::Done;
+            action.error = Some(reason);
+        }
+    });
+}
+
 /// ID of what the command created or changed.
 pub fn object(id: &str) {
     note(|d| {
@@ -385,7 +395,10 @@ pub fn batch_row(index: usize, row: &Value) {
         } else {
             ActionOutcome::Done
         };
-        action.error = text("error").or_else(|| text("remote_error"));
+        let waits = row.get("remote_pending").is_some_and(|p| p == true);
+        action.error = text("error")
+            .or_else(|| text("remote_error"))
+            .or_else(|| text("note").filter(|_| waits));
         if let Some(row) = extra {
             d.more.push((Some(0), row));
         }

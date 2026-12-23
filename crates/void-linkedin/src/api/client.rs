@@ -227,7 +227,7 @@ impl UnipileClient {
         serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
     }
 
-    /// Accept or decline a received invitation. Never retried.
+    /// Accept or decline a received invitation, once.
     pub async fn answer_invitation(
         &self,
         account_id: &str,
@@ -251,6 +251,9 @@ impl UnipileClient {
             .send(request)
             .await
             .map_err(|e| LinkedInError::Unconfirmed(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(LinkedInError::Throttled);
+        }
         let uncertain = resp.status().is_server_error();
         Self::checked(resp, |detail| {
             if uncertain {

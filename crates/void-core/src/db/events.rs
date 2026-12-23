@@ -106,6 +106,10 @@ impl Database {
 
             let mut sync_deleted = 0usize;
             for aid in &connection_ids {
+                conn.execute(
+                    "DELETE FROM remote_changes WHERE connection_id = ?1",
+                    params![aid],
+                )?;
                 // The remembered pictures go with the messages showing them.
                 sync_deleted += conn.execute(
                     "DELETE FROM sync_state
@@ -175,7 +179,7 @@ impl Database {
     }
 
     /// Delete all data of one connection (messages, conversations, events,
-    /// snoozes, sync_state), in one transaction. Used when a connection is
+    /// snoozes, remote_changes, sync_state), in one transaction. Used when a connection is
     /// removed from the config. Returns the number of deleted rows.
     pub fn clear_connection_data(&self, connection_id: &str) -> Result<usize, DbError> {
         super::in_immediate_tx(&*self.conn()?, |conn| {
@@ -183,6 +187,7 @@ impl Database {
             for table in [
                 "messages",
                 "snoozes",
+                "remote_changes",
                 "conversations",
                 "events",
                 "sync_state",

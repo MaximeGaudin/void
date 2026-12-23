@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::connector::Connector;
-use crate::db::{Database, WakeReason};
+use crate::db::{ChangeKind, Database, NewChange, WakeReason};
 use crate::models::Snooze;
+use crate::remote_changes::{self, Applied};
 
 /// Longest the daemon sleeps between two passes. Snoozes created or
 /// cancelled by another process (the CLI) are seen at the latest after this.
@@ -122,7 +123,7 @@ pub async fn wake_snoozes_with_retry(
                 .iter()
                 .find(|c| c.connection_id() == snooze.connection_id)
             {
-                if let Err(e) = unarchive_remote(db, conn.as_ref(), &snooze).await {
+                if let Err(e) = unarchive_remote(db, conn.as_ref(), &snooze, now).await {
                     let failures = retry.failed(&snooze.group_key, now);
                     if failures < MAX_REMOTE_FAILURES {
                         warn!(
@@ -165,6 +166,7 @@ async fn unarchive_remote(
     db: &Database,
     conn: &dyn Connector,
     snooze: &Snooze,
+    now: i64,
 ) -> anyhow::Result<()> {
     let Some(conv) = db.get_conversation(&snooze.conversation_id)? else {
         debug!(conversation_id = %snooze.conversation_id, "snooze: conversation gone, local wake only");
@@ -174,6 +176,24 @@ async fn unarchive_remote(
         .get_message_exact(&snooze.message_id)?
         .map(|m| m.external_id)
         .unwrap_or_default();
+    if let Some(service) = conn.deferrable(&conv.external_id) {
+        let change = NewChange {
+            conversation_id: conv.id,
+            connection_id: conv.connection_id,
+            external_id: conv.external_id,
+            kind: ChangeKind::Unarchive,
+            data: None,
+            archived_up_to: 0,
+            from_inbox: false,
+        };
+        // What the service cannot take now is kept: the item comes back here
+        // on time either way.
+        let applied = remote_changes::request(db, service.as_ref(), &change, &|| now).await?;
+        if let Applied::Refused(error) = applied {
+            warn!(group_key = %snooze.group_key, error, "snooze wake-up: refused by the service");
+        }
+        return Ok(());
+    }
     conn.unarchive(&msg_external_id, &conv.external_id).await
 }
 
@@ -238,12 +258,27 @@ mod tests {
 
     use super::*;
     use crate::models::{ConnectorType, HealthStatus, Message, MessageContent};
+    use crate::remote_changes::{ApplyChange, Refusal, RemoteChange};
     use crate::test_fixtures::{make_conversation, make_message};
 
     /// Records `unarchive` calls; fails them while `fail` is set.
     struct UnarchiveRecorder {
         calls: Mutex<Vec<(String, String)>>,
         fail: AtomicBool,
+        /// The service can take changes later, but not now.
+        defers: AtomicBool,
+    }
+
+    struct NotNow;
+
+    #[async_trait]
+    impl ApplyChange for NotNow {
+        async fn apply(&self, _: &RemoteChange) -> Result<(), Refusal> {
+            Err(Refusal::NotNow {
+                error: "too many requests".into(),
+                retry_in: Some(Duration::from_secs(600)),
+            })
+        }
     }
 
     impl UnarchiveRecorder {
@@ -251,6 +286,7 @@ mod tests {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
                 fail: AtomicBool::new(fail),
+                defers: AtomicBool::new(false),
             })
         }
     }
@@ -286,6 +322,10 @@ mod tests {
             _in_thread: bool,
         ) -> anyhow::Result<String> {
             anyhow::bail!("not used")
+        }
+        fn deferrable(&self, _conv: &str) -> Option<Box<dyn ApplyChange>> {
+            let defers = self.defers.load(Ordering::Relaxed);
+            defers.then(|| Box::new(NotNow) as Box<dyn ApplyChange>)
         }
         async fn unarchive(&self, external_id: &str, conv: &str) -> anyhow::Result<()> {
             self.calls
@@ -352,6 +392,24 @@ mod tests {
             1
         );
         assert_eq!(rec.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_service_that_defers_does_not_hold_the_wake_up() {
+        let db = Database::open_in_memory().unwrap();
+        seed(&db);
+        let rec = UnarchiveRecorder::new(false);
+        rec.defers.store(true, Ordering::Relaxed);
+        let connectors: Vec<Arc<dyn Connector>> = vec![rec.clone()];
+
+        let woken = wake_snoozes(&db, &connectors, 5_000).await.unwrap();
+        assert_eq!(woken.len(), 1);
+        assert!(!db.get_message("m1").unwrap().unwrap().is_archived);
+        assert!(rec.calls.lock().unwrap().is_empty());
+        let waiting = db.remote_changes("test-slack").unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].kind, ChangeKind::Unarchive);
+        assert!(waiting[0].retry_at.unwrap() >= 5_600);
     }
 
     #[tokio::test]

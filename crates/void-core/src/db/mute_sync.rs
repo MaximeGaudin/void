@@ -217,7 +217,7 @@ fn rewrite_or_keep(value: String, old: &str, new: &str) -> String {
 /// Rewrites `connection_id` and every id that embeds it (see
 /// [`rewrite_connection_in_id`]) in `sync_state`, `conversations`, `messages`
 /// (`id`, `conversation_id`, `external_id`, `context_id`, `reply_to_id`),
-/// `events`, `snoozes`, `hook_actions` and `hook_logs.message_id`. Runs in one `BEGIN IMMEDIATE`
+/// `events`, `snoozes`, `remote_changes`, `hook_actions` and `hook_logs.message_id`. Runs in one `BEGIN IMMEDIATE`
 /// transaction with deferred foreign keys: on any error nothing is changed.
 /// Refuses to rename onto a connection id that already has rows.
 impl Database {
@@ -240,6 +240,7 @@ impl Database {
             "messages",
             "events",
             "snoozes",
+            "remote_changes",
         ] {
             let in_use: bool = tx.query_row(
                 &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE connection_id = ?1)"),
@@ -409,6 +410,26 @@ impl Database {
                     rewrite_opt(ctx, old_id, new_id)
                 ])?;
             }
+        }
+
+        // remote_changes
+        let rows: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT conversation_id, external_id FROM remote_changes WHERE connection_id = ?1",
+            )?
+            .query_map(params![old_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, ext) in rows {
+            tx.execute(
+                "UPDATE remote_changes SET connection_id = ?2, conversation_id = ?3,
+                 external_id = ?4 WHERE conversation_id = ?1",
+                params![
+                    id,
+                    new_id,
+                    rewrite_or_keep(id.clone(), old_id, new_id),
+                    rewrite_or_keep(ext, old_id, new_id)
+                ],
+            )?;
         }
 
         tx.commit()?;

@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
-use void_core::db::Database;
+use void_core::db::{ChangeKind, Database, NewChange, RemoteChange};
 pub use void_core::hooks::InvitationAnswer as Answer;
 use void_core::models::{Conversation, ConversationKind, Message};
 
@@ -74,12 +74,52 @@ pub fn pending(db: &Database, connection_id: Option<&str>) -> anyhow::Result<Vec
     Ok(all)
 }
 
+/// The invitations an answer can be given to: the pending ones, and those whose
+/// answer has not reached LinkedIn yet.
+pub fn answerable(db: &Database, connection_id: Option<&str>) -> anyhow::Result<Vec<Conversation>> {
+    let mut found = Vec::new();
+    for c in db.list_conversations(connection_id, Some(CONNECTOR_ID), i64::MAX, true)? {
+        if is_pending(&c) || field(&c, "source") == SOURCE && waiting_answer(db, &c.id)?.is_some() {
+            found.push(c);
+        }
+    }
+    Ok(found)
+}
+
+/// The answer of an invitation that LinkedIn does not have yet.
+fn waiting_answer(db: &Database, conversation_id: &str) -> anyhow::Result<Option<RemoteChange>> {
+    let change = db.remote_change(conversation_id)?;
+    Ok(change.filter(|c| c.kind.is_answer() && c.is_waiting()))
+}
+
 pub fn secret(db: &Database, conversation: &Conversation) -> anyhow::Result<Option<String>> {
     let id = field(conversation, "invitation_id")
         .as_str()
         .unwrap_or_default();
     let key = format!("{SECRET_KEY_PREFIX}{id}");
-    Ok(db.get_sync_state(&conversation.connection_id, &key)?)
+    if let Some(secret) = db.get_sync_state(&conversation.connection_id, &key)? {
+        return Ok(Some(secret));
+    }
+    // Forgotten once answered, but for the answer that waits.
+    let waiting = waiting_answer(db, &conversation.id)?;
+    let data = waiting.and_then(|c| c.data);
+    Ok(data.and_then(|d| d["secret"].as_str().map(str::to_string)))
+}
+
+/// The answer to give on LinkedIn, for [`void_core::remote_changes::request`].
+pub fn answer_change(conversation: &Conversation, secret: &str, answer: Answer) -> NewChange {
+    NewChange {
+        conversation_id: conversation.id.clone(),
+        connection_id: conversation.connection_id.clone(),
+        external_id: conversation.external_id.clone(),
+        kind: match answer {
+            Answer::Accept => ChangeKind::Accept,
+            Answer::Ignore => ChangeKind::Ignore,
+        },
+        data: Some(json!({"id": field(conversation, "invitation_id"), "secret": secret})),
+        archived_up_to: 0,
+        from_inbox: false,
+    }
 }
 
 /// What `void inbox` shows: who asks, then their note.
@@ -119,11 +159,18 @@ pub(super) fn store(
     let external_id = format!("linkedin_{connection_id}_invitation_{}", invitation.id);
     let message_external_id = format!("{external_id}_message");
     let known = db.get_conversation(&id)?;
-    if known
-        .as_ref()
-        .is_some_and(|c| !field(c, "answer").is_null())
-    {
+    let answer = db.remote_change(&id)?.filter(|c| c.kind.is_answer());
+    let answered = match answer {
+        // LinkedIn does not have the answer yet.
+        Some(change) if change.is_waiting() => true,
+        // It refused the answer and still lists the invitation: ask again.
+        Some(_) => false,
         // Answered with void: LinkedIn may list it a little longer.
+        None => known
+            .as_ref()
+            .is_some_and(|c| !field(c, "answer").is_null()),
+    };
+    if answered {
         return Ok(());
     }
     if let Some(secret) = &invitation.secret {
@@ -232,6 +279,7 @@ pub(super) fn end_unlisted(
 }
 
 /// Mark an invitation as no longer pending, answered with void or elsewhere.
+/// Another answer to one already answered only replaces the first.
 pub fn end(
     db: &Database,
     mut conversation: Conversation,
@@ -241,7 +289,10 @@ pub fn end(
     if let Some(message) = &message {
         db.delete_snooze_for_message(message)?;
     }
-    let was_archived = message.is_some_and(|m| m.is_archived);
+    let was_archived = match field(&conversation, "was_archived").as_bool() {
+        Some(before) if !is_pending(&conversation) => before,
+        _ => message.is_some_and(|m| m.is_archived),
+    };
     db.set_conversation_archived(&conversation.id, true)?;
     let id = field(&conversation, "invitation_id").as_str();
     let secret_key = format!("{SECRET_KEY_PREFIX}{}", id.unwrap_or_default());
@@ -256,22 +307,6 @@ pub fn end(
     db.upsert_conversation(&conversation)?;
     db.retain_sync_state(&conversation.connection_id, |key| key != secret_key)?;
     Ok(())
-}
-
-/// What to tell when LinkedIn did not take the answer.
-pub(super) fn answer_error(e: crate::error::LinkedInError) -> anyhow::Error {
-    use crate::error::LinkedInError::{Rejected, Unconfirmed};
-    match e {
-        Unconfirmed(e) => anyhow::anyhow!(
-            "no confirmation from LinkedIn ({e}): the invitation may have been answered, check on \
-             linkedin.com before trying again"
-        ),
-        Rejected(e) => anyhow::anyhow!(
-            "LinkedIn refused the answer ({e}): the invitation may have been answered or \
-             withdrawn already, check on linkedin.com"
-        ),
-        e => e.into(),
-    }
 }
 
 #[cfg(test)]
@@ -391,6 +426,52 @@ mod tests {
         store(&db, "li", &invitation("1")).unwrap();
         assert!(pending(&db, None).unwrap().is_empty() && archived(&db, "1"));
         assert_eq!(secret(&db, &conv).unwrap(), None);
+    }
+
+    /// LinkedIn lists it until it has the answer, even once void deleted it.
+    #[test]
+    fn an_answer_that_waits_keeps_the_invitation_out_of_the_inbox() {
+        let db = Database::open_in_memory().unwrap();
+        store(&db, "li", &invitation("1")).unwrap();
+        let conv = pending(&db, None).unwrap().remove(0);
+        let change = answer_change(&conv, "s3cret", Answer::Accept);
+        let asked = db.request_change(&change, None, 1_000).unwrap();
+        let void_core::db::Requested::Claimed(sending) = asked else {
+            panic!("{asked:?}");
+        };
+        end(&db, conv, Some(Answer::Accept)).unwrap();
+        db.change_waits(&sending, Some(1_000), 0, "limit", false)
+            .unwrap();
+        store(&db, "li", &invitation("1")).unwrap();
+        assert!(pending(&db, None).unwrap().is_empty() && archived(&db, "1"));
+        // Another answer is still possible.
+        let conv = answerable(&db, None).unwrap().remove(0);
+        assert_eq!(secret(&db, &conv).unwrap().as_deref(), Some("s3cret"));
+        end(&db, conv, Some(Answer::Ignore)).unwrap();
+
+        db.prune_messages_before(2_000).unwrap();
+        assert!(db.get_conversation("li-invitation-1").unwrap().is_none());
+        store(&db, "li", &invitation("1")).unwrap();
+        assert!(db.get_conversation("li-invitation-1").unwrap().is_none());
+    }
+
+    /// LinkedIn refused the answer and still lists it: the user has to know.
+    #[test]
+    fn an_invitation_whose_answer_was_given_up_comes_back() {
+        let db = Database::open_in_memory().unwrap();
+        store(&db, "li", &invitation("1")).unwrap();
+        let conv = pending(&db, None).unwrap().remove(0);
+        let change = answer_change(&conv, "s3cret", Answer::Accept);
+        db.request_change(&change, Some(2_000), 1_000).unwrap();
+        for answer in [Answer::Ignore, Answer::Accept] {
+            end(&db, answerable(&db, None).unwrap().remove(0), Some(answer)).unwrap();
+        }
+        let sending = db.claim_next_change("li", 2_000).unwrap().unwrap();
+        db.change_given_up(&sending, "HTTP 422", 2_000).unwrap();
+        assert!(answerable(&db, None).unwrap().is_empty());
+        store(&db, "li", &invitation("1")).unwrap();
+        assert_eq!(pending(&db, None).unwrap().len(), 1);
+        assert!(!archived(&db, "1"), "it was in the inbox before the answer");
     }
 
     #[test]

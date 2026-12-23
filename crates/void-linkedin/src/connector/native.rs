@@ -14,7 +14,9 @@ use void_core::models::{
     ConnectorType, Conversation, ConversationKind, HealthStatus, Message, MessageContent,
 };
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
+use void_core::remote_changes::{drain, unix_now, ApplyChange};
 
+use super::changes::FromCookies;
 use super::{invitations, native_history, native_invitations, native_posts};
 use crate::error::LinkedInError;
 use crate::voyager::{
@@ -127,47 +129,7 @@ impl Connector for NativeLinkedInConnector {
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         let client = VoyagerClient::from_file(&self.cookies_file)?;
-        let me = tokio::sync::OnceCell::new();
-        let (client, me, db) = (&client, &me, &db);
-        let spec = PollSpec::new(
-            format!("linkedin:{}", self.connection_id),
-            self.poll_interval,
-        )
-        .persist_in(Arc::clone(db), self.connection_id.clone());
-        run_polling(spec, cancel, self.health.clone(), |ctx| async move {
-            let poll = async {
-                let me = me.get_or_try_init(|| client.me()).await?;
-                Walk {
-                    client,
-                    db,
-                    connection_id: &self.connection_id,
-                    me,
-                }
-                .poll(self.backfill_days)
-                .await
-            };
-            // Requests are spaced by seconds: stop between two of them.
-            let result = tokio::select! {
-                () = ctx.cancel.cancelled() => return Ok(PollOutcome::Continue),
-                result = poll => result,
-            };
-            publish_api_warning(db, &self.connection_id, &client.api_report().await)?;
-            // Not at a fixed period, to spread the load.
-            let next = self.poll_interval + random_up_to(self.poll_interval / 4);
-            match result {
-                Ok(()) => Ok(PollOutcome::NextIn(next)),
-                Err(e) => match e.downcast_ref::<LinkedInError>() {
-                    Some(LinkedInError::Auth(_)) => Err(fatal(e)),
-                    // Nothing failed: the walk goes on where it stopped.
-                    Some(LinkedInError::Paused { wait, .. }) => {
-                        void_core::status!("[linkedin:{}] {e}", self.connection_id);
-                        Ok(PollOutcome::NextIn(next.max(*wait)))
-                    }
-                    _ => Err(e),
-                },
-            }
-        })
-        .await
+        self.sync_with(&client, db, cancel).await
     }
 
     /// Makes no request: `void doctor` must not use up the budget.
@@ -230,50 +192,87 @@ impl Connector for NativeLinkedInConnector {
         self.send(Recipient::Conversation(&id), &content).await
     }
 
-    async fn archive(&self, _message: &str, conversation: &str) -> anyhow::Result<()> {
-        self.set_archived(conversation, true).await
-    }
-
     /// LinkedIn archives whole conversations: one request for all messages.
-    async fn archive_batch(&self, _messages: &[&str], conversation: &str) -> anyhow::Result<()> {
-        self.set_archived(conversation, true).await
-    }
-
-    async fn unarchive(&self, _message: &str, conversation: &str) -> anyhow::Result<()> {
-        self.set_archived(conversation, false).await
+    fn deferrable(&self, conversation: &str) -> Option<Box<dyn ApplyChange>> {
+        archivable(&self.connection_id, conversation)?;
+        Some(self.changes())
     }
 }
 
 /// The LinkedIn id of a conversation that can be archived there. The comments
 /// of a post cannot, nor can conversations synced through Unipile, whose ids
 /// are not LinkedIn's: those are archived in void only.
-fn archivable<'a>(connection_id: &str, conversation: &'a str) -> Option<&'a str> {
+pub(super) fn archivable<'a>(connection_id: &str, conversation: &'a str) -> Option<&'a str> {
     conversation
         .strip_prefix(&format!("linkedin_{connection_id}_"))
         .filter(|id| id.starts_with("2-"))
 }
 
 impl NativeLinkedInConnector {
-    async fn set_archived(&self, conversation: &str, archived: bool) -> anyhow::Result<()> {
-        if let Some(id) = archivable(&self.connection_id, conversation) {
-            let client = VoyagerClient::from_file(&self.cookies_file)?;
-            client.set_archived(id, archived).await?;
-        }
-        Ok(())
+    pub(super) async fn sync_with(
+        &self,
+        client: &VoyagerClient,
+        db: Arc<Database>,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        let me = tokio::sync::OnceCell::new();
+        let (me, db) = (&me, &db);
+        let spec = PollSpec::new(
+            format!("linkedin:{}", self.connection_id),
+            self.poll_interval,
+        )
+        .persist_in(Arc::clone(db), self.connection_id.clone());
+        run_polling(spec, cancel, self.health.clone(), |ctx| async move {
+            let poll = async {
+                let me = me.get_or_try_init(|| client.me()).await?;
+                Walk {
+                    client,
+                    db,
+                    connection_id: &self.connection_id,
+                    me,
+                }
+                .poll(self.backfill_days)
+                .await
+            };
+            // Requests are spaced by seconds: stop between two of them.
+            let result = tokio::select! {
+                () = ctx.cancel.cancelled() => return Ok(PollOutcome::Continue),
+                result = poll => result,
+            };
+            // Right after the inbox was read: a conversation with a new message
+            // is not archived any more. Nothing is asked without a session.
+            let logged_out =
+                |e: &anyhow::Error| matches!(e.downcast_ref(), Some(LinkedInError::Auth(_)));
+            if !result.as_ref().is_err_and(logged_out) {
+                // The client spaces the requests.
+                let id = &self.connection_id;
+                let drained = drain(db, id, client, Duration::ZERO, &unix_now).await;
+                if let Err(e) = drained {
+                    tracing::warn!(connection_id = %id, error = %e, "waiting changes not made");
+                }
+            }
+            publish_api_warning(db, &self.connection_id, &client.api_report().await)?;
+            // Not at a fixed period, to spread the load.
+            let next = self.poll_interval + random_up_to(self.poll_interval / 4);
+            match result {
+                Ok(()) => Ok(PollOutcome::NextIn(next)),
+                Err(e) => match e.downcast_ref::<LinkedInError>() {
+                    Some(LinkedInError::Auth(_)) => Err(fatal(e)),
+                    // Nothing failed: the walk goes on where it stopped.
+                    Some(LinkedInError::Paused { wait, .. }) => {
+                        void_core::status!("[linkedin:{}] {e}", self.connection_id);
+                        Ok(PollOutcome::NextIn(next.max(*wait)))
+                    }
+                    _ => Err(e),
+                },
+            }
+        })
+        .await
     }
 
-    /// Accept or ignore a received invitation; `secret` is what LinkedIn gave
-    /// with it. Never retried.
-    pub async fn answer_invitation(
-        &self,
-        id: &str,
-        secret: &str,
-        answer: invitations::Answer,
-    ) -> anyhow::Result<()> {
-        VoyagerClient::from_file(&self.cookies_file)?
-            .answer_invitation(id, secret, answer.as_str())
-            .await
-            .map_err(invitations::answer_error)
+    /// How to archive a conversation or answer an invitation.
+    pub fn changes(&self) -> Box<dyn ApplyChange> {
+        Box::new(FromCookies(self.cookies_file.clone()))
     }
 
     async fn send(

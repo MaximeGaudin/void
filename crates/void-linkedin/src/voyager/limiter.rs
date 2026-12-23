@@ -12,10 +12,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::report::sidecar;
 use crate::error::LinkedInError;
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// Suffix of the file locked while the state changes.
+const LOCK_FILE: &str = "limits.lock";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -25,8 +29,9 @@ pub struct Limits {
     pub jitter: Duration,
     pub per_hour: usize,
     pub per_day: usize,
-    /// Messages, downloads and archiving the user asks for: few and wanted now, they are
-    /// counted apart so that reading a long history does not hold them back.
+    /// Messages, downloads, archiving and answered invitations the user asks
+    /// for: few, they are counted apart so that reading a long history does
+    /// not hold them back. Those that can wait only take half of it.
     pub sends_per_hour: usize,
     pub sends_per_day: usize,
     /// Pause after LinkedIn limits a request; doubles each time in a row.
@@ -68,8 +73,12 @@ struct State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Use {
     Read,
-    /// What the user asks for: sending, downloading a file, archiving.
+    /// What the user asks for and wants now: sending, downloading a file.
     Send,
+    /// What the user asks for and can wait: archiving, answering an
+    /// invitation. Made only while less than half of what `Send` may use is
+    /// used, so that a reply can always follow.
+    Change,
     /// The next requests of one such action (its file, then the message),
     /// made at once as the browser does.
     FollowUp,
@@ -118,6 +127,21 @@ impl Limiter {
         }
         let (made, caps) = match usage {
             Use::FollowUp => return Ok(()),
+            Use::Change => (
+                &mut self.state.sends,
+                [
+                    (
+                        self.limits.sends_per_hour.div_ceil(2),
+                        HOUR_MS,
+                        "hourly share of archives and invitations reached",
+                    ),
+                    (
+                        self.limits.sends_per_day.div_ceil(2),
+                        DAY_MS,
+                        "daily share of archives and invitations reached",
+                    ),
+                ],
+            ),
             Use::Read => (
                 &mut self.state.requests,
                 [
@@ -148,16 +172,18 @@ impl Limiter {
         while made.front().is_some_and(|t| *t <= now - DAY_MS) {
             made.pop_front();
         }
+        let mut longest: Option<(i64, &'static str)> = None;
         for (cap, window, label) in caps {
             // The request that has to leave the window before a new one fits.
             let blocking = made.len().checked_sub(cap);
             if let Some(oldest) = blocking.and_then(|i| made.get(i)) {
-                if oldest + window > now {
-                    return Err(wait_error(label, oldest + window - now));
+                let wait = oldest + window - now;
+                if wait > longest.map_or(0, |(longest, _)| longest) {
+                    longest = Some((wait, label));
                 }
             }
         }
-        Ok(())
+        longest.map_or(Ok(()), |(wait, label)| Err(wait_error(label, wait)))
     }
 
     /// Whether less than half of the hourly and daily requests are used: what
@@ -179,59 +205,87 @@ impl Limiter {
             return self.check(now_ms(), usage);
         }
         let gap = self.limits.min_gap + random_up_to(self.limits.jitter);
+        let mut clock_went_back = false;
         loop {
-            // Reads the file again: the sync and a command share the limits,
-            // and the other may have made a request while this one waited.
-            self.check(now_ms(), usage)?;
-            let last = self.state.requests.back().max(self.state.sends.back());
-            let wait = last.map_or(0, |last| last + millis(gap) - now_ms());
-            if wait <= 0 {
-                break;
-            }
+            let wait = {
+                // The sync and a command share the limits: from the check to
+                // the count, the other must not make a request.
+                let _lock = self.lock()?;
+                // Reads the file again: it may have made one while this one waited.
+                self.check(now_ms(), usage)?;
+                let last = self.state.requests.back().max(self.state.sends.back());
+                let wait = last.map_or(0, |last| last + millis(gap) - now_ms());
+                if wait <= 0 || clock_went_back {
+                    // Counted before it is sent: a request that fails was still made.
+                    match usage {
+                        Use::Read => self.state.requests.push_back(now_ms()),
+                        Use::Send | Use::Change | Use::FollowUp => {
+                            self.state.sends.push_back(now_ms());
+                        }
+                    }
+                    return self.save();
+                }
+                wait
+            };
             // Never more than one gap, even if the clock went back.
-            let clock_went_back = wait > millis(gap);
+            clock_went_back = wait > millis(gap);
             let wait = Duration::from_millis(wait.unsigned_abs()).min(gap);
             tokio::time::sleep(wait).await;
-            if clock_went_back {
-                break;
-            }
         }
-        // Counted before it is sent: a request that fails was still made.
-        match usage {
-            Use::Read => self.state.requests.push_back(now_ms()),
-            Use::Send | Use::FollowUp => self.state.sends.push_back(now_ms()),
+    }
+
+    /// Change the state, with what another process wrote since.
+    fn update(&mut self, change: impl FnOnce(&mut State)) {
+        let lock = self.lock();
+        if let Err(e) = &lock {
+            warn!(error = %e, "LinkedIn limits not locked");
         }
-        self.save()
+        self.reload();
+        change(&mut self.state);
+        self.save_or_warn();
+    }
+
+    /// Keep other processes from changing the state, until dropped.
+    fn lock(&self) -> Result<Option<std::fs::File>, LinkedInError> {
+        let Some(file) = &self.cookies_file else {
+            return Ok(None);
+        };
+        let path = sidecar(file, LOCK_FILE);
+        std::fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .and_then(|lock| lock.lock().map(|()| Some(lock)))
+            .map_err(|e| LinkedInError::Connection(format!("cannot lock {}: {e}", path.display())))
     }
 
     pub(super) fn succeeded(&mut self) {
         if self.state.strikes > 0 {
-            self.state.strikes = 0;
-            self.save_or_warn();
+            self.update(|state| state.strikes = 0);
         }
     }
 
     /// Pause. Returns how many requests in a row were limited.
     pub(super) fn limited(&mut self) -> u32 {
-        let factor = 2u32.saturating_pow(self.state.strikes.min(16));
-        let pause = self.limits.pause.saturating_mul(factor);
-        self.state.strikes = self.state.strikes.saturating_add(1);
-        self.state.paused_until = now_ms() + millis(pause.min(self.limits.max_pause));
-        self.save_or_warn();
+        let limits = self.limits;
+        self.update(|state| {
+            let factor = 2u32.saturating_pow(state.strikes.min(16));
+            let pause = limits.pause.saturating_mul(factor);
+            state.strikes = state.strikes.saturating_add(1);
+            state.paused_until = now_ms() + millis(pause.min(limits.max_pause));
+        });
         self.state.strikes
     }
 
     /// Other cookies are about to be tried: an earlier refusal says nothing
     /// about them. The budget and a pause still hold.
     pub(super) fn new_session(&mut self) {
-        self.reload();
-        self.state.refused_at = None;
-        self.save_or_warn();
+        self.update(|state| state.refused_at = None);
     }
 
     pub(super) fn refused(&mut self) {
-        self.state.refused_at = Some(now_ms());
-        self.save_or_warn();
+        self.update(|state| state.refused_at = Some(now_ms()));
     }
 
     fn cookies_modified(&self) -> Option<i64> {
@@ -453,6 +507,50 @@ mod tests {
         let mut l = Limiter::new(limits(), None);
         l.limited();
         wait_of(l.acquire(Use::Send).await);
+    }
+
+    /// Archives stop at half of the hour or the day, whatever used it.
+    #[test]
+    fn what_can_wait_leaves_half_to_messages() {
+        let mut l = Limiter::new(Limits::default(), None);
+        let now = 10 * DAY_MS;
+        l.state.sends = (0..10).map(|i| now - 50 * 60_000 + i * 60_000).collect();
+        assert_eq!(wait_of(l.check(now, Use::Change)), 10 * 60_000);
+        assert!(l.check(now, Use::Send).is_ok());
+        assert!(l.check(now + 10 * 60_000, Use::Change).is_ok());
+        // Both limits: the longest wait is the one that counts.
+        l.state.sends = (0..40).map(|i| now - 5 * HOUR_MS + i * 460_000).collect();
+        assert_eq!(wait_of(l.check(now, Use::Change)), 19 * HOUR_MS);
+        assert!(l.check(now, Use::Send).is_ok());
+    }
+
+    /// Many requests at once, each from its own process: none is forgotten.
+    #[test]
+    fn the_limit_holds_when_requests_are_made_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = cookies(&dir);
+        let limits = Limits {
+            sends_per_hour: 8,
+            sends_per_day: 100,
+            ..limits()
+        };
+        let one = || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut limiter = Limiter::new(limits, Some(&file));
+            runtime.block_on(limiter.acquire(Use::Change)).is_ok()
+        };
+        let made = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..12).map(|_| scope.spawn(one)).collect();
+            all.into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(made, 4);
+        assert_eq!(Limiter::new(limits, Some(&file)).state.sends.len(), 4);
     }
 
     /// `void send` and the sync daemon are two processes on the same limits.

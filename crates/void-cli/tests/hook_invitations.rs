@@ -143,6 +143,30 @@ async fn only_the_invitation_that_started_the_run_is_answered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_waits_is_done_and_says_why() {
+    let server = MockServer::start().await;
+    for (n, status) in [(1, 503), (2, 422)] {
+        Mock::given(path(format!("/api/v1/users/invite/received/{n}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+    }
+    let sb = store(&server);
+    let accept = ["--allow-invitation-answer", "accept", "--max-actions", "5"];
+    create(&sb, DAILY, &accept);
+    start_run(&sb, "schedule", None);
+
+    let refused = agent(&sb, "linkedin invitations accept 2");
+    assert!(refused.contains("422"), "{refused}");
+    assert_eq!(agent(&sb, "linkedin invitations accept 1"), "");
+    let rows = sb.db().hook_actions("r1").unwrap();
+    assert_eq!(rows[0].outcome, Outcome::Failed);
+    assert_eq!(rows[1].outcome, Outcome::Done);
+    let why = rows[1].error.as_deref().unwrap();
+    assert!(why.contains("`void sync` makes the change later"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ignoring_can_be_allowed_and_config_forbids_everything() {
     let server = unipile().await;
     let sb = store(&server);
