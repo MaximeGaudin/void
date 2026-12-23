@@ -59,6 +59,38 @@ impl Database {
         })
     }
 
+    /// Sender ids of a connection, the most recent writer first.
+    pub fn list_senders(&self, connection_id: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT sender FROM messages WHERE connection_id = ?1
+             GROUP BY sender ORDER BY MAX(timestamp) DESC, sender",
+        )?;
+        let rows = stmt.query_map(params![connection_id], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Set (or clear, with `None`) the profile picture of `senders` on all
+    /// their messages. Returns the number of messages changed.
+    pub fn set_sender_avatar(
+        &self,
+        connection_id: &str,
+        senders: &[String],
+        url: Option<&str>,
+    ) -> Result<usize, DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let mut changed = 0;
+            for sender in senders {
+                changed += conn.execute(
+                    "UPDATE messages SET sender_avatar_url = ?3
+                     WHERE connection_id = ?1 AND sender = ?2 AND sender_avatar_url IS NOT ?3",
+                    params![connection_id, sender, url],
+                )?;
+            }
+            Ok(changed)
+        })
+    }
+
     /// Give a stored message a new `id`, `external_id` and `reply_to_id`
     /// (snoozes keyed on the message follow it). Returns `false` when
     /// `old_id` does not exist or the new identity is already taken.

@@ -9,6 +9,7 @@ use wa_rs_proto::whatsapp::{Conversation as WaConversation, Message as WaMessage
 use void_core::db::Database;
 use void_core::models::*;
 
+use super::avatars;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
 use super::jid_alias;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
@@ -89,7 +90,8 @@ fn store_conversation_quiet(
         last_message_at: last_ts,
         unread_count: conv.unread_count.unwrap_or(0) as i64,
         is_muted: false,
-        metadata: None,
+        // Keeps the picture set by `avatars`.
+        metadata: db.get_conversation(&conv_id)?.and_then(|c| c.metadata),
     };
     db.upsert_conversation(&conversation)?;
 
@@ -267,6 +269,7 @@ pub(super) fn handle_message(
 
     let context_id = context_id_for(db, connection_id, &conv_id, &chat_jid, msg_ts);
 
+    let sender_avatar_url = avatars::cached_url(db, connection_id, &sender_jid);
     let message = void_core::models::Message {
         id: format!("wa_{connection_id}_{}", info.id),
         conversation_id: conv_id,
@@ -279,7 +282,7 @@ pub(super) fn handle_message(
         } else {
             Some(info.push_name.clone())
         },
-        sender_avatar_url: None,
+        sender_avatar_url,
         body,
         timestamp: msg_ts,
         synced_at: None,
@@ -504,6 +507,7 @@ fn store_sent_message_quiet(
 
     let sender = own_identity.own_sender(connection_id);
     let context_id = context_id_for(db, connection_id, &conv_id, chat_jid, timestamp);
+    let sender_avatar_url = avatars::cached_url(db, connection_id, &sender);
     let message = void_core::models::Message {
         id: format!("wa_{connection_id}_{msg_id}"),
         conversation_id: conv_id,
@@ -512,7 +516,7 @@ fn store_sent_message_quiet(
         external_id: msg_id.to_string(),
         sender,
         sender_name: None,
-        sender_avatar_url: None,
+        sender_avatar_url,
         body: extract_text(msg),
         timestamp,
         synced_at: None,

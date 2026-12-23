@@ -1,5 +1,6 @@
 //! WhatsApp connector: struct, Connector impl, and orchestration.
 
+mod avatars;
 mod connector_trait;
 mod delivery;
 mod events;

@@ -44,9 +44,15 @@ impl Connector for WhatsAppConnector {
 
         // build_bot publishes this run's client: a restarted sync must not
         // keep serving RPC sends through the dead client of the previous run.
-        let mut bot = self.build_bot(Some(db), None).await?;
+        let mut bot = self.build_bot(Some(Arc::clone(&db)), None).await?;
 
         super::presence::spawn_unavailable_refresher(Arc::clone(&self.client), cancel.clone());
+        super::avatars::spawn_refresher(
+            Arc::clone(&self.client),
+            db,
+            self.config_id.clone(),
+            cancel.clone(),
+        );
 
         let bot_future = bot.run().await?;
 
