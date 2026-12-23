@@ -69,7 +69,7 @@ fn build(
 pub(crate) fn build_slack(
     connection: &ConnectionConfig,
     store_path: &Path,
-    _sync: &SyncConfig,
+    sync: &SyncConfig,
 ) -> anyhow::Result<void_slack::connector::SlackConnector> {
     let user_token = settings_string(&connection.settings, "user_token").ok_or_else(|| {
         anyhow::anyhow!(
@@ -90,7 +90,8 @@ pub(crate) fn build_slack(
         config_refresh_token.as_deref(),
         store_path,
         Some(&crate::context::client_config_path()),
-    )?)
+    )?
+    .with_history_days(sync.retention_days()))
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {

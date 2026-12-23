@@ -112,8 +112,7 @@ impl SlackConnector {
         let oldest_ts = backfill_window_start().to_string();
 
         info!(connection_id = %self.connection_id, since = %oldest_ts, "starting Slack backfill (last 7 days)");
-        // A week of history is not news: no `new_message` hooks for it.
-        void_core::hooks::without_hooks(self.fetch_history(db, &oldest_ts, "backfill")).await
+        self.fetch_history(db, &oldest_ts, "backfill").await
     }
 
     /// Fetch what was missed since the last sync.
@@ -209,11 +208,20 @@ impl SlackConnector {
             let mut cursor: Option<String> = None;
             // A reaction stored after this is newer than the pages below.
             let read_at = chrono::Utc::now().timestamp();
+            // Newest pages first, so that the overlap comes last. A minute
+            // more for a clock that is late.
+            let latest = (read_at + 60).to_string();
 
             loop {
                 match self
                     .api
-                    .conversations_history(&conv.id, 200, Some(&window_start), cursor.as_deref())
+                    .conversations_history(
+                        &conv.id,
+                        200,
+                        Some(&window_start),
+                        Some(&latest),
+                        cursor.as_deref(),
+                    )
                     .await
                 {
                     Ok(history) => {
@@ -288,11 +296,12 @@ impl SlackConnector {
             // are updated: the others were not wanted, or are past retention.
             let mut known = Vec::with_capacity(all_messages.len());
             for msg in all_messages {
+                // Also after the cursor, which live messages do not move.
+                if msg.subtype.as_deref() == Some(TOMBSTONE) {
+                    self.delete_live_message(db, &conv.id, &msg.ts);
+                    continue;
+                }
                 if is_read(&msg.ts) {
-                    if msg.subtype.as_deref() == Some(TOMBSTONE) {
-                        self.delete_live_message(db, &conv.id, &msg.ts);
-                        continue;
-                    }
                     let external_id = super::ids::message_external_id(&conv.id, &msg.ts);
                     if !db.message_exists(&self.connection_id, &external_id)? {
                         continue;
@@ -343,6 +352,22 @@ impl SlackConnector {
                 }
             }
 
+            // The cursor of a quiet conversation can be older than what is kept:
+            // the replies of its active threads came back at each pass, in the
+            // inbox, once deleted for their age.
+            if let Some(cutoff) = self.history_cutoff() {
+                let mut kept = Vec::with_capacity(all_messages.len());
+                for msg in all_messages {
+                    let external_id = super::ids::message_external_id(&conv.id, &msg.ts);
+                    if ts_sort_key(&msg.ts).0 >= cutoff
+                        || db.message_exists(&self.connection_id, &external_id)?
+                    {
+                        kept.push(msg);
+                    }
+                }
+                all_messages = kept;
+            }
+
             if !all_messages.is_empty() {
                 let mut mapped: Vec<Message> = all_messages
                     .iter()
@@ -364,7 +389,9 @@ impl SlackConnector {
                     message.synced_at = Some(read_at);
                 }
                 if stored_cursor.is_none() && !backfill_done {
-                    // Still the import of the first week: not news.
+                    // Still the import of the first week: not news. What
+                    // comes after the cursor of a conversation is, also while
+                    // another one keeps the import from being complete.
                     void_core::hooks::without_hooks_sync(|| db.upsert_messages(&batch))?;
                 } else {
                     db.upsert_messages(&batch)?;

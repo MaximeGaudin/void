@@ -463,9 +463,11 @@ async fn catch_up_reads_again_what_is_just_before_the_cursor() {
     let ts = |ago: i64| format!("{}.000100", now - ago);
     let (parent, quiet, gone, unknown) = (ts(9_000), ts(8_000), ts(7_000), ts(6_000));
     let (cursor, reply) = (ts(5_000), ts(600));
+    // Received live: the cursor is still before it.
+    let gone_live = ts(4_000);
 
     let db = Database::open_in_memory().unwrap();
-    for stored in [&parent, &quiet, &gone, &cursor] {
+    for stored in [&parent, &quiet, &gone, &cursor, &gone_live] {
         seed_message(&db, "C1", stored);
     }
     let key = history_cursor_key("C1");
@@ -476,6 +478,7 @@ async fn catch_up_reads_again_what_is_just_before_the_cursor() {
     Mock::given(path("/conversations.history"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "ok": true, "messages": [
+                {"ts": gone_live, "user": "USLACKBOT", "subtype": "tombstone", "text": "deleted"},
                 {"ts": cursor, "user": "U1", "text": "last"},
                 {"ts": unknown, "user": "U1", "text": "unknown"},
                 {"ts": gone, "user": "USLACKBOT", "subtype": "tombstone", "text": "deleted"},
@@ -504,9 +507,14 @@ async fn catch_up_reads_again_what_is_just_before_the_cursor() {
     assert_eq!(body(&reply).as_deref(), Some("first reply"));
     assert_eq!(body(&quiet).as_deref(), Some("edited"));
     assert_eq!(body(&gone), None);
+    assert_eq!(body(&gone_live), None);
     assert_eq!(body(&unknown), None);
     let after = db.get_sync_state("test-slack", &key).unwrap();
-    assert_eq!(after.as_deref(), Some(cursor.as_str()), "never moves back");
+    assert_eq!(
+        after.as_deref(),
+        Some(gone_live.as_str()),
+        "never moves back"
+    );
 }
 
 /// CH-9: a busy conversation is not read again over the whole two days.
@@ -527,4 +535,125 @@ async fn the_overlap_is_bounded() {
     db.set_sync_state("test-slack", &history_cursor_key("C1"), "1741700000.000100")
         .unwrap();
     test_connector(&server.uri()).catch_up(&db).await.unwrap();
+}
+
+/// R2-CH-1: with `oldest` alone Slack goes forward from it, so in a busy
+/// conversation the pages of the overlap came first and the pass stopped
+/// before the new messages.
+#[tokio::test]
+async fn new_messages_are_read_before_a_long_overlap() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let page = |messages, more: bool| {
+        let mut page = history(messages);
+        page["has_more"] = serde_json::json!(more);
+        page["response_metadata"] = serde_json::json!({"next_cursor": "more"});
+        ResponseTemplate::new(200).set_body_json(page)
+    };
+    let old = || vec![("1741699990.000100", "b"), ("1741699980.000100", "a")];
+    let new = vec![("1741700020.000100", "d"), ("1741700010.000100", "new")];
+    Mock::given(path("/conversations.history"))
+        .and(query_param_is_missing("latest"))
+        .respond_with(page(old(), true))
+        .mount(&server)
+        .await;
+    Mock::given(path("/conversations.history"))
+        .and(query_param_is_missing("cursor"))
+        .respond_with(page(new, true))
+        .mount(&server)
+        .await;
+    Mock::given(path("/conversations.history"))
+        .respond_with(page(old(), true))
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    let key = history_cursor_key("C1");
+    db.set_sync_state("test-slack", &key, "1741700000.000100")
+        .unwrap();
+    test_connector(&server.uri()).catch_up(&db).await.unwrap();
+    let stored = db.get_message("test-slack-C1-1741700010.000100").unwrap();
+    assert_eq!(stored.unwrap().body.as_deref(), Some("new"));
+    let cursor = db.get_sync_state("test-slack", &key).unwrap();
+    assert_eq!(cursor.as_deref(), Some("1741700020.000100"));
+}
+
+/// R2-CH-2: a conversation that always fails keeps the first import from being
+/// complete, so it starts over at each start of the daemon. Messages missed in
+/// the other conversations are still news.
+#[tokio::test]
+async fn an_incomplete_import_does_not_silence_new_messages() {
+    let server = MockServer::start().await;
+    let channels = ["C1", "C2", "C3"].map(|id| channel_json(id, id));
+    mount_users_and_channels(&server, channels.to_vec()).await;
+    let now = chrono::Utc::now().timestamp();
+    let (cursor, missed) = (format!("{}.000100", now - 900), format!("{now}.000100"));
+    for channel in ["C1", "C2"] {
+        Mock::given(path("/conversations.history"))
+            .and(query_param("channel", channel))
+            .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![(&missed, "m")])))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/conversations.history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "not_in_channel"})),
+        )
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    // C1 was imported by an earlier start, C2 was not.
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), &cursor)
+        .unwrap();
+    let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+    db.set_hook_runner(runner);
+    assert_eq!(
+        test_connector(&server.uri()).backfill(&db).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        runs.settled_runs().await,
+        vec![format!("test-slack-C1-{missed}")]
+    );
+}
+
+/// R2-CH-4: the cursor of a quiet channel is older than the retention period;
+/// the old replies of its active thread do not come back after they were
+/// deleted for their age.
+#[tokio::test]
+async fn replies_past_retention_do_not_come_back() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let now = chrono::Utc::now().timestamp();
+    let ts = |days: i64| format!("{}.000100", now - days * 86_400);
+    let (parent, expired, recent, missed) = (ts(40), ts(20), ts(3), ts(1));
+    let reply = |ts: &str| serde_json::json!({"ts": ts, "thread_ts": parent, "user": "U1", "text": "reply"});
+
+    Mock::given(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![])))
+        .mount(&server)
+        .await;
+    Mock::given(path("/conversations.replies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "messages": [reply(&parent), reply(&expired), reply(&recent), reply(&missed)]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", &recent);
+    let id = |ts: &str| format!("test-slack-C1-{ts}");
+    let mut stored = db.get_message(&id(&recent)).unwrap().unwrap();
+    stored.context_id = Some(format!("test-slack-thread-{parent}"));
+    db.upsert_message(&stored).unwrap();
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), &parent)
+        .unwrap();
+
+    let connector = test_connector(&server.uri()).with_history_days(15);
+    assert_eq!(connector.catch_up(&db).await.unwrap(), 0);
+    assert!(db.get_message(&id(&missed)).unwrap().is_some());
+    assert!(db.get_message(&id(&expired)).unwrap().is_none());
 }

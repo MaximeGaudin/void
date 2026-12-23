@@ -59,6 +59,8 @@ pub struct SlackConnector {
     pub(crate) config_refresh_token: Mutex<Option<String>>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) store_path: PathBuf,
+    /// Days that messages are kept (`retention_days`); `0` = for ever.
+    history_days: u64,
     /// Base URL of the App Manifest / tooling API (overridden in tests).
     pub(crate) manifest_base_url: String,
     /// A rotated config refresh token that could not be written to
@@ -134,6 +136,7 @@ impl SlackConnector {
             config_refresh_token: Mutex::new(config_refresh_token.map(|token| token.to_string())),
             config_path: config_path.map(Path::to_path_buf),
             store_path: store_path.to_path_buf(),
+            history_days: 0,
             manifest_base_url: crate::manifest::SLACK_API_BASE.to_string(),
             config_token_unsaved: AtomicBool::new(false),
             config_token_error: Mutex::new(None),
@@ -145,6 +148,21 @@ impl SlackConnector {
             download_lock: tokio::sync::Mutex::new(()),
             no_file_access_reported: AtomicBool::new(false),
             files_host_override: None,
+        })
+    }
+
+    /// Do not bring back messages older than `days` days (the store's
+    /// `retention_days`; `0` = no bound).
+    pub fn with_history_days(mut self, days: u64) -> Self {
+        self.history_days = days;
+        self
+    }
+
+    /// Oldest timestamp a pass over the history adds.
+    pub(crate) fn history_cutoff(&self) -> Option<i64> {
+        (self.history_days > 0).then(|| {
+            let secs = i64::try_from(self.history_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+            chrono::Utc::now().timestamp().saturating_sub(secs)
         })
     }
 

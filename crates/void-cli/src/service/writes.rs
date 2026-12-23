@@ -517,8 +517,10 @@ fn store_reaction(db: &Database, message_id: &str, change: Option<&ReactionChang
 /// No answer at all proves nothing: the endpoint is also missing while the
 /// daemon starts, or restarts its connectors after a change of config.toml.
 /// Two processes must not use one session (WhatsApp drops the first), so a
-/// connection with a session waits for the endpoint, up to `daemon.wait`.
-async fn via_daemon_or_direct<T, R, RF, D, DF>(
+/// connection with a session waits for the endpoint, up to `daemon.wait`. The
+/// endpoint comes back before the connection does: a refusal because it is not
+/// connected yet is waited for too, since nothing was sent.
+pub(crate) async fn via_daemon_or_direct<T, R, RF, D, DF>(
     daemon: Daemon<'_>,
     rpc: R,
     direct: D,
@@ -537,12 +539,20 @@ where
                 debug!(error = %e, "daemon does not serve this connection, sending directly");
                 break;
             }
+            Err(e)
+                if daemon.has_session
+                    && is_not_connected(&e)
+                    && tokio::time::Instant::now() < give_up =>
+            {
+                debug!(error = %e, "the daemon is not connected yet");
+                tokio::time::sleep(DAEMON_POLL).await;
+            }
             Err(e) if !is_unreachable(&e) => return Err(e),
             Err(_) if !daemon.has_session => break,
             Err(e) if tokio::time::Instant::now() >= give_up => {
                 return Err(e.context(format!(
                     "the sync daemon is running but did not answer within {}s, so nothing was \
-                     sent. It may be starting: try again, or run `void sync restart`",
+                     done. It may be starting: try again, or run `void sync restart`",
                     daemon.wait.as_secs()
                 )));
             }
@@ -560,7 +570,7 @@ const DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The daemon a write may go through.
-struct Daemon<'a> {
+pub(crate) struct Daemon<'a> {
     store_path: &'a Path,
     /// Whether the connection keeps a session that two processes must not
     /// use at once.
@@ -575,9 +585,17 @@ impl<'a> Daemon<'a> {
     ) -> Self {
         let connector = connection.connector_type.as_str();
         Self {
-            store_path,
             has_session: [void_whatsapp::CONNECTOR_ID, void_telegram::CONNECTOR_ID]
                 .contains(&connector),
+            ..Self::with_session(store_path)
+        }
+    }
+
+    /// For a connection known to keep a session.
+    pub(crate) fn with_session(store_path: &'a Path) -> Self {
+        Self {
+            store_path,
+            has_session: true,
             wait: DAEMON_WAIT,
         }
     }
@@ -586,6 +604,14 @@ impl<'a> Daemon<'a> {
 /// No endpoint, or nobody behind it.
 fn is_unreachable(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("failed to connect to WhatsApp RPC")
+}
+
+/// The daemon answered that its WhatsApp connection is not up. It says so
+/// before it writes anything, so asking again cannot send twice.
+fn is_not_connected(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("WhatsApp sync connection not ready")
+        || text.contains("Nothing was written to the socket")
 }
 
 /// The daemon answered that it does not serve the connection.
@@ -2271,6 +2297,48 @@ type = "slack"
         ))
         .unwrap();
         assert_eq!((id.as_str(), calls.get()), ("rpc-id", 2));
+    }
+
+    /// R2-CH-8: the endpoint is back, the WhatsApp connection is not yet.
+    #[test]
+    fn a_daemon_that_is_not_connected_yet_is_waited_for() {
+        let (store, _lock) = locked_store();
+        let wa = std::sync::Arc::new(void_whatsapp::connector::WhatsAppConnector::new(
+            "wa",
+            "/nonexistent/wa.db",
+        ));
+        let calls = std::cell::Cell::new(0);
+        let id = run(via_daemon_or_direct(
+            daemon(store.path(), true),
+            || {
+                calls.set(calls.get() + 1);
+                let ready = calls.get() > 1;
+                let wa = std::sync::Arc::clone(&wa);
+                async move {
+                    if ready {
+                        return Ok("rpc-id".to_string());
+                    }
+                    // What the daemon answers.
+                    wa.send_via_sync("33612345678", MessageContent::from_text("hi"))
+                        .await
+                }
+            },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap();
+        assert_eq!((id.as_str(), calls.get()), ("rpc-id", 2));
+
+        // Still down at the end: its own error.
+        let down = "WhatsApp send aborted on connection 'wa': the connection has no live socket \
+                    (disconnected or reconnecting). Nothing was written to the socket, the \
+                    message was not sent.";
+        let err = run(via_daemon_or_direct::<String, _, _, _, _>(
+            daemon(store.path(), true),
+            || async { anyhow::bail!(down) },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap_err();
+        assert_eq!(err.to_string(), down);
     }
 
     #[test]

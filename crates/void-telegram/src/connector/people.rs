@@ -128,11 +128,21 @@ impl People {
             .await
             .ok()
             .flatten();
+        self.keep(id, found.clone());
+        found
+    }
+
+    fn keep(&self, id: PeerId, found: Option<Peer>) {
         self.asked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (found.clone(), Instant::now()));
-        found
+            .insert(id, (found, Instant::now()));
+    }
+
+    /// As if Telegram had described `peer`.
+    #[cfg(test)]
+    pub(super) fn remember(&self, peer: Peer) {
+        self.keep(peer.id(), Some(peer));
     }
 
     fn known(&self, id: PeerId) -> Option<Option<Peer>> {
