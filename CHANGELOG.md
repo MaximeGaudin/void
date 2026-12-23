@@ -117,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, a post with many answered comments is now read over several hours. It started over each time, used all the requests, delayed new messages and kept invitations and archived conversations from being read.
 - **LinkedIn** — without Unipile, a conversation you archive on LinkedIn after void read it now leaves `void inbox` too, within a day, unless it has a message you did not open there. See docs/connectors.md.
 - **LinkedIn** — without Unipile, a message that came just before you archived its conversation is no longer lost among the archived ones: it shows in `void inbox`.
+- **LinkedIn** — without Unipile, a message that comes in an archived conversation while the sync reads it is no longer archived with it: it shows in `void inbox`.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
 
 ### Changed

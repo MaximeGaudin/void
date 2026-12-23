@@ -1129,10 +1129,12 @@ impl Walk<'_> {
                 continue;
             }
             let quiet = old || message.sender.id() == self.me.id();
+            // It came once the list was read, which says nothing about it.
+            let since_list = message.delivered_at > conversation.last_activity_at + 1000;
             let archived = if quiet {
                 archived_there || out_of_inbox
             } else {
-                hidden
+                hidden && !since_list
             };
             if self.store(message, reading.conv, conversation, archived, &participants)?
                 && !archived
@@ -1607,6 +1609,36 @@ pub(super) mod tests {
         db.set_conversation_archived("li-2-void", true).unwrap();
         walk_archive(&server, &db).await;
         assert!(is_archived(&db, &format!("2-void-{at}")));
+    }
+
+    /// The list is read, then the messages of its conversations, some minutes
+    /// later: Bob may write in between.
+    #[tokio::test]
+    async fn a_message_that_comes_during_the_walk_is_not_archived() {
+        let server = MockServer::start().await;
+        let db = Database::open_in_memory().unwrap();
+        let before = days_ago(0) - 200_000;
+        known(&db, &["2-c"], before);
+        let at = before + 50_000;
+        mount_archive(&server, &[&[("2-c", at, true)]]).await;
+        let message = |at: i64| {
+            json!({"entityUrn": format!("urn:li:msg_message:(urn:li:fsd_profile:ME,m-{at})"),
+                   "body": {"text": "hello"}, "deliveredAt": at, "sender":
+                       {"entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:BOB"}})
+        };
+        Mock::given(query_param_contains("queryId", "messengerMessages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerMessagesByAnchorTimestamp": {
+                    "elements": [message(at), message(at + 60_000)]}}})))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // The next walk still finds the former list.
+        for _ in 0..2 {
+            walk_archive(&server, &db).await;
+            assert!(is_archived(&db, &format!("m-{at}")));
+            assert!(!is_archived(&db, &format!("m-{}", at + 60_000)));
+        }
     }
 
     /// Archived on LinkedIn once void had read them, whatever their place.
