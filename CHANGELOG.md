@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sync** — a change to `config.toml` made while the daemon starts is applied. It was ignored until the next change.
 - **Sync daemon** — lines logged while the log is copied to `<log>.1` are no longer lost.
 - **Remote store** — `void config get` and the like show a change made just before with `void config add`, `set`... They showed the former value for up to 5 minutes.
+- **Remote store** — `void --store <other> inbox` no longer makes the next commands read the other store, and an archive made while another command refreshes the snapshot shows at once.
 
 ## [1.6.0] - 2026-12-23
 

@@ -6,8 +6,8 @@ mod ssh;
 mod tests;
 
 pub use cache::{
-    cache_is_fresh, default_cache_dir, failed_recently, invalidate_cached_copies, now_secs,
-    CacheMeta, CachedTargets, FAILED_REFRESH_RETRY_SECS, TARGETS_TTL_SECS,
+    cache_is_fresh, default_cache_dir, failed_recently, invalidate_cached_copies, is_copy_of,
+    now_secs, CacheMeta, CachedTargets, FAILED_REFRESH_RETRY_SECS, TARGETS_TTL_SECS,
 };
 pub use snapshot::refresh_database_snapshot;
 pub use ssh::{
