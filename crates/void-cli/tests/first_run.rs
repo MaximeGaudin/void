@@ -128,7 +128,7 @@ fn doctor_reports_unknown_and_mistyped_config_keys() {
         .arg(&store)
         .arg("--config")
         .arg(&config)
-        .args(["doctor", "--non-interactive"])
+        .args(["doctor", "--non-interactive", "--no-tui"])
         .output()
         .expect("run doctor");
     assert_no_panic(&output);

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use void_core::config::VoidConfig;
 
 use crate::connectors;
+use crate::ui::say;
 
 /// SQLite keeps side files next to a database; a session database (WhatsApp)
 /// must move with them or the renamed copy loses its last writes.
@@ -160,7 +161,7 @@ pub(crate) fn rename_connection_in(
     let db = if db_path.exists() {
         let db = void_core::db::Database::open(&db_path)?;
         db.rename_connection(&old_id, new_id)?;
-        eprintln!("  Updated database references.");
+        say!("  Updated database references.");
         Some(db)
     } else {
         None
@@ -181,7 +182,7 @@ pub(crate) fn rename_connection_in(
                 mv.1.display()
             ));
         }
-        eprintln!("  Renamed {} → {}", mv.0.display(), mv.1.display());
+        say!("  Renamed {} → {}", mv.0.display(), mv.1.display());
         done.push(mv);
     }
 
@@ -220,7 +221,7 @@ pub(crate) fn remove_connection_in(
                 {
                     if path.exists() {
                         std::fs::remove_file(&path)?;
-                        eprintln!("  Deleted {}", path.display());
+                        say!("  Deleted {}", path.display());
                     }
                 }
             }
@@ -229,7 +230,7 @@ pub(crate) fn remove_connection_in(
         if db_path.exists() {
             let db = void_core::db::Database::open(&db_path)?;
             let rows = db.clear_connection_data(&conn.id)?;
-            eprintln!("  Deleted {rows} synced row(s) from the database.");
+            say!("  Deleted {rows} synced row(s) from the database.");
         }
     }
     cfg.connections.remove(index);

@@ -3,36 +3,37 @@ use std::path::Path;
 use void_core::config::VoidConfig;
 
 use crate::connectors;
+use crate::ui::say;
 
 pub(crate) fn show_configuration(config_path: &Path, cfg: &VoidConfig) {
-    eprintln!("Config file: {}", config_path.display());
-    eprintln!("Store path:  {}", cfg.store_path().display());
-    eprintln!();
+    say!("Config file: {}", config_path.display());
+    say!("Store path:  {}", cfg.store_path().display());
+    say!();
 
-    eprintln!("[sync]");
+    say!("[sync]");
     for plugin in connectors::all() {
         if let Some(default) = plugin.default_poll_interval_secs {
             let secs = cfg.sync.poll_interval_secs(plugin.id, default);
-            eprintln!(
+            say!(
                 "  {plugin_id}_poll_interval_secs = {secs}",
                 plugin_id = plugin.id
             );
         }
     }
-    eprintln!(
+    say!(
         "  linkedin_backfill_days        = {}",
         cfg.sync.linkedin_backfill_days()
     );
-    eprintln!();
+    say!();
 
     if cfg.connections.is_empty() {
-        eprintln!("No connections configured.");
+        say!("No connections configured.");
     } else {
-        eprintln!("Connections ({}):", cfg.connections.len());
+        say!("Connections ({}):", cfg.connections.len());
         for acc in &cfg.connections {
-            eprintln!("  - {} ({})", acc.id, acc.connector_type);
+            say!("  - {} ({})", acc.id, acc.connector_type);
             if !acc.ignore_conversations.is_empty() {
-                eprintln!("    ignore_conversations: {:?}", acc.ignore_conversations);
+                say!("    ignore_conversations: {:?}", acc.ignore_conversations);
             }
             if let Some(plugin) = connectors::by_id(acc.connector_type.as_str()) {
                 let mut out = String::new();
@@ -63,16 +64,20 @@ pub(crate) fn edit_config_file(
         match apply_edited_config(config_path, &edit_path) {
             Ok(cfg) => break Ok(cfg),
             Err(e) => {
-                eprintln!();
-                eprintln!("  ✗ The edited config does not parse: {e}");
-                eprintln!("    {} was NOT changed.", config_path.display());
-                let choice = super::prompt::select(
+                say!();
+                say!("  ✗ The edited config does not parse: {e}");
+                say!("    {} was NOT changed.", config_path.display());
+                // No `?`: the copy, which holds secrets, is deleted below.
+                match super::prompt::select(
                     "What would you like to do?",
                     &["Edit again", "Discard my changes"],
-                )?;
-                if choice == 1 {
-                    eprintln!("  Edit discarded.");
-                    break Ok(previous.clone());
+                ) {
+                    Ok(0) => {}
+                    Err(e) if !e.is::<super::prompt::Back>() => break Err(e),
+                    _ => {
+                        say!("  Edit discarded.");
+                        break Ok(previous.clone());
+                    }
                 }
             }
         }

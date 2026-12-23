@@ -1,4 +1,5 @@
-//! Line-based prompts on stderr/stdin.
+//! The questions `void` asks: live fields ([`crate::ui::ask`]) on a terminal,
+//! line-based prompts on stderr/stdin otherwise.
 //!
 //! End of input is never an answer: every helper returns [`StdinClosed`] on
 //! EOF instead of looping forever (`select`) or taking the default
@@ -13,6 +14,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 
+use crate::ui::ask::{self, Item};
+use crate::ui::{self, say};
+
 /// Standard input reached end-of-file while a prompt was waiting.
 #[derive(Debug)]
 pub(crate) struct StdinClosed;
@@ -24,6 +28,30 @@ impl std::fmt::Display for StdinClosed {
 }
 
 impl std::error::Error for StdinClosed {}
+
+/// The user pressed Esc: leave this task, change nothing.
+#[derive(Debug)]
+pub(crate) struct Back;
+
+impl std::fmt::Display for Back {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Back {}
+
+/// Esc answers "no" to a question that is not part of a larger task.
+pub(crate) fn back_is_no(answer: anyhow::Result<bool>) -> anyhow::Result<bool> {
+    match answer {
+        Err(e) if e.is::<Back>() => Ok(false),
+        other => other,
+    }
+}
+
+fn live() -> bool {
+    SCRIPT.with(|s| s.borrow().is_none()) && ui::interactive()
+}
 
 thread_local! {
     static SCRIPT: RefCell<Option<VecDeque<String>>> = const { RefCell::new(None) };
@@ -47,6 +75,9 @@ fn read_line() -> anyhow::Result<String> {
 }
 
 pub(crate) fn prompt(label: &str) -> anyhow::Result<String> {
+    if live() {
+        return ask::field(label, "", false);
+    }
     eprint!("{label}");
     io::stderr().flush().ok();
     Ok(read_line()?.trim().to_string())
@@ -57,6 +88,9 @@ pub(crate) fn prompt(label: &str) -> anyhow::Result<String> {
 /// Echo is only disabled when stdin is a terminal (Unix); piped input is read
 /// as is.
 pub(crate) fn prompt_secret(label: &str) -> anyhow::Result<String> {
+    if live() {
+        return ask::field(label, "", true);
+    }
     eprint!("{label}");
     io::stderr().flush().ok();
     let scripted = SCRIPT.with(|s| s.borrow().is_some());
@@ -76,6 +110,18 @@ pub(crate) fn prompt_secret(label: &str) -> anyhow::Result<String> {
 /// Like [`prompt_secret`], for re-entering a secret that already has a
 /// value: shows a masked hint, and Enter keeps `current`.
 pub(crate) fn prompt_secret_keep(label: &str, current: &str) -> anyhow::Result<String> {
+    if live() {
+        let hint = match current {
+            "" => String::new(),
+            _ => mask_secret(current),
+        };
+        let answer = ask::field(label, &hint, true)?;
+        return Ok(if answer.is_empty() {
+            current.to_string()
+        } else {
+            answer
+        });
+    }
     let hint = if current.is_empty() {
         String::new()
     } else {
@@ -111,7 +157,18 @@ pub(crate) fn prompt_paste(
     label: &str,
     is_complete: impl Fn(&str) -> bool,
 ) -> anyhow::Result<String> {
-    eprint!("{label}");
+    if live() {
+        use ui::{paint, Role};
+        let label = label.trim().trim_end_matches(':');
+        eprint!(
+            "\n  {} {} ",
+            paint(Role::Accent, "?"),
+            paint(Role::Bold, label)
+        );
+        ui::answered();
+    } else {
+        eprint!("{label}");
+    }
     io::stderr().flush().ok();
     #[cfg(unix)]
     if SCRIPT.with(|s| s.borrow().is_none()) {
@@ -283,6 +340,14 @@ impl Drop for EchoOff {
 }
 
 pub(crate) fn prompt_default(label: &str, default: &str) -> anyhow::Result<String> {
+    if live() {
+        let answer = ask::field(label, default, false)?;
+        return Ok(if answer.is_empty() {
+            default.to_string()
+        } else {
+            answer
+        });
+    }
     let answer = prompt(&format!("{label} [{default}]: "))?;
     Ok(if answer.is_empty() {
         default.to_string()
@@ -292,16 +357,41 @@ pub(crate) fn prompt_default(label: &str, default: &str) -> anyhow::Result<Strin
 }
 
 pub(crate) fn confirm(label: &str) -> anyhow::Result<bool> {
+    if live() {
+        return ask::yes_no(label, false);
+    }
     let answer = prompt(&format!("{label} [y/N]: "))?;
     Ok(matches!(answer.to_lowercase().as_str(), "y" | "yes"))
 }
 
 pub(crate) fn confirm_default_yes(label: &str) -> anyhow::Result<bool> {
+    if live() {
+        return ask::yes_no(label, true);
+    }
     let answer = prompt(&format!("{label} [Y/n]: "))?;
     Ok(!matches!(answer.to_lowercase().as_str(), "n" | "no"))
 }
 
+/// [`select`] with a second column and the colour of a service.
+pub(crate) fn select_items(label: &str, items: Vec<Item>) -> anyhow::Result<usize> {
+    if live() {
+        return ask::list(label, items);
+    }
+    let texts: Vec<String> = items
+        .into_iter()
+        .map(|i| match i.hint.as_str() {
+            "" => i.text,
+            hint => format!("{} ({hint})", i.text),
+        })
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    select(label, &texts)
+}
+
 pub(crate) fn select(label: &str, options: &[&str]) -> anyhow::Result<usize> {
+    if live() {
+        return ask::list(label, options.iter().map(|o| Item::from(*o)).collect());
+    }
     eprintln!("\n{label}");
     for (i, opt) in options.iter().enumerate() {
         eprintln!("  {}) {opt}", i + 1);
@@ -318,7 +408,7 @@ pub(crate) fn select(label: &str, options: &[&str]) -> anyhow::Result<usize> {
 }
 
 pub(crate) fn confirm_typed(label: &str, expected_phrase: &str) -> anyhow::Result<bool> {
-    eprintln!("{label}");
+    say!("{label}");
     loop {
         let answer = prompt(&format!("  Type \"{expected_phrase}\" to continue: "))?;
         if answer.eq_ignore_ascii_case(expected_phrase) {
@@ -327,11 +417,15 @@ pub(crate) fn confirm_typed(label: &str, expected_phrase: &str) -> anyhow::Resul
         if answer.eq_ignore_ascii_case("skip") || answer.is_empty() {
             return Ok(false);
         }
-        eprintln!("  Please type exactly \"{expected_phrase}\" (or \"skip\" to skip).");
+        say!("  Please type exactly \"{expected_phrase}\" (or \"skip\" to skip).");
     }
 }
 
+/// A rule between two parts; on a terminal, pages and headings do that.
 pub(crate) fn separator() {
+    if ui::styled() {
+        return;
+    }
     eprintln!("\n{}\n", "─".repeat(60));
 }
 

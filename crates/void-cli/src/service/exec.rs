@@ -151,7 +151,7 @@ fn check_run_command(command: &crate::Command) -> anyhow::Result<()> {
 
     match command {
         Command::Mcp(_) => anyhow::bail!("cannot invoke `void mcp` via the run tool"),
-        Command::Setup => anyhow::bail!("`void setup` is interactive — run it in a terminal"),
+        Command::Setup(_) => anyhow::bail!("`void setup` is interactive — run it in a terminal"),
         Command::Update(_) => {
             anyhow::bail!("`void update` replaces the binary — run it in a terminal")
         }

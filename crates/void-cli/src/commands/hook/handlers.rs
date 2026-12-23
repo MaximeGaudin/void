@@ -6,7 +6,12 @@ use void_core::hooks::{self, ActiveWindow, Hook, PromptConfig, Trigger, Weekday}
 pub(crate) fn warn_local_hooks_ignored(local_dir: &std::path::Path) {
     let files = hooks::hook_files(local_dir);
     if let Some(message) = local_hooks_ignored_message(local_dir, &files) {
-        eprintln!("{message}");
+        for l in message.lines() {
+            match l.strip_prefix("       ") {
+                Some(more) => crate::ui::detail(7, more),
+                None => crate::ui::line(l),
+            }
+        }
     }
 }
 

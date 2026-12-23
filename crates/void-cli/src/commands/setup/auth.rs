@@ -7,6 +7,7 @@ use void_core::models::ConnectorType;
 use super::connection_ops::validate_connection_id;
 use super::prompt::{confirm_default_yes, prompt_default, select};
 use crate::commands::connector_factory;
+use crate::ui::say;
 
 enum ConnectorAction {
     Skip,
@@ -29,8 +30,8 @@ fn pick_connector_action(
     } else if existing_indices.len() == 1 {
         let idx = existing_indices[0];
         let acc = &cfg.connections[idx];
-        eprintln!();
-        eprintln!("  Existing connection: {} ({})", acc.id, acc.connector_type);
+        say!();
+        say!("  Existing connection: {} ({})", acc.id, acc.connector_type);
         let choice = select(
             &format!("You already have a {name} connection configured:"),
             &[
@@ -47,12 +48,13 @@ fn pick_connector_action(
             _ => ConnectorAction::Skip,
         }
     } else {
-        eprintln!();
-        eprintln!("  Existing connections:");
+        say!();
+        say!("  Existing connections:");
         for &idx in existing_indices {
-            eprintln!(
+            say!(
                 "    • {} ({})",
-                cfg.connections[idx].id, cfg.connections[idx].connector_type
+                cfg.connections[idx].id,
+                cfg.connections[idx].connector_type
             );
         }
         let choice = select(
@@ -129,7 +131,7 @@ pub(crate) fn prompt_connection_id(
         let id = prompt_default(label, &suggested)?;
         match validate_connection_id(cfg, &id, ignore) {
             Ok(()) => return Ok(id),
-            Err(e) => eprintln!("  {e}"),
+            Err(e) => say!("  {e}"),
         }
     }
 }

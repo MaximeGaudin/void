@@ -2,9 +2,10 @@ use std::path::Path;
 
 use void_core::config::VoidConfig;
 
-use super::prompt::{confirm_default_yes, separator, StdinClosed};
+use super::prompt::{back_is_no, confirm_default_yes, separator, Back, StdinClosed};
 use crate::commands::sync;
 use crate::connectors::{self, ConnectorPlugin, SetupCtx};
+use crate::ui::{self, say};
 
 pub(crate) async fn run_full_wizard(
     cfg: &mut VoidConfig,
@@ -12,17 +13,18 @@ pub(crate) async fn run_full_wizard(
     config_path: &Path,
 ) -> anyhow::Result<()> {
     let plugins = connectors::all();
-    eprintln!();
-    eprintln!("This wizard will guide you through connecting your");
-    eprintln!("communication services to Void:");
+    ui::page("setup › Every service")?;
+    say!();
+    say!("This wizard will guide you through connecting your");
+    say!("communication services to Void:");
     for plugin in &plugins {
-        eprintln!("  • {}", plugin.menu_label);
+        say!("  • {}", plugin.menu_label);
     }
-    eprintln!();
+    say!();
 
     run_setup_steps(cfg, store_path, config_path, &plugins).await?;
     separator();
-    eprintln!("Configuration saved to {}", config_path.display());
+    say!("Configuration saved to {}", config_path.display());
     Ok(())
 }
 
@@ -52,8 +54,11 @@ async fn run_setup_steps(
             if e.is::<StdinClosed>() {
                 return Err(e);
             }
-            eprintln!("  ✗ {} setup failed: {e:#}", plugin.menu_label);
-            eprintln!("    Skipping it; run `void setup` again to retry.");
+            if e.is::<Back>() {
+                continue;
+            }
+            say!("  ✗ {} setup failed: {e:#}", plugin.menu_label);
+            say!("    Skipping it; run `void setup` again to retry.");
         }
     }
     cfg.save(config_path)?;
@@ -65,19 +70,19 @@ fn snapshot(cfg: &VoidConfig) -> String {
 }
 
 pub(crate) async fn exit_setup(cfg: &VoidConfig) -> anyhow::Result<()> {
-    eprintln!("Setup complete.");
+    ui::page("setup")?;
+    say!("Setup complete.");
 
     if cfg.connections.is_empty() {
-        eprintln!("No connectors configured. Run `void setup` again when ready.");
+        say!("No connectors configured. Run `void setup` again when ready.");
     } else {
-        eprintln!();
-        eprintln!("Configured connections:");
-        for acc in &cfg.connections {
-            eprintln!("  • {} ({})", acc.id, acc.connector_type);
-        }
-        eprintln!();
-        if confirm_default_yes("Start syncing now? (`void sync --daemon`)")? {
-            eprintln!();
+        say!();
+        say!("Configured connections:");
+        super::list_connections(cfg);
+        say!();
+        let start = confirm_default_yes("Start syncing now? (`void sync --daemon`)");
+        if back_is_no(start)? {
+            say!();
             let args = sync::SyncArgs {
                 connectors: None,
                 daemon: true,
@@ -91,12 +96,12 @@ pub(crate) async fn exit_setup(cfg: &VoidConfig) -> anyhow::Result<()> {
             };
             sync::daemonize(&args, false)?;
         } else {
-            eprintln!();
-            eprintln!("You can start syncing later with: void sync --daemon");
+            say!();
+            say!("You can start syncing later with: void sync --daemon");
         }
     }
 
-    eprintln!();
+    say!();
     Ok(())
 }
 

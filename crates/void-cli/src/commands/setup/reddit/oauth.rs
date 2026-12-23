@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::ui::say;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use void_reddit::api::{RedditClient, OAUTH_REDIRECT_URI};
@@ -22,11 +23,11 @@ pub(crate) async fn obtain_refresh_token(
     let code = match try_loopback_callback(&auth_url, &state).await {
         Ok(code) => code,
         Err(loopback_err) => {
-            eprintln!("Could not complete browser callback: {loopback_err}");
-            eprintln!();
-            eprintln!("Open this URL in your browser and approve access:");
-            eprintln!("{auth_url}");
-            eprintln!();
+            say!("Could not complete browser callback: {loopback_err}");
+            say!();
+            say!("Open this URL in your browser and approve access:");
+            say!("{auth_url}");
+            say!();
             let pasted = crate::commands::setup::prompt::prompt(
                 "Paste the authorization code or full redirect URL here: ",
             )?;
@@ -51,10 +52,10 @@ async fn try_loopback_callback(auth_url: &str, state: &str) -> anyhow::Result<St
         Err(e) => return Err(e.into()),
     };
 
-    eprintln!("Opening browser for Reddit authorization...");
+    say!("Opening browser for Reddit authorization...");
     if let Err(e) = open::that(auth_url) {
-        eprintln!("Could not open browser automatically: {e}");
-        eprintln!("Open this URL manually: {auth_url}");
+        say!("Could not open browser automatically: {e}");
+        say!("Open this URL manually: {auth_url}");
     }
 
     let result = tokio::time::timeout(CALLBACK_TIMEOUT, accept_oauth_callback(listener, state))

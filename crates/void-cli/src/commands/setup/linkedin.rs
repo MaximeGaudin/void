@@ -10,6 +10,7 @@ use super::prompt::{
     confirm, confirm_default_yes, prompt, prompt_default, prompt_paste, prompt_secret, select,
 };
 use crate::connectors::linkedin;
+use crate::ui::{self, say};
 
 const MESSAGING_URL: &str = "https://www.linkedin.com/messaging/";
 
@@ -18,7 +19,7 @@ pub(crate) async fn setup_linkedin(
     store_path: &Path,
     add_only: bool,
 ) -> anyhow::Result<()> {
-    eprintln!("💼  LINKEDIN");
+    ui::service(void_linkedin::CONNECTOR_ID, "💼  LINKEDIN")?;
     let choice = select(
         "How should void use LinkedIn?",
         &[
@@ -38,12 +39,12 @@ async fn setup_browser(
     store_path: &Path,
     add_only: bool,
 ) -> anyhow::Result<()> {
-    eprintln!();
-    eprintln!("void will read and send messages as your browser does. LinkedIn does not allow it");
-    eprintln!("and may restrict your account. void makes few, spaced requests to lower the");
-    eprintln!("risk, but cannot remove it.");
+    say!();
+    say!("void will read and send messages as your browser does. LinkedIn does not allow it");
+    say!("and may restrict your account. void makes few, spaced requests to lower the");
+    say!("risk, but cannot remove it.");
     if !confirm("Continue?")? {
-        eprintln!("  Skipped.");
+        say!("  Skipped.");
         return Ok(());
     }
 
@@ -53,7 +54,7 @@ async fn setup_browser(
     };
     let id = prompt_connection_id(cfg, &slot, "\nConnection name", "linkedin")?;
     if !ask_browser_session(&linkedin::cookies_file(store_path, &id)).await? {
-        eprintln!("  Skipped: the connection was not added.");
+        say!("  Skipped: the connection was not added.");
         return Ok(());
     }
     let mut settings = empty_settings();
@@ -68,33 +69,43 @@ async fn setup_browser(
             settings,
         },
     );
-    eprintln!("  The first sync reads the last days slowly; it may take a few hours.");
+    say!("  The first sync reads the last days slowly; it may take a few hours.");
     Ok(())
 }
 
 /// Guide the user to copy a request of their browser, check it with LinkedIn
 /// and save its cookies. Returns whether `cookies_file` was written.
 pub(crate) async fn ask_browser_session(cookies_file: &Path) -> anyhow::Result<bool> {
-    eprintln!();
-    eprintln!("Step 1/3 - Open your LinkedIn messages, logged in:");
-    eprintln!("  {MESSAGING_URL}");
+    say!();
+    ui::step(
+        1,
+        3,
+        "Open your LinkedIn messages, logged in",
+        "Step 1/3 - Open your LinkedIn messages, logged in:",
+    );
+    say!("  {MESSAGING_URL}");
     // Over SSH the browser is on the other machine.
     if std::env::var_os("SSH_CONNECTION").is_none()
         && confirm_default_yes("  Open it in your browser now?")?
     {
         if let Err(e) = open::that(MESSAGING_URL) {
-            eprintln!("  Could not open the browser ({e}): open the address above.");
+            say!("  Could not open the browser ({e}): open the address above.");
         }
     }
-    eprintln!();
-    eprintln!("Step 2/3 - Copy a request:");
-    eprintln!("  1. Open the developer tools: Cmd+Option+I on macOS, F12 elsewhere.");
-    eprintln!("  2. Go to the Network tab, type `graphql` in its filter, reload the page.");
-    eprintln!("  3. Right-click any line of the list > Copy > Copy as cURL");
-    eprintln!("     (`Copy as cURL (bash)` on Windows, `(POSIX)` in Firefox).");
-    eprintln!();
-    eprintln!("Step 3/3 - Paste it here. Nothing is shown: it gives access to your account.");
-    eprintln!("  Only its cookies and browser version are kept, in a file only you can read.");
+    say!();
+    ui::step(2, 3, "Copy a request", "Step 2/3 - Copy a request:");
+    say!("  1. Open the developer tools: Cmd+Option+I on macOS, F12 elsewhere.");
+    say!("  2. Go to the Network tab, type `graphql` in its filter, reload the page.");
+    say!("  3. Right-click any line of the list > Copy > Copy as cURL");
+    say!("     (`Copy as cURL (bash)` on Windows, `(POSIX)` in Firefox).");
+    say!();
+    ui::step(
+        3,
+        3,
+        "Paste it here (nothing is shown: it gives access to your account)",
+        "Step 3/3 - Paste it here. Nothing is shown: it gives access to your account.",
+    );
+    say!("  Only its cookies and browser version are kept, in a file only you can read.");
     loop {
         let text = prompt_paste("  Paste, or press Enter to cancel: ", is_complete_request)?;
         if text.trim().is_empty() {
@@ -103,24 +114,25 @@ pub(crate) async fn ask_browser_session(cookies_file: &Path) -> anyhow::Result<b
         let session = match Session::parse(&text) {
             Ok(session) => session,
             Err(_) => {
-                eprintln!("  ✗ {}", paste_problem(&text));
+                say!("  ✗ {}", paste_problem(&text));
                 continue;
             }
         };
-        eprintln!("  ✓ Request read. Checking it with LinkedIn...");
-        match VoyagerClient::sign_in(session, cookies_file).await {
+        say!("  ✓ Request read. Checking it with LinkedIn...");
+        let sign_in = VoyagerClient::sign_in(session, cookies_file);
+        match ui::busy("Waiting for LinkedIn…", sign_in).await {
             Ok(name) => {
-                eprintln!("  ✓ Connected as {name}.");
+                say!("  ✓ Connected as {name}.");
                 return Ok(true);
             }
             Err(e @ LinkedInError::Auth(_)) => {
                 tracing::debug!(error = %e, "LinkedIn refused the pasted cookies");
-                eprintln!("  ✗ LinkedIn refused this session. Reload the page, check that you are");
-                eprintln!("    still logged in, then copy a new request.");
+                say!("  ✗ LinkedIn refused this session. Reload the page, check that you are");
+                say!("    still logged in, then copy a new request.");
             }
             // Trying again now would only make it worse.
             Err(e) => {
-                eprintln!("  ✗ {e}");
+                say!("  ✗ {e}");
                 return Ok(false);
             }
         }
@@ -148,35 +160,35 @@ async fn setup_unipile(
     _store_path: &Path,
     add_only: bool,
 ) -> anyhow::Result<()> {
-    eprintln!();
-    eprintln!("Syncs LinkedIn messages through the Unipile API.");
-    eprintln!("You need a Unipile account with a connected LinkedIn profile.");
-    eprintln!("Find your API key, DSN, and account ID in the Unipile dashboard:");
-    eprintln!("  https://dashboard.unipile.com");
-    eprintln!();
+    say!();
+    say!("Syncs LinkedIn messages through the Unipile API.");
+    say!("You need a Unipile account with a connected LinkedIn profile.");
+    say!("Find your API key, DSN, and account ID in the Unipile dashboard:");
+    say!("  https://dashboard.unipile.com");
+    say!();
 
     let li_type = ConnectorType::from_static(void_linkedin::CONNECTOR_ID);
     let Some(slot) = begin_setup(cfg, li_type, "LinkedIn", add_only)? else {
         return Ok(());
     };
 
-    eprintln!();
+    say!();
     let api_key = prompt_secret("Unipile API key: ")?;
     if api_key.trim().is_empty() {
-        eprintln!("  Skipped (no API key provided).");
+        say!("  Skipped (no API key provided).");
         return Ok(());
     }
 
-    eprintln!();
-    eprintln!("DSN is your Unipile API host (from the dashboard).");
-    eprintln!("  Examples: api45.unipile.com:17560  or  https://api1.unipile.com:13111");
+    say!();
+    say!("DSN is your Unipile API host (from the dashboard).");
+    say!("  Examples: api45.unipile.com:17560  or  https://api1.unipile.com:13111");
     let dsn = prompt_default("Unipile DSN", "api1.unipile.com:13111")?;
 
-    eprintln!();
-    eprintln!("Account ID is the Unipile id of your connected LinkedIn account.");
+    say!();
+    say!("Account ID is the Unipile id of your connected LinkedIn account.");
     let account_id = prompt("Unipile account ID: ")?;
     if account_id.trim().is_empty() {
-        eprintln!("  Skipped (no account ID provided).");
+        say!("  Skipped (no account ID provided).");
         return Ok(());
     }
 
@@ -194,10 +206,10 @@ async fn setup_unipile(
         settings,
     };
 
-    eprintln!();
+    say!();
     match authenticate_connection(&connection, _store_path).await {
-        Ok(()) => eprintln!("  ✓ LinkedIn (Unipile) verified."),
-        Err(e) => eprintln!("  ✗ Verification failed: {e}"),
+        Ok(()) => say!("  ✓ LinkedIn (Unipile) verified."),
+        Err(e) => say!("  ✗ Verification failed: {e}"),
     }
 
     finish_setup(cfg, slot, connection);

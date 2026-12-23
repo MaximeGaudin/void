@@ -5,12 +5,38 @@ use void_core::config::VoidConfig;
 use crate::connectors::{self, SetupCtx};
 
 use super::auth::authenticate_connection;
-use super::prompt::{confirm_default_yes, confirm_typed, prompt, select, separator};
+use super::prompt::{confirm_default_yes, confirm_typed, prompt, select_items, separator};
+use crate::ui::ask::Item;
+use crate::ui::{self, say};
+
+fn connection_items(cfg: &VoidConfig) -> Vec<Item> {
+    cfg.connections
+        .iter()
+        .map(|c| Item {
+            text: c.id.clone(),
+            hint: if ui::interactive() {
+                ui::label_of(c.connector_type.as_str()).into()
+            } else {
+                c.connector_type.to_string()
+            },
+            connector: Some(c.connector_type.to_string()),
+        })
+        .collect()
+}
 
 pub(crate) async fn add_connection(cfg: &mut VoidConfig, store_path: &Path) -> anyhow::Result<()> {
-    let plugins = connectors::all();
-    let labels: Vec<&str> = plugins.iter().map(|p| p.menu_label).collect();
-    let choice = select("Which connector type?", &labels)?;
+    let mut plugins = connectors::all();
+    // The registry has no order of its own.
+    plugins.sort_by_key(|p| p.menu_label.to_lowercase());
+    let items = plugins
+        .iter()
+        .map(|p| Item {
+            text: p.menu_label.into(),
+            connector: Some(p.id.into()),
+            ..Item::default()
+        })
+        .collect();
+    let choice = select_items("Which service?", items)?;
 
     separator();
     let plugin = plugins[choice];
@@ -26,21 +52,17 @@ pub(crate) async fn add_connection(cfg: &mut VoidConfig, store_path: &Path) -> a
 /// Returns whether a connection was removed (the caller then saves).
 pub(crate) fn remove_connection(cfg: &mut VoidConfig, store_path: &Path) -> anyhow::Result<bool> {
     if cfg.connections.is_empty() {
-        eprintln!("No connections to remove.");
+        say!("No connections to remove.");
         return Ok(false);
     }
 
-    let options: Vec<String> = cfg
-        .connections
-        .iter()
-        .map(|a| format!("{} ({})", a.id, a.connector_type))
-        .collect();
-    let options_refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
-
-    let choice = select("Which connection would you like to remove?", &options_refs)?;
+    let choice = select_items(
+        "Which connection would you like to remove?",
+        connection_items(cfg),
+    )?;
     let id = cfg.connections[choice].id.clone();
     if !confirm_typed(&format!("Remove connection '{id}'?"), &id)? {
-        eprintln!("  Nothing removed.");
+        say!("  Nothing removed.");
         return Ok(false);
     }
     let delete_data = confirm_default_yes(
@@ -49,14 +71,14 @@ pub(crate) fn remove_connection(cfg: &mut VoidConfig, store_path: &Path) -> anyh
     if let Err(e) =
         super::connection_ops::remove_connection_in(cfg, store_path, choice, delete_data)
     {
-        eprintln!("  ✗ {e}");
+        say!("  ✗ {e}");
         return Ok(false);
     }
     if delete_data {
-        eprintln!("  To revoke access completely, also remove void from the account's");
-        eprintln!("  authorised apps (Google/Slack/...) or unlink the device on your phone.");
+        say!("  To revoke access completely, also remove void from the account's");
+        say!("  authorised apps (Google/Slack/...) or unlink the device on your phone.");
     } else {
-        eprintln!(
+        say!(
             "  Credentials and synced messages were kept in {}.",
             store_path.display()
         );
@@ -69,18 +91,14 @@ pub(crate) fn rename_connection(
     store_path: &std::path::Path,
 ) -> anyhow::Result<bool> {
     if cfg.connections.is_empty() {
-        eprintln!("No connections to rename.");
+        say!("No connections to rename.");
         return Ok(false);
     }
 
-    let options: Vec<String> = cfg
-        .connections
-        .iter()
-        .map(|a| format!("{} ({})", a.id, a.connector_type))
-        .collect();
-    let options_refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
-
-    let choice = select("Which connection would you like to rename?", &options_refs)?;
+    let choice = select_items(
+        "Which connection would you like to rename?",
+        connection_items(cfg),
+    )?;
     let new_name = prompt("New connection name: ")?;
     if new_name.is_empty() {
         return Ok(false);
@@ -88,7 +106,7 @@ pub(crate) fn rename_connection(
 
     if let Err(e) = super::connection_ops::rename_connection_in(cfg, store_path, choice, &new_name)
     {
-        eprintln!("  ✗ Rename failed: {e}");
+        say!("  ✗ Rename failed: {e}");
         return Ok(false);
     }
     Ok(true)
@@ -100,20 +118,13 @@ pub(crate) async fn reauthenticate_connection(
     store_path: &Path,
 ) -> anyhow::Result<()> {
     if cfg.connections.is_empty() {
-        eprintln!("No connections to re-authenticate.");
+        say!("No connections to re-authenticate.");
         return Ok(());
     }
 
-    let options: Vec<String> = cfg
-        .connections
-        .iter()
-        .map(|a| format!("{} ({})", a.id, a.connector_type))
-        .collect();
-    let options_refs: Vec<&str> = options.iter().map(|s| s.as_str()).collect();
-
-    let choice = select(
+    let choice = select_items(
         "Which connection would you like to re-authenticate?",
-        &options_refs,
+        connection_items(cfg),
     )?;
 
     reauthenticate_specific_connection(cfg, config_path, store_path, choice).await
@@ -143,14 +154,14 @@ pub(crate) async fn reauthenticate_specific_connection(
             Ok(()) => {
                 cfg.connections[choice] = updated;
                 cfg.save(config_path)?;
-                eprintln!("  ✓ Re-authentication successful. Configuration saved.");
+                say!("  ✓ Re-authentication successful. Configuration saved.");
             }
-            Err(e) => eprintln!("  ✗ Verification failed: {e:#}. The configuration is unchanged."),
+            Err(e) => say!("  ✗ Verification failed: {e:#}. The configuration is unchanged."),
         }
     } else {
         match authenticate_connection(&connection, store_path).await {
-            Ok(()) => eprintln!("  ✓ Re-authentication successful."),
-            Err(e) => eprintln!("  ✗ Re-authentication failed: {e}"),
+            Ok(()) => say!("  ✓ Re-authentication successful."),
+            Err(e) => say!("  ✗ Re-authentication failed: {e}"),
         }
     }
     Ok(())
