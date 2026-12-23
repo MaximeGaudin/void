@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **MCP** — `forward` also answers with `id`, `status` and `scheduled_at`, and `edit` with `id` and `ts`, like the commands. The former fields are unchanged.
+
+### Changed
+
+- **Agent guardrails** — `void calendar delete` needs the permission to send, like `calendar update`: Google e-mails a cancellation to every guest. A hook agent without it is refused, and so is any agent an `allowed_recipients` list applies to.
+- **Hooks** — `void hook test` exits with code 1 when the agent fails or is stopped at the time limit; it was 0.
+- **Hooks** — `void hook create` refuses the options that do nothing for the trigger, as `edit` does: `--cron` with `new_message`, `--connector` and `--max-message-age-secs` with `schedule`, and `--active-utc-offset` without `--active-days`. They were ignored without a word.
+- **MCP, hooks** — a command run for an agent through the MCP `run` tool or from a container is stopped when it prints more than 64 MB. All of it was kept in memory, that of the sync daemon for a container.
+- **Send, reply, forward** — `--cc`, `--bcc`, `--signature`, `--signature-from` and `--subject` are an error on services that do not have them (`--subject` is for Gmail and ntfy), before anything is sent. They were ignored and the message left without them. The MCP tools do the same.
+- **MCP** — `mute` changes nothing when one of its targets matches no conversation, as `void mute` does; it muted the others.
+
 ### Fixed
 
+- **Security** — a network error while checking the Gmail push permission no longer writes the Google access token to the log and to the status that `void doctor` and the MCP `health` tool show. If you use Gmail push and share your logs, delete the old ones.
+- **Security** — an error in `config.toml` is reported by line, column and reason: it quoted the faulty line, which can hold a token.
 - **Gmail** — mail that arrives while the computer sleeps, while `void sync` restarts, or just before the hourly inbox refresh now fires `new_message` hooks (still subject to `max_message_age_secs`).
 - **Gmail** — a long email whose text could not be downloaded at first (server error, network) is now downloaded at the next poll, instead of keeping its short preview as its text for good.
 - **Gmail** — a network failure while reading the changes no longer delays a new email, or the archive of a thread, until the next hourly refresh.
@@ -21,15 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Withings** — the history of body measurements no longer fires `new_message` hooks when the first sync failed, for example offline.
 - **Circleback** — a meeting older than two weeks whose import failed during the first sync is tried again for two days, instead of staying without its transcript.
 - **Hacker News** — with a short `retention_days`, a story still on the front page no longer comes back as new every day.
-### Changed
-
-- **Agent guardrails** — `void calendar delete` needs the permission to send, like `calendar update`: Google e-mails a cancellation to every guest. A hook agent without it is refused, and so is any agent an `allowed_recipients` list applies to.
-- **Hooks** — `void hook test` exits with code 1 when the agent fails or is stopped at the time limit; it was 0.
-- **Hooks** — `void hook create` refuses the options that do nothing for the trigger, as `edit` does: `--cron` with `new_message`, `--connector` and `--max-message-age-secs` with `schedule`, and `--active-utc-offset` without `--active-days`. They were ignored without a word.
-- **MCP, hooks** — a command run for an agent through the MCP `run` tool or from a container is stopped when it prints more than 64 MB. All of it was kept in memory, that of the sync daemon for a container.
-
-### Fixed
-
 - **Gmail** — a display name that looks like an address, or that holds an escaped quote and a comma, can no longer change who a message goes to: `"É <victim@z.com>" <x@y.com>` is written with its last address only.
 - **Agent guardrails** — an address accepted by `allowed_recipients` is the only one written in the header of the Gmail message. `<other@y.com> <allowed@x.com>` was accepted, with both addresses in it.
 - **Agent guardrails** — a Gmail reply of an agent is checked against the addresses it goes to (`Reply-To`, or the recipients of a message you sent), and refused when one is not on `allowed_recipients`. Only the sender was checked, so a mail with a forged `From` and another `Reply-To` could get a reply out. The hook journal shows these addresses.
@@ -53,17 +59,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **iMessage** — a reaction with an emoji of your choice is stored with that emoji instead of the word `emoji`.
 - **iMessage** — changing a tapback no longer loses the new one when Messages writes the removal of the old one last.
 - **iMessage** — `--file` with a relative path sends that file, and a missing file is an error before anything is sent.
-### Added
-
-- **MCP** — `forward` also answers with `id`, `status` and `scheduled_at`, and `edit` with `id` and `ts`, like the commands. The former fields are unchanged.
-
-### Changed
-
-- **Send, reply, forward** — `--cc`, `--bcc`, `--signature`, `--signature-from` and `--subject` are an error on services that do not have them (`--subject` is for Gmail and ntfy), before anything is sent. They were ignored and the message left without them. The MCP tools do the same.
-- **MCP** — `mute` changes nothing when one of its targets matches no conversation, as `void mute` does; it muted the others.
-
-### Fixed
-
 - **Downloads** — `void download` of a message with several files fails (`error` set, exit code 1) when one of them could not be downloaded; it reported success, even when none was saved. The other files are still saved.
 - **Downloads** — `void download --out -` of a message with several files is an error that asks for `--index`; it created a directory named `-`.
 - **MCP** — `archive` refuses `message_ids` together with `before`; it ignored the IDs and archived everything before the date. `connector` without `before`, `send` with both `to` and `conversation`, and `signature_from` without `signature` are errors too, as on the command line.
