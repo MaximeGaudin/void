@@ -10,10 +10,10 @@ use serde_json::{json, Value};
 
 use super::contract::{
     read_object, read_page, visit, Field, Issue, Kind, Need, Page, PageSpec, Severity, COMMENTS,
-    CONVERSATIONS, ME, MESSAGES_BEFORE, MESSAGES_PREVIOUS, POSTS,
+    CONVERSATIONS, INVITATIONS, ME, MESSAGES_BEFORE, MESSAGES_PREVIOUS, POSTS,
 };
 use super::shape::shape;
-use super::types::{Collection, Comment, Conversation, Me, Message, Post};
+use super::types::{Collection, Comment, Conversation, InvitationView, Me, Message, Post};
 
 /// `(file name, content)` of the fixtures of one response.
 fn fixtures(name: &str) -> Vec<(String, Value)> {
@@ -143,6 +143,21 @@ fn comments(root: Value) -> Option<Outcome> {
     })
 }
 
+fn invitations(root: Value) -> Option<Outcome> {
+    outcome(read_page(root, &INVITATIONS), |v: &InvitationView| {
+        let (i, from) = (&v.invitation, &v.invitation.from_member);
+        format!(
+            "{:?}",
+            (
+                (i.id(), &i.shared_secret, i.sent_time, &i.message),
+                (from.id(), &from.first_name, &from.last_name),
+                (&from.occupation, from.profile_url(), from.avatar_url()),
+                v.is_connection(),
+            )
+        )
+    })
+}
+
 type Reader = fn(Value) -> Option<Outcome>;
 
 const PAGES: &[(&PageSpec, Reader)] = &[
@@ -150,6 +165,7 @@ const PAGES: &[(&PageSpec, Reader)] = &[
     (&MESSAGES_BEFORE, |v| messages(v, &MESSAGES_BEFORE)),
     (&POSTS, posts),
     (&COMMENTS, comments),
+    (&INVITATIONS, invitations),
     (&MESSAGES_PREVIOUS, |v| messages(v, &MESSAGES_PREVIOUS)),
 ];
 
@@ -291,7 +307,7 @@ fn what_is_read_from_the_fixtures() {
 /// The table covers what the fixtures hold, or its cases would be empty.
 #[test]
 fn every_field_of_the_contract_is_in_a_fixture() {
-    for (spec, _) in PAGES.iter().take(4) {
+    for (spec, _) in PAGES.iter().take(5) {
         for field in spec.fields {
             let present: usize = fixtures(spec.name)
                 .iter()
@@ -540,6 +556,10 @@ fn times_in_another_unit_are_refused() {
                     *v = unit(v.as_i64().unwrap()).into();
                 });
                 let after = read(root).unwrap();
+                if field.need != Need::Required {
+                    assert!(!after.issues.is_empty(), "{file}");
+                    continue;
+                }
                 assert_eq!(after.skipped, before.elements.len(), "{file}");
                 assert!(after.has(Severity::Breaking), "{file}");
             }

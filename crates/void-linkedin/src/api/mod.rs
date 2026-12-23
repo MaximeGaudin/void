@@ -7,7 +7,7 @@ pub use posts::{AccountOwnerProfile, UnipileComment, UnipileCommentAuthor, Unipi
 pub use client::{normalize_api_base, UnipileClient};
 pub use types::{
     AccountResponse, ListResponse, UnipileAttachment, UnipileChat, UnipileChatAttendee,
-    UnipileMessage, UnipileUserProfile,
+    UnipileInvitation, UnipileMessage, UnipileUserProfile,
 };
 
 #[cfg(test)]

@@ -213,3 +213,35 @@ pub(super) struct SendMessageResponse {
     #[serde(default, alias = "message_id")]
     pub(super) id: Option<String>,
 }
+
+/// An invitation to connect received by the member.
+/// https://developer.unipile.com/reference/userscontroller_listalluserinvitationsreceived
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UnipileInvitation {
+    pub id: String,
+    /// `date` is only a text for display.
+    #[serde(default)]
+    pub parsed_datetime: Option<String>,
+    #[serde(default)]
+    pub invitation_text: Option<String>,
+    #[serde(default)]
+    pub inviter: Option<UnipileInviter>,
+    #[serde(default)]
+    pub specifics: Option<UnipileInvitationSpecifics>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UnipileInviter {
+    pub inviter_name: Option<String>,
+    pub inviter_id: Option<String>,
+    pub inviter_public_identifier: Option<String>,
+    pub inviter_description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UnipileInvitationSpecifics {
+    /// Sent back with the answer.
+    #[serde(default)]
+    pub shared_secret: Option<String>,
+}

@@ -12,6 +12,11 @@
 //! Antonio Barba Rodríguez), commenting from lugh (MIT, Copyright (c) 2026
 //! Jovan Frandika).
 //!
+//! Invitations come from open-linkedin-api too, and from LinkedinMechaWarrior
+//! (MIT, <https://github.com/MarcZX10/LinkedinMechaWarrior>), which read them
+//! from LinkedIn in November 2026. void has not: neither the list nor the
+//! answers were tried on a real account.
+//!
 //! The API is undocumented and LinkedIn does not allow automated access to
 //! it. It never marks as read or acknowledges, and only sends what the user asks,
 //! and [`limiter`] bounds every request it makes.
@@ -28,7 +33,7 @@ mod shape;
 mod types;
 
 pub use client::{Category, Recipient, VoyagerClient, BASE_URL};
-pub(crate) use client::{COMMENTS_PER_PAGE, POSTS_PER_PAGE};
+pub(crate) use client::{COMMENTS_PER_PAGE, INVITATIONS_PER_PAGE, POSTS_PER_PAGE};
 pub(crate) use limiter::random_up_to;
 pub use limiter::Limits;
 pub(crate) use media::mime_type_of;
@@ -36,5 +41,6 @@ pub use media::{OutgoingFile, MAX_UPLOAD_BYTES};
 pub use report::{sidecar_files, ApiReport};
 pub use session::{is_complete_request, Session};
 pub use types::{
-    Attachment, Collection, Comment, Conversation, Me, Message, Participant, Post, RenderContent,
+    Attachment, Collection, Comment, Conversation, InvitationView, Me, Message, Participant, Post,
+    ReceivedInvitation, RenderContent,
 };

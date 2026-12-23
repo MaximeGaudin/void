@@ -3,7 +3,7 @@
 //! An agent spawned by a hook reads untrusted inbound messages; one reached
 //! through MCP may too. A prompt injection in those messages could make the
 //! agent send the user's data to an attacker, so every outbound path (send,
-//! reply, forward, Slack schedule / edit) calls into this module first:
+//! reply, forward, Slack schedule / edit, an answer to a LinkedIn invitation) calls into this module first:
 //!
 //! - **Hook agents** (`VOID_HOOK` set by the hook executor) are refused unless
 //!   `[hooks] allow_send = true`, or their own hook allows it for the
@@ -954,6 +954,11 @@ mod tests {
             ("slack schedule", Guarded),
             ("slack open", RemoteNoPayload),
             ("slack saved", No),
+            // An answer to someone, in the user's name and for good. The note
+            // of an invitation is written by who wants it accepted.
+            ("linkedin invitations list", No),
+            ("linkedin invitations accept", Guarded),
+            ("linkedin invitations ignore", Guarded),
             ("calendar list", No),
             ("calendar create", GuardedWithOption),
             ("calendar search", No),
@@ -1002,7 +1007,7 @@ mod tests {
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
         assert_eq!(
-            guarded, 8,
+            guarded, 10,
             "update tests/agent_guardrails.rs for a new guarded command"
         );
     }

@@ -1,0 +1,113 @@
+{
+  "data": {
+    "invitations": {
+      "elements": [
+        {
+          "entityUrn": "urn:li:fs_relInvitationView:1",
+          "invitation": {
+            "entityUrn": "urn:li:fs_relInvitation:7001",
+            "sharedSecret": "redacted",
+            "sentTime": 1749999999000,
+            "customMessage": true,
+            "unseen": true,
+            "message": "Hello",
+            "fromMember": {
+              "entityUrn": "urn:li:fs_miniProfile:ID1",
+              "objectUrn": "urn:li:member:ID10",
+              "firstName": "Bob",
+              "lastName": "Lee",
+              "occupation": "Engineer",
+              "publicIdentifier": "id1",
+              "trackingId": "redacted",
+              "picture": {
+                "vectorImage": {
+                  "rootUrl": "https://redacted.invalid/",
+                  "artifacts": [
+                    {
+                      "width": 100,
+                      "height": 100,
+                      "fileIdentifyingUrlPathSegment": "small",
+                      "expiresAt": 1750000000000
+                    },
+                    {
+                      "width": 400,
+                      "height": 400,
+                      "fileIdentifyingUrlPathSegment": "large",
+                      "expiresAt": 1750000000000
+                    }
+                  ]
+                }
+              }
+            },
+            "toMember": {
+              "entityUrn": "urn:li:fs_miniProfile:ID9",
+              "firstName": "Me",
+              "lastName": "Me"
+            }
+          },
+          "insights": []
+        },
+        {
+          "entityUrn": "urn:li:fs_relInvitationView:2",
+          "invitation": {
+            "entityUrn": "urn:li:fs_relInvitation:7002",
+            "sharedSecret": "redacted",
+            "sentTime": 1749999998000,
+            "customMessage": false,
+            "unseen": true,
+            "message": null,
+            "fromMember": {
+              "entityUrn": "urn:li:fs_miniProfile:ID2",
+              "objectUrn": "urn:li:member:ID20",
+              "firstName": "Eve",
+              "lastName": "Doe",
+              "occupation": "Engineer",
+              "publicIdentifier": "id2",
+              "trackingId": "redacted"
+            },
+            "toMember": {
+              "entityUrn": "urn:li:fs_miniProfile:ID9",
+              "firstName": "Me",
+              "lastName": "Me"
+            }
+          },
+          "insights": []
+        },
+        {
+          "entityUrn": "urn:li:fs_relInvitationView:3",
+          "invitation": {
+            "entityUrn": "urn:li:fs_relInvitation:7003",
+            "sharedSecret": "redacted",
+            "sentTime": 1749999997000,
+            "customMessage": false,
+            "unseen": true,
+            "message": null,
+            "fromMember": {
+              "entityUrn": "urn:li:fs_miniProfile:ID3",
+              "objectUrn": "urn:li:member:ID30",
+              "firstName": "Ada",
+              "lastName": "Roe",
+              "occupation": "Engineer",
+              "publicIdentifier": "id3",
+              "trackingId": "redacted"
+            },
+            "toMember": {
+              "entityUrn": "urn:li:fs_miniProfile:ID9",
+              "firstName": "Me",
+              "lastName": "Me"
+            },
+            "genericInvitationType": "CONNECTION"
+          },
+          "insights": [],
+          "genericInvitationType": "CONNECTION"
+        }
+      ],
+      "paging": {
+        "start": 0,
+        "count": 50,
+        "total": 3,
+        "links": []
+      }
+    }
+  }
+}

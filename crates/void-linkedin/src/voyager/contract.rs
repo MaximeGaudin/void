@@ -241,6 +241,32 @@ pub(super) const COMMENT: &[Field] = &[
     field("socialDetail.totalSocialActivityCounts.numComments", Number, Common),
 ];
 
+/// `picture.vectorImage` has a longer name in the response; see
+/// `VoyagerClient::invitations`.
+#[rustfmt::skip]
+pub(super) const INVITATION: &[Field] = &[
+    field("genericInvitationType", Str, Optional),
+    field("invitation", Object, Required),
+    field("invitation.entityUrn", Urn("urn:li:"), Required),
+    field("invitation.sharedSecret", Str, Common),
+    field("invitation.sentTime", Millis, Common),
+    field("invitation.message", Str, Optional),
+    field("invitation.genericInvitationType", Str, Optional),
+    field("invitation.fromMember", Object, Common),
+    field("invitation.fromMember.entityUrn", Urn("urn:li:"), Common),
+    field("invitation.fromMember.firstName", Str, Common),
+    field("invitation.fromMember.lastName", Str, Common),
+    field("invitation.fromMember.occupation", Str, Common),
+    field("invitation.fromMember.publicIdentifier", Str, Common),
+    field("invitation.fromMember.picture", Object, Optional),
+    field("invitation.fromMember.picture.vectorImage", Object, Optional),
+    field("invitation.fromMember.picture.vectorImage.rootUrl", Str, Optional),
+    field("invitation.fromMember.picture.vectorImage.artifacts", Array, Optional),
+    field("invitation.fromMember.picture.vectorImage.artifacts[]", Object, Optional),
+    field("invitation.fromMember.picture.vectorImage.artifacts[].width", Number, Optional),
+    field("invitation.fromMember.picture.vectorImage.artifacts[].fileIdentifyingUrlPathSegment", Str, Optional),
+];
+
 pub(super) const UPLOAD: &[Field] = &[
     field("data", Object, Required),
     field("data.value", Object, Required),
@@ -325,6 +351,12 @@ pub(super) const CONVERSATIONS: PageSpec = PageSpec {
     ordered_by: Some("lastActivityAt"),
     essential: true,
 };
+/// The same list, read past the recent conversations.
+pub(super) const OLDER_CONVERSATIONS: PageSpec = PageSpec {
+    name: "older_conversations",
+    essential: false,
+    ..CONVERSATIONS
+};
 pub(super) const OTHER_CONVERSATIONS: PageSpec = PageSpec {
     name: "other_conversations",
     essential: false,
@@ -341,6 +373,15 @@ pub(super) const POSTS: PageSpec = PageSpec {
     collection: "posts",
     cursor: "paginationToken",
     fields: POST,
+    ordered_by: None,
+    essential: false,
+};
+/// Same.
+pub(super) const INVITATIONS: PageSpec = PageSpec {
+    name: "invitations",
+    collection: "invitations",
+    cursor: "paginationToken",
+    fields: INVITATION,
     ordered_by: None,
     essential: false,
 };
@@ -433,6 +474,7 @@ pub(super) fn read_page<T: DeserializeOwned>(mut root: Value, spec: &PageSpec) -
             None
         }
     };
+    let total = collection.pointer("/paging/total").and_then(Value::as_i64);
     let elements = match collection.get_mut("elements").map(Value::take) {
         Some(Value::Array(elements)) => elements,
         other => {
@@ -477,7 +519,10 @@ pub(super) fn read_page<T: DeserializeOwned>(mut root: Value, spec: &PageSpec) -
     }
     issues.sort();
     issues.dedup();
-    let mut metadata = Cursors::default();
+    let mut metadata = Cursors {
+        total,
+        ..Cursors::default()
+    };
     match spec.cursor {
         "prevCursor" => metadata.prev_cursor = cursor,
         _ => metadata.next_cursor = cursor,

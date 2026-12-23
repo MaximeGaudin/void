@@ -21,7 +21,7 @@ impl Database {
         let pattern_mute = self.pattern_mute(conv);
         debug!(conversation_id = %conv.id, "upserting conversation");
         self.conn()?.execute(
-            "INSERT INTO conversations (id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata)
+            "INSERT INTO main.conversations (id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(connection_id, external_id) DO UPDATE SET
                 is_muted = CASE

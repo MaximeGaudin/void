@@ -19,7 +19,7 @@ pub struct MessageFilter {
     /// Sender addresses or connector-side IDs, `*` matching any text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Vec<String>>,
-    /// Conversation IDs, void's or the connector's.
+    /// Conversation IDs, void's or the connector's, `*` matching any text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,9 @@ impl MessageMatcher<'_> {
         if let Some(ids) = &f.conversation {
             let external = conversation.map(|c| c.external_id.as_str());
             if !ids.iter().any(|id| {
-                same_id(id, &msg.conversation_id) || external.is_some_and(|e| same_id(id, e))
+                let id = id.trim();
+                wildcard_match(id, &msg.conversation_id)
+                    || external.is_some_and(|e| wildcard_match(id, e))
             }) {
                 return reject(
                     "conversation",
@@ -280,6 +282,8 @@ mod tests {
         assert_eq!(rejected_by(&f), None);
         f.conversation = list(&["c1"]);
         assert_eq!(rejected_by(&f), None, "void's own ID works too");
+        f.conversation = list(&["ext-*1"]);
+        assert_eq!(rejected_by(&f), None, "a wildcard");
 
         let bad = |change: fn(&mut MessageFilter)| {
             let mut f = f.clone();

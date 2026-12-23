@@ -234,3 +234,26 @@ fn removing_a_connection_removes_what_was_remembered_for_it() {
     left.sort();
     assert_eq!(left, ["wa2", "wa2/avatar"]);
 }
+
+/// A conversation that waits for an answer outlives the retention period.
+#[test]
+fn prune_keeps_pending_conversations() {
+    let db = test_db();
+    for (id, metadata) in [
+        ("pending", Some(serde_json::json!({"pending": true}))),
+        ("answered", Some(serde_json::json!({"pending": false}))),
+        ("plain", None),
+    ] {
+        let mut conv = make_conversation(id, "acc", id);
+        conv.metadata = metadata;
+        db.upsert_conversation(&conv).unwrap();
+        let message = make_message(&format!("m-{id}"), id, "acc", "hello", 50);
+        db.upsert_message(&message).unwrap();
+    }
+    db.prune_messages_before(100).unwrap();
+    for (id, kept) in [("pending", true), ("answered", false), ("plain", false)] {
+        assert_eq!(db.get_conversation(id).unwrap().is_some(), kept, "{id}");
+        let message = db.get_message(&format!("m-{id}")).unwrap();
+        assert_eq!(message.is_some(), kept, "{id}");
+    }
+}
