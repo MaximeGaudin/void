@@ -30,13 +30,23 @@ pub fn normalize_api_base(dsn: &str) -> String {
 /// Whole-request limit for an attachment download (larger than the default).
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UnipileClient {
     pub(in crate::api) base_url: String,
     pub(in crate::api) api_key: String,
     pub(in crate::api) http: Client,
     retry: RetryPolicy,
     cancel: CancellationToken,
+}
+
+// Manual `Debug` so the API key is never dumped by `{:?}`.
+impl std::fmt::Debug for UnipileClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnipileClient")
+            .field("base_url", &self.base_url)
+            .field("api_key", &void_core::config::redact_token(&self.api_key))
+            .finish_non_exhaustive()
+    }
 }
 
 impl UnipileClient {
