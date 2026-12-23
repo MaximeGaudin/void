@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Snooze** — `void snooze` interrupted while it updates the service no longer leaves the message archived without a wake-up.
 - **Configuration** — a `config.toml` that is a symbolic link (dotfiles repository) stays one when void changes it; the file it points to is written.
 - **Snooze** — a snooze that ends while the daemon does not sync its connection (`--connectors`, broken connection) waits for it. A Gmail thread came back in void only, and was archived again by the next sync.
+- **Sync** — a connection that is down when `config.toml` changes is tried again until it works. It was left out until the next change. The same with `--allow-broken`, which no longer skips a broken connection for good. `void sync status` says why a connection does not run.
 
 ## [1.6.0] - 2026-12-23
 

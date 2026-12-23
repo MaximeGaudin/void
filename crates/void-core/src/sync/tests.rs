@@ -22,6 +22,8 @@ enum SyncBehavior {
     BlockUntilCancelled,
     /// Fail on the first `n` calls, then block until cancelled.
     FailThenBlock(usize),
+    /// Fail the first `n` health checks; sync until cancelled.
+    UnhealthyFor(usize),
 }
 
 struct MockConnector {
@@ -32,6 +34,7 @@ struct MockConnector {
     ran: Arc<StdMutex<Vec<String>>>,
     /// Set to true once start_sync observed the cancellation token.
     observed_cancel: Arc<std::sync::atomic::AtomicBool>,
+    health_checks: AtomicUsize,
 }
 
 impl MockConnector {
@@ -42,6 +45,7 @@ impl MockConnector {
             start_sync_calls: Arc::new(AtomicUsize::new(0)),
             ran: Arc::new(StdMutex::new(Vec::new())),
             observed_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            health_checks: AtomicUsize::new(0),
         }
     }
 }
@@ -69,7 +73,7 @@ impl Connector for MockConnector {
         let call = self.start_sync_calls.load(Ordering::SeqCst);
         let result = match self.behavior {
             SyncBehavior::FailThenBlock(n) if call <= n => Err(anyhow::anyhow!("offline")),
-            SyncBehavior::FailThenBlock(_) => {
+            SyncBehavior::FailThenBlock(_) | SyncBehavior::UnhealthyFor(_) => {
                 cancel.cancelled().await;
                 Ok(())
             }
@@ -85,6 +89,10 @@ impl Connector for MockConnector {
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
+        let checks = self.health_checks.fetch_add(1, Ordering::SeqCst) + 1;
+        if matches!(self.behavior, SyncBehavior::UnhealthyFor(n) if checks <= n) {
+            anyhow::bail!("no network");
+        }
         Ok(HealthStatus {
             connection_id: self.connection_id.clone(),
             connector_type: ConnectorType::from_static("slack"),
@@ -496,5 +504,40 @@ fn daemon_pid_falls_back_to_the_sidecar_when_lock_is_unreadable() {
         assert_eq!(super::daemon_pid(&dir), Some(std::process::id()));
     }
     assert!(!dir.join("LOCK.pid").exists(), "sidecar removed on release");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Dropped after one failed check, a connection stayed out of the sync until
+/// the next edit of config.toml.
+#[tokio::test(start_paused = true)]
+async fn an_unhealthy_connector_syncs_once_its_check_passes() {
+    let dir = temp_store_dir("unhealthy");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let conn = Arc::new(MockConnector::new("late", SyncBehavior::UnhealthyFor(2)));
+    let calls = Arc::clone(&conn.start_sync_calls);
+    let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
+    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], Arc::clone(&db))
+        .with_unhealthy(["late".to_string()].into());
+
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { engine.run_supervised(cancel, &lock).await }
+    });
+    let status = || {
+        db.get_sync_state("late", super::SUPERVISOR_STATUS_KEY)
+            .unwrap()
+            .unwrap_or_default()
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(status().starts_with("failing since"), "{}", status());
+    assert!(status().contains("no network"), "{}", status());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(status().starts_with("running since"), "{}", status());
+    cancel.cancel();
+    run.await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }

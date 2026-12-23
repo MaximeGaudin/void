@@ -44,7 +44,12 @@ impl Connector for MockConnector {
         Ok(())
     }
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
-        anyhow::bail!("not used")
+        Ok(HealthStatus::new(
+            &self.id,
+            self.connector_type(),
+            true,
+            "ok",
+        ))
     }
     async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
         anyhow::bail!("not used")
@@ -59,8 +64,9 @@ impl Connector for MockConnector {
     }
 }
 
-/// Connections whose id starts with `broken` fail their health check; the
-/// check of those starting with `slow` never ends.
+/// Connections whose id starts with `broken` cannot be built, those starting
+/// with `late` fail their first health check; the check of those starting with
+/// `slow` never ends.
 struct MockFactory {
     events: Events,
 }
@@ -80,10 +86,14 @@ impl ConnectorFactory for MockFactory {
             if connection.id.starts_with("broken") {
                 return Built::Broken(format!("Connection '{}' is broken", connection.id));
             }
-            Built::Ready(Arc::new(MockConnector {
+            let conn = Synced::Any(Arc::new(MockConnector {
                 id: connection.id.clone(),
                 events: Arc::clone(&self.events),
-            }))
+            }));
+            if connection.id.starts_with("late") {
+                return Built::Unhealthy(conn, format!("Connection '{}' is down", connection.id));
+            }
+            Built::Ready(conn)
         })
     }
 }
@@ -192,6 +202,47 @@ async fn broken_connection_fails_start_unless_allowed() {
     h.shutdown.cancel();
     daemon.await.unwrap().unwrap();
     assert!(h.events().contains(&"stop:hn".to_string()));
+}
+
+/// A check that fails while connectors restart (Wi-Fi flapping) does not take
+/// the connection out of the sync until the next edit.
+#[tokio::test]
+async fn a_connection_down_at_a_restart_is_synced_later() {
+    let (h, params) = Harness::new(&config_text(&[("hn", "hackernews")], ""));
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:hn").await;
+    let ids = [("late", "hackernews"), ("broken-gh", "github")];
+    write_config(&h.config, &config_text(&ids, ""));
+    h.wait_for("start:late").await;
+    let status =
+        h.db.get_sync_state("broken-gh", void_core::sync::SUPERVISOR_STATUS_KEY);
+    let status = status.unwrap().unwrap();
+    assert!(status.starts_with("not started at"), "{status}");
+    h.shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+}
+
+/// At start, it is an error without --allow-broken.
+#[tokio::test]
+async fn a_connection_down_at_start_needs_allow_broken() {
+    let text = config_text(&[("hn", "hackernews"), ("late", "hackernews")], "");
+    let (h, params) = Harness::new(&text);
+    let err = run_daemon(params).await.unwrap_err().to_string();
+    assert!(err.contains("1 connector(s) failed health checks"), "{err}");
+    assert!(h.events().is_empty());
+
+    let (h, mut params) = Harness::new(&text);
+    params.allow_broken = true;
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:late").await;
+    h.shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+
+    // Nothing to sync at all is an error anyway.
+    let (_h, mut params) = Harness::new(&config_text(&[("late", "hackernews")], ""));
+    params.allow_broken = true;
+    let err = run_daemon(params).await.unwrap_err().to_string();
+    assert!(err.contains("No connectors to sync"), "{err}");
 }
 
 #[tokio::test]
@@ -319,8 +370,8 @@ fn fingerprint_ignores_mute_patterns_only() {
 }
 
 /// TG-09 / WA-16: every running connection is served over the daemon's
-/// RPC endpoint, so CLI writes go through the daemon's connection; a broken
-/// (skipped) connection is not served and the CLI sends directly.
+/// RPC endpoint, so CLI writes go through the daemon's connection; a
+/// connection that cannot be built is not served and the CLI sends directly.
 #[tokio::test]
 async fn running_connections_are_served_over_rpc() {
     let dir = tempfile::tempdir().unwrap();
@@ -332,7 +383,8 @@ async fn running_connections_are_served_over_rpc() {
     let factory = MockFactory {
         events: Events::default(),
     };
-    let gen = build_generation(&cfg, None, &factory, dir.path()).await;
+    let db = Database::open_in_memory().unwrap();
+    let gen = build_generation(&cfg, None, &factory, dir.path(), &db).await;
     let listening = gen.rpc.listening();
     let cancel = CancellationToken::new();
     let task = spawn_rpc(gen.rpc, cancel.clone())

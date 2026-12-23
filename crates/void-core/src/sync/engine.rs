@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -15,7 +16,15 @@ pub struct SyncEngine {
     db: Arc<Database>,
     /// See [`Self::with_configured`].
     configured: Vec<String>,
+    /// See [`Self::with_unhealthy`].
+    unhealthy: HashSet<String>,
 }
+
+/// Ids of the connectors whose health check has not passed yet.
+type Unhealthy = Arc<Mutex<HashSet<String>>>;
+
+/// Longest health check of a connector that failed the previous one.
+const HEALTH_CHECK_LIMIT: Duration = Duration::from_secs(30);
 
 impl SyncEngine {
     pub fn new(connectors: Vec<Arc<dyn Connector>>, db: Arc<Database>) -> Self {
@@ -23,7 +32,15 @@ impl SyncEngine {
             connectors,
             db,
             configured: Vec::new(),
+            unhealthy: HashSet::new(),
         }
+    }
+
+    /// Ids of the connectors that failed their health check: they sync once
+    /// it passes. It is tried again with the same backoff as a sync.
+    pub fn with_unhealthy(mut self, ids: HashSet<String>) -> Self {
+        self.unhealthy = ids;
+        self
     }
 
     /// Ids of every connection of the config, those not synced now included:
@@ -56,6 +73,7 @@ impl SyncEngine {
             self.connectors.len()
         );
 
+        let unhealthy: Unhealthy = Arc::new(Mutex::new(self.unhealthy.clone()));
         let mut handles = Vec::new();
         // Snooze wake-ups run beside the connectors and stop with them.
         let idle: HashSet<String> = self
@@ -67,7 +85,10 @@ impl SyncEngine {
         let wake_loop = tokio::spawn(super::snooze::run_wake_loop(
             Arc::clone(&self.db),
             self.connectors.clone(),
-            move |id| idle.contains(id),
+            {
+                let unhealthy = Arc::clone(&unhealthy);
+                move |id| idle.contains(id) || lock(&unhealthy).contains(id)
+            },
             cancel.clone(),
             || chrono::Utc::now().timestamp(),
         ));
@@ -76,8 +97,10 @@ impl SyncEngine {
             let cancel = cancel.clone();
             let conn = Arc::clone(conn);
 
+            let unhealthy = Arc::clone(&unhealthy);
+
             let handle = tokio::spawn(async move {
-                supervise_connector(conn, db, cancel).await;
+                supervise_connector(conn, db, cancel, unhealthy).await;
             });
             handles.push(handle);
         }
@@ -95,10 +118,26 @@ impl SyncEngine {
 /// `void sync --status`.
 pub const SUPERVISOR_STATUS_KEY: &str = "supervisor_status";
 
+fn lock(unhealthy: &Unhealthy) -> MutexGuard<'_, HashSet<String>> {
+    unhealthy.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Return once `conn` works, or why it does not.
+async fn check_health(conn: &dyn Connector) -> anyhow::Result<()> {
+    let status = tokio::time::timeout(HEALTH_CHECK_LIMIT, conn.health_check())
+        .await
+        .map_err(|_| anyhow::anyhow!("health check: no answer in {HEALTH_CHECK_LIMIT:?}"))??;
+    if !status.ok {
+        anyhow::bail!("{}", status.message);
+    }
+    Ok(())
+}
+
 async fn supervise_connector(
     conn: Arc<dyn Connector>,
     db: Arc<Database>,
     cancel: CancellationToken,
+    unhealthy: Unhealthy,
 ) {
     let connection_id = conn.connection_id().to_string();
     let connector_type = conn.connector_type();
@@ -112,7 +151,17 @@ async fn supervise_connector(
             let conn = Arc::clone(&conn);
             let db = Arc::clone(&db);
             let cancel = cancel.clone();
-            async move { conn.start_sync(db, cancel).await }
+            let unhealthy = Arc::clone(&unhealthy);
+            async move {
+                let id = conn.connection_id();
+                if lock(&unhealthy).contains(id) {
+                    check_health(conn.as_ref()).await?;
+                    lock(&unhealthy).remove(id);
+                    // Its due snoozes were waiting.
+                    super::notify_snooze_activity();
+                }
+                conn.start_sync(db, cancel).await
+            }
         }
     };
     supervise(&name, cancel, Backoff::default(), task, |event| {
