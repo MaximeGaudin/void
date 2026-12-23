@@ -26,7 +26,7 @@ void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
 void inbox | conversations | messages <conv> | search <q> | contacts | channels
 void send | reply <id> | forward <id> | download <id>
-void archive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
+void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
 void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
 void slack react|edit|schedule|open|saved
@@ -122,6 +122,7 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. Uses the message's own connection unless `--connection` is given |
 | `void avatar <reference> --out <path>` | Save a profile picture kept in the store (`--out -` for stdout). `sender_avatar_url` of a message and `metadata.avatar_url` of a conversation hold either an `https://` link, to open directly, or a `void-avatar:...` reference for this command (iMessage, Telegram) |
 | `void archive <ids...>` | Archive one or more messages (mark as processed). Archiving an id dismisses its whole context group — Slack thread, Slack 1-hour channel group, Gmail thread — and reports `archived_count`. `--before <date>` and `--connector <type>` for bulk archiving |
+| `void unarchive <ids...>` | Put archived messages back in the inbox, undoing `archive` (Gmail: the `INBOX` label is put back; LinkedIn without Unipile: the conversation leaves the archived list). An id brings back the messages of its group that were archived by the same command, and reports `unarchived_count`; those archived earlier stay archived. A Gmail thread comes back whole, as in Gmail. Messages archived by an earlier version of void come back with all of their group archived then. Ends the snooze of a snoozed message. A message that is not archived is not an error (`unarchived_count` is 0) |
 | `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `void snooze list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
 

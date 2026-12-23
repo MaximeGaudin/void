@@ -67,6 +67,8 @@ pub(crate) enum Command {
     Avatar(commands::avatar::AvatarArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
+    /// Put archived messages back in the inbox (undoes `archive`)
+    Unarchive(commands::archive::UnarchiveArgs),
     /// Hide messages from the inbox until a given time (the sync daemon brings them back)
     Snooze(commands::snooze::SnoozeArgs),
     /// Put snoozed messages back in the inbox now
@@ -385,6 +387,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Avatar(args)) => commands::avatar::run(args),
         Some(Command::Archive(args)) => commands::archive::run(args).await,
+        Some(Command::Unarchive(args)) => commands::archive::run_unarchive(args).await,
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
         Some(Command::Unsnooze(args)) => commands::snooze::run_unsnooze(args).await,
         Some(Command::Mute(args)) => commands::mute::run(args),
@@ -506,11 +509,12 @@ mod tests {
     }
 
     #[test]
-    fn snooze_commands_parse_and_use_remote_proxy() {
+    fn inbox_state_commands_parse_and_use_remote_proxy() {
         for args in [
             &["void", "snooze", "m1", "m2", "--until", "tomorrow"][..],
             &["void", "snooze", "--list"][..],
             &["void", "unsnooze", "m1"][..],
+            &["void", "unarchive", "m1", "m2"][..],
         ] {
             let cli = parse(args);
             let cmd = cli.command.as_ref().expect("command");
@@ -775,6 +779,7 @@ mod tests {
         parse_err(&["void", "snooze", "--until", "3h"]);
         parse_err(&["void", "snooze", "--list", "m1"]);
         parse_err(&["void", "unsnooze"]);
+        parse_err(&["void", "unarchive"]);
     }
 
     #[test]

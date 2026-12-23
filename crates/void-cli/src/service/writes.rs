@@ -870,8 +870,59 @@ async fn archive_by_ids(
     Ok(batch_envelope(results))
 }
 
-/// Envelope of a batch write (`archive`, `snooze`, `unsnooze`, `mute`): one
-/// row per item in `data`, and a top-level `error` when any item failed
+/// Undo `archive`: put each message back in the inbox with the messages that
+/// were archived with it, here and on the remote service.
+pub async fn unarchive(
+    db: &Database,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    message_ids: &[String],
+) -> anyhow::Result<Value> {
+    if message_ids.is_empty() {
+        anyhow::bail!("at least one message ID is required");
+    }
+
+    let mut connectors = ConnectorCache::default();
+    let mut results = Vec::new();
+
+    for message_id in message_ids {
+        let msg = match resolve_message(db, message_id) {
+            Ok(m) => m,
+            Err(e) => {
+                results.push(json!({
+                    "message_id": message_id,
+                    // Unknown: `false` would read as a success.
+                    "is_archived": null,
+                    "error": e.to_string(),
+                }));
+                continue;
+            }
+        };
+
+        let restored = db.unarchive_message_with_context(&msg.id)?;
+        let remote_error = match connectors.get(cfg, store_path, &msg) {
+            Ok(conn) => sync_remote_unarchive(db, conn.as_ref(), &msg, &restored).await?,
+            Err(e) => Some(e),
+        };
+
+        let mut row = json!({
+            "message_id": message_id,
+            "is_archived": false,
+            // Zero means it was not archived.
+            "unarchived_count": restored.len(),
+            "remote_synced": remote_error.is_none(),
+        });
+        if let Some(e) = remote_error {
+            row["remote_error"] = json!(e);
+        }
+        results.push(row);
+    }
+
+    Ok(batch_envelope(results))
+}
+
+/// Envelope of a batch write (`archive`, `unarchive`, `snooze`, `unsnooze`,
+/// `mute`): one row per item in `data`, and a top-level `error` when any item failed
 /// (`error`) or could not be applied on the service (`remote_error`), so a
 /// caller checking `error` or the exit code sees it.
 pub(crate) fn batch_envelope(results: Vec<Value>) -> Value {
@@ -1150,6 +1201,34 @@ async fn sync_remote_archive(
     Ok((!errors.is_empty()).then(|| format!("remote archive failed: {}", errors.join("; "))))
 }
 
+/// Put the conversations of `restored` back in the inbox on the remote service,
+/// one call each. When nothing was restored, `msg`'s own is still pushed, so
+/// that running `unarchive` again repairs a failed remote update. Returns the
+/// remote error, if any call failed.
+async fn sync_remote_unarchive(
+    db: &Database,
+    conn: &dyn Connector,
+    msg: &void_core::models::Message,
+    restored: &[void_core::models::Message],
+) -> anyhow::Result<Option<String>> {
+    let mut conversations = std::collections::HashSet::new();
+    let mut errors = Vec::new();
+    for m in std::iter::once(msg).chain(restored) {
+        if !conversations.insert(&m.conversation_id) {
+            continue;
+        }
+        let Some(conv) = db.get_conversation(&m.conversation_id)? else {
+            errors.push("conversation not found".to_string());
+            continue;
+        };
+        if let Err(e) = conn.unarchive(&m.external_id, &conv.external_id).await {
+            warn!(conversation = %conv.external_id, error = %e, "remote unarchive failed");
+            errors.push(e.to_string());
+        }
+    }
+    Ok((!errors.is_empty()).then(|| format!("remote unarchive failed: {}", errors.join("; "))))
+}
+
 /// `--at` schedules a plain Slack text message: refuse the options it would
 /// otherwise drop silently.
 fn reject_unschedulable(
@@ -1237,6 +1316,9 @@ mod tests {
     struct RecordingConnector {
         batches: Mutex<Vec<(String, Vec<String>)>>,
         singles: Mutex<Vec<(String, String)>>,
+        unarchived: Mutex<Vec<String>>,
+        /// Conversation whose `unarchive` fails.
+        failing: Option<&'static str>,
     }
 
     impl RecordingConnector {
@@ -1244,6 +1326,8 @@ mod tests {
             Self {
                 batches: Mutex::new(Vec::new()),
                 singles: Mutex::new(Vec::new()),
+                unarchived: Mutex::new(Vec::new()),
+                failing: None,
             }
         }
     }
@@ -1304,6 +1388,13 @@ mod tests {
                 conversation_external_id.to_string(),
                 external_ids.iter().map(|s| s.to_string()).collect(),
             ));
+            Ok(())
+        }
+        async fn unarchive(&self, _: &str, conversation: &str) -> anyhow::Result<()> {
+            if self.failing == Some(conversation) {
+                anyhow::bail!("offline");
+            }
+            self.unarchived.lock().unwrap().push(conversation.into());
             Ok(())
         }
     }
@@ -1449,6 +1540,40 @@ mod tests {
             *conn.singles.lock().unwrap(),
             vec![("C111".to_string(), "ts-1".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn sync_remote_unarchive_calls_each_conversation_once_and_reports_failures() {
+        let db = test_db();
+        seed_conversation(&db, "c1", "C111");
+        seed_conversation(&db, "c2", "C222");
+        let rows = vec![
+            stub_message("m1", "c1", "ts-1"),
+            stub_message("m2", "c1", "ts-2"),
+            stub_message("m3", "c2", "ts-3"),
+        ];
+
+        let conn = RecordingConnector::new();
+        let error = sync_remote_unarchive(&db, &conn, &rows[0], &rows).await;
+        assert_eq!(error.unwrap(), None);
+        assert_eq!(*conn.unarchived.lock().unwrap(), ["C111", "C222"]);
+
+        // Nothing restored: the remote is still told, to repair a past failure.
+        let conn = RecordingConnector::new();
+        let error = sync_remote_unarchive(&db, &conn, &rows[0], &[]).await;
+        assert_eq!(error.unwrap(), None);
+        assert_eq!(*conn.unarchived.lock().unwrap(), ["C111"]);
+
+        let conn = RecordingConnector {
+            failing: Some("C111"),
+            ..RecordingConnector::new()
+        };
+        let error = sync_remote_unarchive(&db, &conn, &rows[0], &rows).await;
+        assert_eq!(
+            error.unwrap().as_deref(),
+            Some("remote unarchive failed: offline")
+        );
+        assert_eq!(*conn.unarchived.lock().unwrap(), ["C222"]);
     }
 
     fn test_db() -> Database {
@@ -1833,6 +1958,39 @@ type = "slack"
         run(snooze(&db, &cfg, &store, &["m2".to_string()], until)).unwrap();
 
         run(archive_by_ids(&db, &cfg, &store, &["m2".to_string()])).unwrap();
+        assert!(db.list_active_snoozes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unarchive_restores_what_archive_took_and_ends_the_snooze() {
+        let db = test_db();
+        seed_thread(&db);
+        let cfg = VoidConfig::default();
+        let store = std::env::temp_dir();
+        let ids = ["m2".to_string(), "nope".to_string()];
+
+        run(archive_by_ids(&db, &cfg, &store, &ids[..1])).unwrap();
+        let value = run(unarchive(&db, &cfg, &store, &ids)).unwrap();
+        let row = &value["data"][0];
+        assert_eq!(row["is_archived"], false);
+        assert_eq!(row["unarchived_count"], 2);
+        // No such connection in this config: not updated remotely, and said so.
+        assert_eq!(row["remote_synced"], false);
+        assert!(row["remote_error"].is_string(), "{row}");
+        let unknown = &value["data"][1];
+        assert_eq!(unknown["is_archived"], Value::Null);
+        assert!(unknown["error"].as_str().unwrap().contains("not found"));
+        assert!(!db.get_message("m1").unwrap().unwrap().is_archived);
+
+        // Not archived: not an error.
+        let value = run(unarchive(&db, &cfg, &store, &ids[..1])).unwrap();
+        assert_eq!(value["data"][0]["unarchived_count"], 0);
+        assert!(value["data"][0].get("error").is_none());
+
+        let until = chrono::Utc::now().timestamp() + 3_600;
+        run(snooze(&db, &cfg, &store, &ids[..1], until)).unwrap();
+        let value = run(unarchive(&db, &cfg, &store, &ids[..1])).unwrap();
+        assert_eq!(value["data"][0]["unarchived_count"], 2);
         assert!(db.list_active_snoozes().unwrap().is_empty());
     }
 }

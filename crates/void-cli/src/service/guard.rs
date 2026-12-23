@@ -606,6 +606,7 @@ mod tests {
             ("download", No),
             ("avatar", No),
             ("archive", RemoteNoPayload),
+            ("unarchive", RemoteNoPayload),
             ("snooze list", No),
             ("unsnooze", RemoteNoPayload),
             ("mute list", No),

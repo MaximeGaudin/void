@@ -425,6 +425,7 @@ fn migrate_whatsapp_jid_connections_merges_jid_rows_into_config_name() {
             "
             DROP INDEX IF EXISTS idx_messages_is_saved;
             ALTER TABLE messages DROP COLUMN is_saved;
+            ALTER TABLE messages DROP COLUMN archive_batch;
             ",
         )
         .unwrap();
@@ -508,7 +509,7 @@ fn schema_snapshot_matches_expected() {
 
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
 
-    // Expected object names at SCHEMA_VERSION = 17. Includes FTS5 shadow tables
+    // Expected object names at SCHEMA_VERSION = 18. Includes FTS5 shadow tables
     // (messages_fts_*) created automatically by the virtual table.
     let expected = [
         "avatars",
@@ -563,6 +564,7 @@ fn schema_snapshot_core_table_columns_present() {
         "connector",
         "synced_at",
         "is_archived",
+        "archive_batch",
         "is_saved",
         "context_id",
         "sender_avatar_url",

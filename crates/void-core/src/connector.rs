@@ -88,7 +88,8 @@ pub trait Connector: Send + Sync {
     }
 
     /// Put an archived conversation back in the inbox on the remote service
-    /// (e.g., add the Gmail `INBOX` label back). Used when a snooze ends.
+    /// (e.g., add the Gmail `INBOX` label back). Used by `void unarchive` and
+    /// when a snooze ends.
     /// Connectors whose archive is local-only keep the default no-op.
     async fn unarchive(
         &self,

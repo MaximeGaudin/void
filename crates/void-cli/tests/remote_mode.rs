@@ -166,6 +166,11 @@ fn writes_are_proxied_to_the_server_store() {
         "client-only --config stripped: {log}"
     );
 
+    let out = r.void(&["unarchive", "m1"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let restored = r.server_db().get_message("m1").unwrap().unwrap();
+    assert!(!restored.is_archived, "unarchived on the server");
+
     // The remote exit code is relayed.
     let out = r.void(&["archive", "nope"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
