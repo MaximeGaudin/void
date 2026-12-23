@@ -24,13 +24,13 @@ pub use send::{normalize_phone, normalize_recipient, parse_jid};
 
 use std::sync::Arc;
 
+use crate::transport::WebSocketTransportFactory;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 use wa_rs::bot::Bot;
 use wa_rs::client::Client;
 use wa_rs::types::events::Event;
 use wa_rs_sqlite_storage::SqliteStore;
-use wa_rs_tokio_transport::TokioWebSocketTransportFactory;
 use wa_rs_ureq_http::UreqHttpClient;
 
 /// How long a CLI-side connection may take to come up.
@@ -198,7 +198,7 @@ impl WhatsAppConnector {
         let sink = Arc::new(self.event_sink(db, waiter));
         let bot = Bot::builder()
             .with_backend(backend)
-            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_transport_factory(WebSocketTransportFactory::new())
             .with_http_client(UreqHttpClient::new())
             .on_event(move |event, client| {
                 let sink = Arc::clone(&sink);

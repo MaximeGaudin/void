@@ -5476,20 +5476,27 @@ name = "void-whatsapp"
 version = "1.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "async-trait",
  "base64 0.23.1",
+ "bytes",
  "chrono",
+ "futures-util",
+ "http",
  "image",
  "libc",
  "libheif-rs",
  "prost",
  "qr2term",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
+ "tokio-websockets",
  "tracing",
  "uuid",
  "void-core",
@@ -5498,8 +5505,8 @@ dependencies = [
  "wa-rs-core",
  "wa-rs-proto",
  "wa-rs-sqlite-storage",
- "wa-rs-tokio-transport",
  "wa-rs-ureq-http",
+ "webpki-roots",
 ]
 
 [[package]]
