@@ -1,0 +1,699 @@
+{
+ "data": {
+  "_recipeType": "com.linkedin.graphql.Response",
+  "_type": "com.linkedin.graphql.Response",
+  "messengerConversationsByCategoryQuery": {
+   "_type": "com.linkedin.restli.common.CollectionResponse",
+   "metadata": {
+    "nextCursor": "redacted"
+   },
+   "elements": [
+    {
+     "_type": "com.linkedin.messenger.Conversation",
+     "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ID1,2-ID10)",
+     "title": null,
+     "lastActivityAt": 1750000000000,
+     "lastReadAt": 1750000000000,
+     "groupChat": false,
+     "read": false,
+     "notificationStatus": "ACTIVE",
+     "categories": [
+      "INBOX",
+      "PRIMARY_INBOX"
+     ],
+     "state": null,
+     "disabledFeatures": [],
+     "conversationParticipants": [
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID1",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Me"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Myself"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      },
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID2",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Bob"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Lee"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      }
+     ],
+     "messages": {
+      "elements": []
+     },
+     "unreadCount": 2
+    },
+    {
+     "_type": "com.linkedin.messenger.Conversation",
+     "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ID1,2-ID11)",
+     "title": "Team",
+     "lastActivityAt": 1749999000000,
+     "lastReadAt": 1749999000000,
+     "groupChat": true,
+     "read": true,
+     "notificationStatus": "ACTIVE",
+     "categories": [
+      "INBOX",
+      "PRIMARY_INBOX"
+     ],
+     "state": null,
+     "disabledFeatures": [],
+     "conversationParticipants": [
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID1",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Me"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Myself"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      },
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID2",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Bob"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Lee"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      },
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID3",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Eve"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Doe"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": null
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      }
+     ],
+     "messages": {
+      "elements": []
+     },
+     "unreadCount": 0
+    },
+    {
+     "_type": "com.linkedin.messenger.Conversation",
+     "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ID1,2-ID12)",
+     "title": null,
+     "lastActivityAt": 1749998000000,
+     "lastReadAt": 1749998000000,
+     "groupChat": true,
+     "read": true,
+     "notificationStatus": "ACTIVE",
+     "categories": [
+      "INBOX",
+      "PRIMARY_INBOX"
+     ],
+     "state": null,
+     "disabledFeatures": [],
+     "conversationParticipants": [
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID1",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Me"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Myself"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      },
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID2",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Bob"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Lee"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      },
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID3",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Eve"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Doe"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": null
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      }
+     ],
+     "messages": {
+      "elements": []
+     },
+     "unreadCount": 0
+    },
+    {
+     "_type": "com.linkedin.messenger.Conversation",
+     "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ID1,2-ID13)",
+     "title": null,
+     "lastActivityAt": 1749997000000,
+     "lastReadAt": 1749997000000,
+     "groupChat": false,
+     "read": true,
+     "notificationStatus": "ACTIVE",
+     "categories": [
+      "INBOX",
+      "PRIMARY_INBOX"
+     ],
+     "state": null,
+     "disabledFeatures": [],
+     "conversationParticipants": [
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID1",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Me"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Myself"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      },
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID4",
+       "participantType": {
+        "member": null,
+        "organization": {
+         "name": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Acme"
+         },
+         "logo": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         },
+         "pageUrl": "https://redacted.invalid/"
+        },
+        "custom": null,
+        "agent": null
+       }
+      }
+     ],
+     "messages": {
+      "elements": []
+     },
+     "unreadCount": 0
+    },
+    {
+     "_type": "com.linkedin.messenger.Conversation",
+     "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ID1,2-ID14)",
+     "title": null,
+     "lastActivityAt": 1749996000000,
+     "lastReadAt": 1749996000000,
+     "groupChat": false,
+     "read": true,
+     "notificationStatus": "ACTIVE",
+     "categories": [
+      "INBOX",
+      "PRIMARY_INBOX"
+     ],
+     "state": null,
+     "disabledFeatures": [],
+     "conversationParticipants": [
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID1",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Me"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Myself"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      },
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID5",
+       "participantType": {
+        "member": null,
+        "organization": null,
+        "custom": {
+         "name": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Support"
+         },
+         "image": null
+        },
+        "agent": null
+       }
+      }
+     ],
+     "messages": {
+      "elements": []
+     },
+     "unreadCount": 0
+    },
+    {
+     "_type": "com.linkedin.messenger.Conversation",
+     "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ID1,2-ID15)",
+     "title": null,
+     "lastActivityAt": 1749995000000,
+     "lastReadAt": 1749995000000,
+     "groupChat": false,
+     "read": true,
+     "notificationStatus": "ACTIVE",
+     "categories": [
+      "INBOX",
+      "PRIMARY_INBOX"
+     ],
+     "state": null,
+     "disabledFeatures": [],
+     "conversationParticipants": [
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID1",
+       "participantType": {
+        "member": {
+         "profileUrl": "https://redacted.invalid/",
+         "firstName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Me"
+         },
+         "lastName": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Myself"
+         },
+         "headline": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "redacted"
+         },
+         "distance": "DISTANCE_1",
+         "pronoun": null,
+         "profilePicture": {
+          "_type": "com.linkedin.common.VectorImage",
+          "rootUrl": "https://redacted.invalid/",
+          "artifacts": [
+           {
+            "width": 100,
+            "height": 100,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "small"
+           },
+           {
+            "width": 400,
+            "height": 400,
+            "expiresAt": 1750000000000,
+            "fileIdentifyingUrlPathSegment": "large"
+           }
+          ]
+         }
+        },
+        "organization": null,
+        "custom": null,
+        "agent": null
+       }
+      },
+      {
+       "_type": "com.linkedin.messenger.MessagingParticipant",
+       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID6",
+       "participantType": {
+        "member": null,
+        "organization": null,
+        "custom": null,
+        "agent": {
+         "name": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Assistant"
+         },
+         "profilePicture": null
+        }
+       }
+      }
+     ],
+     "messages": {
+      "elements": []
+     },
+     "unreadCount": 0
+    }
+   ]
+  }
+ },
+ "extensions": {}
+}

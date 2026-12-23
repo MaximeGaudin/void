@@ -101,6 +101,40 @@ Send messages with `void send --via linkedin --to <chat-id-or-linkedin-member-id
 
 In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs. A poll skips a post whose comment count is unchanged since its last full read; each post is read in full again at least every `linkedin_full_comment_walk_hours` (default 6), since the count may not include replies.
 
+### Without Unipile (beta, read-only)
+
+void can read LinkedIn messages with your own browser session instead of Unipile. It uses the private API of linkedin.com, ported from [mautrix-linkedin](https://github.com/mautrix/linkedin).
+
+> **Beta:** this mode is new and may miss messages or stop working when LinkedIn changes its API.
+
+> **Risk:** LinkedIn does not allow automated access to this API and may restrict or close your account. The limits below lower the load; they do not make it safe. The cookies give full access to your account: never share the file.
+
+1. In Chrome, log in to linkedin.com and open your messages.
+2. In the DevTools **Network** tab, filter on `graphql`, right-click a request, **Copy > Copy as cURL (bash)**.
+3. Save it in a file only you can read, for example `~/.config/void/linkedin-cookies.txt` (`chmod 600`).
+4. Add the connection by hand; `void setup` does not offer it yet. Use a new `id`, not the one of a Unipile connection: conversation ids differ.
+
+```toml
+[[connections]]
+id = "linkedin-native"
+type = "linkedin"
+cookies_file = "~/.config/void/linkedin-cookies.txt"
+```
+
+Limits, which cannot be raised in the configuration:
+
+- one request at a time, 5 to 12 seconds apart;
+- at most 40 requests per hour and 250 per day; a long first sync stops there and resumes later;
+- one inbox poll every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new;
+- if LinkedIn limits a request, a pause of 2 hours, doubled each time in a row up to 48;
+- if LinkedIn refuses the session, no request until you save the cookies file again.
+
+void keeps this state and renewed cookies next to the file (`.limits.json`, `.renewed.json`).
+
+LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When messages can no longer be read, `void inbox`, `void doctor` and the sync log say so, requests pause, and nothing is marked as synced: the messages come once void is updated. Smaller changes only show in `void doctor`. With a remote store, the warning of `void inbox` does not reach the client yet: check `void doctor` and the sync log on the server. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` next to the cookies file; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
+
+Not supported: sending, attachments (only their type and name are shown), post comments, archived and "Other" conversations.
+
 ## Hacker News
 
 No credentials needed — the HN API is public. Run `void setup`, select Hacker News, enter keywords to watch and a minimum score threshold. Stories matching your keywords above the score threshold land in your inbox on each sync cycle, each in its own conversation named after the story.

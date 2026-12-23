@@ -1,0 +1,13 @@
+{
+ "plainId": 1,
+ "premiumSubscriber": false,
+ "miniProfile": {
+  "entityUrn": "urn:li:fs_miniProfile:ID1",
+  "dashEntityUrn": "urn:li:fsd_profile:ID1",
+  "firstName": "Me",
+  "lastName": "Myself",
+  "publicIdentifier": "redacted",
+  "occupation": "redacted",
+  "picture": null
+ }
+}

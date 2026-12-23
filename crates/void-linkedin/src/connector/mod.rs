@@ -1,5 +1,6 @@
 mod extract;
 mod media;
+pub mod native;
 mod posts_sync;
 mod profiles;
 mod send;
