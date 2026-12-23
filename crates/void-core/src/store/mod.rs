@@ -487,7 +487,7 @@ impl ResolvedContext {
         if self.is_remote() {
             Err(ConfigError::Remote(
                 "sync runs on the remote host when store.mode = \"remote\". \
-                 Use `ssh <host> void sync --daemon` on the server, or `void remote status`."
+                 Use `ssh <host> void sync start --daemon` on the server, or `void remote status`."
                     .into(),
             ))
         } else {
@@ -587,7 +587,7 @@ fn refresh_remote_database(
 /// say so instead of letting the next command report "no connections".
 fn created_config_notice(path: &Path, explicit: bool) -> String {
     let created = format!(
-        "Created default config at {}\nEdit it to add your connections, then run `void sync --daemon`.",
+        "Created default config at {}\nEdit it to add your connections, then run `void sync start --daemon`.",
         path.display()
     );
     if explicit {

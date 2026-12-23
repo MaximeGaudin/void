@@ -392,7 +392,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     } = p;
     let filter = connector_filter.as_deref();
 
-    // First start: any problem is fatal, so `void sync --daemon` reports it.
+    // First start: any problem is fatal, so `void sync start --daemon` reports it.
     let first = build_generation(&initial, filter, factory.as_ref(), &store_path, &db).await;
     if !first.problems.is_empty() {
         for msg in &first.problems {

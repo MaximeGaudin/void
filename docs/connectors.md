@@ -445,7 +445,7 @@ The connector is read-only: `void send` and `void reply` refuse a Circleback con
 
 Turning `include_transcript` on after the first import does not backfill transcripts for meetings
 already stored: a meeting is only re-read when Circleback changes it. To fetch them, clear the
-connector's state first with `void sync --clear-connector circleback`, then sync again.
+connector's state first with `void sync clear --connector circleback`, then sync again.
 
 ```bash
 void inbox --connector circleback

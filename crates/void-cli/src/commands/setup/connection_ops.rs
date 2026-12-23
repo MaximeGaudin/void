@@ -139,7 +139,7 @@ pub(crate) fn rename_connection_in(
     validate_connection_id(cfg, new_id, Some(index))?;
     if void_core::sync::is_daemon_running(store_path) {
         anyhow::bail!(
-            "the sync daemon is running; stop it with `void sync --stop` before renaming a connection"
+            "the sync daemon is running; stop it with `void sync stop` before renaming a connection"
         );
     }
 
@@ -209,7 +209,7 @@ pub(crate) fn remove_connection_in(
     if delete_data {
         if void_core::sync::is_daemon_running(store_path) {
             anyhow::bail!(
-                "the sync daemon is running; stop it with `void sync --stop` before deleting a connection's data"
+                "the sync daemon is running; stop it with `void sync stop` before deleting a connection's data"
             );
         }
         if let Some(plugin) = connectors::by_id(conn.connector_type.as_str()) {

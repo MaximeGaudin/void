@@ -112,7 +112,7 @@ impl SyncEngine {
 }
 
 /// sync_state key holding the supervisor's view of a connector, shown by
-/// `void sync --status`.
+/// `void sync status`.
 pub const SUPERVISOR_STATUS_KEY: &str = "supervisor_status";
 
 fn lock(unhealthy: &Unhealthy) -> MutexGuard<'_, HashSet<String>> {
