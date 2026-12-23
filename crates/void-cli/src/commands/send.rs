@@ -25,7 +25,7 @@ pub struct SendArgs {
     /// Message text
     #[arg(long)]
     pub message: String,
-    /// Email subject (gmail only)
+    /// Email subject (gmail) or notification title (ntfy)
     #[arg(long)]
     pub subject: Option<String>,
     /// Append the account's Gmail signature (gmail only).
@@ -49,15 +49,29 @@ pub struct SendArgs {
     /// File to attach
     #[arg(long)]
     pub file: Option<String>,
-    /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"; Slack only)
+    /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"; Slack and ntfy only)
     #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: Option<String>,
+    /// Notification priority: min, low, default, high or urgent (ntfy only)
+    #[arg(long, value_parser = void_ntfy::Priority::NAMES)]
+    pub priority: Option<String>,
+    /// Address opened by a tap on the notification (ntfy only)
+    #[arg(long)]
+    pub click: Option<String>,
+    /// Notification tag(s) or emoji names, repeat or comma-separate (ntfy only)
+    #[arg(long, value_delimiter = ',')]
+    #[serde(default, deserialize_with = "crate::output::de_list")]
+    #[schemars(with = "Option<String>", transform = crate::output::no_schema_default)]
+    pub tags: Vec<String>,
 }
 
+/// One of the two is required, except for ntfy (see
+/// [`SendArgs::lacks_recipient`]).
 #[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
-#[group(required = true, multiple = false)]
+#[group(multiple = false)]
 pub struct SendRecipientArgs {
-    /// Recipient (phone number, channel name, email)
+    /// Recipient (phone number, channel name, email); optional for ntfy,
+    /// where it is a topic and defaults to the connection's
     #[arg(long = "to")]
     pub to: Option<String>,
     /// void conversation id (e.g. wa_whatsapp_94004066660357@lid for WhatsApp notes-to-self)
@@ -66,6 +80,17 @@ pub struct SendRecipientArgs {
 }
 
 impl SendArgs {
+    /// Whether the required recipient is missing. An ntfy connection has a
+    /// topic of its own to send to.
+    pub fn lacks_recipient(&self) -> bool {
+        self.recipient.to.is_none() && self.recipient.conversation.is_none() && !self.is_ntfy()
+    }
+
+    fn is_ntfy(&self) -> bool {
+        crate::output::parse_connector_type(&self.via)
+            .is_some_and(|c| c.as_str() == void_ntfy::CONNECTOR_ID)
+    }
+
     /// Send (or schedule) the message: the one call behind `void send` and
     /// the MCP `send` tool.
     pub async fn execute(
@@ -89,15 +114,23 @@ impl SendArgs {
             bcc: bcc.as_deref(),
             file: self.file.as_deref(),
             at: self.at.as_deref(),
+            priority: self.priority.as_deref(),
+            click: self.click.as_deref(),
+            tags: &self.tags,
         };
         writes::send(db, cfg, store_path, params).await
     }
 }
 
 pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
+    // An ntfy topic works like a password.
+    let to = match &args.recipient.to {
+        Some(topic) if args.is_ntfy() => Some(void_core::config::redact_token(topic)),
+        to => to.clone(),
+    };
     info!(
         via = %args.via,
-        to = ?args.recipient.to,
+        ?to,
         conversation = ?args.recipient.conversation,
         "send"
     );

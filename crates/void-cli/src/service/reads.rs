@@ -1,14 +1,15 @@
 //! Read-path service functions returning CLI-identical JSON envelopes.
 
 use chrono::{Datelike, Local};
-use serde_json::Value;
+use serde_json::{json, Value};
 use void_core::db::Database;
 use void_core::models::{Message, Snooze};
 
 use crate::commands::pagination::{build_meta, parse_page};
-use crate::commands::resolve::{resolve_messages_target, MessagesTarget};
+use crate::commands::resolve::{resolve_message, resolve_messages_target, MessagesTarget};
 use crate::commands::time_args;
 use crate::output::{json_wrap, json_wrap_paginated, resolve_connector_filter};
+use crate::service::writes::batch_envelope;
 
 pub struct InboxQuery<'a> {
     pub connection: Option<&'a str>,
@@ -217,6 +218,37 @@ pub fn messages(
             Ok(json_wrap_paginated(&messages, meta))
         }
     }
+}
+
+/// The messages with these ids, in the order given: inbox rows plus
+/// `conversation_name`, whatever their state (archived, snoozed, muted). An id
+/// that cannot be resolved gets a `{message_id, error}` row in its place.
+pub fn messages_by_id(
+    db: &Database,
+    ids: &[String],
+    enrich_context: bool,
+) -> anyhow::Result<Value> {
+    let mut found = Vec::new();
+    let mut failed = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        match resolve_message(db, id) {
+            Ok(msg) => found.push(msg),
+            Err(e) => failed.push((i, json!({ "message_id": id, "error": e.to_string() }))),
+        }
+    }
+    if enrich_context {
+        db.enrich_with_context(&mut found)?;
+    }
+    let mut rows = with_snooze_fields(db, &found)?;
+    for (row, msg) in rows.iter_mut().zip(&found) {
+        let conv = db.get_conversation(&msg.conversation_id)?;
+        row["conversation_name"] = json!(conv.and_then(|c| c.name));
+    }
+    // Ascending positions: each insert puts the row back at its argument's.
+    for (i, row) in failed {
+        rows.insert(i, row);
+    }
+    Ok(batch_envelope(rows))
 }
 
 pub fn search(

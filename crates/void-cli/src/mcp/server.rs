@@ -8,7 +8,7 @@ use rmcp::{
     tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt,
 };
 
-use crate::commands::archive::ArchiveArgs;
+use crate::commands::archive::{ArchiveArgs, UnarchiveArgs};
 use crate::commands::calendar::ListArgs;
 use crate::commands::channels::ChannelsArgs;
 use crate::commands::contacts::ContactsArgs;
@@ -43,8 +43,8 @@ impl VoidMcpServer {
 struct HealthToolParams {}
 
 // The write tools take the CLI's own parameter structs too (CLI-23):
-// `SendArgs`, `ReplyArgs`, `ForwardArgs`, `EditArgs`, `ArchiveArgs` and
-// `MuteArgs`. CLI-only fields are `#[serde(skip)]`, and `cc`/`bcc` keep the
+// `SendArgs`, `ReplyArgs`, `ForwardArgs`, `EditArgs`, `ArchiveArgs`,
+// `UnarchiveArgs` and `MuteArgs`. CLI-only fields are `#[serde(skip)]`, and `cc`/`bcc` keep the
 // tools' comma-separated string.
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -500,6 +500,28 @@ impl VoidMcpServer {
     }
 
     #[tool(
+        description = "Put archived messages back in the inbox (undoes archive)",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn unarchive(
+        &self,
+        params: Parameters<UnarchiveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        Ok(service_result(
+            writes::unarchive(&db, ctx.config(), &ctx.store_path(), &params.0.message_ids).await,
+        ))
+    }
+
+    #[tool(
         description = "Mute or unmute conversations/channels",
         annotations(
             read_only_hint = false,
@@ -582,6 +604,7 @@ mod tests {
             "edit",
             "forward",
             "archive",
+            "unarchive",
             "mute",
         ] {
             assert!(

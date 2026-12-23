@@ -73,7 +73,23 @@ Key flags for `void hook create`:
 | `--agent <cli>` | Agent to run (default: `claude`). See [Choosing the agent](#choosing-the-agent) |
 | `--max-turns <N>` | Max agent turns (default: 3) |
 | `--timeout-secs <N>` | Kill the agent when one run lasts longer (default: 600, `0` = no limit) |
+| `--max-message-age-secs <N>` | For `new_message`: ignore older messages (default: 3600, `0` = any age) |
+| `--extra-arg <arg>` | Argument passed to the agent, repeatable: `--extra-arg --model --extra-arg haiku` (the `extra_args` of the hook file) |
 | `--active-days`, `--active-start`, `--active-end`, `--active-utc-offset` | Restrict when the hook may fire |
+
+### Editing a hook
+
+`void hook edit <name>` changes the given fields and keeps all the others, the enabled state included. (`void hook create --force` replaces the whole hook.)
+
+```bash
+void hook edit email-triage --prompt-file triage.md --max-turns 5
+void hook edit email-triage --name mail-triage                      # its execution log follows
+void hook edit email-triage --trigger schedule --cron "0 8 * * *"   # drops connector and filters
+```
+
+It takes the flags of `create`, plus `--clear-connector`, `--clear-filters`, `--clear-extra-args` and `--clear-active-window` to remove a setting. A repeatable flag (`--extra-arg`, `--from`, …) replaces the whole list. `--active-start`, `--active-end` and `--active-utc-offset` alone adjust the existing window.
+
+The result is checked as a whole, with the rules of `create`, before the file is replaced in one step: a refused edit changes nothing. The command prints the resulting hook as JSON, like `show`. Comments in a hand-written hook file are lost.
 
 ## Triggers
 
@@ -197,7 +213,7 @@ Anything else — another bare name (`sh`, `python`), a relative path (`./agent`
 
 Hooks can only be created, changed, tested or pushed from a terminal: the MCP `run` tool allows `void hook list`, `show` and `log` only (see [MCP](mcp.md#full-cli-parity-the-run-tool)).
 
-The `extra_args` field in the hook file forwards additional flags verbatim to the agent process — void doesn't interpret them. Common examples for Claude:
+The `extra_args` field in the hook file (`--extra-arg` on the command line) forwards additional flags verbatim to the agent process — void doesn't interpret them. Common examples for Claude:
 
 ```toml
 extra_args = ["--model", "haiku"]                                # cheaper model
@@ -237,9 +253,26 @@ allow_send = true
 allowed_recipients = ["me@example.com", "wa_whatsapp_94004066660357@lid"]
 ```
 
-When `allowed_recipients` is non-empty, every recipient must be on it, including `cc` and `bcc`. Entries match an email address, phone number, Slack channel or user ID, a void conversation ID or a connector-side conversation ID (case-insensitive). A Gmail reply is checked against the original sender, since that is who it goes to. See [`[hooks]`](configuration.md#hooks).
+When `allowed_recipients` is non-empty, every recipient must be on it, including `cc` and `bcc`. Entries match an email address, phone number, Slack channel or user ID, a void conversation ID or a connector-side conversation ID (case-insensitive), or an ntfy topic (exact). A Gmail reply is checked against the original sender, since that is who it goes to. See [`[hooks]`](configuration.md#hooks).
 
 Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void from sending, not other tools the agent might have (a shell with `curl`, a browser, another MCP server). The marker counts as soon as the variable exists, even empty (`VOID_HOOK=` does not turn the check off), but it is an environment variable: an agent that can run arbitrary shell commands can remove it with `env -u VOID_HOOK void send …`. Do not give a hook agent a generic shell if sending must be impossible; allow only specific `void` subcommands (`Bash(void inbox:*)`), and no `env`, `sh -c` or similar.
+
+### Push notifications from a hook
+
+To let hook agents alert you on your phone and send nothing else, put only the topic of your [ntfy](connectors.md#ntfy) connection on the list:
+
+```toml
+[hooks]
+allow_send = true
+allowed_recipients = ["<topic of your ntfy connection>"]
+```
+
+```bash
+void hook create --name urgent --trigger new_message --connector gmail \
+  --prompt 'New email: {message}. If it cannot wait until tonight, run: void send --via ntfy --priority urgent --subject "<sender>" --message "<one-line summary>". Otherwise do nothing.'
+```
+
+Leave `--to` out of the prompt: the notification goes to the topic of the connection, which is checked against the list, and the agent does not need to know it. If the hook file restricts the agent's tools, allow this command: `extra_args = ["--allowedTools", "Bash(void send --via ntfy:*)"]`.
 
 ## Hook files
 
@@ -276,7 +309,7 @@ utc_offset_hours = 2
 
 With `store.mode = "remote"`, the sync daemon — and therefore every hook — runs on the remote host. It loads hooks from the `hooks/` directory next to the **remote** config (e.g. `~/.config/void/hooks/` on the server) and never reads the client's hooks directory.
 
-- `void hook list`, `create`, `show`, `enable`/`disable`, `delete`, `test` and `log` are proxied over SSH, so they show and change what the remote daemon runs. `--prompt-file` is uploaded to the server first.
+- `void hook list`, `create`, `edit`, `show`, `enable`/`disable`, `delete`, `test` and `log` are proxied over SSH, so they show and change what the remote daemon runs. `--prompt-file` is uploaded to the server first.
 - If hook files exist in the client's hooks directory, every `void hook` command (and `void doctor`) warns that they are ignored.
 - `void hook push [<name>...]` copies client hook files (all `*.toml`, or the named ones) to the remote hooks directory.
 

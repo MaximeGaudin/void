@@ -52,3 +52,18 @@ pub fn run(args: &MessagesArgs, enrich_context: bool) -> anyhow::Result<()> {
     let value = reads::messages(&db, &args.query(), enrich_context)?;
     crate::output::emit_envelope(&value)
 }
+
+/// `void message <ids...>`: read messages by ID.
+#[derive(Debug, Args)]
+pub struct MessageArgs {
+    /// Message IDs (void ID, external ID, or Slack link), one or more
+    #[arg(required = true)]
+    pub message_ids: Vec<String>,
+}
+
+pub fn run_by_id(args: &MessageArgs, enrich_context: bool) -> anyhow::Result<()> {
+    debug!(count = args.message_ids.len(), "message");
+    let db = crate::context::open_db()?;
+    let value = reads::messages_by_id(&db, &args.message_ids, enrich_context)?;
+    crate::output::emit_envelope(&value)
+}

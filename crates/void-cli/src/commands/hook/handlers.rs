@@ -84,7 +84,7 @@ pub(crate) fn cmd_list(dir: &std::path::Path) -> anyhow::Result<()> {
 }
 
 /// The filters given on the command line, checked.
-fn message_filter(args: &super::FilterArgs) -> anyhow::Result<MessageFilter> {
+pub(super) fn message_filter(args: &super::FilterArgs) -> anyhow::Result<MessageFilter> {
     fn list<T: Clone>(values: &[T]) -> Option<Vec<T>> {
         (!values.is_empty()).then(|| values.to_vec())
     }
@@ -99,6 +99,34 @@ fn message_filter(args: &super::FilterArgs) -> anyhow::Result<MessageFilter> {
     Ok(filter)
 }
 
+/// The prompt given inline or in a file, if any.
+pub(super) fn read_prompt(
+    prompt: Option<&str>,
+    prompt_file: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    match (prompt, prompt_file) {
+        (Some(text), _) => Ok(Some(text.to_string())),
+        (_, Some(path)) => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("Cannot read prompt file '{path}': {e}")),
+        _ => Ok(None),
+    }
+}
+
+/// `--active-days` as weekdays.
+pub(super) fn parse_days(days: &str) -> anyhow::Result<Vec<Weekday>> {
+    days.split(',')
+        .map(|s| {
+            Weekday::parse(s.trim()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid day '{}'. Use: mon,tue,wed,thu,fri,sat,sun",
+                    s.trim()
+                )
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_create(
     dir: &std::path::Path,
@@ -111,21 +139,17 @@ pub(crate) fn cmd_create(
     prompt_file: Option<&str>,
     max_turns: usize,
     timeout_secs: u64,
+    max_message_age_secs: u64,
     agent: &str,
+    extra_args: &[String],
     active_days: Option<&str>,
     active_start: Option<&str>,
     active_end: Option<&str>,
     active_utc_offset: Option<i32>,
     force: bool,
 ) -> anyhow::Result<()> {
-    hooks::validate_agent(agent).map_err(|e| anyhow::anyhow!(e))?;
-
-    let prompt_text = match (prompt, prompt_file) {
-        (Some(text), _) => text.to_string(),
-        (_, Some(path)) => std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("Cannot read prompt file '{}': {}", path, e))?,
-        _ => anyhow::bail!("Provide --prompt or --prompt-file"),
-    };
+    let prompt_text = read_prompt(prompt, prompt_file)?
+        .ok_or_else(|| anyhow::anyhow!("Provide --prompt or --prompt-file"))?;
 
     let resolved_connector = resolve_connector_filter(connector)?;
 
@@ -142,9 +166,6 @@ pub(crate) fn cmd_create(
         super::TriggerKind::Schedule => {
             let cron_expr =
                 cron.ok_or_else(|| anyhow::anyhow!("--cron is required for schedule triggers"))?;
-            std::str::FromStr::from_str(cron_expr)
-                .map(|_: croner::Cron| ())
-                .map_err(|e| anyhow::anyhow!("Invalid cron expression '{}': {}", cron_expr, e))?;
             Trigger::Schedule {
                 cron: cron_expr.to_string(),
             }
@@ -152,30 +173,12 @@ pub(crate) fn cmd_create(
     };
 
     let active_window = if let Some(days_str) = active_days {
-        let days: Vec<Weekday> = days_str
-            .split(',')
-            .map(|s| {
-                Weekday::parse(s.trim()).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Invalid day '{}'. Use: mon,tue,wed,thu,fri,sat,sun",
-                        s.trim()
-                    )
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        if days.is_empty() {
-            anyhow::bail!("--active-days must contain at least one day");
-        }
-
-        let window = ActiveWindow {
-            days,
+        Some(ActiveWindow {
+            days: parse_days(days_str)?,
             start: active_start.unwrap_or("00:00").to_string(),
             end: active_end.unwrap_or("24:00").to_string(),
             utc_offset_hours: active_utc_offset,
-        };
-        window.validate().map_err(|e| anyhow::anyhow!(e))?;
-        Some(window)
+        })
     } else {
         None
     };
@@ -185,16 +188,24 @@ pub(crate) fn cmd_create(
         enabled: true,
         max_turns,
         timeout_secs,
-        max_message_age_secs: hooks::DEFAULT_MAX_MESSAGE_AGE_SECS,
+        max_message_age_secs,
         agent: agent.to_string(),
-        extra_args: Vec::new(),
+        extra_args: extra_args.to_vec(),
         active_window,
         trigger,
         prompt: PromptConfig { text: prompt_text },
     };
 
+    hook.validate().map_err(|e| anyhow::anyhow!(e))?;
+
     let path = hooks::create_hook(dir, &hook, force)?;
     eprintln!("Hook '{}' created: {}", name, path.display());
+    print_next_run(&hook);
+    Ok(())
+}
+
+/// Tell when a schedule hook runs next.
+pub(super) fn print_next_run(hook: &Hook) {
     if let Trigger::Schedule { cron } = &hook.trigger {
         if let Some(next) = std::str::FromStr::from_str(cron)
             .ok()
@@ -207,7 +218,6 @@ pub(crate) fn cmd_create(
             );
         }
     }
-    Ok(())
 }
 
 pub(crate) fn cmd_show(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {

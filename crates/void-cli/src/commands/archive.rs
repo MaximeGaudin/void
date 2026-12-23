@@ -49,6 +49,24 @@ impl ArchiveArgs {
     }
 }
 
+/// `void unarchive` parameters, also the MCP `unarchive` tool's.
+#[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
+pub struct UnarchiveArgs {
+    /// Message IDs to put back in the inbox (one or more). Each one brings
+    /// back the messages of its thread that were archived with it.
+    #[arg(required = true)]
+    pub message_ids: Vec<String>,
+}
+
+pub async fn run_unarchive(args: &UnarchiveArgs) -> anyhow::Result<()> {
+    debug!(count = args.message_ids.len(), "unarchive");
+    let cfg = crate::context::config();
+    let db = crate::context::open_db()?;
+    let store_path = crate::context::store_path();
+    let value = writes::unarchive(&db, cfg, &store_path, &args.message_ids).await?;
+    crate::output::emit_envelope(&value)
+}
+
 pub async fn run(args: &ArchiveArgs) -> anyhow::Result<()> {
     if args.before.is_some() && !args.message_ids.is_empty() {
         anyhow::bail!("--before cannot be combined with positional message IDs");

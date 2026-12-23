@@ -56,6 +56,7 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "search",
     "conversations",
     "messages",
+    "message",
     "contacts",
     "channels",
     "calendar",
@@ -63,6 +64,7 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "reply",
     "forward",
     "archive",
+    "unarchive",
     "mute",
     "gmail",
     "slack",
@@ -119,7 +121,7 @@ fn send_without_recipient_fails_with_message() {
         .arg("--message")
         .arg("hi")
         .assert()
-        .failure()
+        .code(2)
         .stderr(predicate::str::contains("required"))
         .stderr(predicate::str::contains("--to"))
         .stderr(predicate::str::contains("--conversation"));

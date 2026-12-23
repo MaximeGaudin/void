@@ -194,6 +194,46 @@ async fn token_connectors_skip_on_empty_answer() {
 }
 
 #[tokio::test]
+async fn ntfy_setup_generates_a_topic_and_sends_a_test() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let json = |body: &str| ResponseTemplate::new(200).set_body_raw(body, "application/json");
+    Mock::given(method("GET"))
+        .respond_with(json(r#"{"healthy":true}"#))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(json(r#"{"id":"n1"}"#))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut cfg = VoidConfig::default();
+    // Refused addresses, the server, an invalid then an empty topic, no token,
+    // the default name, a test notification.
+    let uri = server.uri();
+    script_input(&[
+        "ntfy.sh",
+        "http://ntfy.sh",
+        "n",
+        &uri,
+        "a,b",
+        "",
+        "",
+        "",
+        "y",
+    ]);
+    super::ntfy::setup_ntfy(&mut cfg, true).await.unwrap();
+    let c = only(&cfg);
+    assert_eq!(c.id, "ntfy");
+    let topic = settings_string(&c.settings, "topic").unwrap();
+    assert!(topic.starts_with("void-") && topic.len() > 30, "{topic}");
+    assert_eq!(settings_string(&c.settings, "token"), None);
+    assert_eq!(c.settings.get("allow_http"), None);
+    assert!(!format!("{c:?}").contains(&topic));
+}
+
+#[tokio::test]
 async fn keep_existing_connection_changes_nothing() {
     let mut cfg = VoidConfig::default();
     script_input(&["", "n"]);

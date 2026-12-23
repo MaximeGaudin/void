@@ -148,6 +148,12 @@ const SETTINGS: &[Setting] = &[
     number("circleback", "backfill_days", None),
     list("withings", "streams", lowercase),
     number("withings", "backfill_days", None),
+    // Not `server`, `topic` or `token`: they decide where notifications go.
+    text("ntfy", "default_priority", |s| {
+        let s = s.trim().to_lowercase();
+        void_ntfy::Priority::parse(&s).map_err(|e| e.to_string())?;
+        Ok(s)
+    }),
     list("calendar", "calendar_ids", |s| s.trim().to_string()),
     // Opt-in push (CAL-09): checked as a pair by the connector's own
     // validation, which runs after every change.
@@ -300,10 +306,12 @@ fn current_value(conn: &ConnectionConfig, setting: &Setting) -> Value {
     }
 }
 
-/// Whether a settings key holds a credential (shown redacted).
+/// Whether a settings key holds a credential (shown redacted). An ntfy topic
+/// is one: whoever knows it can read the notifications.
 fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     key == "client_id"
+        || key == "topic"
         || ["token", "secret", "key", "hash", "password"]
             .iter()
             .any(|w| key.contains(w))

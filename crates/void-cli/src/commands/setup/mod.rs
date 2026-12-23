@@ -12,6 +12,7 @@ pub(crate) mod googlenews;
 pub(crate) mod hackernews;
 pub(crate) mod imessage;
 pub(crate) mod linkedin;
+pub(crate) mod ntfy;
 pub(crate) mod prompt;
 pub(crate) mod reddit;
 pub(crate) mod slack;
