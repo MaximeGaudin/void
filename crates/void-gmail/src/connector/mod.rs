@@ -25,6 +25,8 @@ pub use push::{
     PUSH_STATUS_KEY,
 };
 
+pub use connector_trait::ReplyTarget;
+
 pub use compose::{
     append_gmail_signature, apply_signature_to_forward, build_forward_body, compose_rfc2822,
     compose_rfc2822_ex, compose_rfc2822_with_attachment, compose_rfc2822_with_attachments,

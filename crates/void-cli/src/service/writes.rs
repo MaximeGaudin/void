@@ -307,13 +307,21 @@ pub async fn reply(
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
 
-    let mut recipients = vec![reply_recipient(&msg, &conv)];
-    journal::recipient(&recipients[0].display());
-    recipients.extend(guard::recipients_from_list(params.cc));
-    recipients.extend(guard::recipients_from_list(params.bcc));
-    guard::check_recipients(cfg, &agent, "reply", &recipients)?;
-
     let connection = connection_of_message(cfg, &msg)?;
+    // A Gmail reply goes to addresses of the original (`Reply-To`, or `To` for
+    // the account's own mail) that only the original tells for sure: it is
+    // read once, checked here and used as it is below.
+    let gmail =
+        if connection.connector_type.as_str() == void_gmail::CONNECTOR_ID && params.at.is_none() {
+            let connector = connectors::build_gmail(connection, store_path, &cfg.sync)?;
+            let target = connector.reply_target(&msg.external_id).await?;
+            Some((connector, target))
+        } else {
+            None
+        };
+    let addresses = gmail.as_ref().map(|(_, target)| target.addresses());
+    let recipients = reply_recipients(&conv, addresses.as_deref(), params.cc, params.bcc);
+    guard::check_recipients(cfg, &agent, "reply", &recipients)?;
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
@@ -366,6 +374,11 @@ pub async fn reply(
             bcc: params.bcc.map(str::to_string),
         }
     };
+
+    if let Some((connector, target)) = gmail {
+        let sent_id = connector.reply_to(&target, content).await?;
+        return Ok(OutboundResult::immediate(sent_id));
+    }
 
     let use_daemon = is_daemon_running(store_path);
     let sent_id = via_daemon_or_direct(
@@ -518,17 +531,24 @@ fn daemon_does_not_serve(e: &anyhow::Error) -> bool {
         || msg.contains("connection registered for")
 }
 
-/// Who a reply reaches, for the agent allow-lists: the original sender for
-/// Gmail (the reply goes to its `From`), the conversation otherwise.
-pub(crate) fn reply_recipient(
-    msg: &void_core::models::Message,
+/// Who a reply reaches, for the agent allow-lists and the journal: the
+/// `addresses` it goes to for Gmail, the conversation otherwise, and the
+/// people in copy.
+fn reply_recipients(
     conv: &void_core::models::Conversation,
-) -> Recipient {
-    if msg.connector == "gmail" {
-        Recipient::new([msg.sender.as_str()])
-    } else {
-        conversation_recipient(conv)
-    }
+    addresses: Option<&[String]>,
+    cc: Option<&str>,
+    bcc: Option<&str>,
+) -> Vec<Recipient> {
+    let mut recipients: Vec<Recipient> = match addresses {
+        Some(addresses) => addresses.iter().map(|a| Recipient::new([a])).collect(),
+        None => vec![conversation_recipient(conv)],
+    };
+    let names: Vec<String> = recipients.iter().map(Recipient::display).collect();
+    journal::recipient(&names.join(", "));
+    recipients.extend(guard::recipients_from_list(cc));
+    recipients.extend(guard::recipients_from_list(bcc));
+    recipients
 }
 
 /// A conversation is known by its void id and its connector-side id.
@@ -1683,6 +1703,36 @@ mod tests {
         let mut msg = make_message(id, conversation_id, "test-slack", "body", 0);
         msg.external_id = external_id.into();
         msg
+    }
+
+    /// A forged `From` must not get a reply past an allow-list: the addresses
+    /// it goes to are checked, all of them.
+    #[test]
+    fn a_gmail_reply_is_checked_against_where_it_goes() {
+        let db = test_db();
+        seed_conversation(&db, "c1", "t1");
+        let conv = db.get_conversation("c1").unwrap().unwrap();
+        let mut cfg = VoidConfig::default();
+        cfg.mcp.allowed_recipients = vec!["boss@x.com".into(), "t1".into()];
+        let agent = AgentContext {
+            hook: None,
+            mcp: true,
+        };
+        let check = |addresses: Option<&[&str]>, cc: Option<&str>| {
+            let addresses: Option<Vec<String>> =
+                addresses.map(|a| a.iter().map(|a| a.to_string()).collect());
+            let recipients = reply_recipients(&conv, addresses.as_deref(), cc, None);
+            guard::check_recipients(&cfg, &agent, "reply", &recipients)
+        };
+        assert!(check(Some(&["boss@x.com"]), None).is_ok());
+        assert!(check(Some(&["evil@y.com"]), None).is_err());
+        assert!(check(Some(&["boss@x.com", "evil@y.com"]), None).is_err());
+        assert!(check(Some(&["boss@x.com"]), Some("evil@y.com")).is_err());
+        assert!(check(Some(&[]), None).is_err());
+        assert!(
+            check(None, None).is_ok(),
+            "other connectors: the conversation"
+        );
     }
 
     #[test]
