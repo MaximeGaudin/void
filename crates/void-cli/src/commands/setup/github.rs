@@ -10,8 +10,10 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     say!();
     say!("Syncs GitHub activity into your inbox:");
     say!("  • Open PRs requesting your review");
-    say!("  • Comments on your pull requests");
-    say!("  • @mentions of your handle");
+    say!("  • Issues and pull requests assigned to you");
+    say!("  • Updates on the ones you opened or commented on");
+    say!("  • @mentions of you and your teams");
+    say!("To choose which ones: void config set <account name> reasons mention assign ...");
     say!();
     say!("Create a classic Personal Access Token (ghp_...) with the `notifications` scope:");
     say!("  https://github.com/settings/tokens");

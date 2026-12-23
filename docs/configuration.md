@@ -193,7 +193,7 @@ Per-type fields:
 | `googlenews` | — | `keywords`, `when`, `language`, `country` |
 | `reddit` | `client_id`, `client_secret` | `refresh_token` (optional, enables commenting), `subreddits` (default: `[]`), `keywords` (default: `[]`), `min_score` (default: 0) |
 | `linkedin` | `api_key`, `dsn`, `account_id` (Unipile) | — |
-| `github` | `token`, `username` | — |
+| `github` | `token`, `username` | `reasons` (default: `["mention", "team_mention", "assign", "author", "comment"]`, see [GitHub](connectors.md#github)) |
 | `circleback` | `api_key` | `backfill_days` (default: 365), `include_transcript` (default: `true`) |
 | `withings` | `client_id`, `client_secret` | `streams` (default: all of `measures`, `activity`, `sleep`, `workouts`, `heart`, `devices`), `backfill_days` (default: 365) |
 | `imessage` | — (macOS only) | `db_path` (default: `~/Library/Messages/chat.db`), `backfill_days` (history imported by the first sync, default: 15) |

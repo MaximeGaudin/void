@@ -10,6 +10,7 @@ use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 
 use crate::api::{repo_full_name_from_url, GhNotification, GitHubClient, InvalidToken};
+use crate::reasons::label;
 
 const NOTIFICATIONS_CURSOR_KEY: &str = "github_notifications_since";
 /// `Last-Modified` of the last notifications answer (conditional requests).
@@ -22,6 +23,7 @@ pub(super) async fn run_sync(
     db: &Arc<Database>,
     connection_id: &str,
     client: &GitHubClient,
+    reasons: &[&str],
     poll_interval_secs: u64,
     health: PollHealth,
     cancel: CancellationToken,
@@ -40,7 +42,7 @@ pub(super) async fn run_sync(
             catching_up = ctx.catching_up,
             "polling GitHub"
         );
-        let asked = poll_github(client, db, connection_id, &ctx.cancel)
+        let asked = poll_github(client, db, connection_id, reasons, &ctx.cancel)
             .await
             .map_err(|e| if e.is::<InvalidToken>() { fatal(e) } else { e })?;
         // Never poll more often than GitHub's `X-Poll-Interval` asks.
@@ -61,6 +63,7 @@ pub(super) async fn poll_github(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
+    reasons: &[&str],
     cancel: &CancellationToken,
 ) -> anyhow::Result<Option<u64>> {
     if cancel.is_cancelled() {
@@ -86,7 +89,7 @@ pub(super) async fn poll_github(
         .is_none();
     let poll_interval = quiet_if(
         first_notifications,
-        sync_notifications(client, db, connection_id),
+        sync_notifications(client, db, connection_id, reasons),
     )
     .await?;
     reviews?;
@@ -239,6 +242,7 @@ async fn sync_notifications(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
+    reasons: &[&str],
 ) -> anyhow::Result<Option<u64>> {
     let since = db
         .get_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY)?
@@ -268,7 +272,9 @@ async fn sync_notifications(
         // forward instead of re-fetching the same window every poll.
         update_latest_cursor(&mut latest_updated, &notification.updated_at);
 
-        if !should_include_notification(&notification) {
+        // `review_requested` is never in `reasons`: `sync_review_requests`
+        // stores those.
+        if !reasons.contains(&notification.reason.as_str()) {
             continue;
         }
 
@@ -294,7 +300,7 @@ async fn sync_notifications(
         let (conv_id, conv_external_id) =
             upsert_repo_conversation(db, connection_id, &repo_full_name)?;
 
-        let reason_label = notification.notification_reason_label();
+        let reason_label = label(&notification.reason, &notification.subject.subject_type);
         let subject_url = notification.subject.url.clone().unwrap_or_default();
         let body = if subject_url.is_empty() {
             format!(
@@ -373,24 +379,6 @@ fn stored_before_upgrade(
         .is_some_and(|m| m.timestamp == parse_github_timestamp(&notification.updated_at)))
 }
 
-fn should_include_notification(notification: &GhNotification) -> bool {
-    match notification.reason.as_str() {
-        "mention" => true,
-        "author" => notification.subject.subject_type == "PullRequest",
-        _ => false,
-    }
-}
-
-impl GhNotification {
-    fn notification_reason_label(&self) -> &'static str {
-        match self.reason.as_str() {
-            "mention" => "Mention",
-            "author" => "PR comment",
-            _ => "Notification",
-        }
-    }
-}
-
 fn upsert_repo_conversation(
     db: &Arc<Database>,
     connection_id: &str,
@@ -463,6 +451,7 @@ fn log_new_message(connection_id: &str, repo: &str, kind: &str, sender: &str, pr
 #[cfg(test)]
 mod loop_tests {
     use super::*;
+    use crate::reasons::DEFAULT_REASONS;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -484,6 +473,7 @@ mod loop_tests {
                 &db,
                 "gh",
                 &client,
+                DEFAULT_REASONS,
                 120,
                 health.clone(),
                 CancellationToken::new(),
@@ -500,6 +490,7 @@ mod loop_tests {
 #[cfg(test)]
 mod review_tests {
     use super::*;
+    use crate::reasons::DEFAULT_REASONS;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -544,7 +535,9 @@ mod review_tests {
         )
         .unwrap();
         let client = GitHubClient::with_base_url(server.uri(), "t");
-        let asked = sync_notifications(&client, &db, "gh").await.unwrap();
+        let asked = sync_notifications(&client, &db, "gh", DEFAULT_REASONS)
+            .await
+            .unwrap();
         assert_eq!(asked, Some(60));
         assert!(db
             .get_sync_state("gh", NOTIFICATIONS_CURSOR_KEY)
@@ -578,9 +571,15 @@ mod review_tests {
             .await;
         let db = Arc::new(Database::open_in_memory().unwrap());
         let client = GitHubClient::with_base_url(server.uri(), "t");
-        let err = poll_github(&client, &db, "gh", &CancellationToken::new())
-            .await
-            .unwrap_err();
+        let err = poll_github(
+            &client,
+            &db,
+            "gh",
+            DEFAULT_REASONS,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("rate limit exhausted"),
             "{err:#}"
@@ -644,7 +643,9 @@ mod review_tests {
                 .mount(&server)
                 .await;
             let client = GitHubClient::with_base_url(server.uri(), "t");
-            sync_notifications(&client, &db, "gh").await.unwrap();
+            sync_notifications(&client, &db, "gh", DEFAULT_REASONS)
+                .await
+                .unwrap();
         }
         let ids: Vec<String> = db
             .list_messages("gh-o/r", 100, None, None)
@@ -653,6 +654,65 @@ mod review_tests {
             .map(|m| m.external_id)
             .collect();
         assert_eq!(ids.len(), 2, "{ids:?}");
+    }
+
+    /// #170: the connection's reasons are stored, the others are not, and a
+    /// review request comes from the search only.
+    #[tokio::test]
+    async fn the_reasons_of_the_connection_are_stored() {
+        let server = review_server("2026-01-01T00:00:00Z").await;
+        let notification = |(id, reason, subject): &(&str, &str, &str)| {
+            serde_json::json!({
+                "id": id, "reason": reason, "updated_at": "2026-01-01T10:00:00Z",
+                "subject": {"title": "T", "type": subject, "url": null},
+                "repository": {"full_name": "o/r"}
+            })
+        };
+        let all: Vec<_> = [
+            ("1", "assign", "Issue"),
+            ("2", "author", "Issue"),
+            ("3", "comment", "Issue"),
+            ("4", "team_mention", "PullRequest"),
+            ("5", "state_change", "Issue"),
+            ("6", "review_requested", "PullRequest"),
+        ]
+        .iter()
+        .map(notification)
+        .collect();
+        Mock::given(path("/notifications"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(all))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        for (reasons, expected) in [
+            (
+                DEFAULT_REASONS,
+                vec![
+                    "assign",
+                    "author",
+                    "comment",
+                    "review_request",
+                    "team_mention",
+                ],
+            ),
+            (
+                &["state_change"][..],
+                vec!["review_request", "state_change"],
+            ),
+        ] {
+            let db = Arc::new(Database::open_in_memory().unwrap());
+            poll_github(&client, &db, "gh", reasons, &CancellationToken::new())
+                .await
+                .unwrap();
+            let mut kinds: Vec<String> = db
+                .list_messages("gh-o/r", 100, None, None)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.metadata.unwrap()["kind"].as_str().unwrap().to_string())
+                .collect();
+            kinds.sort();
+            assert_eq!(kinds, expected);
+        }
     }
 
     /// #172: when a later page fails, the cursor stays where it was, so the
@@ -692,11 +752,15 @@ mod review_tests {
         let client = GitHubClient::with_base_url(server.uri(), "t");
         let state = |key| db.get_sync_state("gh", key).unwrap();
 
-        sync_notifications(&client, &db, "gh").await.unwrap_err();
+        sync_notifications(&client, &db, "gh", DEFAULT_REASONS)
+            .await
+            .unwrap_err();
         assert_eq!(state(NOTIFICATIONS_CURSOR_KEY), None);
         assert_eq!(state(NOTIFICATIONS_LAST_MODIFIED_KEY), None);
 
-        sync_notifications(&client, &db, "gh").await.unwrap();
+        sync_notifications(&client, &db, "gh", DEFAULT_REASONS)
+            .await
+            .unwrap();
         let stored = db.list_messages("gh-o/r", 100, None, None).unwrap();
         assert_eq!(stored.len(), 2);
         assert_eq!(
@@ -720,9 +784,15 @@ mod review_tests {
         let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
         db.set_hook_runner(runner);
 
-        poll_github(&client, &db, "gh", &CancellationToken::new())
-            .await
-            .unwrap();
+        poll_github(
+            &client,
+            &db,
+            "gh",
+            DEFAULT_REASONS,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(db.message_exists("gh", "github_gh_review_o/r_42").unwrap());
         assert!(runs.settled_runs().await.is_empty());
     }
@@ -753,43 +823,6 @@ mod review_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn make_notification(reason: &str, subject_type: &str) -> GhNotification {
-        GhNotification {
-            id: "1".to_string(),
-            reason: reason.to_string(),
-            updated_at: "2024-01-02T12:00:00Z".to_string(),
-            subject: crate::api::GhSubject {
-                title: "Test PR".to_string(),
-                subject_type: subject_type.to_string(),
-                url: Some("https://api.github.com/repos/o/r/pulls/1".to_string()),
-            },
-            repository: Some(crate::api::GhRepository {
-                full_name: "owner/repo".to_string(),
-            }),
-        }
-    }
-
-    #[test]
-    fn includes_mention_notifications() {
-        let n = make_notification("mention", "Issue");
-        assert!(should_include_notification(&n));
-    }
-
-    #[test]
-    fn includes_author_notifications_for_pull_requests_only() {
-        let pr = make_notification("author", "PullRequest");
-        assert!(should_include_notification(&pr));
-
-        let issue = make_notification("author", "Issue");
-        assert!(!should_include_notification(&issue));
-    }
-
-    #[test]
-    fn ignores_other_notification_reasons() {
-        let n = make_notification("review_requested", "PullRequest");
-        assert!(!should_include_notification(&n));
-    }
 
     #[test]
     fn update_latest_cursor_keeps_newest_timestamp() {
