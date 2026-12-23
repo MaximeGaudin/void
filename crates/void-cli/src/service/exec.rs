@@ -59,20 +59,57 @@ pub async fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResul
     run_with_timeout(cmd, params.timeout).await
 }
 
+/// Largest output of a `run` child, per stream: it is held in memory.
+const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
+
 /// Run `cmd` without blocking a runtime thread (MCP tool calls run
-/// concurrently) and kill it when `timeout` passes or the call is cancelled.
+/// concurrently) and kill it when `timeout` passes, the call is cancelled or
+/// it prints more than [`MAX_OUTPUT`].
 pub(crate) async fn output_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> anyhow::Result<std::process::Output> {
-    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-    match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(output) => output.map_err(|e| anyhow::anyhow!("failed to execute void subprocess: {e}")),
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let failed = |e| anyhow::anyhow!("failed to execute void subprocess: {e}");
+    let run = async {
+        let mut child = cmd.spawn().map_err(failed)?;
+        let (stdout, stderr) = tokio::try_join!(
+            read_output(child.stdout.take()),
+            read_output(child.stderr.take())
+        )?;
+        anyhow::Ok(std::process::Output {
+            status: child.wait().await.map_err(failed)?,
+            stdout,
+            stderr,
+        })
+    };
+    match tokio::time::timeout(timeout, run).await {
+        Ok(output) => output,
         Err(_) => anyhow::bail!(
             "void subprocess killed after {}s without finishing",
             timeout.as_secs()
         ),
     }
+}
+
+/// All that `pipe` gives, an error above [`MAX_OUTPUT`].
+async fn read_output(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> anyhow::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut output = Vec::new();
+    if let Some(pipe) = pipe {
+        pipe.take(MAX_OUTPUT + 1).read_to_end(&mut output).await?;
+    }
+    if output.len() as u64 > MAX_OUTPUT {
+        anyhow::bail!(
+            "void subprocess killed: it printed more than {} MB",
+            MAX_OUTPUT / (1024 * 1024)
+        );
+    }
+    Ok(output)
 }
 
 async fn run_with_timeout(cmd: Command, timeout: Duration) -> anyhow::Result<ExecResult> {
@@ -441,6 +478,17 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("killed after"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_that_prints_without_end_is_killed() {
+        let mut cmd = Command::new("cat");
+        cmd.arg("/dev/zero");
+        let err = run_with_timeout(cmd, Duration::from_secs(60))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("more than 64 MB"), "{err}");
     }
 
     #[cfg(unix)]
