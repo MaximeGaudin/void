@@ -104,6 +104,9 @@ void reply <id> --message "Agreed — shipping Friday."
 void gmail draft create --reply-to <id> --subject "Re: Q3" --message "LGTM, approved."
 void gmail draft send <draft-id>
 
+# Leave a mailing list, and archive what it sent
+void gmail unsubscribe <id> --archive-all
+
 # Archive in Gmail by removing the INBOX label, in bulk
 void gmail batch-modify <id1> <id2> --remove INBOX
 ```
