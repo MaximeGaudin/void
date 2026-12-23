@@ -32,6 +32,8 @@ mod emoji_tests;
 #[cfg(test)]
 mod mapping_tests;
 #[cfg(test)]
+mod model_tests;
+#[cfg(test)]
 mod reaction_tests;
 #[cfg(test)]
 mod saved_tests;

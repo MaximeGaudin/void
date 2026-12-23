@@ -201,7 +201,11 @@ impl SlackConnector {
 
     /// Read what the socket did not deliver. Returns the number of
     /// conversations that could not be read.
-    async fn history_pass(&self, db: &Database, starting: bool) -> anyhow::Result<usize> {
+    pub(crate) async fn history_pass(
+        &self,
+        db: &Database,
+        starting: bool,
+    ) -> anyhow::Result<usize> {
         let backfill_done = db
             .get_sync_state(&self.connection_id, BACKFILL_DONE_KEY)?
             .is_some();
