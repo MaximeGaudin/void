@@ -606,6 +606,10 @@ async fn replies_go_to_the_message_they_answer() {
     let at = (now() + 7200).to_string();
     // Gmail asks its service whom the reply reaches: see its own tests.
     for kind in ["whatsapp", "linkedin", "imessage"] {
+        // void refuses to answer on iMessage anywhere else.
+        if kind == "imessage" && !cfg!(target_os = "macos") {
+            continue;
+        }
         let id = format!("{kind}-m1");
         let data = done(&sb, &["reply", &id, "--message", "re", "--at", &at]);
         assert_eq!(data["held_by"], "void");
