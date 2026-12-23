@@ -468,3 +468,17 @@ fn gmail_options_are_refused_on_other_services() {
         assert_eq!(error_of(&envelope), expected, "{tool}");
     }
 }
+
+/// A batch that failed in part keeps its rows through `run` too.
+#[test]
+fn run_returns_the_rows_of_a_partial_failure() {
+    let mut mcp = Mcp::start("", None);
+    mcp.seed("slack", "s");
+    let envelope = mcp.call("run", json!({ "args": ["message", "slack-m1", "nope"] }));
+    assert_eq!(envelope["error"], "1 of 2 item(s) failed", "{envelope}");
+    assert_eq!(envelope["data"][0]["id"], "slack-m1");
+    assert_eq!(envelope["data"][1]["message_id"], "nope");
+    // Any other failure is a plain error.
+    let envelope = mcp.call("run", json!({ "args": ["messages", "nope"] }));
+    assert!(envelope["data"].is_null() && error_of(&envelope).contains("not found"));
+}

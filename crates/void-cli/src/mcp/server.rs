@@ -97,6 +97,12 @@ fn require_local_store_for_writes() -> Option<CallToolResult> {
 
 fn exec_to_tool_result(result: exec::ExecResult) -> CallToolResult {
     if result.exit_code != 0 {
+        // Items of a batch failed: the envelope says which, and has the rest.
+        if let Ok(envelope) = serde_json::from_str::<serde_json::Value>(result.stdout.trim()) {
+            if envelope["data"].is_array() && envelope["error"].is_string() {
+                return json_result(envelope);
+            }
+        }
         let mut msg = result.stdout.trim().to_string();
         if !result.stderr.trim().is_empty() {
             if !msg.is_empty() {
