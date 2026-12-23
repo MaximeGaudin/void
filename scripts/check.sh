@@ -7,8 +7,10 @@
 #   ./scripts/check.sh --no-test # skip the (slow) test step
 set -euo pipefail
 
-# Match CI: promote all rustc warnings to errors.
-export RUSTFLAGS="${RUSTFLAGS:--D warnings}"
+# Match CI: promote all rustc warnings to errors. Not with RUSTFLAGS, which
+# would compile every third-party crate a second time, next to the build files
+# of a plain `cargo test`.
+export CARGO_BUILD_WARNINGS=deny
 
 RUN_TESTS=1
 for arg in "$@"; do

@@ -9,28 +9,25 @@ Several agents often work on this repository at the same time. Never develop in 
 **Before starting**, create a worktree next to the main checkout, from an up-to-date `main`:
 
 ```bash
-git fetch origin
-git worktree add -b fix/123-short-name ../void-fix-123 origin/main
-cd ../void-fix-123
+./scripts/worktree.sh new fix/123-short-name    # prints its path: ../void-fix-123-short-name
 ```
+
+The script also clones the build files of the main checkout. On macOS (APFS) the copies share their disk blocks, so third-party crates are neither compiled again nor stored twice: a worktree takes about 3 GB instead of 15. Do not point several worktrees at one `CARGO_TARGET_DIR` instead: builds would wait for each other, and tests could run the binary of another branch.
 
 - One ticket, one branch, one worktree, one pull request.
 - If a change needs another one that is not merged yet, branch from it instead of `main`, and say in the pull request which one must be merged first.
 
-**Once the pull request is merged**, remove the worktree and the branch. Run this from the main checkout:
+**Once the pull request is merged**, remove the worktree and the branch:
 
 ```bash
-gh pr view <number> --json state --jq .state   # must print MERGED
-git worktree remove ../void-fix-123
-git branch -D fix/123-short-name
-git fetch --prune origin
+./scripts/worktree.sh done fix/123-short-name
 ```
 
-- `git worktree remove` also deletes the worktree's `target/`, which takes 10 to 50 GB. Forgotten worktrees fill the disk.
-- It refuses when there are uncommitted changes. Look at them before you decide; do not pass `--force` to get rid of the message.
+- It checks that the pull request is merged. Forgotten worktrees fill the disk.
+- It refuses when there are uncommitted changes. Look at them before you decide; do not use `git worktree remove --force` to get rid of the message.
 - If the pull request is closed without being merged, ask before deleting the branch.
 
-To save disk space while several worktrees are in use, build without debug information: `export CARGO_PROFILE_DEV_DEBUG=0`.
+Use `cargo clean` in the main checkout when its `target/` grows past 20 GB, then `cargo test --workspace --no-run` to fill it again.
 
 ## Continuous integration
 
