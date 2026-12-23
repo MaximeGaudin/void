@@ -16,6 +16,7 @@ use super::session::{Session, Stamp};
 use super::types::{
     comment_id, Collection, Comment, Conversation, InvitationView, Me, Message, Post, Sent,
 };
+use crate::clock::now_ms;
 use crate::error::LinkedInError;
 
 pub const BASE_URL: &str = "https://www.linkedin.com";
@@ -190,13 +191,13 @@ impl VoyagerClient {
 
     /// Whether a request could be made now. Makes none itself.
     pub async fn check_limits(&self) -> Result<(), LinkedInError> {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = now_ms();
         self.state.lock().await.limiter.check(now, Use::Read)
     }
 
     /// Whether a request that can wait may be made now.
     pub async fn has_spare_reads(&self) -> bool {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = now_ms();
         self.state.lock().await.limiter.has_spare_reads(now)
     }
 
@@ -326,7 +327,7 @@ impl VoyagerClient {
     pub async fn set_archived(&self, id: &str, archived: bool) -> Result<(), LinkedInError> {
         let mut state = self.state.lock().await;
         // Before the request for `me`, which has its own limits.
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = now_ms();
         state.limiter.check(now, Use::Change)?;
         state.refresh_session();
         let own_id = match state.session.member_id.clone() {

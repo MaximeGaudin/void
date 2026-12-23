@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::report::sidecar;
+use crate::clock::now_ms;
 use crate::error::LinkedInError;
 
 const HOUR_MS: i64 = 3_600_000;
@@ -350,10 +351,6 @@ fn wait_error(reason: &'static str, wait_ms: i64) -> LinkedInError {
         reason,
         wait: Duration::from_millis(wait_ms.max(0).unsigned_abs()),
     }
-}
-
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
 }
 
 fn millis(d: Duration) -> i64 {

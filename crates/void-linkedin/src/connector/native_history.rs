@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use void_core::models::Conversation;
 
 use super::native::{days_ago, is_request, Failures, Synced, Walk, DAY_MS, HOUR_MS};
+use crate::clock::now_ms;
 use crate::error::LinkedInError;
 use crate::voyager::Category;
 use crate::CONNECTOR_ID;
@@ -61,7 +62,7 @@ pub(super) async fn run(ctx: &Walk<'_>, backfill_days: u64) -> anyhow::Result<()
             return Ok(());
         }
     }
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = now_ms();
     if ctx.number(RETRY_KEY)?.is_some_and(|retry| retry > now) {
         return Ok(());
     }

@@ -16,10 +16,11 @@ use void_core::models::{
     ConnectorType, Conversation, ConversationKind, HealthStatus, Message, MessageContent,
 };
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
-use void_core::remote_changes::{drain, unix_now, ApplyChange};
+use void_core::remote_changes::{drain, ApplyChange};
 
 use super::changes::FromCookies;
 use super::{invitations, native_history, native_invitations, native_posts};
+use crate::clock::now_ms;
 use crate::error::LinkedInError;
 use crate::voyager::{
     self, mime_type_of, random_up_to, ApiReport, Category, Me, OutgoingFile, Recipient,
@@ -258,52 +259,14 @@ impl NativeLinkedInConnector {
         let me = tokio::sync::OnceCell::new();
         let memory = Memory::default();
         let (me, db, memory) = (&me, &db, &memory);
-        // void may have been updated since.
-        for schedule in &SCHEDULE {
-            let key = unreadable_key(schedule.key);
-            if db.get_sync_state(&self.connection_id, &key)?.is_some() {
-                db.set_sync_state(&self.connection_id, &key, "0")?;
-            }
-        }
+        self.start(db)?;
         let spec = PollSpec::new(
             format!("linkedin:{}", self.connection_id),
             self.poll_interval,
         )
         .persist_in(Arc::clone(db), self.connection_id.clone());
-        run_polling(spec, cancel, self.health.clone(), |ctx| async move {
-            memory.inbox_read.store(false, Ordering::Relaxed);
-            let poll = async {
-                let me = me.get_or_try_init(|| client.me()).await?;
-                Walk {
-                    client,
-                    db,
-                    connection_id: &self.connection_id,
-                    me,
-                    memory,
-                }
-                .poll(self.backfill_days)
-                .await
-            };
-            // Requests are spaced by seconds: stop between two of them.
-            let result = tokio::select! {
-                () = ctx.cancel.cancelled() => return Ok(PollOutcome::Continue),
-                result = poll => result,
-            };
-            // Archives only right after the inbox was read: a conversation with
-            // a new message is not archived any more. Nothing is asked without
-            // a session.
-            let logged_out =
-                |e: &anyhow::Error| matches!(e.downcast_ref(), Some(LinkedInError::Auth(_)));
-            if !result.as_ref().is_err_and(logged_out) {
-                // The client spaces the requests.
-                let id = &self.connection_id;
-                let archives = memory.inbox_read.load(Ordering::Relaxed);
-                let drained = drain(db, id, client, archives, Duration::ZERO, &unix_now).await;
-                if let Err(e) = drained {
-                    tracing::warn!(connection_id = %id, error = %e, "waiting changes not made");
-                }
-            }
-            publish_api_warning(db, &self.connection_id, &client.api_report().await)?;
+        run_polling(spec, cancel, self.health.clone(), |_| async move {
+            let result = self.poll_once(client, db, me, memory).await;
             // Not at a fixed period, to spread the load.
             let next = self.poll_interval + random_up_to(self.poll_interval / 4);
             match result {
@@ -320,6 +283,59 @@ impl NativeLinkedInConnector {
             }
         })
         .await
+    }
+
+    /// Before the first poll: void may have been updated since the last one.
+    pub(super) fn start(&self, db: &Database) -> anyhow::Result<()> {
+        for schedule in &SCHEDULE {
+            let key = unreadable_key(schedule.key);
+            if db.get_sync_state(&self.connection_id, &key)?.is_some() {
+                db.set_sync_state(&self.connection_id, &key, "0")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read what is new, then make the changes that wait. Requests are spaced
+    /// by seconds: the daemon stops between two of them.
+    pub(super) async fn poll_once(
+        &self,
+        client: &VoyagerClient,
+        db: &Database,
+        me: &tokio::sync::OnceCell<Me>,
+        memory: &Memory,
+    ) -> anyhow::Result<()> {
+        memory.inbox_read.store(false, Ordering::Relaxed);
+        let poll = async {
+            let me = me.get_or_try_init(|| client.me()).await?;
+            Walk {
+                client,
+                db,
+                connection_id: &self.connection_id,
+                me,
+                memory,
+            }
+            .poll(self.backfill_days)
+            .await
+        };
+        let result = poll.await;
+        // Archives only right after the inbox was read: a conversation with
+        // a new message is not archived any more. Nothing is asked without
+        // a session.
+        let logged_out =
+            |e: &anyhow::Error| matches!(e.downcast_ref(), Some(LinkedInError::Auth(_)));
+        if !result.as_ref().is_err_and(logged_out) {
+            // The client spaces the requests.
+            let id = &self.connection_id;
+            let archives = memory.inbox_read.load(Ordering::Relaxed);
+            let now = || now_ms() / 1000;
+            let drained = drain(db, id, client, archives, Duration::ZERO, &now).await;
+            if let Err(e) = drained {
+                tracing::warn!(connection_id = %id, error = %e, "waiting changes not made");
+            }
+        }
+        publish_api_warning(db, &self.connection_id, &client.api_report().await)?;
+        result
     }
 
     /// How to archive a conversation or answer an invitation.
@@ -448,7 +464,7 @@ fn publish_api_warning(
 
 /// Epoch milliseconds.
 pub(super) fn days_ago(days: i64) -> i64 {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = now_ms();
     now.saturating_sub(days.saturating_mul(DAY_MS))
 }
 
@@ -506,7 +522,7 @@ impl Memory {
     /// Count the failures of a walk. Returns whether there is one to make up
     /// for at the next poll.
     pub(super) fn count(&self, failures: &Failures) -> bool {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = now_ms();
         let mut again = false;
         for id in &failures.ids {
             let mut trouble = self.trouble();
@@ -572,7 +588,7 @@ pub(super) struct Walk<'a> {
 impl Walk<'_> {
     pub(super) async fn poll(&self, backfill_days: u64) -> anyhow::Result<()> {
         for schedule in &SCHEDULE {
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = now_ms();
             let next_key = format!("{}_next_ms", schedule.key);
             if schedule.every_ms > 0 && self.number(&next_key)?.is_some_and(|next| next > now) {
                 continue;
@@ -688,7 +704,7 @@ impl Walk<'_> {
     /// void may have been updated. In between, only what is active since the
     /// last walk (`<key>_recent_ms`) is read.
     async fn walk(&self, category: Category, key: &str, oldest: i64) -> anyhow::Result<bool> {
-        let started = chrono::Utc::now().timestamp_millis();
+        let started = now_ms();
         let watermark_key = format!("{key}_after_ms");
         let (recent_key, unreadable_key) = (format!("{key}_recent_ms"), unreadable_key(key));
         let mark = self.number(&watermark_key)?;
@@ -896,7 +912,7 @@ impl Walk<'_> {
         failures: &mut Failures,
     ) -> anyhow::Result<Synced> {
         let id = conversation.id();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = now_ms();
         let waits = |(_, until): &(u32, i64)| *until > now;
         if self.memory.trouble().get(id).is_some_and(waits) {
             return Ok(Synced::Partly);
@@ -984,7 +1000,7 @@ impl Walk<'_> {
                 }
             } else {
                 Rest {
-                    before: chrono::Utc::now().timestamp_millis(),
+                    before: now_ms(),
                     since: oldest.max(seen.saturating_sub(OVERLAP_MS)),
                     history,
                     news: !first,
