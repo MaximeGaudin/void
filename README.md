@@ -70,8 +70,8 @@ Noise never reaches the inbox in the first place: `void mute` (or `ignore_conver
 ```bash
 # Send anywhere through one interface
 void send --via slack --to "#general" --message "Hello team"
-void send --via whatsapp --to "Alice" --message "Running 5 min late"
-void send --via telegram --to "Notes" --file ./screenshot.png
+void send --via whatsapp --to "+33612345678" --message "Running 5 min late"
+void send --via telegram --to "#Notes" --message "Screenshot" --file ./screenshot.png   # a chat, by its name
 void send --via imessage --to "+33612345678" --message "On my way"
 void send --via ntfy --message "Build done" --priority high    # push notification
 
@@ -188,7 +188,8 @@ Hooks run an AI agent on new messages or cron schedules — and since the agent 
 ```bash
 # Get pinged on Telegram when an important email lands
 void hook create --name email-triage --trigger new_message --connector gmail \
-  --prompt 'New email: {message}. If important and actionable, send me a one-line summary on Telegram (chat "Notes") via void send. Otherwise do nothing.'
+  --allow-send --allow-recipient "<id of your Notes chat>" \
+  --prompt 'New email: {message}. If important and actionable, run: void send --via telegram --conversation "<id of your Notes chat>" --message "<one-line summary>". Otherwise do nothing.'
 
 # Weekday-morning digest
 void hook create --name digest --trigger schedule --cron "0 8 * * mon-fri" \

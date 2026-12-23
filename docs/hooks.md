@@ -37,7 +37,7 @@ void hook create \
   --name "email-triage" \
   --trigger new_message \
   --connector gmail \
-  --prompt 'A new email arrived: {message}. If it is important and requires action, reply to me on telegram (chat "Notes") with a one-line summary using void send. Otherwise do nothing.'
+  --prompt 'A new email arrived: {message}. If it is important and requires action, run: void send --via telegram --conversation "<id of your Notes chat>" --message "<one-line summary>". Otherwise do nothing.'
 ```
 
 Hook agents cannot send until you opt in. For this hook, allow only your own chat, and only the commands it needs:
@@ -47,8 +47,6 @@ void hook edit email-triage \
   --allow-send --allow-recipient "<id of your Notes chat>" \
   --allow-command send --allow-command messages       # ids: see `void conversations`
 ```
-
-Then have the prompt send with `--conversation <that id>`.
 
 See [Permissions](#permissions).
 
