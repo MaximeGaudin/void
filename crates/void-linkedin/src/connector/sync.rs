@@ -15,7 +15,7 @@ use crate::api::{UnipileChat, UnipileClient, UnipileMessage};
 use crate::error::LinkedInError;
 use crate::voyager::random_up_to;
 
-use super::changes::UnipileAnswers;
+use super::changes::UnipileChanges;
 use super::extract;
 use super::native::API_WARNING_KEY;
 use super::posts_sync;
@@ -92,14 +92,14 @@ pub(super) async fn run_sync(
     .await
 }
 
-/// Answers to invitations that could not be given at once.
+/// Answers to invitations and reactions that could not be given at once.
 async fn make_waiting_changes(
     client: &UnipileClient,
     account_id: &str,
     db: &Database,
     connection_id: &str,
 ) {
-    let service = UnipileAnswers {
+    let service = UnipileChanges {
         client: client.clone(),
         account_id: account_id.to_string(),
     };
@@ -584,6 +584,7 @@ async fn sync_chat_messages(
             break;
         }
 
+        let read_at = unix_now();
         let page = ctx
             .client
             .list_chat_messages(&chat.id, msg_cursor.as_deref(), after, MESSAGE_PAGE_LIMIT)
@@ -603,6 +604,10 @@ async fn sync_chat_messages(
             }
             if !msg.is_syncable() {
                 continue;
+            }
+            if let Some(reactions) = extract::reactions(&msg) {
+                let id = format!("{}-{}", ctx.connection_id, msg.id);
+                ctx.db.store_reactions(&id, &reactions, read_at)?;
             }
             ingest_message(ctx, &conv_id, &conv_external_id, chat, &msg).await?;
         }
@@ -718,6 +723,7 @@ pub(super) fn message_to_void(
         body: extract::extract_text(msg),
         timestamp: extract::parse_timestamp(msg.timestamp.as_deref()),
         media_type: extract::extract_media_type(msg),
+        reply_to_id: extract::quoted_id(msg).map(|id| format!("linkedin_{connection_id}_{id}")),
         metadata: build_message_metadata(msg, profile),
         context_id: Some(conv_external_id.to_string()),
         // When absent, the store compares the sender with the member's id.

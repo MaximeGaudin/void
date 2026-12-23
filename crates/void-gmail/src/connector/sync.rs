@@ -4,6 +4,7 @@ use futures_util::StreamExt;
 
 use tracing::{debug, info, warn};
 
+use void_core::connector::FetchedThread;
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Identity, Message};
 
@@ -398,6 +399,16 @@ impl GmailConnector {
         api: &GmailApiClient,
         msg: &GmailMessage,
     ) -> anyhow::Result<()> {
+        self.store_fetched_as(db, api, msg, Arrival::Sync).await
+    }
+
+    async fn store_fetched_as(
+        &self,
+        db: &Database,
+        api: &GmailApiClient,
+        msg: &GmailMessage,
+        arrival: Arrival,
+    ) -> anyhow::Result<()> {
         let id = msg.id.as_deref().unwrap_or_default();
         let fetch = |inline, attachment_id, mime: &'static str| {
             let charset = msg.body_charset(mime);
@@ -424,7 +435,43 @@ impl GmailConnector {
             None => None,
         };
         let has_html = html.is_some() || msg.html_body_attachment_id().is_some();
-        self.store_message_with_bodies(db, msg, text, html, has_html)
+        self.store_message_with_bodies(db, msg, text, html, has_html, arrival)
+    }
+
+    /// Read a thread from Gmail and store the messages that are missing:
+    /// those that never were in the inbox, such as the account's own answers.
+    /// The ones Gmail has in the inbox are left to the sync, which delivers
+    /// them as new mail; drafts, spam and deleted mail are left out.
+    pub(super) async fn read_thread(
+        &self,
+        db: &Database,
+        message: &Message,
+    ) -> anyhow::Result<FetchedThread> {
+        let conversation = db
+            .get_conversation(&message.conversation_id)?
+            .ok_or_else(|| anyhow::anyhow!("no conversation {}", message.conversation_id))?;
+        let api = self.get_client().await?;
+        // Rows are stored under the account's address.
+        self.set_account_email(message.connection_id.clone());
+        let thread = api.get_thread(&conversation.external_id).await?;
+        let mut done = FetchedThread::default();
+        for msg in thread.messages.iter().flatten() {
+            let Some(id) = msg.id.as_deref() else {
+                continue;
+            };
+            let skipped = ["DRAFT", "SPAM", "TRASH"].iter().any(|l| has_label(msg, l));
+            if skipped || db.message_exists(&message.connection_id, id)? {
+                continue;
+            }
+            if has_inbox_label(msg) {
+                done.left_to_sync += 1;
+                continue;
+            }
+            let store = self.store_fetched_as(db, &api, msg, Arrival::History);
+            void_core::hooks::without_hooks(store).await?;
+            done.stored += 1;
+        }
+        Ok(done)
     }
 
     /// Store a message using only its inline body parts.
@@ -432,7 +479,7 @@ impl GmailConnector {
     pub(crate) fn store_message(&self, db: &Database, msg: &GmailMessage) -> anyhow::Result<()> {
         let html = msg.html_body();
         let has_html = html.is_some();
-        self.store_message_with_bodies(db, msg, msg.text_body(), html, has_html)
+        self.store_message_with_bodies(db, msg, msg.text_body(), html, has_html, Arrival::Sync)
     }
 
     fn store_message_with_bodies(
@@ -442,6 +489,7 @@ impl GmailConnector {
         text_body: Option<String>,
         html_body: Option<String>,
         has_html: bool,
+        arrival: Arrival,
     ) -> anyhow::Result<()> {
         // Without an id every such message would be stored as
         // `{connection}-`, each overwriting the previous one.
@@ -475,7 +523,10 @@ impl GmailConnector {
             is_muted: false,
             metadata: None,
         };
-        db.upsert_conversation(&conversation)?;
+        // An old message must not rename its thread nor change its date.
+        if arrival == Arrival::Sync {
+            db.upsert_conversation(&conversation)?;
+        }
 
         let sender_email = parse_email_address(&from);
         let sender_name = parse_email_name(&from);
@@ -512,6 +563,12 @@ impl GmailConnector {
             if let Some(v) = msg.get_header(header).filter(|v| !v.is_empty()) {
                 metadata.insert(key.into(), serde_json::json!(v));
             }
+        }
+        if let Some(list_id) = super::unsubscribe::list_id(msg) {
+            metadata.insert(super::store::META_LIST_ID.into(), list_id.into());
+        }
+        if let Some(offer) = super::unsubscribe::Offer::of(msg) {
+            metadata.insert(super::store::META_UNSUBSCRIBE.into(), offer.metadata());
         }
         if has_html {
             metadata.insert("has_html".into(), serde_json::json!(true));
@@ -612,6 +669,14 @@ impl GmailConnector {
         }
         Ok(())
     }
+}
+
+/// Why a message is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arrival {
+    Sync,
+    /// Missing from a thread that was read again.
+    History,
 }
 
 /// Ids of the mail the account sent since `oldest` (unix seconds), and whether

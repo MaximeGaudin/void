@@ -214,6 +214,10 @@ pub(crate) fn build_message_metadata(
         );
     }
 
+    if let Some(reactions) = super::extract::reactions(msg) {
+        obj.insert("reactions".to_string(), reactions.into());
+    }
+
     if obj.is_empty() {
         None
     } else {

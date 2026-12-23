@@ -82,6 +82,8 @@ fn conversations(root: Value) -> Option<Outcome> {
             .iter()
             .map(|p| (p.id(), p.name(), p.profile_url(), p.avatar_url()))
             .collect();
+        let last = c.messages.elements.iter();
+        let last: Vec<_> = last.map(|m| (m.id(), m.reactions())).collect();
         format!(
             "{:?}",
             (
@@ -90,7 +92,8 @@ fn conversations(root: Value) -> Option<Outcome> {
                 c.display_name("ID1"),
                 c.group_chat,
                 c.unread(),
-                people
+                people,
+                last
             )
         )
     })
@@ -105,6 +108,7 @@ fn messages(root: Value, spec: &PageSpec) -> Option<Outcome> {
                 m.delivered_at,
                 m.text(),
                 (m.media_type(), m.attachments()),
+                (m.reactions(), m.quoted_id()),
                 m.is_recalled(),
                 (
                     m.sender.id(),
@@ -302,6 +306,18 @@ fn what_is_read_from_the_fixtures() {
         ]
     );
     assert_eq!(page.elements.iter().filter(|m| m.is_recalled()).count(), 1);
+    let quoted = page.elements.iter().map(Message::quoted_id);
+    let quoted: Vec<_> = quoted.enumerate().filter(|(_, q)| q.is_some()).collect();
+    assert_eq!(quoted, [(1, Some("2-ID20"))]);
+    let thumb = |count: i64| json!({"emoji": "👍", "count": count, "is_from_me": true});
+    let tada = json!({"emoji": "🎉", "count": 1, "is_from_me": false});
+    assert_eq!(page.elements[0].reactions().unwrap(), [thumb(2), tada]);
+    assert_eq!(page.elements[2].reactions().unwrap(), [json!(null); 0]);
+    let last = &inbox.elements[1].messages.elements[0];
+    assert_eq!(
+        (last.id(), last.reactions().unwrap()),
+        ("2-ID21", vec![thumb(2)])
+    );
 }
 
 /// The table covers what the fixtures hold, or its cases would be empty.
@@ -571,7 +587,8 @@ fn times_in_another_unit_are_refused() {
 fn ids_of_another_kind_are_reported() {
     for (spec, read, file, root, _) in cases() {
         for field in spec.fields {
-            if !matches!(field.kind, Kind::Urn(_)) {
+            let known = matches!(field.kind, Kind::Urn(_));
+            if !known || count_present(&root, spec, field.path) == 0 {
                 continue;
             }
             let mut root = root.clone();
@@ -583,6 +600,55 @@ fn ids_of_another_kind_are_reported() {
             assert!(reported, "{file}: {}", field.path);
             let breaking = field.need == Need::Required;
             assert_eq!(after.has(Severity::Breaking), breaking, "{file}");
+        }
+    }
+}
+
+/// Whatever happens to them, the messages and the inbox are read.
+#[test]
+fn an_unknown_shape_disables_the_reactions_only() {
+    let list = |spec: &PageSpec| match spec.name {
+        "conversations" => "messages.elements[].reactionSummaries",
+        _ => "reactionSummaries",
+    };
+    let bad: [fn(&mut Value); 6] = [
+        |l| *l = Value::Null,
+        |l| *l = json!({"elements": []}),
+        |l| l[0] = json!("👍"),
+        |l| l[0]["emoji"] = json!({"text": "👍"}),
+        |l| l[0]["count"] = json!("1"),
+        |l| l[0]["viewerReacted"] = Value::Null,
+    ];
+    for spec in [&CONVERSATIONS, &MESSAGES_BEFORE] {
+        let name = format!("{}.json", spec.name);
+        let root = fixtures(spec.name).into_iter().find(|f| f.0 == name);
+        let root = root.unwrap().1;
+        for change in bad {
+            let mut root = root.clone();
+            on_field(&mut root, spec, list(spec), &mut |l| {
+                if l.as_array().is_some_and(|l| !l.is_empty()) {
+                    change(l);
+                }
+            });
+            // `None`: not known, which is not "no reaction".
+            let known: Vec<_> = if spec.name == "conversations" {
+                let Page::Read(page, issues) = read_page::<Conversation>(root, spec) else {
+                    panic!("not read")
+                };
+                assert!(issues.iter().all(|i| i.severity == Severity::Notice));
+                assert_eq!((page.elements.len(), page.skipped), (6, 0));
+                let last = page.elements.iter().flat_map(|c| &c.messages.elements);
+                last.map(|m| m.reactions().is_some()).collect()
+            } else {
+                let Page::Read(page, issues) = read_page::<Message>(root, spec) else {
+                    panic!("not read")
+                };
+                assert!(issues.iter().all(|i| i.severity == Severity::Notice));
+                assert_eq!((page.elements.len(), page.skipped), (14, 0));
+                let first = page.elements.iter().take(2);
+                first.map(|m| m.reactions().is_some()).collect()
+            };
+            assert!(known.iter().all(|k| !k), "{name}: {known:?}");
         }
     }
 }

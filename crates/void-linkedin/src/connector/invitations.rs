@@ -119,6 +119,7 @@ pub fn answer_change(conversation: &Conversation, secret: &str, answer: Answer) 
         data: Some(json!({"id": field(conversation, "invitation_id"), "secret": secret})),
         archived_up_to: 0,
         from_inbox: false,
+        reaction: None,
     }
 }
 

@@ -47,6 +47,59 @@ pub struct Conversation {
     pub state: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub conversation_participants: Vec<Participant>,
+    /// The last one, when LinkedIn gives it.
+    #[serde(deserialize_with = "nullable")]
+    pub messages: LastMessages,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LastMessages {
+    #[serde(deserialize_with = "nullable")]
+    pub elements: Vec<LastMessage>,
+}
+
+/// What void reads of a message in the list of conversations.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LastMessage {
+    #[serde(deserialize_with = "nullable")]
+    pub entity_urn: String,
+    pub reaction_summaries: Option<Vec<ReactionSummary>>,
+}
+
+impl LastMessage {
+    pub fn id(&self) -> &str {
+        urn_tail(&self.entity_urn)
+    }
+
+    /// See [`Message::reactions`].
+    pub fn reactions(&self) -> Option<Vec<serde_json::Value>> {
+        stored_reactions(self.reaction_summaries.as_deref())
+    }
+}
+
+/// `ReactionSummary` of `linkedingo/reactions.go`: one per emoji. Who reacted
+/// takes another request, which void does not make.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReactionSummary {
+    pub emoji: Option<String>,
+    pub count: Option<i64>,
+    /// The user is one of them.
+    pub viewer_reacted: Option<bool>,
+}
+
+/// `None` when the list is missing or one entry is not understood: a part of
+/// it would pass for the removal of the rest.
+fn stored_reactions(summaries: Option<&[ReactionSummary]>) -> Option<Vec<serde_json::Value>> {
+    let entry = |s: &ReactionSummary| {
+        let emoji = s.emoji.as_ref().filter(|e| !e.is_empty())?;
+        let count = s.count.filter(|c| *c > 0)?;
+        let mine = s.viewer_reacted?;
+        Some(serde_json::json!({"emoji": emoji, "count": count, "is_from_me": mine}))
+    };
+    summaries?.iter().map(entry).collect()
 }
 
 impl Conversation {
@@ -99,6 +152,7 @@ pub struct Message {
     #[serde(deserialize_with = "nullable")]
     pub render_content: Vec<RenderContent>,
     pub render_content_fallback_text: Option<String>,
+    pub reaction_summaries: Option<Vec<ReactionSummary>>,
 }
 
 impl Message {
@@ -136,6 +190,21 @@ impl Message {
             })
     }
 
+    /// The reactions as void stores them, `None` when they are not known.
+    pub fn reactions(&self) -> Option<Vec<serde_json::Value>> {
+        stored_reactions(self.reaction_summaries.as_deref())
+    }
+
+    /// The id of the message this one quotes.
+    pub fn quoted_id(&self) -> Option<&str> {
+        let quoted = self
+            .render_content
+            .iter()
+            .find_map(|c| c.replied_message_content.as_ref())?;
+        let id = urn_tail(&quoted.original_message.entity_urn);
+        (!id.is_empty()).then_some(id)
+    }
+
     pub fn media_type(&self) -> Option<&'static str> {
         self.render_content.iter().find_map(RenderContent::kind)
     }
@@ -165,6 +234,15 @@ pub struct RenderContent {
     pub file: Option<FileContent>,
     /// A GIF.
     pub external_media: Option<ExternalMedia>,
+    pub replied_message_content: Option<RepliedMessage>,
+}
+
+/// `RepliedMessage` of `linkedingo/messages.go`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RepliedMessage {
+    #[serde(deserialize_with = "nullable")]
+    pub original_message: Entity,
 }
 
 /// A file of a message. Its link expires.

@@ -129,7 +129,7 @@ impl GmailConnector {
 }
 
 /// Whether Gmail may have sent the message although the request failed.
-fn outcome_is_unknown(e: &GmailError) -> bool {
+pub(super) fn outcome_is_unknown(e: &GmailError) -> bool {
     match e {
         GmailError::Http(e) => !e.is_connect(),
         GmailError::Status { status, .. } => status.is_server_error(),
@@ -351,7 +351,7 @@ fn skip_comment(chars: &mut std::str::Chars<'_>) -> anyhow::Result<()> {
 
 /// `address` when it is a plain `local@domain`. Legal rarities (quoted local
 /// parts, source routes, IP domains) are refused.
-fn plain_address(address: &str) -> anyhow::Result<String> {
+pub(super) fn plain_address(address: &str) -> anyhow::Result<String> {
     let address = address.trim();
     let valid = |part: &str, extra: &str| {
         !part.is_empty()

@@ -9,7 +9,7 @@ use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{Conversation, MessageContent};
 use void_core::reactions::{ReactionChange, ReactionRequest};
-use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange};
+use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange, OwnReaction};
 use void_core::sync::is_daemon_running;
 
 use tracing::{debug, warn};
@@ -18,6 +18,7 @@ use crate::commands::connector_factory;
 use crate::commands::resolve::resolve_message;
 use crate::connectors;
 use crate::output::{parse_connector_type, resolve_connector_filter};
+use crate::service::attach::{Attachments, FileArgs};
 use crate::service::guard::{self, AgentContext, Recipient};
 use crate::service::journal;
 
@@ -32,7 +33,7 @@ pub struct SendParams<'a> {
     pub signature_from: Option<&'a str>,
     pub cc: Option<&'a str>,
     pub bcc: Option<&'a str>,
-    pub file: Option<&'a str>,
+    pub files: &'a FileArgs,
     pub at: Option<&'a str>,
     pub priority: Option<&'a str>,
     pub click: Option<&'a str>,
@@ -42,7 +43,7 @@ pub struct SendParams<'a> {
 pub struct ReplyParams<'a> {
     pub message_id: &'a str,
     pub message: &'a str,
-    pub file: Option<&'a str>,
+    pub files: &'a FileArgs,
     pub in_thread: bool,
     pub signature: bool,
     pub signature_from: Option<&'a str>,
@@ -93,30 +94,53 @@ pub struct MuteParams<'a> {
 pub struct OutboundResult {
     pub id: String,
     pub scheduled_at: Option<i64>,
+    /// With several files: the id of each message sent, `id` first.
+    pub ids: Option<Vec<String>>,
+    /// With several files: what became of each message.
+    pub messages: Option<Vec<Value>>,
+    /// Some messages were sent (`ids`), not all.
+    pub failure: Option<String>,
 }
 
 impl OutboundResult {
-    fn immediate(id: String) -> Self {
+    pub(super) fn immediate(id: String) -> Self {
         Self {
             id,
             scheduled_at: None,
+            ids: None,
+            messages: None,
+            failure: None,
         }
     }
 
     fn scheduled(id: String, at: i64) -> Self {
         Self {
-            id,
             scheduled_at: Some(at),
+            ..Self::immediate(id)
         }
     }
 
-    /// The JSON envelope of a send or reply for the MCP tools: the CLI's
-    /// `output::outbound_data` (`id`, `status`, RFC 3339 `scheduled_at`), plus
-    /// `message_id`, the key the MCP tools have always returned.
-    pub fn envelope(&self) -> Value {
+    /// The JSON envelope of a send or reply: `output::outbound_data` (`id`,
+    /// `status`, RFC 3339 `scheduled_at`), plus `ids` and `messages` with
+    /// several files. `status` is `partial` when some were not sent.
+    pub fn cli_envelope(&self) -> Value {
         let mut data = crate::output::outbound_data(&self.id, self.scheduled_at);
-        data["message_id"] = json!(self.id);
-        json!({ "data": data, "error": null })
+        if let Some(ids) = &self.ids {
+            data["ids"] = json!(ids);
+            data["messages"] = json!(self.messages);
+        }
+        if self.failure.is_some() {
+            data["status"] = json!("partial");
+        }
+        json!({ "data": data, "error": self.failure })
+    }
+
+    /// [`Self::cli_envelope`] for the MCP tools, plus `message_id`, the key
+    /// they have always returned.
+    pub fn envelope(&self) -> Value {
+        let mut envelope = self.cli_envelope();
+        envelope["data"]["message_id"] = json!(self.id);
+        envelope
     }
 }
 
@@ -169,7 +193,7 @@ pub async fn send(
         if !plugin.supports_scheduling {
             anyhow::bail!("Scheduled sending (--at) is only supported for Slack and ntfy.");
         }
-        reject_unschedulable(params.file, params.subject, params.cc, params.bcc)?;
+        reject_unschedulable(params.files, params.subject, params.cc, params.bcc)?;
     }
 
     // Gmail accepts `a@x.com,b@y.com`: check each address on its own.
@@ -200,39 +224,30 @@ pub async fn send(
         return Ok(OutboundResult::scheduled(id, scheduled_at));
     }
 
-    let content = if let Some(path) = params.file {
-        MessageContent::File {
-            path: path.into(),
-            caption: Some(params.message.to_string()),
-            mime_type: None,
-            subject: params.subject.map(str::to_string),
-            append_signature: params.signature,
-            signature_from: params.signature_from.map(str::to_string),
-            cc: params.cc.map(str::to_string),
-            bcc: params.bcc.map(str::to_string),
-        }
-    } else {
-        MessageContent::Text {
-            body: params.message.to_string(),
-            subject: params.subject.map(str::to_string),
-            append_signature: params.signature,
-            signature_from: params.signature_from.map(str::to_string),
-            cc: params.cc.map(str::to_string),
-            bcc: params.bcc.map(str::to_string),
-        }
-    };
+    let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
+    let content = attachments.attach_to(MessageContent::Text {
+        body: params.message.to_string(),
+        subject: params.subject.map(str::to_string),
+        append_signature: params.signature,
+        signature_from: params.signature_from.map(str::to_string),
+        cc: params.cc.map(str::to_string),
+        bcc: params.bcc.map(str::to_string),
+    });
 
     let use_daemon = is_daemon_running(store_path);
-    let msg_id = via_daemon_or_direct(
-        use_daemon,
-        || void_whatsapp::rpc::send_message(store_path, &connection.id, &to, content.clone()),
-        || async {
-            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
-            conn.send_message(&to, content.clone()).await
-        },
-    )
-    .await?;
-    Ok(OutboundResult::immediate(msg_id))
+    let to = to.as_str();
+    let send_one = |content: MessageContent| async move {
+        via_daemon_or_direct(
+            use_daemon,
+            || void_whatsapp::rpc::send_message(store_path, &connection.id, to, content.clone()),
+            || async {
+                let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+                conn.send_message(to, content.clone()).await
+            },
+        )
+        .await
+    };
+    attachments.deliver(content, send_one).await
 }
 
 /// `send` for ntfy. It has fields no other connector has, a default recipient
@@ -245,7 +260,7 @@ async fn send_ntfy(
 ) -> anyhow::Result<OutboundResult> {
     for (flag, given) in [
         ("--conversation", params.conversation.is_some()),
-        ("--file", params.file.is_some()),
+        ("--file", !params.files.is_empty()),
         ("--cc", params.cc.is_some()),
         ("--bcc", params.bcc.is_some()),
         ("--signature", params.signature),
@@ -286,8 +301,8 @@ async fn send_ntfy(
     };
     let id = ntfy.publish(topic, &notification).await?;
     Ok(OutboundResult {
-        id,
         scheduled_at: deliver_at,
+        ..OutboundResult::immediate(id)
     })
 }
 
@@ -311,6 +326,7 @@ pub async fn reply(
     journal::recipient(&recipients[0].display());
     recipients.extend(guard::recipients_from_list(params.cc));
     recipients.extend(guard::recipients_from_list(params.bcc));
+    journal::same_target();
     guard::check_recipients(cfg, &agent, "reply", &recipients)?;
 
     let connection = connection_of_message(cfg, &msg)?;
@@ -322,7 +338,7 @@ pub async fn reply(
         if !plugin.supports_scheduling {
             anyhow::bail!("Scheduled sending (--at) is only supported for Slack.");
         }
-        reject_unschedulable(params.file, None, params.cc, params.bcc)?;
+        reject_unschedulable(params.files, None, params.cc, params.bcc)?;
         let (id, scheduled_at) = schedule_slack(
             cfg,
             connection,
@@ -345,48 +361,44 @@ pub async fn reply(
         reply_target_external_id(&msg, connector_type, params.in_thread),
     );
 
-    let content = if let Some(path) = params.file {
-        MessageContent::File {
-            path: path.into(),
-            caption: Some(params.message.to_string()),
-            mime_type: None,
-            subject: None,
-            append_signature: params.signature,
-            signature_from: params.signature_from.map(str::to_string),
-            cc: params.cc.map(str::to_string),
-            bcc: params.bcc.map(str::to_string),
-        }
-    } else {
-        MessageContent::Text {
-            body: params.message.to_string(),
-            subject: None,
-            append_signature: params.signature,
-            signature_from: params.signature_from.map(str::to_string),
-            cc: params.cc.map(str::to_string),
-            bcc: params.bcc.map(str::to_string),
-        }
-    };
+    let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
+    let content = attachments.attach_to(MessageContent::Text {
+        body: params.message.to_string(),
+        subject: None,
+        append_signature: params.signature,
+        signature_from: params.signature_from.map(str::to_string),
+        cc: params.cc.map(str::to_string),
+        bcc: params.bcc.map(str::to_string),
+    });
 
     let use_daemon = is_daemon_running(store_path);
-    let sent_id = via_daemon_or_direct(
-        use_daemon,
-        || {
-            void_whatsapp::rpc::reply_message(
-                store_path,
-                &connection.id,
-                &reply_id,
-                content.clone(),
-                params.in_thread,
-            )
-        },
-        || async {
+    let reply_id = reply_id.as_str();
+    let quoted = (params.in_thread && plugin.writes_from_store).then_some(&msg);
+    let send_one = |content: MessageContent| async move {
+        if let Some(quoted) = quoted {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
-            conn.reply(&reply_id, content.clone(), params.in_thread)
-                .await
-        },
-    )
-    .await?;
-    Ok(OutboundResult::immediate(sent_id))
+            return conn.reply_quoting(reply_id, quoted, content).await;
+        }
+        via_daemon_or_direct(
+            use_daemon,
+            || {
+                void_whatsapp::rpc::reply_message(
+                    store_path,
+                    &connection.id,
+                    reply_id,
+                    content.clone(),
+                    params.in_thread,
+                )
+            },
+            || async {
+                let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+                conn.reply(reply_id, content.clone(), params.in_thread)
+                    .await
+            },
+        )
+        .await
+    };
+    attachments.deliver(content, send_one).await
 }
 
 /// Refuse to act on a tombstone.
@@ -399,8 +411,17 @@ fn ensure_not_deleted(msg: &void_core::models::Message) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What became of a reaction the service did not refuse.
+#[derive(Debug)]
+pub struct Reacted {
+    /// The message's void id.
+    pub message_id: String,
+    /// For a service that can take it later.
+    pub(crate) remote: Option<RemoteUpdate>,
+}
+
 /// Add the user's reaction to a message, or remove it, on the service and in
-/// the store. Returns the message's void id.
+/// the store.
 ///
 /// It is not a send for the agent guard: an emoji carries nothing an agent
 /// could write to someone. The hook permissions apply (`guard::check_command`).
@@ -409,13 +430,13 @@ pub async fn react(
     cfg: &VoidConfig,
     store_path: &Path,
     params: ReactParams<'_>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Reacted> {
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
     ensure_not_deleted(&msg)?;
 
-    let name = match connectors::by_id(&msg.connector) {
-        Some(plugin) if plugin.supports_reactions => plugin.menu_label,
+    let (name, from_store) = match connectors::by_id(&msg.connector) {
+        Some(plugin) if plugin.supports_reactions => (plugin.menu_label, plugin.writes_from_store),
         // "iMessage (macOS)" is "iMessage" here.
         Some(plugin) => anyhow::bail!(
             "{} cannot send reactions",
@@ -439,6 +460,17 @@ pub async fn react(
             .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml"))?,
         None => connection_of_message(cfg, &msg)?,
     };
+    if from_store {
+        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+        let remote = react_or_wait(db, conn.as_ref(), &msg, &conv, &params).await?;
+        if let Some(reason) = remote.waiting_note(store_path) {
+            journal::waiting(reason);
+        }
+        return Ok(Reacted {
+            message_id: msg.id,
+            remote: Some(remote),
+        });
+    }
     let request = ReactionRequest {
         external_id: msg.external_id.clone(),
         conversation_external_id: conv.external_id,
@@ -458,7 +490,47 @@ pub async fn react(
     )
     .await?;
     store_reaction(db, &msg.id, change.as_ref());
-    Ok(msg.id)
+    Ok(Reacted {
+        message_id: msg.id,
+        remote: None,
+    })
+}
+
+/// React now if the service takes it, or keep the reaction for `void sync`.
+async fn react_or_wait(
+    db: &Database,
+    conn: &dyn Connector,
+    msg: &void_core::models::Message,
+    conv: &Conversation,
+    params: &ReactParams<'_>,
+) -> anyhow::Result<RemoteUpdate> {
+    let service = conn.deferred_reactions(&conv.external_id)?;
+    let Some(emoji) = params.emoji else {
+        anyhow::bail!(
+            "you can have several reactions on one message: say which one to remove (--emoji)"
+        );
+    };
+    let change = NewChange {
+        external_id: msg.external_id.clone(),
+        reaction: Some(OwnReaction {
+            message_id: msg.id.clone(),
+            emoji: void_core::emoji::to_character(emoji)?,
+        }),
+        ..conversation_change(
+            conv,
+            if params.remove {
+                ChangeKind::Unreact
+            } else {
+                ChangeKind::React
+            },
+        )
+    };
+    let mut remote = RemoteUpdate::default();
+    match remote_changes::request(db, service.as_ref(), &change, &unix_now).await? {
+        Applied::Refused(error) => anyhow::bail!(error),
+        applied => remote.add(applied),
+    }
+    Ok(remote)
 }
 
 /// Apply to the store a reaction the service accepted. A failure is only
@@ -1418,6 +1490,7 @@ fn conversation_change(conv: &Conversation, kind: ChangeKind) -> NewChange {
         data: None,
         archived_up_to: 0,
         from_inbox: false,
+        reaction: None,
     }
 }
 
@@ -1503,13 +1576,13 @@ async fn sync_remote_unarchive(
 /// `--at` schedules a plain Slack text message: refuse the options it would
 /// otherwise drop silently.
 fn reject_unschedulable(
-    file: Option<&str>,
+    files: &FileArgs,
     subject: Option<&str>,
     cc: Option<&str>,
     bcc: Option<&str>,
 ) -> anyhow::Result<()> {
     for (flag, value) in [
-        ("--file", file),
+        ("--file", files.file.first().map(String::as_str)),
         ("--subject", subject),
         ("--cc", cc),
         ("--bcc", bcc),
@@ -2012,7 +2085,7 @@ type = "slack"
             "[[connections]]\nid = \"slack-a\"\ntype = \"slack\"\nuser_token = \"xoxp-1\"\napp_token = \"xapp-1\"\n",
         )
         .unwrap();
-        let params = |file, cc| SendParams {
+        let params = |files, cc| SendParams {
             to: Some("C123"),
             conversation: None,
             via: "slack",
@@ -2023,19 +2096,26 @@ type = "slack"
             signature_from: None,
             cc,
             bcc: None,
-            file,
+            files,
             at: Some("2999-01-01 09:00"),
             priority: None,
             click: None,
             tags: &[],
         };
         let store = std::env::temp_dir();
-        let err = run(send(&db, &cfg, &store, params(Some("q3.pdf"), None)))
+        let (none, one) = (
+            FileArgs::default(),
+            FileArgs {
+                file: vec!["q3.pdf".into()],
+                ..Default::default()
+            },
+        );
+        let err = run(send(&db, &cfg, &store, params(&one, None)))
             .err()
             .expect("--file with --at is refused")
             .to_string();
         assert!(err.contains("--file cannot be combined with --at"), "{err}");
-        let err = run(send(&db, &cfg, &store, params(None, Some("x@y.z"))))
+        let err = run(send(&db, &cfg, &store, params(&none, Some("x@y.z"))))
             .err()
             .expect("--cc with --at is refused")
             .to_string();

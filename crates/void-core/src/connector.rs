@@ -32,6 +32,16 @@ impl<'a> ForwardOptions<'a> {
     }
 }
 
+/// What [`Connector::fetch_thread`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FetchedThread {
+    /// Messages that were missing and are now stored.
+    pub stored: usize,
+    /// Messages missing here that were not stored, because the sync is to
+    /// deliver them: as new messages, with their hooks.
+    pub left_to_sync: usize,
+}
+
 #[async_trait]
 pub trait Connector: Send + Sync {
     fn connector_type(&self) -> ConnectorType;
@@ -177,12 +187,49 @@ pub trait Connector: Send + Sync {
         anyhow::bail!("Forward is not supported for {}", self.connector_type())
     }
 
+    /// Read the thread that holds `message` from the service and store in `db`
+    /// the messages that are missing there. They are history: stored archived,
+    /// without hooks. Default: refused.
+    async fn fetch_thread(
+        &self,
+        _db: &Database,
+        _message: &Message,
+    ) -> anyhow::Result<FetchedThread> {
+        anyhow::bail!(
+            "void cannot read a thread again from {}: it only has what the sync stored",
+            self.connector_type()
+        )
+    }
+
     /// Add or remove the user's emoji reaction on a message. Returns what
     /// changed, to be applied to the stored message; `None` when the service
     /// accepted it without saying what the message's reactions are now.
     /// Default: refused, for services without reactions.
     async fn react(&self, _request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         anyhow::bail!("{} cannot send reactions", self.connector_type())
+    }
+
+    /// For a service whose limits can refuse a reaction that may as well be
+    /// made later: how to react there, in `conversation_external_id`. `void
+    /// react` then goes through [`crate::remote_changes::request`], and
+    /// [`Connector::react`] is not called. An error when the messages of this
+    /// conversation take no reaction.
+    fn deferred_reactions(
+        &self,
+        _conversation_external_id: &str,
+    ) -> anyhow::Result<Box<dyn ApplyChange>> {
+        anyhow::bail!("{} cannot send reactions", self.connector_type())
+    }
+
+    /// [`Connector::reply`] in thread, for a service that wants the content of
+    /// the message it quotes. Default: a plain `reply`.
+    async fn reply_quoting(
+        &self,
+        message_id: &str,
+        _quoted: &Message,
+        content: MessageContent,
+    ) -> anyhow::Result<String> {
+        self.reply(message_id, content, true).await
     }
 }
 

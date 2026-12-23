@@ -74,12 +74,13 @@ Noise never reaches the inbox in the first place: `void mute` (or `ignore_conver
 void send --via slack --to "#general" --message "Hello team"
 void send --via whatsapp --to "Alice" --message "Running 5 min late"
 void send --via telegram --to "Notes" --file ./screenshot.png
+cat photo.jpg | void reply <id> --message "Here it is" --file - --file-name photo.jpg
 void send --via imessage --to "+33612345678" --message "On my way"
 void send --via ntfy --message "Build done" --priority high    # push notification
 
 # Threads, reactions, edits, scheduled messages
 void reply <id> --message "Agreed" --in-thread
-void react <id> --emoji 🚀             # --remove takes it back; Slack, WhatsApp, Telegram
+void react <id> --emoji 🚀             # --remove takes it back; Slack, WhatsApp, Telegram, LinkedIn
 void slack schedule --to "#standup" --message "OOO today" --at "2026-06-12 09:00"
 
 # Forward an email, save an attachment
@@ -103,6 +104,9 @@ void send --via gmail --to alice@x.com --subject "Q3" --message "LGTM."
 void reply <id> --message "Agreed — shipping Friday."
 void gmail draft create --reply-to <id> --subject "Re: Q3" --message "LGTM, approved."
 void gmail draft send <draft-id>
+
+# Leave a mailing list, and archive what it sent
+void gmail unsubscribe <id> --archive-all
 
 # Archive in Gmail by removing the INBOX label, in bulk
 void gmail batch-modify <id1> <id2> --remove INBOX

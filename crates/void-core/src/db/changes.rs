@@ -138,7 +138,7 @@ fn log_new_identity() -> String {
 /// The table, its first row and its triggers (a migration). Nothing is logged
 /// for what the store already holds.
 ///
-/// It is schema v22: once released, change it with a new migration that drops
+/// It is schema v23: once released, change it with a new migration that drops
 /// and creates the triggers again.
 pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
     let status_key = crate::sync::SUPERVISOR_STATUS_KEY;

@@ -94,6 +94,10 @@ impl Remote {
     }
 
     fn void(&self, args: &[&str]) -> std::process::Output {
+        self.void_with_stdin(args, Vec::new())
+    }
+
+    fn void_with_stdin(&self, args: &[&str], stdin: Vec<u8>) -> std::process::Output {
         let path = format!(
             "{}:{}",
             self.bin.display(),
@@ -108,6 +112,7 @@ impl Remote {
             .arg("--config")
             .arg(&self.client_config)
             .args(args)
+            .write_stdin(stdin)
             .timeout(std::time::Duration::from_secs(60))
             .output()
             .unwrap()
@@ -344,4 +349,73 @@ fn watch_follows_the_server_store() {
         assert!(std::time::Instant::now() < deadline, "still running");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// `--file -`: the file goes through SSH to the server, which sends it and
+/// keeps no copy. A file that is cut on the way is not sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_on_stdin_is_sent_by_the_server_without_a_copy_left() {
+    use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+    let api = MockServer::start().await;
+    Mock::given(matchers::path("/api/v1/chats/chat-1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "sent-1" })),
+        )
+        .expect(1)
+        .mount(&api)
+        .await;
+    let r = Remote::new(None);
+    let config = r.dir.path().join("server-config.toml");
+    let linkedin = format!(
+        "\n[[connections]]\nid = \"li\"\ntype = \"linkedin\"\napi_key = \"k\"\ndsn = \"{}\"\n\
+         account_id = \"a\"\n",
+        api.uri()
+    );
+    let toml = std::fs::read_to_string(&config).unwrap() + &linkedin;
+    std::fs::write(&config, toml).unwrap();
+    let left = || {
+        let entries = ["outgoing", "staging"].map(|d| std::fs::read_dir(r.server_store.join(d)));
+        let entries = entries.into_iter().flatten().flatten();
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n != ".lock").collect::<Vec<_>>()
+    };
+
+    let send = "send --via linkedin --to linkedin_li_chat-1 --message hi --file - --file-name";
+    let args: Vec<&str> = send.split(' ').chain(["it's a photo.bin"]).collect();
+    let file: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+    let out = r.void_with_stdin(&args, file.clone());
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("sent-1"), "{}", stdout(&out));
+    let body = api.received_requests().await.unwrap().remove(0).body;
+    assert!(body.windows(file.len()).any(|w| w == file));
+    assert!(String::from_utf8_lossy(&body).contains("it's a photo.bin"));
+    assert!(r.server_store.join("outgoing").is_dir());
+    assert_eq!(left(), [""; 0]);
+
+    // Over the limit: the server stops reading, and says why.
+    let out = r.void_with_stdin(&args, vec![0; 30_000_000]);
+    assert!(stderr(&out).contains("20 MB"), "{}", stderr(&out));
+    assert_eq!(left(), [""; 0]);
+
+    // What the server gets when the client is stopped: 5 bytes out of 9.
+    let out = Command::cargo_bin("void")
+        .unwrap()
+        .env("HOME", r.dir.path())
+        .env_remove("VOID_HOOK")
+        .env_remove("VOID_MCP")
+        .arg("--config")
+        .arg(&config)
+        .args(&args)
+        .arg("--stdin-framed")
+        .write_stdin(b"\0\0\0\x09hello".to_vec())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("ended before the end"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(left(), [""; 0]);
 }

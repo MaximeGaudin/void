@@ -20,6 +20,8 @@ pub enum GmailCommand {
     Label(LabelModifyArgs),
     /// Batch modify labels on multiple messages
     BatchModify(BatchModifyArgs),
+    /// Unsubscribe from the mailing list that sent a message
+    Unsubscribe(UnsubscribeArgs),
     /// List drafts (hidden: `void gmail draft list`)
     #[command(hide = true)]
     Drafts(DraftsArgs),
@@ -109,6 +111,25 @@ pub struct BatchModifyArgs {
     #[arg(long)]
     pub remove: Option<String>,
     /// Gmail connection to use
+    #[arg(long)]
+    pub connection: Option<String>,
+}
+
+/// Follows the List-Unsubscribe header of the message: a one-click request, or
+/// else an email, when Gmail verified who wrote the header. Otherwise gives
+/// the link to open yourself (`status: "manual"`).
+#[derive(Debug, Args)]
+pub struct UnsubscribeArgs {
+    /// ID of a message of the list
+    pub message_id: String,
+    /// Then archive the messages of the same list that are in the inbox
+    /// (same List-Id, or same sender when there is none)
+    #[arg(long)]
+    pub archive_all: bool,
+    /// Only show what would be done
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Gmail connection to use, for a message that is not in the store
     #[arg(long)]
     pub connection: Option<String>,
 }

@@ -2,7 +2,7 @@
 //! and send / reply / forward / react for every connector the daemon runs).
 
 use serde::{Deserialize, Serialize};
-use void_core::models::MessageContent;
+use void_core::models::{AttachedFile, MessageContent};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,10 +70,27 @@ pub enum RpcContent {
     },
     File {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
         caption: Option<String>,
         #[serde(default, skip_serializing_if = "RpcEmailFields::is_empty")]
         email: RpcEmailFields,
     },
+    /// Several files in one message. Not an optional field of `File`: a
+    /// daemon that does not know it must refuse, not send the first file only.
+    Files {
+        files: Vec<RpcFile>,
+        caption: Option<String>,
+        #[serde(default, skip_serializing_if = "RpcEmailFields::is_empty")]
+        email: RpcEmailFields,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RpcFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 /// The e-mail parts of a message (Gmail), so a send through the daemon
@@ -217,7 +234,6 @@ pub fn message_content_to_rpc(content: &MessageContent) -> RpcContent {
             email: email(subject, *append_signature, signature_from, cc, bcc),
         },
         MessageContent::File {
-            path,
             caption,
             subject,
             append_signature,
@@ -225,23 +241,50 @@ pub fn message_content_to_rpc(content: &MessageContent) -> RpcContent {
             cc,
             bcc,
             ..
-        } => RpcContent::File {
-            // The daemon runs in the store directory: a relative path must be
-            // resolved here, against the caller's working directory.
-            path: std::path::absolute(path)
-                .unwrap_or_else(|_| path.clone())
-                .to_string_lossy()
-                .into_owned(),
-            caption: caption.clone(),
-            email: email(subject, *append_signature, signature_from, cc, bcc),
-        },
+        } => {
+            let caption = caption.clone();
+            let email = email(subject, *append_signature, signature_from, cc, bcc);
+            let mut files: Vec<RpcFile> = content.files().into_iter().map(rpc_file).collect();
+            if files.len() > 1 {
+                return RpcContent::Files {
+                    files,
+                    caption,
+                    email,
+                };
+            }
+            let RpcFile { path, mime_type } = files.remove(0);
+            RpcContent::File {
+                path,
+                mime_type,
+                caption,
+                email,
+            }
+        }
+    }
+}
+
+/// The daemon runs in the store directory: a relative path must be resolved
+/// here, against the caller's working directory.
+fn rpc_file(file: AttachedFile) -> RpcFile {
+    RpcFile {
+        path: std::path::absolute(&file.path)
+            .unwrap_or(file.path)
+            .to_string_lossy()
+            .into_owned(),
+        mime_type: file.mime_type,
     }
 }
 
 /// Refuse a file path the daemon would resolve against its own working
 /// directory (the store directory) instead of the caller's.
 pub fn check_rpc_content(content: &RpcContent) -> anyhow::Result<()> {
-    if let RpcContent::File { path, .. } = content {
+    let paths: Vec<&str> = match content {
+        RpcContent::Text { .. } => Vec::new(),
+        RpcContent::File { path, .. } => vec![path],
+        RpcContent::Files { files, .. } if files.is_empty() => anyhow::bail!("no file to send"),
+        RpcContent::Files { files, .. } => files.iter().map(|f| f.path.as_str()).collect(),
+    };
+    for path in paths {
         if !std::path::Path::new(path).is_absolute() {
             anyhow::bail!(
                 "file path '{path}' is relative; the daemon needs an absolute path \
@@ -252,30 +295,54 @@ pub fn check_rpc_content(content: &RpcContent) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The message to send. `Files` has at least one, see [`check_rpc_content`].
 pub fn rpc_to_message_content(content: RpcContent) -> MessageContent {
-    match content {
-        RpcContent::Text { text, email } => MessageContent::Text {
-            body: text,
-            subject: email.subject,
-            append_signature: email.append_signature,
-            signature_from: email.signature_from,
-            cc: email.cc,
-            bcc: email.bcc,
-        },
+    let (mut files, caption, email) = match content {
+        RpcContent::Text { text, email } => {
+            return MessageContent::Text {
+                body: text,
+                subject: email.subject,
+                append_signature: email.append_signature,
+                signature_from: email.signature_from,
+                cc: email.cc,
+                bcc: email.bcc,
+            }
+        }
         RpcContent::File {
             path,
+            mime_type,
             caption,
             email,
-        } => MessageContent::File {
-            path: path.into(),
+        } => (
+            vec![RpcFile { path, mime_type }].into_iter(),
             caption,
-            mime_type: None,
-            subject: email.subject,
-            append_signature: email.append_signature,
-            signature_from: email.signature_from,
-            cc: email.cc,
-            bcc: email.bcc,
-        },
+            email,
+        ),
+        RpcContent::Files {
+            files,
+            caption,
+            email,
+        } => (files.into_iter(), caption, email),
+    };
+    let first = files.next().unwrap_or_else(|| RpcFile {
+        path: String::new(),
+        mime_type: None,
+    });
+    MessageContent::File {
+        path: first.path.into(),
+        caption,
+        mime_type: first.mime_type,
+        subject: email.subject,
+        append_signature: email.append_signature,
+        signature_from: email.signature_from,
+        cc: email.cc,
+        bcc: email.bcc,
+        more_files: files
+            .map(|f| AttachedFile {
+                path: f.path.into(),
+                mime_type: f.mime_type,
+            })
+            .collect(),
     }
 }
 
@@ -422,6 +489,7 @@ mod tests {
     #[test]
     fn message_content_round_trip_file_with_caption() {
         let original = MessageContent::File {
+            more_files: Vec::new(),
             path: std::env::temp_dir().join("pic.jpg"),
             caption: Some("look".into()),
             mime_type: Some("image/jpeg".into()),
@@ -440,16 +508,65 @@ mod tests {
             } => {
                 assert_eq!(path, std::env::temp_dir().join("pic.jpg"));
                 assert_eq!(caption.as_deref(), Some("look"));
-                // The daemon detects the type from the file itself.
-                assert!(mime_type.is_none());
+                assert_eq!(mime_type.as_deref(), Some("image/jpeg"));
             }
             other => panic!("expected file, got {other:?}"),
         }
     }
 
     #[test]
+    fn several_files_and_their_types_survive_the_round_trip() {
+        let dir = std::env::temp_dir();
+        let file = |name: &str, mime: Option<&str>| AttachedFile {
+            path: dir.join(name),
+            mime_type: mime.map(String::from),
+        };
+        let mut files = vec![file("a", Some("image/png")), file("b", None)];
+        while !files.is_empty() {
+            let content = MessageContent::File {
+                path: files[0].path.clone(),
+                caption: Some("look".into()),
+                mime_type: files[0].mime_type.clone(),
+                subject: None,
+                append_signature: false,
+                signature_from: None,
+                cc: None,
+                bcc: None,
+                more_files: files[1..].to_vec(),
+            };
+            let rpc = message_content_to_rpc(&content);
+            // One file: what a daemon of an older version understands.
+            assert_eq!(
+                matches!(rpc, RpcContent::Files { .. }),
+                files.len() > 1,
+                "{rpc:?}"
+            );
+            let line = serde_json::to_string(&rpc).unwrap();
+            let back: RpcContent = serde_json::from_str(&line).unwrap();
+            check_rpc_content(&back).unwrap();
+            let back = rpc_to_message_content(back);
+            assert_eq!(back.files(), files);
+            assert_eq!(back.text(), "look");
+            files.pop();
+        }
+        for paths in [&["/a", "b"][..], &[]] {
+            let files = paths.iter().map(|p| RpcFile {
+                path: p.to_string(),
+                mime_type: None,
+            });
+            assert!(check_rpc_content(&RpcContent::Files {
+                files: files.collect(),
+                caption: None,
+                email: Default::default(),
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
     fn message_content_round_trip_file_without_optionals() {
         let original = MessageContent::File {
+            more_files: Vec::new(),
             path: std::env::temp_dir().join("doc.pdf"),
             caption: None,
             mime_type: None,
@@ -477,6 +594,7 @@ mod tests {
     #[test]
     fn relative_file_path_is_made_absolute_on_the_caller_side() {
         let content = MessageContent::File {
+            more_files: Vec::new(),
             path: "photo.jpg".into(),
             caption: None,
             mime_type: None,
@@ -493,6 +611,7 @@ mod tests {
         assert_eq!(std::path::PathBuf::from(&path), expected);
         assert!(check_rpc_content(&RpcContent::File {
             path,
+            mime_type: None,
             caption: None,
             email: Default::default(),
         })
@@ -503,6 +622,7 @@ mod tests {
     fn daemon_side_check_refuses_relative_paths() {
         let content = RpcContent::File {
             path: "void.db".into(),
+            mime_type: None,
             caption: None,
             email: Default::default(),
         };

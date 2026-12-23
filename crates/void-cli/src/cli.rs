@@ -65,7 +65,7 @@ pub(crate) enum Command {
     Send(commands::send::SendArgs),
     /// Reply to a message
     Reply(commands::reply::ReplyArgs),
-    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram)
+    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram, LinkedIn)
     React(commands::react::ReactArgs),
     /// Forward a message to another recipient
     Forward(commands::forward::ForwardArgs),
@@ -156,6 +156,8 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
             GmailCommand::Draft(DraftCommand {
                 action: DraftAction::Send(_),
             }) => Some("gmail draft send"),
+            // By email for some lists, which only the server finds out.
+            GmailCommand::Unsubscribe(a) if !a.dry_run => Some("gmail unsubscribe"),
             _ => None,
         },
         Command::Telegram(t) => match &t.command {
@@ -288,11 +290,16 @@ pub fn run() -> anyhow::Result<()> {
         cli.local_store,
     )?;
 
+    if !context::is_remote() {
+        crate::service::attach::sweep(&context::store_path());
+    }
+
     // What a hook's agent does is checked against the hook's permissions and
     // recorded in the journal of its run.
     let recorder =
         crate::service::journal::Recorder::begin(cli.command.as_ref(), context::open_db_writable)?;
     let result = crate::service::container::check_command(cli.command.as_ref(), &matches)
+        .and_then(|()| crate::service::attach::check_command(cli.command.as_ref()))
         .and_then(|()| dispatch(cli, &recorder));
     recorder.finish(&result);
     result
@@ -345,12 +352,10 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
                 // Local times are resolved on the client, whose time zone
                 // the remote host may not share.
                 let times = client_resolved_times(cmd)?;
-                if !times.is_empty() {
-                    context::proxy_current_command_with(|args| {
-                        commands::time_args::rewrite_flag_values(args, &times)
-                    })?;
-                }
-                context::proxy_current_command()?;
+                context::proxy_current_command(|args| {
+                    let args = commands::time_args::rewrite_flag_values(args, &times);
+                    crate::service::attach::proxied_args(cmd, args)
+                })?;
             }
         }
     }
@@ -424,7 +429,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Doctor(args)) => commands::doctor::run(args).await,
         Some(Command::Inbox(args)) => commands::inbox::run(args, !cli.no_context),
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
-        Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context),
+        Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context).await,
         Some(Command::Message(args)) => commands::messages::run_by_id(args, !cli.no_context),
         Some(Command::Watch(args)) => commands::watch::run(args),
         Some(Command::Contacts(args)) => commands::contacts::run(args),
@@ -755,6 +760,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn messages_takes_a_conversation_or_one_message_id() {
+        for ok in [
+            &["c", "--order", "desc", "--page", "2"][..],
+            &["c", "--before", "m", "-n", "5", "--since", "today"],
+            &["--after", "m"],
+            &["--around", "m", "--order", "desc"],
+            &["--thread", "m", "--live"],
+        ] {
+            let argv = ["void", "messages"].iter().chain(ok);
+            assert!(Cli::try_parse_from(argv).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            &[][..],
+            &["c", "--order", "newest"],
+            &["c", "--before", "m", "--after", "n"],
+            &["c", "--before", "m", "--page", "2"],
+            &["c", "--around", "m", "--since", "today"],
+            &["c", "--thread", "m"],
+            &["--thread", "m", "-n", "5"],
+            &["c", "--live"],
+        ] {
+            let argv = ["void", "messages"].iter().chain(bad);
+            let err = Cli::try_parse_from(argv).expect_err(&format!("{bad:?}"));
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+        // `--live` stores what it reads, so a remote store runs it.
+        let local = |args: &[&str]| context::runs_with_local_cache(&parse(args).command.unwrap());
+        assert!(local(&["void", "messages", "--thread", "m"]));
+        assert!(!local(&["void", "messages", "--thread", "m", "--live"]));
+    }
+
     /// SURF-13: `hook create --trigger` is checked by the parser (exit 2,
     /// values listed in `--help`) and keeps its former spellings.
     #[test]
@@ -858,6 +895,18 @@ mod tests {
         assert_eq!(outbound_action(&send), Some("gmail draft send"));
         assert!(!context::runs_with_local_cache(&send));
         assert_eq!(outbound_action(&command("delete").unwrap()), None);
+    }
+
+    #[test]
+    fn unsubscribing_is_outbound_and_runs_on_the_server() {
+        let command = |args: &[&str]| {
+            let line = [&["void", "gmail", "unsubscribe", "m1"], args].concat();
+            parse(&line).command.unwrap()
+        };
+        let real = command(&["--archive-all"]);
+        assert_eq!(outbound_action(&real), Some("gmail unsubscribe"));
+        assert!(!context::runs_with_local_cache(&real));
+        assert_eq!(outbound_action(&command(&["--dry-run"])), None);
     }
 
     #[test]

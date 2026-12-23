@@ -17,6 +17,11 @@ inventory::submit! {
         aliases: &["gmail", "gm", "email"],
         menu_label: "Gmail",
         badge: "GM",
+        files: Some(super::FileLimits {
+            per_message: usize::MAX,
+            max_bytes: Some(void_gmail::connector::MAX_ATTACHMENTS_BYTES),
+            total: true,
+        }),
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
         session_files,
         build,

@@ -185,6 +185,11 @@ fn gmail_draft_create_is_not_blocked_for_hooks() {
 
 /// Writes the hook `h` with `permissions`, then runs `gmail draft send`.
 fn send_draft_with(config: &str, permissions: &str) -> String {
+    run_with(config, permissions, &["gmail", "draft", "send", "r-1"])
+}
+
+/// Writes the hook `h` with `permissions`, then runs a command that fails.
+fn run_with(config: &str, permissions: &str, args: &[&str]) -> String {
     let env = env_with_config(config);
     let mut hook =
         void_core::hooks::Hook::new("h", void_core::hooks::Trigger::new_message(None), "p");
@@ -192,7 +197,7 @@ fn send_draft_with(config: &str, permissions: &str) -> String {
     let dir = void_core::hooks::hooks_dir_for(&env.config);
     std::fs::remove_dir_all(&dir).expect("remove hooks");
     void_core::hooks::create_hook(&dir, &hook, true).expect("write hook");
-    let (ok, stderr) = run(&env, Some("h"), &["gmail", "draft", "send", "r-1"]);
+    let (ok, stderr) = run(&env, Some("h"), args);
     assert!(!ok);
     stderr
 }
@@ -217,6 +222,19 @@ fn sending_a_draft_is_a_send_for_hooks() {
         assert!(!stderr.contains(GUARD_MSG), "{stderr}");
         assert!(!stderr.contains("refused"), "{stderr}");
     }
+}
+
+#[test]
+fn unsubscribing_needs_the_hook_to_list_it() {
+    let args = ["gmail", "unsubscribe", "m1"];
+    let open = "[hooks]\nallow_send = true\n";
+    for permissions in ["", "commands = [\"gmail\"]"] {
+        let stderr = run_with(open, permissions, &args);
+        assert!(stderr.contains("lacks the permission"), "{stderr}");
+    }
+    // Listed: it fails later, without a Gmail connection.
+    let stderr = run_with("", "commands = [\"gmail unsubscribe\"]", &args);
+    assert!(stderr.contains("No Gmail connection"), "{stderr}");
 }
 
 #[test]
@@ -321,4 +339,15 @@ fn a_hook_may_not_switch_to_another_config() {
     // Without --config, the agent gets the daemon's: its hook is found there.
     let out = agent(None);
     assert!(out.status.success(), "{out:?}");
+}
+
+/// An agent has no business sending its stdin, whatever its hook allows.
+#[test]
+fn a_file_on_stdin_is_refused_to_agents() {
+    let env = env_with_config("[hooks]\nallow_send = true\n");
+    let file = ["--file", "-", "--file-name", "a.txt"];
+    for args in [SEND, REPLY] {
+        let (ok, err) = run(&env, Some("h"), &[args, &file].concat());
+        assert!(!ok && err.contains("`--file -` refused"), "{err}");
+    }
 }

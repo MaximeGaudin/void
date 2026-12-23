@@ -345,6 +345,20 @@ allowed_recipients = ["receipts@example.com"]
 
 The `[mcp] allowed_recipients` list applies in the same way. In remote store mode, an agent on a client with a list of recipients is refused.
 
+### Unsubscribing
+
+`void gmail unsubscribe` is off for every hook, even one without `[permissions]`: it follows a link written by the sender, and tells them that the address is read. To allow it, list it by its full name (`gmail` is not enough):
+
+```toml
+[permissions]
+commands = ["inbox", "gmail unsubscribe"]
+```
+
+- Some lists are left by email. That email is a send: it needs `allow_send` and, if there is a list of recipients, the address of the mailing list in it. Without them such a list is refused, and the others work.
+- `[hooks] allow_send = false` forbids the web request too.
+- `--archive-all` also needs `archive` in `commands`, and is refused with `max_actions`.
+- In remote store mode, an agent on a client needs `allow_send` in all cases, since only the server knows how the list is left.
+
 ## Permissions
 
 `[permissions]` limits what a hook's agent may do through void, commands and `void mcp` tools alike, whatever the agent and its own options:
@@ -360,17 +374,17 @@ max_actions = 50
 
 | Key | Flag of `create` and `edit` | Effect |
 |---|---|---|
-| `commands` | `--allow-command` (repeatable) | The only void commands it may run. A group allows all of its commands: `gmail draft`. One exception: `gmail draft send` must be listed by its full name. Hidden former spellings count as the command they stand for (`gmail forward` is `forward`). `react` also allows its former spelling `slack react`; a hook that lists `slack react` keeps it, for Slack only |
+| `commands` | `--allow-command` (repeatable) | The only void commands it may run. A group allows all of its commands: `gmail draft`. Two exceptions: `gmail draft send` and `gmail unsubscribe` must be listed by their full name, and the second is refused when `commands` is absent. Hidden former spellings count as the command they stand for (`gmail forward` is `forward`). `react` also allows its former spelling `slack react`; a hook that lists `slack react` keeps it, for Slack only |
 | `connections` | `--allow-connection` (repeatable) | The only connections (accounts) it may read and change, by `id`. The others do not exist for it: `inbox`, `search`, `conversations` and `contacts` leave them out, and their messages are "not found". `doctor` and `hook log`, which cover all of them, are refused |
 | `allow_send`, `allowed_recipients` | `--allow-send`, `--allow-recipient` (repeatable) | See [Security: hooks and sending](#security-hooks-and-sending) |
 | `answer_invitations` | `--allow-invitation-answer` (repeatable) | Answers it may give to LinkedIn invitations, `accept` and `ignore`, without being allowed to send. See [Sorting LinkedIn invitations](#sorting-linkedin-invitations). Absent: guarded like sending |
-| `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts, even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
+| `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts (several files can take [several messages](commands.md#files)), even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
 
 `void hook edit` replaces a list with the one given, and `--clear-permissions` removes every permission but those given with it.
 
 An absent key limits nothing, and a hook without `[permissions]` works as before; `void doctor` points it out. A refused command fails with a message that names the hook and the missing permission, and shows in [the run's actions](#what-a-run-did). `void hook show` prints `effective_permissions`: the hook's combined with the `[hooks]` settings (`null` means no limit).
 
-Some commands are refused to every hook agent, with or without `[permissions]`, because they act on void itself: `setup`, `update`, `sync`, `config`, `hook` and `remote`. Their read-only forms stay available, since a hook may watch over void: `sync status`, `config get`, `hook list`, `hook show`, `hook log` and `remote status`. An agent can therefore never change its own permissions. `watch` is refused too: it never ends, so the run would last until its time limit.
+Some commands are refused to every hook agent, with or without `[permissions]`, because they act on void itself: `setup`, `update`, `sync`, `config`, `hook` and `remote`. Their read-only forms stay available, since a hook may watch over void: `sync status`, `config get`, `hook list`, `hook show`, `hook log` and `remote status`. An agent can therefore never change its own permissions. `void messages --thread <id> --live` is refused too: it writes to the store. Without `--live`, the agent reads the thread as stored. So is `void watch`: it never ends, and the run would last until its time limit.
 
 void fails closed. If the hook named in `VOID_HOOK` cannot be found or read (deleted, renamed or broken during the run), everything is refused. A misspelled key in `[permissions]` makes the file invalid; an empty list stops the hook from running. The agent's void commands use the config file of the daemon (`VOID_HOOK_CONFIG`) and refuse another `--config`. If `max_actions` cannot be counted, changes are refused.
 
@@ -524,8 +538,8 @@ void records every change a hook's agent makes through it, by command or through
 }
 ```
 
-- `action`: `archive`, `unarchive`, `snooze`, `unsnooze`, `mute`, `unmute`, `send`, `reply`, `forward`, `edit`, `react`, `conversation_open`, `label`, `draft_create`, `draft_update`, `draft_delete`, `draft_send`, `invitation_accept`, `invitation_ignore`, `calendar_create`, `calendar_update`, `calendar_respond`, `calendar_delete`, and the command's name with underscores for settings and administration (`config_set`, `hook_edit`…). A refused command that only reads is recorded under its name too.
-- `outcome`: `done`, `unchanged` (it was already so), `failed`, `refused`, or `pending` when the command was killed before it could say. `done` with an `error` means done in void but not on the remote service; for LinkedIn, `error` says so when `void sync` [makes the change later](connectors.md#linkedin-changes-that-wait).
+- `action`: `archive`, `unarchive`, `snooze`, `unsnooze`, `mute`, `unmute`, `send`, `reply`, `forward`, `edit`, `react`, `conversation_open`, `label`, `draft_create`, `draft_update`, `draft_delete`, `draft_send`, `unsubscribe`, `invitation_accept`, `invitation_ignore`, `calendar_create`, `calendar_update`, `calendar_respond`, `calendar_delete`, and the command's name with underscores for settings and administration (`config_set`, `hook_edit`…). A refused command that only reads is recorded under its name too.
+- `outcome`: `done`, `unchanged` (it was already so, or void left it to you: `unsubscribe`), `failed`, `refused`, or `pending` when the command was killed before it could say. `done` with an `error` means done in void but not on the remote service; for LinkedIn, `error` says so when `void sync` [makes the change later](connectors.md#linkedin-changes-that-wait).
 - There is one row per message. When archiving a message takes the others of its thread along, each has its own row, with the `parent_id` of the first.
 - `object_id` is the draft, event or sent message; `detail` holds labels, an emoji, a date or a setting's name. The text of messages is never recorded.
 

@@ -3,6 +3,7 @@
 mod archive;
 mod inbox;
 mod lookup;
+mod page;
 mod prune;
 mod read;
 mod saved;
@@ -100,6 +101,7 @@ pub(super) fn reconcile_flag(
     Ok((set_in, set_out))
 }
 
+pub use page::{MessagePage, PageAt, StoredReplies};
 pub(super) use prune::collect_local_paths;
 pub use prune::PruneResult;
 #[cfg(test)]
