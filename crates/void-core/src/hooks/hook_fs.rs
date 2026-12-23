@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use toml_edit::{DocumentMut, Item, TableLike};
 use tracing::warn;
 
 use crate::error::HookError;
@@ -50,35 +51,49 @@ pub fn slugify(name: &str) -> String {
 pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
     let mut loaded: Vec<(PathBuf, Hook)> = Vec::new();
     for path in hook_files(dir) {
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match toml::from_str::<Hook>(&content) {
-                Ok(hook) => {
-                    if let Err(e) = hook.validate() {
-                        warn!(path = %path.display(), "hook will not run: {e}");
-                    }
-                    for key in unknown_trigger_keys(&content, &hook) {
-                        warn!(path = %path.display(), "unknown key `{key}` in [trigger] is ignored");
-                    }
-                    for key in unknown_top_level_keys(&content) {
-                        warn!(path = %path.display(), "unknown key `{key}` is ignored");
-                    }
-                    let slug = slugify(&hook.name);
-                    if let Some((other, _)) = loaded.iter().find(|(_, h)| slugify(&h.name) == slug)
-                    {
-                        warn!(
-                            path = %path.display(),
-                            other = %other.display(),
-                            "two hook files define the hook '{}'", hook.name
-                        );
-                    }
-                    loaded.push((path, hook));
-                }
-                Err(e) => warn!(path = %path.display(), "invalid hook file: {e}"),
-            },
-            Err(e) => warn!(path = %path.display(), "cannot read hook file: {e}"),
+        let (content, hook) = match read_hook(&path) {
+            Ok(read) => read,
+            Err(e) => {
+                warn!(path = %path.display(), "invalid hook file: {e}");
+                continue;
+            }
+        };
+        if let Err(e) = hook.validate() {
+            warn!(path = %path.display(), "hook will not run: {e}");
         }
+        for key in unknown_trigger_keys(&content, &hook) {
+            warn!(path = %path.display(), "unknown key `{key}` in [trigger] is ignored");
+        }
+        for key in unknown_top_level_keys(&content) {
+            warn!(path = %path.display(), "unknown key `{key}` is ignored");
+        }
+        let slug = slugify(&hook.name);
+        if let Some((other, _)) = loaded.iter().find(|(_, h)| slugify(&h.name) == slug) {
+            warn!(
+                path = %path.display(),
+                other = %other.display(),
+                "two hook files define the hook '{}'", hook.name
+            );
+        }
+        loaded.push((path, hook));
     }
     loaded
+}
+
+/// The hook files of `dir` that define no hook, and why: void ignores them.
+pub fn invalid_hook_files(dir: &Path) -> Vec<(PathBuf, String)> {
+    let invalid = |path: PathBuf| read_hook(&path).err().map(|e| (path, e));
+    hook_files(dir).into_iter().filter_map(invalid).collect()
+}
+
+/// The content of a hook file and the hook it defines.
+fn read_hook(path: &Path) -> Result<(String, Hook), String> {
+    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut hook: Hook = toml::from_str(&content).map_err(|e| e.to_string())?;
+    // Agents are given the name in a variable, and runs are logged and found
+    // by it: one spelling everywhere.
+    hook.name = hook.name.trim().to_string();
+    Ok((content, hook))
 }
 
 /// Keys and sections a hook file does not have: a misspelled `[permissions]`
@@ -202,7 +217,7 @@ pub fn replace_hook(dir: &Path, name: &str, hook: &Hook) -> Result<PathBuf, Hook
             )));
         }
     }
-    write_hook(&path, hook)?;
+    rewrite_hook(&path, &current, hook)?;
     let target = dir.join(format!("{slug}.toml"));
     let named_after_hook = path.file_stem().and_then(|s| s.to_str()) == Some(former.as_str());
     // The file name has no meaning: when it cannot follow, the edit is done.
@@ -229,6 +244,65 @@ fn write_hook(path: &Path, hook: &Hook) -> Result<(), HookError> {
     let content = toml::to_string_pretty(hook).map_err(|e| HookError::Other(e.to_string()))?;
     crate::config::write_secure(path, content)?;
     Ok(())
+}
+
+/// Change the file `path` from `before`, the hook it holds, to `after`. Only
+/// what differs is written: comments, unknown keys and settings left out of
+/// the file stay as they are.
+fn rewrite_hook(path: &Path, before: &Hook, after: &Hook) -> Result<(), HookError> {
+    let other = |e: &dyn std::fmt::Display| HookError::Other(format!("{}: {e}", path.display()));
+    let content = std::fs::read_to_string(path)?;
+    let mut doc: DocumentMut = content.parse().map_err(|e| other(&e))?;
+    let written = |hook: &Hook| -> Result<DocumentMut, HookError> {
+        let text = toml::to_string_pretty(hook).map_err(|e| other(&e))?;
+        text.parse().map_err(|e| other(&e))
+    };
+    merge(
+        doc.as_table_mut(),
+        written(before)?.as_table(),
+        written(after)?.as_table(),
+    );
+    crate::config::write_secure(path, doc.to_string())?;
+    Ok(())
+}
+
+/// Apply to `file` what changed from `before` to `after`.
+fn merge(file: &mut dyn TableLike, before: &dyn TableLike, after: &dyn TableLike) {
+    for (key, _) in before.iter().filter(|(key, _)| !after.contains_key(key)) {
+        file.remove(key);
+    }
+    for (key, new) in after.iter() {
+        let old = before.get(key);
+        if old.is_some_and(|old| old.to_string() == new.to_string()) {
+            continue;
+        }
+        let tables = (
+            file.get_mut(key).and_then(Item::as_table_like_mut),
+            old.and_then(Item::as_table_like),
+            new.as_table_like(),
+        );
+        if let (Some(file), Some(old), Some(new)) = tables {
+            merge(file, old, new);
+            continue;
+        }
+        let mut new = new.clone();
+        if let Some(table) = new.as_table_mut() {
+            // Its place in the other document means nothing here: at the end.
+            table.set_position(None);
+        }
+        let decor = file.get(key).and_then(Item::as_value).map(|v| v.decor());
+        if let (Some(value), Some(decor)) = (new.as_value_mut(), decor) {
+            // The comment at the end of the line.
+            *value.decor_mut() = decor.clone();
+        }
+        match file.get_mut(key) {
+            // Not `insert`, which drops the comment above the key.
+            Some(item) => *item = new,
+            None => {
+                file.insert(key, new);
+            }
+        }
+    }
 }
 
 /// Delete the file that defines the hook `name`. Returns `false` when no
@@ -261,9 +335,12 @@ pub fn find_hook(dir: &Path, name: &str) -> Result<Hook, HookError> {
 /// Returns `false` when no hook has that name.
 pub fn update_hook_enabled(dir: &Path, name: &str, enabled: bool) -> Result<bool, HookError> {
     match find_hook_file(dir, name) {
-        Ok((path, mut hook)) => {
-            hook.enabled = enabled;
-            write_hook(&path, &hook)?;
+        Ok((path, current)) => {
+            let hook = Hook {
+                enabled,
+                ..current.clone()
+            };
+            rewrite_hook(&path, &current, &hook)?;
             Ok(true)
         }
         Err(HookError::NotFound(_)) => Ok(false),
@@ -304,6 +381,60 @@ mod tests {
         assert!(replace_hook(dir, "five", &hook("Three")).is_err());
         assert!(replace_hook(dir, "five", &hook("!!")).is_err());
         assert!(find_hook(dir, "five").is_ok());
+    }
+
+    /// `max_actions` and `answer_invitations` compare the name of the run
+    /// with the one its agent was given, which has no outer space.
+    #[test]
+    fn a_name_is_loaded_without_outer_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = Hook::new(" pad ", super::super::Trigger::new_message(None), "p");
+        create_hook(dir.path(), &hook, false).unwrap();
+        assert_eq!(load_hooks(dir.path())[0].name, "pad");
+    }
+
+    #[test]
+    fn a_change_keeps_the_rest_of_a_hand_written_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let path = dir.join("mine.toml");
+        let file = "# Sorts my mail.\nname = \"h\"\nenabled = true # for now\nmax_turn = 9\n\n\
+                    # Receipts only.\n[trigger]\ntype = \"new_message\"\nconnector = \"gmail\"\n\
+                    form = [\"a\"]\n\n[prompt]\n# Short.\ntext = \"\"\"\none\ntwo\"\"\"\n\n\
+                    [permission]\ncommands = [\"inbox\"]\n";
+        std::fs::write(&path, file).unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
+        update_hook_enabled(dir, "h", false).unwrap();
+        let disabled = file.replace("enabled = true", "enabled = false");
+        assert_eq!(read(), disabled);
+
+        let mut hook = find_hook(dir, "h").unwrap();
+        hook.timeout_secs = 5;
+        hook.permissions.max_actions = Some(3);
+        hook.trigger = super::super::Trigger::Schedule {
+            cron: "0 8 * * *".into(),
+        };
+        replace_hook(dir, "h", &hook).unwrap();
+        let edited = read();
+        for kept in [
+            "# Sorts",
+            "# for now",
+            "max_turn = 9",
+            "# Receipts",
+            "# Short.",
+            "form =",
+        ] {
+            assert!(edited.contains(kept), "{kept}: {edited}");
+        }
+        assert!(edited.contains("[permission]\ncommands"), "{edited}");
+        let loaded = find_hook(dir, "h").unwrap();
+        let toml = |hook: &Hook| toml::to_string(hook).unwrap();
+        assert_eq!(toml(&loaded), toml(&hook), "{edited}");
+
+        // A file without the key.
+        std::fs::write(&path, file.replace("enabled = true # for now\n", "")).unwrap();
+        update_hook_enabled(dir, "h", false).unwrap();
+        assert!(!find_hook(dir, "h").unwrap().enabled, "{}", read());
     }
 
     #[test]

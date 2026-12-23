@@ -163,10 +163,12 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
             },
             LinkedInCommand::Download(_) => None,
         },
-        // Google e-mails attendees on create (with --attendees) and update.
+        // Google e-mails attendees on create (with --attendees), update and
+        // delete.
         Command::Calendar(c) => match &c.command {
             Some(CalendarCommand::Create(a)) if !a.attendees.is_empty() => Some("calendar create"),
             Some(CalendarCommand::Update(_)) => Some("calendar update"),
+            Some(CalendarCommand::Delete(_)) => Some("calendar delete"),
             Some(CalendarCommand::Respond(a)) if a.comment.is_some() => Some("calendar respond"),
             _ => None,
         },
@@ -274,9 +276,10 @@ pub fn run() -> anyhow::Result<()> {
 
     let refresh = refresh_policy_for_cli(&cli);
     let config = crate::service::guard::hook_config(cli.config.as_deref())?;
+    let store = crate::service::guard::hook_store(cli.store.as_deref(), cli.local_store)?;
     context::init(
         config.as_deref(),
-        cli.store.as_deref(),
+        store.as_deref(),
         refresh,
         cli.local_store,
     )?;
@@ -525,6 +528,10 @@ mod tests {
         assert_eq!(
             action(&["void", "calendar", "update", "ev1", "--title", "T"]),
             Some("calendar update")
+        );
+        assert_eq!(
+            action(&["void", "calendar", "delete", "ev1"]),
+            Some("calendar delete")
         );
         assert_eq!(action(&["void", "calendar", "week"]), None);
         assert_eq!(

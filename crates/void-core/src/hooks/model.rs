@@ -299,8 +299,8 @@ pub struct Hook {
     /// to know the target agent's CLI. Common examples for Claude:
     ///
     /// - `["--model", "sonnet"]` — pin a cheaper, less rate-limited model.
-    /// - `["--allowedTools", "Bash(void *),Bash(curl *)"]` — custom tool whitelist.
-    /// - `["--dangerously-skip-permissions"]` — skip all permission checks.
+    /// - `["--allowedTools", "Bash(void inbox:*)"]` — the only tools it may
+    ///   use. Not `Bash(void:*)`, which includes sending (see docs/hooks.md).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
     /// Where the agent runs.

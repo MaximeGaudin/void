@@ -37,6 +37,25 @@ use super::compose::{
 use super::sync::Refresh;
 use super::GmailConnector;
 
+/// A message to reply to, read once: what is checked before a reply is what
+/// the reply is then sent to.
+pub struct ReplyTarget {
+    original: crate::api::GmailMessage,
+    /// The `To` header of the reply.
+    to: String,
+}
+
+impl ReplyTarget {
+    /// Every address the reply goes to.
+    pub fn addresses(&self) -> Vec<String> {
+        super::compose::split_address_list(&self.to)
+            .into_iter()
+            .map(|entry| super::compose::mailbox_address(entry).to_string())
+            .filter(|address| !address.is_empty())
+            .collect()
+    }
+}
+
 #[async_trait]
 impl Connector for GmailConnector {
     fn connector_type(&self) -> ConnectorType {
@@ -247,81 +266,10 @@ impl Connector for GmailConnector {
         &self,
         message_id: &str,
         content: MessageContent,
-        in_thread: bool,
+        _in_thread: bool,
     ) -> anyhow::Result<String> {
-        info!(message_id = %message_id, in_thread = in_thread, "sending Gmail reply");
-
-        let signature =
-            ComposeSignature::from_flags(content.append_signature(), content.signature_from());
-
-        let api = self.get_client().await?;
-        let orig = api.get_message(message_id).await?;
-        let to = super::api_methods::reply_recipient(&orig);
-        let subj = orig
-            .get_header("Subject")
-            .unwrap_or_else(|| "(no subject)".into());
-        let subject = if has_prefix_ci(&subj, &["Re:"]) {
-            subj
-        } else {
-            format!("Re: {subj}")
-        };
-        // Thread id + RFC 5322 `In-Reply-To` / `References` (the original's
-        // chain followed by its Message-ID), as drafts already do.
-        let reply_ctx = super::api_methods::ReplyContext::replying_to(&orig);
-        let in_reply_to = reply_ctx.in_reply_to.clone();
-        let references = reply_ctx.references.as_deref();
-
-        let raw = match &content {
-            MessageContent::Text { body, .. } => {
-                let body =
-                    super::api_methods::maybe_append_signature(self, body, signature).await?;
-                compose_rfc2822_ex(
-                    ComposeRecipients {
-                        to: &to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
-                    &subject,
-                    &body,
-                    in_reply_to.as_deref(),
-                    references,
-                    None,
-                )?
-            }
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
-                let body = caption.clone().unwrap_or_default();
-                let body =
-                    super::api_methods::maybe_append_signature(self, &body, signature).await?;
-                compose_rfc2822_with_attachment(
-                    ComposeRecipients {
-                        to: &to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
-                    &subject,
-                    &body,
-                    path,
-                    mime_type.as_deref(),
-                    in_reply_to.as_deref(),
-                    references,
-                )?
-            }
-        };
-
-        let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
-        // Fresh client in case signature append triggered settings-scope re-auth.
-        let api = self.get_client().await?;
-        let resp = api
-            .send_message_in_thread(&encoded, reply_ctx.thread_id.as_deref())
-            .await?;
-        let reply_id = sent_message_id(resp)?;
-        debug!(reply_id = %reply_id, "Gmail reply sent");
-        Ok(reply_id)
+        let target = self.reply_target(message_id).await?;
+        self.reply_to(&target, content).await
     }
 
     async fn forward(
@@ -410,6 +358,99 @@ impl Connector for GmailConnector {
         let fwd_id = sent_message_id(resp)?;
         debug!(fwd_id = %fwd_id, "Gmail message forwarded");
         Ok(fwd_id)
+    }
+}
+
+impl GmailConnector {
+    /// Read the message to reply to, and who the reply goes to: see
+    /// [`ReplyTarget`]. An error when that cannot be told.
+    pub async fn reply_target(&self, message_id: &str) -> anyhow::Result<ReplyTarget> {
+        let api = self.get_client().await?;
+        let original = api.get_message(message_id).await?;
+        let to = super::api_methods::reply_recipient(&original);
+        let target = ReplyTarget { original, to };
+        if target.addresses().is_empty() {
+            anyhow::bail!("Gmail message {message_id} has no address to reply to");
+        }
+        Ok(target)
+    }
+
+    /// Send a reply to `target`, and to nobody else but the Cc and Bcc of
+    /// `content`.
+    pub async fn reply_to(
+        &self,
+        target: &ReplyTarget,
+        content: MessageContent,
+    ) -> anyhow::Result<String> {
+        info!(message_id = ?target.original.id, "sending Gmail reply");
+        let orig = &target.original;
+        let signature =
+            ComposeSignature::from_flags(content.append_signature(), content.signature_from());
+        let subj = orig
+            .get_header("Subject")
+            .unwrap_or_else(|| "(no subject)".into());
+        let subject = if has_prefix_ci(&subj, &["Re:"]) {
+            subj
+        } else {
+            format!("Re: {subj}")
+        };
+        // Thread id + RFC 5322 `In-Reply-To` / `References` (the original's
+        // chain followed by its Message-ID), as drafts already do.
+        let reply_ctx = super::api_methods::ReplyContext::replying_to(orig);
+        let in_reply_to = reply_ctx.in_reply_to.clone();
+        let references = reply_ctx.references.as_deref();
+
+        let raw = match &content {
+            MessageContent::Text { body, .. } => {
+                let body =
+                    super::api_methods::maybe_append_signature(self, body, signature).await?;
+                compose_rfc2822_ex(
+                    ComposeRecipients {
+                        to: &target.to,
+                        cc: content.cc(),
+                        bcc: content.bcc(),
+                    },
+                    &subject,
+                    &body,
+                    in_reply_to.as_deref(),
+                    references,
+                    None,
+                )?
+            }
+            MessageContent::File {
+                path,
+                caption,
+                mime_type,
+                ..
+            } => {
+                let body = caption.clone().unwrap_or_default();
+                let body =
+                    super::api_methods::maybe_append_signature(self, &body, signature).await?;
+                compose_rfc2822_with_attachment(
+                    ComposeRecipients {
+                        to: &target.to,
+                        cc: content.cc(),
+                        bcc: content.bcc(),
+                    },
+                    &subject,
+                    &body,
+                    path,
+                    mime_type.as_deref(),
+                    in_reply_to.as_deref(),
+                    references,
+                )?
+            }
+        };
+
+        let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        // After the signature, which can trigger a settings-scope re-auth.
+        let api = self.get_client().await?;
+        let resp = api
+            .send_message_in_thread(&encoded, reply_ctx.thread_id.as_deref())
+            .await?;
+        let reply_id = sent_message_id(resp)?;
+        debug!(reply_id = %reply_id, "Gmail reply sent");
+        Ok(reply_id)
     }
 }
 

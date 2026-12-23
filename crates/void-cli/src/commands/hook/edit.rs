@@ -115,7 +115,7 @@ pub(super) fn cmd_edit(dir: &Path, args: &EditArgs) -> anyhow::Result<()> {
 /// `hook` with the changes of `args`, checked as a whole.
 fn apply(mut hook: Hook, args: &EditArgs) -> anyhow::Result<Hook> {
     if let Some(name) = &args.name {
-        hook.name = name.clone();
+        hook.name = name.trim().to_string();
     }
     if let Some(prompt) = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())? {
         hook.prompt.text = prompt;
@@ -187,10 +187,7 @@ fn apply_trigger(hook: &mut Hook, args: &EditArgs) -> anyhow::Result<()> {
                 || args.max_message_age_secs.is_some()
                 || !given.is_empty()
             {
-                anyhow::bail!(
-                    "--connector, the message filters and --max-message-age-secs only apply to \
-                     new_message triggers"
-                );
+                anyhow::bail!(super::handlers::NEW_MESSAGE_ONLY);
             }
             let cron = match (&args.cron, &hook.trigger) {
                 (Some(cron), _) => cron.clone(),

@@ -527,6 +527,86 @@ async fn reply_to_own_sent_message_goes_to_its_recipients() {
     assert_eq!(raw.lines().next().unwrap(), "To: me@example.com");
 }
 
+/// What a guard checks before a reply is what the reply is sent to.
+#[tokio::test]
+async fn the_reply_target_names_every_address() {
+    let server = MockServer::start().await;
+    let targets = [
+        (
+            "forged",
+            &["INBOX"],
+            serde_json::json!([{"name": "Reply-To", "value": "\"Boss <boss@x.example>\" <evil@y.example>"}]),
+        ),
+        (
+            "own",
+            &["SENT"],
+            serde_json::json!([{"name": "To", "value": "\"Doe, \\\"Jo\\\"\" <jo@x.example>, ann@x.example"}]),
+        ),
+    ];
+    for (id, labels, headers) in targets {
+        let mut msg = msg_json(id, labels, "Boss <boss@x.example>", headers.clone());
+        // The first `To` of the fixture is the account itself.
+        if id == "own" {
+            msg["payload"]["headers"] = headers;
+        }
+        mount_message(&server, id, msg).await;
+    }
+    mount_message(
+        &server,
+        "nobody",
+        serde_json::json!({"id": "nobody", "payload": {}}),
+    )
+    .await;
+    let c = connector(&server, no_store());
+    let addresses = |id: &'static str| {
+        let c = &c;
+        async move { c.reply_target(id).await.map(|t| t.addresses()) }
+    };
+    assert_eq!(addresses("forged").await.unwrap(), ["evil@y.example"]);
+    assert_eq!(
+        addresses("own").await.unwrap(),
+        ["jo@x.example", "ann@x.example"]
+    );
+    assert!(addresses("nobody").await.is_err());
+}
+
+/// The address checked is the only one in the header, whatever the name.
+#[test]
+fn a_display_name_is_never_written_as_an_address() {
+    use super::compose::{compose_rfc2822, mailbox_address, split_address_list};
+    let header = |to: &str| {
+        let raw = compose_rfc2822(to, "S", "b", None, None).unwrap();
+        raw.lines().next().unwrap().to_string()
+    };
+    for (to, expected) in [
+        ("<evil@y.com> <me@x.com>", "To: \"<evil@y.com>\" <me@x.com>"),
+        (
+            "\"\" evil@y.com; <me@x.com>",
+            "To: \"\\\"\\\" evil@y.com;\" <me@x.com>",
+        ),
+        (
+            "\"a <evil@y.com>\" <me@x.com>",
+            "To: \"a <evil@y.com>\" <me@x.com>",
+        ),
+        (
+            "\"Bob \\\"X, Y\\\" Z\" <me@x.com>",
+            "To: \"Bob \\\"X, Y\\\" Z\" <me@x.com>",
+        ),
+    ] {
+        assert_eq!(header(to), expected, "{to}");
+        assert_eq!(split_address_list(to).len(), 1, "{to}");
+        assert_eq!(mailbox_address(to), "me@x.com", "{to}");
+    }
+    let accented = header("\"É <victim@z.com>\" <x@y.com>");
+    assert!(accented.ends_with("?= <x@y.com>"), "{accented}");
+    assert!(!accented.contains("victim"), "{accented}");
+    // Not an address followed by a name: left whole, so no list allows it.
+    assert_eq!(
+        mailbox_address("<me@x.com> evil@y.com"),
+        "<me@x.com> evil@y.com"
+    );
+}
+
 // GML-07: reply-all puts Reply-To in the sender's slot.
 #[test]
 fn reply_all_uses_reply_to_for_the_sender() {

@@ -21,6 +21,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Withings** — the history of body measurements no longer fires `new_message` hooks when the first sync failed, for example offline.
 - **Circleback** — a meeting older than two weeks whose import failed during the first sync is tried again for two days, instead of staying without its transcript.
 - **Hacker News** — with a short `retention_days`, a story still on the front page no longer comes back as new every day.
+### Changed
+
+- **Agent guardrails** — `void calendar delete` needs the permission to send, like `calendar update`: Google e-mails a cancellation to every guest. A hook agent without it is refused, and so is any agent an `allowed_recipients` list applies to.
+- **Hooks** — `void hook test` exits with code 1 when the agent fails or is stopped at the time limit; it was 0.
+- **Hooks** — `void hook create` refuses the options that do nothing for the trigger, as `edit` does: `--cron` with `new_message`, `--connector` and `--max-message-age-secs` with `schedule`, and `--active-utc-offset` without `--active-days`. They were ignored without a word.
+- **MCP, hooks** — a command run for an agent through the MCP `run` tool or from a container is stopped when it prints more than 64 MB. All of it was kept in memory, that of the sync daemon for a container.
+
+### Fixed
+
+- **Gmail** — a display name that looks like an address, or that holds an escaped quote and a comma, can no longer change who a message goes to: `"É <victim@z.com>" <x@y.com>` is written with its last address only.
+- **Agent guardrails** — an address accepted by `allowed_recipients` is the only one written in the header of the Gmail message. `<other@y.com> <allowed@x.com>` was accepted, with both addresses in it.
+- **Agent guardrails** — a Gmail reply of an agent is checked against the addresses it goes to (`Reply-To`, or the recipients of a message you sent), and refused when one is not on `allowed_recipients`. Only the sender was checked, so a mail with a forged `From` and another `Reply-To` could get a reply out. The hook journal shows these addresses.
+- **Hooks** — the void commands of an agent use the store of the daemon that started it, also when it runs with `--store`; they used the one of the config file, so their changes were refused or missing from the log. Another `--store`, and `--local-store`, are refused: they put changes out of sight of the hook log and of the recipient list.
+- **Hooks** — processes that an agent leaves in the background are killed when it exits. They could go on using void after the run was logged as finished.
+- **Hooks** — a hook whose name starts or ends with a space can use `max_actions` and `answer_invitations`: every change was refused.
+- **Hooks** — a change to a hook file in the seconds before a scheduled run no longer makes void skip that run, for any hook. A scheduled run that waits for others to end uses the hook as it is when it starts: disabled or edited meanwhile, it ran as before.
+- **Hooks** — `void hook enable`, `disable` and `edit` write only what they change: comments and unknown sections of a hand-written hook file are kept. A misspelled `[permission]` vanished with its content, warning included.
+- **Doctor** — a hook file that cannot be read (a syntax error, a misspelled key in `[permissions]`) is named with its error and counts as an issue: the hook was left out of the list, and on a terminal nothing said so. An enabled hook whose agent, `[runner]` or active window is invalid is an issue too.
+- **Hooks** — a sync daemon that starts while `void hook test` prepares its container no longer removes it.
+- **Hooks** — stopping the daemon, or Ctrl+C on `void hook test`, also interrupts a run whose container is being prepared, and the run is logged as interrupted even when the container runtime is slow to answer.
+- **Hooks** — the value of a variable given to a container (`env`) is also hidden in the hook log when it has quotes or new lines, such as a JSON key, and in the daemon log when the agent puts it in the name of a host.
 
 ## [1.6.0] - 2026-12-23
 

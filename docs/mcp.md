@@ -97,7 +97,7 @@ Another:
 }
 ```
 
-Each command runs as a separate process that does not block other tool calls, and is killed after `timeout_secs` (tool parameter, default 120, at most 600) or when the client cancels the call; a killed command is reported as a tool error.
+Each command runs as a separate process that does not block other tool calls, and is killed after `timeout_secs` (tool parameter, default 120, at most 600), when it prints more than 64 MB or when the client cancels the call; a killed command is reported as a tool error.
 
 Successful commands return the same JSON envelope printed by the CLI (`{ "data", "error" }` or paginated). Non-JSON stdout is wrapped as `{ "stdout": "..." }` with optional `stderr` when present. On success, informational stderr is omitted when stdout is already a JSON envelope (agents should not treat status lines as failures).
 

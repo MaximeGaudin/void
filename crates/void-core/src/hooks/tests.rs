@@ -937,6 +937,34 @@ mod stub_agent {
     }
 
     #[tokio::test]
+    async fn what_an_agent_leaves_behind_ends_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("child.pid");
+        let script = format!(
+            "#!/bin/sh\nsleep 60 >/dev/null 2>&1 &\necho $! > {}\n",
+            pid.display()
+        );
+        let stub = write_stub(dir.path(), "agent-leaves.sh", &script);
+        let out = crate::hooks::execute::execute_hook(
+            stub.to_str().unwrap(),
+            "p",
+            1,
+            &HookExecOptions::default(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(out.success(), "{out:?}");
+        for _ in 0..100 {
+            if !pid_alive(&pid) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the background process is still running");
+    }
+
+    #[tokio::test]
     async fn cancelling_kills_running_agent() {
         let dir = tempfile::tempdir().unwrap();
         let stub = hanging_stub(dir.path());

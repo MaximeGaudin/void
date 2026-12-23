@@ -99,6 +99,29 @@ fn edit(sb: &SeededStore, args: &[&str]) -> assert_cmd::assert::Assert {
     sb.cmd().args(["hook", "edit"]).args(args).assert()
 }
 
+/// An option that would do nothing is refused, as by `hook edit`.
+#[test]
+fn create_refuses_options_of_the_other_trigger() {
+    let sb = SeededStore::new();
+    let schedule = ["--trigger", "schedule", "--cron", "0 8 * * *"];
+    let message = ["--trigger", "new_message"];
+    for (trigger, args, error) in [
+        (&message[..], &["--cron", "0 8 * * *"][..], "--cron only"),
+        (&schedule, &["--connector", "gmail"], "--connector"),
+        (&schedule, &["--max-message-age-secs", "5"], "--max-message"),
+        (&message, &["--active-utc-offset", "2"], "--active-days"),
+    ] {
+        sb.cmd()
+            .args(["hook", "create", "--name", "x", "--prompt", "p"])
+            .args(trigger)
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+    }
+    assert!(!sb.dir().join("hooks").join("x.toml").exists());
+}
+
 /// A disabled hook with every optional setting away from its default.
 fn create_full(sb: &SeededStore) -> serde_json::Value {
     sb.cmd()
@@ -415,6 +438,28 @@ fn a_test_run_is_recorded_with_its_actions() {
     assert_eq!(detail["actions"][2]["outcome"], "refused");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_test_run_that_fails_exits_with_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = SeededStore::new();
+    let agent = sb.dir().join("agent.sh");
+    std::fs::write(&agent, "#!/bin/sh\ncat > /dev/null\necho out\nexit 3\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sb.cmd()
+        .args(["hook", "create", "--name", "bad", "--prompt", "p"])
+        .args(["--trigger", "schedule", "--cron", "0 8 * * *"])
+        .args(["--agent", agent.to_str().unwrap()])
+        .assert()
+        .success();
+    sb.cmd()
+        .args(["hook", "test", "bad"])
+        .assert()
+        .code(1)
+        .stdout("out\n\n")
+        .stderr(predicate::str::contains("hook failed: "));
+}
+
 #[test]
 fn a_missing_agent_program_is_named_with_the_path_searched() {
     let sb = SeededStore::new();
@@ -680,4 +725,23 @@ fn a_hook_forwards_to_its_own_recipient_only() {
     sb.append_config("[hooks]\nallow_send = false\n");
     let refused = forward("receipts@example.com");
     assert!(refused.contains("forbids it to every hook"), "{refused}");
+}
+
+/// Such a file defines no hook, so nothing else would mention it.
+#[test]
+fn doctor_names_a_hook_file_it_cannot_read() {
+    let sb = SeededStore::new();
+    let dir = sb.dir().join("hooks");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("typo.toml"),
+        "name = \"typo\"\n[permissions]\ncommand = [\"inbox\"]\n",
+    )
+    .unwrap();
+    sb.cmd()
+        .args(["doctor", "--non-interactive"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("[!!] Hook file ignored: "))
+        .stderr(predicate::str::contains("unknown field `command`"));
 }

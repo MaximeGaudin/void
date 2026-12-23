@@ -575,3 +575,55 @@ async fn slot_missed_by_more_than_the_grace_is_skipped() {
     assert_eq!(exec.names(), ["morning"]);
     cancel.cancel();
 }
+
+/// 10:59:58, a schedule at 11:00, and a change to another hook that nobody
+/// has seen yet: the slot is not lost.
+#[tokio::test(start_paused = true)]
+async fn a_change_to_another_hook_does_not_lose_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at(utc(2025, 12, 22, 10, 59, 0));
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    crate::hooks::create_hook(dir.path(), &schedule_hook("hourly", "0 * * * *"), false).unwrap();
+    let r = dir_runner(dir.path(), &exec, &clock);
+    let cancel = CancellationToken::new();
+    r.start_schedules(cancel.clone());
+
+    tokio::time::sleep(Duration::from_millis(59_500)).await;
+    crate::hooks::create_hook(dir.path(), &message_hook("other", None), false).unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(exec.names(), ["hourly"]);
+    cancel.cancel();
+}
+
+/// A run that waits for others to end uses the hook as it is when it starts.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_schedule_sees_the_changes_to_its_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at(utc(2025, 12, 22, 10, 59, 58));
+    let exec = RecordingExecutor::with_delay(Duration::from_secs(300));
+    let edited = |name: &str| schedule_hook(name, "0 * * * *");
+    let create = |hook: &Hook, force| {
+        crate::hooks::create_hook(dir.path(), hook, force).unwrap();
+    };
+    create(&message_hook("busy", None), false);
+    create(&edited("disabled"), false);
+    create(&edited("edited"), false);
+    let r = dir_runner(dir.path(), &exec, &clock);
+    let cancel = CancellationToken::new();
+    r.start_schedules(cancel.clone());
+    for i in 0..2 {
+        let sent = clock.now().timestamp();
+        r.on_new_message(&message(&format!("m{i}"), "gmail", sent));
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(exec.names(), ["busy", "busy"], "both schedules wait");
+
+    crate::hooks::update_hook_enabled(dir.path(), "disabled", false).unwrap();
+    let mut hook = edited("edited");
+    hook.prompt.text = "new prompt".into();
+    create(&hook, true);
+    tokio::time::sleep(Duration::from_secs(900)).await;
+    let calls = exec.calls.lock().unwrap()[2..].to_vec();
+    assert_eq!(calls, [("edited".to_string(), "new prompt".to_string())]);
+    cancel.cancel();
+}

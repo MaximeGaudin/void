@@ -155,6 +155,8 @@ pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
 }
 
 pub(super) async fn run_delete(args: &DeleteEventArgs) -> anyhow::Result<()> {
+    // Google mails a cancellation to every guest, as for an update.
+    crate::service::guard::check_unknown_recipients(crate::context::config(), "calendar delete")?;
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
 
     connector.delete_event(&args.event_id, Some("all")).await?;

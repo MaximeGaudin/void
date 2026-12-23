@@ -44,6 +44,7 @@ fn run(env: &Env, hook: Option<&str>, args: &[&str]) -> (bool, String) {
     let mut cmd = Command::cargo_bin("void").expect("void binary");
     cmd.env_remove("VOID_HOOK")
         .env_remove("VOID_HOOK_CONFIG")
+        .env_remove("VOID_HOOK_STORE")
         .env_remove("VOID_MCP");
     if let Some(h) = hook {
         cmd.env("VOID_HOOK", h);
@@ -200,6 +201,7 @@ fn hook_marker_blocks_calendar_invitations() {
     for args in [
         &create[..],
         &["calendar", "update", "ev1", "--title", "T"][..],
+        &["calendar", "delete", "ev1"][..],
         &[
             "calendar",
             "respond",
@@ -284,4 +286,37 @@ fn a_hook_may_not_switch_to_another_config() {
     // Without --config, the agent gets the daemon's: its hook is found there.
     let out = agent(None);
     assert!(out.status.success(), "{out:?}");
+}
+
+/// Another store has neither the run nor its journal, and could be a file the
+/// agent downloaded.
+#[test]
+fn a_hook_may_not_switch_to_another_store() {
+    let env = env_with_config("");
+    let other = env_with_config("");
+    let agent = |args: &[&std::ffi::OsStr]| {
+        let mut cmd = Command::cargo_bin("void").expect("void binary");
+        cmd.env("VOID_HOOK", "h")
+            .env("VOID_HOOK_CONFIG", &env.config)
+            .env("VOID_HOOK_STORE", &other.store)
+            .arg("inbox")
+            .args(args);
+        cmd.output().expect("run void")
+    };
+    for args in [
+        &["--store".as_ref(), env.store.as_os_str()][..],
+        &["--local-store".as_ref()][..],
+    ] {
+        let out = agent(args);
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("a hook's agent may not use"), "{stderr}");
+    }
+    // Without --store, the agent gets the daemon's, not the config's.
+    let out = agent(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(other.store.join("void.db").exists());
+    assert!(!env.store.join("void.db").exists());
+    let same = agent(&["--store".as_ref(), other.store.as_os_str()]);
+    assert!(same.status.success(), "{same:?}");
 }
