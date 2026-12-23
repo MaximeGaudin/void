@@ -246,6 +246,8 @@ A hook agent reads messages written by other people, and any of them can contain
 
 So void blocks sending from hook agents by default. Every agent process a hook spawns gets a `VOID_HOOK=<hook name>` environment variable, and while it is set `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void linkedin invitations accept` and `ignore`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests an invitation or update) (and the matching MCP tools, when the agent talks to `void mcp`) fail with an error. Creating a draft is still allowed, so the safe pattern is: the agent drafts, you review and send.
 
+`void react` is not blocked: like archiving, it is a change, not a message an agent could put your data in. Your contacts do see the reaction. [`commands`, `connections` and `max_actions`](#permissions) apply to it.
+
 ```bash
 void gmail draft create --to alice@example.com --subject "Re: invoice" --body "..."
 ```
@@ -337,7 +339,7 @@ max_actions = 50
 
 | Key | Flag of `create` and `edit` | Effect |
 |---|---|---|
-| `commands` | `--allow-command` (repeatable) | The only void commands it may run. A group allows all of its commands: `gmail draft`. Hidden former spellings count as the command they stand for (`gmail forward` is `forward`) |
+| `commands` | `--allow-command` (repeatable) | The only void commands it may run. A group allows all of its commands: `gmail draft`. Hidden former spellings count as the command they stand for (`gmail forward` is `forward`). `react` also allows its former spelling `slack react`; a hook that lists `slack react` keeps it, for Slack only |
 | `connections` | `--allow-connection` (repeatable) | The only connections (accounts) it may read and change, by `id`. The others do not exist for it: `inbox`, `search`, `conversations` and `contacts` leave them out, and their messages are "not found". `doctor` and `hook log`, which cover all of them, are refused |
 | `allow_send`, `allowed_recipients` | `--allow-send`, `--allow-recipient` (repeatable) | See [Security: hooks and sending](#security-hooks-and-sending) |
 | `answer_invitations` | `--allow-invitation-answer` (repeatable) | Answers it may give to LinkedIn invitations, `accept` and `ignore`, without being allowed to send. See [Sorting LinkedIn invitations](#sorting-linkedin-invitations). Absent: guarded like sending |

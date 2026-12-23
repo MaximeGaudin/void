@@ -53,6 +53,8 @@ pub struct ConnectorPlugin {
     pub default_poll_interval_secs: Option<u64>,
     pub reply_id_style: ReplyIdStyle,
     pub supports_scheduling: bool,
+    /// The connector implements `Connector::react`.
+    pub supports_reactions: bool,
     /// Asks the user for new credentials during "Re-authenticate a
     /// connection" and stores them in the connection's settings. `None`:
     /// the generic flow (OAuth, pairing) re-runs authentication.
@@ -70,7 +72,7 @@ pub struct ConnectorPlugin {
 impl ConnectorPlugin {
     /// Defaults for the optional parts of a plugin, for struct-update syntax
     /// in `inventory::submit!` (`..ConnectorPlugin::DEFAULTS`): no session
-    /// files, no settings to validate, nothing extra to show, no scheduling,
+    /// files, no settings to validate, nothing extra to show, no scheduling or reactions,
     /// no daemon RPC, generic re-authentication. `id`, `aliases`,
     /// `menu_label`, `badge`, `build` and `setup` must always be given.
     pub const DEFAULTS: ConnectorPlugin = ConnectorPlugin {
@@ -81,6 +83,7 @@ impl ConnectorPlugin {
         default_poll_interval_secs: None,
         reply_id_style: ReplyIdStyle::MsgOnly,
         supports_scheduling: false,
+        supports_reactions: false,
         reauth_prompt: None,
         reauth: None,
         session_files: |_, _| Vec::new(),

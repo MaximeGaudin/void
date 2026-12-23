@@ -75,6 +75,10 @@ pub(crate) fn map_message_cached(
     if let (Some(meta), Some(tts)) = (metadata.as_mut(), msg.thread_ts.as_deref()) {
         meta["thread_ts"] = serde_json::Value::String(tts.to_string());
     }
+    // History lists every reaction: none means that they were all removed.
+    if let (Some(meta), true) = (metadata.as_mut(), msg.reactions.is_empty()) {
+        meta["reactions"] = serde_json::json!([]);
+    }
     let text = msg.text.clone().unwrap_or_default();
 
     let (body, media_type) = if !msg.files.is_empty() {
@@ -198,7 +202,7 @@ pub(crate) fn build_metadata(
     if !reactions.is_empty() {
         let r: Vec<serde_json::Value> = reactions
             .iter()
-            .map(|r| serde_json::json!({"name": r.name, "count": r.count}))
+            .map(|r| serde_json::json!({"name": r.name, "count": r.count, "users": r.users}))
             .collect();
         meta["reactions"] = serde_json::Value::Array(r);
     }

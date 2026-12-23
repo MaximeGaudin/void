@@ -4,6 +4,7 @@ mod connector_trait;
 mod extract;
 mod ids;
 mod media;
+mod reactions;
 mod send;
 mod sync;
 mod update_loop;

@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use crate::CONNECTOR_ID;
 
@@ -238,6 +239,27 @@ impl Connector for TelegramConnector {
 
         debug!(sent_id, reply_to = raw_msg_id, "telegram reply sent");
         Ok(sent_id)
+    }
+
+    async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
+        let reaction = super::reactions::wanted_reaction(request)?;
+        let external_id = &request.external_id;
+        let raw_msg_id = super::ids::parse_message_external_id(external_id, &self.config_id)
+            .map(|r| r.msg_id())
+            .ok_or_else(|| anyhow::anyhow!("invalid message ID: {external_id}"))?;
+        let conversation = &request.conversation_external_id;
+        let raw_chat_id: i64 = send::strip_telegram_prefix(conversation, &self.config_id)
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conversation}"))?;
+
+        let conn = self.op_client()?;
+        let client = &conn.client;
+        within(OP_TIMEOUT, "the reaction", async {
+            let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
+            let peer_ref = send::peer_ref(&peer).await?;
+            super::reactions::send(client, peer_ref, raw_msg_id, reaction).await
+        })
+        .await
     }
 
     async fn mark_read(

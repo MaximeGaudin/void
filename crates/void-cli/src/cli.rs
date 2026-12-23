@@ -61,6 +61,8 @@ pub(crate) enum Command {
     Send(commands::send::SendArgs),
     /// Reply to a message
     Reply(commands::reply::ReplyArgs),
+    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram)
+    React(commands::react::ReactArgs),
     /// Forward a message to another recipient
     Forward(commands::forward::ForwardArgs),
     /// Save a message's media or attachments to a file
@@ -418,6 +420,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Search(args)) => commands::search::run(args, !cli.no_context),
         Some(Command::Send(args)) => commands::send::run(args).await,
         Some(Command::Reply(args)) => commands::reply::run(args).await,
+        Some(Command::React(args)) => commands::react::run(args).await,
         Some(Command::Forward(args)) => commands::forward::run(args).await,
         Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Avatar(args)) => commands::avatar::run(args),

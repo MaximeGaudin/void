@@ -30,6 +30,8 @@ No external credentials needed.
 
 The sync daemon keeps the linked session in `unavailable` presence so contacts do not see you as permanently online (and phone push notifications keep working). Sending a message may briefly flip presence; void re-asserts unavailable shortly after.
 
+Reactions work in direct chats and groups (`void react`, see [Reactions](commands.md#reactions)), not in channels or on statuses.
+
 ## Telegram
 
 No external credentials are required to start.
@@ -38,6 +40,8 @@ No external credentials are required to start.
 2. Scan the QR code with your phone: **Telegram → Settings → Devices → Link Desktop Device**
 
 By default void identifies itself to Telegram with a built-in `api_id` / `api_hash` pair that was not registered for void. Telegram's API terms ask every client to use its own credentials and may limit accounts whose client behaves unlike the application those credentials belong to. To avoid that risk, register an application at <https://my.telegram.org/apps> and set its `api_id` / `api_hash` in the connection config (see [Configuration](configuration.md#connections)); they replace the built-in pair. The daemon logs a warning at start while the built-in pair is in use.
+
+Reactions are stored when Telegram announces them to void, which it does not always do for the messages of others in large groups. See [Reactions](commands.md#reactions).
 
 ## Slack
 
@@ -50,6 +54,17 @@ type = "slack"
 app_token = "xapp-1-..."
 user_token = "xoxp-..."
 ```
+
+### Reactions
+
+`void react` needs the user scope `reactions:write`, and reading reactions `reactions:read`; `void setup` asks for both. The reactions of others are stored live when the app also subscribes to the events `reaction_added` and `reaction_removed` (**Event Subscriptions → Subscribe to events on behalf of users**).
+
+A Slack app created with void 1.4.0 or earlier does not have these events:
+
+- With `app_id` and `config_refresh_token` in the connection, the sync daemon adds them when it starts, if the app has `reactions:read`.
+- Otherwise add them at <https://api.slack.com/apps>, and the scopes if they are missing. Reinstall the app when Slack asks for it; if that gives a new user token, put it in void with `void setup`.
+
+Without them, reactions are only read with the message when it is synced. `void react` works either way.
 
 ## Gmail & Google Calendar
 
@@ -99,6 +114,7 @@ type = "imessage"
 
 Conversations and senders show the name and picture saved in the Contacts app; numbers match however they were written. New messages arrive as soon as Messages stores them.
 
+- **Reactions** — tapbacks are read, with `is_from_me` for yours. void cannot send one: Messages gives other apps no way to, so `void react` is an error.
 - **Attachments** — `void download <message id> --out <path>`, with `--index N` for one file of `metadata.attachments`. void reads them from the folder of the Messages app, with no other permission, and refuses a path that leads outside it. A file that is only in iCloud gives an error: open the conversation in Messages to download it. Stickers and link previews are not listed.
 - **HEIC pictures**, the iPhone's default, are not displayed by most browsers: add `--convert jpeg`.
 - **After an update of `void`**, macOS may treat the new binary as another program and refuse access. Remove `void` from the Full Disk Access list and add it again: switching the old entry back on is not enough.

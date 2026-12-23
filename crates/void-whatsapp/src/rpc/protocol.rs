@@ -1,8 +1,9 @@
 //! JSON-RPC-style request/response types for the sync daemon IPC (WhatsApp,
-//! and send / reply / forward for every connector the daemon runs).
+//! and send / reply / forward / react for every connector the daemon runs).
 
 use serde::{Deserialize, Serialize};
 use void_core::models::MessageContent;
+use void_core::reactions::{ReactionChange, ReactionRequest};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest {
@@ -30,6 +31,11 @@ pub enum RpcMethod {
         to: String,
         #[serde(default, skip_serializing_if = "RpcEmailFields::is_empty")]
         email: RpcEmailFields,
+    },
+    /// Add or remove the user's reaction on a stored message.
+    React {
+        #[serde(flatten)]
+        request: ReactionRequest,
     },
     DownloadMedia {
         #[serde(flatten)]
@@ -146,6 +152,7 @@ pub enum RpcResponseBody {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcResult {
     MessageId { message_id: String },
+    Reacted { change: Option<ReactionChange> },
     MediaBytes { data_base64: String },
     FileWritten { path: String, bytes: u64 },
 }

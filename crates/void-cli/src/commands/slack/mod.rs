@@ -87,32 +87,30 @@ pub(crate) async fn download(
     super::download::save_numbered(out, downloaded)
 }
 
+/// `void slack react`: `void react` with an explicit workspace.
 async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
-    let cfg = load_config();
     let db = crate::context::open_db()?;
-
     let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-    crate::service::journal::message(0, &msg);
-
     if msg.connector != "slack" {
+        crate::service::journal::message(0, &msg);
         anyhow::bail!(
             "Message {} is from connector '{}', not slack.",
             args.message_id,
             msg.connector
         );
     }
-
-    let conv = db
-        .get_conversation(&msg.conversation_id)?
-        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
-
-    let connector = build_slack_connector(args.connection.as_deref(), cfg)?;
-    connector
-        .react(&conv.external_id, &msg.external_id, &args.emoji)
-        .await?;
+    let params = crate::service::writes::ReactParams {
+        message_id: &args.message_id,
+        emoji: Some(&args.emoji),
+        remove: false,
+        connection: args.connection.as_deref(),
+    };
+    let message_id =
+        crate::service::writes::react(&db, load_config(), &crate::context::store_path(), params)
+            .await?;
 
     eprintln!("Reacted with :{}: to message.", args.emoji);
-    crate::output::emit(serde_json::json!({ "message_id": msg.id, "emoji": args.emoji }))
+    crate::output::emit(serde_json::json!({ "message_id": message_id, "emoji": args.emoji }))
 }
 
 async fn run_edit(args: &EditArgs) -> anyhow::Result<()> {

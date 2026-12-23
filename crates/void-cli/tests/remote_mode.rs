@@ -275,3 +275,24 @@ fn gmail_thread_html_is_read_by_the_server() {
     let log = r.ssh_log();
     assert!(log.contains("--html") && log.contains("thread"), "{log}");
 }
+
+/// The server holds the sessions: a reaction is sent, and stored, there.
+#[test]
+fn react_is_proxied_to_the_server() {
+    let r = Remote::new(None);
+    let mut message = r.server_db().get_message("m1").unwrap().unwrap();
+    message.id = "im1".into();
+    message.external_id = "im1".into();
+    message.connector = "imessage".into();
+    r.server_db().upsert_message(&message).unwrap();
+    let out = r.void(&["react", "im1", "--emoji", "👍"]);
+    // The server is the one that says that this service cannot react.
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("iMessage cannot send reactions"),
+        "{}",
+        stderr(&out)
+    );
+    let log = r.ssh_log();
+    assert!(log.contains("react") && log.contains("👍"), "{log}");
+}

@@ -398,6 +398,10 @@ async fn dispatch_generic(
                 )
                 .await?
         }
+        RpcMethod::React { request } => {
+            let change = connector.react(&request).await?;
+            return Ok(RpcResult::Reacted { change });
+        }
         RpcMethod::DownloadMedia { .. } | RpcMethod::DownloadMediaToFile { .. } => {
             anyhow::bail!(
                 "media download through the daemon is only available for WhatsApp connections"
@@ -793,11 +797,23 @@ mod tests {
                 options.comment.unwrap_or("")
             ))
         }
+        async fn react(
+            &self,
+            request: &void_core::reactions::ReactionRequest,
+        ) -> anyhow::Result<Option<void_core::reactions::ReactionChange>> {
+            Ok(Some(void_core::reactions::ReactionChange::Single {
+                sender: request.sender.clone(),
+                aliases: vec![],
+                sender_name: None,
+                is_from_me: true,
+                emoji: request.emoji.clone(),
+            }))
+        }
     }
 
     /// Any connector can be served through the daemon endpoint (WA-16).
     #[tokio::test]
-    async fn generic_connector_handles_send_reply_forward_but_not_download() {
+    async fn generic_connector_handles_everything_but_download() {
         let handlers = RwLock::new(HashMap::new());
         handlers.write().await.insert(
             "echo".to_string(),
@@ -851,6 +867,21 @@ mod tests {
                 }
             }
         );
+        let reacted = call(RpcMethod::React {
+            request: void_core::reactions::ReactionRequest {
+                external_id: "m1".into(),
+                conversation_external_id: "c1".into(),
+                sender: "bob".into(),
+                is_from_me: false,
+                emoji: Some("eyes".into()),
+                remove: false,
+            },
+        })
+        .await;
+        // The change comes back whole over the wire.
+        let line = reacted.encode_line().unwrap();
+        assert_eq!(RpcResponse::decode_line(&line).unwrap(), reacted);
+        assert!(line.contains("eyes"), "{line}");
         let download = call(RpcMethod::DownloadMedia {
             params: crate::rpc::RpcDownloadParams {
                 direct_path: String::new(),

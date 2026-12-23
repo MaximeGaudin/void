@@ -173,6 +173,8 @@ impl SlackConnector {
             let mut complete = true;
             let mut all_messages = Vec::new();
             let mut cursor: Option<String> = None;
+            // A reaction stored after this is newer than the pages below.
+            let read_at = chrono::Utc::now().timestamp();
 
             loop {
                 match self
@@ -276,7 +278,10 @@ impl SlackConnector {
                 mapped.sort_by_key(|m| m.timestamp);
                 self.assign_group_context(db, &conversation.id, &conv.id, &mut mapped);
                 // One transaction per conversation page set.
-                let batch: Vec<Message> = mapped.iter().map(|m| self.flag_own(m)).collect();
+                let mut batch: Vec<Message> = mapped.iter().map(|m| self.flag_own(m)).collect();
+                for message in &mut batch {
+                    message.synced_at = Some(read_at);
+                }
                 db.upsert_messages(&batch)?;
                 progress.inc_secondary(batch.len() as u64);
                 if let Some(last) = all_messages.first() {
@@ -628,8 +633,15 @@ impl SlackConnector {
         self.download_message_files(&mut pending).await;
 
         for msg in &pending {
-            if let Some(ref meta) = msg.metadata {
-                if let Err(e) = db.update_message_metadata(&msg.id, meta) {
+            let files = msg.metadata.as_ref().and_then(|m| m.get("files"));
+            if let Some(files) = files {
+                // Only the files: a reaction can have arrived meanwhile.
+                let stored = db.edit_message_metadata(&msg.id, |meta| {
+                    if let Some(meta) = meta.as_object_mut() {
+                        meta.insert("files".into(), files.clone());
+                    }
+                });
+                if let Err(e) = stored {
                     warn!(message_id = %msg.id, error = %e, "failed to update metadata after file download");
                 }
             }

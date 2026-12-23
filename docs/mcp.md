@@ -57,10 +57,10 @@ Calendar, LinkedIn, GitHub, HN, Google News, Reddit, …) into one local inbox.
    `connector`/`connection`, or use `search` for a topic.
 2. **Understand** — call `messages` with the conversation id when you need
    thread context; use `conversations` / `contacts` / `channels` to orient.
-3. **Act** — `reply`, `send`, `edit`, or `forward` when a response is needed.
-   Draft email or Slack react via `run` (e.g. `["gmail","draft","create",...]`
-   or `["slack","react",...]`). Use named `edit` to revise a Slack message you
-   already sent (void ID or Slack permalink).
+3. **Act** — `reply`, `send`, `edit`, or `forward` when a response is needed,
+   `react` when an emoji is enough (Slack, WhatsApp, Telegram). Draft email via
+   `run` (e.g. `["gmail","draft","create",...]`). Use named `edit` to revise a
+   Slack message you already sent (void ID or Slack permalink).
 4. **Archive** — after handling, `archive` so the item leaves the inbox.
    Use `mute` for noisy channels you never want to see.
 5. **Done** — when `inbox` returns nothing, you are at Inbox Zero.
@@ -132,6 +132,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 |------|----------------|-------------|
 | `send` | `void send` | Send a message. Optional Gmail-only `cc` / `bcc` (comma-separated) and `signature` / `signature_from` (append the account HTML send-as signature). With `via: "ntfy"`, `to` is optional and `priority`, `click` and `tags` are available |
 | `reply` | `void reply` | Reply to a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` |
+| `react` | `void react` | Add an emoji reaction (`emoji`), or remove yours (`remove: true`, with `emoji` on Slack). Slack, WhatsApp and Telegram; an error on other services |
 | `edit` | `void slack edit` | Edit a Slack message you sent (`chat.update`). Accepts void message IDs (`{connection}-{channel}-{ts}`) or Slack permalinks. Slack-only. |
 | `forward` | `void forward` | Forward a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` (signature sits between comment and quote) |
 | `archive` | `void archive` | Archive by IDs or bulk `--before` |
@@ -142,7 +143,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 
 ### Tool annotations and send guardrails
 
-Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `forward`, `edit`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` changes the inbox but destroys nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.
+Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `react`, `forward`, `edit`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` changes the inbox but destroys nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
@@ -151,7 +152,7 @@ An agent that reads your messages through MCP can be steered by their content (p
 
 The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
 
-In-process write tools (`send`, `reply`, `edit`, `forward`, `archive`, `unarchive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
+In-process write tools (`send`, `reply`, `react`, `edit`, `forward`, `archive`, `unarchive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
 
 ## Architecture
 

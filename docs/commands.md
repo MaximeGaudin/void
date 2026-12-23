@@ -11,6 +11,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 - [Acting](#acting)
 - [Calendar](#calendar)
 - [Gmail](#gmail)
+- [Reactions](#reactions)
 - [Slack](#slack)
 - [WhatsApp, Telegram, LinkedIn](#whatsapp-telegram-linkedin)
 - [Connection settings](#connection-settings)
@@ -25,7 +26,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
 void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | channels
-void send | reply <id> | forward <id> | download <id>
+void send | reply <id> | react <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
 void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
@@ -96,7 +97,7 @@ A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:
 
 Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
 
-Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
+Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
 
 One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--tags`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
 
@@ -119,6 +120,7 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach, `--at <time>` to schedule delivery (Slack and ntfy only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
 | `void send --via ntfy --message <text>` | Send a push notification. `--to <topic>` (default: the topic of the connection), `--subject` (title), `--priority min\|low\|default\|high\|urgent`, `--click <url>`, `--tags <list>`, `--at <time>` (up to 3 days ahead). See [ntfy](connectors.md#ntfy) |
 | `void reply <id> --message <text>` | Reply to a message. `--in-thread` for threaded replies, `--file` to attach, `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
+| `void react <id> --emoji <emoji>` | Add your emoji reaction to a Slack, WhatsApp or Telegram message; `--remove` takes it back. See [Reactions](#reactions). On another service it is an error |
 | `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note (not on Telegram, whose forwards carry no text), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
 | `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media, iMessage attachments). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. `--convert jpeg` converts HEIC pictures and leaves other files unchanged (iMessage only). Uses the message's own connection unless `--connection` is given |
 | `void avatar <reference> --out <path>` | Save a profile picture kept in the store (`--out -` for stdout). `sender_avatar_url` of a message and `metadata.avatar_url` of a conversation hold either an `https://` link, to open directly, or a `void-avatar:...` reference for this command (iMessage, Telegram) |
@@ -196,13 +198,39 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 
 In remote store mode the server reads the thread: update it too (`void remote update`), older versions do not know `--html`.
 
+## Reactions
+
+```bash
+void react <id> --emoji 👍
+void react <id> --emoji thumbsup             # the same, by its short name
+void react <id> --emoji party_parrot         # a custom emoji, Slack only
+void react <id> --remove                     # WhatsApp and Telegram
+void react <id> --remove --emoji thumbsup    # Slack
+```
+
+`--emoji` is a character or a [Slack short name](https://github.com/iamcal/emoji-data), with or without colons. A skin tone is kept (`👍🏽`, or `thumbsup::skin-tone-4`), except on Telegram, which refuses it.
+
+- **Slack** — you can have several reactions on one message, so `--remove` needs `--emoji`. Adding a reaction you already have, or removing one you do not have, is not an error.
+- **WhatsApp** — a new reaction replaces the previous one. `--remove` ignores `--emoji`.
+- **Telegram** — as WhatsApp. Telegram only accepts the emojis of its own list, and fewer in some chats.
+
+Your reaction shows in `void messages` right away. `metadata.reactions` of a message lists them:
+
+| Service | Entry |
+|---------|-------|
+| Slack | `{"name": "eyes", "count": 2, "users": ["U…"], "is_from_me": true}`, one per emoji |
+| Telegram | `{"emoji": "👍", "count": 2, "users": ["…"], "is_from_me": true}`, one per emoji. `users` has the last people only, when Telegram names them. A custom emoji has `custom_emoji_id` instead of `emoji` |
+| WhatsApp, iMessage | `{"emoji": "👍", "sender": "…", "is_from_me": false}`, one per person (`sender_name` on WhatsApp) |
+
+An entry without `is_from_me` is one void does not know about: stored by an earlier version, or a reaction with too many people for the service to name them all.
+
 ## Slack
 
 All Slack subcommands accept `--connection <id>`.
 
 | Command | Description |
 |---------|-------------|
-| `void slack react <id> --emoji <name>` | Add an emoji reaction |
+| `void slack react <id> --emoji <name>` | Former spelling of [`void react`](#reactions), which can also remove a reaction |
 | `void slack edit <id> --message <text>` | Edit a message you sent |
 | `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
 | `void slack open --to <user>...` | Open a DM or group DM with one or more users |

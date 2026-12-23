@@ -188,8 +188,9 @@ fn every_outbound_tool_is_guarded_under_a_hook() {
     }
     for tool in &outbound {
         let name = tool["name"].as_str().unwrap();
-        if name == "archive" || name == "unarchive" {
-            // Archiving changes the user's own mailbox, not a recipient's.
+        if ["archive", "unarchive", "react"].contains(&name) {
+            // Archiving changes the user's own mailbox, not a recipient's; a
+            // reaction carries no content (the hook's permissions apply).
             continue;
         }
         let envelope = mcp.call(name, dummy_args(tool));
@@ -345,4 +346,25 @@ fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
     std::fs::remove_file(mcp.dir.path().join("hooks").join("triage.toml")).unwrap();
     let error = error_of(&mcp.call("inbox", json!({})));
     assert!(error.contains("no such hook"), "{error}");
+}
+
+#[test]
+fn react_is_a_tool_with_the_errors_of_the_command() {
+    use void_core::test_fixtures::{make_conversation, make_message};
+    let mut mcp = Mcp::start("[[connections]]\nid = \"im\"\ntype = \"imessage\"\n", None);
+    let db = void_core::db::Database::open(&mcp.dir.path().join("store").join("void.db")).unwrap();
+    let mut conversation = make_conversation("c1", "im", "C1");
+    conversation.connector = "imessage".into();
+    db.upsert_conversation(&conversation).unwrap();
+    let mut message = make_message("m1", "c1", "im", "hi", 1_700_000_000);
+    message.connector = "imessage".into();
+    db.upsert_message(&message).unwrap();
+
+    let named = mcp.call("react", json!({ "message_id": "m1", "emoji": "eyes" }));
+    assert!(
+        error_of(&named).contains("iMessage cannot send reactions"),
+        "{named}"
+    );
+    let run = mcp.call("run", json!({ "args": ["react", "m1", "--remove"] }));
+    assert!(error_of(&run).contains("cannot send reactions"), "{run}");
 }

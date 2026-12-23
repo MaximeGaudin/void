@@ -16,6 +16,7 @@ inventory::submit! {
         menu_label: "Telegram",
         badge: "TG",
         reply_id_style: ReplyIdStyle::ConvMsg,
+        supports_reactions: true,
         session_files,
         build,
         setup,

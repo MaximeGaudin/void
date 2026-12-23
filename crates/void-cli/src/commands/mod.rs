@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod messages;
 pub mod mute;
 pub mod pagination;
+pub mod react;
 pub mod reddit;
 pub mod remote;
 pub mod reply;

@@ -4,6 +4,7 @@ use tracing::debug;
 use crate::db::Database;
 use crate::error::DbError;
 use crate::models::Message;
+use crate::reactions;
 
 /// Insert or update a message. Returns `true` if the row was newly inserted.
 ///
@@ -14,6 +15,8 @@ use crate::models::Message;
 fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
     debug!(message_id = %msg.id, "upserting message");
     let now = chrono::Utc::now().timestamp();
+    let mut metadata = msg.metadata.clone();
+    reactions::drop_empty(&mut metadata);
     let inserted = conn.execute(
         "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
@@ -34,7 +37,7 @@ fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             msg.is_saved as i32,
             msg.reply_to_id,
             msg.media_type,
-            msg.metadata.as_ref().map(|v| v.to_string()),
+            metadata.map(|v| v.to_string()),
             msg.context_id,
         ],
     )?;
@@ -50,11 +53,10 @@ fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             )
             .optional()?
             .flatten();
-        let metadata = merge_local_metadata(
-            msg.metadata.as_ref(),
-            stored.and_then(|s| serde_json::from_str(&s).ok()).as_ref(),
-        )
-        .map(|v| v.to_string());
+        let stored: Option<serde_json::Value> = stored.and_then(|s| serde_json::from_str(&s).ok());
+        let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
+        reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
+        let metadata = metadata.map(|v| v.to_string());
         let updated = conn.execute(
             "UPDATE messages SET
                 body = ?3,
@@ -101,8 +103,8 @@ const LOCAL_KEYS: &[&str] = &["local_path", "download_skipped"];
 /// The connector's fresh metadata, with void's local keys carried over from the
 /// stored metadata wherever the fresh value does not set them.
 ///
-/// Server data (files, reactions, ...) is replaced as before, so removed items
-/// disappear. Objects are merged recursively; array elements are paired by their
+/// Server data (files, ...) is replaced as before, so removed items disappear;
+/// reactions follow [`reactions::merge_on_upsert`]. Objects are merged recursively; array elements are paired by their
 /// `id` field, or by position when neither side has ids.
 fn merge_local_metadata(
     fresh: Option<&serde_json::Value>,

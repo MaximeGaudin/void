@@ -184,7 +184,11 @@ pub fn check_command(ctx: &AgentContext, command: Option<&Command>) -> anyhow::R
         );
     }
     // Every tool of the MCP server is checked on its own.
-    if path != "mcp" && !permissions.allows_command(path) {
+    // `slack react` is the former spelling of `react`: allowing `react` allows
+    // both, and a hook that lists `slack react` still runs that spelling.
+    let allowed = permissions.allows_command(path)
+        || (path == "slack react" && permissions.allows_command("react"));
+    if path != "mcp" && !allowed {
         refuse!(
             "`{shown}` refused: the hook '{name}' lacks the permission. \
              \"{path}\" is not in `commands` of its [permissions]"
@@ -1053,6 +1057,7 @@ mod tests {
             ("search", No),
             ("send", Guarded),
             ("reply", Guarded),
+            ("react", RemoteNoPayload),
             ("forward", Guarded),
             ("download", No),
             ("avatar", No),
@@ -1284,6 +1289,20 @@ mod tests {
         assert!(refused(&ctx, "gmail forward m1 --to a@x.com").is_some());
         assert!(check_command(&hook_ctx(), None).is_ok());
         assert_eq!(refused(&AgentContext::default(), "setup"), None);
+    }
+
+    #[test]
+    fn react_allows_its_slack_spelling_but_not_the_reverse() {
+        let (new, old) = ("react m1 --remove", "slack react m1 --emoji eyes");
+        let ctx = ctx_with("commands = [\"react\"]");
+        assert_eq!(refused(&ctx, new), None);
+        assert_eq!(refused(&ctx, old), None);
+        assert!(refused(&ctx, "slack edit m1 --message x").is_some());
+        for listed in ["slack react", "slack"] {
+            let ctx = ctx_with(&format!("commands = [\"{listed}\"]"));
+            assert_eq!(refused(&ctx, old), None, "{listed}");
+            assert!(refused(&ctx, new).is_some(), "{listed}: Slack only");
+        }
     }
 
     #[test]

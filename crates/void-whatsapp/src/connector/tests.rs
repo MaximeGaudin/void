@@ -1937,6 +1937,57 @@ fn reactions_are_added_replaced_and_removed_per_sender() {
     assert!(db.find_message_by_external_id("c", "R1").unwrap().is_none());
 }
 
+/// The user's reaction sent by void, then again from the phone (under another
+/// of their addresses), then a history page: one entry, still theirs.
+#[test]
+fn our_own_reaction_is_stored_once_and_survives_syncs() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity {
+        phone_jid: Some("33600000000@s.whatsapp.net".into()),
+        lid_jid: Some("94004066660357@lid".into()),
+    };
+    for chat in ["120363@g.us", "33611111111@s.whatsapp.net"] {
+        let target = format!("T-{chat}");
+        let bob = "33611111111@s.whatsapp.net";
+        let message = live_info(&target, chat, bob, false, "Bob");
+        sync::handle_message(&db, "c", &text_msg("hi"), &message, &identity).unwrap();
+        let id = db
+            .find_message_by_external_id("c", &target)
+            .unwrap()
+            .unwrap()
+            .id;
+
+        // `void react` without the daemon: only the phone number is known.
+        let phone_only = OwnIdentity {
+            lid_jid: None,
+            ..identity.clone()
+        };
+        let sent = super::reaction::own_reaction(&phone_only, "c", None, Some("👍".into()));
+        db.apply_reaction_change(&id, &sent).unwrap();
+        let theirs = live_info("R1", chat, bob, false, "Bob");
+        sync::handle_message(&db, "c", &reaction_msg(&target, "😂"), &theirs, &identity).unwrap();
+        let ours = live_info("R2", chat, "94004066660357@lid", true, "Me");
+        sync::handle_message(&db, "c", &reaction_msg(&target, "👍"), &ours, &identity).unwrap();
+        sync::handle_message(&db, "c", &text_msg("hi"), &message, &identity).unwrap();
+
+        let stored = reactions_of(&db, &target);
+        let own: Vec<bool> = stored
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["is_from_me"].as_bool().unwrap())
+            .collect();
+        assert_eq!(own, [false, true], "{stored}");
+        assert_eq!(stored[1]["sender"], "94004066660357@lid");
+
+        let gone = live_info("R3", chat, "94004066660357@lid", true, "Me");
+        sync::handle_message(&db, "c", &reaction_msg(&target, ""), &gone, &identity).unwrap();
+        let stored = reactions_of(&db, &target);
+        assert_eq!(stored.as_array().unwrap().len(), 1);
+        assert_eq!(stored[0]["emoji"], "😂");
+    }
+}
+
 #[test]
 fn reaction_to_an_unknown_message_is_ignored() {
     let db = void_core::db::Database::open_in_memory().unwrap();

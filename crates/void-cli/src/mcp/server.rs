@@ -16,6 +16,7 @@ use crate::commands::forward::ForwardArgs;
 use crate::commands::inbox::{ConversationsArgs, InboxArgs};
 use crate::commands::messages::MessagesArgs;
 use crate::commands::mute::MuteArgs;
+use crate::commands::react::ReactArgs;
 use crate::commands::reply::ReplyArgs;
 use crate::commands::search::SearchArgs;
 use crate::commands::send::SendArgs;
@@ -44,7 +45,7 @@ impl VoidMcpServer {
 struct HealthToolParams {}
 
 // The write tools take the CLI's own parameter structs too (CLI-23):
-// `SendArgs`, `ReplyArgs`, `ForwardArgs`, `EditArgs`, `ArchiveArgs`,
+// `SendArgs`, `ReplyArgs`, `ReactArgs`, `ForwardArgs`, `EditArgs`, `ArchiveArgs`,
 // `UnarchiveArgs` and `MuteArgs`. CLI-only fields are `#[serde(skip)]`, and `cc`/`bcc` keep the
 // tools' comma-separated string.
 
@@ -490,6 +491,32 @@ impl VoidMcpServer {
     }
 
     #[tool(
+        description = "Add an emoji reaction to a message, or remove yours with remove=true. Slack, WhatsApp and Telegram.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn react(&self, params: Parameters<ReactArgs>) -> Result<CallToolResult, McpError> {
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        let command = Command::React(params.0.clone());
+        match recorded(
+            &command,
+            params.0.execute(&db, ctx.config(), &ctx.store_path()),
+        )
+        .await
+        {
+            Ok(data) => Ok(tool_ok(data)),
+            Err(e) => Ok(tool_err(e)),
+        }
+    }
+
+    #[tool(
         description = "Edit a Slack message you sent (chat.update). Accepts void message IDs or Slack permalinks. Slack-only.",
         annotations(
             read_only_hint = false,
@@ -669,6 +696,7 @@ mod tests {
             "run",
             "send",
             "reply",
+            "react",
             "edit",
             "forward",
             "archive",
@@ -1024,12 +1052,14 @@ mod tests {
             assert_eq!(a.read_only_hint, Some(true), "{name} read_only_hint");
             assert_ne!(a.destructive_hint, Some(true), "{name} destructive_hint");
         }
-        for name in ["send", "reply", "forward", "edit", "archive", "mute", "run"] {
+        for name in [
+            "send", "reply", "react", "forward", "edit", "archive", "mute", "run",
+        ] {
             let a = annotations(name);
             assert_eq!(a.read_only_hint, Some(false), "{name} read_only_hint");
             assert_eq!(a.destructive_hint, Some(true), "{name} destructive_hint");
         }
-        for name in ["send", "reply", "forward", "run"] {
+        for name in ["send", "reply", "react", "forward", "run"] {
             assert_eq!(
                 annotations(name).open_world_hint,
                 Some(true),

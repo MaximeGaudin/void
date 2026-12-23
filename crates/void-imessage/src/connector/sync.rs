@@ -16,6 +16,7 @@ use tracing::{error, info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll;
+use void_core::reactions::ReactionChange;
 
 use super::contacts::{ContactBook, Contacts};
 use super::store::{self, AttachmentKind, ImessageRow, StoreError};
@@ -848,28 +849,16 @@ fn apply_tapback(db: &Database, connection_id: &str, row: &ImessageRow) -> anyho
     } else {
         row.handle.clone().unwrap_or_default()
     };
-    let mut meta = original
-        .metadata
-        .clone()
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    let reactions = meta
-        .as_object_mut()
-        .expect("object checked above")
-        .entry("reactions")
-        .or_insert_with(|| serde_json::json!([]));
-    if !reactions.is_array() {
-        *reactions = serde_json::json!([]);
-    }
-    let list = reactions.as_array_mut().expect("array checked above");
-    list.retain(|r| r.get("sender").and_then(|s| s.as_str()) != Some(sender.as_str()));
-    if (2000..=2007).contains(&row.associated_type) {
-        list.push(serde_json::json!({
-            "emoji": tapback_emoji(row.associated_type),
-            "sender": sender,
-        }));
-    }
-    db.update_message_metadata(&original.id, &meta)?;
+    let change = ReactionChange::Single {
+        sender,
+        aliases: Vec::new(),
+        sender_name: None,
+        is_from_me: row.is_from_me,
+        emoji: (2000..=2007)
+            .contains(&row.associated_type)
+            .then(|| tapback_emoji(row.associated_type).to_string()),
+    };
+    db.apply_reaction_change(&original.id, &change)?;
     Ok(())
 }
 

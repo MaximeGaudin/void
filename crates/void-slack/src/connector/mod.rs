@@ -27,6 +27,8 @@ mod download_tests;
 #[cfg(test)]
 mod mapping_tests;
 #[cfg(test)]
+mod reaction_tests;
+#[cfg(test)]
 mod saved_tests;
 #[cfg(test)]
 mod socket_tests;
@@ -280,13 +282,6 @@ impl SlackConnector {
             .lock()
             .map(|token| token.is_some())
             .unwrap_or(false)
-    }
-
-    /// `ts` may be a bare Slack ts or a stored `<channel>:<ts>` external id.
-    pub async fn react(&self, channel: &str, ts: &str, emoji: &str) -> anyhow::Result<()> {
-        self.api
-            .reactions_add(channel, ids::message_ts(ts), emoji)
-            .await
     }
 
     pub async fn edit_message(

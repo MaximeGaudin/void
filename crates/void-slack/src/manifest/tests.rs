@@ -280,7 +280,7 @@ fn manifest_with_user_scopes(scopes: &[&str]) -> serde_json::Value {
 fn directory_events_are_added_only_with_users_read() {
     let mut granted = manifest_with_user_scopes(&["channels:history", "users:read"]);
     patch_event_subscriptions(&mut granted);
-    assert!(add_directory_events(&mut granted));
+    assert!(add_optional_events(&mut granted));
     let events = granted
         .pointer("/settings/event_subscriptions/user_events")
         .unwrap()
@@ -289,17 +289,35 @@ fn directory_events_are_added_only_with_users_read() {
     for e in ["message.channels", "message.im", "user_change", "team_join"] {
         assert!(events.iter().any(|v| v == e), "{e}");
     }
-    assert!(!add_directory_events(&mut granted), "idempotent");
+    assert!(!add_optional_events(&mut granted), "idempotent");
 
     let mut missing = manifest_with_user_scopes(&["channels:history"]);
     patch_event_subscriptions(&mut missing);
-    assert!(!add_directory_events(&mut missing));
+    assert!(!add_optional_events(&mut missing));
     let events = missing
         .pointer("/settings/event_subscriptions/user_events")
         .unwrap()
         .as_array()
         .unwrap();
     assert!(!events.iter().any(|v| v == "user_change"));
+}
+
+#[test]
+fn reaction_events_are_added_only_with_reactions_read() {
+    let mut granted = manifest_with_user_scopes(&["reactions:read", "reactions:write"]);
+    assert!(add_optional_events(&mut granted));
+    assert_eq!(
+        granted.pointer("/settings/event_subscriptions/user_events"),
+        Some(&serde_json::json!([
+            "message.im",
+            "reaction_added",
+            "reaction_removed"
+        ]))
+    );
+    assert!(!add_optional_events(&mut granted), "idempotent");
+    assert!(!add_optional_events(&mut manifest_with_user_scopes(&[
+        "reactions:write"
+    ])));
 }
 
 #[tokio::test]

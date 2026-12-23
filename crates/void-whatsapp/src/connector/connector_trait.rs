@@ -8,6 +8,7 @@ use wa_rs::types::events::Event;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::*;
+use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use crate::CONNECTOR_ID;
 
@@ -138,5 +139,11 @@ impl Connector for WhatsAppConnector {
     ) -> anyhow::Result<String> {
         self.ensure_connected().await?;
         self.reply_via_sync(message_id, content, in_thread).await
+    }
+
+    async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
+        super::reaction::reaction_emoji(request)?;
+        self.ensure_connected().await?;
+        Ok(Some(self.react_via_sync(request).await?))
     }
 }

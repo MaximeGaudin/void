@@ -8,10 +8,12 @@ use wa_rs_proto::whatsapp::{Conversation as WaConversation, Message as WaMessage
 
 use void_core::db::Database;
 use void_core::models::*;
+use void_core::reactions::ReactionChange;
 
 use super::avatars;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
 use super::jid_alias;
+use super::reaction::own_reaction;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 
 /// Returns true for system/protocol messages that have no user-visible content.
@@ -546,64 +548,30 @@ fn handle_reaction(
         .and_then(|k| k.id.as_ref())
         .ok_or_else(|| anyhow::anyhow!("reaction has no target message key"))?;
 
-    let emoji = reaction.text.as_deref().unwrap_or("");
-    let sender = if info.source.is_from_me {
-        own_identity.own_sender(connection_id)
+    let emoji = reaction.text.clone().filter(|text| !text.is_empty());
+    let name = Some(info.push_name.as_str()).filter(|name| !name.is_empty());
+    let change = if info.source.is_from_me {
+        own_reaction(own_identity, connection_id, name, emoji)
     } else {
-        info.source.sender.to_non_ad().to_string()
-    };
-    let sender_name = if info.push_name.is_empty() {
-        sender.clone()
-    } else {
-        info.push_name.clone()
+        let sender = info.source.sender.to_non_ad().to_string();
+        let sender_name = name.unwrap_or(&sender).to_string();
+        ReactionChange::Single {
+            aliases: jid_alias::lookup(db, connection_id, &sender)
+                .into_iter()
+                .collect(),
+            sender,
+            sender_name: Some(sender_name),
+            is_from_me: false,
+            emoji,
+        }
     };
 
     let Some(original) = db.find_message_by_external_id(connection_id, target_id)? else {
         debug!(target_id, "reaction target message not found, skipping");
         return Ok(());
     };
-
-    let mut meta = original
-        .metadata
-        .clone()
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    // Ensure metadata is an object; if not (e.g. corrupted data), use empty object
-    if !meta.is_object() {
-        meta = serde_json::json!({});
-    }
-    let obj = meta
-        .as_object_mut()
-        .expect("metadata is object after check");
-    let reactions_value = obj
-        .entry("reactions")
-        .or_insert_with(|| serde_json::json!([]));
-    if !reactions_value.is_array() {
-        *reactions_value = serde_json::json!([]);
-    }
-    let reactions = reactions_value
-        .as_array_mut()
-        .expect("reactions is array after check");
-
-    // Remove any existing reaction from the same sender
-    reactions.retain(|r| r.get("sender").and_then(|s| s.as_str()) != Some(&sender));
-
-    // Empty emoji means reaction removed; non-empty means add/replace
-    if !emoji.is_empty() {
-        reactions.push(serde_json::json!({
-            "emoji": emoji,
-            "sender": sender,
-            "sender_name": sender_name,
-        }));
-    }
-
-    db.update_message_metadata(&original.id, &meta)?;
-    debug!(
-        target_id,
-        emoji,
-        sender = %sender,
-        "updated reaction on message"
-    );
+    db.apply_reaction_change(&original.id, &change)?;
+    debug!(target_id, "updated reaction on message");
     Ok(())
 }
 

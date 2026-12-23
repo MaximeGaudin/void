@@ -17,15 +17,16 @@ const EXPECTED_USER_EVENTS: &[&str] = &[
     "message.mpim",
 ];
 
-/// Events that keep the live user directory current (SLK-12). Slack only
-/// accepts them when the app holds the `users:read` user scope, which `void
-/// setup` asks for (and `users.list` needs anyway); they are added only when
-/// the exported manifest shows that scope, and dropped again if Slack still
-/// refuses the update, so they can never block the message-event repair.
-const DIRECTORY_USER_EVENTS: &[&str] = &["user_change", "team_join"];
-
-/// User scope required by [`DIRECTORY_USER_EVENTS`].
-const DIRECTORY_EVENTS_SCOPE: &str = "users:read";
+/// Events that are useful but not required, by the user scope Slack demands
+/// for them: they keep the live user directory (SLK-12) and the reactions of
+/// stored messages current. `void setup` asks for these scopes; the events are
+/// added only when the exported manifest shows the scope, and dropped again if
+/// Slack still refuses the update, so they can never block the message-event
+/// repair.
+const OPTIONAL_USER_EVENTS: &[(&str, &[&str])] = &[
+    ("users:read", &["user_change", "team_join"]),
+    ("reactions:read", &["reaction_added", "reaction_removed"]),
+];
 
 // ---------------------------------------------------------------------------
 // Low-level Slack API calls
@@ -206,26 +207,27 @@ pub(crate) fn grants_user_scope(manifest: &serde_json::Value, scope: &str) -> bo
         .is_some_and(|scopes| scopes.iter().any(|s| s.as_str() == Some(scope)))
 }
 
-/// Add [`DIRECTORY_USER_EVENTS`] to the user events when the app holds
-/// `users:read`. Returns whether the manifest changed.
-pub(crate) fn add_directory_events(manifest: &mut serde_json::Value) -> bool {
-    if !grants_user_scope(manifest, DIRECTORY_EVENTS_SCOPE) {
-        return false;
-    }
+/// Add the [`OPTIONAL_USER_EVENTS`] whose scope the app holds to the user
+/// events. Returns whether the manifest changed.
+pub(crate) fn add_optional_events(manifest: &mut serde_json::Value) -> bool {
+    let wanted: Vec<&str> = OPTIONAL_USER_EVENTS
+        .iter()
+        .filter(|(scope, _)| grants_user_scope(manifest, scope))
+        .flat_map(|(_, events)| events.iter().copied())
+        .collect();
     let Some(events) = manifest
         .pointer_mut("/settings/event_subscriptions/user_events")
         .and_then(|v| v.as_array_mut())
     else {
         return false;
     };
-    let mut changed = false;
-    for event in DIRECTORY_USER_EVENTS {
+    let before = events.len();
+    for event in wanted {
         if !events.iter().any(|e| e.as_str() == Some(event)) {
             events.push(serde_json::Value::String(event.to_string()));
-            changed = true;
         }
     }
-    changed
+    events.len() > before
 }
 
 // ---------------------------------------------------------------------------
@@ -302,13 +304,13 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
     let events_present = has_expected_events(&manifest);
     patch_event_subscriptions(&mut manifest);
     let required_only = manifest.clone();
-    if add_directory_events(&mut manifest) {
+    if add_optional_events(&mut manifest) {
         if let Err(e) =
             update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await
         {
             info!(
                 connection_id,
-                "manifest update with user directory events refused ({e:#}); retrying without them"
+                "manifest update with user directory and reaction events refused ({e:#}); retrying without them"
             );
             update_manifest_with_url(&http, base_url, &rotated.token, app_id, &required_only)
                 .await?;

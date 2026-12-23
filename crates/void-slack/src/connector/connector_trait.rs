@@ -7,6 +7,7 @@ use tracing::{debug, info, warn};
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::*;
+use void_core::reactions::{ReactionChange, ReactionRequest};
 
 use crate::CONNECTOR_ID;
 
@@ -234,6 +235,31 @@ impl Connector for SlackConnector {
                 Ok(reply_ts)
             }
         }
+    }
+
+    async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
+        let Some(emoji) = request.emoji.as_deref() else {
+            anyhow::bail!("Slack needs --emoji to know which reaction to remove");
+        };
+        let name = void_core::emoji::to_name(emoji)?;
+        info!(connection_id = %self.connection_id, message_id = %request.external_id, name, remove = request.remove, "changing Slack reaction");
+
+        let channel = &request.conversation_external_id;
+        let ts = super::ids::message_ts(&request.external_id);
+        let changed = if request.remove {
+            self.api.reactions_remove(channel, ts, &name).await?
+        } else {
+            self.api.reactions_add(channel, ts, &name).await?
+        };
+        // Only the store needs the user's id: the reaction is already done.
+        self.load_self_user_id().await;
+        Ok(self.self_user_id.get().map(|user| ReactionChange::Named {
+            name,
+            user: user.clone(),
+            is_from_me: true,
+            added: !request.remove,
+            changed,
+        }))
     }
 
     async fn forward(
