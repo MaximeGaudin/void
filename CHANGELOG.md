@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WhatsApp** — messages edited or deleted for everyone after they were received are updated or deleted in the store too. A group message deleted by an admin is deleted once WhatsApp confirms that they are an admin.
 - **WhatsApp** — the text sent with a document (`--file` and `--message`) is no longer lost: it is the document's caption. With an audio file, which cannot have one, it follows as a second message.
 - **Sync** — when a send, reply, forward or reaction through the daemon fails, the error says why, as it does without the daemon.
+- **WhatsApp** — without the daemon, a second send, reply, reaction or download from the same `void mcp` no longer fails with "WhatsApp disconnected before connecting". The connection is closed after each one, so it cannot disturb a daemon started later.
 - **WhatsApp** — a quoted reply (`void reply --in-thread`) carries the author and the text of the message it quotes.
 - **WhatsApp** — the reactions of messages imported with the history are imported too.
 - **WhatsApp** — history received while messages arrive no longer resets the name, date and unread count of a conversation.

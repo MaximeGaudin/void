@@ -982,6 +982,20 @@ fn text_content(body: &str) -> MessageContent {
 /// is false and its noise socket slot is empty. This is the dead-socket state
 /// the 2026-09-11 failure sent into.
 async fn disconnected_client() -> Arc<wa_rs::client::Client> {
+    client_with(crate::transport::WebSocketTransportFactory::new(), None).await
+}
+
+/// A client that can be run without reaching WhatsApp: nothing listens on its
+/// address, and the version it announces is given instead of downloaded.
+pub(super) async fn offline_client() -> Arc<wa_rs::client::Client> {
+    let nowhere = crate::transport::WebSocketTransportFactory::to("ws://127.0.0.1:1");
+    client_with(nowhere, Some((2, 3000, 0))).await
+}
+
+async fn client_with(
+    transport: crate::transport::WebSocketTransportFactory,
+    version: Option<(u32, u32, u32)>,
+) -> Arc<wa_rs::client::Client> {
     use wa_rs::store::persistence_manager::PersistenceManager;
     use wa_rs::store::traits::Backend;
 
@@ -1001,9 +1015,9 @@ async fn disconnected_client() -> Arc<wa_rs::client::Client> {
     );
     let (client, _sync_rx) = wa_rs::client::Client::new(
         pm,
-        Arc::new(crate::transport::WebSocketTransportFactory::new()),
+        Arc::new(transport),
         Arc::new(wa_rs_ureq_http::UreqHttpClient::new()),
-        None,
+        version,
     )
     .await;
     client

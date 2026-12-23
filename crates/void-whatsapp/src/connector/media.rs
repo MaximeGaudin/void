@@ -516,14 +516,15 @@ impl WhatsAppConnector {
         file_length: u64,
         media_type_str: &str,
     ) -> Result<Vec<u8>, crate::error::WhatsAppError> {
-        self.ensure_connected()
+        let connection = self
+            .connect()
             .await
-            .map_err(|e| crate::error::WhatsAppError::Connection(e.to_string()))?;
+            .map_err(|e| crate::error::WhatsAppError::Connection(format!("{e:#}")))?;
         // Clone the client out of the mutex: the transfer can take minutes.
         let client = self.client.lock().await.clone().ok_or_else(|| {
             crate::error::WhatsAppError::Connection("WhatsApp not connected".into())
         })?;
-        download_media_with_client(
+        let data = download_media_with_client(
             &client,
             direct_path,
             media_key_b64,
@@ -532,7 +533,9 @@ impl WhatsAppConnector {
             file_length,
             media_type_str,
         )
-        .await
+        .await;
+        connection.close().await;
+        data
     }
 
     /// Download media straight into the absolute path `out` without holding
@@ -543,13 +546,16 @@ impl WhatsAppConnector {
         params: &crate::rpc::RpcDownloadParams,
         out: &std::path::Path,
     ) -> Result<u64, crate::error::WhatsAppError> {
-        self.ensure_connected()
+        let connection = self
+            .connect()
             .await
-            .map_err(|e| crate::error::WhatsAppError::Connection(e.to_string()))?;
+            .map_err(|e| crate::error::WhatsAppError::Connection(format!("{e:#}")))?;
         let client = self.client.lock().await.clone().ok_or_else(|| {
             crate::error::WhatsAppError::Connection("WhatsApp not connected".into())
         })?;
-        download_params_to_path(&client, params, out).await
+        let written = download_params_to_path(&client, params, out).await;
+        connection.close().await;
+        written
     }
 }
 

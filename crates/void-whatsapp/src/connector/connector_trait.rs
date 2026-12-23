@@ -32,8 +32,8 @@ impl Connector for WhatsAppConnector {
         // wa-rs keeps "run the initial full sync" in memory only.)
         let db = self.store_for_connection();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-        let bot_future = self.host(db, Some(tx)).await?.run().await?;
-        self.await_ready(bot_future, &mut rx, true).await
+        let mut bot_task = self.host(db, Some(tx)).await?.run().await?;
+        self.await_ready(&mut bot_task, &mut rx, true).await
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
@@ -119,8 +119,10 @@ impl Connector for WhatsAppConnector {
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
-        self.ensure_connected().await?;
-        self.send_via_sync(to, content).await
+        let connection = self.connect().await?;
+        let sent = self.send_via_sync(to, content).await;
+        connection.close().await;
+        sent
     }
 
     /// Reply to a WhatsApp message. `message_id` format: `chat_jid:wa_msg_id`.
@@ -131,13 +133,17 @@ impl Connector for WhatsAppConnector {
         content: MessageContent,
         in_thread: bool,
     ) -> anyhow::Result<String> {
-        self.ensure_connected().await?;
-        self.reply_via_sync(message_id, content, in_thread).await
+        let connection = self.connect().await?;
+        let sent = self.reply_via_sync(message_id, content, in_thread).await;
+        connection.close().await;
+        sent
     }
 
     async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         super::reaction::reaction_emoji(request)?;
-        self.ensure_connected().await?;
-        Ok(Some(self.react_via_sync(request).await?))
+        let connection = self.connect().await?;
+        let change = self.react_via_sync(request).await;
+        connection.close().await;
+        change.map(Some)
     }
 }
