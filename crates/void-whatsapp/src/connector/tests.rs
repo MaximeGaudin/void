@@ -2657,3 +2657,36 @@ fn an_edited_caption_keeps_the_download_metadata() {
     assert_eq!(message.media_type.as_deref(), Some("image"));
     assert!(message.metadata.unwrap()["media_key"].is_string());
 }
+
+// -- history chunks and what is already stored --
+
+#[test]
+fn a_history_chunk_does_not_reset_a_live_conversation() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    seed_conversation(&db, BOB, "Bob", 4);
+    live(&db, "NEW", BOB, BOB, &text_msg("now"));
+    let before = db
+        .get_conversation(&format!("wa_c_{BOB}"))
+        .unwrap()
+        .unwrap();
+    assert!(before.last_message_at > Some(1_700_000_000));
+    let after = |chunk: &wa_rs_proto::whatsapp::Conversation| {
+        sync::store_conversation(&db, "c", &own_identity(), chunk).unwrap();
+        db.get_conversation(&format!("wa_c_{BOB}"))
+            .unwrap()
+            .unwrap()
+    };
+
+    let mut chunk = history_chat(BOB, vec![history_msg("OLD", BOB, text_msg("then"))]);
+    let merged = after(&chunk);
+    assert_eq!(merged.name, before.name);
+    assert_eq!(merged.last_message_at, before.last_message_at);
+    assert_eq!(merged.unread_count, 4);
+
+    // What the chunk does say is taken.
+    chunk.name = Some("Robert".into());
+    chunk.unread_count = Some(0);
+    let merged = after(&chunk);
+    assert_eq!(merged.name.as_deref(), Some("Robert"));
+    assert_eq!(merged.unread_count, 0);
+}

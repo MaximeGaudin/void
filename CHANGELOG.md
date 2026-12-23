@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **WhatsApp** — messages edited or deleted for everyone after they were received are updated or deleted in the store too. A group message deleted by an admin is deleted once WhatsApp confirms that they are an admin.
+- **WhatsApp** — history received while messages arrive no longer resets the name, date and unread count of a conversation.
 - **WhatsApp** — group messages that WhatsApp sends again together with an encryption key are no longer dropped.
 - **iMessage** — a reaction with an emoji of your choice is stored with that emoji instead of the word `emoji`.
 - **iMessage** — changing a tapback no longer loses the new one when Messages writes the removal of the old one last.

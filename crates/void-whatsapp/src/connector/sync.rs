@@ -84,6 +84,7 @@ fn store_conversation_quiet(
     let is_group = chat_jid.ends_with("@g.us");
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
 
+    let existing = db.get_conversation(&conv_id)?;
     let last_ts = conv
         .messages
         .iter()
@@ -91,7 +92,15 @@ fn store_conversation_quiet(
         .max()
         .map(|t| t as i64);
 
-    let conv_name = conv.name.clone().unwrap_or_else(|| chat_jid.clone());
+    // History comes in chunks, also while live messages are stored: a chunk
+    // that does not say the name or the unread count must not reset them.
+    let stored = existing.as_ref();
+    let conv_name = conv
+        .name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| stored.and_then(|c| c.name.clone()))
+        .unwrap_or_else(|| chat_jid.clone());
     let is_self = own_identity.is_self_chat(chat_jid);
     let conversation = Conversation {
         id: conv_id.clone(),
@@ -104,11 +113,13 @@ fn store_conversation_quiet(
             conv_name
         }),
         kind: conversation_kind(is_group, is_self),
-        last_message_at: last_ts,
-        unread_count: conv.unread_count.unwrap_or(0) as i64,
+        last_message_at: last_ts.max(stored.and_then(|c| c.last_message_at)),
+        unread_count: conv
+            .unread_count
+            .map_or_else(|| stored.map_or(0, |c| c.unread_count), i64::from),
         is_muted: false,
         // Keeps the picture set by `avatars`.
-        metadata: db.get_conversation(&conv_id)?.and_then(|c| c.metadata),
+        metadata: existing.and_then(|c| c.metadata),
     };
     db.upsert_conversation(&conversation)?;
 
