@@ -14,7 +14,7 @@ cargo test --locked       # exactly what CI runs
 CI (`.github/workflows/ci.yml`) also runs, on every push and PR:
 
 - **fmt** — `cargo fmt --all --check`
-- **check** matrix — clippy `-D warnings` + tests on ubuntu / windows / macOS, all `--locked`
+- **check** matrix — clippy `-D warnings` + tests on ubuntu / windows, and macOS on `main` only (not on pull requests), all `--locked`
 - **msrv** — `cargo check` on the declared MSRV (pinned in `Cargo.toml` `rust-version`); fails when a dependency raises the real floor, signalling a bump is needed
 - **deny** — `cargo deny check` (license allow-list + RUSTSEC advisories)
 - **coverage** — `cargo llvm-cov`; fails when a crate drops below its line-coverage floor (`.github/scripts/coverage-floor.py`), then uploads to Codecov (best-effort)
