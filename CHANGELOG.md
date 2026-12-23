@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Security** — a network error while checking the Gmail push permission no longer writes the Google access token to the log and to the status that `void doctor` and the MCP `health` tool show. If you use Gmail push and share your logs, delete the old ones.
 - **Security** — an error in `config.toml` is reported by line, column and reason: it quoted the faulty line, which can hold a token.
+- **Security** — an error in a hook file, or a text where `config.toml` expects something else, no longer quotes the value: `allowed_recipients` can hold the topic of an ntfy connection, which works like a password. The log and `void doctor` showed it.
 - **Gmail** — mail that arrives while the computer sleeps, while `void sync` restarts, or just before the hourly inbox refresh now fires `new_message` hooks (still subject to `max_message_age_secs`).
 - **Gmail** — a long email whose text could not be downloaded at first (server error, network) is now downloaded at the next poll, instead of keeping its short preview as its text for good.
 - **Gmail** — a network failure while reading the changes no longer delays a new email, or the archive of a thread, until the next hourly refresh.
