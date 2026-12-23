@@ -38,7 +38,7 @@ pub(crate) struct Cli {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Interactive setup wizard — configure all connectors
-    Setup,
+    Setup(crate::ui::UiArgs),
     /// Sync messages in the background: start, stop, restart, status, clear
     Sync(commands::sync::SyncCli),
     /// Check configuration and connectivity
@@ -270,7 +270,7 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     if context::is_remote() {
-        if matches!(cli.command, Some(Command::Setup)) {
+        if matches!(cli.command, Some(Command::Setup(_))) {
             context::ensure_local_setup_allowed()?;
         } else if matches!(cli.command, Some(Command::Sync(_))) {
             context::ensure_local_sync_allowed()?;
@@ -317,8 +317,29 @@ pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
-    let base_level = if cli.verbose { "debug" } else { "warn" };
-    let filter = format!("{base_level},wa_rs::handlers::notification=error,html5ever=error");
+    let ui = match &cli.command {
+        Some(Command::Setup(args)) => Some(args),
+        Some(Command::Doctor(args)) => Some(&args.ui),
+        Some(Command::Update(args)) => Some(&args.ui),
+        _ => None,
+    };
+    if cli.verbose || ui.is_some_and(crate::ui::UiArgs::is_plain) {
+        // Log lines would land in the middle of a list being redrawn.
+        crate::ui::use_plain_text();
+    }
+    // On a terminal these two show each problem themselves, in place.
+    let shows_problems =
+        matches!(cli.command, Some(Command::Setup(_) | Command::Doctor(_))) && crate::ui::styled();
+    let base_level = match (cli.verbose, shows_problems) {
+        (true, _) => "debug",
+        // They report each problem themselves, in its place on screen.
+        (false, true) => "off",
+        (false, false) => "warn",
+    };
+    let filter = match base_level {
+        "off" => "off".to_string(),
+        level => format!("{level},wa_rs::handlers::notification=error,html5ever=error"),
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -330,7 +351,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         .init();
 
     match &cli.command {
-        Some(Command::Setup) => commands::setup::run().await,
+        Some(Command::Setup(_)) => commands::setup::run().await,
         Some(Command::Sync(args)) => commands::sync::run(&args.to_args()).await,
         Some(Command::Doctor(args)) => commands::doctor::run(args).await,
         Some(Command::Inbox(args)) => commands::inbox::run(args, !cli.no_context),

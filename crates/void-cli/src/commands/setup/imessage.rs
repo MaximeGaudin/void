@@ -3,17 +3,18 @@ use void_core::models::ConnectorType;
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::prompt_default;
+use crate::ui::{self, say};
 
 pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
-    eprintln!("💬  iMESSAGE (macOS)");
-    eprintln!();
-    eprintln!("Indexes the local Messages history (iMessage and SMS) for search.");
-    eprintln!("Can also send: void never writes to the Messages database directly,");
-    eprintln!("but drives Messages.app via AppleScript and confirms sends against it.");
+    ui::service(void_imessage::CONNECTOR_ID, "💬  iMESSAGE (macOS)")?;
+    say!();
+    say!("Indexes the local Messages history (iMessage and SMS) for search.");
+    say!("Can also send: void never writes to the Messages database directly,");
+    say!("but drives Messages.app via AppleScript and confirms sends against it.");
 
     if !cfg!(target_os = "macos") {
-        eprintln!();
-        eprintln!("This connector only works on macOS. Skipping.");
+        say!();
+        say!("This connector only works on macOS. Skipping.");
         return Ok(());
     }
 
@@ -22,13 +23,13 @@ pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Re
         return Ok(());
     };
 
-    eprintln!();
-    eprintln!("Reading the Messages database requires Full Disk Access.");
-    eprintln!("System Settings > Privacy & Security > Full Disk Access, then add");
-    eprintln!("the binary that runs void (your terminal, or the daemon's launcher).");
-    eprintln!();
-    eprintln!("Without it, void sees the file but macOS refuses the read, and");
-    eprintln!("`void health` will say so explicitly.");
+    say!();
+    say!("Reading the Messages database requires Full Disk Access.");
+    say!("System Settings > Privacy & Security > Full Disk Access, then add");
+    say!("the binary that runs void (your terminal, or the daemon's launcher).");
+    say!();
+    say!("Without it, void sees the file but macOS refuses the read, and");
+    say!("`void health` will say so explicitly.");
 
     let default_path = void_imessage::connector_default_db_path()
         .map(|p| p.to_string_lossy().into_owned())
@@ -38,8 +39,8 @@ pub(crate) fn setup_imessage(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Re
     // Report the permission state now rather than letting the first sync fail
     // in the background where nobody is watching.
     match std::fs::metadata(&db_path) {
-        Ok(_) => eprintln!("\n✓ Found the Messages database."),
-        Err(e) => eprintln!("\n⚠️  Could not stat {db_path}: {e}"),
+        Ok(_) => say!("\n✓ Found the Messages database."),
+        Err(e) => say!("\n⚠️  Could not stat {db_path}: {e}"),
     }
 
     let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "imessage")?;

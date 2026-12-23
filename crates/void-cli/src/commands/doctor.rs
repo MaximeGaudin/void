@@ -2,9 +2,10 @@ use clap::Args;
 
 use crate::commands::connector_factory;
 use crate::commands::mute::run_one_time_legacy_mute_migration;
-use crate::commands::setup::prompt::confirm_default_yes;
+use crate::commands::setup::prompt::{back_is_no, confirm_default_yes};
 use crate::connectors;
-use void_core::config::VoidConfig;
+use crate::ui::{self, say, UiArgs};
+use void_core::config::{ConnectionConfig, VoidConfig};
 use void_core::db::Database;
 
 #[derive(Debug, Args)]
@@ -12,19 +13,30 @@ pub struct DoctorArgs {
     /// Report issues and exit with status 1 (skip interactive re-auth prompts)
     #[arg(long)]
     pub non_interactive: bool,
+    #[command(flatten)]
+    pub(crate) ui: UiArgs,
 }
 
 pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
-    eprintln!("void doctor: checking system health...\n");
+    if ui::styled() {
+        if args.non_interactive {
+            ui::title("doctor");
+        } else {
+            ui::opening("doctor").await;
+        }
+        ui::section("System");
+    } else {
+        eprintln!("void doctor: checking system health...\n");
+    }
 
     let mut issues = 0usize;
     let config_path = crate::context::client_config_path();
 
     if config_path.exists() {
-        eprintln!("[OK] Config file: {}", config_path.display());
+        say!("[OK] Config file: {}", config_path.display());
     } else {
-        eprintln!("[!!] No config file found at {}", config_path.display());
-        eprintln!("     Run `void setup` to create one.");
+        say!("[!!] No config file found at {}", config_path.display());
+        ui::detail(5, "Run `void setup` to create one.");
         issues += 1;
         return finish(args.non_interactive, issues);
     }
@@ -33,22 +45,22 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         return run_remote_doctor(args, &mut issues).await;
     }
 
-    eprintln!("[OK] Version: void {}", env!("CARGO_PKG_VERSION"));
+    say!("[OK] Version: void {}", env!("CARGO_PKG_VERSION"));
 
     let cfg = match VoidConfig::load(&config_path) {
         Ok(c) => {
-            eprintln!("[OK] Config file parses correctly");
+            say!("[OK] Config file parses correctly");
             // Typos and wrong types parse, then silently fall back to defaults.
             if let Ok(diagnostics) = connectors::config_diagnostics(&config_path) {
                 for d in diagnostics {
-                    eprintln!("[!!] Config: {d}");
+                    say!("[!!] Config: {d}");
                     issues += 1;
                 }
             }
             c
         }
         Err(e) => {
-            eprintln!("[!!] Config parse error: {e}");
+            say!("[!!] Config parse error: {e}");
             issues += 1;
             return finish(args.non_interactive, issues);
         }
@@ -57,11 +69,11 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     let mut cfg = cfg;
 
     if let Err(e) = connectors::validate_all_connections(&cfg) {
-        eprintln!("[!!] Connection settings invalid: {e}");
+        say!("[!!] Connection settings invalid: {e}");
         issues += 1;
     }
     for problem in crate::commands::setup::connection_ops::connection_id_problems(&cfg) {
-        eprintln!("[!!] {problem}");
+        say!("[!!] {problem}");
         issues += 1;
     }
 
@@ -71,30 +83,30 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     let db_path = crate::context::get().db_path();
     let db = match open_existing_db(&db_path) {
         Ok(Some(db)) => {
-            eprintln!("[OK] Database: {}", db_path.display());
+            say!("[OK] Database: {}", db_path.display());
             match run_one_time_legacy_mute_migration(&mut cfg, &db, &config_path) {
                 Ok(0) => {}
                 Ok(count) => {
-                    eprintln!(
+                    say!(
                         "[OK] Migrated {count} muted conversation(s) from database into config.toml"
                     );
                 }
                 Err(e) => {
-                    eprintln!("[!!] Failed to migrate legacy mutes to config: {e}");
+                    say!("[!!] Failed to migrate legacy mutes to config: {e}");
                     issues += 1;
                 }
             }
             Some(db)
         }
         Ok(None) => {
-            eprintln!(
+            say!(
                 "[--] Database not created yet: {} (run `void sync`)",
                 db_path.display()
             );
             None
         }
         Err(e) => {
-            eprintln!("[!!] Database error: {e}");
+            say!("[!!] Database error: {e}");
             issues += 1;
             None
         }
@@ -102,19 +114,25 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
 
     let store_path = crate::context::store_path();
     if let Some(pid) = void_core::sync::daemon_pid(&store_path) {
-        eprintln!("[OK] Sync daemon running (pid {pid})");
+        say!("[OK] Sync daemon running (pid {pid})");
     } else if void_core::sync::daemon_running(&store_path) {
-        eprintln!("[OK] Sync daemon running");
+        say!("[OK] Sync daemon running");
     } else {
-        eprintln!("[--] Sync daemon not running");
+        say!("[--] Sync daemon not running");
     }
 
-    eprintln!();
+    if ui::styled() {
+        ui::section("Connections");
+    } else {
+        eprintln!();
+    }
     if cfg.connections.is_empty() {
-        eprintln!("[!!] No connections configured");
+        say!("[!!] No connections configured");
         issues += 1;
     } else {
-        eprintln!("[OK] {} connection(s) configured:", cfg.connections.len());
+        if !ui::styled() {
+            say!("[OK] {} connection(s) configured:", cfg.connections.len());
+        }
 
         // All checks run at once (each with its own timeout), so one slow or
         // unreachable service no longer adds up with the others; results are
@@ -124,47 +142,73 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
             let built = connector_factory::build_connector(conn_config, &store_path);
             checks.spawn(async move {
                 let outcome = match built {
-                    Err(e) => Err(format!("ERROR BUILDING ({e})")),
+                    Err(e) => Outcome::bad("ERROR BUILDING", e),
                     Ok(connector) => {
                         match tokio::time::timeout(HEALTH_CHECK_TIMEOUT, connector.health_check())
                             .await
                         {
-                            Err(_) => Err(format!(
-                                "ERROR (no answer within {}s)",
-                                HEALTH_CHECK_TIMEOUT.as_secs()
-                            )),
-                            Ok(Err(e)) => Err(format!("ERROR ({e})")),
-                            Ok(Ok(status)) if status.ok => Ok(format!("OK ({})", status.message)),
-                            Ok(Ok(status)) => Err(format!("FAILED ({})", status.message)),
+                            Err(_) => Outcome::bad(
+                                "ERROR",
+                                format!("no answer within {}s", HEALTH_CHECK_TIMEOUT.as_secs()),
+                            ),
+                            Ok(Err(e)) => Outcome::bad("ERROR", e),
+                            Ok(Ok(status)) => Outcome {
+                                ok: status.ok,
+                                word: if status.ok { "OK" } else { "FAILED" },
+                                message: status.message,
+                            },
                         }
                     }
                 };
                 (idx, outcome)
             });
         }
-        let mut outcomes: Vec<Option<Result<String, String>>> = vec![None; cfg.connections.len()];
-        while let Some(joined) = checks.join_next().await {
-            if let Ok((idx, outcome)) = joined {
-                outcomes[idx] = Some(outcome);
+        let mut outcomes: Vec<Option<Outcome>> = cfg.connections.iter().map(|_| None).collect();
+        let mut live = ui::styled().then(ui::Live::default);
+        let mut frames = ui::frames();
+        loop {
+            tokio::select! {
+                joined = checks.join_next() => match joined {
+                    None => break,
+                    Some(Ok((idx, outcome))) => outcomes[idx] = Some(outcome),
+                    Some(Err(_)) => {}
+                },
+                _ = frames.tick(), if live.is_some() => {
+                    if let Some(live) = &mut live {
+                        let spinner = live.spinner();
+                        let rows: Vec<String> = cfg
+                            .connections
+                            .iter()
+                            .zip(&outcomes)
+                            .map(|(c, o)| connection_row(&cfg, c, o.as_ref(), &spinner).0)
+                            .collect();
+                        live.draw(&rows);
+                    }
+                }
             }
+        }
+        if let Some(live) = &mut live {
+            live.clear();
         }
 
         let mut failed_connections = Vec::new();
         let daemon_running = void_core::sync::daemon_running(&store_path);
         for (conn_config, outcome) in cfg.connections.iter().zip(outcomes) {
-            let outcome = outcome.unwrap_or_else(|| Err("ERROR (check panicked)".into()));
-            match outcome {
-                Ok(line) => eprintln!(
-                    "     - {} ({}): {line}",
-                    conn_config.id, conn_config.connector_type
-                ),
-                Err(line) => {
-                    eprintln!(
-                        "     - {} ({}): {line}",
-                        conn_config.id, conn_config.connector_type
-                    );
-                    failed_connections.push(conn_config.clone());
+            let outcome = outcome.unwrap_or_else(|| Outcome::bad("ERROR", "check panicked"));
+            if ui::styled() {
+                let (row, cut) = connection_row(&cfg, conn_config, Some(&outcome), "");
+                eprintln!("{row}");
+                if cut {
+                    ui::detail(0, &outcome.message);
                 }
+            } else {
+                eprintln!(
+                    "     - {} ({}): {} ({})",
+                    conn_config.id, conn_config.connector_type, outcome.word, outcome.message
+                );
+            }
+            if !outcome.ok {
+                failed_connections.push(conn_config.clone());
             }
             // Gmail IMAP IDLE / Calendar channels, as the daemon saved them.
             if let Some(push) = crate::service::health::push_health(
@@ -174,27 +218,37 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                 chrono::Utc::now().timestamp(),
             ) {
                 let mark = if push.problem { "[!!] " } else { "" };
-                eprintln!("         {mark}push: {}", push.text);
+                if !ui::styled() {
+                    eprintln!("         {mark}push: {}", push.text);
+                } else if push.problem {
+                    say!("    [!!] push {}", push.text);
+                } else if push.text != "off" {
+                    ui::detail(0, &format!("push {}", push.text));
+                }
                 issues += usize::from(push.problem);
             }
         }
 
         if !failed_connections.is_empty() {
-            eprintln!("\n[!!] Some connections failed health checks.");
+            say!("\n[!!] Some connections failed health checks.");
             issues += failed_connections.len();
             let interactive =
                 !args.non_interactive && std::io::IsTerminal::is_terminal(&std::io::stdin());
             if !interactive && !args.non_interactive {
-                eprintln!("     stdin is not a terminal; re-authenticate with `void setup`.");
+                ui::detail(
+                    5,
+                    "stdin is not a terminal; re-authenticate with `void setup`.",
+                );
             }
             if interactive {
                 let mut cfg_mut = cfg.clone();
                 for conn_config in failed_connections {
-                    if confirm_default_yes(&format!(
+                    let answer = confirm_default_yes(&format!(
                         "Would you like to re-authenticate connection '{}'?",
                         conn_config.id
-                    ))? {
-                        eprintln!("Re-authenticating {}...", conn_config.id);
+                    ));
+                    if back_is_no(answer)? {
+                        say!("Re-authenticating {}...", conn_config.id);
                         if let Some(idx) = cfg_mut
                             .connections
                             .iter()
@@ -208,7 +262,7 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                             )
                             .await
                             {
-                                eprintln!("  ✗ Error during re-authentication: {}", e);
+                                say!("  ✗ Error during re-authentication: {}", e);
                             }
                         }
                     }
@@ -218,24 +272,25 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     }
 
     if let Some(ref db) = db {
-        eprintln!();
         let conv_count = db.count_conversations().unwrap_or(0);
         let msg_count = db
             .recent_messages(None, None, 1, true, true)
             .map(|m| m.len())
             .unwrap_or(0);
         let event_count = db.count_events().unwrap_or(0);
+        let filled = |n: i64| if n > 0 { "yes" } else { "empty" };
 
-        eprintln!("Database stats:");
-        eprintln!("  Conversations: {conv_count}");
-        eprintln!(
-            "  Messages:      {}",
-            if msg_count > 0 { "yes" } else { "empty" }
-        );
-        eprintln!(
-            "  Events:        {}",
-            if event_count > 0 { "yes" } else { "empty" }
-        );
+        if ui::styled() {
+            ui::section("Database");
+            say!("[OK] Conversations: {conv_count}");
+            say!("[OK] Messages: {}", filled(msg_count as i64));
+            say!("[OK] Events: {}", filled(event_count));
+        } else {
+            eprintln!("\nDatabase stats:");
+            eprintln!("  Conversations: {conv_count}");
+            eprintln!("  Messages:      {}", filled(msg_count as i64));
+            eprintln!("  Events:        {}", filled(event_count));
+        }
     }
 
     let hooks_dir = crate::context::hooks_dir();
@@ -247,13 +302,18 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         &|name| created.get(name).copied(),
     );
 
-    if let Some(latest) = crate::commands::update::check_for_update().await {
+    if let Some(latest) = ui::busy(
+        "Looking for a newer version…",
+        crate::commands::update::check_for_update(),
+    )
+    .await
+    {
         let cmd = if crate::commands::update::current_exe_is_homebrew_managed() {
             "brew upgrade void"
         } else {
             "void update"
         };
-        eprintln!(
+        say!(
             "\n[note] void {latest} is available (you have {}). Run `{cmd}`.",
             env!("CARGO_PKG_VERSION")
         );
@@ -263,19 +323,21 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
 }
 
 async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Result<()> {
-    eprintln!("[OK] Store mode: remote");
-    eprintln!(
+    say!("[OK] Store mode: remote");
+    say!(
         "[OK] Local client version: void {}",
         env!("CARGO_PKG_VERSION")
     );
-    eprintln!(
+    say!(
         "[OK] Local client profile: {} (no [[connections]] here is expected)",
         crate::context::client_config_path().display()
     );
 
     let mut remote_host = "remote host".to_string();
     let mut remote_version: Option<String> = None;
-    match crate::context::get().remote_status() {
+    // Over SSH, so off this thread for the spinner to turn.
+    let status = tokio::task::spawn_blocking(|| crate::context::get().remote_status());
+    match ui::busy("Asking the remote host…", status).await? {
         Ok(status) => {
             if let Some(host) = status.get("host").and_then(|v| v.as_str()) {
                 remote_host = host.to_string();
@@ -289,15 +351,15 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if ssh_ok {
-                eprintln!("[OK] SSH connection to remote host");
+                say!("[OK] SSH connection to remote host");
             } else {
-                eprintln!("[!!] Cannot reach remote host via SSH");
+                say!("[!!] Cannot reach remote host via SSH");
                 *issues += 1;
             }
 
             match &remote_version {
-                Some(v) => eprintln!("[OK] Remote host version: void {v}"),
-                None => eprintln!("[--] Remote host version: unknown (could not resolve `void --version` over SSH)"),
+                Some(v) => say!("[OK] Remote host version: void {v}"),
+                None => say!("[--] Remote host version: unknown (could not resolve `void --version` over SSH)"),
             }
 
             let daemon = status
@@ -305,18 +367,18 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if daemon {
-                eprintln!("[OK] Remote sync daemon appears running");
+                say!("[OK] Remote sync daemon appears running");
             } else {
-                eprintln!("[!!] Remote sync daemon not running");
+                say!("[!!] Remote sync daemon not running");
                 *issues += 1;
             }
 
             if let Some(age) = status.get("database_age_secs").and_then(|v| v.as_u64()) {
-                eprintln!("[OK] Local database snapshot age: {age}s");
+                say!("[OK] Local database snapshot age: {age}s");
             }
         }
         Err(e) => {
-            eprintln!("[!!] Remote status error: {e}");
+            say!("[!!] Remote status error: {e}");
             *issues += 1;
         }
     }
@@ -324,16 +386,20 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
     let mut conv_count = 0i64;
     let snapshot = match crate::context::open_db() {
         Ok(db) => {
-            eprintln!(
+            say!(
                 "[OK] Local database snapshot: {}",
                 crate::context::get().db_path().display()
             );
             conv_count = db.count_conversations().unwrap_or(0);
-            eprintln!("  Conversations: {conv_count}");
+            if ui::styled() {
+                say!("[OK] Conversations: {conv_count}");
+            } else {
+                eprintln!("  Conversations: {conv_count}");
+            }
             Some(db)
         }
         Err(e) => {
-            eprintln!("[!!] Database snapshot error: {e}");
+            say!("[!!] Database snapshot error: {e}");
             *issues += 1;
             None
         }
@@ -354,8 +420,9 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
     );
     super::hook::warn_local_hooks_ignored(&crate::context::hooks_dir());
 
+    ui::section("Server configuration");
     let cache_config = crate::context::store_path().join("config.toml");
-    eprintln!("[--] Cached server config: {}", cache_config.display());
+    say!("[--] Cached server config: {}", cache_config.display());
 
     // Read the raw cached config to detect if the server file is actually a Mac remote stub.
     // The context normalizes store.mode to Local after loading, so we must check the raw file.
@@ -370,28 +437,30 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
     let cfg = crate::context::config();
 
     if raw_is_client_stub {
-        eprintln!(
+        say!(
             "[WARN] Server config on {remote_host} is the Mac remote profile, not a full void config"
         );
-        eprintln!(
-            "       Put [[connections]] on the server at ~/.config/void/config.toml (tokens, accounts)."
+        ui::detail(
+            7,
+            "Put [[connections]] on the server at ~/.config/void/config.toml (tokens, accounts).",
         );
-        eprintln!(
-            "       Keep only [store.remote] on this Mac at {}.",
-            crate::context::client_config_path().display()
+        ui::detail(
+            7,
+            &format!(
+                "Keep only [store.remote] on this Mac at {}.",
+                crate::context::client_config_path().display()
+            ),
         );
         if conv_count > 0 {
-            eprintln!(
-                "       Snapshot has {conv_count} conversations (daemon is using older in-memory config)."
-            );
+            ui::detail(7, &format!("Snapshot has {conv_count} conversations (daemon is using older in-memory config)."));
         } else {
             *issues += 1;
         }
     } else if cfg.connections.is_empty() {
-        eprintln!("[!!] Cached server config has no [[connections]]");
+        say!("[!!] Cached server config has no [[connections]]");
         *issues += 1;
     } else {
-        eprintln!(
+        say!(
             "[OK] {} connection(s) in cached server config (connector checks run on server)",
             cfg.connections.len()
         );
@@ -399,7 +468,7 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
 
     if let Some(remote_version) = remote_version {
         if let Some(latest) = crate::commands::update::check_newer_than(&remote_version).await {
-            eprintln!(
+            say!(
                 "\n[note] void {latest} is available (remote host has {remote_version}). Run `void remote update`."
             );
         }
@@ -448,8 +517,78 @@ fn open_existing_db(path: &std::path::Path) -> anyhow::Result<Option<Database>> 
     Ok(Some(Database::open(path)?))
 }
 
+/// Result of one connection's check.
+struct Outcome {
+    ok: bool,
+    /// How the plain output says it.
+    word: &'static str,
+    message: String,
+}
+
+impl Outcome {
+    fn bad(word: &'static str, message: impl std::fmt::Display) -> Self {
+        Self {
+            ok: false,
+            word,
+            message: message.to_string(),
+        }
+    }
+}
+
+/// `✓ name  Service  message` on one line, and whether the message was cut.
+/// Without an outcome yet, `spinner` stands for the mark.
+fn connection_row(
+    cfg: &VoidConfig,
+    conn: &ConnectionConfig,
+    outcome: Option<&Outcome>,
+    spinner: &str,
+) -> (String, bool) {
+    use ui::{paint, room, truncate, width, Role};
+    let connector = conn.connector_type.as_str();
+    let service = |c: &ConnectionConfig| width(ui::label_of(c.connector_type.as_str()));
+    let widest = |f: &dyn Fn(&ConnectionConfig) -> usize| {
+        cfg.connections.iter().map(f).max().unwrap_or(0).min(32)
+    };
+    let id = truncate(&conn.id, 32);
+    let id_gap = widest(&|c| width(&c.id)) - width(&id) + 3;
+    let service_gap = widest(&service) - service(conn) + 3;
+    let mark = match outcome {
+        None => spinner.to_string(),
+        Some(o) if o.ok => paint(Role::Success, "✓"),
+        Some(_) => paint(Role::Error, "✗"),
+    };
+    let message = outcome.map_or(String::new(), |o| ui::sanitize(&o.message));
+    let used = 2 + width(&id) + id_gap + service(conn) + service_gap;
+    let mut left = room(used);
+    let cut = width(&message) > left;
+    if cut && outcome.is_some_and(|o| !o.ok) {
+        // Shown in full below the row.
+        left = 0;
+    }
+    (
+        format!(
+            "{}{mark} {id}{}{}{}{}",
+            ui::MARGIN,
+            " ".repeat(id_gap),
+            paint(Role::Connector(connector), ui::label_of(connector)),
+            " ".repeat(service_gap),
+            paint(Role::Dim, &truncate(&message, left)),
+        ),
+        cut && left == 0,
+    )
+}
+
 fn finish(non_interactive: bool, issues: usize) -> anyhow::Result<()> {
-    eprintln!("\nDoctor check complete.");
+    if ui::styled() {
+        match issues {
+            0 => say!("\n✓ No problem found."),
+            1 => say!("\n✗ 1 problem found."),
+            n => say!("\n✗ {n} problems found."),
+        }
+        eprintln!();
+    } else {
+        eprintln!("\nDoctor check complete.");
+    }
     if non_interactive && issues > 0 {
         anyhow::bail!("doctor found {issues} issue(s)");
     }

@@ -5,22 +5,23 @@ use void_core::models::ConnectorType;
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{prompt, prompt_default};
+use crate::ui::{self, say};
 
 pub(crate) fn setup_hackernews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
-    eprintln!("📰  HACKER NEWS");
-    eprintln!();
-    eprintln!("Monitors Hacker News for stories matching your keywords.");
-    eprintln!("Matching stories appear in your inbox (read-only, no auth needed).");
+    ui::service(void_hackernews::CONNECTOR_ID, "📰  HACKER NEWS")?;
+    say!();
+    say!("Monitors Hacker News for stories matching your keywords.");
+    say!("Matching stories appear in your inbox (read-only, no auth needed).");
 
     let hn_type = ConnectorType::from_static(void_hackernews::CONNECTOR_ID);
     let Some(slot) = begin_setup(cfg, hn_type, "Hacker News", add_only)? else {
         return Ok(());
     };
 
-    eprintln!();
-    eprintln!("Enter keywords to watch (comma-separated).");
-    eprintln!("Stories whose title contains any of these keywords will land in your inbox.");
-    eprintln!("Leave empty to get all stories above the minimum score.");
+    say!();
+    say!("Enter keywords to watch (comma-separated).");
+    say!("Stories whose title contains any of these keywords will land in your inbox.");
+    say!("Leave empty to get all stories above the minimum score.");
     let kw_input = prompt("Keywords: ")?;
     let keywords: Vec<String> = kw_input
         .split(',')
@@ -28,8 +29,8 @@ pub(crate) fn setup_hackernews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
         .filter(|s| !s.is_empty())
         .collect();
 
-    eprintln!();
-    eprintln!("Minimum score for a story to appear in your inbox.");
+    say!();
+    say!("Minimum score for a story to appear in your inbox.");
     let min_score_input = prompt_default("Minimum score", "100")?;
     let min_score: u32 = min_score_input.parse().unwrap_or(100);
 
@@ -47,6 +48,6 @@ pub(crate) fn setup_hackernews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
     };
 
     finish_setup(cfg, slot, connection);
-    eprintln!("  ✓ Hacker News configured (no authentication needed).");
+    say!("  ✓ Hacker News configured (no authentication needed).");
     Ok(())
 }

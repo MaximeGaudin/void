@@ -8,6 +8,7 @@ use void_core::config::{
 use void_core::connector::Connector;
 
 use super::{ConnectorPlugin, SetupCtx};
+use crate::ui::say;
 
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 120;
 
@@ -32,8 +33,8 @@ inventory::submit! {
 fn reauth_prompt(connection: &mut ConnectionConfig) -> anyhow::Result<()> {
     use crate::commands::setup::prompt::prompt_secret_keep;
 
-    eprintln!("  Create a classic token (ghp_...) with the `notifications` scope, plus `repo`");
-    eprintln!("  for private repositories: https://github.com/settings/tokens");
+    say!("  Create a classic token (ghp_...) with the `notifications` scope, plus `repo`");
+    say!("  for private repositories: https://github.com/settings/tokens");
     let current = settings_string(&connection.settings, "token").unwrap_or_default();
     let token = prompt_secret_keep("GitHub Personal Access Token", &current)?;
     if !token.trim().is_empty() {

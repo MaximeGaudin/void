@@ -8,6 +8,7 @@ use void_core::config::{
 use void_core::connector::Connector;
 
 use super::{ConnectorPlugin, ReplyIdStyle, SetupCtx};
+use crate::ui::say;
 
 inventory::submit! {
     ConnectorPlugin {
@@ -32,8 +33,8 @@ fn reauth_prompt(connection: &mut ConnectionConfig) -> anyhow::Result<()> {
     use crate::commands::setup::prompt::{prompt_default, prompt_secret_keep};
     use void_core::config::{settings_set_opt_string, settings_set_string};
 
-    eprintln!("  You need to provide your Slack tokens again.");
-    eprintln!("  (Press Enter to keep the existing value; tokens are not echoed)");
+    say!("  You need to provide your Slack tokens again.");
+    say!("  (Press Enter to keep the existing value; tokens are not echoed)");
 
     let current = |key: &str| settings_string(&connection.settings, key).unwrap_or_default();
     let user_token = prompt_secret_keep("User OAuth Token (xoxp-...)", &current("user_token"))?;
