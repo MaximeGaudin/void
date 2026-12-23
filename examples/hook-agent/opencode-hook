@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+// Run opencode the way void runs a hook's agent: the options of Claude Code
+// on the command line, the prompt on stdin, and a stream-json `result` record
+// on stdout. Options after them (`extra_args` of the hook) go to opencode:
+// `--extra-arg --model --extra-arg openrouter/<provider>/<model>`.
+
+const { spawn } = require("node:child_process");
+const { createInterface } = require("node:readline");
+
+const args = process.argv.slice(2);
+const turns = args.indexOf("--max-turns");
+const extra = args.slice(turns + 2);
+const steps = Number(args[turns + 1]);
+
+const opencode = spawn("opencode", ["run", "--format", "json", ...extra], {
+  // stdin is passed on: opencode reads the prompt there.
+  stdio: ["inherit", "pipe", "inherit"],
+  env: {
+    ...process.env,
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ agent: { build: { steps } } }),
+  },
+});
+
+let answer = "";
+let error = "";
+createInterface({ input: opencode.stdout }).on("line", (line) => {
+  // Kept in void's hook log.
+  console.log(line);
+  let event;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return;
+  }
+  // The last text is the answer; the ones before go with tool calls.
+  if (event.type === "text") answer = event.part?.text ?? answer;
+  if (event.type === "error") {
+    error = event.error?.data?.message ?? event.error?.name ?? "unknown error";
+  }
+});
+
+function finish(failure) {
+  const result = failure || answer;
+  console.log(JSON.stringify({ type: "result", is_error: Boolean(failure), result }));
+  process.exitCode = failure ? 1 : 0;
+}
+opencode.on("error", (e) => finish(`cannot start opencode: ${e.message}`));
+opencode.on("close", (code) => {
+  finish(error || (code === 0 ? "" : `opencode exited with code ${code}`));
+});

@@ -206,6 +206,7 @@ pub(crate) fn cmd_create(
     max_message_age_secs: u64,
     agent: &str,
     extra_args: &[String],
+    runner: &super::RunnerArgs,
     active_days: Option<&str>,
     active_start: Option<&str>,
     active_end: Option<&str>,
@@ -256,6 +257,7 @@ pub(crate) fn cmd_create(
         max_message_age_secs,
         agent: agent.to_string(),
         extra_args: extra_args.to_vec(),
+        runner: runner.apply(hooks::Runner::Host)?,
         active_window,
         permissions: permissions(&HookPermissions::default(), permission_args)?,
         trigger,
@@ -371,9 +373,7 @@ pub(crate) async fn cmd_test(
         hooks::TriggerKind::Test,
         msg.as_ref().map(|m| m.id.as_str()),
         db.as_ref(),
-        &hooks::AgentExecutor {
-            config: std::path::absolute(crate::context::client_config_path()).ok(),
-        },
+        &crate::service::container::agent_executor(),
         &cancel,
     )
     .await;

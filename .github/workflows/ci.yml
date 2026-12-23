@@ -78,6 +78,11 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      # Isolation of hook agents: needs Docker with Linux containers.
+      - name: Test hook containers
+        if: runner.os == 'Linux'
+        run: cargo test --locked -p void-cli --test hook_container -- --ignored
+
       # The build-from-source scripts stop and restart the sync daemon; their
       # helpers (daemon PID, its command line, restart arguments) are tested
       # here on every OS, including Win32_Process on Windows.

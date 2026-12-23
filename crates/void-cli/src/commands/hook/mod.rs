@@ -5,6 +5,7 @@ pub use edit::EditArgs;
 pub(crate) use handlers::warn_local_hooks_ignored;
 
 use clap::{Args, Subcommand, ValueEnum};
+use void_core::hooks::{ContainerRunner, Runner};
 use void_core::models::ConversationKind;
 
 /// `hook create --trigger` values (case-insensitive; the former spellings
@@ -72,6 +73,84 @@ pub struct PermissionArgs {
     pub max_actions: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RunnerKind {
+    /// On the machine of the sync daemon, as its user
+    Host,
+    /// In a container that only reaches void and the listed hosts
+    Container,
+}
+
+/// Where the agent runs (`[runner]` of the hook file).
+#[derive(Debug, Clone, Default, PartialEq, Args)]
+pub struct RunnerArgs {
+    /// Where the agent runs (default: host; see docs/hooks.md)
+    #[arg(long, value_enum)]
+    pub runner: Option<RunnerKind>,
+    /// Container: image with the agent and void-hook-client
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Container: docker or podman, by name or absolute path (default: the
+    /// first one found)
+    #[arg(long, value_name = "PROGRAM")]
+    pub runtime: Option<String>,
+    /// Container: host the agent may reach over HTTPS, e.g. openrouter.ai.
+    /// Repeatable; the given list replaces the current one
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub allow_host: Vec<String>,
+    /// Container: name of an environment variable to give to the agent, e.g.
+    /// OPENROUTER_API_KEY. Repeatable; the given list replaces the current one
+    #[arg(long, value_name = "NAME")]
+    pub pass_env: Vec<String>,
+    /// Container: memory limit, e.g. 512m (default: 1g)
+    #[arg(long)]
+    pub memory: Option<String>,
+}
+
+impl RunnerArgs {
+    /// `current` with these changes.
+    fn apply(&self, current: Runner) -> anyhow::Result<Runner> {
+        let mut container = match (self.runner, current) {
+            (Some(RunnerKind::Host), _) | (None, Runner::Host) => {
+                let kind_only = Self {
+                    runner: self.runner,
+                    ..Default::default()
+                };
+                if *self != kind_only {
+                    anyhow::bail!(
+                        "--image, --runtime, --allow-host, --pass-env and --memory need \
+                         `--runner container`"
+                    );
+                }
+                return Ok(Runner::Host);
+            }
+            (_, Runner::Container(container)) => container,
+            (Some(RunnerKind::Container), Runner::Host) => {
+                let image = self.image.as_deref();
+                let image =
+                    image.ok_or_else(|| anyhow::anyhow!("--runner container needs --image"))?;
+                ContainerRunner::new(image)
+            }
+        };
+        if let Some(image) = &self.image {
+            container.image = image.clone();
+        }
+        if self.runtime.is_some() {
+            container.runtime = self.runtime.clone();
+        }
+        if !self.allow_host.is_empty() {
+            container.network = self.allow_host.clone();
+        }
+        if !self.pass_env.is_empty() {
+            container.env = self.pass_env.clone();
+        }
+        if let Some(memory) = &self.memory {
+            container.memory = memory.clone();
+        }
+        Ok(Runner::Container(container))
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct HookArgs {
     #[command(subcommand)]
@@ -124,6 +203,8 @@ pub enum HookCommand {
         /// --extra-arg haiku. Repeatable, one per argument
         #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
         extra_arg: Vec<String>,
+        #[command(flatten)]
+        runner: Box<RunnerArgs>,
         /// Active window: days of the week (comma-separated, e.g. "mon,tue,wed,thu,fri")
         #[arg(long)]
         active_days: Option<String>,
@@ -233,6 +314,7 @@ pub async fn run(args: &HookArgs) -> anyhow::Result<()> {
             max_message_age_secs,
             agent,
             extra_arg,
+            runner,
             active_days,
             active_start,
             active_end,
@@ -253,6 +335,7 @@ pub async fn run(args: &HookArgs) -> anyhow::Result<()> {
             *max_message_age_secs,
             agent,
             extra_arg,
+            runner,
             active_days.as_deref(),
             active_start.as_deref(),
             active_end.as_deref(),

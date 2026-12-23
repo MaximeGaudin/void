@@ -61,18 +61,22 @@ pub async fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResul
 
 /// Run `cmd` without blocking a runtime thread (MCP tool calls run
 /// concurrently) and kill it when `timeout` passes or the call is cancelled.
-async fn run_with_timeout(mut cmd: Command, timeout: Duration) -> anyhow::Result<ExecResult> {
+pub(crate) async fn output_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
     cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
-    let output = match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(output) => {
-            output.map_err(|e| anyhow::anyhow!("failed to execute void subprocess: {e}"))?
-        }
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(output) => output.map_err(|e| anyhow::anyhow!("failed to execute void subprocess: {e}")),
         Err(_) => anyhow::bail!(
             "void subprocess killed after {}s without finishing",
             timeout.as_secs()
         ),
-    };
+    }
+}
 
+async fn run_with_timeout(cmd: Command, timeout: Duration) -> anyhow::Result<ExecResult> {
+    let output = output_with_timeout(cmd, timeout).await?;
     Ok(ExecResult {
         exit_code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -121,7 +125,7 @@ pub fn validate_run_args(args: &[String]) -> anyhow::Result<()> {
 /// decision is made on the command the child will really run. Option values
 /// and free text (`["search", "hook"]`, `--message mcp`) can no longer be
 /// mistaken for a subcommand, and no flag ordering can hide one.
-fn parse_run_args(args: &[String]) -> anyhow::Result<Option<crate::Command>> {
+pub(crate) fn parse_run_args(args: &[String]) -> anyhow::Result<Option<crate::Command>> {
     use clap::error::ErrorKind;
     use clap::Parser;
 
@@ -161,10 +165,10 @@ fn parse_run_args(args: &[String]) -> anyhow::Result<Option<crate::Command>> {
     Ok(Some(command))
 }
 
-/// Which commands an agent may run through MCP. The match is exhaustive on
+/// Which commands an agent may run through MCP or from a container. The match is exhaustive on
 /// purpose: a new top-level command does not compile until someone decides
 /// whether agents may run it.
-fn check_run_command(command: &crate::Command) -> anyhow::Result<()> {
+pub(crate) fn check_run_command(command: &crate::Command) -> anyhow::Result<()> {
     use crate::commands::hook::HookCommand;
     use crate::commands::remote::RemoteCommand;
     use crate::Command;

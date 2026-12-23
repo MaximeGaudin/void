@@ -92,6 +92,7 @@ fn unknown_top_level_keys(content: &str) -> Vec<String> {
         "max_message_age_secs",
         "agent",
         "extra_args",
+        "runner",
         "active_window",
         "permissions",
         "trigger",
@@ -318,6 +319,7 @@ mod tests {
         let mut full = Hook::new("h", super::super::Trigger::new_message(None), "p");
         full.permissions.max_actions = Some(1);
         full.extra_args = vec!["x".into()];
+        full.runner = super::super::Runner::Container(super::super::ContainerRunner::new("x"));
         full.active_window = Some(super::super::ActiveWindow {
             days: vec![super::super::Weekday::Mon],
             start: "08:00".into(),

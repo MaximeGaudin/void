@@ -17,6 +17,7 @@ default = []
 heic = ["void-whatsapp/heic"]
 
 [dependencies]
+async-trait = { workspace = true }
 dirs = { workspace = true }
 void-core = { workspace = true, features = ["test-fixtures"] }
 void-slack = { workspace = true }
@@ -63,7 +64,6 @@ crossterm = "0.28"
 unicode-width = "0.2"
 
 [dev-dependencies]
-async-trait = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 tempfile = { workspace = true }

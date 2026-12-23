@@ -1,4 +1,5 @@
 mod agents;
+mod container;
 mod cron;
 mod execute;
 mod filter;
@@ -9,15 +10,18 @@ mod model;
 mod permissions;
 mod placeholders;
 mod runner;
+mod runner_config;
 mod suppress;
 
 #[cfg(test)]
 mod tests;
 
 pub use agents::AgentKind;
+pub use container::{remove_leftover_containers, CommandOutput, HookCommands};
 pub use cron::{next_cron_fire, next_cron_fire_in};
 pub use execute::{
-    HookExecOptions, HookExecResult, HOOK_CONFIG_ENV_VAR, HOOK_ENV_VAR, HOOK_RUN_ENV_VAR,
+    HookExecOptions, HookExecResult, HOOK_CONFIG_ENV_VAR, HOOK_CONTAINER_ENV_VAR, HOOK_ENV_VAR,
+    HOOK_RUN_ENV_VAR,
 };
 pub use filter::{MessageFilter, MessageMatcher, Rejection};
 pub use hook_fs::{
@@ -36,4 +40,5 @@ pub use placeholders::expand_placeholders;
 pub use runner::{
     run_recorded, AgentExecutor, Clock, HookExecutor, HookRunner, SystemClock, TriggerKind,
 };
+pub use runner_config::{ContainerRunner, Runner};
 pub use suppress::{without_hooks, without_hooks_sync};

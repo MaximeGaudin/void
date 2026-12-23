@@ -11,6 +11,7 @@ Hooks run an AI agent (Claude Code by default, or the Codex or Gemini CLI) with 
 - [Choosing the agent](#choosing-the-agent)
 - [Security: hooks and sending](#security-hooks-and-sending)
 - [Permissions](#permissions)
+- [Running the agent in a container](#running-the-agent-in-a-container)
 - [Hook files](#hook-files)
 - [Testing and logs](#testing-and-logs)
 - [What a run did](#what-a-run-did)
@@ -77,6 +78,7 @@ Key flags for `void hook create`:
 | `--timeout-secs <N>` | Kill the agent when one run lasts longer (default: 600, `0` = no limit) |
 | `--max-message-age-secs <N>` | For `new_message`: ignore older messages (default: 3600, `0` = any age) |
 | `--extra-arg <arg>` | Argument passed to the agent, repeatable: `--extra-arg --model --extra-arg haiku` (the `extra_args` of the hook file) |
+| `--runner`, `--image`, `--allow-host`, `--pass-env`, `--memory`, `--runtime` | Where the agent runs. See [Running the agent in a container](#running-the-agent-in-a-container) |
 | `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient`, `--max-actions` | What the agent may do through void. See [Permissions](#permissions) |
 | `--active-days`, `--active-start`, `--active-end`, `--active-utc-offset` | Restrict when the hook may fire |
 
@@ -210,7 +212,7 @@ Each supported agent is started with the headless command line its documentation
 
 `max_turns` only applies to `claude`: Codex and Gemini have no turn-limit flag, so bound their runs with `timeout_secs`. Permissions are the agent's own: pass them in `extra_args` (for example Codex's `--sandbox` or Gemini's `--approval-mode`). An absolute path whose file name is `codex` or `gemini` uses that agent's command line; any other absolute path gets Claude's.
 
-`cursor-agent` and `opencode` are refused by name: their documentation shows the prompt only as a command-line argument, and void never puts message content on a command line. To use one, write a wrapper script that accepts `-p --verbose --output-format stream-json --max-turns <N>`, reads the prompt on stdin, runs the agent and prints a stream-json `result` record (`{"type":"result","result":"<summary>","is_error":false}`) on stdout, then point `agent` at its absolute path.
+`cursor-agent` and `opencode` are refused by name: their documentation shows the prompt only as a command-line argument, and void never puts message content on a command line. To use one, write a wrapper script that accepts `-p --verbose --output-format stream-json --max-turns <N>`, reads the prompt on stdin, runs the agent and prints a stream-json `result` record (`{"type":"result","result":"<summary>","is_error":false}`) on stdout, then point `agent` at its absolute path. There is one for `opencode` in [`examples/hook-agent`](../examples/hook-agent), made to [run in a container](#running-the-agent-in-a-container).
 
 Anything else — another bare name (`sh`, `python`), a relative path (`./agent`, `bin/claude`), or a command line with arguments (`sh -c ...`) — is rejected by `void hook create`. A hand-edited hook file with such an agent still loads (so `void hook list` / `show` / `disable` work), but void logs a warning and refuses to run it.
 
@@ -275,7 +277,7 @@ A recipient must be on every list that exists, the one of `[hooks]` and the one 
 
 When `allowed_recipients` is non-empty, every recipient must be on it, including `cc` and `bcc`. Entries match an email address, phone number, Slack channel or user ID, a void conversation ID or a connector-side conversation ID (case-insensitive), or an ntfy topic (exact). A Gmail reply is checked against the original sender, since that is who it goes to. See [`[hooks]`](configuration.md#hooks).
 
-Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void from sending, not other tools the agent might have (a shell with `curl`, a browser, another MCP server). The marker counts as soon as the variable exists, even empty (`VOID_HOOK=` does not turn the check off), but it is an environment variable: an agent that can run arbitrary shell commands can remove it with `env -u VOID_HOOK void send …`. Do not give a hook agent a generic shell if sending must be impossible; allow only specific `void` subcommands (`Bash(void inbox:*)`), and no `env`, `sh -c` or similar.
+Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void from sending, not other tools the agent might have (a shell with `curl`, a browser, another MCP server). The marker counts as soon as the variable exists, even empty (`VOID_HOOK=` does not turn the check off), but it is an environment variable: an agent that can run arbitrary shell commands can remove it with `env -u VOID_HOOK void send …`. Do not give a hook agent a generic shell if sending must be impossible; allow only specific `void` subcommands (`Bash(void inbox:*)`), and no `env`, `sh -c` or similar. Or [run it in a container](#running-the-agent-in-a-container), where the shell reaches nothing else.
 
 ### Push notifications from a hook
 
@@ -317,7 +319,64 @@ void fails closed. If the hook named in `VOID_HOOK` cannot be found or read (del
 
 In remote store mode the hooks run on the server, where all of this applies. An agent on a client is refused what cannot be checked there.
 
-**This is a second barrier, not a sandbox.** It relies on `VOID_HOOK`: an agent with a free shell can unset it, read the store directly or edit the hook file. Keep the agent's own tools narrow too.
+**On its own, this is a second barrier, not a sandbox.** For an agent on the host it relies on `VOID_HOOK`: with a free shell, it can unset it, read the store directly or edit the hook file. Keep the agent's own tools narrow too, or [run it in a container](#running-the-agent-in-a-container).
+
+## Running the agent in a container
+
+By default the agent runs on the machine of the sync daemon, as its user: if it can run a shell, a prompt injection reaches your files, your SSH keys and the void store. A `[runner]` section puts it in a container instead, from which it reaches void and the hosts you list, and nothing else:
+
+```toml
+agent = "/usr/local/bin/opencode-hook"   # a path in the image, or claude, codex, gemini
+
+[runner]
+type = "container"                 # required; "host" is the default without this section
+image = "void-hook-opencode"
+network = ["openrouter.ai"]        # hosts it may reach over HTTPS; none by default
+env = ["OPENROUTER_API_KEY"]       # names of variables of void's environment
+memory = "1g"                      # default
+# runtime = "/usr/local/bin/docker"  # default: docker, else podman, found in PATH
+```
+
+On the command line: `--runner container --image <image>`, `--allow-host <host[:port]>`, `--pass-env <name>`, `--memory` and `--runtime`, for `create` and `edit`. `--runner host` removes the section.
+
+What the agent gets:
+
+- **No file of the host.** No directory is mounted. The image is read-only, `/tmp` (also its home and working directory) is in memory, and everything disappears with the run. It runs as an unprivileged user (`65532`) without capabilities, with limits on memory and processes.
+- **A `void` command that holds nothing.** It sends its arguments to the void that started the run, which executes them with the hook's [permissions](#permissions), the send guard and [the journal](#what-a-run-did). The hook is known from the channel of the run and a random token that dies with it, not from a variable the agent could change: here, the permissions are more than a second barrier. The commands refused through the MCP `run` tool are refused too (`void mcp` included), and so are `--store`, `--config` and the options that name a file (`--file`, `--prompt-file`, `--out`): their path would be one of the host. Save a download with `void download <id> --out - > file`; attachments cannot be sent.
+- **No network, except the hosts of `network`**, on port 443 unless you write `host:port`. Names are exact, without wildcard. The container has no network interface: connections go through a proxy outside of it, on a local port that the variables `HTTPS_PROXY` and `HTTP_PROXY` name, so a program that ignores them reaches nothing. There is no DNS and no plain HTTP either. Refused hosts are in the daemon log, and in the error of a failed run.
+- **The variables of `env`.** Their values are passed by the environment, never on a command line, and are replaced by `[NAME]` in the hook log. void fails the run when one is not set: a daemon started by launchd or systemd has the environment of its service, not the one of your shell.
+
+The hook fails, with the reason in `void hook log`, when there is no container runtime, when the image is missing (void never downloads one) or when the proxy does not start. It never falls back to the host. `void hook test` runs the agent the same way. The time limit, Ctrl+C and the end of the daemon remove the container with every process in it; if void is killed, the container is cut off from void and from the network at once, and the next start of the daemon removes it (as long as a hook with a container exists). Only what carries void's own label, `dev.void.hook`, is ever removed.
+
+### An image for opencode and OpenRouter
+
+[`examples/hook-agent`](../examples/hook-agent) has a `Dockerfile` for [opencode](https://opencode.ai) with a wrapper that prints the `result` record void expects. void publishes no image; build it from a clone of the repository at the version of void you run:
+
+```bash
+docker build -t void-hook-opencode -f examples/hook-agent/Dockerfile .
+
+export OPENROUTER_API_KEY=...      # before `void sync start` too
+void hook create --name triage --trigger new_message --connector gmail \
+  --prompt "New email: {message}. If it is a receipt, run: void archive {message_id}" \
+  --runner container --image void-hook-opencode --agent /usr/local/bin/opencode-hook \
+  --allow-host openrouter.ai --pass-env OPENROUTER_API_KEY \
+  --allow-command archive --max-actions 1
+```
+
+Choose another model with `--extra-arg --model --extra-arg openrouter/<provider>/<model>`.
+
+An image for another agent needs two things: the agent, and [`void-hook-client`](../crates/void-hook-client) installed as `void` in the `PATH` (the first stage of the example builds it). It must run as any user, with only `/tmp` writable.
+
+### What a container does not protect from
+
+- What the agent reads, it can send to the hosts you allow, and it can use, or give away to them, the values of `env`. Give it a key with a spending limit and list as few hosts as possible. A host shared by many sites (a CDN, a storage service, `github.com`) is open to more than one party.
+- A listed name is resolved outside the container: whoever controls its DNS chooses where it leads, your local network included.
+- It can still do whatever the hook's permissions allow: without `[permissions]`, that is reading everything in void and changing it. Set them.
+- The isolation is that of the container runtime, which shares a kernel with its containers (the virtual machine's on macOS and Windows). The image is trusted: void runs its proxy from it too.
+- Whoever controls the container runtime can read the variables of a running container.
+- Tested with Docker (Linux) and OrbStack (macOS). Podman takes the same options but is not tested; under SELinux it may refuse the socket shared by the two containers, and the hook then fails.
+
+How it works: each run has two containers of the same image, the agent's, without network, and a gateway. They share a small in-memory volume with two Unix sockets. The gateway connects to the listed hosts, and passes void commands on through its own standard input and output, which the daemon holds. Nothing listens on a port of the host, and no socket has to cross the boundary of the virtual machine that Docker Desktop, OrbStack or Podman uses, which not all of them support.
 
 ## Hook files
 
@@ -415,7 +474,7 @@ void records every change a hook's agent makes through it, by command or through
 
 `void hook log` counts them: `action_counts` (done, by action, without the rows that have a `parent_id`), `actions_refused` and `actions_failed`.
 
-Every agent process gets the run's ID in `VOID_HOOK_RUN`, which is how void commands know what to record. Like `VOID_HOOK`, it is informative: an agent with a free shell can unset it, or act without void. If the journal cannot be written, the command prints a warning and goes on.
+Every agent process gets the run's ID in `VOID_HOOK_RUN`, which is how void commands know what to record. Like `VOID_HOOK`, it is informative: an agent with a free shell on the host can unset it, or act without void (one [in a container](#running-the-agent-in-a-container) cannot). If the journal cannot be written, the command prints a warning and goes on.
 
 ## Health check
 

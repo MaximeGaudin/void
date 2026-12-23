@@ -17,6 +17,7 @@ members = [
     "crates/void-imessage",
     "crates/void-withings",
     "crates/void-ntfy",
+    "crates/void-hook-client",
 ]
 
 [workspace.package]
@@ -113,6 +114,7 @@ void-circleback = { path = "crates/void-circleback" }
 void-imessage = { path = "crates/void-imessage" }
 void-withings = { path = "crates/void-withings" }
 void-ntfy = { path = "crates/void-ntfy" }
+void-hook-client = { path = "crates/void-hook-client" }
 
 # No debug information: it takes three quarters of `target/`, once per worktree.
 # To use a debugger: `CARGO_PROFILE_DEV_DEBUG=full cargo build`.

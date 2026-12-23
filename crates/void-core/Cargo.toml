@@ -23,6 +23,8 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 tokio-util = { workspace = true }
+# Protocol of the channel to a hook container.
+void-hook-client = { workspace = true }
 croner = { workspace = true }
 regex = { workspace = true }
 dirs = { workspace = true }

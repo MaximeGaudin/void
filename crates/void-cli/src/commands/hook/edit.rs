@@ -6,7 +6,7 @@ use clap::Args;
 use void_core::hooks::{self, ActiveWindow, Hook, MessageFilter, Trigger};
 
 use super::handlers::{message_filter, parse_days, permissions, read_prompt};
-use super::{FilterArgs, PermissionArgs, TriggerKind};
+use super::{FilterArgs, PermissionArgs, RunnerArgs, TriggerKind};
 use crate::output::resolve_connector_filter;
 
 #[derive(Debug, Clone, Default, PartialEq, Args)]
@@ -61,6 +61,8 @@ pub struct EditArgs {
     /// Remove all the agent's extra arguments
     #[arg(long, conflicts_with = "extra_arg")]
     pub clear_extra_args: bool,
+    #[command(flatten)]
+    pub runner: RunnerArgs,
     /// Active window: days of the week (comma-separated)
     #[arg(long)]
     pub active_days: Option<String>,
@@ -131,6 +133,7 @@ fn apply(mut hook: Hook, args: &EditArgs) -> anyhow::Result<Hook> {
     if args.clear_extra_args || !args.extra_arg.is_empty() {
         hook.extra_args = args.extra_arg.clone();
     }
+    hook.runner = args.runner.apply(hook.runner)?;
     apply_window(&mut hook, args)?;
     if args.clear_permissions {
         hook.permissions = Default::default();

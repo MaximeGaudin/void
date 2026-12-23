@@ -22,6 +22,10 @@ pub const HOOK_RUN_ENV_VAR: &str = "VOID_HOOK_RUN";
 /// and the `[hooks]` settings; they refuse another `--config`.
 pub const HOOK_CONFIG_ENV_VAR: &str = "VOID_HOOK_CONFIG";
 
+/// Set by void on the commands it runs for an agent in a container: their
+/// arguments must not name a file of this machine.
+pub const HOOK_CONTAINER_ENV_VAR: &str = "VOID_HOOK_CONTAINER";
+
 #[derive(Debug, Clone)]
 pub struct HookExecResult {
     pub input_prompt: String,
@@ -95,8 +99,7 @@ pub fn execute_hook_public(
         .block_on(execute_hook(agent, prompt, max_turns, opts, &cancel))
 }
 
-/// Spawn the agent with its adapter's command line, wait for it with
-/// `opts.timeout` and `cancel`, and parse its output.
+/// Run the agent on this machine with its adapter's command line.
 ///
 /// The agent runs in its own process group (Unix) so a timeout or a
 /// cancellation kills the agent together with the tools it started.
@@ -133,6 +136,19 @@ pub(crate) async fn execute_hook(
         None => cmd.env_remove(HOOK_CONFIG_ENV_VAR),
     };
 
+    run_agent(cmd, agent, kind, prompt, opts.timeout, cancel).await
+}
+
+/// Start `cmd`, which runs `agent`, give it the prompt on stdin, wait for it
+/// with `timeout` and `cancel`, and parse its output.
+pub(super) async fn run_agent(
+    mut cmd: tokio::process::Command,
+    agent: &str,
+    kind: AgentKind,
+    prompt: &str,
+    timeout: Option<Duration>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<HookExecResult> {
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -140,7 +156,10 @@ pub(crate) async fn execute_hook(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd.spawn().map_err(|e| spawn_error(agent, e))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        let program = cmd.as_std().get_program().to_string_lossy();
+        spawn_error(&program, e)
+    })?;
     let stdin_writer = child.stdin.take().map(|mut stdin| {
         let prompt = prompt.as_bytes().to_vec();
         tokio::spawn(async move {
@@ -153,15 +172,15 @@ pub(crate) async fn execute_hook(
     let stdout_reader = spawn_reader(child.stdout.take());
     let stderr_reader = spawn_reader(child.stderr.take());
 
-    let timeout = async {
-        match opts.timeout {
+    let limit = async {
+        match timeout {
             Some(limit) => tokio::time::sleep(limit).await,
             None => std::future::pending().await,
         }
     };
     let ended = tokio::select! {
         status = child.wait() => Ended::Exited(status?),
-        _ = timeout => Ended::TimedOut,
+        _ = limit => Ended::TimedOut,
         _ = cancel.cancelled() => Ended::Cancelled,
     };
     if !matches!(ended, Ended::Exited(_)) {
@@ -182,7 +201,7 @@ pub(crate) async fn execute_hook(
                     RunStatus::Timeout,
                     format!(
                         "{agent} timed out after {}s and was killed",
-                        opts.timeout.unwrap_or_default().as_secs()
+                        timeout.unwrap_or_default().as_secs()
                     ),
                 ),
                 _ => (
@@ -259,12 +278,12 @@ enum Ended {
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// A task reading one of the agent's output pipes.
-struct Reader {
+pub(super) struct Reader {
     output: Arc<Mutex<Vec<u8>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
-fn spawn_reader<R>(pipe: Option<R>) -> Reader
+pub(super) fn spawn_reader<R>(pipe: Option<R>) -> Reader
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -289,7 +308,7 @@ where
 /// Collect what a reader task got, without waiting forever for a pipe that a
 /// surviving grandchild keeps open. The task is stopped: left alone it would
 /// hold the pipe, and go on collecting, for as long as that process lives.
-async fn drain(mut reader: Reader) -> String {
+pub(super) async fn drain(mut reader: Reader) -> String {
     if tokio::time::timeout(PIPE_DRAIN_GRACE, &mut reader.task)
         .await
         .is_err()
