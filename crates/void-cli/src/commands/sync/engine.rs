@@ -121,7 +121,14 @@ fn clear_connector(
     let ct = resolve_connector_filter(Some(connector_type))?.ok_or_else(|| {
         anyhow::anyhow!("internal error: connector type missing after successful parse")
     })?;
-    let (msgs, convs, evts, sync_st) = db.clear_connector_data(&ct)?;
+    let of_type = |c: &&ConnectionConfig| c.connector_type.as_str() == ct;
+    let ids: Vec<&str> = cfg
+        .connections
+        .iter()
+        .filter(of_type)
+        .map(|c| c.id.as_str())
+        .collect();
+    let (msgs, convs, evts, sync_st) = db.clear_connector_data(&ct, &ids)?;
     eprintln!(
         "Cleared {ct} data: {msgs} messages, {convs} conversations, {evts} events, {sync_st} sync states"
     );
@@ -130,10 +137,7 @@ fn clear_connector(
         "connector data cleared"
     );
 
-    for connection in &cfg.connections {
-        if connection.connector_type.as_str() != ct {
-            continue;
-        }
+    for connection in cfg.connections.iter().filter(of_type) {
         if let Some(plugin) = connectors::by_id(&ct) {
             for session_file in (plugin.session_files)(store_path, &connection.id) {
                 if session_file.exists() {

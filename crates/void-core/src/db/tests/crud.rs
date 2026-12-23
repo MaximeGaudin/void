@@ -476,7 +476,7 @@ fn clear_connector_data_removes_all_messages_conversations_events_sync_state() {
     .unwrap();
     db.set_sync_state("gmail-1", "history_id", "123").unwrap();
 
-    let (msgs, convs, evts, sync) = db.clear_connector_data("gmail").unwrap();
+    let (msgs, convs, evts, sync) = db.clear_connector_data("gmail", &[]).unwrap();
     assert_eq!(msgs, 1);
     assert_eq!(convs, 1);
     assert_eq!(evts, 0);
@@ -772,4 +772,23 @@ fn column_lists_match_the_row_mappers() {
         count(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations")),
         10
     );
+}
+
+#[test]
+fn clear_connector_data_forgets_cursors_and_snoozes() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c1", "work", "C"))
+        .unwrap();
+    db.upsert_message(&make_message("m1", "c1", "work", "hi", 1))
+        .unwrap();
+    let msg = db.get_message("m1").unwrap().unwrap();
+    db.snooze_message(&msg, 1, 1_000).unwrap();
+    // `idle` has cursors, but no message left.
+    for id in ["work/avatar", "idle", "idle/avatar", "other"] {
+        db.set_sync_state(id, "cursor", "42").unwrap();
+    }
+    let cleared = db.clear_connector_data(&msg.connector, &["work", "idle"]);
+    assert_eq!(cleared.unwrap(), (1, 1, 0, 3));
+    assert!(db.list_active_snoozes().unwrap().is_empty());
+    assert!(db.get_sync_state("other", "cursor").unwrap().is_some());
 }
