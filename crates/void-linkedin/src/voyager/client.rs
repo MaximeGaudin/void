@@ -127,7 +127,8 @@ impl VoyagerClient {
 
     /// Try cookies the user just copied and, once LinkedIn accepts them,
     /// write them to `cookies_file`. Returns the member's name. A refused
-    /// session leaves the file as it was.
+    /// session leaves the file as it was, and so does one of another member:
+    /// what is stored for the connection is of the first.
     pub async fn sign_in(session: Session, cookies_file: &Path) -> Result<String, LinkedInError> {
         Self::sign_in_at(BASE_URL, session, Limits::default(), cookies_file).await
     }
@@ -146,6 +147,10 @@ impl VoyagerClient {
         let me = client.me().await;
         let mut state = client.state.into_inner();
         // Cookies that do not work say nothing about the session in use.
+        let me = me.and_then(|me| match Session::known_member(cookies_file) {
+            Some(known) if known != me.id() => Err(LinkedInError::OtherAccount(me.name())),
+            _ => Ok(me),
+        });
         let me = me.inspect_err(|_| state.limiter.restore_refusal(refused_at))?;
         // With the member id `me` just set.
         state.session.save(cookies_file).map_err(|e| {
@@ -1096,6 +1101,39 @@ mod tests {
         assert!(Session::load(&file).ok().unwrap() == signed_in("second"));
         let client = VoyagerClient::from_file(&file).unwrap();
         assert!(client.check_limits().await.is_ok());
+    }
+
+    /// The store would mix the messages of two accounts.
+    #[tokio::test]
+    async fn signing_in_with_another_account_is_refused() {
+        let limits = Limits {
+            min_gap: Duration::ZERO,
+            jitter: Duration::ZERO,
+            ..Limits::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cookies");
+        let sign_in = async |id: &str| {
+            let me = serde_json::json!({"miniProfile": {
+                "entityUrn": format!("urn:li:fs_miniProfile:{id}"), "firstName": id}});
+            // One request, as without this check.
+            let server = respond(200, me).await;
+            let session = Session::parse(&format!("li_at={id}; JSESSIONID=b"));
+            let session = session.ok().unwrap();
+            VoyagerClient::sign_in_at(&server.uri(), session, limits, &file).await
+        };
+        sign_in("ADA").await.unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let other = sign_in("BOB").await;
+        assert!(matches!(other, Err(LinkedInError::OtherAccount(name)) if name.contains("BOB")));
+        assert!(std::fs::read(&file).unwrap() == before);
+        sign_in("ADA").await.unwrap();
+
+        // Cookies written by hand: the renewed ones tell whose they were.
+        let session = Session::load(&file).ok().unwrap();
+        session.save_renewed(&file).unwrap();
+        std::fs::write(&file, "li_at=c; JSESSIONID=b").unwrap();
+        assert!(sign_in("BOB").await.is_err());
     }
 
     /// `void setup` writes other cookies while the sync daemon runs.

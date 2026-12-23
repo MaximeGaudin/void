@@ -125,6 +125,15 @@ impl Session {
         .checked()
     }
 
+    /// The member whose session is, or was, kept at `path`, if void knows.
+    pub(super) fn known_member(path: &Path) -> Option<String> {
+        [path.to_path_buf(), renewed_path(path)]
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .filter_map(|text| Self::parse(&text).ok())
+            .find_map(|session| session.member_id)
+    }
+
     fn checked(self) -> Result<Self, LinkedInError> {
         for name in SESSION_COOKIES {
             if self.cookies.get(*name).is_none_or(|v| v.is_empty()) {

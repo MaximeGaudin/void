@@ -1126,7 +1126,10 @@ impl Walk<'_> {
         self.store_messages(reading, &messages, span, old)?;
         let goes_on = is_cut && pages >= MANY_PAGES;
         if skipped > 0 && goes_on {
-            tracing::warn!(skipped, "LinkedIn messages that void cannot read are left out");
+            tracing::warn!(
+                skipped,
+                "LinkedIn messages that void cannot read are left out"
+            );
         }
         let left = if skipped > 0 && !goes_on {
             Left::Unreadable

@@ -109,7 +109,9 @@ fn refusal(e: LinkedInError, change: &RemoteChange, pause: Option<Duration>) -> 
         LinkedInError::Rejected(e) => {
             Refusal::ForGood(format!("LinkedIn did not move the conversation ({e})"))
         }
-        e @ (LinkedInError::Media(_) | LinkedInError::Decode(_)) => Refusal::ForGood(e.to_string()),
+        e @ (LinkedInError::Media(_)
+        | LinkedInError::Decode(_)
+        | LinkedInError::OtherAccount(_)) => Refusal::ForGood(e.to_string()),
     }
 }
 
