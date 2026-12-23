@@ -112,6 +112,9 @@ pub struct SlackMessage {
     /// returned by `conversations.history`. Absent on replies themselves.
     #[serde(default)]
     pub reply_count: Option<u32>,
+    /// `ts` of the newest reply, on thread parents.
+    #[serde(default)]
+    pub latest_reply: Option<String>,
     #[serde(default)]
     pub reactions: Vec<SlackReaction>,
     #[serde(default)]

@@ -9,6 +9,7 @@ use void_core::models::Message;
 
 use crate::api::SlackConversation;
 use crate::connector::mapping::{map_conversation, map_message_cached, CachedUser};
+use crate::connector::socket_mode::TOMBSTONE;
 use crate::connector::SlackConnector;
 use crate::error::SlackError;
 
@@ -27,6 +28,19 @@ const MAX_UNANSWERED: usize = 3;
 /// Locally known threads with activity in this many days are re-read on
 /// catch-up, to pick up replies posted while void was offline.
 const THREAD_REFRESH_DAYS: i64 = 7;
+
+/// A catch-up reads this much of the history before its cursor again. A
+/// message stored without replies may have got its first one, been edited,
+/// deleted or reacted to while void was offline; nothing else tells.
+const OVERLAP_SECS: i64 = 2 * 86_400;
+/// Pages read before the cursor at most, in a busy conversation.
+const OVERLAP_PAGES: usize = 2;
+
+/// The start of the window to read for a cursor.
+fn overlap_start(cursor: &str) -> String {
+    let (secs, _) = ts_sort_key(cursor);
+    secs.saturating_sub(OVERLAP_SECS).max(0).to_string()
+}
 
 /// Start of the 7-day backfill window, in Unix seconds.
 fn backfill_window_start() -> i64 {
@@ -182,7 +196,15 @@ impl SlackConnector {
                 .clone()
                 .unwrap_or_else(|| default_oldest.to_string());
 
+            // What is before the cursor was read by an earlier pass.
+            let read_before = stored_cursor.as_deref().map(ts_sort_key);
+            let is_read = |ts: &str| read_before.is_some_and(|cursor| ts_sort_key(ts) <= cursor);
+            let window_start = stored_cursor
+                .as_deref()
+                .map_or_else(|| oldest.clone(), overlap_start);
+
             let mut complete = true;
+            let mut overlap_pages = 0usize;
             let mut all_messages = Vec::new();
             let mut cursor: Option<String> = None;
             // A reaction stored after this is newer than the pages below.
@@ -191,11 +213,18 @@ impl SlackConnector {
             loop {
                 match self
                     .api
-                    .conversations_history(&conv.id, 200, Some(&oldest), cursor.as_deref())
+                    .conversations_history(&conv.id, 200, Some(&window_start), cursor.as_deref())
                     .await
                 {
                     Ok(history) => {
                         unanswered = 0;
+                        // Newest first: once at the cursor, all the rest is
+                        // before it.
+                        if let [first, .., last] = history.messages.as_slice() {
+                            if ts_sort_key(&first.ts) > ts_sort_key(&last.ts) && is_read(&last.ts) {
+                                overlap_pages += 1;
+                            }
+                        }
                         all_messages.extend(history.messages);
 
                         cursor = history
@@ -203,7 +232,10 @@ impl SlackConnector {
                             .and_then(|m| m.next_cursor)
                             .filter(|c| !c.is_empty());
 
-                        if cursor.is_none() || !history.has_more.unwrap_or(false) {
+                        if cursor.is_none()
+                            || !history.has_more.unwrap_or(false)
+                            || overlap_pages >= OVERLAP_PAGES
+                        {
                             break;
                         }
                     }
@@ -228,6 +260,7 @@ impl SlackConnector {
             let newest_ts = all_messages
                 .iter()
                 .map(|m| m.ts.as_str())
+                .filter(|ts| !is_read(ts))
                 .max_by_key(|ts| ts_sort_key(ts))
                 .map(str::to_string);
 
@@ -235,13 +268,42 @@ impl SlackConnector {
             // plus threads already stored locally whose parent is older than
             // the window. Replies posted while void was offline in such a
             // thread never show up in `conversations.history`.
-            let mut threads: Vec<(String, Option<&str>)> = all_messages
+            // A parent before the cursor says when its last reply was: most
+            // of those threads need no request.
+            let mut unchanged: Vec<String> = Vec::new();
+            let mut threads: Vec<(String, Option<&str>)> = Vec::new();
+            for parent in all_messages
                 .iter()
                 .filter(|m| m.is_thread_parent_with_replies())
-                .map(|m| (m.ts.clone(), None))
-                .collect();
+            {
+                if !is_read(&parent.ts) {
+                    threads.push((parent.ts.clone(), None));
+                } else if parent.latest_reply.as_deref().is_some_and(is_read) {
+                    unchanged.push(parent.ts.clone());
+                } else {
+                    threads.push((parent.ts.clone(), Some(oldest.as_str())));
+                }
+            }
+            // Of the messages before the cursor, only those that are stored
+            // are updated: the others were not wanted, or are past retention.
+            let mut known = Vec::with_capacity(all_messages.len());
+            for msg in all_messages {
+                if is_read(&msg.ts) {
+                    if msg.subtype.as_deref() == Some(TOMBSTONE) {
+                        self.delete_live_message(db, &conv.id, &msg.ts);
+                        continue;
+                    }
+                    let external_id = super::ids::message_external_id(&conv.id, &msg.ts);
+                    if !db.message_exists(&self.connection_id, &external_id)? {
+                        continue;
+                    }
+                }
+                known.push(msg);
+            }
+            let mut all_messages = known;
             for thread_ts in self.recent_local_threads(db, &conversation.id)? {
-                if !threads.iter().any(|(t, _)| *t == thread_ts) {
+                if !unchanged.contains(&thread_ts) && !threads.iter().any(|(t, _)| *t == thread_ts)
+                {
                     threads.push((thread_ts, Some(oldest.as_str())));
                 }
             }

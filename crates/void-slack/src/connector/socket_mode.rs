@@ -558,7 +558,7 @@ impl SlackConnector {
     }
 
     /// Remove a message deleted in Slack (only if it belongs to `channel_id`).
-    fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str) {
+    pub(crate) fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str) {
         let conv_id = format!("{}-{}", self.connection_id, channel_id);
         let external_id = super::ids::message_external_id(channel_id, ts);
         // A row not yet migrated still carries the bare ts.
