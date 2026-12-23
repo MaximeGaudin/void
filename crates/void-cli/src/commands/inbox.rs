@@ -102,6 +102,10 @@ impl ConversationsArgs {
 
 pub fn run(args: &InboxArgs, enrich_context: bool) -> anyhow::Result<()> {
     debug!(connection = ?args.connection, connector = ?args.connector, size = args.size, page = args.page, all = args.all, "inbox");
+    crate::connectors::linkedin::warn_api_changes(
+        crate::context::config(),
+        &crate::context::store_path(),
+    );
     let db = crate::context::open_db()?;
     let value = reads::inbox(&db, &args.query(), enrich_context)?;
     crate::output::emit_envelope(&value)

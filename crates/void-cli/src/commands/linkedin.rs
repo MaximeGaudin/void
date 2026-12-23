@@ -56,6 +56,15 @@ pub(crate) async fn download(
     connection: Option<&str>,
 ) -> anyhow::Result<()> {
     let cfg = crate::context::config();
+    let id = connection.unwrap_or(&msg.connection_id);
+    let connection = cfg
+        .find_connection(id)
+        .ok_or_else(|| anyhow::anyhow!("Connection '{id}' not found."))?;
+    if connection.connector_type.as_str() != void_linkedin::CONNECTOR_ID {
+        anyhow::bail!("Connection '{id}' is not a LinkedIn connection.");
+    }
+    let connector = crate::connectors::linkedin::build_linkedin(connection, &cfg.sync)?;
+
     let meta = msg
         .metadata
         .as_ref()
@@ -67,15 +76,6 @@ pub(crate) async fn download(
     let attachment_id = meta["attachment_id"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("Missing attachment_id in metadata."))?;
-
-    let id = connection.unwrap_or(&msg.connection_id);
-    let connection = cfg
-        .find_connection(id)
-        .ok_or_else(|| anyhow::anyhow!("Connection '{id}' not found."))?;
-    if connection.connector_type.as_str() != void_linkedin::CONNECTOR_ID {
-        anyhow::bail!("Connection '{id}' is not a LinkedIn connection.");
-    }
-    let connector = crate::connectors::linkedin::build_linkedin(connection, &cfg.sync)?;
 
     debug!(
         message_id = %unipile_message_id,

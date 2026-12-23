@@ -1,0 +1,71 @@
+{
+ "miniProfile": {
+  "$anti_abuse_metadata": {
+   "$anti_abuse_uuid": "redacted"
+  },
+  "backgroundImage": {
+   "com.linkedin.common.VectorImage": {
+    "artifacts": [
+     {
+      "expiresAt": 1750000000000,
+      "fileIdentifyingUrlPathSegment": "redacted",
+      "height": 1,
+      "width": 1
+     },
+     {
+      "expiresAt": 1750000000000,
+      "fileIdentifyingUrlPathSegment": "redacted",
+      "height": 1,
+      "width": 1
+     }
+    ],
+    "digitalmediaAsset": "urn:li:digitalmediaAsset:ID1",
+    "rootUrl": "https://redacted.invalid/"
+   }
+  },
+  "dashEntityUrn": "urn:li:fsd_profile:ID2",
+  "entityUrn": "urn:li:fs_miniProfile:ID2",
+  "firstName": "redacted",
+  "lastName": "redacted",
+  "memorialized": false,
+  "objectUrn": "urn:li:member:ID3",
+  "occupation": "redacted",
+  "picture": {
+   "com.linkedin.common.VectorImage": {
+    "artifacts": [
+     {
+      "expiresAt": 1750000000000,
+      "fileIdentifyingUrlPathSegment": "redacted",
+      "height": 1,
+      "width": 1
+     },
+     {
+      "expiresAt": 1750000000000,
+      "fileIdentifyingUrlPathSegment": "redacted",
+      "height": 1,
+      "width": 1
+     },
+     {
+      "expiresAt": 1750000000000,
+      "fileIdentifyingUrlPathSegment": "redacted",
+      "height": 1,
+      "width": 1
+     },
+     {
+      "expiresAt": 1750000000000,
+      "fileIdentifyingUrlPathSegment": "redacted",
+      "height": 1,
+      "width": 1
+     }
+    ],
+    "digitalmediaAsset": "urn:li:digitalmediaAsset:ID4",
+    "rootUrl": "https://redacted.invalid/"
+   }
+  },
+  "publicIdentifier": "redacted",
+  "trackingId": "redacted"
+ },
+ "plainId": 1,
+ "premiumSubscriber": false,
+ "publicContactInfo": {}
+}

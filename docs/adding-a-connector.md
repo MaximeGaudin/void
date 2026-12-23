@@ -63,12 +63,12 @@ inventory::submit! {
         default_poll_interval_secs: Some(3600),  // or None
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
-        prompt_token_reauth: false,
-        session_files: session_files,
-        build: build,
-        setup: setup,
+        session_files,
+        build,
+        setup,
         parse_settings,
         show_config,
+        ..ConnectorPlugin::DEFAULTS
     }
 }
 ```
@@ -77,7 +77,9 @@ Wire `build` to your connector's `::new()`, `setup` to `commands::setup::acme::s
 
 - `parse_settings` — validate required keys at config load
 - `show_config` — redacted display for `void setup` (use `redact_token` for secrets)
-- `session_files` — paths to rename/delete on connection rename or `--clear-connector`
+- `session_files` — paths to rename/delete on connection rename or `--clear-connector`, always in the same order
+
+"Re-authenticate a connection" runs `authenticate()` again by default. Set `reauth_prompt` to ask for a new token kept in the settings (GitHub, Slack), or `reauth` to run the whole flow when credentials live in a session file (LinkedIn's browser mode).
 
 Register the module in `connectors/mod.rs`:
 

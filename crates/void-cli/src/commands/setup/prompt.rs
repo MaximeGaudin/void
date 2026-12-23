@@ -100,6 +100,140 @@ pub(crate) fn mask_secret(secret: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// Read a pasted text of any length and number of lines, without echo.
+///
+/// Reading a terminal line by line cuts lines over 1024 bytes on macOS, which
+/// a copied request exceeds, so bytes are read as they come. The paste ends
+/// where the terminal says so (bracketed paste); in a terminal that does not,
+/// at the first line end where `is_complete`, or at an empty line. Enter
+/// alone returns an empty text.
+pub(crate) fn prompt_paste(
+    label: &str,
+    is_complete: impl Fn(&str) -> bool,
+) -> anyhow::Result<String> {
+    eprint!("{label}");
+    io::stderr().flush().ok();
+    #[cfg(unix)]
+    if SCRIPT.with(|s| s.borrow().is_none()) {
+        if let Some(_raw) = PasteMode::new() {
+            let mut stdin = io::stdin().lock();
+            let text = read_paste(&mut stdin, is_complete);
+            eprintln!();
+            return text;
+        }
+    }
+    let mut text = String::new();
+    loop {
+        let line = match read_line() {
+            Err(e) if text.is_empty() => return Err(e),
+            Err(_) => return Ok(text),
+            Ok(line) => line,
+        };
+        if line.trim().is_empty() {
+            return Ok(text);
+        }
+        text.push_str(line.trim_end_matches(['\r', '\n']));
+        text.push('\n');
+        if is_complete(&text) {
+            return Ok(text);
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+fn read_paste(
+    input: &mut impl io::Read,
+    is_complete: impl Fn(&str) -> bool,
+) -> anyhow::Result<String> {
+    const START: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+    const MAX: usize = 1024 * 1024;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut bracketed = false;
+    let mut byte = [0u8; 1];
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    loop {
+        if input.read(&mut byte)? == 0 {
+            if bytes.is_empty() {
+                return Err(StdinClosed.into());
+            }
+            return Ok(text(&bytes));
+        }
+        match byte[0] {
+            // Ctrl-C, Ctrl-D: typed, since a paste is bracketed or has none.
+            3 | 4 if !bracketed => return Err(StdinClosed.into()),
+            b'\r' => bytes.push(b'\n'),
+            b => bytes.push(b),
+        }
+        if bytes.len() > MAX {
+            anyhow::bail!("the pasted text is too long");
+        }
+        if bytes.ends_with(START) {
+            bytes.clear();
+            bracketed = true;
+        } else if bracketed {
+            if bytes.ends_with(END) {
+                bytes.truncate(bytes.len() - END.len());
+                return Ok(text(&bytes));
+            }
+        } else if bytes.ends_with(b"\n") {
+            let so_far = text(&bytes);
+            let last_line = so_far.trim_end_matches('\n').len() + 1 < so_far.len();
+            if so_far.trim().is_empty() || last_line || is_complete(&so_far) {
+                return Ok(so_far.trim().to_string());
+            }
+        }
+    }
+}
+
+/// Unbuffered input without echo or signals, with bracketed paste, for its
+/// lifetime. Signals are off so that Ctrl-C cannot leave the terminal so.
+#[cfg(unix)]
+struct PasteMode {
+    saved: libc::termios,
+}
+
+#[cfg(unix)]
+impl PasteMode {
+    /// `None` when stdin is not a terminal.
+    fn new() -> Option<Self> {
+        if !std::io::IsTerminal::is_terminal(&io::stdin()) {
+            return None;
+        }
+        // SAFETY: tcgetattr/tcsetattr on fd 0 with a zeroed, then filled,
+        // termios struct; failure leaves the terminal unchanged.
+        let saved = unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut term) != 0 {
+                return None;
+            }
+            let mut raw = term;
+            raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
+                return None;
+            }
+            term
+        };
+        eprint!("\x1b[?2004h");
+        io::stderr().flush().ok();
+        Some(Self { saved })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PasteMode {
+    fn drop(&mut self) {
+        eprint!("\x1b[?2004l");
+        io::stderr().flush().ok();
+        // SAFETY: restores the attributes read in `new`.
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
 /// Turns terminal echo off for its lifetime (Unix, terminal stdin only).
 struct EchoOff {
     #[cfg(unix)]
@@ -257,5 +391,37 @@ mod tests {
     fn confirm_typed_errors_on_eof() {
         script_input(&[]);
         assert!(confirm_typed("Sure?", "yes please").is_err());
+    }
+
+    #[test]
+    fn a_bracketed_paste_ends_with_its_marker() {
+        let long = "x".repeat(5000);
+        let input = format!("\x1b[200~curl \\\r  -b '{long}'\r\n\n\x1b[201~next");
+        let mut input = input.as_bytes();
+        let text = read_paste(&mut input, |_| false).unwrap();
+        assert_eq!(text, format!("curl \\\n  -b '{long}'\n\n\n"));
+        assert_eq!(input, b"next");
+    }
+
+    #[test]
+    fn a_plain_paste_ends_when_complete_or_at_an_empty_line() {
+        let read = |mut input: &[u8]| read_paste(&mut input, |t| t.contains("end"));
+        assert_eq!(read(b"a\nb end\nrest").unwrap(), "a\nb end");
+        assert_eq!(read(b"a\nb\n\nrest").unwrap(), "a\nb");
+        assert_eq!(read(b"\n").unwrap(), "");
+        assert_eq!(read(b"a").unwrap(), "a");
+        for closed in [&b""[..], b"\x03", b"\x04"] {
+            assert!(read(closed).unwrap_err().is::<StdinClosed>());
+        }
+    }
+
+    #[test]
+    fn a_scripted_paste_takes_several_lines() {
+        script_input(&["curl \\", "end", "next"]);
+        assert_eq!(
+            prompt_paste("", |t| t.contains("end")).unwrap(),
+            "curl \\\nend\n"
+        );
+        assert_eq!(prompt("").unwrap(), "next");
     }
 }
