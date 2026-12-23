@@ -76,6 +76,7 @@ pub fn path(command: &Command) -> &'static str {
                 DraftAction::Create(_) => "gmail draft create",
                 DraftAction::Update(_) => "gmail draft update",
                 DraftAction::Delete(_) => "gmail draft delete",
+                DraftAction::Send(_) => "gmail draft send",
             },
             Gmail::Attachment(_) => "download",
             Gmail::Forward(_) => "forward",
@@ -97,6 +98,7 @@ pub fn path(command: &Command) -> &'static str {
             Slack::Open(_) => "slack open",
             Slack::Forward(_) => "forward",
             Slack::Saved(_) => "slack saved",
+            Slack::Emoji(_) => "slack emoji",
             Slack::Download(_) => "download",
         },
         Command::Whatsapp(_) => "download",
@@ -325,6 +327,14 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                         ..Default::default()
                     },
                 ),
+                // `object_id` becomes the message sent.
+                DraftAction::Send(s) => one(
+                    "draft_send",
+                    HookAction {
+                        detail: Some(format!("draft {}", s.draft_id)),
+                        ..Default::default()
+                    },
+                ),
             },
             Gmail::Forward(f) => forward(f.generic()),
             Gmail::Search(_)
@@ -366,7 +376,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 },
             ),
             Slack::Forward(f) => forward(f.generic()),
-            Slack::Saved(_) | Slack::Download(_) => Vec::new(),
+            Slack::Saved(_) | Slack::Emoji(_) | Slack::Download(_) => Vec::new(),
         },
         Command::Telegram(a) => match &a.command {
             Telegram::Forward(f) => forward(f.generic()),
@@ -601,6 +611,11 @@ mod tests {
             "gmail draft delete",
             &["draft_delete"],
         ),
+        (
+            "gmail draft send d1 --if-unchanged m1",
+            "gmail draft send",
+            &["draft_send"],
+        ),
         ("config get hn", "config get", &[]),
         ("config set hn min_score 3", "config set", &["config_set"]),
         ("config add hn keywords a", "config add", &["config_add"]),
@@ -623,6 +638,7 @@ mod tests {
         ),
         ("slack open --to U1", "slack open", &["conversation_open"]),
         ("slack saved", "slack saved", &[]),
+        ("slack emoji --search x", "slack emoji", &[]),
         ("calendar", "calendar list", &[]),
         ("calendar week", "calendar list", &[]),
         (

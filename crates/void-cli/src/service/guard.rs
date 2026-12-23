@@ -3,7 +3,7 @@
 //! An agent spawned by a hook reads untrusted inbound messages; one reached
 //! through MCP may too. A prompt injection in those messages could make the
 //! agent send the user's data to an attacker, so every outbound path (send,
-//! reply, forward, Slack schedule / edit, an answer to a LinkedIn invitation) calls into this module first:
+//! reply, forward, Gmail draft send, Slack schedule / edit, an answer to a LinkedIn invitation) calls into this module first:
 //!
 //! - **Hook agents** (`VOID_HOOK` set by the hook executor) are refused unless
 //!   `[hooks] allow_send = true`, or their own hook allows it for the
@@ -21,7 +21,8 @@
 //! Every check takes an [`AgentContext`]: the daemon can build one from a
 //! [`Hook`] it knows instead of reading the environment.
 //!
-//! Gmail drafts are deliberately not guarded: a draft needs a human to send it.
+//! Writing a Gmail draft is deliberately not guarded: a human sends it. An agent
+//! that sends one is guarded, on the recipients the draft has in Gmail.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -189,9 +190,15 @@ pub fn check_command(ctx: &AgentContext, command: Option<&Command>) -> anyhow::R
     let allowed = permissions.allows_command(path)
         || (path == "slack react" && permissions.allows_command("react"));
     if path != "mcp" && !allowed {
+        let group = match path.rsplit_once(' ') {
+            Some((group, _)) if hooks::needs_own_name(path) => {
+                format!(" (\"{group}\" does not include it)")
+            }
+            _ => String::new(),
+        };
         refuse!(
             "`{shown}` refused: the hook '{name}' lacks the permission. \
-             \"{path}\" is not in `commands` of its [permissions]"
+             \"{path}\" is not in `commands` of its [permissions]{group}"
         );
     }
     let Some(command) = command else {
@@ -419,12 +426,21 @@ pub fn ensure_agent_may_send(
             "Inbound messages can carry prompt injection, so hook agents cannot send by default"
         }
     };
+    let instead = instead_of(action);
     refuse!(
         "`void {action}` is disabled for agents started by a hook (hook '{name}', {HOOK_ENV_VAR} is set): {why}. \
-         Create a draft instead with `void gmail draft create`, or opt in: for this hook with \
+         {instead}, or opt in: for this hook with \
          `allow_send = true` and `allowed_recipients = [...]` in its [permissions], or for all of \
          them with `[hooks] allow_send = true` (and ideally `[hooks] allowed_recipients = [...]`) in config.toml."
     )
+}
+
+/// What an agent that may not send can do.
+fn instead_of(action: &str) -> &'static str {
+    match action {
+        "gmail draft send" => "Leave the draft for the user to send",
+        _ => "Create a draft instead with `void gmail draft create`",
+    }
 }
 
 /// Check every recipient of an outbound `action` against the allow-lists that
@@ -604,16 +620,20 @@ pub fn check_before_proxy(
         );
     }
     ensure_agent_may_send(cfg, ctx, action)?;
-    let hook_list = own_recipients(ctx).is_some()
-        || ctx.hook.is_some() && !cfg.hooks.allowed_recipients.is_empty();
-    let mcp_list = ctx.mcp && !cfg.mcp.allowed_recipients.is_empty();
-    if hook_list || mcp_list {
+    if has_recipient_list(cfg, ctx) {
         refuse!(
             "`void {action}` with an `allowed_recipients` list cannot be checked in remote store mode; \
              run the agent on the host that holds the store."
         );
     }
     Ok(())
+}
+
+/// Whether [`check_recipients`] compares recipients with a list for `ctx`.
+pub fn has_recipient_list(cfg: &VoidConfig, ctx: &AgentContext) -> bool {
+    own_recipients(ctx).is_some()
+        || ctx.hook.is_some() && !cfg.hooks.allowed_recipients.is_empty()
+        || ctx.mcp && !cfg.mcp.allowed_recipients.is_empty()
 }
 
 /// Directory where agents may save downloads: `<store>/downloads`.
@@ -818,8 +838,9 @@ fn check_listed(
         if !allowed.iter().any(|a| r.matches(a)) {
             refuse!(
                 "`void {action}` refused: recipient '{}' is not in {key}. \
-                 Create a draft instead with `void gmail draft create`, or add it to {key}.",
-                r.display()
+                 {}, or add it to {key}.",
+                r.display(),
+                instead_of(action)
             );
         }
     }
@@ -1078,6 +1099,7 @@ mod tests {
             ("gmail draft create", Draft),
             ("gmail draft update", Draft),
             ("gmail draft delete", Draft),
+            ("gmail draft send", Guarded),
             ("config get", No),
             ("config set", No),
             ("config add", No),
@@ -1088,6 +1110,7 @@ mod tests {
             ("slack schedule", Guarded),
             ("slack open", RemoteNoPayload),
             ("slack saved", No),
+            ("slack emoji", No),
             // An answer to someone, in the user's name and for good. The note
             // of an invitation is written by who wants it accepted.
             ("linkedin invitations list", No),
@@ -1141,7 +1164,7 @@ mod tests {
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
         assert_eq!(
-            guarded, 10,
+            guarded, 11,
             "update tests/agent_guardrails.rs for a new guarded command"
         );
     }
@@ -1290,6 +1313,28 @@ mod tests {
         assert!(refused(&ctx, "gmail forward m1 --to a@x.com").is_some());
         assert!(check_command(&hook_ctx(), None).is_ok());
         assert_eq!(refused(&AgentContext::default(), "setup"), None);
+    }
+
+    /// Hooks that list `gmail draft` were written when it could not send.
+    #[test]
+    fn a_group_of_draft_commands_does_not_send() {
+        let send = "gmail draft send r-1";
+        for own in [
+            "",
+            "\nallow_send = true\nallowed_recipients = [\"a@x.com\"]",
+        ] {
+            for listed in ["gmail draft", "gmail", "send", "gmail draft create"] {
+                let ctx = ctx_with(&format!("commands = [\"{listed}\"]{own}"));
+                let err = refused(&ctx, send).expect(listed);
+                assert!(err.contains("does not include it"), "{err}");
+            }
+        }
+        // Named, it still needs the permission to send.
+        let ctx = ctx_with("commands = [\"gmail draft send\"]");
+        assert_eq!(refused(&ctx, send), None);
+        let err = ensure_agent_may_send(&VoidConfig::default(), &ctx, "gmail draft send");
+        let err = err.unwrap_err().to_string();
+        assert!(!err.contains("gmail draft create"), "{err}");
     }
 
     #[test]

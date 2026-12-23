@@ -13,6 +13,7 @@ use crate::api::SlackApiClient;
 use crate::error::SlackError;
 
 mod connector_trait;
+mod emoji;
 mod files;
 pub mod ids;
 mod mapping;
@@ -24,6 +25,8 @@ mod users;
 mod coverage_tests;
 #[cfg(test)]
 mod download_tests;
+#[cfg(test)]
+mod emoji_tests;
 #[cfg(test)]
 mod mapping_tests;
 #[cfg(test)]
@@ -39,6 +42,10 @@ mod tests;
 #[cfg(test)]
 mod users_tests;
 
+pub use emoji::{
+    custom_emoji, emoji_status, resolve_emoji, EmojiStatus, ResolvedEmoji, EMOJI_KEY,
+    EMOJI_STATUS_KEY,
+};
 pub use files::safe_file_name;
 
 #[allow(unused_imports)] // used by tests
@@ -66,6 +73,8 @@ pub struct SlackConnector {
     /// Workspace users, shared by every sync path.
     pub(crate) users: users::UserDirectory,
     pub(crate) socket_timing: socket_mode::SocketTiming,
+    /// Wakes the emoji worker: the workspace's emoji changed.
+    pub(crate) emoji_changed: tokio::sync::Notify,
     /// Wakes the background file downloader.
     pub(crate) downloads_wanted: tokio::sync::Notify,
     /// One download pass at a time (catch-up and the live downloader).
@@ -128,6 +137,7 @@ impl SlackConnector {
             config_token_error: Mutex::new(None),
             users: users::UserDirectory::default(),
             socket_timing: socket_mode::SocketTiming::default(),
+            emoji_changed: tokio::sync::Notify::new(),
             self_user_id: std::sync::OnceLock::new(),
             downloads_wanted: tokio::sync::Notify::new(),
             download_lock: tokio::sync::Mutex::new(()),

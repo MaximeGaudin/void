@@ -38,7 +38,7 @@ impl std::str::FromStr for InvitationAnswer {
 #[serde(deny_unknown_fields)]
 pub struct HookPermissions {
     /// Commands it may run: a full name (`gmail draft create`) or a group
-    /// (`gmail draft`).
+    /// (`gmail draft`, but see [`needs_own_name`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<String>>,
     /// Connections (accounts) it may read and change, by id.
@@ -59,6 +59,12 @@ pub struct HookPermissions {
     /// Changes one run may make; `0` for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_actions: Option<u32>,
+}
+
+/// Commands a group does not include: a hook has to list them by their full
+/// name. `gmail draft` was given to hooks when nothing in it could send.
+pub fn needs_own_name(path: &str) -> bool {
+    path == "gmail draft send"
 }
 
 impl HookPermissions {
@@ -98,7 +104,9 @@ impl HookPermissions {
             commands.iter().any(|allowed| {
                 let mut words = path.split(' ');
                 let mut allowed = allowed.split_whitespace().peekable();
-                allowed.peek().is_some() && allowed.all(|word| words.next() == Some(word))
+                allowed.peek().is_some()
+                    && allowed.all(|word| words.next() == Some(word))
+                    && (words.next().is_none() || !needs_own_name(path))
             })
         })
     }
@@ -125,6 +133,8 @@ mod tests {
         for refused in ["send", "gmail", "gmail search", "inbox2", "messages"] {
             assert!(!p.allows_command(refused), "{refused}");
         }
+        assert!(!p.allows_command("gmail draft send"));
+        assert!(with_commands(&["gmail  draft send"]).allows_command("gmail draft send"));
         assert!(!with_commands(&["message"]).allows_command("messages"));
         assert!(!with_commands(&[]).allows_command("inbox"));
         assert!(!with_commands(&[" "]).allows_command("inbox"));
