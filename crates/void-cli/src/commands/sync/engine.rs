@@ -490,12 +490,14 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         if shutdown.is_cancelled() || !live.restart.swap(false, Ordering::SeqCst) {
             break;
         }
+        // The token first: a change made before `current` is read is in it,
+        // and one made after cancels the token that is about to be used.
+        *live.generation.lock().unwrap_or_else(|e| e.into_inner()) = shutdown.child_token();
         running_cfg = live
             .current
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        *live.generation.lock().unwrap_or_else(|e| e.into_inner()) = shutdown.child_token();
         void_core::status!("config.toml changed: restarting connectors");
         info!("connections or [sync] changed, restarting connectors");
     }
