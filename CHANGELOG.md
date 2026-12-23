@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WhatsApp, Telegram** — a command that sends while the daemon restarts its connections (after a change of `config.toml`) waits for it, 15 seconds at most, instead of opening the same session a second time, which could disconnect the daemon.
 - **Telegram** — messages deleted in a small group are removed from void also when the number of the group starts with 100.
 - **Telegram** — a picture named `IMG_1234.JPG`, in capitals, is sent as a picture and no longer as a document.
+- **Telegram** — the profile picture of someone who removed it goes away.
 
 ## [1.6.0] - 2026-12-23
 
