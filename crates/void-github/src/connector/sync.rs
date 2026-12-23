@@ -265,8 +265,9 @@ async fn sync_review_requests(
                 &external_id,
             )
         };
-        db.upsert_message(&msg)?;
+        // First: a message found stored is not tracked again.
         done::track(db, connection_id, &external_id)?;
+        db.upsert_message(&msg)?;
         log_new_message(
             connection_id,
             &repo_full_name,
@@ -391,8 +392,9 @@ async fn sync_notifications(
                 &external_id,
             )
         };
-        db.upsert_message(&msg)?;
+        // First: a message found stored is not tracked again.
         done::track(db, connection_id, &external_id)?;
+        db.upsert_message(&msg)?;
         log_new_message(
             connection_id,
             &repo_full_name,
