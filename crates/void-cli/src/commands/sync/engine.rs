@@ -39,14 +39,18 @@ use super::SyncArgs;
 const HOOK_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
-    let cfg = crate::context::config();
+    // Read again, after the watch took note of the file: starting can take a
+    // while, and an edit made meanwhile must not be missed.
+    let config_path = crate::context::client_config_path();
+    let watch = ConfigWatch::new(&config_path);
+    let cfg = &VoidConfig::load(&config_path)?;
 
     if cfg.connections.is_empty() {
         anyhow::bail!("No connections configured. Add connections to your config.toml first.");
     }
 
     connectors::validate_all_connections(cfg)?;
-    connectors::log_config_diagnostics(&crate::context::client_config_path());
+    connectors::log_config_diagnostics(&config_path);
 
     let connector_filter = resolve_connector_list(args.connectors.as_deref())?;
 
@@ -100,7 +104,7 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
 
     run_daemon(DaemonParams {
         initial: cfg.clone(),
-        config_path: crate::context::client_config_path(),
+        watch,
         store_path,
         connector_filter,
         allow_broken: args.allow_broken,
@@ -344,7 +348,8 @@ async fn build_generation(
 
 pub(super) struct DaemonParams {
     pub initial: VoidConfig,
-    pub config_path: PathBuf,
+    /// On the file `initial` was read from, started before.
+    pub watch: ConfigWatch,
     pub store_path: PathBuf,
     pub connector_filter: Option<Vec<String>>,
     pub allow_broken: bool,
@@ -371,7 +376,7 @@ struct Live {
 pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     let DaemonParams {
         initial,
-        config_path,
+        watch,
         store_path,
         connector_filter,
         allow_broken,
@@ -424,7 +429,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         restart: AtomicBool::new(false),
         generation: Mutex::new(shutdown.child_token()),
     });
-    spawn_config_watch(&config_path, Arc::clone(&live), Arc::clone(&db), &shutdown);
+    spawn_config_watch(watch, Arc::clone(&live), Arc::clone(&db), &shutdown);
     spawn_retention(
         Arc::clone(&live),
         Arc::clone(&db),
@@ -532,12 +537,11 @@ async fn spawn_rpc(
 }
 
 fn spawn_config_watch(
-    config_path: &Path,
+    watch: ConfigWatch,
     live: Arc<Live>,
     db: Arc<Database>,
     shutdown: &CancellationToken,
 ) {
-    let watch = ConfigWatch::new(config_path);
     tokio::spawn(watch.run(shutdown.clone(), move |new_cfg| {
         apply_mute_rules(&db, &new_cfg);
         let mut current = live.current.lock().unwrap_or_else(|e| e.into_inner());

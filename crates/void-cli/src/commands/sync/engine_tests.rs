@@ -142,7 +142,7 @@ impl Harness {
         let ready_flag = Arc::clone(&ready);
         let params = DaemonParams {
             initial: VoidConfig::load(&config).unwrap(),
-            config_path: config.clone(),
+            watch: ConfigWatch::new(&config),
             store_path: store.clone(),
             connector_filter: None,
             allow_broken: false,
@@ -202,6 +202,19 @@ async fn broken_connection_fails_start_unless_allowed() {
     h.shutdown.cancel();
     daemon.await.unwrap().unwrap();
     assert!(h.events().contains(&"stop:hn".to_string()));
+}
+
+/// The health checks of a start take a while: a connection added meanwhile
+/// counted as already seen, and was not synced until the next edit.
+#[tokio::test]
+async fn an_edit_made_during_the_start_applies() {
+    let (h, params) = Harness::new(&config_text(&[("hn", "hackernews")], ""));
+    let edited = config_text(&[("hn", "hackernews"), ("gh", "github")], "");
+    write_config(&h.config, &edited);
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:gh").await;
+    h.shutdown.cancel();
+    daemon.await.unwrap().unwrap();
 }
 
 /// A check that fails while connectors restart (Wi-Fi flapping) does not take
