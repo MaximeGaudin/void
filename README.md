@@ -101,6 +101,7 @@ void gmail thread <id>              # --html adds the HTML of each message
 void send --via gmail --to alice@x.com --subject "Q3" --message "LGTM."
 void reply <id> --message "Agreed — shipping Friday."
 void gmail draft create --reply-to <id> --subject "Re: Q3" --message "LGTM, approved."
+void gmail draft send <draft-id>
 
 # Archive in Gmail by removing the INBOX label, in bulk
 void gmail batch-modify <id1> <id2> --remove INBOX

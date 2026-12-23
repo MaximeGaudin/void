@@ -182,6 +182,19 @@ pub struct GmailDraft {
     pub message: Option<GmailMessage>,
 }
 
+/// A draft with its source (`format=raw`).
+#[derive(Debug, Deserialize)]
+pub struct RawDraft {
+    pub message: Option<RawMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RawMessage {
+    pub id: Option<String>,
+    /// The whole RFC 2822 message, base64url.
+    pub raw: Option<String>,
+}
+
 impl GmailDraft {
     /// A draft known only from `drafts.list` (ids, no headers).
     pub fn from_ref(r: DraftRef) -> Self {

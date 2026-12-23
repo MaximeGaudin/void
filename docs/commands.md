@@ -29,8 +29,8 @@ void inbox | conversations | messages <conv> | message <ids…> | search <q> | c
 void send | reply <id> | react <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
-void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
-void slack react|edit|schedule|open|saved
+void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete|send)
+void slack react|edit|schedule|open|saved|emoji
 void calendar list|create|update|respond|delete|search|availability|calendars
 void hook list|show|create|edit|delete|enable|disable|test|push|log
 void remote status|refresh|update
@@ -209,9 +209,10 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
 | `void gmail batch-modify <ids...> --add <labels> --remove <labels>` | Batch-modify labels on multiple messages |
 | `void gmail draft list` | List drafts (`void gmail drafts` still works). `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
-| `void gmail draft create --subject <s> --message <text>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
+| `void gmail draft create --subject <s> --message <text>` | Create a draft (does not send it). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
 | `void gmail draft update <id> --to <t> --subject <s> --message <text>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
 | `void gmail draft delete <id>` | Delete a draft |
+| `void gmail draft send <id>` | Send a draft as it is in Gmail: thread, headers, attachments, formatting. Returns `{id, thread_id, status: "sent"}`; the draft is no longer in the drafts. `--if-unchanged <message-id>` refuses when the draft no longer has this `messageId` (from `gmail draft list`, `create` or `update`; Gmail gives a new one at each change). A draft without recipient is refused. It is not sent again when Gmail's answer is lost: the error then says to check the Sent folder |
 | `void send --via gmail --to <email> --message <text>` | Send a new email. `--subject`, `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void forward <id> --to <email>` | Forward a Gmail message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
@@ -278,6 +279,18 @@ All Slack subcommands accept `--connection <id>`.
 | `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
 | `void slack open --to <user>...` | Open a DM or group DM with one or more users |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |
+| `void slack emoji` | The workspace's own emoji. `--search <text>`, `--connection`, `--standard`. See below |
+
+`void slack emoji` prints every emoji, without pages, as `{"connection_id", "name", "url", "character", "alias_for"}`:
+
+- `name` is the `name` in `metadata.reactions`, and what `void react --emoji` takes.
+- `url` is the image. It is a plain link that needs no token.
+- `alias_for` is the emoji at the end of the chain when this one is an alias, `null` otherwise. `url` is then the image of that emoji. An alias of a standard emoji has no image: `character` gives it (`👍`).
+- `url` and `character` are both `null` for an alias of an emoji that no longer exists, or of itself.
+
+The list comes from the store, never from Slack: see [Custom emoji](connectors.md#custom-emoji) for the scope it needs and when it is read. When it is not there, the command fails and says why.
+
+`--standard` lists the standard emoji instead, in the same form, under every name Slack gives them (`thumbsup` has `alias_for` `+1`). A skin tone is not a separate entry: Slack adds `::skin-tone-2` to `::skin-tone-6` to the name, for the characters U+1F3FB to U+1F3FF, which go after the first character of the emoji.
 
 ## WhatsApp, Telegram, LinkedIn
 

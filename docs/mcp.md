@@ -59,7 +59,8 @@ Calendar, LinkedIn, GitHub, HN, Google News, Reddit, …) into one local inbox.
    thread context; use `conversations` / `contacts` / `channels` to orient.
 3. **Act** — `reply`, `send`, `edit`, or `forward` when a response is needed,
    `react` when an emoji is enough (Slack, WhatsApp, Telegram). Draft email via
-   `run` (e.g. `["gmail","draft","create",...]`). Use named `edit` to revise a
+   `run` (e.g. `["gmail","draft","create",...]`), and once the user approves it,
+   send it with `["gmail","draft","send",<id>,"--if-unchanged",<messageId>]`. Use named `edit` to revise a
    Slack message you already sent (void ID or Slack permalink).
 4. **Archive** — after handling, `archive` so the item leaves the inbox.
    Use `mute` for noisy channels you never want to see.
@@ -147,7 +148,7 @@ Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/speci
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
-- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit` (named tools and through `run`) and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
+- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit` (named tools and through `run`), `gmail draft send` and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
 - When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless the hook or `[hooks]` allows it, an answer to a LinkedIn invitation follows [`answer_invitations`](hooks.md#sorting-linkedin-invitations) of the hook, and every tool, named or through `run`, applies the hook's [permissions](hooks.md#permissions) (`health` counts as `doctor`). See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
