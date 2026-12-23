@@ -11,7 +11,7 @@ Most connectors need nothing but that wizard. Slack, Reddit, GitHub, Circleback 
 | [Slack](#slack) | Slack app tokens | Socket Mode WebSocket (push) |
 | [Gmail](#gmail--google-calendar) | Built-in OAuth (or your own) | `history.list` polling |
 | [Google Calendar](#gmail--google-calendar) | Built-in OAuth (or your own) | `syncToken` polling |
-| [LinkedIn](#linkedin-unipile) | Unipile API key | Unipile API polling |
+| [LinkedIn](#linkedin-unipile) | Unipile API key, or [browser session](#without-unipile-beta-read-only) (beta, read-only) | API polling |
 | [Hacker News](#hacker-news) | None — public API | HN API polling |
 | [Google News](#google-news) | None — public RSS | Google News RSS polling |
 | [Reddit](#reddit) | Reddit app OAuth | Reddit API polling |
@@ -86,7 +86,7 @@ LinkedIn messages are synced through the [Unipile](https://www.unipile.com/) API
 1. Sign up at [dashboard.unipile.com](https://dashboard.unipile.com)
 2. Connect your LinkedIn account in the Unipile dashboard
 3. Copy your **API key**, **DSN** (API base URL), and **account ID**
-4. Run `void setup`, select LinkedIn, and paste the credentials
+4. Run `void setup`, select LinkedIn, then **Through Unipile**, and paste the credentials
 
 ```toml
 [[connections]]
@@ -109,17 +109,18 @@ void can read LinkedIn messages with your own browser session instead of Unipile
 
 > **Risk:** LinkedIn does not allow automated access to this API and may restrict or close your account. The limits below lower the load; they do not make it safe. The cookies give full access to your account: never share the file.
 
-1. In Chrome, log in to linkedin.com and open your messages.
-2. In the DevTools **Network** tab, filter on `graphql`, right-click a request, **Copy > Copy as cURL (bash)**.
-3. Save it in a file only you can read, for example `~/.config/void/linkedin-cookies.txt` (`chmod 600`).
-4. Add the connection by hand; `void setup` does not offer it yet. Use a new `id`, not the one of a Unipile connection: conversation ids differ.
+Run `void setup`, add a **LinkedIn** connection and choose **With your browser session**. The setup opens your LinkedIn messages, says what to copy from the browser, lets you paste it in the terminal, and checks it with LinkedIn before saving anything. With a server, run it there: pasting works over SSH.
 
 ```toml
 [[connections]]
-id = "linkedin-native"
+id = "linkedin"
 type = "linkedin"
-cookies_file = "~/.config/void/linkedin-cookies.txt"
+mode = "browser"
 ```
+
+The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable by you only. void saves the ones LinkedIn renews by itself. When LinkedIn ends the session, `void doctor` says so: run `void setup` > **Re-authenticate a connection**, paste a new request, then restart the sync.
+
+Conversation ids differ from Unipile's: a connection that changes mode keeps its old conversations and gets new ones.
 
 Limits, which cannot be raised in the configuration:
 
@@ -127,11 +128,11 @@ Limits, which cannot be raised in the configuration:
 - at most 40 requests per hour and 250 per day; a long first sync stops there and resumes later;
 - one inbox poll every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new;
 - if LinkedIn limits a request, a pause of 2 hours, doubled each time in a row up to 48;
-- if LinkedIn refuses the session, no request until you save the cookies file again.
+- if LinkedIn refuses the session, no request until you re-authenticate.
 
-void keeps this state and renewed cookies next to the file (`.limits.json`, `.renewed.json`).
+This state is kept in the store, so a restart does not reset it.
 
-LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When messages can no longer be read, `void inbox`, `void doctor` and the sync log say so, requests pause, and nothing is marked as synced: the messages come once void is updated. Smaller changes only show in `void doctor`. With a remote store, the warning of `void inbox` does not reach the client yet: check `void doctor` and the sync log on the server. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` next to the cookies file; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
+LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When messages can no longer be read, `void inbox`, `void doctor` and the sync log say so, requests pause, and nothing is marked as synced: the messages come once void is updated. Smaller changes only show in `void doctor`. With a remote store, the warning of `void inbox` does not reach the client yet: check `void doctor` and the sync log on the server. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` in the store directory; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
 
 Not supported: sending, attachments (only their type and name are shown), post comments, archived and "Other" conversations.
 

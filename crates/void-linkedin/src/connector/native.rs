@@ -24,12 +24,12 @@ pub const MIN_POLL_INTERVAL_SECS: u64 = 15 * 60;
 
 /// End of the last complete walk, minus [`OVERLAP_MS`]; epoch milliseconds.
 const WATERMARK_KEY: &str = "linkedin_native_after_ms";
-const BACKFILL_KEY: &str = "backfill_done";
+/// Not the key of the Unipile connector, whose place a connection may take.
+const BACKFILL_KEY: &str = "linkedin_native_backfill_done";
 const OVERLAP_MS: i64 = 5 * 60 * 1000;
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
-const READ_ONLY: &str =
-    "this LinkedIn connection is read-only (cookies_file): reply on linkedin.com";
+const READ_ONLY: &str = "this LinkedIn connection is read-only (beta): reply on linkedin.com";
 
 pub struct NativeLinkedInConnector {
     connection_id: String,

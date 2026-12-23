@@ -50,6 +50,31 @@ impl VoyagerClient {
         Self::new(BASE_URL, session, Limits::default(), Some(cookies_file))
     }
 
+    /// Try cookies the user just copied and, once LinkedIn accepts them,
+    /// write them to `cookies_file`. Returns the member's name. A refused
+    /// session leaves the file as it was.
+    pub async fn sign_in(session: Session, cookies_file: &Path) -> Result<String, LinkedInError> {
+        Self::sign_in_at(BASE_URL, session, Limits::default(), cookies_file).await
+    }
+
+    async fn sign_in_at(
+        base_url: &str,
+        session: Session,
+        limits: Limits,
+        cookies_file: &Path,
+    ) -> Result<String, LinkedInError> {
+        let mut client = Self::new(base_url, session, limits, Some(cookies_file))?;
+        // Renewed cookies must not be saved over a session still in use.
+        client.cookies_file = None;
+        client.state.get_mut().limiter.new_session();
+        let me = client.me().await?;
+        let state = client.state.into_inner();
+        state.session.save(cookies_file).map_err(|e| {
+            LinkedInError::Connection(format!("cannot write {}: {e}", cookies_file.display()))
+        })?;
+        Ok(me.name())
+    }
+
     pub(crate) fn new(
         base_url: &str,
         session: Session,
@@ -251,7 +276,8 @@ impl VoyagerClient {
                 limiter.refused();
                 return Err(LinkedInError::Auth(format!(
                     "LinkedIn refused the session (HTTP {status}): log in to linkedin.com, \
-                     check for a security notice, then copy fresh cookies"
+                     check for a security notice, then run `void setup` > Re-authenticate \
+                     a connection"
                 )));
             }
             429 | 999 => {
@@ -386,6 +412,41 @@ mod tests {
             let second = c.conversations("ME", None).await;
             assert!(matches!(second, Err(LinkedInError::Paused { .. })));
         }
+    }
+
+    #[tokio::test]
+    async fn signing_in_replaces_the_cookies_only_when_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cookies");
+        let limits = Limits {
+            min_gap: Duration::ZERO,
+            jitter: Duration::ZERO,
+            ..Limits::default()
+        };
+        let session = |li_at: &str| {
+            Session::parse(&format!("li_at={li_at}; JSESSIONID=b"))
+                .ok()
+                .unwrap()
+        };
+        let me = serde_json::json!({"miniProfile": {
+            "entityUrn": "urn:li:fs_miniProfile:ME", "firstName": "Ada", "lastName": "L"}});
+
+        let ok = respond(200, me.clone()).await;
+        let name = VoyagerClient::sign_in_at(&ok.uri(), session("first"), limits, &file).await;
+        assert_eq!(name.unwrap(), "Ada L");
+
+        let refused = respond(401, serde_json::json!({})).await;
+        let bad = VoyagerClient::sign_in_at(&refused.uri(), session("bad"), limits, &file).await;
+        assert!(matches!(bad, Err(LinkedInError::Auth(_))));
+        assert!(Session::load(&file).ok().unwrap() == session("first"));
+
+        // The refusal of those cookies does not stop others from being tried.
+        let ok = respond(200, me).await;
+        let name = VoyagerClient::sign_in_at(&ok.uri(), session("second"), limits, &file).await;
+        assert!(name.is_ok());
+        assert!(Session::load(&file).ok().unwrap() == session("second"));
+        let client = VoyagerClient::from_file(&file).unwrap();
+        assert!(client.check_limits().await.is_ok());
     }
 
     /// Every HTTP status is either retried later, a pause, a refusal or a

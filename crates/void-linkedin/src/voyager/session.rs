@@ -61,6 +61,12 @@ impl Session {
 
     pub fn parse(text: &str) -> Result<Self, LinkedInError> {
         let text = text.trim();
+        // As written by `save`.
+        if text.starts_with('{') {
+            return serde_json::from_str::<Self>(text)
+                .map_err(|_| LinkedInError::Auth("unreadable cookies file".into()))?
+                .checked();
+        }
         let mut cookie_header = None;
         let mut headers = default_headers();
         if text.starts_with("curl") {
@@ -115,8 +121,8 @@ impl Session {
         for name in SESSION_COOKIES {
             if self.cookies.get(*name).is_none_or(|v| v.is_empty()) {
                 return Err(LinkedInError::Auth(format!(
-                    "no {name} cookie in the cookies file: copy a linkedin.com request \
-                     with \"Copy as cURL (bash)\" while logged in"
+                    "no {name} cookie: copy a linkedin.com request with \"Copy as cURL\" \
+                     while logged in"
                 )));
             }
         }
@@ -179,10 +185,23 @@ impl Session {
         Ok(changed)
     }
 
-    /// Keep renewed cookies next to the cookies file, readable by the owner only.
+    /// Write the cookies file, readable by the owner only. Only the cookies
+    /// and the browser's identity are kept of the copied request.
+    pub(super) fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.write(path)?;
+        match std::fs::remove_file(renewed_path(path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Keep renewed cookies next to the cookies file.
     pub(super) fn save_renewed(&self, path: &Path) -> std::io::Result<()> {
+        self.write(&renewed_path(path))
+    }
+
+    fn write(&self, target: &Path) -> std::io::Result<()> {
         use std::io::Write;
-        let target = renewed_path(path);
         let tmp = target.with_extension("tmp");
         let _ = std::fs::remove_file(&tmp);
         let mut options = std::fs::OpenOptions::new();
@@ -197,6 +216,11 @@ impl Session {
         drop(file);
         std::fs::rename(tmp, target)
     }
+}
+
+/// Whether `text` is a whole copied request, to stop reading a paste.
+pub fn is_complete_request(text: &str) -> bool {
+    !text.trim_end().ends_with('\\') && Session::parse(text).is_ok()
 }
 
 fn renewed_path(path: &Path) -> PathBuf {
@@ -365,6 +389,34 @@ mod tests {
         for text in ["li_at=a; JSESSIONID=b", "Cookie: li_at=a; JSESSIONID=b\n"] {
             let s = Session::parse(text).ok().unwrap();
             assert_eq!(s.cookies["li_at"], "a");
+        }
+    }
+
+    #[test]
+    fn a_paste_is_complete_at_its_last_line_only() {
+        let lines: Vec<_> = CURL.lines().collect();
+        for end in 1..lines.len() {
+            assert!(!is_complete_request(&lines[..end].join("\n")), "{end}");
+        }
+        assert!(is_complete_request(&format!("{CURL}\n")));
+    }
+
+    #[test]
+    fn a_saved_session_reads_back_and_drops_older_renewed_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookies");
+        let s = Session::parse(CURL).ok().unwrap();
+        s.save_renewed(&path).unwrap();
+        s.save(&path).unwrap();
+        assert!(!renewed_path(&path).exists());
+        assert!(Session::load(&path).ok().unwrap() == s);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("voyager/api"), "the request is not kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
         }
     }
 

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **LinkedIn** — **beta** read-only connection without Unipile: set `cookies_file` to a file holding a linkedin.com request copied with "Copy as cURL (bash)". It uses LinkedIn's private web API, which LinkedIn does not allow and may restrict your account for; requests are spaced and capped per hour and per day, and stop when LinkedIn limits or refuses them. Every response is checked, and `void inbox` and `void doctor` warn when LinkedIn changed its API. See docs/connectors.md.
+- **LinkedIn** — **beta** read-only connection without Unipile: `void setup` guides you to paste a request copied from your browser, and "Re-authenticate a connection" replaces an expired session. It uses LinkedIn's private web API, which LinkedIn does not allow and may restrict your account for; requests are spaced and capped per hour and per day, and stop when LinkedIn limits or refuses them. Every response is checked, and `void inbox` and `void doctor` warn when LinkedIn changed its API. See docs/connectors.md.
 
 ## [1.1.0] - 2026-12-23
 

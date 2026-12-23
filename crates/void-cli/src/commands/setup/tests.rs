@@ -179,7 +179,8 @@ async fn token_connectors_skip_on_empty_answer() {
     super::circleback::setup_circleback(&mut cfg, true)
         .await
         .unwrap();
-    script_input(&[""]);
+    // Through Unipile, then no API key.
+    script_input(&["2", ""]);
     super::linkedin::setup_linkedin(&mut cfg, store(), true)
         .await
         .unwrap();

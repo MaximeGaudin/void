@@ -162,6 +162,22 @@ impl Recorder {
     }
 }
 
+/// Every file void may keep next to a cookies file, in a fixed order.
+pub fn sidecar_files(cookies_file: &Path) -> Vec<PathBuf> {
+    [
+        "renewed.json",
+        "limits.json",
+        "api.json",
+        "shape.me.json",
+        "shape.conversations.json",
+        "shape.messages.json",
+        "shape.previous_messages.json",
+    ]
+    .iter()
+    .map(|suffix| sidecar(cookies_file, suffix))
+    .collect()
+}
+
 fn sidecar(cookies_file: &Path, suffix: &str) -> PathBuf {
     let mut name = cookies_file.as_os_str().to_owned();
     name.push(".");

@@ -25,6 +25,6 @@ mod types;
 pub use client::{VoyagerClient, BASE_URL};
 pub(crate) use limiter::random_up_to;
 pub use limiter::Limits;
-pub use report::ApiReport;
-pub use session::Session;
+pub use report::{sidecar_files, ApiReport};
+pub use session::{is_complete_request, Session};
 pub use types::{Collection, Conversation, Me, Message, Participant, RenderContent};

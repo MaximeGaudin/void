@@ -86,7 +86,7 @@ impl Limiter {
             } else {
                 return Err(LinkedInError::Auth(
                     "LinkedIn refused the session earlier: log in to linkedin.com, check for a \
-                     security notice, then save fresh cookies in the cookies file"
+                     security notice, then run `void setup` > Re-authenticate a connection"
                         .into(),
                 ));
             }
@@ -157,6 +157,14 @@ impl Limiter {
         self.state.paused_until = now_ms() + millis(pause.min(self.limits.max_pause));
         self.save_or_warn();
         self.state.strikes
+    }
+
+    /// Other cookies are about to be tried: an earlier refusal says nothing
+    /// about them. The budget and a pause still hold.
+    pub(super) fn new_session(&mut self) {
+        self.reload();
+        self.state.refused_at = None;
+        self.save_or_warn();
     }
 
     pub(super) fn refused(&mut self) {

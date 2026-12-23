@@ -128,6 +128,12 @@ pub(crate) async fn reauthenticate_specific_connection(
     let connection = cfg.connections[choice].clone();
     let plugin = connectors::by_id(connection.connector_type.as_str());
 
+    if let Some(reauth) = plugin.and_then(|p| p.reauth) {
+        if reauth(&connection, store_path).await? {
+            return Ok(());
+        }
+    }
+
     if let Some(reauth_prompt) = plugin.and_then(|p| p.reauth_prompt) {
         // Checked before it is saved: a refused token must not replace one
         // that works.

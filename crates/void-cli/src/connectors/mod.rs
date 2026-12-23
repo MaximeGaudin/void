@@ -38,6 +38,10 @@ pub struct SetupCtx<'a> {
 /// See [`ConnectorPlugin::reauth_prompt`].
 pub type ReauthPromptFn = fn(&mut ConnectionConfig) -> anyhow::Result<()>;
 
+/// See [`ConnectorPlugin::reauth`].
+pub type ReauthFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<bool>> + 'a>>;
+pub type ReauthFn = for<'a> fn(&'a ConnectionConfig, &'a Path) -> ReauthFuture<'a>;
+
 pub type SetupFn = fn(SetupCtx<'_>) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>>;
 
 pub struct ConnectorPlugin {
@@ -52,6 +56,9 @@ pub struct ConnectorPlugin {
     /// connection" and stores them in the connection's settings. `None`:
     /// the generic flow (OAuth, pairing) re-runs authentication.
     pub reauth_prompt: Option<ReauthPromptFn>,
+    /// Runs the whole re-authentication of a connection whose credentials
+    /// are not in its settings. Resolves to `false` to use the generic flow.
+    pub reauth: Option<ReauthFn>,
     pub session_files: fn(store: &Path, connection_id: &str) -> Vec<PathBuf>,
     pub build: fn(&ConnectionConfig, &Path, &SyncConfig) -> anyhow::Result<Arc<dyn Connector>>,
     pub setup: SetupFn,
@@ -74,6 +81,7 @@ impl ConnectorPlugin {
         reply_id_style: ReplyIdStyle::MsgOnly,
         supports_scheduling: false,
         reauth_prompt: None,
+        reauth: None,
         session_files: |_, _| Vec::new(),
         build: |connection, _, _| {
             anyhow::bail!("connector {} cannot be built", connection.connector_type)
