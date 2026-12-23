@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use void_core::models::{Conversation, ConversationKind, Message};
 
-use super::native::Walk;
+use super::native::{unreadable_wait, Walk};
+use crate::clock::now_ms;
 use crate::error::LinkedInError;
 use crate::voyager::{Comment, Post, COMMENTS_PER_PAGE, POSTS_PER_PAGE};
 use crate::CONNECTOR_ID;
@@ -28,6 +29,10 @@ struct Seen {
     count: i64,
     /// Number of replies of each comment whose replies were read.
     replies: BTreeMap<String, i64>,
+    /// When comments that void does not understand were read, and how many
+    /// times. All is read again later, after longer each time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unreadable: Option<(i64, u32)>,
     /// The walk under way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     under_way: Option<Position>,
@@ -50,6 +55,15 @@ struct Position {
 struct Budget<'a> {
     ctx: &'a Walk<'a>,
     free: u32,
+}
+
+impl Seen {
+    fn has_nothing_new(&self, post: &Post) -> bool {
+        let again = |(at, times): (i64, u32)| now_ms() >= at + unreadable_wait(times);
+        self.under_way.is_none()
+            && self.count == post.comment_count()
+            && !self.unreadable.is_some_and(again)
+    }
 }
 
 impl Budget<'_> {
@@ -138,7 +152,7 @@ async fn sync_post(
         .get_sync_state(ctx.connection_id, &key)?
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
-    if seen.under_way.is_none() && seen.count == post.comment_count() {
+    if seen.has_nothing_new(post) {
         return Ok(true);
     }
 
@@ -229,10 +243,11 @@ async fn sync_post(
         position.start += page.count;
         position.complete &= page.skipped == 0;
         if page.count < COMMENTS_PER_PAGE || position.start >= last_start {
-            // Otherwise it is read again next time.
-            if position.complete {
-                seen.count = position.count;
-            }
+            seen.count = position.count;
+            seen.unreadable = match (position.complete, seen.unreadable) {
+                (true, _) => None,
+                (false, before) => Some((now_ms(), before.map_or(1, |(_, times)| times + 1))),
+            };
             seen.under_way = None;
             save(&seen)?;
             return Ok(true);
@@ -560,6 +575,34 @@ mod tests {
             }
         }
         assert_eq!((stored(), walks), (total, 3));
+
+        // A page of comments, one of which void does not understand: once more
+        // each time the wait is over, not at each walk.
+        let server = MockServer::start().await;
+        mount_posts(&server, vec![post(12, 1, now - day, 2)]).await;
+        let odd = json!({"entityUrn": 1});
+        mount_comments(&server, "p12", 0, vec![comment(100, "Bravo", 0), odd], 2).await;
+        let client = client(&server);
+        let ctx = Walk {
+            client: &client,
+            db: &db,
+            connection_id: "li",
+            me: &me,
+            memory: &Default::default(),
+        };
+        let key = "linkedin_native_post_ugcPost-12";
+        db.retain_sync_state("li", |k| k != key).unwrap();
+        for _ in 0..3 {
+            walk(&ctx, now - 15 * day).await.unwrap();
+        }
+        let seen = db.get_sync_state("li", key).unwrap().unwrap();
+        let mut seen: Seen = serde_json::from_str(&seen).unwrap();
+        seen.unreadable = Some((now - day, 1));
+        let seen = serde_json::to_string(&seen).unwrap();
+        db.set_sync_state("li", key, &seen).unwrap();
+        for _ in 0..3 {
+            walk(&ctx, now - 15 * day).await.unwrap();
+        }
 
         // Read by 1.6.0, before there was a position.
         let old = r#"{"count":3,"replies":{"7":1}}"#;
