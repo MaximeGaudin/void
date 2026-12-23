@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use void_core::connector::Connector;
-use void_core::db::Database;
+use void_core::db::{ChangeKind, Database};
 use void_core::models::{
     ConnectorType, Conversation, ConversationKind, HealthStatus, Message, MessageContent,
 };
@@ -49,11 +49,17 @@ const UNREADABLE_RETRY_MS: i64 = 6 * HOUR_MS;
 const TOO_MANY_FAILURES: u32 = 3;
 
 /// `sync_state` prefixes of what is kept of each conversation: the date of its
-/// last activity when it was read, the start of the period that was read, and
-/// the [`Rest`]s.
+/// last activity when it was read, the start of the period that was read, the
+/// [`Rest`]s, and its last activity when [`Walk::must_show`] kept it in the
+/// inbox.
 const SEEN_KEY: &str = "linkedin_native_seen_";
 const FROM_KEY: &str = "linkedin_native_from_";
 const REST_KEY: &str = "linkedin_native_rest_";
+const SHOWN_KEY: &str = "linkedin_native_shown_";
+
+/// Pages of older archived conversations looked at each day, to find those
+/// archived on LinkedIn since void read them.
+const OLDER_ARCHIVED_PAGES: u32 = 5;
 
 /// What a poll reads. The focused inbox every time; the rest changes less and
 /// is read less often, to make fewer requests.
@@ -504,6 +510,11 @@ impl Memory {
     }
 }
 
+/// Whether the user opened it on LinkedIn since its last message.
+fn was_opened(conversation: &voyager::Conversation) -> bool {
+    conversation.read == Some(true) && conversation.unread_count.unwrap_or(0) <= 0
+}
+
 /// A conversation being read.
 struct Reading<'a> {
     conversation: &'a voyager::Conversation,
@@ -674,6 +685,8 @@ impl Walk<'_> {
         let mut read = 0u32;
         let mut failures = Failures::default();
         let mut complete = true;
+        let is_archive = category == Category::Archived;
+        let mut older_pages = 0;
         loop {
             let page = self
                 .client
@@ -684,13 +697,24 @@ impl Walk<'_> {
                 .iter()
                 .filter(|c| c.last_activity_at >= since && !c.id().is_empty())
                 .collect();
+            // Before the requests for messages: the list is of now.
+            if is_archive {
+                for conversation in &page.elements {
+                    self.follow_archive(conversation)?;
+                }
+            }
             for conversation in &recent {
                 match self
                     .try_conversation(conversation, category, oldest, false, &mut failures)
                     .await?
                 {
                     Synced::Unchanged | Synced::Failed | Synced::Cut => {}
-                    Synced::Read => read += 1,
+                    Synced::Read => {
+                        read += 1;
+                        if is_archive {
+                            self.follow_archive(conversation)?;
+                        }
+                    }
                     Synced::Partly => complete = false,
                 }
             }
@@ -701,12 +725,19 @@ impl Walk<'_> {
             complete &= page.skipped == 0;
             // Most recently active first: a page that ends with an older one
             // is the last.
-            let past = page
-                .elements
-                .last()
-                .is_none_or(|c| c.last_activity_at < since);
+            let last = page.elements.last().map(|c| c.last_activity_at);
+            let past = last.is_none_or(|last| last < since);
             let next = page.metadata.next_cursor.filter(|c| !c.is_empty());
-            if past || next.is_none() || next == cursor {
+            // One archived on LinkedIn keeps its place among older ones.
+            let go_on = is_archive
+                && past
+                && next.is_some()
+                && older_pages < OLDER_ARCHIVED_PAGES
+                && last.is_some_and(|last| last >= oldest)
+                && self.has_older_in_inbox(last.unwrap_or(0))?
+                && self.client.has_spare_reads().await;
+            older_pages += u32::from(go_on);
+            if past && !go_on || next.is_none() || next == cursor {
                 break;
             }
             cursor = next;
@@ -1054,19 +1085,90 @@ impl Walk<'_> {
         let last = self.db.last_message_in_conversation(&reading.conv.id)?;
         let mut out_of_inbox = last.map_or(!reading.first, |m| m.is_archived);
         let archived_there = reading.category == Category::Archived;
+        let hidden =
+            archived_there && (old || reading.history || !self.must_show(reading, out_of_inbox)?);
+        let mut shown = false;
         for message in messages {
             if !wanted(message.delivered_at) || message.is_recalled() || message.id().is_empty() {
                 continue;
             }
             let quiet = old || message.sender.id() == self.me.id();
-            let archived = archived_there || quiet && out_of_inbox;
+            let archived = if quiet {
+                archived_there || out_of_inbox
+            } else {
+                hidden
+            };
             if self.store(message, reading.conv, conversation, archived, &participants)?
                 && !archived
             {
                 out_of_inbox = false;
+                shown = archived_there;
             }
         }
+        if shown {
+            let key = format!("{SHOWN_KEY}{}", conversation.id());
+            self.set_number(&key, conversation.last_activity_at)?;
+        }
         Ok(())
+    }
+
+    /// Whether the new messages of a conversation that is archived on LinkedIn
+    /// go to the inbox: it may have been archived before anyone saw them. Void
+    /// does so when a message comes after its last poll. When in doubt, they
+    /// are shown.
+    fn must_show(&self, reading: &Reading<'_>, out_of_inbox: bool) -> anyhow::Result<bool> {
+        if reading.first {
+            // The first import is history.
+            let imported = self.number("linkedin_native_archived_backfill_done")?;
+            return Ok(imported.is_some() && !was_opened(reading.conversation));
+        }
+        Ok(out_of_inbox || !was_opened(reading.conversation))
+    }
+
+    /// Archive a conversation that was archived on LinkedIn, once void has all
+    /// its messages. Not one that may have been without being opened, nor one
+    /// that the user is putting back in the inbox.
+    fn follow_archive(&self, conversation: &voyager::Conversation) -> anyhow::Result<()> {
+        let last = conversation.last_activity_at;
+        let number = |prefix: &str| self.number(&format!("{prefix}{}", conversation.id()));
+        if !was_opened(conversation)
+            || number(SEEN_KEY)?.is_none_or(|seen| seen < last)
+            || number(SHOWN_KEY)?.is_some_and(|shown| shown >= last)
+        {
+            return Ok(());
+        }
+        let id = self.conversation_id(conversation);
+        let change = self.db.remote_change(&id)?;
+        if change.is_some_and(|c| c.kind == ChangeKind::Unarchive) {
+            return Ok(());
+        }
+        if self.db.set_conversation_archived(&id, true)? > 0 {
+            info!(conversation_id = %id, "archived on LinkedIn");
+        }
+        Ok(())
+    }
+
+    /// Whether the inbox has conversations that LinkedIn may have archived,
+    /// among those last active before `before`.
+    fn has_older_in_inbox(&self, before: i64) -> anyhow::Result<bool> {
+        let connection = Some(self.connection_id);
+        let all = self
+            .db
+            .list_conversations(connection, Some(CONNECTOR_ID), i64::MAX, true)?;
+        for conversation in all {
+            if conversation
+                .last_message_at
+                .is_none_or(|at| at * 1000 > before)
+                || archivable(self.connection_id, &conversation.external_id).is_none()
+            {
+                continue;
+            }
+            let last = self.db.last_message_in_conversation(&conversation.id)?;
+            if last.is_some_and(|m| !m.is_archived) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns whether the message is new.
@@ -1354,6 +1456,178 @@ pub(super) mod tests {
         walk(&client, &db).poll(15).await.unwrap();
         assert!(!is_archived(&db, "bob-2") && !is_archived(&db, "me-2"));
         assert!(db.remote_change("li-2-c").unwrap().is_none());
+    }
+
+    /// The pages of the archived list, of conversations `(id, at, read)`, each
+    /// with one message of Bob at that time.
+    async fn mount_archive(server: &MockServer, pages: &[&[(&str, i64, bool)]]) {
+        server.reset().await;
+        for (i, conversations) in pages.iter().enumerate().rev() {
+            let elements: Vec<_> = conversations
+                .iter()
+                .map(|(id, at, read)| {
+                    json!({"entityUrn":
+                               format!("urn:li:msg_conversation:(urn:li:fsd_profile:ME,{id})"),
+                           "lastActivityAt": at, "read": read})
+                })
+                .collect();
+            let next = (i + 1 < pages.len()).then(|| format!("c{}", i + 1));
+            let mut list = Mock::given(category_is("ARCHIVE"));
+            if i > 0 {
+                list = list.and(query_param_contains(
+                    "variables",
+                    format!("nextCursor:c{i})"),
+                ));
+            }
+            list.respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerConversationsByCategoryQuery": {
+                    "metadata": {"nextCursor": next}, "elements": elements}}})))
+                .with_priority(if i > 0 { 1 } else { 2 })
+                .mount(server)
+                .await;
+            for (id, at, _) in *conversations {
+                let message = json!({
+                    "entityUrn": format!("urn:li:msg_message:(urn:li:fsd_profile:ME,{id}-{at})"),
+                    "body": {"text": "hello"}, "deliveredAt": at, "sender":
+                        {"entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:BOB"}});
+                Mock::given(query_param_contains("queryId", "messengerMessages"))
+                    .and(query_param_contains("variables", format!(",{id})")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                        "messengerMessagesByAnchorTimestamp": {"elements": [message]}}})))
+                    .mount(server)
+                    .await;
+            }
+        }
+    }
+
+    /// Conversations in the inbox of void, read up to `at`.
+    fn known(db: &Database, ids: &[&str], at: i64) {
+        for id in ids {
+            let conv = format!("li-{id}");
+            let external = format!("linkedin_li_{id}");
+            let mut stored = void_core::test_fixtures::make_conversation(&conv, "li", &external);
+            stored.connector = CONNECTOR_ID.into();
+            stored.last_message_at = Some(at / 1000);
+            db.upsert_conversation(&stored).unwrap();
+            db.upsert_message(&Message {
+                timestamp: at / 1000,
+                ..Message::new(
+                    CONNECTOR_ID,
+                    "li",
+                    &conv,
+                    format!("li-{id}-{at}"),
+                    format!("linkedin_li_{id}-{at}"),
+                )
+            })
+            .unwrap();
+            db.set_sync_state("li", &format!("{SEEN_KEY}{id}"), &at.to_string())
+                .unwrap();
+        }
+    }
+
+    async fn walk_archive(server: &MockServer, db: &Database) {
+        let client = client(server, 100);
+        let walk = walk(&client, db);
+        let done = "linkedin_native_archived_backfill_done";
+        db.set_sync_state("li", done, "1").unwrap();
+        let key = "linkedin_native_archived";
+        let oldest = days_ago(15);
+        assert!(walk.walk(Category::Archived, key, oldest).await.unwrap());
+    }
+
+    /// Bob wrote after the last poll, then void archived the conversation.
+    #[tokio::test]
+    async fn an_archive_does_not_hide_a_message_nobody_saw() {
+        let server = MockServer::start().await;
+        let db = Database::open_in_memory().unwrap();
+        let before = days_ago(0) - 100_000;
+        known(&db, &["2-void", "2-swiped", "2-opened"], before);
+        db.set_conversation_archived("li-2-void", true).unwrap();
+        let at = before + 50_000;
+        let list = [
+            ("2-void", at, true),
+            // Archived by the user on LinkedIn, without and after opening it.
+            ("2-swiped", at, false),
+            ("2-opened", at, true),
+            // New since the last walk.
+            ("2-new", at, false),
+        ];
+        // Nor does the walk of the next day.
+        for _ in 0..2 {
+            mount_archive(&server, &[&list]).await;
+            walk_archive(&server, &db).await;
+            for (id, archived) in [
+                ("2-void", false),
+                ("2-swiped", false),
+                ("2-opened", true),
+                ("2-new", false),
+            ] {
+                assert_eq!(is_archived(&db, &format!("{id}-{at}")), archived, "{id}");
+            }
+        }
+        assert!(is_archived(&db, &format!("2-opened-{before}")));
+
+        // The user archives it: it does not come back.
+        db.set_conversation_archived("li-2-void", true).unwrap();
+        walk_archive(&server, &db).await;
+        assert!(is_archived(&db, &format!("2-void-{at}")));
+    }
+
+    /// Archived on LinkedIn once void had read them, whatever their place.
+    #[tokio::test]
+    async fn an_archive_made_on_linkedin_is_followed() {
+        use void_core::db::NewChange;
+        let server = MockServer::start().await;
+        let db = Database::open_in_memory().unwrap();
+        let (recent, old) = (days_ago(0) - 100_000, days_ago(5));
+        known(&db, &["2-recent", "2-back", "2-unread"], recent);
+        known(&db, &["2-old", "2-kept"], old);
+        db.set_sync_state(
+            "li",
+            "linkedin_native_archived_after_ms",
+            &days_ago(1).to_string(),
+        )
+        .unwrap();
+        // LinkedIn does not have it yet.
+        let unarchive = NewChange {
+            conversation_id: "li-2-back".into(),
+            connection_id: "li".into(),
+            external_id: "linkedin_li_2-back".into(),
+            kind: ChangeKind::Unarchive,
+            data: None,
+            archived_up_to: 0,
+            from_inbox: false,
+        };
+        db.request_change(&unarchive, Some(i64::MAX), 0).unwrap();
+        let filler = [("2-x", days_ago(3), true)];
+        mount_archive(
+            &server,
+            &[
+                &[
+                    ("2-recent", recent, true),
+                    ("2-back", recent, true),
+                    ("2-unread", recent, false),
+                    ("2-x", days_ago(2), true),
+                ],
+                &filler,
+                &[("2-old", old, true)],
+                &[("2-y", days_ago(20), true)],
+                &filler,
+            ],
+        )
+        .await;
+        walk_archive(&server, &db).await;
+        for (id, at, archived) in [
+            ("2-recent", recent, true),
+            ("2-back", recent, false),
+            ("2-unread", recent, false),
+            ("2-old", old, true),
+            ("2-kept", old, false),
+        ] {
+            assert_eq!(is_archived(&db, &format!("{id}-{at}")), archived, "{id}");
+        }
+        // Not further than the window.
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
     }
 
     /// A backfill larger than the budget goes on where it stopped.

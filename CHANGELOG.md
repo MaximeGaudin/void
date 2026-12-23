@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, one conversation or list that LinkedIn fails to give no longer stops the reading of the others, and a message void does not understand no longer makes it read the whole period again at every poll.
 - **LinkedIn** — without Unipile, a conversation with hundreds of messages to read is now read over several hours instead of starting over each hour, and the reading of the history really keeps to half of the requests.
 - **LinkedIn** — without Unipile, a post with many answered comments is now read over several hours. It started over each time, used all the requests, delayed new messages and kept invitations and archived conversations from being read.
+- **LinkedIn** — without Unipile, a conversation you archive on LinkedIn after void read it now leaves `void inbox` too, within a day, unless it has a message you did not open there. See docs/connectors.md.
+- **LinkedIn** — without Unipile, a message that came just before you archived its conversation is no longer lost among the archived ones: it shows in `void inbox`.
 
 ## [1.6.0] - 2026-12-23
 
