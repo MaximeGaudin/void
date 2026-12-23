@@ -3,7 +3,7 @@
 use std::str::FromStr;
 
 use void_core::db::Database;
-use void_core::hooks::{Hook, HookRunSummary, Trigger};
+use void_core::hooks::{Hook, HookRunSummary, RunStatus, Trigger};
 
 use crate::ui::{self, say};
 
@@ -93,8 +93,36 @@ pub(crate) fn report(
             Verdict::Disabled => ui::detail(7, "disabled"),
             Verdict::Ok => {}
         }
+        if hook.enabled && hook.permissions.is_empty() {
+            say!("  [warn] {}: no [permissions]", hook.name);
+            ui::detail(
+                7,
+                "its agent may run nearly every void command, on every account: see \
+                 `void hook edit --help` (--allow-command, --allow-connection)",
+            );
+        }
+        for problem in permission_problems(hook) {
+            issues += 1;
+            say!("  [!!] {}: {problem}", hook.name);
+        }
     }
     issues
+}
+
+/// Mistakes in the `[permissions]` of a hand-written hook file.
+fn permission_problems(hook: &Hook) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Err(e) = hook.permissions.validate() {
+        problems.push(format!("never runs: {e}"));
+    }
+    for name in hook.permissions.commands.iter().flatten() {
+        if !name.trim().is_empty() && crate::service::describe::known_command(name).is_none() {
+            problems.push(format!(
+                "[permissions] commands: void has no command '{name}'"
+            ));
+        }
+    }
+    problems
 }
 
 /// `messages_since` counts the messages the hook should have run for (its
@@ -206,7 +234,10 @@ fn last_run_label(last: Option<&HookRunSummary>) -> String {
     let when = chrono::DateTime::from_timestamp(run.last_started_at, 0)
         .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| run.last_started_at.to_string());
-    let status = if run.last_success { "ok" } else { "failed" };
+    let status = match run.last_status {
+        RunStatus::Success => "ok",
+        other => other.as_str(),
+    };
     format!("last run {when} ({status}, {} run(s) logged)", run.runs)
 }
 
@@ -227,6 +258,7 @@ mod tests {
             agent: "claude".into(),
             extra_args: Vec::new(),
             active_window: None,
+            permissions: Default::default(),
             trigger,
             prompt: PromptConfig { text: "x".into() },
         }
@@ -240,7 +272,7 @@ mod tests {
         HookRunSummary {
             hook_name: "slack-triage".into(),
             last_started_at: t,
-            last_success: true,
+            last_status: RunStatus::Success,
             runs: 4,
         }
     }
@@ -389,5 +421,16 @@ mod tests {
         );
         // Created a week ago and never ran: stale.
         assert_eq!(report(Ok(vec![hourly]), "test", Some(&db), &unknown), 1);
+    }
+
+    #[test]
+    fn mistakes_in_permissions_are_issues() {
+        let mut h = hook(slack());
+        h.permissions.commands = Some(vec!["gmail draft".into(), "inbx".into()]);
+        let problems = permission_problems(&h);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("'inbx'"));
+        h.permissions.commands = Some(Vec::new());
+        assert!(permission_problems(&h)[0].contains("never runs"));
     }
 }

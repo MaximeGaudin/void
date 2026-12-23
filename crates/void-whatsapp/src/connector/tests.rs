@@ -2197,6 +2197,7 @@ impl void_core::hooks::HookExecutor for CountingExecutor {
         &self,
         _hook: &void_core::hooks::Hook,
         prompt: &str,
+        _run_id: &str,
         _cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<void_core::hooks::HookExecResult> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2204,7 +2205,7 @@ impl void_core::hooks::HookExecutor for CountingExecutor {
             input_prompt: prompt.into(),
             raw_output: String::new(),
             result_summary: "ok".into(),
-            success: true,
+            status: void_core::hooks::RunStatus::Success,
             error: None,
         })
     }

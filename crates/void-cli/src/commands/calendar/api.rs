@@ -43,6 +43,7 @@ pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
         transparency: args.transparency.as_deref(),
     };
     let event = connector.create_event(&params, &db).await?;
+    crate::service::journal::object(&event.id);
 
     emit([event])
 }

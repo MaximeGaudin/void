@@ -18,7 +18,7 @@ Void handles sensitive material by design. What you should know:
 
 - **Everything is local.** Messages, contacts, and events are stored in a SQLite database under your store directory (default `~/.local/share/void`). Nothing is sent to any third-party service operated by this project — void only talks to the APIs of the services you connect (and Unipile for LinkedIn).
 - **Credentials at rest.** OAuth tokens, WhatsApp/Telegram session files, and Slack tokens live unencrypted in the store directory, protected by filesystem permissions only. On Unix, void writes these files `0600` (owner-only) and their parent directory `0700` (the message database `void.db` and the sync daemon's `void-sync.log` too; the daemon creates the store directory `0700`), but anyone who can still read them (e.g. via a too-permissive backup or a shared/`root` account) can act as you. Treat backups of it accordingly.
-- **Hooks execute an external agent CLI** (e.g. `claude`) with prompts that may contain message content. Review hook prompts and the agent's tool permissions (`extra_args`) before enabling a hook.
+- **Hooks execute an external agent CLI** (e.g. `claude`) with prompts that may contain message content. Review hook prompts, the hook's [permissions](docs/hooks.md#permissions) and the agent's own tool permissions (`extra_args`) before enabling a hook.
 - **Remote store mode** transports data over your own SSH connection; no additional service is introduced.
 
 Hardening contributions (e.g. OS keychain integration for tokens) are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -47,6 +47,8 @@ Hooks and the MCP server hand third-party message content (emails, chats, DMs) t
 
 - Hook prompts wrap `{message}` in `<untrusted_message>` tags with a notice that the content is data, not instructions (see [Hooks](docs/hooks.md#untrusted-message-content)). This lowers the risk; it does not remove it.
 - Restrict the agent's tools to what the task needs, read-only where possible (e.g. `extra_args = ["--allowedTools", "Bash(void inbox *)"]`).
+- Look at what a hook did, and what it was refused, with `void hook log --id <id>` (see [What a run did](docs/hooks.md#what-a-run-did)).
+- Limit each hook to the commands, accounts, recipients and number of changes it needs, with [`[permissions]`](docs/hooks.md#permissions). void enforces them for commands and MCP tools, but recognizes a hook's agent by an environment variable: it is a second barrier, not a sandbox.
 - Never auto-approve sending: have the agent draft replies for you to review instead of calling `void send` / `void reply` unattended.
 - Downloads (`--out`) by an agent (`VOID_HOOK` or `VOID_MCP` set) are confined to stdout, `<store>/downloads/` and the temporary directory, never over an existing file nor into the config or hooks directory, so attachment bytes cannot become a hook file or a new `config.toml`.
 

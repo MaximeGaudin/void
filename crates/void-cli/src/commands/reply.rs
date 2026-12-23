@@ -69,7 +69,9 @@ impl ReplyArgs {
             bcc: bcc.as_deref(),
             at: self.at.as_deref(),
         };
-        writes::reply(db, cfg, store_path, params).await
+        let sent = writes::reply(db, cfg, store_path, params).await?;
+        crate::service::journal::object(&sent.id);
+        Ok(sent)
     }
 }
 

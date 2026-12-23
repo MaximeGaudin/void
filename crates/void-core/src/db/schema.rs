@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 18;
+pub const SCHEMA_VERSION: i32 = 19;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -35,6 +35,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v16,
     migrate_v17,
     migrate_v18,
+    migrate_v19,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -449,6 +450,44 @@ fn migrate_v18(conn: &Connection) -> Result<(), DbError> {
         ALTER TABLE messages ADD COLUMN archive_batch TEXT;
 
         INSERT INTO schema_version (version) VALUES (18);
+    ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v19(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v19: hook run status and journal of hook actions");
+    conn.execute_batch(
+        "
+        ALTER TABLE hook_logs ADD COLUMN run_id TEXT;
+        ALTER TABLE hook_logs ADD COLUMN status TEXT NOT NULL DEFAULT 'failed';
+        ALTER TABLE hook_logs ADD COLUMN pid INTEGER;
+        UPDATE hook_logs SET status = CASE
+            WHEN success != 0 THEN 'success'
+            WHEN error LIKE '% timed out after %' THEN 'timeout'
+            ELSE 'failed'
+        END;
+        CREATE UNIQUE INDEX idx_hook_logs_run ON hook_logs(run_id);
+
+        CREATE TABLE hook_actions (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id          TEXT NOT NULL,
+            parent_id       INTEGER,
+            created_at      INTEGER NOT NULL,
+            action          TEXT NOT NULL,
+            outcome         TEXT NOT NULL,
+            connection_id   TEXT,
+            conversation_id TEXT,
+            message_id      TEXT,
+            recipient       TEXT,
+            subject         TEXT,
+            object_id       TEXT,
+            detail          TEXT,
+            error           TEXT
+        );
+        CREATE INDEX idx_hook_actions_run ON hook_actions(run_id);
+
+        INSERT INTO schema_version (version) VALUES (19);
     ",
     )?;
     Ok(())

@@ -236,6 +236,15 @@ fn send_signal(pid: u32, _kill: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `pid` is a running `void` process.
+pub(super) fn is_void_process(pid: u32) -> bool {
+    sysinfo::System::new_all().is_ok_and(|system| {
+        system
+            .process(sysinfo::Pid::from_u32(pid))
+            .is_some_and(|p| p.name().to_string_lossy().starts_with("void"))
+    })
+}
+
 /// Spawn a detached child process that runs sync in daemon mode.
 pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
     use std::process::Stdio;

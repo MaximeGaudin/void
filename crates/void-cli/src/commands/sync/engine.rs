@@ -21,7 +21,7 @@ use tracing::{info, warn};
 use void_core::config::{ConnectionConfig, VoidConfig};
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::hooks::HookRunner;
+use void_core::hooks::{AgentExecutor, HookRunner};
 use void_core::sync::{supervise, Backoff, FileLock, RunningTask, ShutdownHandler, SyncEngine};
 use void_whatsapp::connector::WhatsAppConnector;
 use void_whatsapp::rpc::Server as WhatsAppRpcServer;
@@ -74,6 +74,13 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
 
     let db = Arc::new(crate::context::open_db_writable()?);
 
+    // This daemon holds the lock: runs still "in progress" are leftovers.
+    match db.interrupt_stale_hook_runs(super::daemon::is_void_process) {
+        Ok(0) => {}
+        Ok(runs) => info!(runs, "marked unfinished hook runs as interrupted"),
+        Err(e) => warn!(error = %e, "could not mark unfinished hook runs"),
+    }
+
     if let Some(ref connector_type) = args.clear_connector {
         clear_connector(&db, cfg, &store_path, connector_type)?;
     }
@@ -81,7 +88,11 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     // Always attach a runner: it follows the hooks directory, so hooks
     // created, edited or disabled later apply without a restart.
     let hooks_dir = crate::context::hooks_dir();
-    let runner = HookRunner::from_dir(&hooks_dir).with_db(Arc::clone(&db));
+    let runner = HookRunner::from_dir(&hooks_dir)
+        .with_db(Arc::clone(&db))
+        .with_executor(Arc::new(AgentExecutor {
+            config: std::path::absolute(crate::context::client_config_path()).ok(),
+        }));
     let enabled = runner.hooks().iter().filter(|h| h.enabled).count();
     eprintln!("Loaded {enabled} hook(s) from {}", hooks_dir.display());
 
@@ -359,7 +370,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     // Mute patterns are applied when a conversation is stored and whenever
     // config.toml changes; no periodic re-scan that could undo `void mute`.
     apply_mute_rules(&db, &initial);
-    apply_retention(&db, &store_path, initial.sync.retention_days(), true);
+    apply_retention(&db, &store_path, &initial, true);
 
     // From here to the end, also while connectors are rebuilt after a change
     // of config.toml. Before, a signal ends the process at once.
@@ -522,13 +533,12 @@ fn spawn_retention(
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    let days = live
+                    let cfg = live
                         .current
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .sync
-                        .retention_days();
-                    apply_retention(&db, &store_path, days, false);
+                        .clone();
+                    apply_retention(&db, &store_path, &cfg, false);
                 }
             }
         }
@@ -551,7 +561,15 @@ const EVENT_RETENTION_DAYS: i64 = 365;
 
 /// Delete what is past retention or no longer used, then give the space back.
 /// `vacuum` rewrites the database file, at start only.
-fn apply_retention(db: &Database, store_path: &Path, retention_days: u64, vacuum: bool) {
+fn apply_retention(db: &Database, store_path: &Path, cfg: &VoidConfig, vacuum: bool) {
+    let retention_days = cfg.sync.retention_days();
+    if let Some((outputs, runs)) = cfg.hooks.log_retention(retention_days) {
+        let now = chrono::Utc::now().timestamp();
+        let before = |days: u64| now.saturating_sub_unsigned(days.saturating_mul(86_400));
+        if let Err(e) = db.prune_hook_logs(before(outputs), before(runs)) {
+            warn!(error = %e, "could not clean up the hook log");
+        }
+    }
     prune_messages(db, retention_days, vacuum);
     match remove_orphan_files(db, store_path) {
         Ok(0) => {}

@@ -85,7 +85,7 @@ impl Database {
         };
         conn.execute(
         &format!(
-            "INSERT OR REPLACE INTO snoozes ({SNOOZE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"
+            "INSERT OR REPLACE INTO main.snoozes ({SNOOZE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"
         ),
         params![
             snooze.group_key,
@@ -120,7 +120,10 @@ impl Database {
         let guard = self.conn()?;
         let conn: &Connection = &guard;
         let key = Snooze::group_key_for(&msg.id, msg.context_id.as_deref());
-        Ok(conn.execute("DELETE FROM snoozes WHERE group_key = ?1", params![key])? > 0)
+        Ok(conn.execute(
+            "DELETE FROM main.snoozes WHERE group_key = ?1",
+            params![key],
+        )? > 0)
     }
 
     pub fn list_active_snoozes(&self) -> Result<Vec<Snooze>, DbError> {
@@ -160,12 +163,13 @@ impl Database {
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let unarchived = tx.execute(
             &format!(
-                "UPDATE messages SET is_archived = 0 WHERE {GROUP_CLAUSE} AND is_archived = 1"
+                "UPDATE main.messages SET is_archived = 0 WHERE id IN
+                 (SELECT id FROM messages WHERE {GROUP_CLAUSE} AND is_archived = 1)"
             ),
             params![snooze.context_id, snooze.message_id],
         )?;
         tx.execute(
-            "UPDATE snoozes SET resurfaced_at = ?2 WHERE group_key = ?1 AND resurfaced_at IS NULL",
+            "UPDATE main.snoozes SET resurfaced_at = ?2 WHERE group_key = ?1 AND resurfaced_at IS NULL",
             params![snooze.group_key, now],
         )?;
         tx.commit()?;
@@ -181,12 +185,13 @@ impl Database {
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let unarchived = tx.execute(
             &format!(
-                "UPDATE messages SET is_archived = 0 WHERE {GROUP_CLAUSE} AND is_archived = 1"
+                "UPDATE main.messages SET is_archived = 0 WHERE id IN
+                 (SELECT id FROM messages WHERE {GROUP_CLAUSE} AND is_archived = 1)"
             ),
             params![snooze.context_id, snooze.message_id],
         )?;
         tx.execute(
-            "DELETE FROM snoozes WHERE group_key = ?1",
+            "DELETE FROM main.snoozes WHERE group_key = ?1",
             params![snooze.group_key],
         )?;
         tx.commit()?;

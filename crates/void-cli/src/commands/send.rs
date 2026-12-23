@@ -91,6 +91,15 @@ impl SendArgs {
             .is_some_and(|c| c.as_str() == void_ntfy::CONNECTOR_ID)
     }
 
+    /// `--to` for logs and the hook journal: an ntfy topic works like a
+    /// password.
+    pub fn shown_recipient(&self) -> Option<String> {
+        match &self.recipient.to {
+            Some(topic) if self.is_ntfy() => Some(void_core::config::redact_token(topic)),
+            to => to.clone(),
+        }
+    }
+
     /// Send (or schedule) the message: the one call behind `void send` and
     /// the MCP `send` tool.
     pub async fn execute(
@@ -118,19 +127,16 @@ impl SendArgs {
             click: self.click.as_deref(),
             tags: &self.tags,
         };
-        writes::send(db, cfg, store_path, params).await
+        let sent = writes::send(db, cfg, store_path, params).await?;
+        crate::service::journal::object(&sent.id);
+        Ok(sent)
     }
 }
 
 pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
-    // An ntfy topic works like a password.
-    let to = match &args.recipient.to {
-        Some(topic) if args.is_ntfy() => Some(void_core::config::redact_token(topic)),
-        to => to.clone(),
-    };
     info!(
         via = %args.via,
-        ?to,
+        to = ?args.shown_recipient(),
         conversation = ?args.recipient.conversation,
         "send"
     );

@@ -5,19 +5,37 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::agents::AgentKind;
+use super::model::RunStatus;
 
 /// Environment variable set on every agent process a hook spawns, holding the
 /// hook's name. `void send` / `reply` / `forward` read it to refuse sending
 /// from hook agents unless `[hooks] allow_send = true` (prompt-injection guard).
 pub const HOOK_ENV_VAR: &str = "VOID_HOOK";
 
+/// Environment variable holding the run's ID, set next to [`HOOK_ENV_VAR`].
+/// Commands that change something add a row to the run's journal under it.
+/// Informative only: an agent with a shell can unset it.
+pub const HOOK_RUN_ENV_VAR: &str = "VOID_HOOK_RUN";
+
+/// Environment variable holding the path of the config file in use, set next
+/// to [`HOOK_ENV_VAR`]. It is where the agent's void commands find the hook
+/// and the `[hooks]` settings; they refuse another `--config`.
+pub const HOOK_CONFIG_ENV_VAR: &str = "VOID_HOOK_CONFIG";
+
 #[derive(Debug, Clone)]
 pub struct HookExecResult {
     pub input_prompt: String,
     pub raw_output: String,
     pub result_summary: String,
-    pub success: bool,
+    /// Never [`RunStatus::Running`].
+    pub status: RunStatus,
     pub error: Option<String>,
+}
+
+impl HookExecResult {
+    pub fn success(&self) -> bool {
+        self.status == RunStatus::Success
+    }
 }
 
 /// Runtime configuration for a single hook execution.
@@ -32,6 +50,10 @@ pub struct HookExecOptions {
     /// Hook name exported to the agent as [`HOOK_ENV_VAR`]. Empty falls back
     /// to `"1"` so the marker is always present.
     pub hook_name: String,
+    /// Run ID exported to the agent as [`HOOK_RUN_ENV_VAR`]; not set when empty.
+    pub run_id: String,
+    /// Config file exported as [`HOOK_CONFIG_ENV_VAR`]; not set when `None`.
+    pub config: Option<std::path::PathBuf>,
     /// Wall-clock limit for the agent process. `None` waits forever. On
     /// expiry the agent (and every process it started) is killed and the run
     /// is reported as failed.
@@ -42,10 +64,24 @@ pub struct HookExecOptions {
 /// or was killed (a grandchild may still hold them open).
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
-/// Run a hook's agent synchronously (for `void hook test`).
-///
-/// Must be called from inside a multi-threaded tokio runtime or from a plain
-/// thread; it never times out unless `opts.timeout` is set.
+/// Why the agent did not start. A bare name that is not found gets the `PATH`
+/// that was searched: under launchd or systemd it is often shorter than the
+/// terminal's.
+fn spawn_error(agent: &str, e: std::io::Error) -> anyhow::Error {
+    let bare = std::path::Path::new(agent).components().count() == 1;
+    if bare && e.kind() == std::io::ErrorKind::NotFound {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        return anyhow::anyhow!(
+            "agent program '{agent}' not found in PATH ({}). Install it, or give its absolute \
+             path with `void hook edit <name> --agent /path/to/{agent}`",
+            path.to_string_lossy()
+        );
+    }
+    anyhow::anyhow!("cannot start the agent program '{agent}': {e}")
+}
+
+/// Run an agent synchronously, outside any runtime (tests).
+#[cfg(all(test, unix))]
 pub fn execute_hook_public(
     agent: &str,
     prompt: &str,
@@ -53,14 +89,10 @@ pub fn execute_hook_public(
     opts: &HookExecOptions,
 ) -> anyhow::Result<HookExecResult> {
     let cancel = CancellationToken::new();
-    let fut = execute_hook(agent, prompt, max_turns, opts, &cancel);
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
-        Err(_) => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(fut),
-    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(execute_hook(agent, prompt, max_turns, opts, &cancel))
 }
 
 /// Spawn the agent with its adapter's command line, wait for it with
@@ -91,6 +123,15 @@ pub(crate) async fn execute_hook(
         opts.hook_name.as_str()
     };
     cmd.env(HOOK_ENV_VAR, marker);
+    if opts.run_id.is_empty() {
+        cmd.env_remove(HOOK_RUN_ENV_VAR);
+    } else {
+        cmd.env(HOOK_RUN_ENV_VAR, &opts.run_id);
+    }
+    match &opts.config {
+        Some(path) => cmd.env(HOOK_CONFIG_ENV_VAR, path),
+        None => cmd.env_remove(HOOK_CONFIG_ENV_VAR),
+    };
 
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
@@ -99,7 +140,7 @@ pub(crate) async fn execute_hook(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().map_err(|e| spawn_error(agent, e))?;
     let stdin_writer = child.stdin.take().map(|mut stdin| {
         let prompt = prompt.as_bytes().to_vec();
         tokio::spawn(async move {
@@ -136,18 +177,24 @@ pub(crate) async fn execute_hook(
     let status = match ended {
         Ended::Exited(status) => status,
         Ended::TimedOut | Ended::Cancelled => {
-            let reason = match ended {
-                Ended::TimedOut => format!(
-                    "{agent} timed out after {}s and was killed",
-                    opts.timeout.unwrap_or_default().as_secs()
+            let (status, reason) = match ended {
+                Ended::TimedOut => (
+                    RunStatus::Timeout,
+                    format!(
+                        "{agent} timed out after {}s and was killed",
+                        opts.timeout.unwrap_or_default().as_secs()
+                    ),
                 ),
-                _ => format!("{agent} was killed: the sync daemon is shutting down"),
+                _ => (
+                    RunStatus::Interrupted,
+                    format!("{agent} was killed: void is shutting down"),
+                ),
             };
             return Ok(HookExecResult {
                 input_prompt: prompt.to_string(),
                 raw_output: if stdout.is_empty() { stderr } else { stdout },
                 result_summary: String::new(),
-                success: false,
+                status,
                 error: Some(reason),
             });
         }
@@ -174,7 +221,7 @@ pub(crate) async fn execute_hook(
                 stdout
             },
             result_summary: String::new(),
-            success: false,
+            status: RunStatus::Failed,
             error: Some(error_msg),
         });
     }
@@ -186,7 +233,7 @@ pub(crate) async fn execute_hook(
             input_prompt: prompt.to_string(),
             result_summary: kind.extract_result(&stdout),
             raw_output: stdout,
-            success: false,
+            status: RunStatus::Failed,
             error: Some(format!("{agent} reported an error: {error}")),
         });
     }
@@ -197,7 +244,7 @@ pub(crate) async fn execute_hook(
         input_prompt: prompt.to_string(),
         raw_output: stdout,
         result_summary,
-        success: true,
+        status: RunStatus::Success,
         error: None,
     })
 }

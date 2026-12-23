@@ -27,7 +27,7 @@ pub(crate) use migrate::run_one_time_legacy_mute_migration;
 /// Also the MCP `mute` tool's parameters: `targets`, `unmute`, `connection`
 /// and `connector` (the subcommand, `--list`, `--migrate-legacy` and
 /// `--all-matches` are CLI-only).
-#[derive(Debug, Args, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct MuteArgs {
     #[command(subcommand)]
@@ -51,7 +51,7 @@ pub struct MuteArgs {
     pub migrate_legacy: bool,
 }
 
-#[derive(Debug, clap::Subcommand)]
+#[derive(Debug, Clone, clap::Subcommand)]
 pub enum MuteCommand {
     /// List muted conversations
     List(FilterArgs),
@@ -64,7 +64,7 @@ pub struct UnmuteArgs {
     pub targets: TargetArgs,
 }
 
-#[derive(Debug, PartialEq, Eq, Args, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Args, Deserialize, JsonSchema)]
 pub struct TargetArgs {
     /// Conversation IDs or names: an exact name (case-insensitive) wins,
     /// otherwise a part of the name that matches one conversation only
@@ -79,7 +79,7 @@ pub struct TargetArgs {
     pub filter: FilterArgs,
 }
 
-#[derive(Debug, PartialEq, Eq, Args, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Args, Deserialize, JsonSchema)]
 pub struct FilterArgs {
     /// Filter by connection (partial match on connection_id)
     #[arg(long)]
@@ -139,8 +139,10 @@ fn run_action(action: MuteAction<'_>) -> anyhow::Result<()> {
     let (targets, unmute) = match action {
         MuteAction::List(filter) => {
             let connector = resolve_connector_filter(filter.connector.as_deref())?;
+            // Not `cfg`, read from disk: the config in use leaves out the
+            // connections a hook may not see.
             return list::list_muted(
-                &cfg,
+                crate::context::config(),
                 &db,
                 filter.connection.as_deref(),
                 connector.as_deref(),

@@ -39,6 +39,7 @@ impl HookExecutor for CountingExecutor {
         &self,
         _hook: &Hook,
         prompt: &str,
+        _run_id: &str,
         _cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult> {
         self.message_ids.lock().unwrap().push(prompt.to_string());
@@ -46,7 +47,7 @@ impl HookExecutor for CountingExecutor {
             input_prompt: prompt.to_string(),
             raw_output: String::new(),
             result_summary: "ok".into(),
-            success: true,
+            status: crate::hooks::RunStatus::Success,
             error: None,
         })
     }

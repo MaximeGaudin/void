@@ -48,6 +48,7 @@ impl HookExecutor for RecordingExecutor {
         &self,
         hook: &Hook,
         prompt: &str,
+        _run_id: &str,
         _cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult> {
         self.calls
@@ -62,7 +63,7 @@ impl HookExecutor for RecordingExecutor {
             input_prompt: prompt.to_string(),
             raw_output: String::new(),
             result_summary: "ok".into(),
-            success: true,
+            status: crate::hooks::RunStatus::Success,
             error: None,
         })
     }
@@ -351,7 +352,15 @@ async fn filtered_out_messages_start_nothing_and_log_nothing() {
     let mut names = exec.names();
     names.sort();
     assert_eq!(names, ["alice", "threads"]);
-    assert_eq!(db.list_hook_logs(100).unwrap().len(), 2);
+    assert_eq!(
+        db.list_hook_logs(&crate::hooks::HookLogQuery {
+            limit: 100,
+            ..Default::default()
+        })
+        .unwrap()
+        .len(),
+        2
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -400,7 +409,10 @@ async fn queue_is_bounded_and_drops_are_logged() {
         "ran {ran}"
     );
     let dropped = db
-        .list_hook_logs(1000)
+        .list_hook_logs(&crate::hooks::HookLogQuery {
+            limit: 1000,
+            ..Default::default()
+        })
         .unwrap()
         .into_iter()
         .filter(|l| l.error.as_deref().is_some_and(|e| e.contains("queue full")))

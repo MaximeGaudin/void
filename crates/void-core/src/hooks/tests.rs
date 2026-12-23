@@ -36,6 +36,7 @@ fn hook_roundtrip() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(Some("gmail")),
         prompt: PromptConfig {
             text: "Hello {message_id}".into(),
@@ -62,6 +63,7 @@ fn schedule_hook_roundtrip() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::Schedule {
             cron: "0 9 * * 1-5".into(),
         },
@@ -89,6 +91,7 @@ fn hook_extra_args_roundtrip() {
             "--dangerously-skip-permissions".into(),
         ],
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -157,6 +160,7 @@ fn hook_extra_args_omitted_when_empty() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -290,6 +294,7 @@ fn save_and_load_hook() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "test".into(),
@@ -314,6 +319,7 @@ fn delete_hook_works() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "test".into(),
@@ -338,6 +344,7 @@ fn find_hook_works() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "prompt".into(),
@@ -372,6 +379,7 @@ fn active_window_roundtrip() {
             end: "21:00".into(),
             utc_offset_hours: Some(2),
         }),
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -405,6 +413,7 @@ fn active_window_omitted_when_none() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -570,6 +579,7 @@ fn update_hook_enabled_toggles() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -700,7 +710,7 @@ mod stub_agent {
         )
         .unwrap();
 
-        assert!(out.success, "exit 0 with clean result → success");
+        assert!(out.success(), "exit 0 with clean result → success");
         assert_eq!(out.result_summary, "all done summary");
         assert!(out.error.is_none());
         assert_eq!(out.input_prompt, "do the thing");
@@ -720,7 +730,7 @@ mod stub_agent {
             execute_hook_blocking(stub.to_str().unwrap(), "p", 3, &HookExecOptions::default())
                 .unwrap();
 
-        assert!(!out.success, "exit 1 → failure");
+        assert!(!out.success(), "exit 1 → failure");
         let err = out.error.expect("error should be surfaced");
         // extract_error_from_stream prefixes HTTP status tags and includes the body.
         assert!(
@@ -748,7 +758,7 @@ mod stub_agent {
             execute_hook_blocking(stub.to_str().unwrap(), "p", 1, &HookExecOptions::default())
                 .unwrap();
 
-        assert!(!out.success);
+        assert!(!out.success());
         let err = out.error.expect("error surfaced");
         assert!(
             err.contains("boom on stderr"),
@@ -778,7 +788,7 @@ mod stub_agent {
         )
         .unwrap();
 
-        assert!(out.success);
+        assert!(out.success());
         let argv = out.result_summary;
         // Framework-managed flags, then the extra args appended verbatim.
         assert!(argv.starts_with("-p --verbose"), "print flag: {argv}");
@@ -814,7 +824,7 @@ mod stub_agent {
             &HookExecOptions::default(),
         )
         .unwrap();
-        assert!(out.success, "{:?}", out.error);
+        assert!(out.success(), "{:?}", out.error);
         let (stdin_len, argv_len) = out.result_summary.split_once(' ').unwrap();
         assert_eq!(stdin_len, (2 * 1024 * 1024).to_string());
         assert!(
@@ -830,7 +840,7 @@ mod stub_agent {
         let stub = write_stub(
             dir.path(),
             "agent-env.sh",
-            "#!/bin/sh\nprintf '{\"type\":\"result\",\"result\":\"%s\",\"is_error\":false}\\n' \"$VOID_HOOK\"\nexit 0\n",
+            "#!/bin/sh\nprintf '{\"type\":\"result\",\"result\":\"%s\",\"is_error\":false}\\n' \"$VOID_HOOK/$VOID_HOOK_RUN\"\nexit 0\n",
         );
 
         let out = execute_hook_blocking(
@@ -839,19 +849,21 @@ mod stub_agent {
             1,
             &HookExecOptions {
                 hook_name: "email-triage".into(),
+                run_id: "run-1".into(),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert!(out.success);
-        assert_eq!(out.result_summary, "email-triage");
+        assert!(out.success());
+        assert_eq!(out.result_summary, "email-triage/run-1");
 
         // Unnamed hooks still get a non-empty marker.
         let out =
             execute_hook_blocking(stub.to_str().unwrap(), "p", 1, &HookExecOptions::default())
                 .unwrap();
-        assert_eq!(out.result_summary, "1");
+        assert_eq!(out.result_summary, "1/");
         assert_eq!(crate::hooks::HOOK_ENV_VAR, "VOID_HOOK");
+        assert_eq!(crate::hooks::HOOK_RUN_ENV_VAR, "VOID_HOOK_RUN");
     }
 
     fn pid_alive(path: &std::path::Path) -> bool {
@@ -904,7 +916,7 @@ mod stub_agent {
         .unwrap();
 
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        assert!(!out.success);
+        assert!(!out.success());
         assert!(out.error.unwrap().contains("timed out after 1s"));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!pid_alive(&dir.path().join("agent.pid")), "agent killed");
@@ -941,7 +953,7 @@ mod stub_agent {
             .expect("execution ends promptly on cancel")
             .unwrap()
             .unwrap();
-        assert!(!out.success);
+        assert!(!out.success());
         assert!(out.error.unwrap().contains("shutting down"));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!pid_alive(&dir.path().join("agent.pid")));
@@ -964,7 +976,12 @@ mod stub_agent {
         wait_for_file(&dir.path().join("child.pid")).await;
 
         assert!(runner.shutdown(std::time::Duration::from_secs(10)).await);
-        let logs = db.list_hook_logs(10).unwrap();
+        let logs = db
+            .list_hook_logs(&crate::hooks::HookLogQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(logs.len(), 1);
         assert!(!logs[0].success);
         assert!(!pid_alive(&dir.path().join("agent.pid")));
@@ -1139,14 +1156,14 @@ fn is_error_result_with_exit_zero_is_a_failure() {
     .unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let out = crate::hooks::execute_hook_public(
+    let out = crate::hooks::execute::execute_hook_public(
         stub.to_str().unwrap(),
         "p",
         1,
         &crate::hooks::HookExecOptions::default(),
     )
     .unwrap();
-    assert!(!out.success);
+    assert!(!out.success());
     assert!(out.error.unwrap().contains("API overloaded"));
 }
 
@@ -1287,7 +1304,7 @@ fn each_supported_agent_receives_flags_it_accepts() {
             &HookExecOptions::default(),
         )
         .unwrap();
-        assert!(out.success, "{name}: {:?}", out.error);
+        assert!(out.success(), "{name}: {:?}", out.error);
         assert_eq!(out.result_summary, "hello from stdin", "{name}");
     }
 }

@@ -10,8 +10,10 @@ Hooks run an AI agent (Claude Code by default, or the Codex or Gemini CLI) with 
 - [Active window](#active-window)
 - [Choosing the agent](#choosing-the-agent)
 - [Security: hooks and sending](#security-hooks-and-sending)
+- [Permissions](#permissions)
 - [Hook files](#hook-files)
 - [Testing and logs](#testing-and-logs)
+- [What a run did](#what-a-run-did)
 
 ## How it works
 
@@ -37,17 +39,17 @@ void hook create \
   --prompt 'A new email arrived: {message}. If it is important and requires action, reply to me on telegram (chat "Notes") with a one-line summary using void send. Otherwise do nothing.'
 ```
 
-Hook agents cannot send until you opt in. For this hook, allow only your own chat:
+Hook agents cannot send until you opt in. For this hook, allow only your own chat, and only the commands it needs:
 
-```toml
-[hooks]
-allow_send = true
-allowed_recipients = ["<id of your Notes chat>"]   # see `void conversations`
+```bash
+void hook edit email-triage \
+  --allow-send --allow-recipient "<id of your Notes chat>" \
+  --allow-command send --allow-command messages       # ids: see `void conversations`
 ```
 
 Then have the prompt send with `--conversation <that id>`.
 
-See [Security: hooks and sending](#security-hooks-and-sending).
+See [Permissions](#permissions).
 
 A morning digest on weekdays:
 
@@ -75,6 +77,7 @@ Key flags for `void hook create`:
 | `--timeout-secs <N>` | Kill the agent when one run lasts longer (default: 600, `0` = no limit) |
 | `--max-message-age-secs <N>` | For `new_message`: ignore older messages (default: 3600, `0` = any age) |
 | `--extra-arg <arg>` | Argument passed to the agent, repeatable: `--extra-arg --model --extra-arg haiku` (the `extra_args` of the hook file) |
+| `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient`, `--max-actions` | What the agent may do through void. See [Permissions](#permissions) |
 | `--active-days`, `--active-start`, `--active-end`, `--active-utc-offset` | Restrict when the hook may fire |
 
 ### Editing a hook
@@ -87,7 +90,7 @@ void hook edit email-triage --name mail-triage                      # its execut
 void hook edit email-triage --trigger schedule --cron "0 8 * * *"   # drops connector and filters
 ```
 
-It takes the flags of `create`, plus `--clear-connector`, `--clear-filters`, `--clear-extra-args` and `--clear-active-window` to remove a setting. A repeatable flag (`--extra-arg`, `--from`, …) replaces the whole list. `--active-start`, `--active-end` and `--active-utc-offset` alone adjust the existing window.
+It takes the flags of `create`, plus `--clear-connector`, `--clear-filters`, `--clear-extra-args`, `--clear-active-window` and `--clear-permissions` to remove a setting. A repeatable flag (`--extra-arg`, `--from`, `--allow-command`, …) replaces the whole list. `--active-start`, `--active-end` and `--active-utc-offset` alone adjust the existing window.
 
 The result is checked as a whole, with the rules of `create`, before the file is replaced in one step: a refused edit changes nothing. The command prints the resulting hook as JSON, like `show`. Comments in a hand-written hook file are lost.
 
@@ -219,7 +222,7 @@ The `extra_args` field in the hook file (`--extra-arg` on the command line) forw
 extra_args = ["--model", "haiku"]                                # cheaper model
 ```
 
-Restrict the agent to read commands plus Gmail drafts:
+To limit the void commands of any agent, use the hook's [permissions](#permissions), which void enforces itself. Claude's own list also keeps it from other programs. Read commands plus Gmail drafts:
 
 ```toml
 extra_args = [
@@ -245,7 +248,22 @@ So void blocks sending from hook agents by default. Every agent process a hook s
 void gmail draft create --to alice@example.com --subject "Re: invoice" --body "..."
 ```
 
-To let hook agents send, opt in from `config.toml`, ideally with an allow-list of the recipients they may reach:
+To let one hook send, give it the recipients it may write to:
+
+```toml
+# in the hook file, or: void hook edit <name> --allow-send --allow-recipient receipts@example.com
+[permissions]
+allow_send = true
+allowed_recipients = ["receipts@example.com"]
+```
+
+`config.toml` has the last word for every hook:
+
+| `[hooks] allow_send` | Hook agents may send |
+|---|---|
+| absent (default) | only if their hook has both `allow_send = true` and `allowed_recipients`, and only to these recipients |
+| `true` | all of them, unless their hook says `allow_send = false` or lists recipients |
+| `false` | none, whatever their hook says |
 
 ```toml
 [hooks]
@@ -253,26 +271,53 @@ allow_send = true
 allowed_recipients = ["me@example.com", "wa_whatsapp_94004066660357@lid"]
 ```
 
+A recipient must be on every list that exists, the one of `[hooks]` and the one of the hook: a hook never reaches someone that `[hooks] allowed_recipients` leaves out.
+
 When `allowed_recipients` is non-empty, every recipient must be on it, including `cc` and `bcc`. Entries match an email address, phone number, Slack channel or user ID, a void conversation ID or a connector-side conversation ID (case-insensitive), or an ntfy topic (exact). A Gmail reply is checked against the original sender, since that is who it goes to. See [`[hooks]`](configuration.md#hooks).
 
 Keep the agent's tool allow-list narrow anyway: the `VOID_HOOK` check stops void from sending, not other tools the agent might have (a shell with `curl`, a browser, another MCP server). The marker counts as soon as the variable exists, even empty (`VOID_HOOK=` does not turn the check off), but it is an environment variable: an agent that can run arbitrary shell commands can remove it with `env -u VOID_HOOK void send …`. Do not give a hook agent a generic shell if sending must be impossible; allow only specific `void` subcommands (`Bash(void inbox:*)`), and no `env`, `sh -c` or similar.
 
 ### Push notifications from a hook
 
-To let hook agents alert you on your phone and send nothing else, put only the topic of your [ntfy](connectors.md#ntfy) connection on the list:
-
-```toml
-[hooks]
-allow_send = true
-allowed_recipients = ["<topic of your ntfy connection>"]
-```
+To let a hook alert you on your phone and send nothing else, allow only the topic of your [ntfy](connectors.md#ntfy) connection:
 
 ```bash
 void hook create --name urgent --trigger new_message --connector gmail \
+  --allow-command send --allow-send --allow-recipient "<topic of your ntfy connection>" \
   --prompt 'New email: {message}. If it cannot wait until tonight, run: void send --via ntfy --priority urgent --subject "<sender>" --message "<one-line summary>". Otherwise do nothing.'
 ```
 
 Leave `--to` out of the prompt: the notification goes to the topic of the connection, which is checked against the list, and the agent does not need to know it. If the hook file restricts the agent's tools, allow this command: `extra_args = ["--allowedTools", "Bash(void send --via ntfy:*)"]`.
+
+## Permissions
+
+`[permissions]` limits what a hook's agent may do through void, commands and `void mcp` tools alike, whatever the agent and its own options:
+
+```toml
+[permissions]
+commands = ["inbox", "messages", "search", "archive", "gmail draft create"]
+connections = ["me@example.com"]
+allow_send = true
+allowed_recipients = ["receipts@example.com"]
+max_actions = 50
+```
+
+| Key | Flag of `create` and `edit` | Effect |
+|---|---|---|
+| `commands` | `--allow-command` (repeatable) | The only void commands it may run. A group allows all of its commands: `gmail draft`. Hidden former spellings count as the command they stand for (`gmail forward` is `forward`) |
+| `connections` | `--allow-connection` (repeatable) | The only connections (accounts) it may read and change, by `id`. The others do not exist for it: `inbox`, `search`, `conversations` and `contacts` leave them out, and their messages are "not found". `doctor` and `hook log`, which cover all of them, are refused |
+| `allow_send`, `allowed_recipients` | `--allow-send`, `--allow-recipient` (repeatable) | See [Security: hooks and sending](#security-hooks-and-sending) |
+| `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts, even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
+
+An absent key limits nothing, and a hook without `[permissions]` works as before; `void doctor` points it out. A refused command fails with a message that names the hook and the missing permission, and shows in [the run's actions](#what-a-run-did). `void hook show` prints `effective_permissions`: the hook's combined with the `[hooks]` settings (`null` means no limit).
+
+Some commands are refused to every hook agent, with or without `[permissions]`, because they act on void itself: `setup`, `update`, `sync`, `config`, `hook` and `remote`. Their read-only forms stay available, since a hook may watch over void: `sync status`, `config get`, `hook list`, `hook show`, `hook log` and `remote status`. An agent can therefore never change its own permissions.
+
+void fails closed. If the hook named in `VOID_HOOK` cannot be found or read (deleted, renamed or broken during the run), everything is refused. A misspelled key in `[permissions]` makes the file invalid; an empty list stops the hook from running. The agent's void commands use the config file of the daemon (`VOID_HOOK_CONFIG`) and refuse another `--config`. If `max_actions` cannot be counted, changes are refused.
+
+In remote store mode the hooks run on the server, where all of this applies. An agent on a client is refused what cannot be checked there.
+
+**This is a second barrier, not a sandbox.** It relies on `VOID_HOOK`: an agent with a free shell can unset it, read the store directly or edit the hook file. Keep the agent's own tools narrow too.
 
 ## Hook files
 
@@ -303,6 +348,9 @@ days = ["mon", "tue", "wed", "thu", "fri"]
 start = "08:00"
 end = "19:00"
 utc_offset_hours = 2
+
+[permissions]
+commands = ["messages", "gmail thread", "gmail draft create"]
 ```
 
 ### Remote store mode
@@ -318,27 +366,64 @@ The remote daemon picks up pushed or changed hooks without a restart, like a loc
 ## Testing and logs
 
 ```bash
-# Dry-run a scheduled hook right now
+# Run a scheduled hook right now
 void hook test morning-digest
 
-# Dry-run a new_message hook against a real message from your inbox. If the
+# Run a new_message hook against a real message from your inbox. If the
 # message does not match, says which filter rejected it and runs nothing
 void hook test email-triage --message-id <id>
 
-# Inspect executions: prompt sent, agent output, errors, duration
+# Inspect executions, newest first
 void hook log -n 20
-void hook log --hook email-triage
-void hook log --id 42
+void hook log --hook email-triage --before 420   # the page before #420
+void hook log --id 42                            # prompt, raw output and actions
 ```
 
+`void hook test` is not a dry run: the agent really runs, and what it archives, drafts or sends is archived, drafted or sent. The run is logged with `trigger_type: "test"`; `void doctor` ignores it. If the agent program cannot be found, the error names it and the `PATH` that was searched, which is often shorter under launchd or systemd than in your terminal.
+
+Each execution has a `status`: `running`, `success`, `failed`, `timeout` (killed at `timeout_secs`) or `interrupted` (void stopped before the end; the daemon marks what a crash left behind when it starts). `success` is `true` for the status `success` only, so it is `false` while a run is in progress. A run dropped because the queue was full is `failed`, with the reason in `error`.
+
+The list leaves out `input_prompt` and `raw_output`, up to several MB per run: `--full` brings them back, `--id` always shows them. Runs are deleted with the messages of the same age (`[sync] retention_days`); set [`[hooks] log_retention_days`](configuration.md#hooks) to drop the bulky output sooner and keep the summary and the actions longer.
+
 Disable without deleting: `void hook disable <name>` / `void hook enable <name>`.
+
+## What a run did
+
+void records every change a hook's agent makes through it, by command or through `void mcp`, and every command it refuses: a refused `send` is what a prompt injection attempt looks like. `void hook log --id <id>` lists them in `actions`:
+
+```json
+{
+  "id": 7,
+  "created_at": 1798000000,
+  "action": "archive",
+  "outcome": "done",
+  "connection_id": "me@example.com",
+  "conversation_id": "me@example.com-19c9ae5982d4b217",
+  "message_id": "me@example.com-19c9ae5982d4b218",
+  "recipient": null,
+  "subject": "Your receipt",
+  "object_id": null,
+  "detail": null,
+  "error": null
+}
+```
+
+- `action`: `archive`, `unarchive`, `snooze`, `unsnooze`, `mute`, `unmute`, `send`, `reply`, `forward`, `edit`, `react`, `conversation_open`, `label`, `draft_create`, `draft_update`, `draft_delete`, `calendar_create`, `calendar_update`, `calendar_respond`, `calendar_delete`, and the command's name with underscores for settings and administration (`config_set`, `hook_edit`…). A refused command that only reads is recorded under its name too.
+- `outcome`: `done`, `unchanged` (it was already so), `failed`, `refused`, or `pending` when the command was killed before it could say. `done` with an `error` means done in void but not on the remote service.
+- There is one row per message. When archiving a message takes the others of its thread along, each has its own row, with the `parent_id` of the first.
+- `object_id` is the draft, event or sent message; `detail` holds labels, an emoji, a date or a setting's name. The text of messages is never recorded.
+
+`void hook log` counts them: `action_counts` (done, by action, without the rows that have a `parent_id`), `actions_refused` and `actions_failed`.
+
+Every agent process gets the run's ID in `VOID_HOOK_RUN`, which is how void commands know what to record. Like `VOID_HOOK`, it is informative: an agent with a free shell can unset it, or act without void. If the journal cannot be written, the command prints a warning and goes on.
 
 ## Health check
 
 `void doctor` has a Hooks section: each configured hook with its last execution. An enabled hook is flagged `[!!]` (and counted as an issue) when:
 
-- a `new_message` hook has not run for 24h (72h with an `active_window`) while new messages that match its connector and filters kept arriving (your own messages, muted conversations and messages older than `max_message_age_secs` do not count);
+- a `new_message` hook has not run for 24h (72h with an `active_window`) while new messages that match its connector and filters kept arriving (`void hook test` does not count as a run; your own messages, muted conversations and messages older than `max_message_age_secs` do not count);
 - a `new_message` hook has an invalid filter;
+- its `[permissions]` name a command void does not have, or have an empty list;
 - a `schedule` hook missed a cron slot by more than 1h (72h with an `active_window`), or its cron expression is invalid.
 
-No configured hooks is reported as info (`[--]`). In remote mode the hook list comes from the remote host and executions from the synced database snapshot.
+An enabled hook without `[permissions]` gets a `[warn]` line, which is not an issue. No configured hooks is reported as info (`[--]`). In remote mode the hook list comes from the remote host and executions from the synced database snapshot.

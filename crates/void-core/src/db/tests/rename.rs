@@ -2,7 +2,7 @@ use super::fixtures::*;
 use super::*;
 
 use crate::db::mute_sync::rewrite_connection_in_id;
-use crate::hooks::HookLogInsert;
+use crate::hooks::{HookAction, HookLogInsert};
 use crate::models::{CalendarEvent, Message};
 
 fn event(id: &str, connection_id: &str, ext: &str) -> CalendarEvent {
@@ -69,6 +69,16 @@ fn seed_red(db: &Database) {
         raw_output: None,
     })
     .unwrap();
+    let archived = |message_id: &str| HookAction {
+        action: "archive".into(),
+        connection_id: Some("red".into()),
+        conversation_id: Some("red-reddit".into()),
+        message_id: Some(message_id.into()),
+        ..Default::default()
+    };
+    // The second message was pruned since.
+    db.begin_hook_actions("run", &[archived("red-p1"), archived("red-gone")])
+        .unwrap();
 }
 
 #[test]
@@ -138,7 +148,20 @@ fn rename_connection_rewrites_every_table_and_survives_resync() {
     keys.sort();
     assert_eq!(keys, vec!["ctx:r2-thread-T1", "msg:r2-p2"]);
 
-    let logs = db.list_hook_logs(10).unwrap();
+    let actions = db.hook_actions("run").unwrap();
+    let ids: Vec<_> = actions
+        .iter()
+        .map(|a| a.message_id.as_deref().unwrap())
+        .collect();
+    assert_eq!(ids, ["r2-p1", "r2-gone"]);
+    assert_eq!(actions[0].connection_id.as_deref(), Some("r2"));
+    assert_eq!(actions[0].conversation_id.as_deref(), Some("r2-reddit"));
+    let logs = db
+        .list_hook_logs(&crate::hooks::HookLogQuery {
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(logs[0].message_id.as_deref(), Some("r2-p1"));
 
     // The connector re-syncs the same rows under the new name: no error, no

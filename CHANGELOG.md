@@ -15,16 +15,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — `void hook edit <name>` changes the given fields of a hook and keeps the others (enabled state, extra arguments, age limit…), and can rename it without losing its execution log. `void hook create` accepts `--extra-arg` and `--max-message-age-secs` (#181).
 - **Archive** — `void unarchive <ids...>` puts archived messages back in the inbox, here and on Gmail and LinkedIn, with the messages of the thread that were archived by the same command. Also an MCP tool (#188). The database moves to schema v18: in remote store mode, update void on the server too.
 - **Messages** — `void message <ids...>` reads messages by ID (void ID, external ID or Slack link), archived, snoozed and muted ones included: the objects of `void inbox` plus `conversation_name`, in the order of the arguments (#189).
+- **Hooks** — void records what each hook run changes, and what it is refused: `void hook log --id <id>` lists the `actions` (message, connection, recipient, outcome, never the text), `void hook log` counts them. Works for commands and for `void mcp` (#183). Database schema v19: update the server and the client together in remote store mode. See docs/hooks.md.
+- **Hooks** — a run shows in `void hook log` as soon as it starts, with a `status`: `running`, `success`, `failed`, `timeout` or `interrupted`. `void hook test` runs are logged too, with the trigger `test` (#183).
+- **Hooks** — `[hooks] log_retention_days` drops the prompt and raw output of old runs and keeps their summary and actions four times longer (#183).
+- **Hooks** — `[permissions]` in a hook limits what its agent may do through void, commands and MCP tools alike: `commands`, `connections`, `allow_send`, `allowed_recipients` and `max_actions` per run, or `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient` and `--max-actions` on `create` and `edit`. One hook can now send to the recipients it lists without opening sending to all of them. `void hook show` prints the effective permissions and `void doctor` points out enabled hooks that have none (#186). See docs/hooks.md.
 - **GitHub** — `void archive` marks the notifications as done on GitHub, and a notification read or marked as done on GitHub is archived in void at the next sync, including those already in the void inbox (#190). `archive_marks_done = false` in the connection turns both off. See docs/connectors.md.
 
 - **iMessage** — `void download` saves the files of a message (`--index`, `--out -` and remote store mode work as for the other services). `--convert jpeg` turns HEIC pictures into JPEG, for browsers that cannot display them. A file that is only in iCloud gives an error that says so (#184).
 
 ### Changed
 
+- **Hooks** — agents started by a hook can no longer run `void setup`, `update`, `sync`, `config`, `hook` and `remote`, except their read-only forms (`sync status`, `config get`, `hook list`, `show` and `log`, `remote status`), nor use another `--config` than the daemon's. void also refuses everything to an agent whose hook it cannot find (#186).
+- **Hooks** — an explicit `[hooks] allow_send = false` now forbids sending to every hook, including those that allow it themselves; leave it out to let hooks decide (#186).
+- **Hooks** — `void hook log` lists the newest execution first (it was last) and leaves out `input_prompt` and `raw_output`: add `--full` to get them, or use `--id`. `--before <id>` gives the next page (#183).
 - **Doctor** — the "has not run while new messages kept arriving" check only counts messages the hook should have run for: not your own, nor those of muted conversations, nor old messages of a history import.
 
 ### Fixed
 
+- **Hooks** — when the agent program is missing, `void hook test` and the hook log name it and the `PATH` that was searched, instead of `No such file or directory` (#183).
+- **Hooks** — Ctrl+C on `void hook test` stops the agent too.
 - **iMessage** — stickers and link previews are no longer listed as attachments of a message; messages already stored are corrected at the next `void sync` (#184).
 - **Sync daemon** — stops within seconds: requests of Calendar, Telegram, WhatsApp and Slack no longer hold it back, nor does a stop asked while connectors restart after a change of `config.toml`, which was ignored. What is still running after 5 seconds is named in the log, and a stuck connector is aborted after 10 (#185).
 - **Sync daemon** — `void sync stop` succeeds when launchd or systemd starts another daemon at once, and gives its PID, instead of reporting "still running after SIGKILL". `void sync restart` and `void update` let the supervisor start the new daemon instead of failing on a second one. See docs/deployment.md (#185).

@@ -66,7 +66,9 @@ impl ForwardArgs {
             cc: cc.as_deref(),
             bcc: bcc.as_deref(),
         };
-        writes::forward(db, cfg, store_path, params).await
+        let id = writes::forward(db, cfg, store_path, params).await?;
+        crate::service::journal::object(&id);
+        Ok(id)
     }
 }
 

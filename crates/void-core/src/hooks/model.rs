@@ -4,14 +4,57 @@ use serde::{Deserialize, Serialize};
 use crate::models::{Conversation, Message};
 
 use super::filter::{MessageFilter, Rejection};
+use super::permissions::HookPermissions;
+
+/// How a run stands, as stored in `hook_logs.status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    Success,
+    Failed,
+    /// Killed at the hook's `timeout_secs`.
+    Timeout,
+    /// Stopped with void, or void stopped before recording the end.
+    Interrupted,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Self {
+        [
+            Self::Running,
+            Self::Success,
+            Self::Timeout,
+            Self::Interrupted,
+        ]
+        .into_iter()
+        .find(|status| status.as_str() == s)
+        .unwrap_or(Self::Failed)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookLog {
     pub id: i64,
+    /// Links the run to its actions; `None` for runs of older versions.
+    pub run_id: Option<String>,
     pub hook_name: String,
     pub trigger_type: String,
     pub started_at: i64,
+    /// `0` while the run is in progress.
     pub duration_ms: i64,
+    pub status: RunStatus,
+    /// `status` is [`RunStatus::Success`] (kept for older clients).
     pub success: bool,
     pub result: Option<String>,
     pub error: Option<String>,
@@ -20,16 +63,16 @@ pub struct HookLog {
     pub raw_output: Option<String>,
 }
 
-/// Latest execution of one hook, aggregated from `hook_logs`.
+/// Latest execution of one hook, aggregated from `hook_logs` (tests left out).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HookRunSummary {
     pub hook_name: String,
     pub last_started_at: i64,
-    pub last_success: bool,
+    pub last_status: RunStatus,
     pub runs: i64,
 }
 
-/// Parameters for inserting a hook log entry. Used to avoid too many function arguments.
+/// A run that is over, inserted in one go (see also [`HookRunStart`]).
 #[derive(Debug)]
 pub struct HookLogInsert<'a> {
     pub hook_name: &'a str,
@@ -42,6 +85,17 @@ pub struct HookLogInsert<'a> {
     pub message_id: Option<&'a str>,
     pub input_prompt: Option<&'a str>,
     pub raw_output: Option<&'a str>,
+}
+
+/// A run that starts now: recorded as [`RunStatus::Running`].
+#[derive(Debug)]
+pub struct HookRunStart<'a> {
+    pub run_id: &'a str,
+    pub hook_name: &'a str,
+    pub trigger_type: &'a str,
+    pub started_at: i64,
+    pub message_id: Option<&'a str>,
+    pub input_prompt: &'a str,
 }
 
 /// Time window during which a hook is allowed to execute.
@@ -252,6 +306,9 @@ pub struct Hook {
     /// If absent, the hook can fire at any time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_window: Option<ActiveWindow>,
+    /// What the agent may do through void; empty restricts nothing.
+    #[serde(default, skip_serializing_if = "HookPermissions::is_empty")]
+    pub permissions: HookPermissions,
     pub trigger: Trigger,
     pub prompt: PromptConfig,
 }
@@ -349,6 +406,7 @@ impl Hook {
             agent: default_agent(),
             extra_args: Vec::new(),
             active_window: None,
+            permissions: HookPermissions::default(),
             trigger,
             prompt: PromptConfig {
                 text: prompt.into(),
@@ -357,9 +415,11 @@ impl Hook {
     }
 
     /// Problems that stop this hook from running as written: an agent that
-    /// cannot be spawned, an invalid active window, filter or cron expression.
+    /// cannot be spawned, invalid permissions, active window, filter or cron
+    /// expression.
     pub fn validate(&self) -> Result<(), String> {
         validate_agent(&self.agent)?;
+        self.permissions.validate()?;
         if let Some(window) = &self.active_window {
             window.validate()?;
         }

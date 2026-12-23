@@ -7,71 +7,80 @@ use crate::db::Database;
 use crate::error::DbError;
 
 use super::hook_fs::slugify;
-use super::model::HookLog;
+use super::model::{HookLog, RunStatus};
 
-const COLUMNS: &str = "id, hook_name, trigger_type, started_at, duration_ms, success, result, \
-                       error, message_id, input_prompt, raw_output";
+const COLUMNS: &str = "id, run_id, hook_name, trigger_type, started_at, duration_ms, status, \
+                       result, error, message_id";
 
 fn row_to_log(row: &Row<'_>) -> rusqlite::Result<HookLog> {
+    let status = RunStatus::parse(&row.get::<_, String>(6)?);
     Ok(HookLog {
         id: row.get(0)?,
-        hook_name: row.get(1)?,
-        trigger_type: row.get(2)?,
-        started_at: row.get(3)?,
-        duration_ms: row.get(4)?,
-        success: row.get::<_, i32>(5)? != 0,
-        result: row.get(6)?,
-        error: row.get(7)?,
-        message_id: row.get(8)?,
-        input_prompt: row.get(9)?,
-        raw_output: row.get(10)?,
+        run_id: row.get(1)?,
+        hook_name: row.get(2)?,
+        trigger_type: row.get(3)?,
+        started_at: row.get(4)?,
+        duration_ms: row.get(5)?,
+        status,
+        success: status == RunStatus::Success,
+        result: row.get(7)?,
+        error: row.get(8)?,
+        message_id: row.get(9)?,
+        input_prompt: row.get(10)?,
+        raw_output: row.get(11)?,
     })
 }
 
+/// Which executions [`Database::list_hook_logs`] returns.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HookLogQuery<'a> {
+    pub limit: usize,
+    /// Only this hook: a name compared after [`slugify`] (`"Slack Triage"`
+    /// finds `slack-triage`); when no logged name matches that way, names
+    /// containing it, case-insensitively.
+    pub hook: Option<&'a str>,
+    /// Only executions older than this log ID.
+    pub before: Option<i64>,
+    /// Read `input_prompt` and `raw_output` too (up to several MB each).
+    pub full: bool,
+}
+
 impl Database {
-    /// The newest `limit` executions (returned oldest first), of every hook
-    /// or only of `hook`.
-    ///
-    /// `hook` matches a hook name after [`slugify`] (`"Slack Triage"` finds
-    /// `slack-triage`); when no logged name matches that way, it matches
-    /// names containing it, case-insensitively.
-    pub fn list_hook_logs_for(
-        &self,
-        limit: usize,
-        hook: Option<&str>,
-    ) -> Result<Vec<HookLog>, DbError> {
+    /// Executions, the newest first.
+    pub fn list_hook_logs(&self, query: &HookLogQuery<'_>) -> Result<Vec<HookLog>, DbError> {
         let conn = self.conn()?;
-        let names: Option<Vec<String>> = match hook {
-            None => None,
-            Some(filter) => {
-                let mut stmt = conn.prepare("SELECT DISTINCT hook_name FROM hook_logs")?;
-                let all = stmt
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Some(matching_names(&all, filter))
-            }
+        let mut filter = String::from("1 = 1");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(hook) = query.hook {
+            let mut stmt = conn.prepare("SELECT DISTINCT hook_name FROM hook_logs")?;
+            let all = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let names = matching_names(&all, hook);
+            filter += &format!(" AND hook_name IN ({})", vec!["?"; names.len()].join(", "));
+            args.extend(names.into_iter().map(Into::into));
+        }
+        if let Some(id) = query.before {
+            filter += " AND id < ?";
+            args.push(id.into());
+        }
+        args.push((query.limit.min(i64::MAX as usize) as i64).into());
+        let texts = if query.full {
+            "input_prompt, raw_output"
+        } else {
+            "NULL, NULL"
         };
-        let (filter_sql, mut args): (String, Vec<rusqlite::types::Value>) = match &names {
-            None => (String::new(), Vec::new()),
-            Some(names) if names.is_empty() => return Ok(Vec::new()),
-            Some(names) => (
-                format!("WHERE hook_name IN ({})", vec!["?"; names.len()].join(", ")),
-                names.iter().cloned().map(Into::into).collect(),
-            ),
-        };
-        args.push((limit.min(i64::MAX as usize) as i64).into());
-        let sql = format!(
-            "SELECT {COLUMNS} FROM (SELECT * FROM hook_logs {filter_sql} \
-             ORDER BY started_at DESC, id DESC LIMIT ?) ORDER BY started_at ASC, id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS}, {texts} FROM hook_logs WHERE {filter} ORDER BY id DESC LIMIT ?"
+        ))?;
         let rows = stmt
             .query_map(params_from_iter(args), row_to_log)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    /// Move the executions logged for the hook `from` to the name `to`.
+    /// Move the executions logged for the hook `from` to the name `to`. Their
+    /// actions follow: they belong to the run, not to the name.
     pub fn rename_hook_logs(&self, from: &str, to: &str) -> Result<usize, DbError> {
         Ok(self.conn()?.execute(
             "UPDATE hook_logs SET hook_name = ?2 WHERE hook_name = ?1",
@@ -82,7 +91,8 @@ impl Database {
     /// One execution by id, whatever its age.
     pub fn get_hook_log(&self, id: i64) -> Result<Option<HookLog>, DbError> {
         let conn = self.conn()?;
-        let sql = format!("SELECT {COLUMNS} FROM hook_logs WHERE id = ?1");
+        let sql =
+            format!("SELECT {COLUMNS}, input_prompt, raw_output FROM hook_logs WHERE id = ?1");
         Ok(conn.query_row(&sql, [id], row_to_log).optional()?)
     }
 }
@@ -136,28 +146,46 @@ mod tests {
         db
     }
 
+    fn list(db: &Database, limit: usize, hook: Option<&str>) -> Vec<HookLog> {
+        db.list_hook_logs(&HookLogQuery {
+            limit,
+            hook,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
     #[test]
     fn hook_filter_applies_before_the_limit() {
         let db = seeded();
-        let digest = db.list_hook_logs_for(100, Some("digest")).unwrap();
+        let digest = list(&db, 100, Some("digest"));
         assert_eq!(digest.len(), 1);
         assert_eq!(digest[0].hook_name, "digest");
 
-        let all = db.list_hook_logs_for(100, None).unwrap();
+        let all = list(&db, 100, None);
         assert_eq!(all.len(), 100);
-        assert_eq!(all.last().unwrap().hook_name, "mail-triage", "newest last");
+        assert_eq!(all[0].hook_name, "mail-triage", "newest first");
+        let next = db
+            .list_hook_logs(&HookLogQuery {
+                limit: 100,
+                before: all.last().map(|l| l.id),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(next.len(), 22);
+        assert_eq!(next.last().unwrap().hook_name, "digest");
     }
 
     #[test]
     fn hook_filter_matches_by_slug_then_substring() {
         let db = seeded();
-        let exact = db.list_hook_logs_for(1000, Some("Slack Triage")).unwrap();
+        let exact = list(&db, 1000, Some("Slack Triage"));
         assert_eq!(exact.len(), 120);
         assert!(exact.iter().all(|l| l.hook_name == "slack-triage"));
 
-        let fuzzy = db.list_hook_logs_for(1000, Some("triage")).unwrap();
+        let fuzzy = list(&db, 1000, Some("triage"));
         assert_eq!(fuzzy.len(), 121);
-        assert!(db.list_hook_logs_for(10, Some("nope")).unwrap().is_empty());
+        assert!(list(&db, 10, Some("nope")).is_empty());
     }
 
     #[test]

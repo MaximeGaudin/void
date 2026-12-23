@@ -65,7 +65,7 @@ fn update_conversation_mute(
         is_muted, "updating conversation mute state"
     );
     let updated = conn.execute(
-        "UPDATE conversations SET is_muted = ?2 WHERE id = ?1",
+        "UPDATE main.conversations SET is_muted = ?2 WHERE id = ?1",
         params![conversation_id, is_muted as i32],
     )?;
     Ok(updated > 0)
@@ -155,7 +155,7 @@ impl Database {
             let mut removed = 0;
             for key in keys.iter().filter(|k| !keep(k)) {
                 removed += conn.execute(
-                    "DELETE FROM sync_state WHERE connection_id = ?1 AND key = ?2",
+                    "DELETE FROM main.sync_state WHERE connection_id = ?1 AND key = ?2",
                     params![connection_id, key],
                 )?;
             }
@@ -171,7 +171,7 @@ impl Database {
     ) -> Result<(), DbError> {
         debug!(connection_id, key, "setting sync state");
         self.conn()?.execute(
-            "INSERT INTO sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)
+            "INSERT INTO main.sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)
          ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value",
             params![connection_id, key, value],
         )?;
@@ -217,7 +217,7 @@ fn rewrite_or_keep(value: String, old: &str, new: &str) -> String {
 /// Rewrites `connection_id` and every id that embeds it (see
 /// [`rewrite_connection_in_id`]) in `sync_state`, `conversations`, `messages`
 /// (`id`, `conversation_id`, `external_id`, `context_id`, `reply_to_id`),
-/// `events`, `snoozes` and `hook_logs.message_id`. Runs in one `BEGIN IMMEDIATE`
+/// `events`, `snoozes`, `hook_actions` and `hook_logs.message_id`. Runs in one `BEGIN IMMEDIATE`
 /// transaction with deferred foreign keys: on any error nothing is changed.
 /// Refuses to rename onto a connection id that already has rows.
 impl Database {
@@ -346,6 +346,29 @@ impl Database {
                     new_id,
                     rewrite_or_keep(id, old_id, new_id),
                     rewrite_or_keep(ext, old_id, new_id)
+                ])?;
+            }
+        }
+
+        // hook_actions: the journal keeps ids of messages that may be gone
+        type ActionRow = (i64, Option<String>, Option<String>);
+        let rows: Vec<ActionRow> = tx
+            .prepare(
+                "SELECT id, message_id, conversation_id FROM hook_actions WHERE connection_id = ?1",
+            )?
+            .query_map(params![old_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE hook_actions SET connection_id = ?2, message_id = ?3, conversation_id = ?4
+             WHERE id = ?1",
+            )?;
+            for (id, msg_id, conv_id) in rows {
+                upd.execute(params![
+                    id,
+                    new_id,
+                    rewrite_opt(msg_id, old_id, new_id),
+                    rewrite_opt(conv_id, old_id, new_id)
                 ])?;
             }
         }

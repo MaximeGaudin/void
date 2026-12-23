@@ -17,16 +17,22 @@ use super::model::Hook;
 /// spawning processes.
 #[async_trait]
 pub trait HookExecutor: Send + Sync {
+    /// `run_id` identifies the run in `hook_logs` and in its journal.
     async fn execute(
         &self,
         hook: &Hook,
         prompt: &str,
+        run_id: &str,
         cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult>;
 }
 
 /// Spawns the hook's agent CLI (see [`execute_hook`]).
-pub struct AgentExecutor;
+#[derive(Debug, Clone, Default)]
+pub struct AgentExecutor {
+    /// Config file the agent's void commands must use (absolute path).
+    pub config: Option<std::path::PathBuf>,
+}
 
 #[async_trait]
 impl HookExecutor for AgentExecutor {
@@ -34,11 +40,18 @@ impl HookExecutor for AgentExecutor {
         &self,
         hook: &Hook,
         prompt: &str,
+        run_id: &str,
         cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult> {
+        // Hook files can be edited by hand.
+        hook.permissions
+            .validate()
+            .map_err(|e| anyhow::anyhow!("refusing to run hook: {e}"))?;
         let opts = HookExecOptions {
             extra_args: hook.extra_args.clone(),
             hook_name: hook.name.clone(),
+            run_id: run_id.to_string(),
+            config: self.config.clone(),
             timeout: hook.timeout(),
         };
         execute_hook(&hook.agent, prompt, hook.max_turns, &opts, cancel).await
@@ -99,7 +112,7 @@ impl HookRunner {
             db: None,
             cancel: CancellationToken::new(),
             in_flight: Arc::new(InFlight::default()),
-            executor: Arc::new(AgentExecutor),
+            executor: Arc::new(AgentExecutor::default()),
             clock: Arc::new(SystemClock),
             queue: on_message::Queue::default(),
             cron_zone: super::cron::next_cron_fire,
@@ -205,5 +218,8 @@ mod on_message;
 mod reload;
 mod run;
 mod schedule;
+
+pub use run::{run_recorded, TriggerKind};
+
 #[cfg(test)]
 mod tests;

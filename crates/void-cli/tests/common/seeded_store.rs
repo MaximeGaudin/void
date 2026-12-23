@@ -91,8 +91,44 @@ impl SeededStore {
         Database::open(&Path::new(&self.store).join("void.db")).expect("open seeded db")
     }
 
+    /// Where the config file, the store and the hooks directory live.
+    #[allow(dead_code)]
+    pub fn dir(&self) -> &Path {
+        self._dir.path()
+    }
+
+    /// Add sections to the config file.
+    #[allow(dead_code)]
+    pub fn append_config(&self, toml: &str) {
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        std::fs::write(&self.config, format!("{config}\n{toml}")).unwrap();
+    }
+
+    /// Break the store: remove a table behind void's back.
+    #[allow(dead_code)]
+    pub fn drop_table(&self, table: &str) {
+        rusqlite::Connection::open(Path::new(&self.store).join("void.db"))
+            .and_then(|db| db.execute_batch(&format!("DROP TABLE {table}")))
+            .expect("drop table");
+    }
+
+    /// The start of a shell command line running void on this store.
+    #[allow(dead_code)]
+    pub fn shell_command(&self) -> String {
+        let bin = assert_cmd::cargo::cargo_bin("void");
+        format!(
+            "'{}' --store '{}' --config '{}'",
+            bin.display(),
+            self.store,
+            self.config
+        )
+    }
+
     pub fn cmd(&self) -> Command {
         let mut c = Command::cargo_bin("void").expect("void binary");
+        c.env_remove("VOID_HOOK")
+            .env_remove("VOID_HOOK_RUN")
+            .env_remove("VOID_HOOK_CONFIG");
         c.arg("--store")
             .arg(&self.store)
             .arg("--config")

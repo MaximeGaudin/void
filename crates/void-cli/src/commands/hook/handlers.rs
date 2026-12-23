@@ -1,5 +1,8 @@
 use crate::output::resolve_connector_filter;
-use void_core::hooks::{self, ActiveWindow, Hook, MessageFilter, PromptConfig, Trigger, Weekday};
+use crate::service::{describe, guard};
+use void_core::hooks::{
+    self, ActiveWindow, Hook, HookPermissions, MessageFilter, PromptConfig, Trigger, Weekday,
+};
 
 /// Remote mode: the daemon on the remote host never reads this machine's
 /// hooks. Say so on stderr, since `hook list` shows the remote set.
@@ -80,7 +83,68 @@ fn select_hook_files(
 }
 
 pub(crate) fn cmd_list(dir: &std::path::Path) -> anyhow::Result<()> {
-    crate::output::emit(hooks::load_hooks(dir))
+    let hooks = hooks::load_hooks(dir).into_iter().map(shown);
+    crate::output::emit(hooks.collect::<Vec<_>>())
+}
+
+/// `hook` as it may be printed: ntfy topics are secrets.
+fn shown(mut hook: Hook) -> Hook {
+    let recipients = hook.permissions.allowed_recipients.take();
+    hook.permissions.allowed_recipients =
+        recipients.map(|r| guard::redact_topics(crate::context::config(), r));
+    hook
+}
+
+/// Print `hook`, with what its agent may do all settings combined.
+pub(super) fn emit_hook(hook: Hook) -> anyhow::Result<()> {
+    let effective = guard::effective_permissions(crate::context::config(), &hook);
+    let mut value = serde_json::to_value(shown(hook))?;
+    value["effective_permissions"] = effective;
+    crate::output::emit(value)
+}
+
+/// `current` changed by the permission options given, checked.
+pub(super) fn permissions(
+    current: &HookPermissions,
+    args: &super::PermissionArgs,
+) -> anyhow::Result<HookPermissions> {
+    let mut p = current.clone();
+    if !args.allow_command.is_empty() {
+        let known = args.allow_command.iter().map(|name| {
+            let path = describe::known_command(name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown command '{name}': give a command of `void --help`, such as \
+                     \"gmail draft create\", or a group, such as \"gmail draft\""
+                )
+            })?;
+            if guard::never_for_hooks(&path) && path.contains(' ')
+                || path == "setup"
+                || path == "update"
+            {
+                anyhow::bail!("`void {path}` is never allowed to a hook's agent");
+            }
+            Ok(path)
+        });
+        p.commands = Some(known.collect::<anyhow::Result<_>>()?);
+    }
+    if !args.allow_connection.is_empty() {
+        let connections = &crate::context::config().connections;
+        for id in &args.allow_connection {
+            if !connections.iter().any(|c| c.id.eq_ignore_ascii_case(id)) {
+                eprintln!("[warn] no connection '{id}' in config.toml");
+            }
+        }
+        p.connections = Some(args.allow_connection.clone());
+    }
+    if !args.allow_recipient.is_empty() {
+        p.allowed_recipients = Some(args.allow_recipient.clone());
+    }
+    p.allow_send = args.allow_send.or(p.allow_send);
+    p.max_actions = args.max_actions.or(p.max_actions);
+    if p.allow_send == Some(true) && p.allowed_recipients.is_none() {
+        anyhow::bail!("--allow-send needs --allow-recipient: name who the agent may write to");
+    }
+    Ok(p)
 }
 
 /// The filters given on the command line, checked.
@@ -146,6 +210,7 @@ pub(crate) fn cmd_create(
     active_start: Option<&str>,
     active_end: Option<&str>,
     active_utc_offset: Option<i32>,
+    permission_args: &super::PermissionArgs,
     force: bool,
 ) -> anyhow::Result<()> {
     let prompt_text = read_prompt(prompt, prompt_file)?
@@ -192,6 +257,7 @@ pub(crate) fn cmd_create(
         agent: agent.to_string(),
         extra_args: extra_args.to_vec(),
         active_window,
+        permissions: permissions(&HookPermissions::default(), permission_args)?,
         trigger,
         prompt: PromptConfig { text: prompt_text },
     };
@@ -221,7 +287,7 @@ pub(super) fn print_next_run(hook: &Hook) {
 }
 
 pub(crate) fn cmd_show(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
-    crate::output::emit(hooks::find_hook(dir, name)?)
+    emit_hook(hooks::find_hook(dir, name)?)
 }
 
 pub(crate) fn cmd_delete(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
@@ -243,7 +309,7 @@ pub(crate) fn cmd_toggle(dir: &std::path::Path, name: &str, enabled: bool) -> an
     Ok(())
 }
 
-pub(crate) fn cmd_test(
+pub(crate) async fn cmd_test(
     dir: &std::path::Path,
     name: &str,
     message_id: Option<&str>,
@@ -288,13 +354,32 @@ pub(crate) fn cmd_test(
         hook.name, hook.agent, hook.max_turns
     );
 
-    let exec_opts = hooks::HookExecOptions {
-        extra_args: hook.extra_args.clone(),
-        hook_name: hook.name.clone(),
-        timeout: hook.timeout(),
-    };
-    let exec = hooks::execute_hook_public(&hook.agent, &prompt, hook.max_turns, &exec_opts)?;
-    if exec.success {
+    let db = crate::context::open_db_writable()
+        .map_err(|e| eprintln!("[warn] this run will not be in `void hook log`: {e}"))
+        .ok();
+    // The agent runs in its own process group: Ctrl+C has to be passed on.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let on_ctrl_c = cancel.clone();
+    let ctrl_c = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_ctrl_c.cancel();
+        }
+    });
+    let result = hooks::run_recorded(
+        &hook,
+        &prompt,
+        hooks::TriggerKind::Test,
+        msg.as_ref().map(|m| m.id.as_str()),
+        db.as_ref(),
+        &hooks::AgentExecutor {
+            config: std::path::absolute(crate::context::client_config_path()).ok(),
+        },
+        &cancel,
+    )
+    .await;
+    ctrl_c.abort();
+    let exec = result?;
+    if exec.success() {
         println!("{}", exec.result_summary);
     } else {
         eprintln!(
@@ -306,27 +391,50 @@ pub(crate) fn cmd_test(
     Ok(())
 }
 
-pub(crate) fn cmd_log(
-    limit: usize,
-    hook_filter: Option<&str>,
-    detail_id: Option<i64>,
-) -> anyhow::Result<()> {
+/// `void hook log`: each execution with the count of its actions.
+pub(crate) fn cmd_log(query: &hooks::HookLogQuery<'_>) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
-
-    if let Some(id) = detail_id {
-        return match db.get_hook_log(id)? {
-            Some(log) => print_log_detail(&log),
-            None => anyhow::bail!(
-                "Log entry #{id} not found. Run `void hook log` to list available entries."
-            ),
-        };
+    let logs = db.list_hook_logs(query)?;
+    let run_ids: Vec<&str> = logs.iter().filter_map(|l| l.run_id.as_deref()).collect();
+    let counts = db.hook_action_counts(&run_ids)?;
+    let mut rows = Vec::new();
+    for log in &logs {
+        let of_run = log.run_id.as_ref().and_then(|id| counts.get(id));
+        let mut row = with_fields(log, &of_run.cloned().unwrap_or_default())?;
+        if !query.full {
+            row.remove("input_prompt");
+            row.remove("raw_output");
+        }
+        rows.push(row);
     }
-
-    crate::output::emit(db.list_hook_logs_for(limit, hook_filter)?)
+    crate::output::emit(rows)
 }
 
-fn print_log_detail(log: &hooks::HookLog) -> anyhow::Result<()> {
-    crate::output::emit(log)
+/// `void hook log --id`: one execution in full, with its actions.
+pub(crate) fn cmd_log_detail(id: i64) -> anyhow::Result<()> {
+    let db = crate::context::open_db()?;
+    let Some(log) = db.get_hook_log(id)? else {
+        anyhow::bail!("Log entry #{id} not found. Run `void hook log` to list available entries.");
+    };
+    let actions = match &log.run_id {
+        Some(run_id) => db.hook_actions(run_id)?,
+        None => Vec::new(),
+    };
+    crate::output::emit(with_fields(
+        &log,
+        &serde_json::json!({ "actions": actions }),
+    )?)
+}
+
+/// `log` as a JSON object, with the fields of `more`.
+fn with_fields(
+    log: &hooks::HookLog,
+    more: &impl serde::Serialize,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let mut row: serde_json::Map<_, _> = serde_json::from_value(serde_json::to_value(log)?)?;
+    let more: serde_json::Map<_, _> = serde_json::from_value(serde_json::to_value(more)?)?;
+    row.extend(more);
+    Ok(row)
 }
 
 #[cfg(test)]

@@ -182,6 +182,10 @@ fn writes_are_proxied_to_the_server_store() {
 #[test]
 fn hook_guard_applies_before_proxying() {
     let r = Remote::new(None);
+    let hook =
+        void_core::hooks::Hook::new("triage", void_core::hooks::Trigger::new_message(None), "p");
+    let hooks = void_core::hooks::hooks_dir_for(&r.client_config);
+    void_core::hooks::create_hook(&hooks, &hook, false).unwrap();
     let path = format!(
         "{}:{}",
         r.bin.display(),

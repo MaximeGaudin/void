@@ -15,13 +15,23 @@ pub fn init(
     force_local_store: bool,
 ) -> anyhow::Result<()> {
     let config_path = config.map(|s| resolve_config_path(Some(Path::new(s))));
-    let ctx = ResolvedContext::load(config_path.as_deref(), store, refresh, force_local_store)
+    let mut ctx = ResolvedContext::load(config_path.as_deref(), store, refresh, force_local_store)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(ids) = hook_connections(ctx.client_config_path()) {
+        ctx.restrict_connections(&ids);
+    }
     CONTEXT
         .set(ctx)
         .map_err(|_| anyhow::anyhow!("application context already initialized"))?;
     let _ = LIVE.set(LiveContext::new(config_path, store, force_local_store));
     Ok(())
+}
+
+/// Connections the hook driving this process is limited to, if any.
+fn hook_connections(config_path: &Path) -> Option<Vec<String>> {
+    let hooks_dir = || void_core::hooks::hooks_dir_for(config_path);
+    let hook = crate::service::guard::AgentContext::detect_with(hooks_dir).hook?;
+    hook.connections().map(<[String]>::to_vec)
 }
 
 /// The `--store` the user passed, if any (in remote mode: the store path on
@@ -98,6 +108,8 @@ pub(crate) struct LiveContext {
 struct LiveState {
     ctx: Arc<ResolvedContext>,
     stamp: Option<(u64, Option<SystemTime>)>,
+    /// See [`hook_connections`]: a changed hook applies to the next call.
+    connections: Option<Vec<String>>,
     loaded: Instant,
 }
 
@@ -121,11 +133,16 @@ impl LiveContext {
     pub(crate) fn get(&self) -> anyhow::Result<Arc<ResolvedContext>> {
         let path = resolve_config_path(self.config_path.as_deref());
         let stamp = file_stamp(&path);
+        let connections = hook_connections(&path);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = state.as_ref() {
             let stale_remote = s.ctx.is_remote() && s.loaded.elapsed() >= LIVE_REMOTE_TTL;
-            if s.stamp == stamp && !stale_remote {
+            if s.stamp == stamp && s.connections == connections && !stale_remote {
                 return Ok(Arc::clone(&s.ctx));
+            }
+            if s.connections != connections {
+                // The former context must not survive a failed reload.
+                *state = None;
             }
         }
         match ResolvedContext::load(
@@ -134,11 +151,15 @@ impl LiveContext {
             RefreshPolicy::UseCache,
             self.force_local,
         ) {
-            Ok(ctx) => {
+            Ok(mut ctx) => {
+                if let Some(ids) = &connections {
+                    ctx.restrict_connections(ids);
+                }
                 let ctx = Arc::new(ctx);
                 *state = Some(LiveState {
                     ctx: Arc::clone(&ctx),
                     stamp,
+                    connections,
                     loaded: Instant::now(),
                 });
                 Ok(ctx)

@@ -42,6 +42,36 @@ pub struct FilterArgs {
     pub pattern: Option<String>,
 }
 
+/// What the hook's agent may do through void (`[permissions]`). Without any,
+/// it may run every command but those that administer void.
+#[derive(Debug, Clone, Default, PartialEq, Args)]
+pub struct PermissionArgs {
+    /// Only let the agent run this command, or group of commands: "archive",
+    /// "gmail draft create", "gmail draft". Repeatable
+    #[arg(long, value_name = "COMMAND")]
+    pub allow_command: Vec<String>,
+    /// Only let the agent read and change this connection (account), by its
+    /// id. Repeatable
+    #[arg(long, value_name = "CONNECTION")]
+    pub allow_connection: Vec<String>,
+    /// Let the agent send, to --allow-recipient only; `--allow-send=false`
+    /// forbids it whatever config.toml says
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub allow_send: Option<bool>,
+    /// Only let the agent send to this recipient or conversation. Repeatable
+    #[arg(long, value_name = "RECIPIENT")]
+    pub allow_recipient: Vec<String>,
+    /// Changes the agent may make in one run (0 = none)
+    #[arg(long, value_name = "N")]
+    pub max_actions: Option<u32>,
+}
+
 #[derive(Debug, Args)]
 pub struct HookArgs {
     #[command(subcommand)]
@@ -107,13 +137,15 @@ pub enum HookCommand {
         /// Active window: UTC offset in hours (e.g. 2 for UTC+2, -5 for UTC-5). Defaults to local time.
         #[arg(long, allow_negative_numbers = true)]
         active_utc_offset: Option<i32>,
+        #[command(flatten)]
+        permissions: PermissionArgs,
         /// Replace an existing hook with the same name
         #[arg(long)]
         force: bool,
     },
     /// Change some fields of a hook; the others are kept
     Edit(Box<EditArgs>),
-    /// Show a hook's full configuration
+    /// Show a hook's full configuration, and what its agent may do
     Show {
         /// Hook name (or slug)
         name: String,
@@ -133,11 +165,15 @@ pub enum HookCommand {
         /// Hook name (or slug)
         name: String,
     },
-    /// Test a hook (dry-run): execute it against a specific message or immediately for schedules
+    /// Run a hook now: against a given message, or at once for schedules
+    ///
+    /// The agent really runs, with real effects: whatever it archives, drafts
+    /// or sends is archived, drafted or sent. The run is recorded in `void
+    /// hook log` with the trigger "test".
     Test {
         /// Hook name (or slug)
         name: String,
-        /// Message ID to test against (for new_message hooks)
+        /// Message ID to run against (for new_message hooks)
         #[arg(long)]
         message_id: Option<String>,
     },
@@ -149,7 +185,10 @@ pub enum HookCommand {
         /// Hook names (or slugs) to push; all local hooks when omitted
         names: Vec<String>,
     },
-    /// Show recent hook execution logs
+    /// Show hook executions, newest first
+    ///
+    /// Each one has a status (running, success, failed, timeout, interrupted)
+    /// and the number of actions it took in void. --id shows one in full.
     Log {
         /// Number of log entries to show
         #[arg(long, short = 'n', default_value = "100")]
@@ -157,15 +196,24 @@ pub enum HookCommand {
         /// Filter by hook name
         #[arg(long)]
         hook: Option<String>,
-        /// Show full detail for a specific log entry ID
+        /// Only executions older than this log ID (next page)
+        #[arg(long, value_name = "ID")]
+        before: Option<i64>,
+        /// Include the prompt and the agent's raw output (up to several MB
+        /// per execution)
         #[arg(long)]
+        full: bool,
+        /// Show one execution in full: prompt, raw output and every action it
+        /// took in void
+        #[arg(long, conflicts_with_all = ["hook", "before", "full"])]
         id: Option<i64>,
     },
 }
 
-pub fn run(args: &HookArgs) -> anyhow::Result<()> {
+pub async fn run(args: &HookArgs) -> anyhow::Result<()> {
     use handlers::{
-        cmd_create, cmd_delete, cmd_list, cmd_log, cmd_push, cmd_show, cmd_test, cmd_toggle,
+        cmd_create, cmd_delete, cmd_list, cmd_log, cmd_log_detail, cmd_push, cmd_show, cmd_test,
+        cmd_toggle,
     };
 
     let dir = crate::context::hooks_dir();
@@ -189,6 +237,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             active_start,
             active_end,
             active_utc_offset,
+            permissions,
             force,
         } => cmd_create(
             &dir,
@@ -208,6 +257,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             active_start.as_deref(),
             active_end.as_deref(),
             *active_utc_offset,
+            permissions,
             *force,
         ),
         HookCommand::Edit(args) => edit::cmd_edit(&dir, args),
@@ -215,8 +265,20 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
         HookCommand::Delete { name } => cmd_delete(&dir, name),
         HookCommand::Enable { name } => cmd_toggle(&dir, name, true),
         HookCommand::Disable { name } => cmd_toggle(&dir, name, false),
-        HookCommand::Test { name, message_id } => cmd_test(&dir, name, message_id.as_deref()),
+        HookCommand::Test { name, message_id } => cmd_test(&dir, name, message_id.as_deref()).await,
         HookCommand::Push { names } => cmd_push(&dir, names),
-        HookCommand::Log { limit, hook, id } => cmd_log(*limit, hook.as_deref(), *id),
+        HookCommand::Log { id: Some(id), .. } => cmd_log_detail(*id),
+        HookCommand::Log {
+            limit,
+            hook,
+            before,
+            full,
+            id: None,
+        } => cmd_log(&void_core::hooks::HookLogQuery {
+            limit: *limit,
+            hook: hook.as_deref(),
+            before: *before,
+            full: *full,
+        }),
     }
 }

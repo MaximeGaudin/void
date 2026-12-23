@@ -92,6 +92,7 @@ async fn run_react(args: &ReactArgs) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
 
     let msg = super::resolve::resolve_message(&db, &args.message_id)?;
+    crate::service::journal::message(0, &msg);
 
     if msg.connector != "slack" {
         anyhow::bail!(
@@ -141,6 +142,7 @@ async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
         .ok_or_else(|| {
             anyhow::anyhow!("No Slack connection found in config. Run `void setup` to add one.")
         })?;
+    crate::service::journal::connection(&connection.id);
     let (scheduled_id, post_at) = crate::service::writes::schedule_slack(
         cfg,
         connection,
@@ -151,6 +153,8 @@ async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
         &args.at,
     )
     .await?;
+
+    crate::service::journal::object(&scheduled_id);
 
     let dt = chrono::DateTime::from_timestamp(post_at, 0)
         .map(|utc| utc.with_timezone(&Local))
@@ -176,6 +180,7 @@ async fn run_open(args: &OpenArgs) -> anyhow::Result<()> {
     }
 
     let channel_id = connector.open_conversation(&user_ids).await?;
+    crate::service::journal::object(&channel_id);
 
     if user_ids.len() == 1 {
         eprintln!("DM opened: {channel_id}");

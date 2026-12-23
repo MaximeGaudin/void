@@ -42,8 +42,12 @@ pub mod whatsapp;
 /// Agents (hook or MCP) may only write where `guard::check_download_target`
 /// allows (CLI-03).
 pub(crate) fn write_download(path: &str, data: &[u8]) -> std::io::Result<()> {
-    crate::service::guard::check_download_target(path)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+    crate::service::guard::check_download_target(path).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::service::guard::Refused(e.to_string()),
+        )
+    })?;
     write_download_to(path, data, &mut std::io::stdout().lock())
 }
 

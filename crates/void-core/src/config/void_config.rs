@@ -49,20 +49,40 @@ impl std::fmt::Debug for LoadedSnapshot {
 /// Hook agents read untrusted inbound messages, so a prompt injection could
 /// make them send data to an attacker. Sending (`void send` / `reply` /
 /// `forward`, Slack schedule and edit) is refused for them unless
-/// `allow_send = true`.
+/// `allow_send = true`, here or in the hook.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HooksConfig {
-    /// Let hook-spawned agents send, reply and forward. Default `false`.
-    #[serde(default)]
-    pub allow_send: bool,
+    /// `true` lets every hook's agent send, reply and forward; `false`
+    /// forbids it to all of them. Absent, only hooks whose own `[permissions]`
+    /// allow it, to the recipients they list, may send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_send: Option<bool>,
     /// When `allow_send = true` and non-empty, hook agents may only send to
     /// these recipients or conversations (email, phone, channel, conversation
     /// id). Empty means any recipient.
     #[serde(default)]
     pub allowed_recipients: Vec<String>,
+    /// Drop the prompt and raw output of hook runs older than this many days,
+    /// and keep their summary and actions [`Self::RUN_RETENTION_FACTOR`]
+    /// times longer. `0`, the default: whole runs are deleted after `[sync]
+    /// retention_days`.
+    #[serde(default)]
+    pub log_retention_days: u64,
 }
 
 impl HooksConfig {
+    const RUN_RETENTION_FACTOR: u64 = 4;
+
+    /// Days the outputs of hook runs are kept, and days the runs are; `None`
+    /// for ever. `message_days` is `[sync] retention_days`.
+    pub fn log_retention(&self, message_days: u64) -> Option<(u64, u64)> {
+        match (self.log_retention_days, message_days) {
+            (0, 0) => None,
+            (0, days) => Some((days, days)),
+            (days, _) => Some((days, days.saturating_mul(Self::RUN_RETENTION_FACTOR))),
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
