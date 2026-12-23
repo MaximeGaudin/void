@@ -64,3 +64,32 @@ async fn a_chat_reply_can_carry_a_file() {
         .unwrap_err();
     assert!(err.to_string().contains("post comment"), "{err}");
 }
+
+/// GH-236: Unipile lists who is in a chat.
+#[tokio::test]
+async fn members_of_a_chat_are_asked_to_unipile() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/chats/chat-1/attendees"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"cursor": null, "items": [
+                {"id": "a1", "provider_id": "ACoBOB", "name": "Bob", "is_self": 0,
+                 "profile_url": "https://www.linkedin.com/in/bob-b/", "picture_url": "https://x/b"},
+                {"id": "a2", "provider_id": "ACoME", "name": "Me", "is_self": 1}
+            ]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = LinkedInConnector::new("li", "key", &server.uri(), "acc-1", 1800, 15);
+    let members = c.members("linkedin_li_chat-1").await.unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].id, "ACoBOB");
+    assert_eq!(members[0].handle.as_deref(), Some("bob-b"));
+    assert_eq!(members[0].is_me, Some(false));
+    assert_eq!(members[1].is_me, Some(true));
+    assert!(c.members("linkedin_li_post_123").await.is_err());
+}

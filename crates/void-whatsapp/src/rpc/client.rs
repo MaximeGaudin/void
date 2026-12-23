@@ -5,6 +5,7 @@ use std::path::Path;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use void_core::mentions::{Member, MentionTarget};
 use void_core::models::MessageContent;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
@@ -121,6 +122,46 @@ pub async fn react(
     match call_recent(store_path, request, "send reactions").await? {
         RpcResult::Reacted { change } => Ok(change),
         other => anyhow::bail!("unexpected RPC result for react: {other:?}"),
+    }
+}
+
+/// Send or reply through the daemon's connection, notifying `mentions`.
+pub async fn send_mentioning(
+    store_path: &Path,
+    connection_id: &str,
+    target: MentionTarget,
+    content: RpcContent,
+    mentions: Vec<String>,
+) -> anyhow::Result<String> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::SendMentioning {
+            target,
+            content,
+            mentions,
+        },
+    };
+    match call_recent(store_path, request, "send mentions").await? {
+        RpcResult::MessageId { message_id } => Ok(message_id),
+        other => anyhow::bail!("unexpected RPC result for a send with mentions: {other:?}"),
+    }
+}
+
+/// Who is in a conversation, asked through the daemon's connection.
+pub async fn members(
+    store_path: &Path,
+    connection_id: &str,
+    conversation_external_id: &str,
+) -> anyhow::Result<Vec<Member>> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::Members {
+            conversation_external_id: conversation_external_id.to_string(),
+        },
+    };
+    match call_recent(store_path, request, "list members").await? {
+        RpcResult::Members { members } => Ok(members),
+        other => anyhow::bail!("unexpected RPC result for members: {other:?}"),
     }
 }
 

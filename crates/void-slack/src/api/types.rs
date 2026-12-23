@@ -69,6 +69,27 @@ pub struct EmojiListResponse {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UserGroupsListResponse {
+    #[serde(default)]
+    pub usergroups: Vec<SlackUserGroup>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackUserGroup {
+    pub id: String,
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    /// Ids of its members.
+    pub users: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationsMembersResponse {
+    pub members: Vec<String>,
+    pub response_metadata: Option<ResponseMetadata>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ConversationsListResponse {
     pub channels: Vec<SlackConversation>,
     pub response_metadata: Option<ResponseMetadata>,

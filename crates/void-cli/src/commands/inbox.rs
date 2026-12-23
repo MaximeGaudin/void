@@ -39,6 +39,14 @@ pub struct InboxArgs {
     #[arg(long)]
     #[serde(default)]
     pub include_muted: bool,
+    /// Only the messages that mention you, or a user group you are in
+    #[arg(long)]
+    #[serde(default)]
+    pub mentions_me: bool,
+    /// Put names in place of the mentions in the bodies: @Alice for <@U012AB3CD>
+    #[arg(long)]
+    #[serde(default = "crate::output::default_true")]
+    pub resolve_mentions: bool,
 }
 
 /// `void conversations` parameters, also the MCP `conversations` tool's.
@@ -84,6 +92,8 @@ impl InboxArgs {
             page: self.page,
             all: self.all,
             include_muted: self.include_muted,
+            mentions_me: self.mentions_me,
+            resolve_mentions: self.resolve_mentions,
         }
     }
 }

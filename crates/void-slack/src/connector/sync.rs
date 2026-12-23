@@ -295,6 +295,7 @@ impl SlackConnector {
                 for message in &mut batch {
                     message.synced_at = Some(read_at);
                 }
+                self.learn_history_mentions(db, &batch).await;
                 db.upsert_messages(&batch)?;
                 for msg in &all_messages {
                     if msg.subtype.as_deref() == Some(TOMBSTONE_SUBTYPE) {
@@ -540,6 +541,7 @@ impl SlackConnector {
 
         let mut batch = [message];
         self.assign_group_context(db, &conv_id, channel_id, &mut batch);
+        self.learn_history_mentions(db, &batch).await;
         self.upsert_slack_message(db, &batch[0])?;
         self.downloads_wanted.notify_one();
         Ok(true)

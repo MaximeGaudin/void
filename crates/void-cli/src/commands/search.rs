@@ -112,6 +112,10 @@ pub struct SearchArgs {
     #[arg(long)]
     #[serde(default)]
     pub include_muted: bool,
+    /// Put names in place of the mentions in the bodies: @Alice for <@U012AB3CD>
+    #[arg(long)]
+    #[serde(default = "crate::output::default_true")]
+    pub resolve_mentions: bool,
 }
 
 impl SearchArgs {
@@ -152,6 +156,7 @@ impl SearchArgs {
             size: self.size,
             page: self.page,
             include_muted: self.include_muted,
+            resolve_mentions: self.resolve_mentions,
         }
     }
 }

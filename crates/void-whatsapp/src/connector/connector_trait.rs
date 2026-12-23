@@ -7,6 +7,7 @@ use wa_rs::types::events::Event;
 
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::{Member, MentionTarget};
 use void_core::models::*;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
@@ -140,6 +141,23 @@ impl Connector for WhatsAppConnector {
     ) -> anyhow::Result<String> {
         self.ensure_connected().await?;
         self.reply_via_sync(message_id, content, in_thread).await
+    }
+
+    async fn send_mentioning(
+        &self,
+        target: &MentionTarget,
+        content: MessageContent,
+        mentioned: &[String],
+    ) -> anyhow::Result<String> {
+        super::mentions::check(&content, mentioned)?;
+        self.ensure_connected().await?;
+        self.send_mentioning_via_sync(target, content, mentioned)
+            .await
+    }
+
+    async fn members(&self, conversation_external_id: &str) -> anyhow::Result<Vec<Member>> {
+        self.ensure_connected().await?;
+        self.members_via_sync(conversation_external_id).await
     }
 
     async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {

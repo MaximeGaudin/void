@@ -11,6 +11,7 @@ pub(super) mod fixtures;
 mod hook_logs;
 mod identity;
 mod lookup;
+mod mentions;
 mod message_changes;
 mod migrations;
 mod mute;

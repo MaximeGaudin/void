@@ -403,6 +403,22 @@ async fn dispatch_generic(
             let change = connector.react(&request).await?;
             return Ok(RpcResult::Reacted { change });
         }
+        RpcMethod::SendMentioning {
+            target,
+            content,
+            mentions,
+        } => {
+            check_rpc_content(&content)?;
+            connector
+                .send_mentioning(&target, rpc_to_message_content(content), &mentions)
+                .await?
+        }
+        RpcMethod::Members {
+            conversation_external_id,
+        } => {
+            let members = connector.members(&conversation_external_id).await?;
+            return Ok(RpcResult::Members { members });
+        }
         RpcMethod::Edit { request } => {
             let edited = connector.edit(&request).await?;
             return Ok(RpcResult::Edited { edited });

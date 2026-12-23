@@ -300,6 +300,8 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Mute(_)
         | Command::Unmute(_)
         | Command::Download(_)
+        // It asks the service.
+        | Command::Members(_)
         // The snapshot does not move: the server's store is followed.
         | Command::Watch(_)
         | Command::Gmail(_)

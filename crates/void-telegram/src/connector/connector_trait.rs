@@ -12,16 +12,21 @@ use tracing::{debug, info, warn};
 
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::{Member, MentionTarget};
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 
+use crate::mentions::with_entities;
 use crate::CONNECTOR_ID;
 
 use super::media;
 use super::send;
 use super::sync;
 use super::{within, TelegramConnector, OP_TIMEOUT, TRANSFER_TIMEOUT};
+
+/// Telegram gives the members of a large group by pages.
+const MEMBERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[async_trait]
 impl Connector for TelegramConnector {
@@ -155,39 +160,8 @@ impl Connector for TelegramConnector {
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
-        let conn = self.op_client()?;
-        let client = &conn.client;
-        let limit = op_timeout(&content);
-
-        let msg_id = within(limit, "the send", async {
-            let peer = send::resolve_peer(client, to).await?;
-            let peer_ref = send::peer_ref(&peer).await?;
-
-            let msg = match &content {
-                MessageContent::File {
-                    path,
-                    caption,
-                    mime_type,
-                    ..
-                } => {
-                    media::upload_and_build_media_message(
-                        client,
-                        path,
-                        caption.as_deref(),
-                        mime_type.as_deref(),
-                    )
-                    .await?
-                }
-                _ => send::build_input_message(&content),
-            };
-
-            let sent: TgMessage = client.send_message(peer_ref, msg).await?;
-            Ok(sent.id().to_string())
-        })
-        .await?;
-
-        debug!(msg_id, to, "telegram message sent");
-        Ok(msg_id)
+        let to = Destination::Recipient(to);
+        self.deliver(to, &content, &[]).await
     }
 
     async fn reply(
@@ -196,50 +170,35 @@ impl Connector for TelegramConnector {
         content: MessageContent,
         _in_thread: bool,
     ) -> anyhow::Result<String> {
-        let (conv_ext_id, msg_ext_id) = void_core::models::parse_reply_id(message_id)?;
+        let to = self.replied_to(message_id)?;
+        self.deliver(to, &content, &[]).await
+    }
 
-        let raw_msg_id: i32 = super::ids::parse_message_external_id(&msg_ext_id, &self.config_id)
-            .map(|r| r.msg_id())
-            .ok_or_else(|| anyhow::anyhow!("invalid message ID: {msg_ext_id}"))?;
+    async fn send_mentioning(
+        &self,
+        target: &MentionTarget,
+        content: MessageContent,
+        mentions: &[String],
+    ) -> anyhow::Result<String> {
+        let to = match target {
+            MentionTarget::New { recipient } => Destination::Recipient(recipient),
+            MentionTarget::Reply { message_id, .. } => self.replied_to(message_id)?,
+        };
+        self.deliver(to, &content, mentions).await
+    }
 
-        let raw_chat_id: i64 = send::strip_telegram_prefix(&conv_ext_id, &self.config_id)
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conv_ext_id}"))?;
-
+    async fn members(&self, conversation_external_id: &str) -> anyhow::Result<Vec<Member>> {
+        let raw_chat_id: i64 =
+            send::strip_telegram_prefix(conversation_external_id, &self.config_id)
+                .parse()
+                .map_err(|_| {
+                    anyhow::anyhow!("invalid conversation ID: {conversation_external_id}")
+                })?;
         let conn = self.op_client()?;
-        let client = &conn.client;
-        let limit = op_timeout(&content);
-
-        let sent_id = within(limit, "the reply", async {
-            let peer = send::resolve_numeric_peer(client, raw_chat_id).await?;
-            let peer_ref = send::peer_ref(&peer).await?;
-
-            let mut msg = match &content {
-                MessageContent::File {
-                    path,
-                    caption,
-                    mime_type,
-                    ..
-                } => {
-                    media::upload_and_build_media_message(
-                        client,
-                        path,
-                        caption.as_deref(),
-                        mime_type.as_deref(),
-                    )
-                    .await?
-                }
-                _ => send::build_input_message(&content),
-            };
-            msg = msg.reply_to(Some(raw_msg_id));
-
-            let sent: TgMessage = client.send_message(peer_ref, msg).await?;
-            Ok(sent.id().to_string())
+        within(MEMBERS_TIMEOUT, "listing the members", async {
+            super::members::list(&conn.client, raw_chat_id).await
         })
-        .await?;
-
-        debug!(sent_id, reply_to = raw_msg_id, "telegram reply sent");
-        Ok(sent_id)
+        .await
     }
 
     async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
@@ -461,5 +420,81 @@ fn render_qr(url: &str) {
     if let Err(e) = qr2term::print_qr(url) {
         eprintln!("Could not render QR code: {e}");
         eprintln!("Open this URL in a QR reader: {url}");
+    }
+}
+
+/// Where a message goes.
+enum Destination<'a> {
+    Recipient(&'a str),
+    Message { chat_id: i64, message_id: i32 },
+}
+
+impl TelegramConnector {
+    fn replied_to(&self, message_id: &str) -> anyhow::Result<Destination<'static>> {
+        let (conv_ext_id, msg_ext_id) = void_core::models::parse_reply_id(message_id)?;
+        Ok(Destination::Message {
+            message_id: super::ids::parse_message_external_id(&msg_ext_id, &self.config_id)
+                .map(|r| r.msg_id())
+                .ok_or_else(|| anyhow::anyhow!("invalid message ID: {msg_ext_id}"))?,
+            chat_id: send::strip_telegram_prefix(&conv_ext_id, &self.config_id)
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid conversation ID: {conv_ext_id}"))?,
+        })
+    }
+
+    /// The one send behind send, reply and their versions with mentions.
+    async fn deliver(
+        &self,
+        to: Destination<'_>,
+        content: &MessageContent,
+        mentions: &[String],
+    ) -> anyhow::Result<String> {
+        let conn = self.op_client()?;
+        let client = &conn.client;
+        let (what, reply_to) = match to {
+            Destination::Recipient(_) => ("the send", None),
+            Destination::Message { message_id, .. } => ("the reply", Some(message_id)),
+        };
+        let sent_id = within(op_timeout(content), what, async {
+            let peer = match to {
+                Destination::Recipient(to) => send::resolve_peer(client, to).await?,
+                Destination::Message { chat_id, .. } => {
+                    send::resolve_numeric_peer(client, chat_id).await?
+                }
+            };
+            let peer_ref = send::peer_ref(&peer).await?;
+            // Before the upload: it can fail.
+            let people = send::people(client, mentions).await?;
+
+            let mut msg = match content {
+                MessageContent::File {
+                    path,
+                    caption,
+                    mime_type,
+                    ..
+                } => {
+                    media::upload_and_build_media_message(
+                        client,
+                        path,
+                        caption.as_deref(),
+                        mime_type.as_deref(),
+                    )
+                    .await?
+                }
+                _ => send::build_input_message(content),
+            };
+            if !people.is_empty() {
+                let (text, entities) = with_entities(content.text(), &people);
+                msg = msg.text(text).fmt_entities(entities);
+            }
+            if reply_to.is_some() {
+                msg = msg.reply_to(reply_to);
+            }
+            let sent: TgMessage = client.send_message(peer_ref, msg).await?;
+            Ok(sent.id().to_string())
+        })
+        .await?;
+        debug!(sent_id, reply_to, "telegram message sent");
+        Ok(sent_id)
     }
 }

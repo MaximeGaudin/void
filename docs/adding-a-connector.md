@@ -51,6 +51,8 @@ Say who sent each message, so that `is_from_me` is right and `new_message` hooks
 - a connector that knows the user's id without asking the service returns it from `own_identity`; the others call `Database::learn_identity` once the service told it. Messages stored before are then attributed by their `sender`;
 - set `Message.is_from_me` when the service says it. Leave it `None` otherwise: the store compares `sender` with the user's ids. Never set a value that is a guess.
 
+When the service has mentions, give them with the message: call `set_mentions` (see `mentions.rs`) on its metadata, with an empty list when there are none, and in `MessageChange::Edited`. `raw` must be the exact text in the body. Names go to `Database::remember_name`, never in the metadata. To let people mention someone, implement `send_mentioning`, and make sure that the text of `send_message` and `reply` notifies nobody (see `service/mentions.rs` in `void-cli`). `members` lists who is in a conversation.
+
 When the service says that a message was edited or deleted, keep the row (see `db/message_changes.rs`):
 
 - **Edited** — upsert the new version with `metadata.edited_at` (epoch seconds) from the service, or call `db.mark_message_edited` when you only have the text.

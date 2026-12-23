@@ -11,6 +11,7 @@ pub mod hooks;
 pub mod http;
 pub mod links;
 pub mod log;
+pub mod mentions;
 pub mod models;
 pub mod oauth;
 pub mod own_messages;

@@ -74,6 +74,7 @@ pub(crate) fn row_to_message(row: &Row) -> rusqlite::Result<Message> {
         context: None,
         is_saved: row.get::<_, i32>(16)? != 0,
         is_from_me: row.get(17)?,
+        mentions: None,
     })
 }
 

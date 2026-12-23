@@ -79,6 +79,10 @@ pub struct MessagesArgs {
     #[arg(long, requires = "thread", conflicts_with = "target")]
     #[serde(default)]
     pub live: bool,
+    /// Put names in place of the mentions in the bodies: @Alice for <@U012AB3CD>
+    #[arg(long)]
+    #[serde(default = "crate::output::default_true")]
+    pub resolve_mentions: bool,
 }
 
 impl MessagesArgs {
@@ -94,6 +98,7 @@ impl MessagesArgs {
             after: self.after.as_deref(),
             around: self.around.as_deref(),
             thread: self.thread.as_deref(),
+            resolve_mentions: self.resolve_mentions,
         }
     }
 
@@ -116,7 +121,7 @@ impl MessagesArgs {
             true => Some(threads::fetch(db, cfg, store_path, thread).await?),
             false => None,
         };
-        threads::read(db, thread, self.order, fetched)
+        threads::read(db, thread, self.order, self.resolve_mentions, fetched)
     }
 }
 
@@ -138,11 +143,19 @@ pub struct MessageArgs {
     /// Message IDs (void ID, external ID, or Slack link), one or more
     #[arg(required = true)]
     pub message_ids: Vec<String>,
+    /// Put names in place of the mentions in the bodies: @Alice for <@U012AB3CD>
+    #[arg(long)]
+    pub resolve_mentions: bool,
 }
 
 pub fn run_by_id(args: &MessageArgs, enrich_context: bool) -> anyhow::Result<()> {
     debug!(count = args.message_ids.len(), "message");
     let db = crate::context::open_db()?;
-    let value = reads::messages_by_id(&db, &args.message_ids, enrich_context)?;
+    let value = reads::messages_by_id(
+        &db,
+        &args.message_ids,
+        enrich_context,
+        args.resolve_mentions,
+    )?;
     crate::output::emit_envelope(&value)
 }

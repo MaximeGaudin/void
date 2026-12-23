@@ -144,12 +144,18 @@ async fn run_edit(args: &EditArgs) -> anyhow::Result<()> {
 }
 
 async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
-    crate::service::guard::check_outbound_lists(
-        load_config(),
-        "slack schedule",
-        &[Some(&args.channel)],
-    )?;
+    use crate::service::guard::{self, AgentContext, Recipient};
+
     let cfg = load_config();
+    let agent = AgentContext::detect();
+    let mut recipients = vec![Recipient::new([&args.channel])];
+    args.mentions.check(&agent, void_slack::CONNECTOR_ID)?;
+    recipients.extend(args.mentions.mention.iter().map(|id| Recipient::new([id])));
+    guard::check_recipients(cfg, &agent, "slack schedule", &recipients)?;
+    let outgoing = args
+        .mentions
+        .render(void_slack::CONNECTOR_ID, &args.message)?;
+    crate::service::mentions::warn(&outgoing.warnings);
     let connection = cfg
         .connections
         .iter()
@@ -167,7 +173,7 @@ async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
         &crate::context::store_path(),
         &args.channel,
         args.thread.as_deref(),
-        &args.message,
+        &outgoing.text,
         &args.at,
     )
     .await?;

@@ -149,6 +149,7 @@ async fn read_page(ctx: &Walk<'_>, pass: &mut Pass, category: Category) -> anyho
     let inbox = category != Category::Archived;
     let mut left_out = 0;
     for conversation in page.elements.iter().filter(|c| !c.id().is_empty()) {
+        ctx.remember_members(conversation)?;
         let request = inbox && conversation.is_request();
         if inbox {
             ctx.refresh_request(conversation)?;

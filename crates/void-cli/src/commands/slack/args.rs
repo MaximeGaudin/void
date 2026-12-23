@@ -65,6 +65,8 @@ pub struct ScheduleArgs {
     /// When to send, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00")
     #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: String,
+    #[command(flatten)]
+    pub mentions: crate::service::mentions::MentionArgs,
     /// Thread timestamp to reply in a thread
     #[arg(long)]
     pub thread: Option<String>,

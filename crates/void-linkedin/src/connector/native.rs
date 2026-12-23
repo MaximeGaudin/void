@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::Member;
 use void_core::models::{
     ConnectorType, Conversation, ConversationKind, HealthStatus, Identity, Message, MessageContent,
 };
@@ -457,6 +458,14 @@ fn publish_api_warning(
     Ok(())
 }
 
+/// `https://www.linkedin.com/in/<public id>`.
+pub(super) fn public_id(profile_url: &str) -> Option<String> {
+    let (_, id) = profile_url.split_once("/in/")?;
+    let id = id.split(['/', '?', '#']).next()?;
+    // A member id there says nothing more than the id.
+    (!id.is_empty() && !id.starts_with("ACo")).then(|| id.to_string())
+}
+
 fn own_identity(me: &Me) -> Option<Identity> {
     let id = me.id();
     (!id.is_empty()).then(|| Identity::new([id.to_string()]).with_name(Some(me.name())))
@@ -608,6 +617,9 @@ impl Walk<'_> {
                 .iter()
                 .filter(|c| c.last_activity_at >= since && !c.id().is_empty())
                 .collect();
+            for conversation in page.elements.iter().filter(|c| !c.id().is_empty()) {
+                self.remember_members(conversation)?;
+            }
             // The only news of a reaction in a conversation that is not read
             // again. It comes with the list: no request is made for it.
             for message in page.elements.iter().flat_map(|c| &c.messages.elements) {
@@ -658,6 +670,34 @@ impl Walk<'_> {
 
     fn conversation_id(&self, conversation: &voyager::Conversation) -> String {
         format!("{}-{}", self.connection_id, conversation.id())
+    }
+
+    /// Keep who is in a conversation: its list gives them, and LinkedIn is not
+    /// asked again for `void members`.
+    pub(super) fn remember_members(
+        &self,
+        conversation: &voyager::Conversation,
+    ) -> anyhow::Result<()> {
+        let members: Vec<Member> = conversation
+            .conversation_participants
+            .iter()
+            .filter(|p| !p.id().is_empty())
+            .map(|p| Member {
+                id: p.id().to_string(),
+                name: p.name(),
+                handle: p.profile_url().and_then(public_id),
+                avatar_url: p.avatar_url(),
+                is_me: self.is_me(p.id()),
+            })
+            .collect();
+        if !members.is_empty() {
+            self.db.remember_members(
+                self.connection_id,
+                &self.conversation_id(conversation),
+                &members,
+            )?;
+        }
+        Ok(())
     }
 
     fn store_conversation(
@@ -1052,6 +1092,13 @@ pub(super) mod tests {
         assert_eq!(m.timestamp, at / 1000);
         let recalled = db.find_message_by_external_id("li", "linkedin_li_r-2-c");
         assert!(recalled.unwrap().is_none());
+
+        // GH-236: who is in the conversation came with it.
+        let members = db.known_members("li", "li-2-c").unwrap().unwrap();
+        let of = |i: usize| (members[i].id.as_str(), members[i].name.as_deref());
+        assert_eq!([of(0), of(1)], [("ME", Some("Me")), ("BOB", Some("Bob"))]);
+        assert_eq!(members[0].is_me, Some(true));
+        assert_eq!(members[1].is_me, Some(false));
 
         let before = server.received_requests().await.unwrap().len();
         walk(&client, &db).poll(15).await.unwrap();

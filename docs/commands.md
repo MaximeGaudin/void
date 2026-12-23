@@ -26,7 +26,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 ```
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
-void inbox | conversations | messages <conv> | message <ids…> | search <q> | watch | contacts | me | channels
+void inbox | conversations | messages <conv> | message <ids…> | search <q> | watch | contacts | me | channels | members <conv>
 void send | reply <id> | react <id> | edit <id> | delete <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
@@ -98,7 +98,7 @@ A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:
 
 Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
 
-Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `edit` `{"message_id", "edited": true}`, `delete` `{"message_id", "deleted": true, "for_me"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
+Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `edit` `{"message_id", "edited": true}`, `delete` `{"message_id", "deleted": true, "for_me"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`. `send` and `reply` add `warnings` when a part of the text was changed (see [Notifying people](#notifying-people)).
 
 One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--tags`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
 
@@ -115,6 +115,7 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void contacts [search]` | List or search contacts |
 | `void me` | Who you are on each connection. See [Your own messages](#your-own-messages) |
 | `void channels [search]` | List channels and groups (excluding DMs) |
+| `void members <conversation>` | Who is in a conversation. See [Members](#members) |
 
 ### Reading a conversation
 
@@ -142,6 +143,48 @@ void messages --thread <message-id>               # its whole thread
 The first message of a Slack thread has `reply_count` and `last_reply_at` in `void messages` and `void message` too. They come from Slack. When Slack never gave the count (a thread that started while `void sync` was running), they are those of the stored replies, and `complete` is `null`.
 
 **`--live`** (with `--thread`) reads the thread from Slack or Gmail first and stores what is missing. What it adds is history: it is stored archived and runs no hook. A message that the sync is still to deliver is not stored, so that it arrives in the inbox and runs its hooks: `left_to_sync` counts them, and `complete` is then `false`. For Gmail, these are the messages that are in the Gmail inbox; drafts, spam and deleted mail are left out. Other services refuse `--live`; for LinkedIn, void keeps the few requests it may make for the sync.
+
+### Mentions
+
+Services write a mention in their own way: `<@U012AB3CD>` or `<!subteam^S045EF>` on Slack, `@33612345678` on WhatsApp. `body` keeps that text, and `mentions` says what it means:
+
+```json
+{
+  "body": "<@U012AB3CD> can you ask <!subteam^S045EF>?",
+  "mentions": [
+    {"raw": "<@U012AB3CD>", "kind": "user", "id": "U012AB3CD", "name": "Alice", "is_me": false},
+    {"raw": "<!subteam^S045EF>", "kind": "group", "id": "S045EF", "name": "backend", "is_me": true}
+  ]
+}
+```
+
+- `raw` is the exact text to replace in `body`. It is `null` when the service names someone who is not in the text.
+- `kind` is `user`, `group` (a Slack user group), `channel`, or `everyone` (`id` is then `channel`, `here` or `everyone`).
+- `name` is `null` when void does not know it. Names come from the store: reading never asks the service. `void sync` asks once about an id it does not know, and keeps the answer.
+- `is_me` is `true` for you and for a user group you are in, `null` when void cannot tell.
+- `mentions` is `[]` when nobody is mentioned, and `null` when void cannot tell: on the other services, and on WhatsApp and Telegram messages stored before void read mentions.
+
+| Service | Kinds |
+|---|---|
+| Slack | All. User groups need the scope `usergroups:read`, see [Slack](connectors.md#mentions-and-user-groups) |
+| WhatsApp | `user`, and `everyone` |
+| Telegram | `user`. The name of an `@username` is known once that person wrote in a chat void reads |
+
+`--resolve-mentions` on `inbox`, `messages`, `message`, `search` and `slack saved` puts the names in `body` directly: `@Alice can you ask @backend?`. A mention without a name stays as it is. `snippet` of `search` is never changed. The MCP tools do it unless `resolve_mentions` is `false`, and so do the prompts of [hooks](hooks.md#prompt-placeholders). A name is chosen by the person: void puts it on one line, limits its length, and removes what could be read as another mention.
+
+`void inbox --mentions-me` lists only the messages that mention you, or a user group you are in. `@channel` and `@here` do not count.
+
+To mention someone, see [Notifying people](#notifying-people).
+
+### Members
+
+`void members <conversation>` takes a conversation ID and lists who is in it, in `data`: `{"id", "name", "handle", "avatar_url", "is_me"}`. What the service does not give is `null`. `id` is what `--mention` takes on Slack, WhatsApp and Telegram.
+
+- **Slack, WhatsApp, Telegram, LinkedIn with Unipile** — asked to the service each time, through `void sync` when it runs. A list that is too long (over 20,000 people on Slack, 10,000 on Telegram) is an error.
+- **LinkedIn without Unipile** — what `void sync` last read with the conversation. No request is made, so a conversation it has not read again since this version has none.
+- **iMessage** — read from the Mac's own database.
+
+WhatsApp gives no names: they are those of the people who wrote, or whom you have a direct chat with. Other services are an error. With a remote store the command runs on the server.
 
 ### Your own messages
 
@@ -237,7 +280,7 @@ A line says what to read again, not how it changed. Ids that do not apply are le
 | `reset` | Load everything again: what you know may be wrong |
 | `ping` | Nothing. One comes first, when the watch is on, then after every 30 seconds without a line (`--ping <seconds>`). Without any line for a minute, the connection is dead |
 
-Not told: the name and picture of a sender, `is_from_me` when void works it out later, and a new address of the same file, since these change on many messages at once. Messages deleted by `retention_days` are not told either: nobody deleted them, void no longer has them, and `void message` says "not found". Calendar events are not part of the watch.
+Not told: the name and picture of a sender, the name of someone mentioned when void learns it later, `is_from_me` when void works it out later, and a new address of the same file, since these change on many messages at once. Messages deleted by `retention_days` are not told either: nobody deleted them, void no longer has them, and `void message` says "not found". Calendar events are not part of the watch.
 
 **Reconnecting.** Keep the `seq` of the last line you handled, pings included, and give it to `--since`: everything after it comes first, once and in order, then the rest live. `seq` always grows, but numbers do not follow each other; take it as it is. void keeps the changes of the last 7 days, at most 200,000. When yours is not kept, or when the database was cleared or replaced by a backup, a `reset` comes instead, and the watch goes on from there. To start without a gap, start the watch first, then load the inbox.
 
@@ -274,6 +317,28 @@ The watch only reads, and holds no lock. It ends when its reader closes the pipe
 | `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
 | `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
 | `void mute list` | Show muted conversations. `--connection`/`--connector` to scope |
+
+### Notifying people
+
+`send`, `reply` and `slack schedule` notify nobody by their text alone. Say who to notify:
+
+```bash
+void send --via slack --to "#ops" --message "@{U012AB3CD} the build is red" --mention U012AB3CD
+void send --via whatsapp --to <group> --message "Are you there?" --mention +33612345678
+void reply <id> --message "Done" --mention @alice                       # Telegram
+void send --via slack --to "#ops" --message "@{here} we are back" --mention-everyone here
+```
+
+- `--mention <id>` can be repeated: a user (`U…`) or user group (`S…`) ID on Slack, a phone number or JID on WhatsApp, an `@username` or numeric ID on Telegram. [`void members`](#members) lists the IDs. Other services refuse it.
+- `@{<id>}` is the place of the mention in the text. Without it, the mention goes first.
+- `--mention-everyone channel|here|everyone` is Slack only. Its place is `@{channel}`, `@{here}` or `@{everyone}`.
+- On WhatsApp, a document or an audio file cannot carry a mention: send the text on its own. A photo or a video can.
+
+**What you type stays text.** Slack and Telegram also read mentions in the text itself: `<@U012AB3CD>`, `<!channel>` or `<!subteam^S045EF>` in a Slack message, `@username` in a Telegram one, notify people. Text can come from an agent, or be copied from someone else, so void sends such a part as plain text, and says so in `warnings` and on stderr. To notify, use the flags. Slack links such as `<https://example.com|text>` and `<#C012AB3CD>` still work. On Telegram, an invisible character after the `@` does it, so `@channel_name` is no longer a link either.
+
+An edit adds no mention. Those that the message already has can stay in the new text on Slack, and as an `@username` on Telegram; the others become plain text. The comment of a forward mentions nobody.
+
+For agents of hooks and MCP clients, each person mentioned is checked against `allowed_recipients` like a recipient, and hooks need [a permission of their own](hooks.md#mentioning-people) for `--mention-everyone`.
 
 ### Files
 

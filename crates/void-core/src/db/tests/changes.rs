@@ -153,6 +153,7 @@ fn an_unknown_message_that_is_already_deleted_is_not_new() {
     let edit = MessageChange::Edited {
         body: "later".into(),
         at: 9,
+        mentions: None,
     };
     s.db.apply_message_change(target, &crate::db::ChangeAuthor::Trusted, &edit)
         .unwrap();
@@ -220,6 +221,41 @@ fn storing_the_same_again_logs_nothing() {
 }
 
 /// Broken metadata must not make the write fail.
+/// GH-236: names and members are void's own notes, and the same mentions are
+/// the same message.
+#[test]
+fn learning_who_is_mentioned_logs_nothing() {
+    use crate::db::KnownName;
+    use crate::mentions::{set_mentions, Member, MentionKind, Mentioned};
+    let s = store();
+    let mut m = message(1);
+    let mentioned = [Mentioned::user(
+        "@33600000000",
+        "33600000000@s.whatsapp.net",
+    )];
+    set_mentions(&mut m.metadata, &mentioned);
+    s.db.upsert_message(&m).unwrap();
+    s.news();
+    s.db.upsert_message(&m).unwrap();
+    for name in ["Alice", "Alice B"] {
+        let known = KnownName {
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        let member = Member {
+            id: "U1".into(),
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        let conn = m.connection_id.as_str();
+        s.db.remember_name(conn, MentionKind::User, "U1", &known)
+            .unwrap();
+        s.db.remember_members(conn, &m.conversation_id, &[member])
+            .unwrap();
+    }
+    assert_eq!(s.news(), [""; 0]);
+}
+
 #[test]
 fn metadata_that_is_not_json_is_tolerated() {
     let s = store();

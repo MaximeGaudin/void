@@ -7,13 +7,14 @@
 //! reads rows appended since the previous one (catch-up after downtime is the
 //! first pass).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use void_core::db::Database;
+use void_core::mentions::Member;
 use void_core::models::{
     Conversation, ConversationKind, Delivery, DeliveryStatus, Message, DELETED_AT, DELIVERY,
     EDITED_AT,
@@ -333,6 +334,29 @@ fn avatar_of(
 /// The handle a 1:1 chat GUID ends with.
 fn chat_handle(guid: &str) -> &str {
     guid.rsplit(';').next().unwrap_or(guid)
+}
+
+/// Who is in the chat `guid`, the user last.
+pub(super) fn members(
+    db_path: &Path,
+    guid: &str,
+    contacts: &Contacts,
+) -> anyhow::Result<Vec<Member>> {
+    let conn = store::open_read_only(db_path)?;
+    let handles = store::chat_members(&conn, guid)?
+        .ok_or_else(|| anyhow::anyhow!("the Messages store of this Mac has no such chat"))?;
+    let others = handles.into_iter().map(|id| Member {
+        name: contacts.name(&id).map(str::to_string),
+        id,
+        is_me: Some(false),
+        ..Member::default()
+    });
+    let me = Member {
+        id: OWN_SENDER.to_string(),
+        is_me: Some(true),
+        ..Member::default()
+    };
+    Ok(others.chain([me]).collect())
 }
 
 /// Sender of the messages sent from this account.
@@ -778,6 +802,7 @@ fn build_message(
         context_id: None,
         context: None,
         is_from_me: Some(row.is_from_me),
+        mentions: None,
     }
 }
 

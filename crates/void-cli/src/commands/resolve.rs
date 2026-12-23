@@ -179,6 +179,7 @@ mod tests {
             context_id: None,
             context: None,
             is_from_me: None,
+            mentions: None,
         };
         db.upsert_message(&msg).unwrap();
         (conv_id, msg_id)

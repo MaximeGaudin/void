@@ -33,6 +33,7 @@ pub fn read(
     db: &Database,
     message_id: &str,
     order: Order,
+    resolve_mentions: bool,
     fetched: Option<FetchedThread>,
 ) -> anyhow::Result<Value> {
     let message = resolve_message(db, message_id)?;
@@ -45,6 +46,7 @@ pub fn read(
         let all = db.list_messages(&message.conversation_id, i64::MAX, None, None)?;
         (all, None)
     };
+    db.fill_mentions(&mut messages, resolve_mentions)?;
     let mut rows = with_reply_fields(db, &messages)?;
     let root = root_id
         .as_deref()

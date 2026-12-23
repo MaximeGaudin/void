@@ -94,6 +94,10 @@ A Slack app created with void 1.4.0 or earlier does not have these events:
 
 Without them, reactions are only read with the message when it is synced. `void react` works either way.
 
+### Mentions and user groups
+
+The names of [mentioned](commands.md#mentions) user groups (`@backend`), and whether you are in one, need the user scope `usergroups:read`, which `void setup` asks for. An app created with void 1.6.0 or earlier does not have it: add it as for [the emoji](#custom-emoji) below. Until then `void doctor` says that the scope is missing, a group keeps its ID, and `--mentions-me` misses the messages that only mention a group. Nothing else needs a new scope: `void members` uses `channels:read`, `groups:read`, `im:read`, `mpim:read` and `users:read`.
+
 ### Custom emoji
 
 [`void slack emoji`](commands.md#slack) lists the workspace's own emoji. It needs the user scope `emoji:read`, which `void setup` asks for. An app created with void 1.6.0 or earlier does not have it: add it at <https://api.slack.com/apps> (**OAuth & Permissions → User Token Scopes**) and reinstall the app. If that gives a new user token, put it in void with `void setup`. Then run `void sync restart`. Until then `void doctor` says that the scope is missing, and everything else works.
