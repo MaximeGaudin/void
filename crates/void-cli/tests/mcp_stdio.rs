@@ -500,3 +500,21 @@ fn mute_changes_nothing_when_a_target_is_unknown() {
     assert_eq!(envelope["data"][0]["is_muted"], true, "{envelope}");
     assert!(muted(&config));
 }
+
+#[test]
+fn health_reports_every_connection_in_the_order_of_the_config() {
+    // Neither can be built: no request is made.
+    let mut mcp = Mcp::start(
+        "[[connections]]\nid = \"b\"\ntype = \"ntfy\"\n\n\
+         [[connections]]\nid = \"a\"\ntype = \"linkedin\"\n",
+        None,
+    );
+    let envelope = mcp.call("health", json!({}));
+    for (i, id) in ["b", "a"].into_iter().enumerate() {
+        let row = &envelope["data"][i];
+        assert_eq!(row["connection_id"], id, "{envelope}");
+        assert_eq!(row["ok"], false);
+        let message = row["message"].as_str().unwrap();
+        assert!(message.starts_with("ERROR BUILDING: "), "{message}");
+    }
+}

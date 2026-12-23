@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP** — `slack_saved` takes `limit`, as the other read tools do; it was ignored.
 - **MCP** — `run` returns the rows of a batch where some items failed (`archive`, `snooze`, `message`…), with `error` set; they were text inside `error`.
 - **MCP** — errors say what caused them, as on the command line ("failed to stat file x: No such file or directory").
+- **MCP** — `health` checks all connections at once and gives up on one after 30 seconds, as `void doctor` does. A service that did not answer could block the tool.
 
 ## [1.6.0] - 2026-12-23
 

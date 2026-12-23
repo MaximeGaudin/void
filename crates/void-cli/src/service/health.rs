@@ -1,8 +1,12 @@
+use std::future::Future;
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::{Local, TimeZone};
+use tokio::task::JoinSet;
 use void_core::config::{settings_str, ConnectionConfig, VoidConfig};
 use void_core::db::Database;
+use void_core::models::HealthStatus;
 
 use serde::Serialize;
 
@@ -106,39 +110,94 @@ impl WaitingChanges {
     }
 }
 
+/// Upper bound for one connection's health check.
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Result of one connection's check.
+pub struct Outcome {
+    pub ok: bool,
+    /// How the plain output says it.
+    pub word: &'static str,
+    pub message: String,
+    /// Shown below, not counted as a problem.
+    pub warning: Option<String>,
+}
+
+impl Outcome {
+    pub fn bad(word: &'static str, message: impl std::fmt::Display) -> Self {
+        Self {
+            ok: false,
+            word,
+            message: message.to_string(),
+            warning: None,
+        }
+    }
+}
+
+/// Start the check of every connection, each with its own time limit, so that
+/// one slow or unreachable service does not add up with the others. Yields
+/// the position of the connection and its outcome.
+pub fn start_checks(cfg: &VoidConfig, store_path: &Path) -> JoinSet<(usize, Outcome)> {
+    let mut checks = JoinSet::new();
+    for (idx, conn_config) in cfg.connections.iter().enumerate() {
+        let built = connector_factory::build_connector(conn_config, store_path);
+        checks.spawn(async move {
+            let outcome = match built {
+                Err(e) => Outcome::bad("ERROR BUILDING", e),
+                Ok(connector) => within(HEALTH_CHECK_TIMEOUT, connector.health_check()).await,
+            };
+            (idx, outcome)
+        });
+    }
+    checks
+}
+
+async fn within(
+    limit: Duration,
+    check: impl Future<Output = anyhow::Result<HealthStatus>>,
+) -> Outcome {
+    match tokio::time::timeout(limit, check).await {
+        Err(_) => Outcome::bad("ERROR", format!("no answer within {}s", limit.as_secs())),
+        Ok(Err(e)) => Outcome::bad("ERROR", e),
+        Ok(Ok(status)) => Outcome {
+            ok: status.ok,
+            word: if status.ok { "OK" } else { "FAILED" },
+            message: status.message,
+            warning: status.warning,
+        },
+    }
+}
+
 pub async fn check_connections(
     cfg: &VoidConfig,
     store_path: &Path,
     db: Option<&Database>,
 ) -> Vec<ConnectionHealth> {
-    let daemon_running = void_core::sync::daemon_running(store_path);
-    let mut results = Vec::new();
-    for conn_config in &cfg.connections {
-        let (ok, message, warning) =
-            match connector_factory::build_connector(conn_config, store_path) {
-                Ok(connector) => match connector.health_check().await {
-                    Ok(status) => (status.ok, status.message, status.warning),
-                    Err(e) => (false, e.to_string(), None),
-                },
-                Err(e) => (false, format!("ERROR BUILDING: {e}"), None),
-            };
-        results.push(ConnectionHealth {
-            connection_id: conn_config.id.clone(),
-            connector_type: conn_config.connector_type.to_string(),
-            ok,
-            message,
-            warning,
-            push: push_health(
-                conn_config,
-                db,
-                daemon_running,
-                chrono::Utc::now().timestamp(),
-            )
-            .map(|p| p.text),
-            remote_changes: db.and_then(|db| waiting_changes(db, &conn_config.id)),
-        });
+    let mut outcomes: Vec<Option<Outcome>> = cfg.connections.iter().map(|_| None).collect();
+    let mut checks = start_checks(cfg, store_path);
+    while let Some(joined) = checks.join_next().await {
+        if let Ok((idx, outcome)) = joined {
+            outcomes[idx] = Some(outcome);
+        }
     }
-    results
+    let daemon_running = void_core::sync::daemon_running(store_path);
+    let now = chrono::Utc::now().timestamp();
+    let health = |(conn, outcome): (&ConnectionConfig, Option<Outcome>)| {
+        let outcome = outcome.unwrap_or_else(|| Outcome::bad("ERROR", "check panicked"));
+        ConnectionHealth {
+            connection_id: conn.id.clone(),
+            connector_type: conn.connector_type.to_string(),
+            ok: outcome.ok,
+            message: match outcome.word {
+                "ERROR BUILDING" => format!("ERROR BUILDING: {}", outcome.message),
+                _ => outcome.message,
+            },
+            warning: outcome.warning,
+            push: push_health(conn, db, daemon_running, now).map(|p| p.text),
+            remote_changes: db.and_then(|db| waiting_changes(db, &conn.id)),
+        }
+    };
+    cfg.connections.iter().zip(outcomes).map(health).collect()
 }
 
 /// Push health of one connection, for `void doctor` and the MCP `health`
@@ -279,6 +338,13 @@ fn calendar_push_text(
 mod tests {
     use super::*;
     use void_gmail::connector::{PushPhase, PushStatus};
+
+    #[tokio::test]
+    async fn a_service_that_never_answers_is_given_up() {
+        let outcome = within(Duration::from_millis(10), std::future::pending()).await;
+        assert!(!outcome.ok);
+        assert!(outcome.message.starts_with("no answer within"));
+    }
 
     fn connection(toml_text: &str) -> ConnectionConfig {
         toml::from_str(toml_text).unwrap()
