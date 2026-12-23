@@ -192,8 +192,14 @@ async fn sync_once_stored(
                 Stream::Devices => sync_devices(client, db, connection_id, &mut progress).await,
             }
         };
-        // A backfill is history, not news (CORE-04).
-        let result = if first_run {
+        // A backfill is history, not news (CORE-04). Measures walk it until
+        // they have a cursor, which the first poll may have failed to get.
+        let history = first_run
+            || (matches!(stream, Stream::Measures)
+                && db
+                    .get_sync_state(connection_id, STATE_MEAS_LASTUPDATE)?
+                    .is_none());
+        let result = if history {
             void_core::hooks::without_hooks(walk).await
         } else {
             walk.await
@@ -1113,6 +1119,37 @@ mod poll_tests {
             1,
             "no hook for a re-created row"
         );
+    }
+
+    /// GP-12: the first poll failed (offline): the measures the next one
+    /// imports are still history.
+    #[tokio::test]
+    async fn measures_are_stored_without_hooks_after_a_failed_first_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let cancel = CancellationToken::new();
+        let server = MockServer::start().await;
+        Mock::given(path("/measure"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/measure"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(1, 100)))
+            .mount(&server)
+            .await;
+        let c = client(&server, &token);
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap_err();
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("w", "withings_w_meas_1").unwrap());
+        assert!(runs.settled_runs().await.is_empty());
     }
 
     /// CORE-04: the first sync (the backfill) is stored without firing
