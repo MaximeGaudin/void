@@ -50,7 +50,7 @@ void archive <id>                                     # done; on to the next one
 void snooze <id> --until tomorrow                     # not now; back at 08:00
 ```
 
-WhatsApp and Telegram connect by scanning a QR code. iMessage reads the Messages app of the Mac it runs on, once you grant Full Disk Access. Gmail and Calendar ship with built-in OAuth credentials — no Google Cloud project required. Slack, Reddit, GitHub, Circleback and Withings need credentials you register once with that service, which takes a few minutes the first time. Step-by-step per service: [Connector setup](docs/connectors.md).
+WhatsApp and Telegram connect by scanning a QR code. iMessage reads the Messages app of the Mac it runs on, once you grant Full Disk Access. Gmail and Calendar ship with built-in OAuth credentials — no Google Cloud project required. Slack, Reddit, GitHub, Circleback and Withings need credentials you register once with that service, which takes a few minutes the first time; LinkedIn asks for a request copied from your browser, or a Unipile account. Step-by-step per service: [Connector setup](docs/connectors.md).
 
 ## The Inbox Zero loop
 

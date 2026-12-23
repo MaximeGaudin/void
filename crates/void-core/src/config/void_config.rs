@@ -465,13 +465,6 @@ impl VoidConfig {
         self.connections.iter().find(|a| a.id == connection_id)
     }
 
-    /// Find a config connection by connector type string (e.g. "slack", "gmail", "whatsapp", "telegram").
-    pub fn find_connection_by_connector(&self, connector: &str) -> Option<&ConnectionConfig> {
-        self.connections
-            .iter()
-            .find(|a| a.connector_type.as_str() == connector)
-    }
-
     /// Import Slack config refresh tokens from legacy sidecar files in the store.
     /// Returns `true` if any connection was updated.
     fn migrate_slack_sidecar_tokens(&mut self) -> bool {
