@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gmail** — a network failure while reading the changes no longer delays a new email, or the archive of a thread, until the next hourly refresh.
 - **GitHub** — the first notification received after connecting an account with an empty inbox now fires `new_message` hooks.
 - **GitHub** — a review request no longer appears twice after GitHub returned only part of the list.
+- **GitHub** — archived notifications are marked as done on GitHub even when others cannot be (repository deleted, or an organization the token lost access to).
 
 ## [1.6.0] - 2026-12-23
 
