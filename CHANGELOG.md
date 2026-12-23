@@ -7,10 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-
 ### Fixed
 
 - **LinkedIn** — with Unipile, a message or comment that was sent is no longer reported as failed when the answer cannot be read; a timeout or a server error now says that it may have been sent, so that it is not sent twice.
+- **LinkedIn** — without Unipile, downloading many old pictures stays within the limits of downloads.
 
 ## [1.6.0] - 2026-12-23
 

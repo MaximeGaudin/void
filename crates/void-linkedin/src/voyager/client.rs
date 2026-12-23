@@ -569,14 +569,17 @@ impl VoyagerClient {
     }
 
     /// A message the user asks for again, for fresh links to its files.
+    /// `counted`: whether this action already made a request to LinkedIn.
     pub async fn message(
         &self,
         conversation_urn: &str,
         id: &str,
         delivered_at: i64,
+        counted: bool,
     ) -> Result<Option<Message>, LinkedInError> {
+        let usage = if counted { Use::FollowUp } else { Use::Send };
         let page = self
-            .messages_until(conversation_urn, delivered_at + 1, Use::FollowUp)
+            .messages_until(conversation_urn, delivered_at + 1, usage)
             .await?;
         Ok(page.elements.into_iter().find(|m| m.id() == id))
     }

@@ -346,8 +346,9 @@ async fn download_with(
         return Ok(bytes);
     }
     let delivered_at = metadata["delivered_at"].as_i64().unwrap_or_default();
+    let (conversation, id) = (field("conversation_urn"), field("message_id"));
     let message = client
-        .message(field("conversation_urn"), field("message_id"), delivered_at)
+        .message(conversation, id, delivered_at, client.asks_linkedin(url))
         .await?;
     let fresh = message.and_then(|m| m.attachments().into_iter().nth(index));
     let bytes = match fresh {
