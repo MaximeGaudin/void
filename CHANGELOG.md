@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`void me`** — who you are on each connection: `ids` (Slack user id, WhatsApp phone and LID, mail addresses...), `name` and `avatar_url`, read from the store without any network call (#226). Also an MCP tool, `me`, and a hook permission (`--allow-command me`).
 - **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages with `is_from_me: true`. See docs/commands.md.
 - **Messages** — `edited_at` and `deleted_at`, `null` when it did not happen, in the JSON of every message (#233). See [Edited and deleted messages](docs/commands.md#edited-and-deleted-messages).
+- **WhatsApp, Telegram, iMessage, LinkedIn (Unipile)** — a message you sent has `delivery`: `{status, at, read_by}`, with the status `sent`, `delivered`, `read` or `failed`, and who read it in WhatsApp groups (#240). It follows messages sent with void or from another device, and changes without a new sync. `delivered` does not mean "not read": the person may have turned read receipts off. void sends no receipt for it. Not tried on real accounts yet. See [Delivery and read status](docs/commands.md#delivery-and-read-status).
 
 ### Changed
 

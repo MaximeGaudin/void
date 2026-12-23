@@ -16,6 +16,7 @@ use void_core::models::{Conversation, ConversationKind, Identity, Message, EDITE
 
 use super::extract;
 use super::ids;
+use super::read_status;
 
 pub(super) async fn run_sync(
     client: &Client,
@@ -117,6 +118,7 @@ async fn handle_update(
             if let tl::enums::Update::MessageReactions(reactions) = &raw.raw {
                 super::reactions::apply_update(db, connection_id, reactions)?;
             }
+            read_status::apply_update(db, connection_id, &raw.raw)?;
         }
         _ => {}
     }
@@ -255,6 +257,9 @@ async fn handle_new_message(
     if edited {
         let stored = db.get_message_exact(&void_msg.id)?;
         keep_edit_date(&mut void_msg, stored.as_ref());
+    } else {
+        let read_up_to = read_status::position(db, connection_id, &chat_id)?;
+        read_status::set(&mut void_msg, msg.id(), conv.kind, read_up_to);
     }
     db.upsert_message(&void_msg)?;
     avatars.spawn(client, db, connection_id, peer);

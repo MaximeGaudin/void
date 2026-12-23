@@ -315,6 +315,35 @@ An edit does not bring an archived message back to the inbox, and neither an edi
 | iMessage | Edits and unsent messages |
 | LinkedIn | With Unipile, deleted messages, when the chat is read again |
 
+## Delivery and read status
+
+A message you sent has a `delivery` field on WhatsApp, Telegram, iMessage and LinkedIn (through Unipile):
+
+```json
+"delivery": {
+  "status": "read",
+  "at": "2026-12-23T10:12:00Z",
+  "read_by": [{"id": "33611111111@s.whatsapp.net", "name": "Bob", "at": "2026-12-23T10:12:00Z"}]
+}
+```
+
+- `status` — `sent` (the service has it), `delivered` (it reached a device of the other person), `read`, or `failed`. In a group, `delivered` and `read` mean at least one person.
+- `at` — when it reached that status, `null` when void does not know.
+- `read_by` — in groups, who read it, when the service says. The first 100 people only. Absent in direct chats.
+
+**`delivered` does not mean "not read".** Someone who turned read receipts off never shows as having read, and `delivered` stays.
+
+The field is absent when there is nothing to say: messages of others, deleted messages, services without this information (Slack, Gmail, feeds, LinkedIn without Unipile), and messages void knows no status for, such as those stored by a version without this field. Show nothing then, not "sent".
+
+The status only moves forward: a late receipt does not turn `read` into `delivered`. `failed` can become `delivered`, or `sent` on iMessage when the message is sent again. A change runs no hook, and void sends no receipt because of it.
+
+| Service | |
+|---------|---|
+| WhatsApp | Live, from the receipts of the other people. `at` is when void received the receipt: after `void sync` was stopped, that is later than the reading. When a direct chat is read, the messages before count as read. In a group, one receipt for several messages is only seen for one of them. `failed` only comes from the phone's history |
+| Telegram | Live: `sent`, then `read`, never `delivered`. Telegram does not say who read in a group: no `read_by`. Posts in a channel have no status |
+| iMessage | From the Messages database, for its latest 5,000 messages. A text message (SMS) usually stays `sent`. No `read_by` |
+| LinkedIn | With Unipile, when the chat is read again, which mostly happens when there is a new message in it. In `read_by`, `id` is Unipile's attendee id and `name` is `null` |
+
 ## Slack
 
 All Slack subcommands accept `--connection <id>`.

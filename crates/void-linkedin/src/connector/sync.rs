@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::models::{Conversation, ConversationKind, Message, DELIVERY};
 use void_core::poll::{
     fatal, run_polling, FatalPollError, PollContext, PollHealth, PollOutcome, PollSpec,
 };
@@ -636,6 +636,7 @@ async fn ingest_message(
     msg: &UnipileMessage,
 ) -> anyhow::Result<()> {
     let msg_external_id = format!("linkedin_{}_{}", ctx.connection_id, msg.id);
+    let delivery = extract::extract_delivery(msg, chat.r#type == Some(1));
 
     // A stored message is rewritten only when its sender is still shown as
     // the raw provider id (the profile lookup failed when it was stored).
@@ -644,6 +645,10 @@ async fn ingest_message(
         .find_message_by_external_id(ctx.connection_id, &msg_external_id)?
     {
         Some(existing) if existing.sender_name.as_deref() != Some(existing.sender.as_str()) => {
+            if let Some(delivery) = delivery {
+                ctx.db
+                    .update_deliveries(ctx.connection_id, &[(msg_external_id, delivery)])?;
+            }
             return Ok(());
         }
         Some(_) => true,
@@ -655,6 +660,11 @@ async fn ingest_message(
         .resolve(ctx.client, ctx.account_id, msg)
         .await;
     let mut void_msg = message_to_void(msg, ctx.connection_id, conv_id, conv_external_id, &profile);
+    if let Some(delivery) = delivery {
+        void_msg
+            .metadata
+            .get_or_insert_with(|| serde_json::json!({}))[DELIVERY] = serde_json::json!(delivery);
+    }
     // History read once the window is larger must not bring an archived
     // conversation back.
     let last = ctx.db.last_message_in_conversation(conv_id)?;
@@ -989,6 +999,46 @@ pub(crate) mod poll_tests {
         assert!(stored.is_deleted());
         assert_eq!(stored.body, None);
         assert!(!db.message_exists("li", "linkedin_li_a2").unwrap());
+    }
+
+    /// #240: a chat read again brings the seen marks of a stored message.
+    #[tokio::test]
+    async fn the_status_of_a_stored_message_is_followed() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        let mine = |seen: i32| {
+            let message = serde_json::json!({"id": "a1", "chat_id": "A", "text": "hello",
+                "timestamp": iso_ago(60), "sender_id": "ME", "is_sender": 1,
+                "delivered": 1, "seen": seen});
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": [message]}))
+        };
+        for (seen, times) in [(0, 1), (1, 1), (0, 5)] {
+            Mock::given(method("GET"))
+                .and(path("/api/v1/chats/A/messages"))
+                .respond_with(mine(seen))
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut cache = ProfileCache::default();
+        let ctx = PollContext {
+            catching_up: false,
+            last_success: None,
+            cancel: CancellationToken::new(),
+        };
+        let c = client(&server);
+        let mut statuses = Vec::new();
+        for _ in 0..3 {
+            let window = PostsWindow::days(15);
+            poll_once(&c, "acc", &db, "li", window, &mut cache, &ctx)
+                .await
+                .unwrap();
+            let stored = db.get_message("li-a1").unwrap().unwrap();
+            statuses.push(stored.delivery().unwrap().status);
+        }
+        use void_core::models::DeliveryStatus::*;
+        assert_eq!(statuses, [Delivered, Read, Read]);
     }
 
     /// A larger `linkedin_backfill_days` reads the missing period, silently.

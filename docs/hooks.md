@@ -108,7 +108,7 @@ A newly stored message does **not** fire `new_message` hooks when:
 - it is already [deleted](commands.md#edited-and-deleted-messages) on its service;
 - the connector stored it as part of a history import that it marks as backfill.
 
-Editing or deleting a message is not a new message: it runs nothing.
+Editing or deleting a message is not a new message: it runs nothing. Neither does the [status](commands.md#delivery-and-read-status) of a message you sent.
 
 At most 100 runs wait in the queue; when it is full the oldest pending run is dropped and logged in `void hook log` ("hook queue full"). The active window and the hook's settings are checked again when a queued run starts, and `{message}` is the message as it is then: edited if its author edited it. If it was deleted meanwhile, the run is skipped.
 

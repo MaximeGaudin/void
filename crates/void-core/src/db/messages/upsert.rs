@@ -3,7 +3,7 @@ use tracing::debug;
 
 use crate::db::message_changes::{self, MessageChange};
 use crate::db::row::{row_to_message, MESSAGE_COLUMNS};
-use crate::db::{identity, Database};
+use crate::db::{delivery, identity, Database};
 use crate::error::DbError;
 use crate::models::Message;
 use crate::reactions;
@@ -71,6 +71,9 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
         ],
     )?;
     if inserted > 0 {
+        if is_from_me == Some(true) && tombstone.is_none() {
+            delivery::apply_waiting(conn, msg)?;
+        }
         let changed = message_changes::apply_waiting(conn, msg)?.or_else(|| tombstone.clone());
         if !changed.as_ref().unwrap_or(msg).is_archived {
             super::super::remote_changes::cancel_archive(conn, &msg.conversation_id, now)?;
@@ -105,6 +108,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             return Ok(NOT_NEW);
         }
         if stored.edited_at() > msg.edited_at() {
+            delivery::advance(conn, stored, msg)?;
             debug!(message_id = %msg.id, "kept the edited message over an older version");
             return Ok(NOT_NEW);
         }
@@ -112,6 +116,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
     let stored = stored.and_then(|s| s.metadata);
     let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
     reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
+    delivery::merge_on_upsert(&mut metadata, stored.as_ref());
     let metadata = metadata.map(|v| v.to_string());
     let updated = conn.execute(
         "UPDATE messages SET

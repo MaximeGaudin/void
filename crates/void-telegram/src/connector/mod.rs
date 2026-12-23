@@ -5,6 +5,7 @@ mod extract;
 mod ids;
 mod media;
 mod reactions;
+mod read_status;
 mod send;
 mod sync;
 mod update_loop;
