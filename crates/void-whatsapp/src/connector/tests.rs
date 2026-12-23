@@ -2420,3 +2420,81 @@ async fn daemon_refuses_a_relative_download_path() {
         .unwrap_err();
     assert!(err.to_string().contains("relative"), "{err}");
 }
+
+// -- group messages carrying the sender's key --
+
+#[test]
+fn content_next_to_a_sender_key_is_stored() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    let chat = "120363@g.us";
+    let bob = "33611111111@s.whatsapp.net";
+    let with_key = |msg: WaMessage| WaMessage {
+        sender_key_distribution_message: Some(Default::default()),
+        ..msg
+    };
+    let with_fast_key = |msg: WaMessage| WaMessage {
+        fast_ratchet_key_sender_key_distribution_message: Some(Default::default()),
+        ..msg
+    };
+    let live = |id: &str, msg: &WaMessage| {
+        let info = live_info(id, chat, bob, false, "Bob");
+        sync::handle_message(&db, "c", msg, &info, &identity).unwrap();
+    };
+    live("M1", &with_key(text_msg("resent")));
+    live("M2", &with_fast_key(text_msg("resent too")));
+    live("R1", &with_key(reaction_msg("M1", "👍")));
+    live("KEY", &with_key(WaMessage::default()));
+
+    let body = |id: &str| {
+        db.find_message_by_external_id("c", id)
+            .unwrap()
+            .and_then(|m| m.body)
+    };
+    assert_eq!(body("M1").as_deref(), Some("resent"));
+    assert_eq!(body("M2").as_deref(), Some("resent too"));
+    assert_eq!(reactions_of(&db, "M1")[0]["emoji"], "👍");
+    assert_eq!(body("KEY"), None);
+
+    let history = history_chat(
+        chat,
+        vec![history_msg("H1", bob, with_key(text_msg("old")))],
+    );
+    sync::store_conversation(&db, "c", &identity, &history).unwrap();
+    assert_eq!(body("H1").as_deref(), Some("old"));
+}
+
+fn history_msg(
+    id: &str,
+    participant: &str,
+    message: WaMessage,
+) -> wa_rs_proto::whatsapp::WebMessageInfo {
+    wa_rs_proto::whatsapp::WebMessageInfo {
+        key: wa_rs_proto::whatsapp::MessageKey {
+            id: Some(id.into()),
+            from_me: Some(false),
+            participant: Some(participant.into()),
+            ..Default::default()
+        },
+        message: Some(message),
+        message_timestamp: Some(1_700_000_000),
+        ..Default::default()
+    }
+}
+
+fn history_chat(
+    jid: &str,
+    messages: Vec<wa_rs_proto::whatsapp::WebMessageInfo>,
+) -> wa_rs_proto::whatsapp::Conversation {
+    wa_rs_proto::whatsapp::Conversation {
+        id: jid.into(),
+        messages: messages
+            .into_iter()
+            .map(|message| wa_rs_proto::whatsapp::HistorySyncMsg {
+                message: Some(message),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}

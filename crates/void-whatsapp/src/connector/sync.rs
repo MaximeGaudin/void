@@ -17,16 +17,30 @@ use super::reaction::own_reaction;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 
 /// Returns true for system/protocol messages that have no user-visible content.
+///
+/// A group message can carry the sender's encryption key next to its text
+/// (WhatsApp resends it that way to a device that lacks the key): a key makes
+/// a system message only on its own.
 pub(super) fn is_system_message(msg: &WaMessage) -> bool {
     let base = msg.get_base_message();
-    base.sender_key_distribution_message.is_some()
-        || base.protocol_message.is_some()
+    base.protocol_message.is_some()
         || base.sticker_sync_rmr_message.is_some()
         || base.keep_in_chat_message.is_some()
         || base.pin_in_chat_message.is_some()
+        || (carries_sender_key(base) && !has_content(base))
+}
+
+fn carries_sender_key(base: &WaMessage) -> bool {
+    base.sender_key_distribution_message.is_some()
         || base
             .fast_ratchet_key_sender_key_distribution_message
             .is_some()
+}
+
+fn has_content(base: &WaMessage) -> bool {
+    base.reaction_message.is_some()
+        || extract_text(base).is_some()
+        || extract_media_type(base).is_some()
 }
 
 /// Stores one history conversation and its messages. Returns the number stored.
