@@ -46,64 +46,9 @@ impl Connector for SlackConnector {
             _ = self.load_self_user_id() => {}
         }
 
-        let needs_backfill = db
-            .get_sync_state(&self.connection_id, "backfill_done")?
-            .is_none();
-
-        // Start Socket Mode immediately alongside backfill/catch-up so that
-        // real-time messages arriving during backfill are not lost. The
-        // event-subscription check runs first in that task, bounded in
-        // time, so a hung manifest call can never keep the socket down.
-        let backfill_task = async {
-            if self.app_id.is_some() {
-                self.check_event_subscriptions_bounded().await;
-            }
-            if needs_backfill {
-                match self.backfill(&db).await {
-                    Ok(0) => {
-                        db.set_sync_state(&self.connection_id, "backfill_done", "1")
-                            .ok();
-                    }
-                    Ok(failed) => {
-                        warn!(
-                            connection_id = %self.connection_id,
-                            failed,
-                            "Slack backfill incomplete, will retry on next start"
-                        )
-                    }
-                    Err(e) => {
-                        warn!(connection_id = %self.connection_id, error = %e, "Slack backfill failed")
-                    }
-                }
-            } else {
-                info!(
-                    connection_id = %self.connection_id,
-                    "Slack backfill already complete, catching up missed messages"
-                );
-                if let Err(e) = self.catch_up(&db).await {
-                    warn!(connection_id = %self.connection_id, error = %e, "Slack catch-up failed");
-                }
-            }
-            if let Err(e) = self.sync_saved(&db).await {
-                warn!(
-                    connection_id = %self.connection_id,
-                    error = %e,
-                    "saved sync failed (non-fatal)"
-                );
-            }
-        };
-
-        // Dropping the backfill on cancellation also interrupts any
-        // rate-limit sleep inside it.
-        let backfill_task = async {
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                _ = backfill_task => {}
-            }
-        };
-
-        let (_, socket_result) = tokio::join!(backfill_task, self.run_socket_mode(&db, &cancel));
-        socket_result
+        // The socket and the history run side by side, so that messages
+        // arriving during a backfill are not lost.
+        self.run_socket_mode(&db, &cancel).await
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {

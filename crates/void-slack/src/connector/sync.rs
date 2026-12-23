@@ -10,11 +10,19 @@ use void_core::models::Message;
 use crate::api::SlackConversation;
 use crate::connector::mapping::{map_conversation, map_message_cached, parse_ts, CachedUser};
 use crate::connector::SlackConnector;
+use crate::error::SlackError;
 
 /// `sync_state` key holding the newest fully ingested `ts` of a conversation.
 pub(crate) fn history_cursor_key(channel_id: &str) -> String {
     format!("hist:{channel_id}")
 }
+
+/// `sync_state` key set once the first week of history was imported.
+pub(crate) const BACKFILL_DONE_KEY: &str = "backfill_done";
+
+/// Conversations in a row that fail without an answer from Slack (network
+/// down, rate limit that does not end) before a pass over the history stops.
+const MAX_UNANSWERED: usize = 3;
 
 /// Locally known threads with activity in this many days are re-read on
 /// catch-up, to pick up replies posted while void was offline.
@@ -158,7 +166,11 @@ impl SlackConnector {
         .with_secondary("messages");
         progress.set_items_total(active.len() as u64);
 
+        let backfill_done = db
+            .get_sync_state(&self.connection_id, BACKFILL_DONE_KEY)?
+            .is_some();
         let mut failed = 0usize;
+        let mut unanswered = 0usize;
         for conv in &active {
             let conversation = map_conversation(conv, &self.connection_id, &user_cache);
             db.upsert_conversation(&conversation)?;
@@ -183,6 +195,7 @@ impl SlackConnector {
                     .await
                 {
                     Ok(history) => {
+                        unanswered = 0;
                         all_messages.extend(history.messages);
 
                         cursor = history
@@ -196,6 +209,12 @@ impl SlackConnector {
                     }
                     Err(e) => {
                         warn!(channel_id = %conv.id, "{label}: failed to fetch history: {e}");
+                        if matches!(e, SlackError::Http(_) | SlackError::RateLimited(..)) {
+                            unanswered += 1;
+                            if unanswered >= MAX_UNANSWERED {
+                                return Err(e.into());
+                            }
+                        }
                         complete = false;
                         break;
                     }
@@ -282,7 +301,12 @@ impl SlackConnector {
                 for message in &mut batch {
                     message.synced_at = Some(read_at);
                 }
-                db.upsert_messages(&batch)?;
+                if stored_cursor.is_none() && !backfill_done {
+                    // Still the import of the first week: not news.
+                    void_core::hooks::without_hooks_sync(|| db.upsert_messages(&batch))?;
+                } else {
+                    db.upsert_messages(&batch)?;
+                }
                 progress.inc_secondary(batch.len() as u64);
                 if let Some(last) = all_messages.first() {
                     let mut conv_update = conversation.clone();

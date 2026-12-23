@@ -201,6 +201,7 @@ async fn stalled_websocket_handshake_times_out_and_retries() {
         connect_timeout: Duration::from_millis(200),
         backoff_base: Duration::from_millis(50),
         backoff_max: Duration::from_millis(100),
+        ..Default::default()
     };
     let db = Database::open_in_memory().unwrap();
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -292,4 +293,100 @@ async fn hung_manifest_call_does_not_block_socket_start() {
     };
     let (result, ()) = tokio::join!(connector.start_sync(db, cancel.clone()), check);
     result.unwrap();
+}
+
+/// History calls answered so far.
+async fn calls(server: &MockServer, url_path: &str) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    requests.iter().filter(|r| r.url.path() == url_path).count()
+}
+
+fn quick() -> super::socket_mode::SocketTiming {
+    super::socket_mode::SocketTiming {
+        backoff_base: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(50),
+        history_gap: Duration::from_millis(300),
+        history_retry: Duration::from_millis(300),
+        ..Default::default()
+    }
+}
+
+/// CH-2: what was sent while the connection was down is read once it is back,
+/// although the first attempt, during the outage, failed.
+#[tokio::test]
+async fn history_is_read_again_after_a_failed_catch_up() {
+    let server = MockServer::start().await;
+    // The network is down for the first pass.
+    Mock::given(path("/conversations.list"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"ok": false, "error": "team_access_not_granted"}),
+            ),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let missed = serde_json::json!({"ts": "1741700005.000100", "user": "U1", "text": "missed"});
+    Mock::given(path("/conversations.history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "messages": [missed]})),
+        )
+        .mount(&server)
+        .await;
+    let ws = start_ws_server(|_| vec![r#"{"type":"hello"}"#.to_string()]).await;
+    mount_connections_open(&server, &ws.url).await;
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    db.set_sync_state("test-slack", "backfill_done", "1")
+        .unwrap();
+    let mut connector = test_connector(&server.uri());
+    connector.socket_timing = quick();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let check = async {
+        let stored = || db.get_message("test-slack-C1-1741700005.000100").unwrap();
+        for _ in 0..100 {
+            if stored().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+        assert!(stored().is_some(), "the missed message must be stored");
+    };
+    let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
+    result.unwrap();
+}
+
+/// CH-2: a socket that keeps dropping does not re-poll the workspace at each
+/// connection.
+#[tokio::test]
+async fn a_flapping_socket_does_not_repeat_the_catch_up() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![]).await;
+    let mut ws = start_ws_server(|_| {
+        vec![
+            r#"{"type":"hello"}"#.to_string(),
+            r#"{"type":"disconnect","reason":"refresh_requested"}"#.to_string(),
+        ]
+    })
+    .await;
+    mount_connections_open(&server, &ws.url).await;
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    let mut connector = test_connector(&server.uri());
+    connector.socket_timing = super::socket_mode::SocketTiming {
+        history_gap: Duration::from_secs(60),
+        ..quick()
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let check = async {
+        while ws.accepted.recv().await != Some(3) {}
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
+    result.unwrap();
+    assert_eq!(calls(&server, "/conversations.list").await, 1);
 }
