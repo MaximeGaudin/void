@@ -1,105 +1,40 @@
-use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::connector::Connector;
 use crate::db::Database;
-use crate::hooks::HookRunner;
 
 use super::lock::FileLock;
-use super::shutdown::ShutdownHandler;
 use super::supervise::{supervise, Backoff, SuperviseEvent};
-
-/// How long shutdown waits for killed hook agents to be logged. Shorter
-/// than the forced exit after a signal.
-const HOOK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 pub struct SyncEngine {
     connectors: Vec<Arc<dyn Connector>>,
     db: Arc<Database>,
-    hook_runner: Option<Arc<HookRunner>>,
-    lock_path: std::path::PathBuf,
 }
 
 impl SyncEngine {
-    pub fn new(
-        connectors: Vec<Arc<dyn Connector>>,
-        db: Arc<Database>,
-        store_path: &Path,
-        hook_runner: Option<Arc<HookRunner>>,
-    ) -> Self {
-        Self {
-            connectors,
-            db,
-            hook_runner,
-            lock_path: store_path.join("LOCK"),
-        }
+    pub fn new(connectors: Vec<Arc<dyn Connector>>, db: Arc<Database>) -> Self {
+        Self { connectors, db }
     }
 
-    /// Run every connector until `cancel` fires (or SIGINT/SIGTERM).
+    /// Run every connector until `cancel` fires.
     ///
     /// Each connector is restarted on failure, on panic and when it stops on
     /// its own, with exponential backoff (5 s → 300 s, reset after 60 s of
     /// stable uptime). It is never given up while the daemon runs; its state
     /// is kept in the `supervisor_status` sync state.
-    pub async fn run_supervised(&self, cancel: CancellationToken) -> anyhow::Result<()> {
-        self.run_inner(cancel, None).await
-    }
-
-    /// Like [`run_supervised`], but reusing a lock the caller already holds.
     ///
-    /// Callers that set up process-wide resources before syncing (the WhatsApp
-    /// RPC endpoint, database wipes) must take the lock with [`acquire_lock`]
-    /// *first*, so a second `void sync` bails out before touching anything the
-    /// running daemon owns.
-    pub async fn run_supervised_with_lock(
-        &self,
-        cancel: CancellationToken,
-        lock: FileLock,
-    ) -> anyhow::Result<()> {
-        self.run_inner(cancel, Some(lock)).await
-    }
-
-    /// Like [`run_supervised_with_lock`], for a caller that keeps the lock
-    /// across several runs (the CLI daemon restarts its connectors in-process
-    /// when `config.toml` changes, without letting another instance in).
-    /// Signals are the caller's too ([`ShutdownHandler`]): between two runs,
-    /// nobody would listen to them.
-    pub async fn run_supervised_holding(
-        &self,
-        cancel: CancellationToken,
-        _lock: &FileLock,
-    ) -> anyhow::Result<()> {
-        self.run_body(cancel).await
-    }
-
-    async fn run_inner(
-        &self,
-        cancel: CancellationToken,
-        lock: Option<FileLock>,
-    ) -> anyhow::Result<()> {
-        let _lock = match lock {
-            Some(lock) => lock,
-            None => self.acquire_lock()?,
-        };
-        let _signals = ShutdownHandler::install(cancel.clone());
-        self.run_body(cancel).await
-    }
-
-    async fn run_body(&self, cancel: CancellationToken) -> anyhow::Result<()> {
+    /// The caller holds the lock of the store across several runs (the daemon
+    /// restarts its connectors in-process when `config.toml` changes, without
+    /// letting another instance in). Hooks and signals are the caller's too
+    /// ([`ShutdownHandler`](super::ShutdownHandler)): between two runs, nobody
+    /// would listen to them.
+    pub async fn run_supervised(&self, cancel: CancellationToken, _lock: &FileLock) {
         if self.connectors.is_empty() {
             warn!("no connectors configured, nothing to sync");
-            return Ok(());
-        }
-
-        if let Some(ref runner) = self.hook_runner {
-            self.db.set_hook_runner(Arc::clone(runner));
-            runner.start_schedules(cancel.clone());
-            let n_hooks = runner.hooks().len();
-            info!(n_hooks, "hook runner attached ({n_hooks} hook(s) loaded)");
+            return;
         }
 
         info!(
@@ -131,21 +66,7 @@ impl SyncEngine {
         }
         wake_loop.abort();
 
-        // Kill running hook agents and wait for their log rows, so a stopped
-        // daemon leaves no orphan agent behind.
-        if let Some(ref runner) = self.hook_runner {
-            if !runner.shutdown(HOOK_SHUTDOWN_GRACE).await {
-                warn!("hook tasks still running after {HOOK_SHUTDOWN_GRACE:?}, exiting anyway");
-            }
-        }
-
         info!("all syncs stopped");
-        Ok(())
-    }
-
-    /// Take the single-instance lock without starting any sync.
-    pub fn acquire_lock(&self) -> anyhow::Result<FileLock> {
-        FileLock::acquire(&self.lock_path)
     }
 }
 

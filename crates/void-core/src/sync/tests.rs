@@ -126,24 +126,20 @@ async fn run_calls_start_sync_on_every_connector() {
     let a_calls = Arc::clone(&a.start_sync_calls);
     let b_calls = Arc::clone(&b.start_sync_calls);
 
-    let engine = SyncEngine::new(
-        vec![a as Arc<dyn Connector>, b as Arc<dyn Connector>],
-        db,
-        &dir,
-        None,
-    );
+    let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
+    let engine = SyncEngine::new(vec![a as Arc<dyn Connector>, b as Arc<dyn Connector>], db);
 
     let cancel = CancellationToken::new();
     let run = tokio::spawn({
         let cancel = cancel.clone();
-        async move { engine.run_supervised(cancel).await }
+        async move { engine.run_supervised(cancel, &lock).await }
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(a_calls.load(Ordering::SeqCst), 1, "connector a synced once");
     assert_eq!(b_calls.load(Ordering::SeqCst), 1, "connector b synced once");
 
     cancel.cancel();
-    run.await.unwrap().unwrap();
+    run.await.unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -161,18 +157,17 @@ async fn run_continues_when_one_connector_errors() {
     let good_calls = Arc::clone(&good.start_sync_calls);
     let good_ran = Arc::clone(&good.ran);
 
+    let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
     let engine = SyncEngine::new(
         vec![bad as Arc<dyn Connector>, good as Arc<dyn Connector>],
         db,
-        &dir,
-        None,
     );
 
     // The failing connector is retried on its own; its sibling keeps running.
     let cancel = CancellationToken::new();
     let run = tokio::spawn({
         let cancel = cancel.clone();
-        async move { engine.run_supervised(cancel).await }
+        async move { engine.run_supervised(cancel, &lock).await }
     });
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert!(
@@ -186,15 +181,14 @@ async fn run_continues_when_one_connector_errors() {
     );
 
     cancel.cancel();
-    run.await.unwrap().unwrap();
+    run.await.unwrap();
     assert_eq!(good_ran.lock().unwrap().as_slice(), ["good"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
-async fn run_cancellation_stops_loops_and_releases_lock() {
+async fn cancellation_stops_the_connectors() {
     let dir = temp_store_dir("cancel");
-    let lock_path = dir.join("LOCK");
     let db = Arc::new(Database::open_in_memory().unwrap());
 
     let conn = Arc::new(MockConnector::new(
@@ -203,49 +197,38 @@ async fn run_cancellation_stops_loops_and_releases_lock() {
     ));
     let observed = Arc::clone(&conn.observed_cancel);
 
-    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], db, &dir, None);
+    let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
+    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], db);
 
     let cancel = CancellationToken::new();
     let cancel_for_task = cancel.clone();
-    let handle = tokio::spawn(async move { engine.run_supervised(cancel_for_task).await });
+    let handle = tokio::spawn(async move { engine.run_supervised(cancel_for_task, &lock).await });
 
-    // Give the spawned sync loop a moment to acquire the lock and start blocking.
+    // Give the spawned sync loop a moment to start blocking.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(lock_path.exists(), "lock should be held while syncing");
 
     cancel.cancel();
     // run() should now drain the blocked connector and finish.
     tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .expect("run() did not finish after cancellation")
-        .expect("join")
-        .expect("run() returned Ok");
+        .expect("join");
 
     assert!(
         observed.load(Ordering::SeqCst),
         "connector observed the cancellation token"
     );
-    assert!(
-        !lock_path.exists(),
-        "lock file must be released after run() returns"
-    );
-
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
-async fn run_with_no_connectors_is_ok_and_releases_lock() {
+async fn run_with_no_connectors_returns() {
     let dir = temp_store_dir("empty");
-    let lock_path = dir.join("LOCK");
     let db = Arc::new(Database::open_in_memory().unwrap());
 
-    let engine = SyncEngine::new(vec![], db, &dir, None);
-    engine
-        .run_supervised(CancellationToken::new())
-        .await
-        .unwrap();
-
-    assert!(!lock_path.exists(), "lock released on early return");
+    let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
+    let engine = SyncEngine::new(vec![], db);
+    engine.run_supervised(CancellationToken::new(), &lock).await;
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -463,44 +446,19 @@ fn is_daemon_running_false_when_pid_is_not_a_void_process() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[tokio::test]
-async fn run_supervised_with_lock_reuses_the_caller_lock() {
-    let dir = std::env::temp_dir().join(format!("void-lock-handoff-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = Arc::new(Database::open_in_memory().unwrap());
-    let lock_path = dir.join("LOCK");
-
-    let engine = SyncEngine::new(vec![], Arc::clone(&db), &dir, None);
-    let lock = engine.acquire_lock().unwrap();
-    assert!(lock_path.exists());
-
-    // Re-acquiring inside the engine would bail; handing the lock over must not.
-    engine
-        .run_supervised_with_lock(CancellationToken::new(), lock)
-        .await
-        .unwrap();
-
-    assert!(!lock_path.exists(), "lock released when the run ends");
-    std::fs::remove_dir_all(&dir).ok();
-}
-
 #[tokio::test(start_paused = true)]
 async fn supervised_connector_is_never_given_up_and_reports_its_state() {
     let dir = temp_store_dir("never-give-up");
     let db = Arc::new(Database::open_in_memory().unwrap());
     let conn = Arc::new(MockConnector::new("flaky", SyncBehavior::FailThenBlock(11)));
     let calls = Arc::clone(&conn.start_sync_calls);
-    let engine = SyncEngine::new(
-        vec![conn as Arc<dyn Connector>],
-        Arc::clone(&db),
-        &dir,
-        None,
-    );
+    let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
+    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], Arc::clone(&db));
 
     let cancel = CancellationToken::new();
     let run = tokio::spawn({
         let cancel = cancel.clone();
-        async move { engine.run_supervised(cancel).await }
+        async move { engine.run_supervised(cancel, &lock).await }
     });
     let status = || {
         db.get_sync_state("flaky", super::engine::SUPERVISOR_STATUS_KEY)
@@ -519,7 +477,7 @@ async fn supervised_connector_is_never_given_up_and_reports_its_state() {
     assert!(status().starts_with("running since"), "{}", status());
 
     cancel.cancel();
-    run.await.unwrap().unwrap();
+    run.await.unwrap();
     assert!(status().starts_with("stopped at"), "{}", status());
     std::fs::remove_dir_all(&dir).ok();
 }

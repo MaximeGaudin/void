@@ -79,24 +79,6 @@ impl Database {
         Ok((rows, total))
     }
 
-    pub fn find_conversation_by_name(
-        &self,
-        name: &str,
-        connector: &str,
-    ) -> Result<Option<Conversation>, DbError> {
-        self.conn()?
-            .query_row(
-                &format!(
-                    "SELECT {CONVERSATION_COLUMNS}
-                 FROM conversations WHERE name = ?1 AND connector = ?2 LIMIT 1"
-                ),
-                params![name, connector],
-                row::row_to_conversation,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
     pub fn find_conversations_by_name_contains(
         &self,
         name_substring: &str,

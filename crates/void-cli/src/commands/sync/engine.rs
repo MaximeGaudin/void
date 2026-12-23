@@ -403,14 +403,14 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
 
     let mut running_cfg = initial;
     let mut generation = Some(first);
-    let result = loop {
+    loop {
         let gen = match generation.take() {
             Some(gen) => gen,
             None => {
                 // The health checks wait for the network.
                 let build = build_generation(&running_cfg, filter, factory.as_ref(), &store_path);
                 let Some(gen) = shutdown.run_until_cancelled(build).await else {
-                    break Ok(());
+                    break;
                 };
                 for msg in &gen.broken {
                     eprintln!("[error] {msg}");
@@ -430,28 +430,22 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         );
         let rpc_task = spawn_rpc(gen.rpc, gen_cancel.clone()).await;
 
-        let outcome = if gen.connectors.is_empty() {
+        if gen.connectors.is_empty() {
             // Nothing usable in this configuration: wait for the next edit.
             warn!("no usable connector in config.toml, waiting for a change");
             gen_cancel.cancelled().await;
-            Ok(())
         } else {
-            let engine = SyncEngine::new(gen.connectors, Arc::clone(&db), &store_path, None);
-            engine
-                .run_supervised_holding(gen_cancel.clone(), &lock)
-                .await
-        };
+            let engine = SyncEngine::new(gen.connectors, Arc::clone(&db));
+            engine.run_supervised(gen_cancel.clone(), &lock).await;
+        }
         gen_cancel.cancel();
         if let Some(task) = rpc_task {
             let _ = task.await;
         }
-        if let Err(e) = outcome {
-            break Err(e);
-        }
 
         // Stopped by a signal or by `shutdown`, not by a config change.
         if shutdown.is_cancelled() || !live.restart.swap(false, Ordering::SeqCst) {
-            break Ok(());
+            break;
         }
         running_cfg = live
             .current
@@ -461,7 +455,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         *live.generation.lock().unwrap_or_else(|e| e.into_inner()) = shutdown.child_token();
         void_core::status!("config.toml changed: restarting connectors");
         info!("connections or [sync] changed, restarting connectors");
-    };
+    }
 
     shutdown.cancel();
     // Kill running hook agents and wait for their log rows, so a stopped
@@ -473,7 +467,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         }
     }
     drop(lock);
-    result
+    Ok(())
 }
 
 /// Serve CLI writes (every running connection; WhatsApp media too) over
