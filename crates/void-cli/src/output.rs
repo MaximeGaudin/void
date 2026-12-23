@@ -38,6 +38,37 @@ pub fn emit_envelope(envelope: &serde_json::Value) -> anyhow::Result<()> {
     crate::service::emit(envelope)
 }
 
+/// serde `deserialize_with` for a list flag (`--cc`, `--bcc`) taken by an
+/// MCP tool: the tools have always accepted one comma-separated string
+/// (their schema says `string`), and an array of strings is accepted too.
+/// `null` or absent is empty.
+pub(crate) fn de_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(
+        match <Option<OneOrMany> as serde::Deserialize>::deserialize(deserializer)? {
+            None => Vec::new(),
+            Some(OneOrMany::One(s)) => vec![s],
+            Some(OneOrMany::Many(v)) => v,
+        },
+    )
+}
+
+/// schemars `transform` for a field whose serde default is not a value of
+/// its published schema type (a list published as a `string`).
+pub(crate) fn no_schema_default(schema: &mut schemars::Schema) {
+    if let Some(obj) = schema.as_object_mut() {
+        obj.remove("default");
+    }
+}
+
 /// A list flag (repeatable and comma-separated) as the comma-separated
 /// string the service layer takes; `None` when empty.
 pub fn join_list(values: &[String]) -> Option<String> {

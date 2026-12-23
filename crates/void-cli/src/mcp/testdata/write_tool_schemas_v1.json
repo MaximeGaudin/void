@@ -1,0 +1,241 @@
+{
+ "archive": {
+  "properties": {
+   "before": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "connector": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "message_ids": {
+    "type": "array",
+    "default": [],
+    "items": {
+     "type": "string"
+    }
+   }
+  },
+  "required": []
+ },
+ "edit": {
+  "properties": {
+   "connection": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "message": {
+    "type": "string"
+   },
+   "message_id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "message",
+   "message_id"
+  ]
+ },
+ "forward": {
+  "properties": {
+   "bcc": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "cc": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "comment": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "message_id": {
+    "type": "string"
+   },
+   "signature": {
+    "type": "boolean",
+    "default": false
+   },
+   "signature_from": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "to": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "message_id",
+   "to"
+  ]
+ },
+ "mute": {
+  "properties": {
+   "connection": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "connector": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "targets": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    }
+   },
+   "unmute": {
+    "type": "boolean",
+    "default": false
+   }
+  },
+  "required": [
+   "targets"
+  ]
+ },
+ "reply": {
+  "properties": {
+   "at": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "bcc": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "cc": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "file": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "in_thread": {
+    "type": "boolean",
+    "default": false
+   },
+   "message": {
+    "type": "string"
+   },
+   "message_id": {
+    "type": "string"
+   },
+   "signature": {
+    "type": "boolean",
+    "default": false
+   },
+   "signature_from": {
+    "type": [
+     "string",
+     "null"
+    ]
+   }
+  },
+  "required": [
+   "message",
+   "message_id"
+  ]
+ },
+ "send": {
+  "properties": {
+   "at": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "bcc": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "cc": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "connection": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "conversation": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "file": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "message": {
+    "type": "string"
+   },
+   "signature": {
+    "type": "boolean",
+    "default": false
+   },
+   "signature_from": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "subject": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "to": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "via": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "message",
+   "via"
+  ]
+ }
+}

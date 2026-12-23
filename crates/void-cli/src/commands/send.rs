@@ -1,11 +1,20 @@
+use std::path::Path;
+
 use clap::Args;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use tracing::info;
+use void_core::config::VoidConfig;
+use void_core::db::Database;
 
-use crate::service::writes::{self, SendParams};
+use crate::service::writes::{self, OutboundResult, SendParams};
 
-#[derive(Debug, Args)]
+/// `void send` parameters, also the MCP `send` tool's (one definition, so
+/// the CLI and the tool cannot drift).
+#[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 pub struct SendArgs {
     #[command(flatten)]
+    #[serde(flatten)]
     pub recipient: SendRecipientArgs,
     /// Connector to send with
     #[arg(long, alias = "connector", value_parser = crate::output::connector_arg)]
@@ -22,15 +31,20 @@ pub struct SendArgs {
     /// Append the account's Gmail signature (gmail only).
     /// Pass a body without an existing signature — re-appending doubles it.
     #[arg(long)]
+    #[serde(default)]
     pub signature: bool,
     /// Send-as alias whose signature to use (requires --signature; gmail only).
     #[arg(long, requires = "signature")]
     pub signature_from: Option<String>,
     /// Cc recipient(s), repeat or comma-separate (gmail only)
     #[arg(long, value_delimiter = ',')]
+    #[serde(default, deserialize_with = "crate::output::de_list")]
+    #[schemars(with = "Option<String>", transform = crate::output::no_schema_default)]
     pub cc: Vec<String>,
     /// Bcc recipient(s), repeat or comma-separate (gmail only)
     #[arg(long, value_delimiter = ',')]
+    #[serde(default, deserialize_with = "crate::output::de_list")]
+    #[schemars(with = "Option<String>", transform = crate::output::no_schema_default)]
     pub bcc: Vec<String>,
     /// File to attach
     #[arg(long)]
@@ -40,7 +54,7 @@ pub struct SendArgs {
     pub at: Option<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 #[group(required = true, multiple = false)]
 pub struct SendRecipientArgs {
     /// Recipient (phone number, channel name, email)
@@ -51,6 +65,35 @@ pub struct SendRecipientArgs {
     pub conversation: Option<String>,
 }
 
+impl SendArgs {
+    /// Send (or schedule) the message: the one call behind `void send` and
+    /// the MCP `send` tool.
+    pub async fn execute(
+        &self,
+        db: &Database,
+        cfg: &VoidConfig,
+        store_path: &Path,
+    ) -> anyhow::Result<OutboundResult> {
+        let cc = crate::output::join_list(&self.cc);
+        let bcc = crate::output::join_list(&self.bcc);
+        let params = SendParams {
+            to: self.recipient.to.as_deref(),
+            conversation: self.recipient.conversation.as_deref(),
+            via: &self.via,
+            connection: self.connection.as_deref(),
+            message: &self.message,
+            subject: self.subject.as_deref(),
+            signature: self.signature,
+            signature_from: self.signature_from.as_deref(),
+            cc: cc.as_deref(),
+            bcc: bcc.as_deref(),
+            file: self.file.as_deref(),
+            at: self.at.as_deref(),
+        };
+        writes::send(db, cfg, store_path, params).await
+    }
+}
+
 pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
     info!(
         via = %args.via,
@@ -58,28 +101,10 @@ pub async fn run(args: &SendArgs) -> anyhow::Result<()> {
         conversation = ?args.recipient.conversation,
         "send"
     );
-    let cfg = crate::context::config();
     let db = crate::context::open_db()?;
-    let store_path = crate::context::store_path();
-
-    let cc = crate::output::join_list(&args.cc);
-    let bcc = crate::output::join_list(&args.bcc);
-    let params = SendParams {
-        to: args.recipient.to.as_deref(),
-        conversation: args.recipient.conversation.as_deref(),
-        via: &args.via,
-        connection: args.connection.as_deref(),
-        message: &args.message,
-        subject: args.subject.as_deref(),
-        signature: args.signature,
-        signature_from: args.signature_from.as_deref(),
-        cc: cc.as_deref(),
-        bcc: bcc.as_deref(),
-        file: args.file.as_deref(),
-        at: args.at.as_deref(),
-    };
-
-    let result = writes::send(&db, cfg, &store_path, params).await?;
+    let result = args
+        .execute(&db, crate::context::config(), &crate::context::store_path())
+        .await?;
 
     if let Some(post_at) = result.scheduled_at {
         let dt = writes::format_scheduled_at(post_at);

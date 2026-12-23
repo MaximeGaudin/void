@@ -8,18 +8,22 @@ use rmcp::{
     tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt,
 };
 
+use crate::commands::archive::ArchiveArgs;
 use crate::commands::calendar::ListArgs;
 use crate::commands::channels::ChannelsArgs;
 use crate::commands::contacts::ContactsArgs;
+use crate::commands::forward::ForwardArgs;
 use crate::commands::inbox::{ConversationsArgs, InboxArgs};
 use crate::commands::messages::MessagesArgs;
+use crate::commands::mute::MuteArgs;
+use crate::commands::reply::ReplyArgs;
 use crate::commands::search::SearchArgs;
+use crate::commands::send::SendArgs;
+use crate::commands::slack::EditArgs;
 use crate::service::exec::{self, ExecParams};
 use crate::service::health;
 use crate::service::reads::{self, SlackSavedQuery};
-use crate::service::writes::{
-    self, ArchiveParams, EditParams, ForwardParams, MuteParams, ReplyParams, SendParams,
-};
+use crate::service::writes::{self, MuteParams};
 
 #[derive(Clone)]
 pub struct VoidMcpServer {
@@ -38,76 +42,10 @@ impl VoidMcpServer {
 #[derive(Debug, Deserialize, JsonSchema, Default)]
 struct HealthToolParams {}
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendToolParams {
-    via: String,
-    connection: Option<String>,
-    to: Option<String>,
-    conversation: Option<String>,
-    message: String,
-    subject: Option<String>,
-    #[serde(default)]
-    signature: bool,
-    signature_from: Option<String>,
-    cc: Option<String>,
-    bcc: Option<String>,
-    file: Option<String>,
-    at: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ReplyToolParams {
-    message_id: String,
-    message: String,
-    file: Option<String>,
-    #[serde(default)]
-    in_thread: bool,
-    #[serde(default)]
-    signature: bool,
-    signature_from: Option<String>,
-    cc: Option<String>,
-    bcc: Option<String>,
-    at: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ForwardToolParams {
-    message_id: String,
-    to: String,
-    comment: Option<String>,
-    #[serde(default)]
-    signature: bool,
-    signature_from: Option<String>,
-    cc: Option<String>,
-    bcc: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct EditToolParams {
-    /// Void message ID (`{connection}-{channel}-{ts}`) or Slack permalink
-    message_id: String,
-    /// Replacement message text
-    message: String,
-    /// Slack connection id (defaults to the message's connection)
-    connection: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ArchiveToolParams {
-    #[serde(default)]
-    message_ids: Vec<String>,
-    before: Option<String>,
-    connector: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct MuteToolParams {
-    targets: Vec<String>,
-    #[serde(default)]
-    unmute: bool,
-    connection: Option<String>,
-    connector: Option<String>,
-}
+// The write tools take the CLI's own parameter structs too (CLI-23):
+// `SendArgs`, `ReplyArgs`, `ForwardArgs`, `EditArgs`, `ArchiveArgs` and
+// `MuteArgs`. CLI-only fields are `#[serde(skip)]`, and `cc`/`bcc` keep the
+// tools' comma-separated string.
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SlackSavedToolParams {
@@ -469,36 +407,13 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn send(&self, params: Parameters<SendToolParams>) -> Result<CallToolResult, McpError> {
+    async fn send(&self, params: Parameters<SendArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
         let ctx = tool_try!(live());
-        let cfg = ctx.config();
         let db = tool_try!(open_db());
-        let store_path = ctx.store_path();
-        let p = params.0;
-        match writes::send(
-            &db,
-            cfg,
-            &store_path,
-            SendParams {
-                via: &p.via,
-                connection: p.connection.as_deref(),
-                to: p.to.as_deref(),
-                conversation: p.conversation.as_deref(),
-                message: &p.message,
-                subject: p.subject.as_deref(),
-                signature: p.signature,
-                signature_from: p.signature_from.as_deref(),
-                cc: p.cc.as_deref(),
-                bcc: p.bcc.as_deref(),
-                file: p.file.as_deref(),
-                at: p.at.as_deref(),
-            },
-        )
-        .await
-        {
+        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
             Ok(result) => Ok(json_result(result.envelope())),
             Err(e) => Ok(tool_err(e)),
         }
@@ -512,33 +427,13 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn reply(&self, params: Parameters<ReplyToolParams>) -> Result<CallToolResult, McpError> {
+    async fn reply(&self, params: Parameters<ReplyArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
         let ctx = tool_try!(live());
-        let cfg = ctx.config();
         let db = tool_try!(open_db());
-        let store_path = ctx.store_path();
-        let p = params.0;
-        match writes::reply(
-            &db,
-            cfg,
-            &store_path,
-            ReplyParams {
-                message_id: &p.message_id,
-                message: &p.message,
-                file: p.file.as_deref(),
-                in_thread: p.in_thread,
-                signature: p.signature,
-                signature_from: p.signature_from.as_deref(),
-                cc: p.cc.as_deref(),
-                bcc: p.bcc.as_deref(),
-                at: p.at.as_deref(),
-            },
-        )
-        .await
-        {
+        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
             Ok(result) => Ok(json_result(result.envelope())),
             Err(e) => Ok(tool_err(e)),
         }
@@ -552,25 +447,13 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn edit(&self, params: Parameters<EditToolParams>) -> Result<CallToolResult, McpError> {
+    async fn edit(&self, params: Parameters<EditArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
         let ctx = tool_try!(live());
-        let cfg = ctx.config();
         let db = tool_try!(open_db());
-        let p = params.0;
-        match writes::edit(
-            &db,
-            cfg,
-            EditParams {
-                message_id: &p.message_id,
-                message: &p.message,
-                connection: p.connection.as_deref(),
-            },
-        )
-        .await
-        {
+        match params.0.execute(&db, ctx.config()).await {
             Ok(ts) => Ok(tool_ok(serde_json::json!({ "message_id": ts }))),
             Err(e) => Ok(tool_err(e)),
         }
@@ -584,34 +467,13 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn forward(
-        &self,
-        params: Parameters<ForwardToolParams>,
-    ) -> Result<CallToolResult, McpError> {
+    async fn forward(&self, params: Parameters<ForwardArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
         let ctx = tool_try!(live());
-        let cfg = ctx.config();
         let db = tool_try!(open_db());
-        let store_path = ctx.store_path();
-        let p = params.0;
-        match writes::forward(
-            &db,
-            cfg,
-            &store_path,
-            ForwardParams {
-                message_id: &p.message_id,
-                to: &p.to,
-                comment: p.comment.as_deref(),
-                signature: p.signature,
-                signature_from: p.signature_from.as_deref(),
-                cc: p.cc.as_deref(),
-                bcc: p.bcc.as_deref(),
-            },
-        )
-        .await
-        {
+        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
             Ok(message_id) => Ok(tool_ok(serde_json::json!({ "message_id": message_id }))),
             Err(e) => Ok(tool_err(e)),
         }
@@ -625,30 +487,14 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn archive(
-        &self,
-        params: Parameters<ArchiveToolParams>,
-    ) -> Result<CallToolResult, McpError> {
+    async fn archive(&self, params: Parameters<ArchiveArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
         let ctx = tool_try!(live());
-        let cfg = ctx.config();
         let db = tool_try!(open_db());
-        let store_path = ctx.store_path();
-        let p = params.0;
         Ok(service_result(
-            writes::archive(
-                &db,
-                cfg,
-                &store_path,
-                ArchiveParams {
-                    message_ids: &p.message_ids,
-                    before: p.before.as_deref(),
-                    connector: p.connector.as_deref(),
-                },
-            )
-            .await,
+            params.0.execute(&db, ctx.config(), &ctx.store_path()).await,
         ))
     }
 
@@ -660,13 +506,13 @@ impl VoidMcpServer {
             open_world_hint = false
         )
     )]
-    async fn mute(&self, params: Parameters<MuteToolParams>) -> Result<CallToolResult, McpError> {
+    async fn mute(&self, params: Parameters<MuteArgs>) -> Result<CallToolResult, McpError> {
         // The client profile of a remote store has no connections and its
         // snapshot is read-only: `void mute` is proxied, this tool cannot be.
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let p = params.0;
+        let p = params.0.targets;
         if p.targets.is_empty() {
             return Ok(tool_err("at least one target is required"));
         }
@@ -682,9 +528,9 @@ impl VoidMcpServer {
             &config_path,
             MuteParams {
                 targets: &p.targets,
-                unmute: p.unmute,
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
+                unmute: params.0.unmute,
+                connection: p.filter.connection.as_deref(),
+                connector: p.filter.connector.as_deref(),
             },
         )))
     }
@@ -863,6 +709,168 @@ mod tests {
         // The CLI spelling of the page size is accepted too.
         let limit: ContactsArgs = serde_json::from_value(serde_json::json!({"limit": 7})).unwrap();
         assert_eq!(limit.size, 7);
+    }
+
+    /// CLI-23: the write tools take the CLI's parameter structs. Every
+    /// parameter of the schemas published before (captured in
+    /// `testdata/write_tool_schemas_v1.json`) keeps its name, type, default
+    /// and required-ness, and no CLI-only field leaks into a tool.
+    #[test]
+    fn write_tool_schemas_match_the_published_ones() {
+        let before: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/write_tool_schemas_v1.json")).unwrap();
+        let server = VoidMcpServer::new();
+        let tools = server.tool_router.list_all();
+        for (tool, old) in before.as_object().unwrap() {
+            let t = tools.iter().find(|t| t.name == tool.as_str()).unwrap();
+            let s = serde_json::Value::Object((*t.input_schema).clone());
+            let props = s["properties"].as_object().unwrap();
+            let old_props = old["properties"].as_object().unwrap();
+            let mut names: Vec<&String> = props.keys().collect();
+            names.sort();
+            let mut old_names: Vec<&String> = old_props.keys().collect();
+            old_names.sort();
+            assert_eq!(names, old_names, "{tool} parameter names: {s}");
+            for (name, o) in old_props {
+                let n = &props[name];
+                assert_eq!(n["type"], o["type"], "{tool}.{name} type: {s}");
+                assert_eq!(n.get("default"), o.get("default"), "{tool}.{name} default");
+                assert_eq!(n.get("items"), o.get("items"), "{tool}.{name} items");
+            }
+            let mut req: Vec<&str> = s["required"]
+                .as_array()
+                .map(|a| a.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            req.sort();
+            let old_req: Vec<&str> = old["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(req, old_req, "{tool} required");
+        }
+    }
+
+    /// CLI-23: payloads an MCP client sent before the write tools shared the
+    /// CLI structs still deserialise to the same parameters.
+    #[test]
+    fn write_tool_payloads_still_deserialise() {
+        use serde_json::json;
+
+        let send: SendArgs = serde_json::from_value(json!({
+            "via": "gmail", "connection": "work", "to": "a@x.com",
+            "message": "hi", "subject": "S", "signature": true,
+            "signature_from": "me@x.com", "cc": "b@x.com, c@x.com", "bcc": "d@x.com",
+            "file": "/tmp/f.pdf", "at": "tomorrow 9:00"
+        }))
+        .unwrap();
+        assert_eq!(send.via, "gmail");
+        assert_eq!(send.connection.as_deref(), Some("work"));
+        assert_eq!(send.recipient.to.as_deref(), Some("a@x.com"));
+        assert_eq!(send.recipient.conversation, None);
+        assert_eq!(send.message, "hi");
+        assert_eq!(send.subject.as_deref(), Some("S"));
+        assert!(send.signature);
+        assert_eq!(send.signature_from.as_deref(), Some("me@x.com"));
+        // The comma-separated string reaches the service unchanged.
+        assert_eq!(
+            crate::output::join_list(&send.cc).as_deref(),
+            Some("b@x.com, c@x.com")
+        );
+        assert_eq!(
+            crate::output::join_list(&send.bcc).as_deref(),
+            Some("d@x.com")
+        );
+        assert_eq!(send.file.as_deref(), Some("/tmp/f.pdf"));
+        assert_eq!(send.at.as_deref(), Some("tomorrow 9:00"));
+        // Minimal payload: optional fields absent or null, defaults as before.
+        let send: SendArgs = serde_json::from_value(json!({
+            "via": "slack", "conversation": "c1", "message": "m", "cc": null
+        }))
+        .unwrap();
+        assert_eq!(send.recipient.conversation.as_deref(), Some("c1"));
+        assert!(!send.signature && send.cc.is_empty() && send.bcc.is_empty());
+        assert!(serde_json::from_value::<SendArgs>(json!({"via": "slack"})).is_err());
+
+        let reply: ReplyArgs = serde_json::from_value(json!({
+            "message_id": "m1", "message": "ok", "file": "f", "in_thread": true,
+            "signature": true, "signature_from": "s", "cc": "c@x", "bcc": "b@x",
+            "at": "14:00"
+        }))
+        .unwrap();
+        assert_eq!(
+            (reply.message_id.as_str(), reply.message.as_str()),
+            ("m1", "ok")
+        );
+        assert_eq!(reply.file.as_deref(), Some("f"));
+        assert!(reply.in_thread && reply.signature);
+        assert_eq!(reply.signature_from.as_deref(), Some("s"));
+        assert_eq!(
+            (reply.cc.clone(), reply.bcc.clone()),
+            (vec!["c@x".to_string()], vec!["b@x".to_string()])
+        );
+        assert_eq!(reply.at.as_deref(), Some("14:00"));
+        let reply: ReplyArgs =
+            serde_json::from_value(json!({"message_id": "m1", "message": "ok"})).unwrap();
+        assert!(!reply.in_thread && !reply.signature && reply.cc.is_empty());
+
+        let fwd: ForwardArgs = serde_json::from_value(json!({
+            "message_id": "m1", "to": "x@y", "comment": "fyi", "signature": true,
+            "signature_from": "s", "cc": "c@x", "bcc": "b@x"
+        }))
+        .unwrap();
+        assert_eq!((fwd.message_id.as_str(), fwd.to.as_str()), ("m1", "x@y"));
+        assert_eq!(fwd.comment.as_deref(), Some("fyi"));
+        assert!(fwd.signature);
+        assert_eq!(fwd.signature_from.as_deref(), Some("s"));
+        assert_eq!(fwd.cc, vec!["c@x".to_string()]);
+        assert_eq!(fwd.bcc, vec!["b@x".to_string()]);
+        // The CLI-only hidden `--connection` is not a tool parameter.
+        let fwd: ForwardArgs =
+            serde_json::from_value(json!({"message_id": "m1", "to": "x@y", "connection": "other"}))
+                .unwrap();
+        assert_eq!(fwd.connection, None);
+        assert!(!fwd.signature && fwd.cc.is_empty());
+
+        let edit: EditArgs = serde_json::from_value(
+            json!({"message_id": "m1", "message": "new", "connection": "slack"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                edit.message_id.as_str(),
+                edit.message.as_str(),
+                edit.connection.as_deref()
+            ),
+            ("m1", "new", Some("slack"))
+        );
+        let edit: EditArgs =
+            serde_json::from_value(json!({"message_id": "m1", "message": "new"})).unwrap();
+        assert_eq!(edit.connection, None);
+
+        let archive: ArchiveArgs = serde_json::from_value(
+            json!({"message_ids": ["a", "b"], "before": "2026-01-01", "connector": "gmail"}),
+        )
+        .unwrap();
+        assert_eq!(archive.message_ids, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(archive.before.as_deref(), Some("2026-01-01"));
+        assert_eq!(archive.connector.as_deref(), Some("gmail"));
+        let archive: ArchiveArgs = serde_json::from_value(json!({})).unwrap();
+        assert!(archive.message_ids.is_empty() && archive.before.is_none());
+
+        let mute: MuteArgs = serde_json::from_value(json!({
+            "targets": ["general"], "unmute": true, "connection": "work", "connector": "slack"
+        }))
+        .unwrap();
+        assert_eq!(mute.targets.targets, vec!["general".to_string()]);
+        assert!(mute.unmute);
+        assert_eq!(mute.targets.filter.connection.as_deref(), Some("work"));
+        assert_eq!(mute.targets.filter.connector.as_deref(), Some("slack"));
+        assert!(!mute.targets.all_matches && !mute.list && mute.command.is_none());
+        let mute: MuteArgs = serde_json::from_value(json!({"targets": []})).unwrap();
+        assert!(!mute.unmute);
+        assert!(serde_json::from_value::<MuteArgs>(json!({})).is_err());
     }
 
     /// CLI-23: the CLI parses to the same defaults the MCP tools use.

@@ -117,16 +117,7 @@ async fn run_edit(args: &EditArgs) -> anyhow::Result<()> {
     let cfg = load_config();
     let db = crate::context::open_db()?;
 
-    let ts = crate::service::writes::edit(
-        &db,
-        cfg,
-        crate::service::writes::EditParams {
-            message_id: &args.message_id,
-            message: &args.message,
-            connection: args.connection.as_deref(),
-        },
-    )
-    .await?;
+    let ts = args.execute(&db, cfg).await?;
 
     eprintln!("Message updated (ts: {ts}).");
     crate::output::emit(serde_json::json!({ "message_id": args.message_id, "ts": ts }))

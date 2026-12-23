@@ -38,16 +38,38 @@ pub struct ReactArgs {
     pub connection: Option<String>,
 }
 
-#[derive(Debug, Args)]
+/// `void slack edit` parameters, also the MCP `edit` tool's.
+#[derive(Debug, Clone, Args, serde::Deserialize, schemars::JsonSchema)]
 pub struct EditArgs {
-    /// Message ID (void internal ID)
+    /// Void message ID (`{connection}-{channel}-{ts}`) or Slack permalink
     pub message_id: String,
-    /// New message text
+    /// Replacement message text
     #[arg(long)]
     pub message: String,
-    /// Slack connection to use
+    /// Slack connection id (defaults to the message's connection)
     #[arg(long)]
     pub connection: Option<String>,
+}
+
+impl EditArgs {
+    /// Edit the message: the one call behind `void slack edit` and the MCP
+    /// `edit` tool. Returns the edited message's Slack `ts`.
+    pub async fn execute(
+        &self,
+        db: &void_core::db::Database,
+        cfg: &void_core::config::VoidConfig,
+    ) -> anyhow::Result<String> {
+        crate::service::writes::edit(
+            db,
+            cfg,
+            crate::service::writes::EditParams {
+                message_id: &self.message_id,
+                message: &self.message,
+                connection: self.connection.as_deref(),
+            },
+        )
+        .await
+    }
 }
 
 #[derive(Debug, Args)]

@@ -1,4 +1,6 @@
 use clap::Args;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use void_core::config::VoidConfig;
 
 use crate::output::{resolve_connector_filter, CONNECTOR_FILTER_HELP};
@@ -21,22 +23,31 @@ pub(crate) use migrate::run_one_time_legacy_mute_migration;
 /// `--unmute`, `--list` and `--migrate-legacy` are the former spellings of
 /// `void unmute`, `void mute list` and the automatic one-time import; they
 /// stay as hidden flags.
-#[derive(Debug, Args)]
+///
+/// Also the MCP `mute` tool's parameters: `targets`, `unmute`, `connection`
+/// and `connector` (the subcommand, `--list`, `--migrate-legacy` and
+/// `--all-matches` are CLI-only).
+#[derive(Debug, Args, Deserialize, JsonSchema)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct MuteArgs {
     #[command(subcommand)]
+    #[serde(skip)]
     pub command: Option<MuteCommand>,
     #[command(flatten)]
+    #[serde(flatten)]
     pub targets: TargetArgs,
     /// Unmute instead of mute (former spelling of `void unmute`)
     #[arg(long, hide = true)]
+    #[serde(default)]
     pub unmute: bool,
     /// List muted conversations (former spelling of `void mute list`)
     #[arg(long, hide = true, conflicts_with_all = ["unmute", "migrate_legacy", "all_matches"])]
+    #[serde(skip)]
     pub list: bool,
     /// One-time import of database mutes into config.toml (also run
     /// automatically)
     #[arg(long, hide = true, conflicts_with_all = ["unmute", "all_matches"])]
+    #[serde(skip)]
     pub migrate_legacy: bool,
 }
 
@@ -53,7 +64,7 @@ pub struct UnmuteArgs {
     pub targets: TargetArgs,
 }
 
-#[derive(Debug, PartialEq, Eq, Args)]
+#[derive(Debug, PartialEq, Eq, Args, Deserialize, JsonSchema)]
 pub struct TargetArgs {
     /// Conversation IDs or names: an exact name (case-insensitive) wins,
     /// otherwise a part of the name that matches one conversation only
@@ -61,12 +72,14 @@ pub struct TargetArgs {
     /// Act on every conversation a name matches instead of refusing an
     /// ambiguous name
     #[arg(long)]
+    #[serde(skip)]
     pub all_matches: bool,
     #[command(flatten)]
+    #[serde(flatten)]
     pub filter: FilterArgs,
 }
 
-#[derive(Debug, PartialEq, Eq, Args)]
+#[derive(Debug, PartialEq, Eq, Args, Deserialize, JsonSchema)]
 pub struct FilterArgs {
     /// Filter by connection (partial match on connection_id)
     #[arg(long)]
