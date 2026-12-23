@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Downloads** — `void download` of a message with several files fails (`error` set, exit code 1) when one of them could not be downloaded; it reported success, even when none was saved. The other files are still saved.
+
 ## [1.6.0] - 2026-12-23
 
 ### Changed

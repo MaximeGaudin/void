@@ -79,6 +79,7 @@ pub async fn run(args: &DownloadArgs) -> anyhow::Result<()> {
 }
 
 /// Write each `(name, bytes)` as `<dir>/<i>_<safe name>`; report every file.
+/// The command fails when one of them could not be downloaded.
 pub(crate) fn save_numbered(
     dir: &str,
     files: Vec<(String, anyhow::Result<Vec<u8>>)>,
@@ -99,7 +100,7 @@ pub(crate) fn save_numbered(
             }
         }
     }
-    crate::output::emit(saved)
+    crate::output::emit_envelope(&crate::service::writes::batch_envelope(saved))
 }
 
 /// Gmail attachments listed in the message metadata (`filename`,
@@ -186,9 +187,22 @@ async fn download_imessage(msg: &Message, args: &DownloadArgs) -> anyhow::Result
 
 #[cfg(test)]
 mod tests {
-    use super::message_for;
+    use super::{message_for, save_numbered};
     use void_core::db::Database;
     use void_core::test_fixtures::{make_conversation_named, make_message};
+
+    #[test]
+    fn a_file_that_fails_fails_the_command_and_the_others_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let out = out.to_str().unwrap();
+        let good = || ("a.txt".to_string(), Ok(b"x".to_vec()));
+        save_numbered(out, vec![good(), good()]).unwrap();
+        let failed = ("b.txt".to_string(), Err(anyhow::anyhow!("expired")));
+        let err = save_numbered(out, vec![failed, good()]).unwrap_err();
+        assert_eq!(err.to_string(), "1 of 2 item(s) failed");
+        assert!(std::path::Path::new(out).join("1_a.txt").exists());
+    }
 
     #[test]
     fn message_for_checks_the_connector() {

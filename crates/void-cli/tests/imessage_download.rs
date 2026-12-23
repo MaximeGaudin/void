@@ -109,7 +109,11 @@ fn several_files_go_to_a_directory() {
     let env = env();
     let dir = env.dir.path().join("all");
     let out = download(&env, &["--out", dir.to_str().unwrap()]);
-    assert!(out.status.success(), "{out:?}");
+    // The one in iCloud only fails the command; the other is still saved.
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["error"], "1 of 2 item(s) failed");
+    assert_eq!(envelope["data"][1]["index"], 1);
     assert_eq!(std::fs::read(dir.join("0_a.jpg")).unwrap(), CONTENT);
     assert!(!dir.join("1_b.jpg").exists());
 }
