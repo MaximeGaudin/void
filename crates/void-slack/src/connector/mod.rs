@@ -88,6 +88,9 @@ pub struct SlackConnector {
     pub(crate) no_file_access_reported: AtomicBool,
     /// Replaces `https://files.slack.com` in tests.
     pub(crate) files_host_override: Option<String>,
+    /// Replaces the clock of the passes over the history in tests.
+    #[cfg(test)]
+    pub(crate) simulated_now: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
 }
 
 fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
@@ -158,6 +161,8 @@ impl SlackConnector {
             download_lock: tokio::sync::Mutex::new(()),
             no_file_access_reported: AtomicBool::new(false),
             files_host_override: None,
+            #[cfg(test)]
+            simulated_now: None,
         })
     }
 
@@ -172,8 +177,17 @@ impl SlackConnector {
     pub(crate) fn history_cutoff(&self) -> Option<i64> {
         (self.history_days > 0).then(|| {
             let secs = i64::try_from(self.history_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
-            chrono::Utc::now().timestamp().saturating_sub(secs)
+            self.now().saturating_sub(secs)
         })
+    }
+
+    /// Unix time for the passes over the history.
+    pub(crate) fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = &self.simulated_now {
+            return now.load(Ordering::SeqCst);
+        }
+        chrono::Utc::now().timestamp()
     }
 
     /// Point the Web API client at a mock server.

@@ -42,14 +42,6 @@ fn overlap_start(cursor: &str) -> String {
     secs.saturating_sub(OVERLAP_SECS).max(0).to_string()
 }
 
-/// Start of the 7-day backfill window, in Unix seconds.
-fn backfill_window_start() -> i64 {
-    chrono::Utc::now()
-        .checked_sub_signed(chrono::Duration::days(7))
-        .unwrap_or_else(chrono::Utc::now)
-        .timestamp()
-}
-
 /// Order Slack `ts` strings (`"<secs>.<micros>"`) numerically without
 /// parsing them as floats.
 pub(crate) fn ts_sort_key(ts: &str) -> (i64, i64) {
@@ -60,6 +52,11 @@ pub(crate) fn ts_sort_key(ts: &str) -> (i64, i64) {
 }
 
 impl SlackConnector {
+    /// Start of the 7-day backfill window, in Unix seconds.
+    fn backfill_window_start(&self) -> i64 {
+        self.now() - 7 * 86_400
+    }
+
     pub(crate) async fn prefetch_users(&self) -> anyhow::Result<HashMap<String, CachedUser>> {
         info!(connection_id = %self.connection_id, "prefetching Slack users");
         let mut cache = HashMap::new();
@@ -109,7 +106,7 @@ impl SlackConnector {
     /// Returns the number of conversations whose history could not be fetched
     /// completely; the caller only records `backfill_done` when it is zero.
     pub(crate) async fn backfill(&self, db: &Database) -> anyhow::Result<usize> {
-        let oldest_ts = backfill_window_start().to_string();
+        let oldest_ts = self.backfill_window_start().to_string();
 
         info!(connection_id = %self.connection_id, since = %oldest_ts, "starting Slack backfill (last 7 days)");
         self.fetch_history(db, &oldest_ts, "backfill").await
@@ -126,7 +123,7 @@ impl SlackConnector {
     pub(crate) async fn catch_up(&self, db: &Database) -> anyhow::Result<usize> {
         let latest = db.latest_message_timestamp(&self.connection_id, "slack")?;
         let oldest_ts = match latest {
-            Some(ts) => ts.min(backfill_window_start()).to_string(),
+            Some(ts) => ts.min(self.backfill_window_start()).to_string(),
             None => {
                 info!(connection_id = %self.connection_id, "no previous messages found, skipping catch-up");
                 return Ok(0);
@@ -207,7 +204,7 @@ impl SlackConnector {
             let mut all_messages = Vec::new();
             let mut cursor: Option<String> = None;
             // A reaction stored after this is newer than the pages below.
-            let read_at = chrono::Utc::now().timestamp();
+            let read_at = self.now();
             // Newest pages first, so that the overlap comes last. A minute
             // more for a clock that is late.
             let latest = (read_at + 60).to_string();
@@ -662,7 +659,7 @@ impl SlackConnector {
         db: &Database,
         conversation_id: &str,
     ) -> anyhow::Result<Vec<String>> {
-        let since = chrono::Utc::now().timestamp() - THREAD_REFRESH_DAYS * 86_400;
+        let since = self.now() - THREAD_REFRESH_DAYS * 86_400;
         let prefix = format!("{}-thread-", self.connection_id);
         let mut threads: Vec<String> = Vec::new();
         for msg in db.list_messages(conversation_id, 10_000, Some(since), None)? {
