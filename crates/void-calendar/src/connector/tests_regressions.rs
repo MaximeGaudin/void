@@ -874,3 +874,32 @@ async fn the_sync_token_is_taken_before_the_window_and_stored_after() {
         assert_eq!(stored_titles(&db), ["Stand-up"]);
     }
 }
+
+// GP-9: a meeting in two calendars has one id and one row. Removed from one
+// calendar, it stays as long as the row is the other's.
+#[tokio::test]
+async fn a_meeting_removed_from_one_calendar_stays_in_the_other() {
+    let server = MockServer::start().await;
+    let team = "/calendar/v3/calendars/team/events";
+    let cancelled = serde_json::json!({"id": "ev1", "status": "cancelled"});
+    Mock::given(path(team))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [cancelled], "nextSyncToken": "tok"
+        })))
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    let far = (chrono::Utc::now() + chrono::Duration::days(90)).timestamp();
+    db.set_sync_state("cal", "sync_token:team", "tok").unwrap();
+    db.set_sync_state("cal", "window_end:team", &far.to_string())
+        .unwrap();
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let event = serde_json::from_value(timed_event("ev1", "Stand-up", &today)).unwrap();
+    let c = conn(&server, &["primary", "team"]);
+    for (calendar, left) in [("primary", 1), ("team", 0)] {
+        db.upsert_event(&super::mapping::map_event(&event, "cal", calendar).unwrap())
+            .unwrap();
+        c.sync_calendars(&db, &["team"]).await.unwrap();
+        assert_eq!(all_events(&db).len(), left, "{calendar}");
+    }
+}

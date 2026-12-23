@@ -81,7 +81,7 @@ impl CalendarConnector {
         api.delete_event(&cal_id, event_id, send_updates).await?;
         // Drop the local row now instead of waiting for the next poll.
         if let Some(db) = store {
-            db.delete_event(&self.connection_id, event_id)?;
+            db.delete_event(&self.connection_id, &cal_id, event_id)?;
         }
         Ok(())
     }

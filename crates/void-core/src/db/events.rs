@@ -48,11 +48,20 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_event(&self, connection_id: &str, external_id: &str) -> Result<bool, DbError> {
-        debug!(connection_id, external_id, "deleting event");
+    /// Delete an event of one calendar. Google gives the same id to the copies
+    /// of a meeting in several calendars, and they share one row: it stays
+    /// when it was last stored for another calendar.
+    pub fn delete_event(
+        &self,
+        connection_id: &str,
+        calendar_name: &str,
+        external_id: &str,
+    ) -> Result<bool, DbError> {
+        debug!(connection_id, calendar_name, external_id, "deleting event");
         let deleted = self.conn()?.execute(
-            "DELETE FROM main.events WHERE connection_id = ?1 AND external_id = ?2",
-            params![connection_id, external_id],
+            "DELETE FROM main.events WHERE connection_id = ?1 AND external_id = ?3
+             AND (calendar_name = ?2 OR calendar_name IS NULL)",
+            params![connection_id, calendar_name, external_id],
         )?;
         Ok(deleted > 0)
     }

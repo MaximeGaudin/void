@@ -307,7 +307,7 @@ impl CalendarConnector {
             return Ok(());
         };
         if event.status.as_deref() == Some("cancelled") {
-            let mut deleted = db.delete_event(&self.connection_id, event_id)? as usize;
+            let mut deleted = db.delete_event(&self.connection_id, cal_id, event_id)? as usize;
             // A cancelled master takes all its occurrences with it.
             deleted += self.delete_instances(db, cal_id, event_id)?;
             if deleted > 0 {
@@ -317,7 +317,7 @@ impl CalendarConnector {
         }
         if event.is_recurring_master() {
             // A row stored under the master id by older versions is stale.
-            db.delete_event(&self.connection_id, event_id)?;
+            db.delete_event(&self.connection_id, cal_id, event_id)?;
             self.delete_instances(db, cal_id, event_id)?;
             let stored = self.store_instances(api, db, cal_id, event_id).await?;
             eprintln!(

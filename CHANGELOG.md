@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **GitHub** — archived notifications are marked as done on GitHub even when others cannot be (repository deleted, or an organization the token lost access to).
 - **Calendar** — a calendar that was deleted or is no longer shared with you no longer stops the sync and the search of the calendars listed after it in `calendar_ids`.
 - **Calendar** — a change made during the first sync of a calendar, or while it is rebuilt after a long stop, is no longer missed.
+- **Calendar** — a meeting present in two of your calendars and removed from one of them no longer disappears when void shows it for the other.
 
 ## [1.6.0] - 2026-12-23
 
