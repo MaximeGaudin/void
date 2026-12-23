@@ -97,6 +97,12 @@ pub struct Message {
     /// Related messages sharing the same context_id. Populated at query time, never stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<Vec<Message>>,
+    /// Whether the connection's own account sent this message; `None` when
+    /// void does not know. A connector that is told sets it; else
+    /// [`upsert_message`](crate::db::Database::upsert_message) works it out
+    /// from [`Identity`](super::Identity).
+    #[serde(default)]
+    pub is_from_me: Option<bool>,
 }
 
 impl Message {
@@ -155,6 +161,7 @@ impl Message {
             metadata: None,
             context_id: None,
             context: None,
+            is_from_me: None,
         }
     }
 }

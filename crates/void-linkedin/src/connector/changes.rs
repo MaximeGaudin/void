@@ -36,6 +36,11 @@ impl ApplyChange for VoyagerClient {
                 self.set_archived(id, change.kind == ChangeKind::Archive)
                     .await
             }
+            ChangeKind::React | ChangeKind::Unreact => {
+                let (id, emoji) = reaction(change)?;
+                self.set_reaction(id, emoji, change.kind == ChangeKind::React)
+                    .await
+            }
             ChangeKind::Accept | ChangeKind::Ignore => {
                 let (id, secret) = invitation(change)?;
                 self.answer_invitation(id, secret, change.kind.as_str())
@@ -52,26 +57,45 @@ impl ApplyChange for VoyagerClient {
     }
 }
 
-/// Through Unipile, which only answers invitations.
-pub(super) struct UnipileAnswers {
+/// Through Unipile, which answers invitations and reacts, but does not archive.
+pub(super) struct UnipileChanges {
     pub(super) client: UnipileClient,
     pub(super) account_id: String,
 }
 
 #[async_trait]
-impl ApplyChange for UnipileAnswers {
+impl ApplyChange for UnipileChanges {
     async fn apply(&self, change: &RemoteChange) -> Result<(), Refusal> {
-        let accept = match change.kind {
-            ChangeKind::Accept => true,
-            ChangeKind::Ignore => false,
-            _ => return Err(Refusal::ForGood("not available with Unipile".into())),
+        let result = match change.kind {
+            ChangeKind::Accept | ChangeKind::Ignore => {
+                let (id, secret) = invitation(change)?;
+                let accept = change.kind == ChangeKind::Accept;
+                self.client
+                    .answer_invitation(&self.account_id, id, secret, accept)
+                    .await
+            }
+            ChangeKind::React | ChangeKind::Unreact => {
+                let (id, emoji) = reaction(change)?;
+                self.client
+                    .set_reaction(id, emoji, change.kind == ChangeKind::React)
+                    .await
+            }
+            ChangeKind::Archive | ChangeKind::Unarchive => {
+                return Err(Refusal::ForGood("not available with Unipile".into()))
+            }
         };
-        let (id, secret) = invitation(change)?;
-        self.client
-            .answer_invitation(&self.account_id, id, secret, accept)
-            .await
-            .map_err(|e| refusal(e, change, None))
+        result.map_err(|e| refusal(e, change, None))
     }
+}
+
+/// The service's id of the message, and the emoji.
+fn reaction(change: &RemoteChange) -> Result<(&str, &str), Refusal> {
+    let prefix = format!("linkedin_{}_", change.connection_id);
+    change
+        .external_id
+        .strip_prefix(&prefix)
+        .zip(change.reaction.as_ref().map(|r| r.emoji.as_str()))
+        .ok_or_else(|| Refusal::ForGood("not a LinkedIn message".into()))
 }
 
 fn invitation(change: &RemoteChange) -> Result<(&str, &str), Refusal> {
@@ -106,6 +130,9 @@ fn refusal(e: LinkedInError, change: &RemoteChange, pause: Option<Duration>) -> 
             "LinkedIn refused the answer ({e}): the invitation may have been answered or \
              withdrawn already, check on linkedin.com"
         )),
+        LinkedInError::Rejected(e) if change.kind.is_reaction() => {
+            Refusal::ForGood(format!("LinkedIn refused the reaction ({e})"))
+        }
         LinkedInError::Rejected(e) => {
             Refusal::ForGood(format!("LinkedIn did not move the conversation ({e})"))
         }
@@ -177,6 +204,7 @@ mod tests {
             data: None,
             archived_up_to: 0,
             from_inbox: true,
+            reaction: None,
         }
     }
 
@@ -370,6 +398,76 @@ mod tests {
             applied.unwrap(),
             Applied::Waiting { retry_at: None, .. }
         ));
+    }
+
+    /// Reactions share the half of the limits that archives have, and the sync
+    /// makes the rest.
+    #[tokio::test]
+    async fn reactions_past_the_limits_are_made_later() {
+        let server = linkedin(200).await;
+        for action in ["reactWithEmoji", "unreactWithEmoji"] {
+            Mock::given(method("POST"))
+                .and(path("/voyager/api/voyagerMessagingDashMessengerMessages"))
+                .and(query_param("action", action))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = cookies(&dir);
+        let db = Database::open_in_memory().unwrap();
+        let react = |n: usize, kind| NewChange {
+            external_id: format!("linkedin_li_2-m{n}"),
+            from_inbox: false,
+            reaction: Some(void_core::remote_changes::OwnReaction {
+                message_id: format!("li-2-m{n}"),
+                emoji: "👍".into(),
+            }),
+            ..change(1, kind)
+        };
+        let client = process(&server, &cookies);
+        let start = unix();
+        let mut waiting = 0;
+        for n in 0..12 {
+            // One conversation, with an archive in the middle.
+            let new = match n {
+                5 => change(1, ChangeKind::Archive),
+                _ => react(n, ChangeKind::React),
+            };
+            let applied = request(&db, &client, &new, &|| start).await.unwrap();
+            waiting += usize::from(matches!(applied, Applied::Waiting { .. }));
+        }
+        assert_eq!(waiting, 2);
+        // Taken back before it left.
+        let undone = react(11, ChangeKind::Unreact);
+        let undone = request(&db, &client, &undone, &|| start).await.unwrap();
+        assert_eq!(undone, Applied::Done);
+        pass(&cookies, 3700);
+        let client = process(&server, &cookies);
+        drain(&db, "li", &client, Duration::ZERO, &|| start + 3700)
+            .await
+            .unwrap();
+        assert!(db.remote_changes("li").unwrap().is_empty());
+
+        let requests = server.received_requests().await.unwrap();
+        let reactions: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|r| r.url.query() == Some("action=reactWithEmoji"))
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(reactions.len(), 10);
+        let urn = |n| format!("urn:li:msg_message:(urn:li:fsd_profile:ME,2-m{n})");
+        assert_eq!(reactions[9], json!({"messageUrn": urn(10), "emoji": "👍"}));
+        assert!(!requests
+            .iter()
+            .any(|r| r.url.query() == Some("action=unreactWithEmoji")));
+        assert_eq!(moved(&server).await.len(), 1);
+
+        let removal = react(0, ChangeKind::Unreact);
+        let removed = request(&db, &client, &removal, &unix).await.unwrap();
+        assert_eq!(removed, Applied::Done);
+        let last = server.received_requests().await.unwrap().pop().unwrap();
+        assert_eq!(last.url.query(), Some("action=unreactWithEmoji"));
     }
 
     fn invitation_store() -> Database {

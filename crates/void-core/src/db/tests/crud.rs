@@ -279,6 +279,7 @@ fn find_slack_message_by_link_ignores_connection_naming() {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     };
     db.upsert_message(&msg).unwrap();
 
@@ -424,6 +425,8 @@ fn migrate_whatsapp_jid_connections_merges_jid_rows_into_config_name() {
         .execute_batch(
             "
             DROP INDEX IF EXISTS idx_messages_is_saved;
+            DROP INDEX idx_messages_from_me_unknown;
+            ALTER TABLE messages DROP COLUMN is_from_me;
             ALTER TABLE messages DROP COLUMN is_saved;
             ALTER TABLE messages DROP COLUMN archive_batch;
             DROP TABLE hook_actions;
@@ -515,7 +518,7 @@ fn schema_snapshot_matches_expected() {
 
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
 
-    // Expected object names at SCHEMA_VERSION = 20. Includes FTS5 shadow tables
+    // Expected object names at SCHEMA_VERSION = 22. Includes FTS5 shadow tables
     // (messages_fts_*) created automatically by the virtual table.
     let expected = [
         "avatars",
@@ -532,6 +535,7 @@ fn schema_snapshot_matches_expected() {
         "idx_messages_connector_ext",
         "idx_messages_context_ts",
         "idx_messages_conv_ts",
+        "idx_messages_from_me_unknown",
         "idx_messages_is_saved",
         "idx_remote_changes_connection",
         "idx_snoozes_due",
@@ -579,6 +583,8 @@ fn schema_snapshot_core_table_columns_present() {
         "is_saved",
         "context_id",
         "sender_avatar_url",
+        // Dropped in v7, back in v21 with NULL for "not known".
+        "is_from_me",
     ] {
         assert!(
             sql.contains(col),
@@ -587,10 +593,6 @@ fn schema_snapshot_core_table_columns_present() {
     }
     // Columns dropped in migration v7 must be gone.
     assert!(!sql.contains("is_read"), "is_read should be dropped (v7)");
-    assert!(
-        !sql.contains("is_from_me"),
-        "is_from_me should be dropped (v7)"
-    );
     assert!(
         !sql.contains("account_id"),
         "account_id renamed to connection_id (v10)"
@@ -762,11 +764,11 @@ fn column_lists_match_the_row_mappers() {
     let count = |sql: &str| conn.prepare(sql).unwrap().column_count();
     assert_eq!(
         count(&format!("SELECT {MESSAGE_COLUMNS} FROM messages")),
-        17
+        18
     );
     assert_eq!(
         count(&format!("SELECT {MESSAGE_COLUMNS_M} FROM messages m")),
-        17
+        18
     );
     assert_eq!(
         count(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations")),

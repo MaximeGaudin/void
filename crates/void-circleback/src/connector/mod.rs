@@ -65,6 +65,11 @@ impl Connector for CirclebackConnector {
         &self.config_id
     }
 
+    /// Nobody writes through this connection: no message is the user's.
+    fn own_identity(&self) -> Option<void_core::models::Identity> {
+        Some(void_core::models::Identity::default())
+    }
+
     async fn authenticate(&mut self) -> anyhow::Result<()> {
         self.client().list_meetings(None).await.map(|_| ())
     }

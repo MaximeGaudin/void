@@ -45,6 +45,12 @@ Return `ConnectorType::from_static(CONNECTOR_ID)` from `connector_type()`.
 
 A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), `react` ("acme cannot send reactions"), `edit` and `delete`.
 
+Say who sent each message, so that `is_from_me` is right and `new_message` hooks skip the user's own:
+
+- a feed returns `Some(Identity::default())` from `own_identity`: none of its messages is the user's;
+- a connector that knows the user's id without asking the service returns it from `own_identity`; the others call `Database::learn_identity` once the service told it. Messages stored before are then attributed by their `sender`;
+- set `Message.is_from_me` when the service says it. Leave it `None` otherwise: the store compares `sender` with the user's ids. Never set a value that is a guess.
+
 When the service says that a message was edited or deleted, keep the row (see `db/message_changes.rs`):
 
 - **Edited** — upsert the new version with `metadata.edited_at` (epoch seconds) from the service, or call `db.mark_message_edited` when you only have the text.
@@ -69,7 +75,9 @@ inventory::submit! {
         default_poll_interval_secs: Some(3600),  // or None
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
-        supports_reactions: false, // true when `Connector::react` is implemented
+        files: None, // or Some(FileLimits { .. }) when messages can carry files
+        supports_reactions: false, // true when `Connector::react` or `deferred_reactions` is implemented
+        writes_from_store: false, // true for `deferred_reactions` and `reply_quoting` (LinkedIn)
         // Ok(()) when `Connector::edit` and `delete` are implemented, else why not.
         message_changes: Err("Acme has no way to do it"),
         session_files,

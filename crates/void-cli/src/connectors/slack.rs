@@ -20,6 +20,11 @@ inventory::submit! {
         supports_reactions: true,
         message_changes: Ok(()),
         supports_scheduling: true,
+        files: Some(super::FileLimits {
+            per_message: void_slack::connector::MAX_FILES_PER_MESSAGE,
+            max_bytes: Some(void_slack::connector::MAX_UPLOAD_BYTES),
+            total: false,
+        }),
         reauth_prompt: Some(reauth_prompt),
         build,
         setup,

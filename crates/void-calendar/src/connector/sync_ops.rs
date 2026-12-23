@@ -1,6 +1,7 @@
 use tracing::{debug, info, warn};
 
 use void_core::db::Database;
+use void_core::models::Identity;
 
 use super::mapping::map_event;
 use super::types::CalendarConnector;
@@ -50,6 +51,25 @@ impl CalendarConnector {
             self.http.clone(),
             &token.access_token,
         ))
+    }
+
+    /// Remember the account's address, which is the primary calendar's id, for
+    /// `void me`. Asked once.
+    pub(crate) async fn learn_own_id(&self, db: &Database) -> anyhow::Result<()> {
+        if db.identity(&self.connection_id)?.is_some() {
+            return Ok(());
+        }
+        let calendars = self.get_client().await?.list_calendars().await?;
+        let primary = calendars
+            .items
+            .into_iter()
+            .flatten()
+            .find(|c| c.primary == Some(true));
+        if let Some(primary) = primary {
+            let me = Identity::new([primary.id]);
+            db.record_identity(&self.connection_id, crate::CONNECTOR_ID, &me)?;
+        }
+        Ok(())
     }
 
     fn sync_token_key(cal_id: &str) -> String {

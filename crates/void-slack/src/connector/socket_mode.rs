@@ -8,8 +8,8 @@ use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use void_core::db::{ChangeAuthor, ChangeTarget, Database, MessageChange};
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::db::{ChangeAuthor, ChangeOutcome, ChangeTarget, Database, MessageChange};
+use void_core::models::{Conversation, ConversationKind, Identity, Message};
 use void_core::reactions::ReactionChange;
 use void_core::sync::{run_with_grace, IN_FLIGHT_GRACE};
 
@@ -540,7 +540,9 @@ impl SlackConnector {
         let Some(msg) = found.filter(|m| m.conversation_id == conv_id) else {
             return Ok(false);
         };
-        db.mark_message_deleted(&msg.id, deleted_at)?;
+        if db.mark_message_deleted(&msg.id, deleted_at)? == ChangeOutcome::Applied {
+            self.uncount_deleted_reply(db, channel_id, &msg, ts)?;
+        }
         Ok(true)
     }
 
@@ -592,6 +594,10 @@ impl SlackConnector {
                 meta.remove("reactions");
             }
         }
+        if slack_msg.reply_count.is_none() {
+            // Nor how many replies the message has.
+            self.keep_reply_state(db, &mut message);
+        }
         let mut batch = [message];
         self.assign_group_context(db, &conv.id, channel_id, &mut batch);
         let [message] = batch;
@@ -599,7 +605,12 @@ impl SlackConnector {
         // Store first; files are fetched by the background downloader, so
         // a large attachment never stalls the socket read loop.
         match self.upsert_slack_message(db, &message) {
-            Ok(_) => {
+            Ok(is_new) => {
+                if is_new {
+                    if let Err(e) = self.count_new_reply(db, channel_id, &slack_msg) {
+                        warn!(connection_id = %self.connection_id, error = %e, "failed to count a Slack reply");
+                    }
+                }
                 if message
                     .metadata
                     .as_ref()
@@ -747,6 +758,7 @@ impl SlackConnector {
                 reaction["is_from_me"] = serde_json::Value::Bool(mine);
             }
         }
+        message.is_from_me = Some(*me == message.sender);
         if *me == message.sender {
             let meta = message
                 .metadata
@@ -756,6 +768,19 @@ impl SlackConnector {
             }
         }
         message
+    }
+
+    /// Remember the user's id, and say who sent the messages stored before
+    /// `is_from_me` was. Slack names the author of every message but those of
+    /// apps, which are not the user's.
+    pub(crate) fn store_own_id(&self, db: &Database) -> anyhow::Result<()> {
+        let Some(id) = self.self_user_id.get() else {
+            return Ok(());
+        };
+        let me = Identity::new([id.clone()]);
+        db.record_identity(&self.connection_id, crate::CONNECTOR_ID, &me)?;
+        db.fill_is_from_me(&self.connection_id, |m| Some(me.has_id(m.sender)))?;
+        Ok(())
     }
 
     /// Learn the authorizing user's id once (best effort).

@@ -58,6 +58,7 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "messages",
     "message",
     "contacts",
+    "me",
     "channels",
     "calendar",
     "send",

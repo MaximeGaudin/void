@@ -176,6 +176,7 @@ fn store_conversation_quiet(
             ),
             context_id: Some(context_id),
             context: None,
+            is_from_me: Some(from_me),
         };
         db.upsert_message(&message)?;
         total_stored += 1;
@@ -375,6 +376,7 @@ pub(super) fn handle_message(
         ),
         context_id: Some(context_id),
         context: None,
+        is_from_me: Some(info.source.is_from_me),
     };
     db.upsert_message(&message)?;
 
@@ -609,6 +611,7 @@ fn store_sent_message_quiet(
         metadata: with_from_me(extract_media_metadata(msg), true),
         context_id: Some(context_id),
         context: None,
+        is_from_me: Some(true),
     };
     db.upsert_message(&message)?;
     debug!(msg_id = %msg_id, chat = %chat_jid, "stored sent WA message");

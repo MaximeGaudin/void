@@ -18,6 +18,30 @@ impl GmailMessage {
             .map(|h| h.value.clone())
     }
 
+    /// Every value of the header `name`, in the order of the message.
+    pub(crate) fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers()
+            .iter()
+            .filter(move |h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str())
+    }
+
+    pub(crate) fn headers(&self) -> &[MessageHeader] {
+        let payload = self.payload.as_ref();
+        payload
+            .and_then(|p| p.headers.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// Whether the account wrote it: Gmail's `SENT` (or `DRAFT`) label. Gmail
+    /// leaves `labelIds` out of a message that has none.
+    pub fn is_from_me(&self) -> Option<bool> {
+        self.stored_from_me.unwrap_or_else(|| {
+            let labels = self.label_ids.as_deref().unwrap_or_default();
+            Some(labels.iter().any(|l| l == "SENT" || l == "DRAFT"))
+        })
+    }
+
     /// When the message was received, as RFC 3339 UTC.
     ///
     /// Uses Gmail's `internalDate` (always present on API responses and on

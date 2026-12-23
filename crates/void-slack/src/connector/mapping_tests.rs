@@ -291,9 +291,35 @@ async fn own_messages_are_flagged() {
         .unwrap()
         .unwrap();
     assert_eq!(mine.metadata.unwrap()["is_from_me"], true);
+    assert_eq!(mine.is_from_me, Some(true));
     let other = db
         .get_message("test-slack-G1-1741700001.000100")
         .unwrap()
         .unwrap();
     assert!(other.metadata.unwrap().get("is_from_me").is_none());
+    assert_eq!(other.is_from_me, Some(false));
+}
+
+/// GH-226: messages stored before `is_from_me` was, once the user is known.
+#[test]
+fn old_messages_are_attributed_to_their_sender() {
+    let connector = test_connector("http://127.0.0.1:9");
+    let db = Database::open_in_memory().unwrap();
+    let conv = void_core::test_fixtures::make_conversation("c", "test-slack", "C1");
+    db.upsert_conversation(&conv).unwrap();
+    for (id, sender) in [("mine", "UME"), ("bob", "U2"), ("app", "")] {
+        let mut m = void_core::test_fixtures::make_message(id, "c", "test-slack", "hi", 1);
+        m.sender = sender.into();
+        db.upsert_message(&m).unwrap();
+    }
+    let flag = |id: &str| db.get_message(id).unwrap().unwrap().is_from_me;
+    connector.store_own_id(&db).unwrap();
+    assert_eq!(flag("mine"), None, "auth.test did not answer yet");
+
+    connector.self_user_id.set("UME".into()).unwrap();
+    connector.store_own_id(&db).unwrap();
+    assert_eq!(flag("mine"), Some(true));
+    assert_eq!(flag("bob"), Some(false));
+    assert_eq!(flag("app"), Some(false));
+    assert_eq!(db.identity("test-slack").unwrap().unwrap().ids, ["UME"]);
 }

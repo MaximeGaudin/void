@@ -42,6 +42,8 @@ pub struct MessageView {
     pub timestamp: Option<String>,
     pub snippet: Option<String>,
     pub labels: Option<Vec<String>>,
+    /// Whether the account wrote it; see [`GmailMessage::is_from_me`].
+    pub is_from_me: Option<bool>,
     /// The readable body; only in full views (`gmail thread`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
@@ -67,6 +69,7 @@ impl MessageView {
             date,
             snippet: m.snippet.clone(),
             labels: m.label_ids.clone(),
+            is_from_me: m.is_from_me(),
             body: None,
             html: None,
             attachments: m
@@ -164,6 +167,7 @@ mod tests {
                 "date",
                 "from",
                 "id",
+                "is_from_me",
                 "labels",
                 "snippet",
                 "subject",
@@ -182,7 +186,7 @@ mod tests {
         assert_eq!(full.date, full.timestamp);
     }
 
-    /// GH-216: the exact text printed before `--html` existed.
+    /// GH-216: the exact text printed without `--html`.
     #[test]
     fn views_without_html_are_unchanged() {
         let mut m = message();
@@ -197,7 +201,7 @@ mod tests {
                  "body": {"attachmentId": "A2", "size": 3}}]
         }))
         .unwrap();
-        let head = r#"{"id":"m1","threadId":"t1","from":null,"to":null,"cc":null,"bcc":null,"subject":null,"date":"2023-11-14T22:13:20Z","timestamp":"2023-11-14T22:13:20Z","snippet":"hi","labels":["INBOX"],"#;
+        let head = r#"{"id":"m1","threadId":"t1","from":null,"to":null,"cc":null,"bcc":null,"subject":null,"date":"2023-11-14T22:13:20Z","timestamp":"2023-11-14T22:13:20Z","snippet":"hi","labels":["INBOX"],"is_from_me":false,"#;
         let tail = r#""attachments":[{"filename":"a.png","mime_type":"image/png","size":3,"attachment_id":"A1"}]}"#;
         assert_eq!(
             serde_json::to_string(&MessageView::summary(&m)).unwrap(),
@@ -207,5 +211,24 @@ mod tests {
             serde_json::to_string(&MessageView::full(&m)).unwrap(),
             format!(r#"{head}"body":"hello",{tail}"#)
         );
+    }
+
+    /// GH-226: from Gmail's labels, else what the store says.
+    #[test]
+    fn is_from_me_follows_the_labels_or_the_store() {
+        let mut m = message();
+        let shown = |m: &GmailMessage| MessageView::summary(m).is_from_me;
+        assert_eq!(shown(&m), Some(false));
+        m.label_ids = Some(vec!["SENT".into(), "INBOX".into()]);
+        assert_eq!(shown(&m), Some(true));
+        m.label_ids = Some(vec!["DRAFT".into()]);
+        assert_eq!(shown(&m), Some(true));
+        // An archived and read message has no label at all.
+        m.label_ids = None;
+        assert_eq!(shown(&m), Some(false));
+        m.stored_from_me = Some(Some(true));
+        assert_eq!(shown(&m), Some(true));
+        m.stored_from_me = Some(None);
+        assert_eq!(shown(&m), None);
     }
 }

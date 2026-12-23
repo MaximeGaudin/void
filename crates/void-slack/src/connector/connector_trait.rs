@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use anyhow::Context;
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
 
@@ -45,6 +44,9 @@ impl Connector for SlackConnector {
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             _ = self.load_self_user_id() => {}
+        }
+        if let Err(e) = self.store_own_id(&db) {
+            warn!(connection_id = %self.connection_id, error = %e, "cannot tell which old messages are the user's");
         }
 
         let needs_backfill = db
@@ -182,10 +184,11 @@ impl Connector for SlackConnector {
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
         match &content {
-            MessageContent::File { path, caption, .. } => {
-                let path_str = path.to_str().context("file path is not valid UTF-8")?;
+            MessageContent::File { caption, .. } => {
+                let files = content.files();
+                let paths: Vec<_> = files.iter().map(|f| f.path.as_path()).collect();
                 let channel = self.resolve_channel_for_file(to).await?;
-                self.upload_file(&channel, path_str, caption.as_deref(), None)
+                self.upload_files(&channel, &paths, caption.as_deref(), None)
                     .await
             }
             MessageContent::Text { body, .. } => {
@@ -219,10 +222,11 @@ impl Connector for SlackConnector {
         let ts = super::ids::message_ts(ts);
 
         match &content {
-            MessageContent::File { path, caption, .. } => {
-                let path_str = path.to_str().context("file path is not valid UTF-8")?;
+            MessageContent::File { caption, .. } => {
+                let files = content.files();
+                let paths: Vec<_> = files.iter().map(|f| f.path.as_path()).collect();
                 let thread_ts = if in_thread { Some(ts) } else { None };
-                self.upload_file(channel_id, path_str, caption.as_deref(), thread_ts)
+                self.upload_files(channel_id, &paths, caption.as_deref(), thread_ts)
                     .await
             }
             MessageContent::Text { body, .. } => {
@@ -236,6 +240,14 @@ impl Connector for SlackConnector {
                 Ok(reply_ts)
             }
         }
+    }
+
+    async fn fetch_thread(
+        &self,
+        db: &Database,
+        message: &Message,
+    ) -> anyhow::Result<void_core::connector::FetchedThread> {
+        self.read_thread(db, message).await
     }
 
     async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {

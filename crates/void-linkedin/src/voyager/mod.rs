@@ -17,6 +17,10 @@
 //! from LinkedIn in November 2026. void has not: neither the list nor the
 //! answers were tried on a real account.
 //!
+//! Reactions and quoted messages come from `linkedingo` too. void has not tried
+//! them on a real account: captured messages all had an empty
+//! `reactionSummaries` and no quote.
+//!
 //! The API is undocumented and LinkedIn does not allow automated access to
 //! it. It never marks as read or acknowledges, and only sends what the user asks,
 //! and [`limiter`] bounds every request it makes.
@@ -32,7 +36,7 @@ mod session;
 mod shape;
 mod types;
 
-pub use client::{Category, Recipient, VoyagerClient, BASE_URL};
+pub use client::{Category, Quote, Recipient, VoyagerClient, BASE_URL};
 pub(crate) use client::{COMMENTS_PER_PAGE, INVITATIONS_PER_PAGE, POSTS_PER_PAGE};
 pub(crate) use limiter::random_up_to;
 pub use limiter::Limits;
@@ -41,6 +45,6 @@ pub use media::{OutgoingFile, MAX_UPLOAD_BYTES};
 pub use report::{sidecar_files, ApiReport};
 pub use session::{is_complete_request, Session};
 pub use types::{
-    Attachment, Collection, Comment, Conversation, InvitationView, Me, Message, MutualConnections,
-    Participant, Post, ReceivedInvitation, RenderContent,
+    Attachment, Collection, Comment, Conversation, InvitationView, LastMessage, Me, Message,
+    MutualConnections, Participant, Post, ReactionSummary, ReceivedInvitation, RenderContent,
 };

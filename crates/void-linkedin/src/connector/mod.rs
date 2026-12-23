@@ -26,7 +26,7 @@ use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 use void_core::poll::PollHealth;
 use void_core::remote_changes::ApplyChange;
 
-use self::changes::UnipileAnswers;
+use self::changes::UnipileChanges;
 use crate::api::UnipileClient;
 use crate::error::LinkedInError;
 use crate::CONNECTOR_ID;
@@ -80,9 +80,9 @@ impl LinkedInConnector {
         UnipileClient::new(&self.dsn, &self.api_key)
     }
 
-    /// How to answer an invitation.
+    /// How to answer an invitation, or react.
     pub fn changes(&self) -> Box<dyn ApplyChange> {
-        Box::new(UnipileAnswers {
+        Box::new(UnipileChanges {
             client: self.client(),
             account_id: self.account_id.clone(),
         })
@@ -96,6 +96,9 @@ impl LinkedInConnector {
         media::download_media(&self.client(), message_id, attachment_id).await
     }
 }
+
+const NOT_A_MESSAGE: &str =
+    "void reacts to the messages of LinkedIn conversations, not to comments or invitations";
 
 fn hours_to_secs(hours: u64) -> i64 {
     i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX)
@@ -191,7 +194,7 @@ impl Connector for LinkedInConnector {
         let chat_id = send::chat_id_from_conv_external(&self.config_id, to)
             .unwrap_or_else(|_| to.to_string());
         let msg_id = client
-            .send_message_in_chat(&chat_id, text, file)
+            .send_message_in_chat(&chat_id, text, file, None)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(msg_id)
@@ -201,7 +204,7 @@ impl Connector for LinkedInConnector {
         &self,
         message_id: &str,
         content: MessageContent,
-        _in_thread: bool,
+        in_thread: bool,
     ) -> anyhow::Result<String> {
         let (conv_ext_id, msg_ext_id) = void_core::models::parse_reply_id(message_id)?;
         invitations::refuse_message(&self.config_id, &conv_ext_id)?;
@@ -232,11 +235,25 @@ impl Connector for LinkedInConnector {
         }
 
         let chat_id = send::chat_id_from_conv_external(&self.config_id, &conv_ext_id)?;
+        let quoted = in_thread
+            .then(|| send::chat_id_from_conv_external(&self.config_id, &msg_ext_id))
+            .transpose()?;
         let msg_id = self
             .client()
-            .send_message_in_chat(&chat_id, text, file)
+            .send_message_in_chat(&chat_id, text, file, quoted.as_deref())
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(msg_id)
+    }
+
+    fn deferred_reactions(&self, conversation: &str) -> anyhow::Result<Box<dyn ApplyChange>> {
+        let prefix = format!("linkedin_{}_", self.config_id);
+        if !conversation.starts_with(&prefix)
+            || send::is_post_conversation(conversation)
+            || invitations::is_invitation(&self.config_id, conversation)
+        {
+            anyhow::bail!("{NOT_A_MESSAGE}");
+        }
+        Ok(self.changes())
     }
 }

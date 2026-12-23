@@ -82,10 +82,14 @@ impl EventSink {
                 info!(connection_id = %self.config_id, "WhatsApp connected");
                 let pn = client.get_pn().await;
                 let lid = client.get_lid().await;
-                self.own_identity
-                    .lock()
-                    .expect("mutex")
-                    .update_from_connected(pn, lid);
+                let me = {
+                    let mut me = self.own_identity.lock().expect("mutex");
+                    me.update_from_connected(pn, lid);
+                    me.clone()
+                };
+                if let Some(db) = self.db.as_deref() {
+                    me.save(db, &self.config_id);
+                }
                 // wa-rs marks available just before Connected; override it.
                 schedule_unavailable(Arc::clone(&client));
             }
@@ -134,16 +138,19 @@ impl EventSink {
         match event {
             Event::Message(msg, info) => {
                 let _guard = self.live_gate.lock().await;
-                if info.source.is_from_me {
-                    self.own_identity
-                        .lock()
-                        .expect("mutex")
-                        .update_from_message(&info.source);
-                }
+                let learnt = info.source.is_from_me.then(|| {
+                    let mut me = self.own_identity.lock().expect("mutex");
+                    let before = me.clone();
+                    me.update_from_message(&info.source);
+                    (*me != before).then(|| me.clone())
+                });
                 let Some(db) = self.db.as_deref() else {
                     warn!(connection_id = %self.config_id, msg_id = %info.id, "no store attached, WhatsApp message not stored");
                     return;
                 };
+                if let Some(me) = learnt.flatten() {
+                    me.save(db, &self.config_id);
+                }
                 let own_identity = self.own_identity.lock().expect("mutex").clone();
                 if let Some(received) = changes::parse(msg, info.timestamp.timestamp()) {
                     if let Err(e) = changes::apply_live(

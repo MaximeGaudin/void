@@ -119,6 +119,7 @@ pub fn answer_change(conversation: &Conversation, secret: &str, answer: Answer) 
         data: Some(json!({"id": field(conversation, "invitation_id"), "secret": secret})),
         archived_up_to: 0,
         from_inbox: false,
+        reaction: None,
     }
 }
 
@@ -248,6 +249,7 @@ pub(super) fn store(
             "author_profile_url": invitation.profile_url,
         })),
         context_id: Some(external_id),
+        is_from_me: Some(false),
         ..Message::new(
             CONNECTOR_ID,
             connection_id,

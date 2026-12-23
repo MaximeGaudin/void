@@ -57,6 +57,7 @@ fn message_serialization_roundtrip() {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     };
     let json = serde_json::to_string(&msg).unwrap();
 
@@ -236,6 +237,7 @@ fn message_content_text_returns_body() {
 #[test]
 fn message_content_text_returns_caption_for_file() {
     let with_caption = MessageContent::File {
+        more_files: Vec::new(),
         path: "/tmp/x.png".into(),
         caption: Some("a photo".into()),
         mime_type: Some("image/png".into()),
@@ -248,6 +250,7 @@ fn message_content_text_returns_caption_for_file() {
     assert_eq!(with_caption.text(), "a photo");
 
     let no_caption = MessageContent::File {
+        more_files: Vec::new(),
         path: "/tmp/x.png".into(),
         caption: None,
         mime_type: None,

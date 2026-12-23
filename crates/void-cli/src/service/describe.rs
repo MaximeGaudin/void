@@ -43,6 +43,7 @@ pub fn path(command: &Command) -> &'static str {
         Command::Messages(_) => "messages",
         Command::Message(_) => "message",
         Command::Contacts(_) => "contacts",
+        Command::Me => "me",
         Command::Channels(_) => "channels",
         Command::Search(_) => "search",
         Command::Send(_) => "send",
@@ -71,6 +72,7 @@ pub fn path(command: &Command) -> &'static str {
             Gmail::Labels(_) => "gmail labels",
             Gmail::Label(_) => "gmail label",
             Gmail::BatchModify(_) => "gmail batch-modify",
+            Gmail::Unsubscribe(_) => "gmail unsubscribe",
             Gmail::Drafts(_) => "gmail draft list",
             Gmail::Draft(d) => match &d.action {
                 DraftAction::List(_) => "gmail draft list",
@@ -193,6 +195,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             ..rest
         }]
     };
+    // One per message sent, see `service::attach`.
+    let several =
+        |count: usize, action: &str, rest: HookAction| vec![one(action, rest); count].concat();
     let each_message = |action: &str, ids: &[String], detail: Option<String>| {
         ids.iter()
             .map(|id| HookAction {
@@ -229,7 +234,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
     };
 
     match command {
-        Command::Send(a) => one(
+        Command::Send(a) => several(
+            a.files
+                .max_messages(crate::connectors::by_alias_or_id(&a.via).and_then(|p| p.files)),
             "send",
             HookAction {
                 conversation_id: a.recipient.conversation.clone(),
@@ -245,7 +252,8 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 ..Default::default()
             },
         ),
-        Command::Reply(a) => one(
+        Command::Reply(a) => several(
+            a.files.max_messages(None),
             "reply",
             HookAction {
                 message_id: Some(a.message_id.clone()),
@@ -315,6 +323,15 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             Gmail::BatchModify(l) => {
                 each_message("label", &l.message_ids, labels(&l.add, &l.remove))
             }
+            Gmail::Unsubscribe(u) if u.dry_run => Vec::new(),
+            // The messages archived with it are added as they are known.
+            Gmail::Unsubscribe(u) => one(
+                "unsubscribe",
+                HookAction {
+                    message_id: Some(u.message_id.clone()),
+                    ..Default::default()
+                },
+            ),
             Gmail::Draft(d) => match &d.action {
                 DraftAction::List(_) => Vec::new(),
                 DraftAction::Create(c) => one(
@@ -500,6 +517,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
         | Command::Messages(_)
         | Command::Message(_)
         | Command::Contacts(_)
+        | Command::Me
         | Command::Channels(_)
         | Command::Search(_)
         | Command::Download(_)
@@ -558,6 +576,7 @@ mod tests {
         ("messages c1", "messages", &[]),
         ("message m1", "message", &[]),
         ("contacts", "contacts", &[]),
+        ("me", "me", &[]),
         ("channels", "channels", &[]),
         ("search x", "search", &[]),
         ("send --via slack --to C1 --message x", "send", &["send"]),
@@ -612,6 +631,12 @@ mod tests {
             "gmail batch-modify",
             &["label", "label"],
         ),
+        (
+            "gmail unsubscribe m1 --archive-all",
+            "gmail unsubscribe",
+            &["unsubscribe"],
+        ),
+        ("gmail unsubscribe m1 --dry-run", "gmail unsubscribe", &[]),
         ("gmail drafts", "gmail draft list", &[]),
         (
             "gmail draft create --to a@x.com --subject s --body b",

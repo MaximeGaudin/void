@@ -18,6 +18,7 @@ pub mod hook;
 pub mod inbox;
 pub mod linkedin;
 pub mod mcp;
+pub mod me;
 pub mod messages;
 pub mod mute;
 pub mod pagination;

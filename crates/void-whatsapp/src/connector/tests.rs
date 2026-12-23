@@ -142,6 +142,20 @@ fn normalize_phone_strips_prefix() {
 }
 
 #[test]
+fn a_given_mime_type_decides_how_a_file_is_shown() {
+    let shown = |name, mime| media::determine_media_type(&media::name_for_type(name, mime)).0;
+    assert_eq!(shown("a.png", None), WaMediaType::Image);
+    assert_eq!(shown("photo", Some("image/png")), WaMediaType::Image);
+    assert_eq!(shown("photo", Some("image/jpeg")), WaMediaType::Image);
+    assert_eq!(
+        shown("x", Some("audio/ogg; codecs=opus")),
+        WaMediaType::Audio
+    );
+    assert_eq!(shown("x.bin", Some("video/mp4")), WaMediaType::Video);
+    assert_eq!(shown("a.png", Some("text/plain")), WaMediaType::Document);
+}
+
+#[test]
 fn determine_media_type_from_extension() {
     assert_eq!(
         media::determine_media_type("photo.jpg").0,
@@ -813,6 +827,7 @@ fn extract_media_metadata_encodes_download_fields_base64() {
 #[test]
 fn build_wa_message_file_content_is_error() {
     let content = MessageContent::File {
+        more_files: Vec::new(),
         path: std::env::temp_dir().join("z.png"),
         caption: Some("cap".into()),
         mime_type: Some("image/png".into()),
@@ -1829,7 +1844,44 @@ fn own_messages_get_the_same_sender_on_every_path() {
         let msg = db.find_message_by_external_id("c", id).unwrap().unwrap();
         assert_eq!(msg.sender, "94004066660357@lid", "{id}");
         assert_eq!(msg.metadata.unwrap()["is_from_me"], true, "{id}");
+        assert_eq!(msg.is_from_me, Some(true), "{id}");
     }
+}
+
+/// GH-226: messages stored before `is_from_me` was, under my LID, my phone
+/// number, or a device of it.
+#[test]
+fn old_messages_are_attributed_when_my_ids_are_saved() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let conv = void_core::test_fixtures::make_conversation("conv", "c", "ext");
+    db.upsert_conversation(&conv).unwrap();
+    let senders = [
+        ("94004066660357@lid", true),
+        ("33600000000@s.whatsapp.net", true),
+        ("33600000000:12@s.whatsapp.net", true),
+        ("33622222222@s.whatsapp.net", false),
+        ("12345@lid", false),
+    ];
+    for (sender, _) in senders {
+        let mut m = void_core::test_fixtures::make_message(sender, "conv", "c", "hi", 1);
+        m.sender = sender.into();
+        db.upsert_message(&m).unwrap();
+    }
+    OwnIdentity::default().save(&db, "c");
+    assert!(db.identity("c").unwrap().is_none());
+    OwnIdentity {
+        phone_jid: Some("33600000000@s.whatsapp.net".into()),
+        lid_jid: Some("94004066660357@lid".into()),
+    }
+    .save(&db, "c");
+    for (sender, mine) in senders {
+        let m = db.get_message(sender).unwrap().unwrap();
+        assert_eq!(m.is_from_me, Some(mine), "{sender}");
+    }
+    assert_eq!(
+        db.identity("c").unwrap().unwrap().ids,
+        ["33600000000@s.whatsapp.net", "94004066660357@lid"]
+    );
 }
 
 #[test]

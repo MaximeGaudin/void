@@ -158,7 +158,7 @@ What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbo
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `allow_send` | absent | `true`: every hook's agent may send, reply, forward and edit. `false`: none may, nor delete, whatever its hook says. Absent: only those whose hook allows it, to the recipients it lists |
+| `allow_send` | absent | `true`: every hook's agent may send, reply, forward and edit. `false`: none may, nor delete, nor [unsubscribe](hooks.md#unsubscribing), whatever its hook says. Absent: only those whose hook allows it, to the recipients it lists |
 | `allowed_recipients` | `[]` | When non-empty, every recipient (including `cc` / `bcc`) must be on this list. Entries match an email address, phone number, Slack channel or user ID, or a void or connector-side conversation ID, case-insensitively, or an ntfy topic, exactly. Empty allows any recipient |
 | `log_retention_days` | `0` | Drop the prompt and the raw output of hook runs after this many days, and keep the rest (summary, error, actions) four times longer. `0`: whole runs are deleted after `[sync] retention_days` |
 
@@ -168,7 +168,7 @@ Guardrails for the [MCP server](mcp.md).
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `allowed_recipients` | `[]` | When non-empty, the MCP `send`, `reply`, `forward`, `edit` and `delete` tools (and the matching commands through `run`) may only reach these recipients, matched as for `[hooks]`. Empty keeps the default: any recipient |
+| `allowed_recipients` | `[]` | When non-empty, the MCP `send`, `reply`, `forward`, `edit` and `delete` tools (and the matching commands through `run`) may only reach these recipients, matched as for `[hooks]`. The web request of `gmail unsubscribe` is then refused. Empty keeps the default: any recipient |
 
 In [remote store mode](remote-store.md), commands are proxied over SSH before recipients can be resolved, so a send from a hook agent or MCP fails when the matching `allowed_recipients` list is set. Run the agent on the host that holds the store.
 

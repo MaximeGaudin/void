@@ -58,7 +58,7 @@ Calendar, LinkedIn, GitHub, HN, Google News, Reddit, …) into one local inbox.
 2. **Understand** — call `messages` with the conversation id when you need
    thread context; use `conversations` / `contacts` / `channels` to orient.
 3. **Act** — `reply`, `send`, `edit`, or `forward` when a response is needed,
-   `react` when an emoji is enough (Slack, WhatsApp, Telegram). Draft email via
+   `react` when an emoji is enough (Slack, WhatsApp, Telegram, LinkedIn). Draft email via
    `run` (e.g. `["gmail","draft","create",...]`), and once the user approves it,
    send it with `["gmail","draft","send",<id>,"--if-unchanged",<messageId>]`. Use named `edit` to revise a
    Slack message you already sent (void ID or Slack permalink).
@@ -106,6 +106,8 @@ Do **not** pass global CLI flags (`--store`, `--config`, `--verbose`/`-v`, `--no
 
 **Blocked via `run`:** `void mcp` (recursion), `void setup` (interactive wizard), `void update` and `void remote update` (they replace a binary), every form of `void sync` except `void sync status` (a foreground `sync start` never returns; `start --daemon`, `stop`, `restart` and `clear`, and their old `--daemon`, `--stop`, `--restart`, `--clear` spellings, act on your daemon and data), and every `void hook` subcommand except `list`, `show` and `log`. A hook spawns an agent process on future messages, so `hook create`, `edit`, `delete`, `enable`, `disable`, `test` and `push` must be run from a terminal. A new top-level command is refused until it is added to the allow-list. The arguments are parsed with the CLI's own definition before anything runs, so the check sees the command the child would run: no flag order gets around it, and free text that happens to be `hook`, `setup` or `mcp` (`["search", "hook"]`, `--message mcp`) is not mistaken for a subcommand.
 
+**Unsubscribing.** `["gmail","unsubscribe","<id>"]` works through `run` and has no named tool. With `[mcp] allowed_recipients`, a list left by email needs its address there, and one left by a web request is refused. See [Unsubscribing](commands.md#unsubscribing).
+
 **Downloads by agents.** A download writes bytes chosen by whoever sent the message, so an agent (through `run`, or a hook agent with `VOID_HOOK` set) may only use `--out -` (stdout) or a **new** file under `<store>/downloads/` or the user's temporary directory (an existing directory there is fine for multi-file Slack downloads). Existing files, `..`, symlinks out of those directories, the directory holding `config.toml` and the hooks directory are refused. Before, an injected `["gmail","attachment",…,"--out","~/.config/void/hooks/x.toml"]` could plant a hook that runs any program, or overwrite `config.toml`.
 
 ## Named tools (convenience)
@@ -118,10 +120,11 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 |------|----------------|-------------|
 | `inbox` | `void inbox` | Recent unarchived messages |
 | `conversations` | `void conversations` | List conversations |
-| `messages` | `void messages` | Messages in a conversation or connector |
+| `messages` | `void messages` | Messages in a conversation or connector. `order: "desc"` starts with the newest; `before`, `after`, `around` and `thread` take a message ID, and `target` is then not needed; `live: true` with `thread` completes the thread from Slack or Gmail first (local store only). See [Reading a conversation](commands.md#reading-a-conversation) |
 | — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
 | `search` | `void search` | Search messages by text, or with the same filters as the command: `from`, `from_me`, `conversation`, `since`, `until`, `has` (list), `file_name`, `archived`, `inbox`, `kind`, `sort`, `prefix`. `query` is optional with a filter. See [Search](commands.md#search) |
 | `contacts` | `void contacts` | List contacts |
+| `me` | `void me` | Who the user is on each connection: ids, name, picture |
 | `channels` | `void channels` | List channels/groups |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
 | `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |
@@ -133,13 +136,15 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 |------|----------------|-------------|
 | `send` | `void send` | Send a message. Optional Gmail-only `cc` / `bcc` (comma-separated) and `signature` / `signature_from` (append the account HTML send-as signature). With `via: "ntfy"`, `to` is optional and `priority`, `click` and `tags` are available |
 | `reply` | `void reply` | Reply to a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` |
-| `react` | `void react` | Add an emoji reaction (`emoji`), or remove yours (`remove: true`, with `emoji` on Slack). Slack, WhatsApp and Telegram; an error on other services |
+| `react` | `void react` | Add an emoji reaction (`emoji`), or remove yours (`remove: true`, with `emoji` on Slack and LinkedIn). Slack, WhatsApp, Telegram and LinkedIn; an error on other services. On LinkedIn, `remote_pending: true` means that `void sync` makes it later |
 | `edit` | `void edit` | Edit a message you sent on Slack, WhatsApp or Telegram. Accepts void message IDs or Slack permalinks; `connection` is for Slack only. Returns `id`, the void ID, and `message_id`, which is the `ts` of a Slack message. For a hook, a Slack message needs `edit` or `slack edit` in `commands`, any other `edit` |
 | `delete` | `void delete` | Delete a message you sent on Slack, WhatsApp or Telegram, for everyone, or only for you with `for_me: true` (Telegram private chats and small groups) |
 | `forward` | `void forward` | Forward a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` (signature sits between comment and quote) |
 | `archive` | `void archive` | Archive by IDs or bulk `--before` |
 | `unarchive` | `void unarchive` | Put archived messages back in the inbox |
 | `mute` | `void mute` | Mute/unmute conversations |
+
+`file` on `send` / `reply` is a path, or a list of paths for several files (see [Files](commands.md#files)). Stdin (`-`) is refused, also through `run`.
 
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
 
