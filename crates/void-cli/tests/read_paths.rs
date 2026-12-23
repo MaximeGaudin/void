@@ -131,3 +131,49 @@ fn inbox_hides_muted_and_archived_unless_asked() {
     assert!(bodies(&inbox_json(&sb, &["--include-muted"])).contains("ZEBRAFISH"));
     assert!(bodies(&inbox_json(&sb, &["--all"])).contains("QUOKKA"));
 }
+
+/// `void message`: inbox rows plus the conversation name, in argument order,
+/// for archived, snoozed and muted messages too; an unknown id fails alone.
+#[test]
+fn message_reads_by_id_whatever_the_state() {
+    let sb = SeededStore::new();
+    let inbox = inbox_json(&sb, &[]);
+    let db = sb.db();
+    db.update_conversation_mute("c-dm", true).unwrap();
+    db.mark_message_archived_with_context("m2").unwrap();
+    let m2 = db.get_message("m2").unwrap().unwrap();
+    db.snooze_message(&m2, 1_700_000_300, 2_000_000_000)
+        .unwrap();
+    drop(db);
+
+    let read = |args: &[&str]| {
+        let out = sb.cmd().arg("message").args(args).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json envelope");
+        (out.status.success(), v)
+    };
+
+    let (ok, v) = read(&["m2", "m1"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["error"], serde_json::Value::Null);
+    let rows = v["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "m2");
+    assert_eq!(rows[0]["conversation_name"], "general-announcements");
+    assert_eq!(rows[0]["is_archived"], true);
+    assert_eq!(rows[0]["snoozed_until"], "2033-05-18T03:33:20Z");
+    let mut m1 = rows[1].clone();
+    assert_eq!(
+        m1.as_object_mut().unwrap().remove("conversation_name"),
+        Some("Direct With Alice".into())
+    );
+    assert_eq!(m1, inbox["data"][0], "same object as in the inbox");
+
+    let (ok, v) = read(&["nope", "m1", "nada", "m2"]);
+    assert!(!ok, "{v}");
+    assert_eq!(v["error"], "2 of 4 item(s) failed");
+    assert_eq!(v["data"][0]["message_id"], "nope");
+    assert_eq!(v["data"][0]["error"], "Message not found: nope");
+    assert_eq!(v["data"][1]["id"], "m1");
+    assert_eq!(v["data"][2]["message_id"], "nada");
+    assert_eq!(v["data"][3]["id"], "m2");
+}

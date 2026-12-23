@@ -597,6 +597,7 @@ mod tests {
             ("inbox", No),
             ("conversations", No),
             ("messages", No),
+            ("message", No),
             ("contacts", No),
             ("channels", No),
             ("search", No),

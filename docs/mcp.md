@@ -118,6 +118,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `inbox` | `void inbox` | Recent unarchived messages |
 | `conversations` | `void conversations` | List conversations |
 | `messages` | `void messages` | Messages in a conversation or connector |
+| — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
 | `search` | `void search` | FTS5 search across messages |
 | `contacts` | `void contacts` | List contacts |
 | `channels` | `void channels` | List channels/groups |

@@ -197,6 +197,7 @@ fn check_run_command(command: &crate::Command) -> anyhow::Result<()> {
         | Command::Inbox(_)
         | Command::Conversations(_)
         | Command::Messages(_)
+        | Command::Message(_)
         | Command::Contacts(_)
         | Command::Channels(_)
         | Command::Search(_)
@@ -248,6 +249,11 @@ mod tests {
     #[test]
     fn validate_rejects_sync_daemon() {
         assert!(validate_run_args(&["sync".into(), "--daemon".into()]).is_err());
+    }
+
+    #[test]
+    fn validate_allows_reading_messages_by_id() {
+        assert!(validate_run_args(&["message".into(), "m1".into(), "m2".into()]).is_ok());
     }
 
     #[test]
