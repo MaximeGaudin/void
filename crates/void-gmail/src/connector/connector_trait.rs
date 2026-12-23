@@ -356,7 +356,8 @@ impl Connector for GmailConnector {
             orig.html_body_attachment_id(),
             orig.body_charset("text/html").as_deref(),
         )
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
         let text_body = super::api_methods::resolve_body_part(
             &api,
             external_id,
@@ -364,7 +365,8 @@ impl Connector for GmailConnector {
             orig.text_body_attachment_id(),
             orig.body_charset("text/plain").as_deref(),
         )
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
 
         let (mut body, mut is_html) = build_forward_body(
             options.comment,

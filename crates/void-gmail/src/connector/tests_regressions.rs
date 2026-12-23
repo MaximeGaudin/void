@@ -1258,3 +1258,47 @@ async fn a_due_refresh_waits_for_the_history_but_not_for_ever() {
     c.sync_then_refresh(&db, &mut refresh).await;
     assert!(!refresh.due && db.get_message("gmail-m1").unwrap().is_some());
 }
+
+// GP-8: a body that cannot be downloaded now is retried instead of leaving
+// the snippet for good; one that never will be does not hold the cursor.
+#[tokio::test]
+async fn a_failed_body_download_is_retried_only_when_it_may_work() {
+    let snippet_only = |answer| async move {
+        let server = MockServer::start().await;
+        history_with_m1(&server).await;
+        let m1 = serde_json::json!({
+            "id": "m1", "threadId": "t1", "snippet": "First 100 chars only...",
+            "internalDate": "1741700000000", "labelIds": ["INBOX"],
+            "payload": {"mimeType": "text/html",
+                "headers": [{"name": "From", "value": "a@b.c"}],
+                "body": {"attachmentId": "ATT1", "size": 90000}}});
+        mount_message(&server, "m1", m1).await;
+        Mock::given(method("GET"))
+            .and(path("/gmail/v1/users/me/messages/m1/attachments/ATT1"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        db.set_sync_state("gmail", "history_id", "100").unwrap();
+        let synced = connector(&server, no_store()).incremental_sync(&db).await;
+        let cursor = db.get_sync_state("gmail", "history_id").unwrap().unwrap();
+        (synced.is_ok(), cursor, db.get_message("gmail-m1").unwrap())
+    };
+
+    let (ok, cursor, stored) = snippet_only(ResponseTemplate::new(503)).await;
+    assert!(!ok && stored.is_none());
+    assert_eq!(cursor, "100");
+
+    for answer in [
+        google_error(404, "notFound", "gone"),
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": "%%%", "size": 3})),
+    ] {
+        let (ok, cursor, stored) = snippet_only(answer).await;
+        assert!(ok);
+        assert_eq!(cursor, "200");
+        let stored = stored.unwrap();
+        assert_eq!(stored.body.as_deref(), Some("First 100 chars only..."));
+        // Not served as the full body by `gmail thread`.
+        assert!(!super::store::stored_body_is_complete(&stored));
+    }
+}

@@ -214,6 +214,7 @@ impl GmailConnector {
             }
             match result {
                 Ok(msg) => {
+                    // Not stored: the next refresh lists it as new again.
                     self.store_fetched(db, renewed.as_ref().unwrap_or(api), &msg)
                         .await?;
                 }
@@ -302,6 +303,12 @@ impl GmailConnector {
                                     continue;
                                 }
 
+                                if !self.store_fetched(db, api, &msg).await? {
+                                    transient_failures += 1;
+                                    continue;
+                                }
+                                arrived += 1;
+
                                 let from = msg.get_header("From").unwrap_or_default();
                                 let sender = parse_email_name(&from);
                                 let subject = msg
@@ -321,8 +328,6 @@ impl GmailConnector {
                                     self.account_id(),
                                     time,
                                 );
-                                self.store_fetched(db, api, &msg).await?;
-                                arrived += 1;
                             }
                             Err(e) => {
                                 warn!(message_id = %item.message.id, "failed to fetch: {e}");
@@ -362,8 +367,11 @@ impl GmailConnector {
                         if item.label_ids.iter().any(|l| l == "INBOX") {
                             match api.get_message(&item.message.id).await {
                                 Ok(msg) => {
-                                    self.store_fetched(db, api, &msg).await?;
-                                    debug!(message_id = %item.message.id, "stored (INBOX label added)");
+                                    if self.store_fetched(db, api, &msg).await? {
+                                        debug!(message_id = %item.message.id, "stored (INBOX label added)");
+                                    } else {
+                                        transient_failures += 1;
+                                    }
                                 }
                                 Err(e) => {
                                     warn!(message_id = %item.message.id, "failed to re-fetch: {e}");
@@ -413,12 +421,16 @@ impl GmailConnector {
     /// that Gmail moved out of line (large bodies carry an `attachmentId`
     /// instead of `data`). Without this, long mail was stored as its
     /// ~100-character snippet.
+    ///
+    /// Returns `false`, and stores nothing, when a body part cannot be
+    /// downloaded for a reason that may clear: a stored message is not
+    /// fetched again. After any other failure the snippet stands in for it.
     pub(crate) async fn store_fetched(
         &self,
         db: &Database,
         api: &GmailApiClient,
         msg: &GmailMessage,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let id = msg.id.as_deref().unwrap_or_default();
         let fetch = |inline, attachment_id, mime: &'static str| {
             let charset = msg.body_charset(mime);
@@ -431,21 +443,34 @@ impl GmailConnector {
                     charset.as_deref(),
                 )
                 .await
-                .unwrap_or_else(|e| {
+                .or_else(|e| {
                     warn!(message_id = %id, "gmail: {mime} body not fetched: {e}");
-                    None
+                    if is_transient(&e) {
+                        Err(e)
+                    } else {
+                        Ok(None)
+                    }
                 })
             }
         };
         let text = fetch(msg.text_body(), msg.text_body_attachment_id(), "text/plain").await;
+        let Ok(text) = text else { return Ok(false) };
         // The HTML part is only needed when there is no text part.
         let html = match msg.html_body() {
             Some(inline) => Some(inline),
-            None if text.is_none() => fetch(None, msg.html_body_attachment_id(), "text/html").await,
+            None if text.is_none() => {
+                match fetch(None, msg.html_body_attachment_id(), "text/html").await {
+                    Ok(html) => html,
+                    Err(_) => return Ok(false),
+                }
+            }
             None => None,
         };
-        let has_html = html.is_some() || msg.html_body_attachment_id().is_some();
-        self.store_message_with_bodies(db, msg, text, html, has_html)
+        // Marks the stored body as complete: not when it is only the snippet.
+        let has_html =
+            html.is_some() || (text.is_some() && msg.html_body_attachment_id().is_some());
+        self.store_message_with_bodies(db, msg, text, html, has_html)?;
+        Ok(true)
     }
 
     /// Store a message using only its inline body parts.
