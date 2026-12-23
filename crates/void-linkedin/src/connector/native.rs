@@ -21,7 +21,7 @@ use super::{invitations, native_history, native_invitations, native_posts};
 use crate::error::LinkedInError;
 use crate::voyager::{
     self, mime_type_of, random_up_to, ApiReport, Category, Me, OutgoingFile, Recipient,
-    VoyagerClient, MAX_UPLOAD_BYTES,
+    VoyagerClient, LIMITED, MAX_UPLOAD_BYTES,
 };
 use crate::CONNECTOR_ID;
 
@@ -144,9 +144,16 @@ impl Connector for NativeLinkedInConnector {
             &self.health,
             "beta; LinkedIn cookies found",
         );
-        if let Err(e) = checked {
-            status.ok = false;
-            status.message = e.to_string();
+        match checked {
+            Ok(()) => {}
+            // void's own limits: a long sync goes on later.
+            Err(e @ LinkedInError::Paused { reason, .. }) if reason != LIMITED => {
+                status.message = format!("{}; {e}", status.message);
+            }
+            Err(e) => {
+                status.ok = false;
+                status.message = e.to_string();
+            }
         }
         let report = ApiReport::load(&self.cookies_file);
         if let Some(warning) = report.warning() {
@@ -1072,6 +1079,35 @@ pub(super) mod tests {
         ] {
             let err = reply(id).await.unwrap_err().to_string();
             assert!(err.contains(expected), "{id}: {err}");
+        }
+    }
+
+    /// A first sync reaches the hourly limit: nothing is wrong. A pause that
+    /// LinkedIn caused is.
+    #[tokio::test]
+    async fn only_a_pause_of_linkedin_is_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = dir.path().join("cookies");
+        std::fs::write(&cookies, "li_at=a; JSESSIONID=b").unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let c = NativeLinkedInConnector::new("li", &cookies, 60, 15);
+        for (state, ok, message) in [
+            (
+                json!({"requests": vec![now; 40]}),
+                true,
+                "hourly request limit",
+            ),
+            (
+                json!({"paused_until": now + HOUR_MS}),
+                false,
+                "LinkedIn limited",
+            ),
+        ] {
+            let file = dir.path().join("cookies.limits.json");
+            std::fs::write(file, state.to_string()).unwrap();
+            let status = c.health_check().await.unwrap();
+            assert_eq!(status.ok, ok, "{}", status.message);
+            assert!(status.message.contains(message), "{}", status.message);
         }
     }
 

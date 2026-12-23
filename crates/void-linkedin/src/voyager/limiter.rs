@@ -18,6 +18,10 @@ use crate::error::LinkedInError;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
+/// Reason of a pause LinkedIn caused. The others are void's own limits, which
+/// a long sync reaches when all is well.
+pub const LIMITED: &str = "after LinkedIn limited a request";
+
 /// Suffix of the file locked while the state changes.
 const LOCK_FILE: &str = "limits.lock";
 
@@ -120,10 +124,7 @@ impl Limiter {
             }
         }
         if self.state.paused_until > now {
-            return Err(wait_error(
-                "after LinkedIn limited a request",
-                self.state.paused_until - now,
-            ));
+            return Err(wait_error(LIMITED, self.state.paused_until - now));
         }
         let (made, caps) = match usage {
             Use::FollowUp => return Ok(()),
