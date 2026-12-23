@@ -45,6 +45,8 @@ const DEFAULT_BACKFILL_DAYS: i64 = 15;
 
 /// What could not be read is asked for again after this long, not at each poll.
 const UNREADABLE_RETRY_MS: i64 = 6 * HOUR_MS;
+/// How many times that wait doubles for the same messages: up to two days.
+const MAX_DOUBLINGS: u32 = 3;
 /// Failures in a row, of the same conversation or of different ones, that are
 /// no longer put down to chance.
 const TOO_MANY_FAILURES: u32 = 3;
@@ -58,10 +60,8 @@ const FROM_KEY: &str = "linkedin_native_from_";
 const REST_KEY: &str = "linkedin_native_rest_";
 const SHOWN_KEY: &str = "linkedin_native_shown_";
 
-/// A conversation cut after that many pages goes on from there, even if some
-/// messages could not be read: starting over could take all the requests of
-/// each hour, and never end.
-const MANY_PAGES: u32 = 10;
+/// See [`Walk::listening_since`].
+const LISTENING_KEY: &str = "linkedin_native_listening_since_ms";
 
 /// Pages of older archived conversations looked at each day, to find those
 /// archived on LinkedIn since void read them.
@@ -482,8 +482,10 @@ pub(super) enum Synced {
     /// No activity since the last time: nothing was requested.
     Unchanged,
     Read,
-    /// Void does not understand some messages; it is read again later.
+    /// Void does not understand some messages; they are read again later.
     Partly,
+    /// It could not be read several times: it is left alone for some hours.
+    LeftAlone,
     /// The request failed; it is made again at the next poll.
     Failed,
     /// The history has no request left to spare; it goes on later.
@@ -492,26 +494,64 @@ pub(super) enum Synced {
 
 /// Messages of a conversation still to read, after a walk that was cut.
 /// Times in epoch milliseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Rest {
     before: i64,
     since: i64,
     /// Left by the reading of the history, which only uses spare requests.
     #[serde(default)]
     history: bool,
-    /// Messages that came since the conversation was last read.
+    /// The messages from then on are news. Without it, all are history.
     #[serde(default)]
-    news: bool,
+    news_from: Option<i64>,
+    /// How many times it was read in vain: it has messages that void does not
+    /// understand.
+    #[serde(default)]
+    tries: u32,
+    /// When it was, the last time.
+    #[serde(default)]
+    tried_at: i64,
+}
+
+/// How long to leave alone what was read in vain that many times.
+pub(super) fn unreadable_wait(times: u32) -> i64 {
+    UNREADABLE_RETRY_MS << times.saturating_sub(1).min(MAX_DOUBLINGS)
+}
+
+impl Rest {
+    fn is_unreadable(&self) -> bool {
+        self.tries > 0
+    }
+
+    /// Whether to read it again: after longer each time, or if void was updated
+    /// since. That is when it starts.
+    fn is_due(&self, memory: &Memory) -> bool {
+        // The period is walked again at about the same time.
+        !self.is_unreadable()
+            || self.tried_at <= memory.started
+            || self.tried_at + unreadable_wait(self.tries) - HOUR_MS <= now_ms()
+    }
 }
 
 /// What the daemon remembers from a poll to the next, until it stops.
-#[derive(Default)]
 pub(super) struct Memory {
+    /// When it started.
+    started: i64,
     /// Whether this poll read the focused inbox to its end.
     inbox_read: AtomicBool,
     /// Conversations that could not be read: failures in a row, and when to
     /// try again. One of them must not stop the others.
     trouble: Mutex<HashMap<String, (u32, i64)>>,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            started: now_ms(),
+            inbox_read: AtomicBool::new(false),
+            trouble: Mutex::default(),
+        }
+    }
 }
 
 impl Memory {
@@ -552,17 +592,6 @@ struct Reading<'a> {
     history: bool,
     /// Whether nothing of it was read before.
     first: bool,
-    /// Messages before that time are history, whenever they are read.
-    news_from: i64,
-}
-
-/// What a reading leaves.
-#[derive(Clone, Copy)]
-enum Left {
-    Nothing,
-    Rest(Rest),
-    /// Void does not understand some messages: all is read again later.
-    Unreadable,
 }
 
 /// Conversations whose request failed during a walk.
@@ -632,6 +661,7 @@ impl Walk<'_> {
                 self.forget_deleted(window_start(backfill_days))?;
             }
         }
+        self.listening_since()?;
         // History, not news.
         void_core::hooks::without_hooks(native_history::run(self, backfill_days)).await
     }
@@ -761,7 +791,7 @@ impl Walk<'_> {
                             self.follow_archive(conversation)?;
                         }
                     }
-                    Synced::Partly => complete = false,
+                    Synced::Partly | Synced::LeftAlone => complete = false,
                 }
             }
             // A message request answered on LinkedIn gets no new activity.
@@ -920,7 +950,7 @@ impl Walk<'_> {
         let now = now_ms();
         let waits = |(_, until): &(u32, i64)| *until > now;
         if self.memory.trouble().get(id).is_some_and(waits) {
-            return Ok(Synced::Partly);
+            return Ok(Synced::LeftAlone);
         }
         let result = self
             .sync_conversation(conversation, category, oldest, history)
@@ -974,10 +1004,13 @@ impl Walk<'_> {
         let seen = self.number(&seen_key)?.unwrap_or(0);
         let first = seen == 0;
         let rewind = history && !first && self.is_larger_window(&from_key, oldest)?;
-        let is_news = first && conversation.last_activity_at > days_ago(1);
+        let is_news = history && first && self.is_missed(conversation)?;
         let mut rests = self.rests(id)?;
-        let is_mine = |rest: &Rest| history || !rest.history;
-        let has_rest = rests.iter().any(is_mine);
+        // The walks read again what void did not understand in the history.
+        let is_mine = |rest: &Rest| history == (rest.history && !rest.is_unreadable());
+        let is_due = |rest: &Rest| is_mine(rest) && rest.is_due(self.memory);
+        let has_rest = rests.iter().any(is_due);
+        let is_partial = |rests: &[Rest]| rests.iter().any(|r| is_mine(r) && r.is_unreadable());
         if history && (is_news || !first && !rewind && !has_rest) {
             return Ok(Synced::Unchanged);
         }
@@ -988,20 +1021,26 @@ impl Walk<'_> {
             category,
             history,
             first,
-            news_from: if first { self.last_walk(category)? } else { 0 },
         };
         let newer = !(history && !first) && seen < conversation.last_activity_at;
         if !newer && !rewind && !has_rest {
-            return Ok(Synced::Unchanged);
+            return Ok(match is_partial(&rests) {
+                true => Synced::Partly,
+                false => Synced::Unchanged,
+            });
         }
 
         if newer || rewind {
             let span = if rewind {
+                // Not the new messages that the walk has yet to read.
+                let news = rests
+                    .iter()
+                    .filter_map(|rest| Some(rest.news_from?.max(rest.since)));
                 Rest {
-                    before: seen + 1,
+                    before: news.min().unwrap_or(seen + 1),
                     since: oldest,
                     history,
-                    news: false,
+                    ..Rest::default()
                 }
             } else {
                 Rest {
@@ -1009,19 +1048,19 @@ impl Walk<'_> {
                     before: now_ms().max(conversation.last_activity_at + 1000),
                     since: oldest.max(seen.saturating_sub(OVERLAP_MS)),
                     history,
-                    news: !first,
+                    news_from: match (history, first) {
+                        (true, _) => None,
+                        (_, true) => Some(self.listening_since()?),
+                        // All of it: what was read before is stored.
+                        (_, false) => Some(0),
+                    },
+                    ..Rest::default()
                 }
             };
             let (left, stopped) = self.read(&reading, span, rewind).await?;
             // Only once all is stored: a walk stopped before reads it again.
-            match left {
-                Left::Unreadable => return stopped.map_or(Ok(Synced::Partly), Err),
-                Left::Nothing => {}
-                Left::Rest(rest) => {
-                    rests.push(rest);
-                    self.set_rests(id, &rests)?;
-                }
-            }
+            rests.extend(&left);
+            self.set_rests(id, &rests)?;
             if first || rewind {
                 self.set_number(&from_key, oldest)?;
             }
@@ -1031,49 +1070,69 @@ impl Walk<'_> {
             if let Some(e) = stopped {
                 return Err(e);
             }
-            if matches!(left, Left::Rest(_)) {
+            if left.iter().any(|rest| !rest.is_unreadable()) {
                 return Ok(Synced::Cut);
             }
         }
 
-        while let Some(i) = rests.iter().rposition(is_mine) {
-            if history && !self.client.has_spare_reads().await {
-                return Ok(Synced::Cut);
+        // What was read in vain comes last, and only if nothing else was read.
+        let mut has_read = newer || rewind;
+        for again in [false, true] {
+            if again && has_read {
+                break;
             }
-            let read = self.read(&reading, rests[i], true);
-            let (left, stopped) = if rests[i].news {
-                read.await?
-            } else {
-                void_core::hooks::without_hooks(read).await?
-            };
-            match left {
-                Left::Unreadable => return stopped.map_or(Ok(Synced::Partly), Err),
-                Left::Nothing => {
-                    rests.remove(i);
+            // Most recent first.
+            for i in (0..rests.len()).rev() {
+                let rest = rests[i];
+                if rest.is_unreadable() != again || !is_due(&rest) {
+                    continue;
                 }
-                Left::Rest(rest) => rests[i] = rest,
-            }
-            self.set_rests(id, &rests)?;
-            if let Some(e) = stopped {
-                return Err(e);
-            }
-            if matches!(left, Left::Rest(_)) {
-                return Ok(Synced::Cut);
+                if history && !self.client.has_spare_reads().await {
+                    return Ok(Synced::Cut);
+                }
+                let (left, stopped) = self.read(&reading, rest, true).await?;
+                has_read = true;
+                rests.splice(i..=i, left.iter().copied());
+                self.set_rests(id, &rests)?;
+                if let Some(e) = stopped {
+                    return Err(e);
+                }
+                if left.iter().any(|rest| !rest.is_unreadable()) {
+                    return Ok(Synced::Cut);
+                }
             }
         }
-        Ok(Synced::Read)
+        Ok(match is_partial(&rests) {
+            true => Synced::Partly,
+            false => Synced::Read,
+        })
     }
 
-    /// When the list was last read to its end. A conversation of the period
-    /// before, that void does not know, is one the history has yet to read.
-    fn last_walk(&self, category: Category) -> anyhow::Result<i64> {
-        let mut parts = SCHEDULE.iter();
-        let list = parts.find(|s| s.part == Part::Conversations(category));
-        let mark = match list {
-            Some(list) => self.number(&format!("{}_after_ms", list.key))?,
-            None => None,
+    /// Since when messages are new, and not history: the end of the first walk.
+    /// In a conversation void does not know, which it may have missed for a
+    /// while, nothing since then was seen.
+    fn listening_since(&self) -> anyhow::Result<i64> {
+        if let Some(since) = self.number(LISTENING_KEY)? {
+            return Ok(since);
+        }
+        let mut marks = Vec::new();
+        for schedule in &SCHEDULE {
+            if matches!(schedule.part, Part::Conversations(_)) {
+                marks.extend(self.number(&format!("{}_after_ms", schedule.key))?);
+            }
+        }
+        let Some(first) = marks.into_iter().min() else {
+            return Ok(days_ago(1));
         };
-        Ok(mark.unwrap_or_else(|| days_ago(1)))
+        self.set_number(LISTENING_KEY, first)?;
+        Ok(first)
+    }
+
+    /// Whether the walks read a conversation void does not know when they see
+    /// it. The others are left to `native_history`.
+    fn is_missed(&self, conversation: &voyager::Conversation) -> anyhow::Result<bool> {
+        let since = self.listening_since()?.max(days_ago(DEFAULT_BACKFILL_DAYS));
+        Ok(conversation.last_activity_at >= since)
     }
 
     fn rests(&self, id: &str) -> anyhow::Result<Vec<Rest>> {
@@ -1095,9 +1154,10 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// Read and store the messages of `span`, most recent page first. When it
-    /// has to stop after the first page, what was read is stored, and the
-    /// error, if there is one, comes with the rest.
+    /// Read and store the messages of `span`, most recent page first. Returns
+    /// what is left of it, the oldest last: what void does not understand, and
+    /// what it did not read when it had to stop after the first page. The error
+    /// that stopped it, if there is one, comes with it.
     ///
     /// `old`: they are read after more recent ones, and change nothing of
     /// where the conversation is.
@@ -1106,13 +1166,12 @@ impl Walk<'_> {
         reading: &Reading<'_>,
         span: Rest,
         old: bool,
-    ) -> anyhow::Result<(Left, Option<anyhow::Error>)> {
+    ) -> anyhow::Result<(Vec<Rest>, Option<anyhow::Error>)> {
         let urn = &reading.conversation.entity_urn;
         let mut messages = Vec::new();
         let mut page = self.client.messages_before(urn, span.before).await?;
         let mut cursor: Option<String> = None;
         let mut skipped = 0;
-        let mut pages = 1;
         let mut is_cut = false;
         let mut stopped = None;
         loop {
@@ -1133,7 +1192,6 @@ impl Walk<'_> {
             match self.client.messages_previous(urn, &previous).await {
                 Ok(next) => {
                     page = next;
-                    pages += 1;
                 }
                 Err(e) => {
                     is_cut = true;
@@ -1146,24 +1204,28 @@ impl Walk<'_> {
         messages.sort_by_key(|m| m.delivered_at);
         let first = messages.first().map(|m| m.delivered_at);
         self.store_messages(reading, &messages, span, old)?;
-        let goes_on = is_cut && pages >= MANY_PAGES;
-        if skipped > 0 && goes_on {
-            tracing::warn!(
-                skipped,
-                "LinkedIn messages that void cannot read are left out"
-            );
-        }
-        let left = if skipped > 0 && !goes_on {
-            Left::Unreadable
-        } else if is_cut {
-            Left::Rest(Rest {
-                // Again those of that millisecond, but always further.
-                before: first.map_or(span.before, |at| at + 1).min(span.before - 1),
-                ..span
-            })
+        let read_from = if is_cut {
+            // Again those of that millisecond, but always further.
+            first.map_or(span.before, |at| at + 1).min(span.before - 1)
         } else {
-            Left::Nothing
+            span.since
         };
+        let mut left = Vec::new();
+        if skipped > 0 {
+            left.push(Rest {
+                since: read_from.max(span.since),
+                tries: span.tries + 1,
+                tried_at: now_ms(),
+                ..span
+            });
+        }
+        if is_cut {
+            left.push(Rest {
+                before: read_from,
+                tries: 0,
+                ..span
+            });
+        }
         Ok((left, stopped))
     }
 
@@ -1198,7 +1260,10 @@ impl Walk<'_> {
             let own = message.sender.id() == self.me.id();
             // It came once the list was read, which says nothing about it.
             let since_list = message.delivered_at > conversation.last_activity_at + 1000;
-            let archived = if old && span.news && !own {
+            let is_news = span
+                .news_from
+                .is_some_and(|from| message.delivered_at >= from);
+            let archived = if old && is_news && !own {
                 // As the more recent ones, unless the user archived them since.
                 out_of_inbox
             } else if old || own {
@@ -1207,10 +1272,10 @@ impl Walk<'_> {
                 hidden && !since_list
             };
             let store = || self.store(message, reading.conv, conversation, archived, &participants);
-            let new = if message.delivered_at < reading.news_from {
-                void_core::hooks::without_hooks_sync(store)?
-            } else {
+            let new = if is_news {
                 store()?
+            } else {
+                void_core::hooks::without_hooks_sync(store)?
             };
             if new && !archived {
                 out_of_inbox = false;

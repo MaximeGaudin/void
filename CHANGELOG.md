@@ -127,6 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, `void unarchive` while the sync reads the archived conversations is no longer undone by it.
 - **LinkedIn** — without Unipile, `void setup` and a running sync no longer overwrite each other's session when they save it at the same moment.
 - **LinkedIn** — without Unipile, a conversation that only holds a message void does not understand no longer pauses all LinkedIn requests for two hours, each day.
+- **LinkedIn** — without Unipile, `new_message` hooks no longer miss new messages: those of a conversation new to void that is read in several goes, or that could not be read for a day, and those left for later when the history was read meanwhile.
+- **LinkedIn** — without Unipile, messages void does not understand are read again alone, after longer each time (6 hours to two days), instead of the whole conversation with them. The older messages of such a conversation, and its new ones, are now all read.
 - **LinkedIn** — without Unipile, a message that came just before a poll is no longer missed when the clock of the computer is late.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
 

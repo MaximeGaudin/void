@@ -197,8 +197,9 @@ async fn read_page(
             .await?;
         match synced {
             Synced::Cut => return Ok(false),
-            Synced::Partly => pass.complete = false,
-            Synced::Unchanged | Synced::Read | Synced::Failed => {}
+            Synced::LeftAlone => pass.complete = false,
+            // The walks read again what void does not understand.
+            Synced::Unchanged | Synced::Read | Synced::Partly | Synced::Failed => {}
         }
     }
     if ctx.memory.count(&failures) {
