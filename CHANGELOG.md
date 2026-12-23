@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
 ### Added
 
 - **WhatsApp** — messages carry the sender's profile picture in `sender_avatar_url`, and conversations the contact's or group's in `metadata.avatar_url` (#168). Pictures are fetched in the background by `void sync`, a few at a time, and their links, which expire, are renewed; a changed picture shows within 3 days.

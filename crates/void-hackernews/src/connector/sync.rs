@@ -57,7 +57,7 @@ pub(super) async fn run_sync(
 /// The conversation (thread) of one story.
 ///
 /// Its external id starts with the one of the single feed conversation used
-/// before 1.0.2 (`hackernews_<connection>_feed`). `ignore_conversations`
+/// before 1.1.0 (`hackernews_<connection>_feed`). `ignore_conversations`
 /// patterns match a part of it, so muting that value silences every story, and
 /// a feed muted before the upgrade stays muted.
 fn build_story_conversation(
@@ -85,7 +85,7 @@ fn build_story_conversation(
     }
 }
 
-/// Move the stories stored in the single feed conversation (before 1.0.2) to
+/// Move the stories stored in the single feed conversation (before 1.1.0) to
 /// one conversation each, then drop the empty feed. Messages keep their ids,
 /// so nothing comes back as new and no hook fires. Does nothing once the feed
 /// conversation is gone; an interrupted run is completed by the next one.
