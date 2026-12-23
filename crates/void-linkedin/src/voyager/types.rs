@@ -41,6 +41,8 @@ pub struct Conversation {
     pub group_chat: bool,
     pub read: Option<bool>,
     pub unread_count: Option<i64>,
+    /// `PENDING`: a message request, which a reply has to accept.
+    pub state: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub conversation_participants: Vec<Participant>,
 }
@@ -271,6 +273,14 @@ pub struct Artifact {
     pub width: i64,
     #[serde(deserialize_with = "nullable")]
     pub file_identifying_url_path_segment: String,
+}
+
+/// Response to a sent message.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Sent {
+    #[serde(deserialize_with = "nullable")]
+    pub value: Message,
 }
 
 /// Response of `/voyager/api/me`.

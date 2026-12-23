@@ -12,7 +12,7 @@ Most connectors need nothing but that wizard. Slack, Reddit, GitHub, Circleback 
 | [Slack](#slack) | Slack app tokens | Socket Mode WebSocket (push) |
 | [Gmail](#gmail--google-calendar) | Built-in OAuth (or your own) | `history.list` polling |
 | [Google Calendar](#gmail--google-calendar) | Built-in OAuth (or your own) | `syncToken` polling |
-| [LinkedIn](#linkedin-unipile) | Unipile API key, or [browser session](#without-unipile-beta-read-only) (beta, read-only) | API polling |
+| [LinkedIn](#linkedin-unipile) | Unipile API key, or [browser session](#without-unipile-beta) (beta) | API polling |
 | [Hacker News](#hacker-news) | None — public API | HN API polling |
 | [Google News](#google-news) | None — public RSS | Google News RSS polling |
 | [Reddit](#reddit) | Reddit app OAuth | Reddit API polling |
@@ -124,9 +124,9 @@ Send messages with `void send --via linkedin --to <chat-id-or-linkedin-member-id
 
 In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs. A poll skips a post whose comment count is unchanged since its last full read; each post is read in full again at least every `linkedin_full_comment_walk_hours` (default 6), since the count may not include replies.
 
-### Without Unipile (beta, read-only)
+### Without Unipile (beta)
 
-void can read LinkedIn messages with your own browser session instead of Unipile. It uses the private API of linkedin.com, ported from [mautrix-linkedin](https://github.com/mautrix/linkedin).
+void can read and send LinkedIn messages with your own browser session instead of Unipile. It uses the private API of linkedin.com, ported from [mautrix-linkedin](https://github.com/mautrix/linkedin).
 
 > **Beta:** this mode is new and may miss messages or stop working when LinkedIn changes its API.
 
@@ -145,10 +145,13 @@ The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable 
 
 Conversation ids differ from Unipile's: a connection that changes mode keeps its old conversations and gets new ones.
 
+Reply with `void reply`, or start a conversation with `void send --via linkedin --to <member id>` (`ACo…`). Replying to a message request accepts it. void never sends a message twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
+
 Limits, which cannot be raised in the configuration:
 
 - one request at a time, 5 to 12 seconds apart;
 - at most 40 requests per hour and 250 per day; a long first sync stops there and resumes later;
+- at most 20 messages sent per hour and 80 per day, counted apart so that a long sync does not hold back a reply;
 - one inbox poll every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new;
 - if LinkedIn limits a request, a pause of 2 hours, doubled each time in a row up to 48;
 - if LinkedIn refuses the session, no request until you re-authenticate.
@@ -157,7 +160,7 @@ This state is kept in the store, so a restart does not reset it.
 
 LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When messages can no longer be read, `void inbox`, `void doctor` and the sync log say so, requests pause, and nothing is marked as synced: the messages come once void is updated. Smaller changes only show in `void doctor`. With a remote store, the warning of `void inbox` does not reach the client yet: check `void doctor` and the sync log on the server. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` in the store directory; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
 
-Not supported: sending, attachments (only their type and name are shown), post comments, archived and "Other" conversations.
+Not supported: sending files, quoting the message replied to, attachments (only their type and name are shown), post comments, archived and "Other" conversations.
 
 ## Hacker News
 

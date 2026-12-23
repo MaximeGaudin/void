@@ -9,7 +9,7 @@
 //! every response and says what no longer matches.
 //!
 //! The API is undocumented and LinkedIn does not allow automated access to
-//! it. This port only reads: it never sends, marks as read or acknowledges,
+//! it. It never marks as read or acknowledges, and only sends what the user asks,
 //! and [`limiter`] bounds every request it makes.
 
 mod client;
@@ -22,7 +22,7 @@ mod session;
 mod shape;
 mod types;
 
-pub use client::{VoyagerClient, BASE_URL};
+pub use client::{Recipient, VoyagerClient, BASE_URL};
 pub(crate) use limiter::random_up_to;
 pub use limiter::Limits;
 pub use report::{sidecar_files, ApiReport};
