@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WhatsApp** — without the daemon, a second send, reply, reaction or download from the same `void mcp` no longer fails with "WhatsApp disconnected before connecting". The connection is closed after each one, so it cannot disturb a daemon started later.
 - **WhatsApp** — a quoted reply (`void reply --in-thread`) carries the author and the text of the message it quotes.
 - **WhatsApp** — the reactions of messages imported with the history are imported too.
+- **WhatsApp** — a note to yourself deleted or edited on the phone is updated in void too when WhatsApp names the conversation by your phone number, and such notes no longer land in a second conversation.
 - **WhatsApp** — history received while messages arrive no longer resets the name, date and unread count of a conversation.
 - **WhatsApp** — group messages that WhatsApp sends again together with an encryption key are no longer dropped.
 - **iMessage** — a reaction with an emoji of your choice is stored with that emoji instead of the word `emoji`.

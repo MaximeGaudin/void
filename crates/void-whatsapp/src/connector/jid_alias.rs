@@ -120,7 +120,7 @@ pub(super) fn lookup(db: &Database, connection_id: &str, jid: &str) -> Option<St
         .flatten()
 }
 
-fn conversation_exists(db: &Database, connection_id: &str, jid: &str) -> bool {
+pub(super) fn conversation_exists(db: &Database, connection_id: &str, jid: &str) -> bool {
     db.get_conversation(&format!("wa_{connection_id}_{jid}"))
         .ok()
         .flatten()
