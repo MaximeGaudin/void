@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use void_core::models::MessageContent;
 use wa_rs::client::Client;
 use wa_rs::send::SendOptions;
@@ -12,7 +12,7 @@ use wa_rs_proto::whatsapp::ContextInfo;
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, upload_and_build_media_message};
-use super::send::{build_wa_message, normalize_recipient, parse_jid};
+use super::send::{address_dm_by_phone, build_wa_message, normalize_recipient, parse_jid};
 use super::{SentTo, WhatsAppConnector};
 use crate::rpc::{check_rpc_content, rpc_to_message_content};
 use crate::rpc::{RpcMethod, RpcResult};
@@ -145,7 +145,17 @@ impl WhatsAppConnector {
         } else {
             normalize_recipient(target)?
         };
+        // Filed under the chat as given, whatever address the stanza uses.
         let chat_jid = jid.to_string();
+        let jid = if jid.is_lid() {
+            let phone = client.get_phone_number_from_lid(&jid.user).await;
+            if phone.is_none() {
+                warn!(connection_id = %self.config_id, "no phone number known for this LID chat; the message may not show on your phone");
+            }
+            address_dm_by_phone(jid, phone.as_deref())
+        } else {
+            jid
+        };
 
         let context_info = quote.map(|id| ContextInfo {
             stanza_id: Some(id),

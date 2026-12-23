@@ -1611,6 +1611,20 @@ fn normalize_recipient_keeps_valid_jids() {
     }
 }
 
+#[test]
+fn lid_chats_are_addressed_by_phone_number_when_known() {
+    use super::send::address_dm_by_phone;
+    let to = |jid: &str, phone| {
+        address_dm_by_phone(normalize_recipient(jid).unwrap(), phone).to_string()
+    };
+    assert_eq!(to(LID, Some("33612345678")), PN);
+    // No mapping: the LID is the only address there is.
+    assert_eq!(to(LID, None), LID);
+    // Groups and phone JIDs are left alone.
+    assert_eq!(to("120363@g.us", Some("33612345678")), "120363@g.us");
+    assert_eq!(to(PN, Some("33700000000")), PN);
+}
+
 // -- one conversation per contact, PN or LID (WA-06) --
 
 const PN: &str = "33612345678@s.whatsapp.net";

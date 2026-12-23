@@ -90,6 +90,20 @@ pub fn normalize_recipient(input: &str) -> anyhow::Result<Jid> {
     Ok(Jid::new(user, server))
 }
 
+/// The address to send a 1:1 message to, given the phone number known for a
+/// LID contact.
+///
+/// wa-rs addresses the sender's own devices by phone number. In a stanza sent
+/// to a LID they do not get their copy, so the message never showed on the
+/// sender's phone (#162). Addressing both sides by phone number, as WhatsApp
+/// messages to a phone JID already are, keeps the stanza consistent.
+pub(crate) fn address_dm_by_phone(jid: Jid, phone: Option<&str>) -> Jid {
+    match phone {
+        Some(phone) if jid.is_lid() => Jid::new(phone, "s.whatsapp.net"),
+        _ => jid,
+    }
+}
+
 /// Normalize a phone number for WhatsApp JID: strip `+` and spaces.
 pub fn normalize_phone(phone: &str) -> String {
     phone.chars().filter(|c| c.is_ascii_digit()).collect()
