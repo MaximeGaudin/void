@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup** — "Re-authenticate a connection" checks new Slack or GitHub tokens before saving them, so a refused token no longer replaces the stored one.
 - **Retention** — mail still in the Gmail inbox is kept past `retention_days`: it was deleted every day, then downloaded again by the hourly inbox refresh. Calendar events are deleted from the store a year after they ended (they stay in Google Calendar).
 - **Sync daemon** — the log is limited to 20 MB: past that it is copied to `<log>.1` and emptied, whether the daemon was started with `--daemon` or by launchd/systemd with an append-mode log file (macOS and Linux). Log files no longer contain colour codes.
+- **Sync daemon** — uses less memory: two worker threads instead of one per CPU core (`TOKIO_WORKER_THREADS` still sets the number).
 
 ### Fixed
 

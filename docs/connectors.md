@@ -7,6 +7,7 @@ Most connectors need nothing but that wizard. Slack, Reddit, GitHub, Circleback 
 | Connector | Credentials needed | Sync mechanism |
 |-----------|--------------------|----------------|
 | [WhatsApp](#whatsapp) | None — QR code | wa-rs WebSocket (push) |
+| [iMessage](#imessage-macos) | None — macOS permissions | Messages database, file events |
 | [Telegram](#telegram) | None — QR code | grammers MTProto (push) |
 | [Slack](#slack) | Slack app tokens | Socket Mode WebSocket (push) |
 | [Gmail](#gmail--google-calendar) | Built-in OAuth (or your own) | `history.list` polling |
@@ -78,6 +79,28 @@ With `push = "imap_idle"` on a Gmail connection, `void sync` keeps an IMAP conne
 To turn push off, remove the `push` line (or set `push = "off"`); the extra permission can be revoked at <https://myaccount.google.com/permissions>, after which you re-run `void setup` without push.
 
 Gmail API calls from the CLI and the sync daemon share a per-account token bucket in the local store, counted in Gmail quota units (4,800 per minute, 80 % of Google's 6,000 per user; a full message read costs 60, a history poll 2) so they do not stampede after a quota error.
+
+## iMessage (macOS)
+
+Reads the Messages database of the Mac `void` runs on, and sends through the Messages app. No credentials: macOS asks for two permissions instead.
+
+1. In the Messages app, sign in to iMessage
+2. In **System Settings → Privacy & Security → Full Disk Access**, add the `void` binary (`which void` shows where it is)
+3. Run `void setup` and select iMessage
+4. Send a first message while you can see the Mac's screen, and click **Allow** when macOS asks whether `void` may control Messages. You have 2 minutes
+
+```toml
+[[connections]]
+id = "imessage"
+type = "imessage"
+# backfill_days = 15   # history imported by the first sync
+```
+
+Conversations and senders show the name and picture saved in the Contacts app; numbers match however they were written. New messages arrive as soon as Messages stores them.
+
+- **After an update of `void`**, macOS may treat the new binary as another program and refuse access. Remove `void` from the Full Disk Access list and add it again: switching the old entry back on is not enough.
+- **Without Full Disk Access the daemon does not start** and names the connection at fault. Start it with `--allow-broken` to keep syncing the other services.
+- **On a server**, use a Mac with a logged-in session, and Screen Sharing to answer the prompts.
 
 ## LinkedIn (Unipile)
 

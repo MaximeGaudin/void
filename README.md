@@ -7,17 +7,18 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange.svg)](Cargo.toml)
 
-**One inbox for everything.** `void` unifies WhatsApp, Telegram, Slack, Gmail, Google Calendar, LinkedIn, GitHub, Circleback, Withings, Hacker News, Google News, and Reddit into a single local-first command-line tool — one inbox, one search index, one set of commands.
+**One inbox for everything.** `void` unifies WhatsApp, iMessage, Telegram, Slack, Gmail, Google Calendar, LinkedIn, GitHub, Circleback, Withings, Hacker News, Google News, and Reddit into a single local-first command-line tool — one inbox, one search index, one set of commands.
 
 It is built for terminals, shell scripts, and AI agents:
 
 - **One inbox** — `void inbox` shows every unprocessed message across all your accounts
 - **Local-first** — a background daemon syncs everything into SQLite; reads are instant and work offline
 - **Full-text search** — FTS5 across every message on every service
-- **Inbox Zero** — triage, act, archive; muted noise stays out of sight
+- **Inbox Zero** — triage, act, snooze, archive; muted noise stays out of sight
 - **Agent hooks** — run Claude Code (or any agent CLI) on new messages or cron schedules
 - **MCP server** — `void mcp` exposes inbox read/write tools and full CLI parity via `run` over stdio ([docs/mcp.md](docs/mcp.md))
 - **Remote mode** — sync on a home server, drive it from any laptop over plain SSH
+- **Tiny footprint** — one binary, no runtime, no database server: the daemon uses about 16 MB of memory with 8 accounts syncing and 21,000 messages (measured on Apple Silicon)
 
 **Start here:** [Install](docs/install.md) · [Commands](docs/commands.md) · [MCP server](docs/mcp.md) · [Connector setup](docs/connectors.md) · [Configuration](docs/configuration.md) · [Hooks](docs/hooks.md) · [Remote store](docs/remote-store.md)
 
@@ -49,7 +50,7 @@ void archive <id>                                     # done; on to the next one
 void snooze <id> --until tomorrow                     # not now; back at 08:00
 ```
 
-WhatsApp and Telegram connect by scanning a QR code. Gmail and Calendar ship with built-in OAuth credentials — no Google Cloud project required. Slack, Reddit, GitHub, Circleback and Withings need credentials you register once with that service, which takes a few minutes the first time. Step-by-step per service: [Connector setup](docs/connectors.md).
+WhatsApp and Telegram connect by scanning a QR code. iMessage reads the Messages app of the Mac it runs on, once you grant Full Disk Access. Gmail and Calendar ship with built-in OAuth credentials — no Google Cloud project required. Slack, Reddit, GitHub, Circleback and Withings need credentials you register once with that service, which takes a few minutes the first time. Step-by-step per service: [Connector setup](docs/connectors.md).
 
 ## The Inbox Zero loop
 
@@ -71,11 +72,16 @@ Noise never reaches the inbox in the first place: `void mute` (or `ignore_conver
 void send --via slack --to "#general" --message "Hello team"
 void send --via whatsapp --to "Alice" --message "Running 5 min late"
 void send --via telegram --to "Notes" --file ./screenshot.png
+void send --via imessage --to "+33612345678" --message "On my way"
 
 # Threads, reactions, edits, scheduled messages
 void reply <id> --message "Agreed" --in-thread
 void slack react <id> --emoji rocket
 void slack schedule --to "#standup" --message "OOO today" --at "2026-06-12 09:00"
+
+# Forward an email, save an attachment
+void forward <id> --to bob@x.com --comment "FYI"
+void download <id> --out ./contract.pdf
 
 # Bulk-archive an old backlog
 void archive --before 2026-05-01 --connector slack
@@ -113,9 +119,18 @@ void calendar availability --attendees alice@x.com,bob@x.com --from 2026-06-15T0
 void calendar respond <id> --status accepted
 ```
 
+### GitHub
+
+Review requests, comments on your pull requests and @mentions land in your inbox, one conversation per repository. Needs a classic token with the `notifications` scope ([setup](docs/connectors.md#github)).
+
+```bash
+void inbox --connector github
+void mute owner/noisy-repo
+```
+
 ### Hacker News
 
-Keyword-watched stories land in your inbox like any other message:
+Keyword-watched stories land in your inbox, one conversation per story:
 
 ```bash
 void config add hackernews keywords rust local-first
@@ -187,15 +202,18 @@ A background daemon keeps a local SQLite database in sync with every connected s
             reads (instant, offline)          writes (direct API)
   void ◄──────────► SQLite (FTS5) ◄────── sync daemon ──────► services
                                               │
-        WhatsApp │ Telegram │ Slack ──── push (WebSocket / MTProto)
-        Gmail │ Calendar │ LinkedIn │ GitHub │ HN │ Google News │ Reddit ──── polling
+        WhatsApp │ Telegram │ Slack │ iMessage ──── push (WebSocket / MTProto / file events)
+        Gmail │ Calendar ──── polling, or push (opt-in)
+        LinkedIn │ GitHub │ Reddit │ HN │ Google News │ Circleback │ Withings ──── polling
 ```
+
+Senders come with names and profile pictures wherever the service offers them, so a client built on the JSON output can show them. Edits to `config.toml` apply to the running daemon within seconds, without a restart.
 
 | Crate | Role |
 |-------|------|
 | `void-core` | Config, database, models, hooks, `Connector` trait, sync engine |
 | `void-cli` | The `void` binary: clap commands, output formatting |
-| `void-slack`, `void-gmail`, `void-calendar`, `void-whatsapp`, `void-telegram`, `void-hackernews`, `void-googlenews`, `void-linkedin`, `void-github`, `void-reddit`, `void-circleback`, `void-withings` | One crate per connector |
+| `void-slack`, `void-gmail`, `void-calendar`, `void-whatsapp`, `void-imessage`, `void-telegram`, `void-hackernews`, `void-googlenews`, `void-linkedin`, `void-github`, `void-reddit`, `void-circleback`, `void-withings` | One crate per connector |
 
 All data stays on your machine in `~/.local/share/void` — no external database, no Docker, no cloud. Layout details: [Configuration](docs/configuration.md#data-storage-layout).
 
@@ -220,6 +238,7 @@ Details, trade-offs, and migration: [Deployment modes](docs/deployment.md) · co
 - [Command reference](docs/commands.md) — every command and flag
 - [Connector setup](docs/connectors.md) — credentials and onboarding per service
 - [Configuration](docs/configuration.md) — full `config.toml` schema, data layout
+- [MCP server](docs/mcp.md) — tools for AI agents over stdio
 - [Hooks](docs/hooks.md) — LLM automation: triggers, placeholders, agent contract
 - [Deployment modes](docs/deployment.md) — local vs remote sync: trade-offs, architecture, migration
 - [Remote store](docs/remote-store.md) — server-side sync over SSH
