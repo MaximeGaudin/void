@@ -103,7 +103,8 @@ impl Recipient {
         }
     }
 
-    fn display(&self) -> String {
+    /// For errors and the hook journal.
+    pub fn display(&self) -> String {
         let name = self.aliases.first().map(String::as_str).unwrap_or("");
         if self.topic {
             void_core::config::redact_token(name)
@@ -153,6 +154,43 @@ pub fn recipients_from_list(list: Option<&str>) -> Vec<Recipient> {
     .unwrap_or_default()
 }
 
+/// A guardrail said no: nothing was done. Told apart from other failures in
+/// the hook journal.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// An error that [`is_refusal`] recognizes.
+pub fn refusal(message: impl std::fmt::Display) -> anyhow::Error {
+    Refused(message.to_string()).into()
+}
+
+/// Return early with a [`refusal`].
+macro_rules! refuse {
+    ($($arg:tt)*) => {
+        return Err($crate::service::guard::refusal(format!($($arg)*)))
+    };
+}
+pub(crate) use refuse;
+
+/// Whether `e` is a [`Refused`], possibly carried by an I/O error
+/// (`write_download`).
+pub fn is_refusal(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        let inner = cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref());
+        cause.is::<Refused>() || inner.is_some_and(|e| e.is::<Refused>())
+    })
+}
+
 /// Refuse outbound `action` outright when a hook agent has not been opted in.
 ///
 /// Called first on every outbound path, before any lookup or network call.
@@ -163,7 +201,7 @@ pub fn ensure_agent_may_send(
 ) -> anyhow::Result<()> {
     if let Some(hook) = &ctx.hook {
         if !cfg.hooks.allow_send {
-            anyhow::bail!(
+            refuse!(
                 "`void {action}` is disabled for agents started by a hook (hook '{hook}', {HOOK_ENV_VAR} is set). \
                  Inbound messages can carry prompt injection, so hook agents cannot send by default. \
                  Create a draft instead with `void gmail draft create`, or opt in with `[hooks] allow_send = true` \
@@ -235,7 +273,7 @@ pub fn check_before_proxy(
     let hook_list = ctx.hook.is_some() && !cfg.hooks.allowed_recipients.is_empty();
     let mcp_list = ctx.mcp && !cfg.mcp.allowed_recipients.is_empty();
     if hook_list || mcp_list {
-        anyhow::bail!(
+        refuse!(
             "`void {action}` with an `allowed_recipients` list cannot be checked in remote store mode; \
              run the agent on the host that holds the store."
         );
@@ -267,12 +305,12 @@ pub fn check_agent_download_target(
     }
     let roots = [agent_downloads_dir(store), std::env::temp_dir()];
     let refuse = |why: &str| {
-        anyhow::anyhow!(
+        refusal(format!(
             "agents may not write `--out {target}`: {why}. Use `--out -` (stdout) or a new path \
              under {} or {}",
             roots[0].display(),
             roots[1].display()
-        )
+        ))
     };
 
     let path = Path::new(target);
@@ -370,11 +408,11 @@ fn check_allow_list(
         return Ok(());
     }
     if recipients.is_empty() {
-        anyhow::bail!("`void {action}` refused: no recipient to check against {key}");
+        refuse!("`void {action}` refused: no recipient to check against {key}");
     }
     for r in recipients {
         if !allowed.iter().any(|a| r.matches(a)) {
-            anyhow::bail!(
+            refuse!(
                 "`void {action}` refused: recipient '{}' is not in {key}. \
                  Create a draft instead with `void gmail draft create`, or add it to {key} in config.toml.",
                 r.display()
@@ -382,6 +420,29 @@ fn check_allow_list(
         }
     }
     Ok(())
+}
+
+/// Path of every visible command without subcommands (`gmail draft create`).
+#[cfg(test)]
+pub(crate) fn leaf_commands() -> Vec<String> {
+    use clap::CommandFactory;
+
+    fn collect(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
+        let subs: Vec<_> = cmd
+            .get_subcommands()
+            .filter(|c| c.get_name() != "help" && !c.is_hide_set())
+            .collect();
+        if subs.is_empty() {
+            out.push(prefix.trim().to_string());
+        }
+        for sub in subs {
+            collect(sub, &format!("{prefix} {}", sub.get_name()), out);
+        }
+    }
+
+    let mut leaves = Vec::new();
+    collect(&crate::cli::Cli::command(), "", &mut leaves);
+    leaves
 }
 
 #[cfg(test)]
@@ -658,28 +719,9 @@ mod tests {
         ]
     };
 
-    fn leaf_commands(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
-        let subs: Vec<_> = cmd
-            .get_subcommands()
-            .filter(|c| c.get_name() != "help" && !c.is_hide_set())
-            .collect();
-        if subs.is_empty() {
-            out.push(prefix.trim().to_string());
-        }
-        for sub in subs {
-            leaf_commands(sub, &format!("{prefix} {}", sub.get_name()), out);
-        }
-    }
-
     #[test]
     fn every_command_is_classified_for_the_send_guard() {
-        use clap::CommandFactory;
-        let mut leaves = Vec::new();
-        for sub in crate::cli::Cli::command().get_subcommands() {
-            if sub.get_name() != "help" && !sub.is_hide_set() {
-                leaf_commands(sub, sub.get_name(), &mut leaves);
-            }
-        }
+        let leaves = leaf_commands();
         let known: Vec<&str> = COMMANDS.iter().map(|(c, _)| *c).collect();
         let missing: Vec<&String> = leaves
             .iter()
@@ -790,5 +832,19 @@ mod tests {
         assert!(
             check_before_proxy(&VoidConfig::default(), &AgentContext::default(), "send").is_ok()
         );
+    }
+
+    #[test]
+    fn refusals_are_told_apart_from_failures() {
+        let refused = check_recipients(&VoidConfig::default(), &hook_ctx(), "send", &[]);
+        let refused = refused.unwrap_err();
+        assert!(is_refusal(&refused));
+        assert!(is_refusal(&refused.context("while sending")));
+        let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, Refused("no".into()));
+        assert!(is_refusal(&io.into()));
+        assert!(!is_refusal(&anyhow::anyhow!("no")));
+        assert!(!is_refusal(
+            &std::io::Error::from(std::io::ErrorKind::NotFound).into()
+        ));
     }
 }

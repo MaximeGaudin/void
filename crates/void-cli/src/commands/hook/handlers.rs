@@ -243,7 +243,7 @@ pub(crate) fn cmd_toggle(dir: &std::path::Path, name: &str, enabled: bool) -> an
     Ok(())
 }
 
-pub(crate) fn cmd_test(
+pub(crate) async fn cmd_test(
     dir: &std::path::Path,
     name: &str,
     message_id: Option<&str>,
@@ -288,13 +288,30 @@ pub(crate) fn cmd_test(
         hook.name, hook.agent, hook.max_turns
     );
 
-    let exec_opts = hooks::HookExecOptions {
-        extra_args: hook.extra_args.clone(),
-        hook_name: hook.name.clone(),
-        timeout: hook.timeout(),
-    };
-    let exec = hooks::execute_hook_public(&hook.agent, &prompt, hook.max_turns, &exec_opts)?;
-    if exec.success {
+    let db = crate::context::open_db_writable()
+        .map_err(|e| eprintln!("[warn] this run will not be in `void hook log`: {e}"))
+        .ok();
+    // The agent runs in its own process group: Ctrl+C has to be passed on.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let on_ctrl_c = cancel.clone();
+    let ctrl_c = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_ctrl_c.cancel();
+        }
+    });
+    let result = hooks::run_recorded(
+        &hook,
+        &prompt,
+        hooks::TriggerKind::Test,
+        msg.as_ref().map(|m| m.id.as_str()),
+        db.as_ref(),
+        &hooks::AgentExecutor,
+        &cancel,
+    )
+    .await;
+    ctrl_c.abort();
+    let exec = result?;
+    if exec.success() {
         println!("{}", exec.result_summary);
     } else {
         eprintln!(
@@ -306,27 +323,50 @@ pub(crate) fn cmd_test(
     Ok(())
 }
 
-pub(crate) fn cmd_log(
-    limit: usize,
-    hook_filter: Option<&str>,
-    detail_id: Option<i64>,
-) -> anyhow::Result<()> {
+/// `void hook log`: each execution with the count of its actions.
+pub(crate) fn cmd_log(query: &hooks::HookLogQuery<'_>) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
-
-    if let Some(id) = detail_id {
-        return match db.get_hook_log(id)? {
-            Some(log) => print_log_detail(&log),
-            None => anyhow::bail!(
-                "Log entry #{id} not found. Run `void hook log` to list available entries."
-            ),
-        };
+    let logs = db.list_hook_logs(query)?;
+    let run_ids: Vec<&str> = logs.iter().filter_map(|l| l.run_id.as_deref()).collect();
+    let counts = db.hook_action_counts(&run_ids)?;
+    let mut rows = Vec::new();
+    for log in &logs {
+        let of_run = log.run_id.as_ref().and_then(|id| counts.get(id));
+        let mut row = with_fields(log, &of_run.cloned().unwrap_or_default())?;
+        if !query.full {
+            row.remove("input_prompt");
+            row.remove("raw_output");
+        }
+        rows.push(row);
     }
-
-    crate::output::emit(db.list_hook_logs_for(limit, hook_filter)?)
+    crate::output::emit(rows)
 }
 
-fn print_log_detail(log: &hooks::HookLog) -> anyhow::Result<()> {
-    crate::output::emit(log)
+/// `void hook log --id`: one execution in full, with its actions.
+pub(crate) fn cmd_log_detail(id: i64) -> anyhow::Result<()> {
+    let db = crate::context::open_db()?;
+    let Some(log) = db.get_hook_log(id)? else {
+        anyhow::bail!("Log entry #{id} not found. Run `void hook log` to list available entries.");
+    };
+    let actions = match &log.run_id {
+        Some(run_id) => db.hook_actions(run_id)?,
+        None => Vec::new(),
+    };
+    crate::output::emit(with_fields(
+        &log,
+        &serde_json::json!({ "actions": actions }),
+    )?)
+}
+
+/// `log` as a JSON object, with the fields of `more`.
+fn with_fields(
+    log: &hooks::HookLog,
+    more: &impl serde::Serialize,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let mut row: serde_json::Map<_, _> = serde_json::from_value(serde_json::to_value(log)?)?;
+    let more: serde_json::Map<_, _> = serde_json::from_value(serde_json::to_value(more)?)?;
+    row.extend(more);
+    Ok(row)
 }
 
 #[cfg(test)]

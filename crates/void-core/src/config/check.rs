@@ -45,6 +45,7 @@ pub fn check_config(
                 &[
                     ("allow_send", Kind::Bool),
                     ("allowed_recipients", Kind::StringList),
+                    ("log_retention_days", Kind::Int(0)),
                 ],
                 &mut out,
             ),

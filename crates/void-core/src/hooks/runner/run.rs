@@ -1,5 +1,5 @@
 //! Run one hook execution and record its outcome: the single place shared by
-//! `new_message` and `schedule` triggers.
+//! `new_message` and `schedule` triggers and `void hook test`.
 
 use tracing::{error, info, warn};
 
@@ -8,35 +8,30 @@ use crate::db::Database;
 use tokio_util::sync::CancellationToken;
 
 use super::super::execute::HookExecResult;
-use super::super::model::{Hook, HookLogInsert};
+use super::super::model::{Hook, HookRunStart};
 use super::HookExecutor;
 
 /// What fired the hook, as stored in `hook_logs.trigger_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TriggerKind {
+pub enum TriggerKind {
     NewMessage,
     Schedule,
+    /// `void hook test`.
+    Test,
 }
 
 impl TriggerKind {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::NewMessage => "new_message",
             Self::Schedule => "schedule",
+            Self::Test => "test",
         }
     }
 }
 
-/// Result of one attempt to run a hook.
-pub(crate) enum Outcome {
-    /// The agent ran (successfully or not).
-    Ran(HookExecResult),
-    /// The agent could not be run at all (spawn error, panic, …).
-    Crashed(String),
-}
-
-/// Execute `hook` with an already expanded `prompt`, print the status lines
-/// and write one `hook_logs` row.
+/// Execute `hook` with an already expanded `prompt` and print the status lines
+/// (daemon triggers).
 pub(crate) async fn run_and_log(
     hook: &Hook,
     prompt: String,
@@ -52,59 +47,61 @@ pub(crate) async fn run_and_log(
         None => crate::status!("[hook] ▶ {hook_name} (scheduled) executing"),
     }
     info!(hook = %hook_name, trigger = trigger.as_str(), message_id, "executing hook");
-
-    let started_at = chrono::Utc::now().timestamp();
     let start = std::time::Instant::now();
-    let outcome = match executor.execute(hook, &prompt, cancel).await {
-        Ok(exec) => Outcome::Ran(exec),
-        Err(e) => Outcome::Crashed(format!("crashed — {e}")),
-    };
-    let duration_ms = start.elapsed().as_millis() as i64;
-    report(hook_name, duration_ms, &outcome);
-
-    let Some(db) = db else { return };
-    let mut insert = HookLogInsert {
-        hook_name,
-        trigger_type: trigger.as_str(),
-        started_at,
-        duration_ms,
-        success: false,
-        result: None,
-        error: None,
-        message_id,
-        input_prompt: None,
-        raw_output: None,
-    };
-    match &outcome {
-        Outcome::Ran(exec) => {
-            insert.success = exec.success;
-            insert.result = Some(&exec.result_summary);
-            insert.error = exec.error.as_deref();
-            insert.input_prompt = Some(&exec.input_prompt);
-            insert.raw_output = Some(&exec.raw_output);
-        }
-        Outcome::Crashed(reason) => insert.error = Some(reason),
-    }
-    if let Err(e) = db.insert_hook_log(&insert) {
-        warn!(hook = %hook_name, error = %e, "cannot record hook execution in hook_logs");
-    }
+    let outcome = run_recorded(hook, &prompt, trigger, message_id, db, executor, cancel).await;
+    report(hook_name, start.elapsed().as_millis() as i64, &outcome);
 }
 
-fn report(hook_name: &str, duration_ms: i64, outcome: &Outcome) {
+/// Execute `hook` and record the run in `hook_logs`: as `running` before the
+/// agent starts, with its outcome afterwards. A store that cannot be written
+/// does not stop the run. `Err` when the agent could not be run at all.
+pub async fn run_recorded(
+    hook: &Hook,
+    prompt: &str,
+    trigger: TriggerKind,
+    message_id: Option<&str>,
+    db: Option<&Database>,
+    executor: &dyn HookExecutor,
+    cancel: &CancellationToken,
+) -> anyhow::Result<HookExecResult> {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let warn_unrecorded = |e| warn!(hook = %hook.name, error = %e, "cannot record hook execution");
+    if let Some(db) = db {
+        let started = db.start_hook_run(&HookRunStart {
+            run_id: &run_id,
+            hook_name: &hook.name,
+            trigger_type: trigger.as_str(),
+            started_at: chrono::Utc::now().timestamp(),
+            message_id,
+            input_prompt: prompt,
+        });
+        started.unwrap_or_else(warn_unrecorded);
+    }
+    let start = std::time::Instant::now();
+    let result = executor.execute(hook, prompt, &run_id, cancel).await;
+    if let Some(db) = db {
+        let duration_ms = start.elapsed().as_millis() as i64;
+        db.finish_hook_run(&run_id, duration_ms, &result)
+            .unwrap_or_else(warn_unrecorded);
+    }
+    result
+}
+
+fn report(hook_name: &str, duration_ms: i64, outcome: &anyhow::Result<HookExecResult>) {
     let secs = duration_ms as f64 / 1000.0;
     match outcome {
-        Outcome::Ran(exec) if exec.success => {
+        Ok(exec) if exec.success() => {
             let summary: String = exec.result_summary.chars().take(200).collect();
             crate::status!("[hook] ✓ {hook_name} completed in {secs:.1}s — {summary}");
             info!(hook = %hook_name, duration_ms, "hook completed: {summary}");
         }
-        Outcome::Ran(exec) => {
+        Ok(exec) => {
             let err = exec.error.as_deref().unwrap_or("unknown error");
             crate::status!("[hook] ✗ {hook_name} failed in {secs:.1}s — {err}");
             error!(hook = %hook_name, duration_ms, "hook failed: {err}");
         }
-        Outcome::Crashed(reason) => {
-            crate::status!("[hook] ✗ {hook_name} {reason}");
+        Err(reason) => {
+            crate::status!("[hook] ✗ {hook_name} crashed — {reason}");
             error!(hook = %hook_name, "hook execution error: {reason}");
         }
     }
@@ -144,13 +141,19 @@ mod tests {
         )
         .await;
 
-        let logs = db.list_hook_logs(10).unwrap();
+        let logs = db
+            .list_hook_logs(&crate::hooks::HookLogQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(logs.len(), 1);
         let log = &logs[0];
         assert_eq!(log.hook_name, "triage");
         assert_eq!(log.trigger_type, "new_message");
         assert_eq!(log.message_id.as_deref(), Some("m1"));
         assert!(!log.success);
+        assert_eq!(log.status, crate::hooks::RunStatus::Failed);
         assert!(log
             .error
             .as_deref()

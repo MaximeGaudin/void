@@ -1066,3 +1066,15 @@ fn write_secure_ignores_a_stale_tmp_file() {
     write_secure(&path, b"fresh").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
 }
+
+#[test]
+fn hook_log_retention_follows_messages_unless_set() {
+    let hooks = |days| HooksConfig {
+        log_retention_days: days,
+        ..Default::default()
+    };
+    assert_eq!(hooks(0).log_retention(0), None);
+    assert_eq!(hooks(0).log_retention(15), Some((15, 15)));
+    assert_eq!(hooks(7).log_retention(15), Some((7, 28)));
+    assert_eq!(hooks(7).log_retention(0), Some((7, 28)));
+}

@@ -19,11 +19,12 @@ use crate::commands::mute::MuteArgs;
 use crate::commands::reply::ReplyArgs;
 use crate::commands::search::SearchArgs;
 use crate::commands::send::SendArgs;
-use crate::commands::slack::EditArgs;
+use crate::commands::slack::{EditArgs, SlackArgs, SlackCommand};
 use crate::service::exec::{self, ExecParams};
 use crate::service::health;
 use crate::service::reads::{self, SlackSavedQuery};
 use crate::service::writes::{self, MuteParams};
+use crate::Command;
 
 #[derive(Clone)]
 pub struct VoidMcpServer {
@@ -142,6 +143,16 @@ fn child_store_arg(
     } else {
         Some(resolved)
     }
+}
+
+/// Run a write tool as `command`, recorded in the hook's journal like the
+/// command itself.
+async fn recorded<T>(
+    command: &Command,
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let open = || Ok(crate::context::current()?.open_database_writable()?);
+    crate::service::journal::recorded(command, open, fut).await
 }
 
 fn open_db() -> Result<void_core::db::Database, CallToolResult> {
@@ -414,7 +425,13 @@ impl VoidMcpServer {
         }
         let ctx = tool_try!(live());
         let db = tool_try!(open_db());
-        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
+        let command = Command::Send(params.0.clone());
+        match recorded(
+            &command,
+            params.0.execute(&db, ctx.config(), &ctx.store_path()),
+        )
+        .await
+        {
             Ok(result) => Ok(json_result(result.envelope())),
             Err(e) => Ok(tool_err(e)),
         }
@@ -434,7 +451,13 @@ impl VoidMcpServer {
         }
         let ctx = tool_try!(live());
         let db = tool_try!(open_db());
-        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
+        let command = Command::Reply(params.0.clone());
+        match recorded(
+            &command,
+            params.0.execute(&db, ctx.config(), &ctx.store_path()),
+        )
+        .await
+        {
             Ok(result) => Ok(json_result(result.envelope())),
             Err(e) => Ok(tool_err(e)),
         }
@@ -454,7 +477,10 @@ impl VoidMcpServer {
         }
         let ctx = tool_try!(live());
         let db = tool_try!(open_db());
-        match params.0.execute(&db, ctx.config()).await {
+        let command = Command::Slack(SlackArgs {
+            command: SlackCommand::Edit(params.0.clone()),
+        });
+        match recorded(&command, params.0.execute(&db, ctx.config())).await {
             Ok(ts) => Ok(tool_ok(serde_json::json!({ "message_id": ts }))),
             Err(e) => Ok(tool_err(e)),
         }
@@ -474,7 +500,13 @@ impl VoidMcpServer {
         }
         let ctx = tool_try!(live());
         let db = tool_try!(open_db());
-        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
+        let command = Command::Forward(params.0.clone());
+        match recorded(
+            &command,
+            params.0.execute(&db, ctx.config(), &ctx.store_path()),
+        )
+        .await
+        {
             Ok(message_id) => Ok(tool_ok(serde_json::json!({ "message_id": message_id }))),
             Err(e) => Ok(tool_err(e)),
         }
@@ -494,8 +526,13 @@ impl VoidMcpServer {
         }
         let ctx = tool_try!(live());
         let db = tool_try!(open_db());
+        let command = Command::Archive(params.0.clone());
         Ok(service_result(
-            params.0.execute(&db, ctx.config(), &ctx.store_path()).await,
+            recorded(
+                &command,
+                params.0.execute(&db, ctx.config(), &ctx.store_path()),
+            )
+            .await,
         ))
     }
 
@@ -516,9 +553,10 @@ impl VoidMcpServer {
         }
         let ctx = tool_try!(live());
         let db = tool_try!(open_db());
-        Ok(service_result(
-            writes::unarchive(&db, ctx.config(), &ctx.store_path(), &params.0.message_ids).await,
-        ))
+        let command = Command::Unarchive(params.0.clone());
+        let store = ctx.store_path();
+        let unarchive = writes::unarchive(&db, ctx.config(), &store, &params.0.message_ids);
+        Ok(service_result(recorded(&command, unarchive).await))
     }
 
     #[tool(
@@ -535,6 +573,7 @@ impl VoidMcpServer {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
+        let command = Command::Mute(params.0.clone());
         let p = params.0.targets;
         if p.targets.is_empty() {
             return Ok(tool_err("at least one target is required"));
@@ -545,17 +584,20 @@ impl VoidMcpServer {
             Err(e) => return Ok(tool_err(format!("Cannot load config: {e}"))),
         };
         let db = tool_try!(open_db());
-        Ok(service_result(writes::mute(
-            &db,
-            &mut cfg,
-            &config_path,
-            MuteParams {
-                targets: &p.targets,
-                unmute: params.0.unmute,
-                connection: p.filter.connection.as_deref(),
-                connector: p.filter.connector.as_deref(),
-            },
-        )))
+        let mute = async {
+            writes::mute(
+                &db,
+                &mut cfg,
+                &config_path,
+                MuteParams {
+                    targets: &p.targets,
+                    unmute: params.0.unmute,
+                    connection: p.filter.connection.as_deref(),
+                    connector: p.filter.connector.as_deref(),
+                },
+            )
+        };
+        Ok(service_result(recorded(&command, mute).await))
     }
 }
 

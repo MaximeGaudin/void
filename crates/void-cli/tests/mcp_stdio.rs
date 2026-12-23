@@ -36,6 +36,7 @@ impl Mcp {
         .unwrap();
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("void"));
         cmd.env_remove("VOID_HOOK")
+            .env_remove("VOID_HOOK_RUN")
             .env_remove("VOID_MCP")
             .arg("--store")
             .arg(&store)
@@ -46,7 +47,7 @@ impl Mcp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(h) = hook {
-            cmd.env("VOID_HOOK", h);
+            cmd.env("VOID_HOOK", h).env("VOID_HOOK_RUN", "run-1");
         }
         let mut child = cmd.spawn().expect("spawn void mcp");
         let stdin = child.stdin.take().unwrap();
@@ -259,4 +260,39 @@ fn read_tools_answer_with_an_envelope() {
     let envelope = mcp.call("run", json!({ "args": ["hook", "list"] }));
     assert_eq!(envelope["error"], Value::Null, "{envelope}");
     assert!(envelope["data"].is_array(), "{envelope}");
+}
+
+/// Named tools, `run` and what `run` itself refuses all end in the journal.
+#[test]
+fn a_hook_run_journals_what_it_does_through_mcp() {
+    use void_core::hooks::ActionOutcome as Outcome;
+    let mut mcp = Mcp::start("", Some("triage"));
+    mcp.call("inbox", json!({}));
+    mcp.call("archive", json!({ "message_ids": ["m1"] }));
+    mcp.call("forward", json!({ "message_id": "m1", "to": "a@x.com" }));
+    mcp.call("run", json!({ "args": ["unsnooze", "m2"] }));
+    mcp.call("run", json!({ "args": ["hook", "delete", "triage"] }));
+    let hook = mcp.dir.path().join("hooks").join("x.toml");
+    mcp.call(
+        "run",
+        json!({ "args": ["gmail", "attachment", "m", "a", "--out", hook.to_string_lossy()] }),
+    );
+
+    let db = void_core::db::Database::open(&mcp.dir.path().join("store").join("void.db")).unwrap();
+    let rows = db.hook_actions("run-1").unwrap();
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|a| (a.action.as_str(), a.outcome))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("archive", Outcome::Failed),
+            ("forward", Outcome::Refused),
+            ("unsnooze", Outcome::Failed),
+            ("hook_delete", Outcome::Refused),
+            ("download", Outcome::Refused),
+        ],
+        "{rows:?}"
+    );
 }

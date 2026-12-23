@@ -22,8 +22,6 @@ pub(crate) const CONVERSATION_DELETE_SQL: &str = "DELETE FROM conversations
 pub struct PruneResult {
     pub messages_deleted: usize,
     pub conversations_deleted: usize,
-    /// Hook log rows (prompt and agent output) older than the cutoff.
-    pub hook_logs_deleted: usize,
     /// Snoozes whose messages are all gone, or that resurfaced before the cutoff.
     pub snoozes_deleted: usize,
     /// `local_path` values from deleted message metadata. Caller removes the files.
@@ -157,11 +155,6 @@ impl Database {
         let conversations_deleted = conn.execute(CONVERSATION_DELETE_SQL, [])?;
         conn.execute_batch("DROP TABLE temp.pruned_conversations")?;
 
-        // `hook_logs.started_at` is epoch seconds, like `before_ts`.
-        let hook_logs_deleted = conn.execute(
-            "DELETE FROM hook_logs WHERE started_at < ?1",
-            params![before_ts],
-        )?;
         let snoozes_deleted = conn.execute(
             "DELETE FROM snoozes
          WHERE (resurfaced_at IS NOT NULL AND resurfaced_at < ?1)
@@ -175,7 +168,6 @@ impl Database {
         Ok(PruneResult {
             messages_deleted,
             conversations_deleted,
-            hook_logs_deleted,
             snoozes_deleted,
             file_paths,
         })

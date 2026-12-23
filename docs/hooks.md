@@ -12,6 +12,7 @@ Hooks run an AI agent (Claude Code by default, or the Codex or Gemini CLI) with 
 - [Security: hooks and sending](#security-hooks-and-sending)
 - [Hook files](#hook-files)
 - [Testing and logs](#testing-and-logs)
+- [What a run did](#what-a-run-did)
 
 ## How it works
 
@@ -318,26 +319,62 @@ The remote daemon picks up pushed or changed hooks without a restart, like a loc
 ## Testing and logs
 
 ```bash
-# Dry-run a scheduled hook right now
+# Run a scheduled hook right now
 void hook test morning-digest
 
-# Dry-run a new_message hook against a real message from your inbox. If the
+# Run a new_message hook against a real message from your inbox. If the
 # message does not match, says which filter rejected it and runs nothing
 void hook test email-triage --message-id <id>
 
-# Inspect executions: prompt sent, agent output, errors, duration
+# Inspect executions, newest first
 void hook log -n 20
-void hook log --hook email-triage
-void hook log --id 42
+void hook log --hook email-triage --before 420   # the page before #420
+void hook log --id 42                            # prompt, raw output and actions
 ```
 
+`void hook test` is not a dry run: the agent really runs, and what it archives, drafts or sends is archived, drafted or sent. The run is logged with `trigger_type: "test"`; `void doctor` ignores it. If the agent program cannot be found, the error names it and the `PATH` that was searched, which is often shorter under launchd or systemd than in your terminal.
+
+Each execution has a `status`: `running`, `success`, `failed`, `timeout` (killed at `timeout_secs`) or `interrupted` (void stopped before the end; the daemon marks what a crash left behind when it starts). `success` is `true` for the status `success` only, so it is `false` while a run is in progress. A run dropped because the queue was full is `failed`, with the reason in `error`.
+
+The list leaves out `input_prompt` and `raw_output`, up to several MB per run: `--full` brings them back, `--id` always shows them. Runs are deleted with the messages of the same age (`[sync] retention_days`); set [`[hooks] log_retention_days`](configuration.md#hooks) to drop the bulky output sooner and keep the summary and the actions longer.
+
 Disable without deleting: `void hook disable <name>` / `void hook enable <name>`.
+
+## What a run did
+
+void records every change a hook's agent makes through it, by command or through `void mcp`, and every command it refuses: a refused `send` is what a prompt injection attempt looks like. `void hook log --id <id>` lists them in `actions`:
+
+```json
+{
+  "id": 7,
+  "created_at": 1798000000,
+  "action": "archive",
+  "outcome": "done",
+  "connection_id": "me@example.com",
+  "conversation_id": "me@example.com-19c9ae5982d4b217",
+  "message_id": "me@example.com-19c9ae5982d4b218",
+  "recipient": null,
+  "subject": "Your receipt",
+  "object_id": null,
+  "detail": null,
+  "error": null
+}
+```
+
+- `action`: `archive`, `unarchive`, `snooze`, `unsnooze`, `mute`, `unmute`, `send`, `reply`, `forward`, `edit`, `react`, `conversation_open`, `label`, `draft_create`, `draft_update`, `draft_delete`, `calendar_create`, `calendar_update`, `calendar_respond`, `calendar_delete`, and the command's name with underscores for settings and administration (`config_set`, `hook_edit`…). A refused command that only reads is recorded under its name too.
+- `outcome`: `done`, `unchanged` (it was already so), `failed`, `refused`, or `pending` when the command was killed before it could say. `done` with an `error` means done in void but not on the remote service.
+- There is one row per message. When archiving a message takes the others of its thread along, each has its own row, with the `parent_id` of the first.
+- `object_id` is the draft, event or sent message; `detail` holds labels, an emoji, a date or a setting's name. The text of messages is never recorded.
+
+`void hook log` counts them: `action_counts` (done, by action, without the rows that have a `parent_id`), `actions_refused` and `actions_failed`.
+
+Every agent process gets the run's ID in `VOID_HOOK_RUN`, which is how void commands know what to record. Like `VOID_HOOK`, it is informative: an agent with a free shell can unset it, or act without void. If the journal cannot be written, the command prints a warning and goes on.
 
 ## Health check
 
 `void doctor` has a Hooks section: each configured hook with its last execution. An enabled hook is flagged `[!!]` (and counted as an issue) when:
 
-- a `new_message` hook has not run for 24h (72h with an `active_window`) while new messages that match its connector and filters kept arriving (your own messages, muted conversations and messages older than `max_message_age_secs` do not count);
+- a `new_message` hook has not run for 24h (72h with an `active_window`) while new messages that match its connector and filters kept arriving (`void hook test` does not count as a run; your own messages, muted conversations and messages older than `max_message_age_secs` do not count);
 - a `new_message` hook has an invalid filter;
 - a `schedule` hook missed a cron slot by more than 1h (72h with an `active_window`), or its cron expression is invalid.
 

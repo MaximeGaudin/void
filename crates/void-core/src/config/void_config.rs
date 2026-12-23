@@ -60,9 +60,27 @@ pub struct HooksConfig {
     /// id). Empty means any recipient.
     #[serde(default)]
     pub allowed_recipients: Vec<String>,
+    /// Drop the prompt and raw output of hook runs older than this many days,
+    /// and keep their summary and actions [`Self::RUN_RETENTION_FACTOR`]
+    /// times longer. `0`, the default: whole runs are deleted after `[sync]
+    /// retention_days`.
+    #[serde(default)]
+    pub log_retention_days: u64,
 }
 
 impl HooksConfig {
+    const RUN_RETENTION_FACTOR: u64 = 4;
+
+    /// Days the outputs of hook runs are kept, and days the runs are; `None`
+    /// for ever. `message_days` is `[sync] retention_days`.
+    pub fn log_retention(&self, message_days: u64) -> Option<(u64, u64)> {
+        match (self.log_retention_days, message_days) {
+            (0, 0) => None,
+            (0, days) => Some((days, days)),
+            (days, _) => Some((days, days.saturating_mul(Self::RUN_RETENTION_FACTOR))),
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }

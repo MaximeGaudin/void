@@ -5,6 +5,8 @@ use tokio::process::Command;
 
 use serde::Serialize;
 
+use crate::service::journal::Recorder;
+
 #[derive(Debug, Serialize)]
 pub struct ExecResult {
     pub exit_code: i32,
@@ -29,11 +31,17 @@ pub const MAX_RUN_TIMEOUT: Duration = Duration::from_secs(600);
 ///
 /// This keeps MCP in full parity with the CLI without duplicating every subcommand as a tool.
 pub async fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResult> {
-    validate_run_args(params.args)?;
-    // The child checks again before writing; this also covers remote mode,
-    // where the client copies the proxied download to `--out` itself.
-    for target in out_targets(params.args) {
-        crate::service::guard::check_download_target(target)?;
+    // The child records what it does in the hook journal; a command refused
+    // here never reaches it.
+    if let Some(command) = parse_run_args(params.args)? {
+        let checked = check_run(&command, params.args);
+        if checked.is_err() {
+            Recorder::begin(&command, || {
+                Ok(crate::context::current()?.open_database_writable()?)
+            })
+            .finish(&checked);
+        }
+        checked?;
     }
 
     let exe = std::env::current_exe()
@@ -95,13 +103,29 @@ pub(crate) fn out_targets(args: &[String]) -> Vec<&str> {
     out
 }
 
+fn check_run(command: &crate::Command, args: &[String]) -> anyhow::Result<()> {
+    check_run_command(command).map_err(crate::service::guard::refusal)?;
+    // The child checks again before writing; this also covers remote mode,
+    // where the client copies the proxied download to `--out` itself.
+    for target in out_targets(args) {
+        crate::service::guard::check_download_target(target)?;
+    }
+    Ok(())
+}
+
 /// Check `args` before the `run` tool executes them.
+#[cfg(test)]
+pub fn validate_run_args(args: &[String]) -> anyhow::Result<()> {
+    parse_run_args(args)?.map_or(Ok(()), |command| check_run_command(&command))
+}
+
+/// The command `args` stand for, `None` for help and version output.
 ///
 /// The arguments are parsed with the CLI's own clap definition, so the
 /// decision is made on the command the child will really run. Option values
 /// and free text (`["search", "hook"]`, `--message mcp`) can no longer be
 /// mistaken for a subcommand, and no flag ordering can hide one.
-pub fn validate_run_args(args: &[String]) -> anyhow::Result<()> {
+fn parse_run_args(args: &[String]) -> anyhow::Result<Option<crate::Command>> {
     use clap::error::ErrorKind;
     use clap::Parser;
 
@@ -117,7 +141,7 @@ pub fn validate_run_args(args: &[String]) -> anyhow::Result<()> {
                     | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
             ) =>
         {
-            return Ok(());
+            return Ok(None);
         }
         Err(e) => anyhow::bail!("invalid void arguments: {}", e.render()),
     };
@@ -138,7 +162,7 @@ pub fn validate_run_args(args: &[String]) -> anyhow::Result<()> {
     let Some(command) = cli.command else {
         anyhow::bail!("args must include a void subcommand (e.g. [\"slack\", \"saved\"])");
     };
-    check_run_command(&command)
+    Ok(Some(command))
 }
 
 /// Which commands an agent may run through MCP. The match is exhaustive on

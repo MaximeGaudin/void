@@ -3,7 +3,7 @@
 use std::str::FromStr;
 
 use void_core::db::Database;
-use void_core::hooks::{Hook, HookRunSummary, Trigger};
+use void_core::hooks::{Hook, HookRunSummary, RunStatus, Trigger};
 
 use crate::ui::{self, say};
 
@@ -206,7 +206,10 @@ fn last_run_label(last: Option<&HookRunSummary>) -> String {
     let when = chrono::DateTime::from_timestamp(run.last_started_at, 0)
         .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| run.last_started_at.to_string());
-    let status = if run.last_success { "ok" } else { "failed" };
+    let status = match run.last_status {
+        RunStatus::Success => "ok",
+        other => other.as_str(),
+    };
     format!("last run {when} ({status}, {} run(s) logged)", run.runs)
 }
 
@@ -240,7 +243,7 @@ mod tests {
         HookRunSummary {
             hook_name: "slack-triage".into(),
             last_started_at: t,
-            last_success: true,
+            last_status: RunStatus::Success,
             runs: 4,
         }
     }

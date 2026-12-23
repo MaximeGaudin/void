@@ -520,7 +520,9 @@ fn check_agent_may_change(
     };
     let terminal_only = setting(conn.connector_type.as_str(), key).is_ok_and(|s| s.terminal_only);
     if terminal_only {
-        anyhow::bail!("{key} can only be changed from a terminal, not by an agent");
+        crate::service::guard::refuse!(
+            "{key} can only be changed from a terminal, not by an agent"
+        );
     }
     Ok(())
 }

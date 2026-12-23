@@ -21,10 +21,13 @@ fn find_connection<'a>(
     filter: Option<&str>,
     not_found_msg: &str,
 ) -> anyhow::Result<&'a ConnectionConfig> {
-    cfg.connections
+    let connection = cfg
+        .connections
         .iter()
         .find(|a| a.connector_type == connector_type && filter.is_none_or(|n| a.id == n))
-        .ok_or_else(|| anyhow::anyhow!("{}", not_found_msg))
+        .ok_or_else(|| anyhow::anyhow!("{}", not_found_msg))?;
+    crate::service::journal::connection(&connection.id);
+    Ok(connection)
 }
 
 fn sync_config() -> void_core::config::SyncConfig {

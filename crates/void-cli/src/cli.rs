@@ -270,6 +270,18 @@ pub fn run() -> anyhow::Result<()> {
         cli.local_store,
     )?;
 
+    // What a hook's agent does is recorded in the journal of its run.
+    let recorder = cli.command.as_ref().map(|command| {
+        crate::service::journal::Recorder::begin(command, context::open_db_writable)
+    });
+    let result = dispatch(cli, recorder.as_ref());
+    if let Some(recorder) = recorder {
+        recorder.finish(&result);
+    }
+    result
+}
+
+fn dispatch(cli: Cli, recorder: Option<&crate::service::journal::Recorder>) -> anyhow::Result<()> {
     if let Some(Command::Sync(ref sync)) = cli.command {
         use commands::sync::SyncMode;
         let args = &sync.to_args();
@@ -324,7 +336,11 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
 
-    runtime()?.block_on(async_main(cli))
+    let runtime = runtime()?;
+    match recorder {
+        Some(recorder) => runtime.block_on(recorder.track(async_main(cli))),
+        None => runtime.block_on(async_main(cli)),
+    }
 }
 
 /// Void waits on the network nearly all the time: one thread per core, the
@@ -405,7 +421,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Telegram(args)) => commands::telegram::run(args).await,
         Some(Command::Linkedin(args)) => commands::linkedin::run(args).await,
         Some(Command::Calendar(args)) => commands::calendar::run(args).await,
-        Some(Command::Hook(args)) => commands::hook::run(args),
+        Some(Command::Hook(args)) => commands::hook::run(args).await,
         Some(Command::Remote(args)) => {
             commands::remote::run(args, cli.config.as_deref(), cli.store.as_deref())
         }

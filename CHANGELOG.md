@@ -14,13 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — `void hook edit <name>` changes the given fields of a hook and keeps the others (enabled state, extra arguments, age limit…), and can rename it without losing its execution log. `void hook create` accepts `--extra-arg` and `--max-message-age-secs` (#181).
 - **Archive** — `void unarchive <ids...>` puts archived messages back in the inbox, here and on Gmail and LinkedIn, with the messages of the thread that were archived by the same command. Also an MCP tool (#188). The database moves to schema v18: in remote store mode, update void on the server too.
 - **Messages** — `void message <ids...>` reads messages by ID (void ID, external ID or Slack link), archived, snoozed and muted ones included: the objects of `void inbox` plus `conversation_name`, in the order of the arguments (#189).
+- **Hooks** — void records what each hook run changes, and what it is refused: `void hook log --id <id>` lists the `actions` (message, connection, recipient, outcome, never the text), `void hook log` counts them. Works for commands and for `void mcp` (#183). Database schema v19: update the server and the client together in remote store mode. See docs/hooks.md.
+- **Hooks** — a run shows in `void hook log` as soon as it starts, with a `status`: `running`, `success`, `failed`, `timeout` or `interrupted`. `void hook test` runs are logged too, with the trigger `test` (#183).
+- **Hooks** — `[hooks] log_retention_days` drops the prompt and raw output of old runs and keeps their summary and actions four times longer (#183).
 
 ### Changed
 
+- **Hooks** — `void hook log` lists the newest execution first (it was last) and leaves out `input_prompt` and `raw_output`: add `--full` to get them, or use `--id`. `--before <id>` gives the next page (#183).
 - **Doctor** — the "has not run while new messages kept arriving" check only counts messages the hook should have run for: not your own, nor those of muted conversations, nor old messages of a history import.
 
 ### Fixed
 
+- **Hooks** — when the agent program is missing, `void hook test` and the hook log name it and the `PATH` that was searched, instead of `No such file or directory` (#183).
+- **Hooks** — Ctrl+C on `void hook test` stops the agent too.
 - **Hooks** — `--active-utc-offset` accepts negative values (`-5`).
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
 

@@ -197,6 +197,9 @@ async fn run_drafts(args: &DraftsArgs) -> anyhow::Result<()> {
 /// ids are what a caller needs next (open the draft in Gmail, find it in a
 /// thread), and Gmail already returns them in the same response.
 fn draft_ids_json(draft: &void_gmail::api::GmailDraft) -> serde_json::Value {
+    if let Some(id) = &draft.id {
+        crate::service::journal::object(id);
+    }
     let msg = draft.message.as_ref();
     serde_json::json!({
         "draftId": draft.id.as_deref().unwrap_or("?"),

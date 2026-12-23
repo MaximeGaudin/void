@@ -49,6 +49,7 @@ withings_poll_interval_secs = 3600
 [hooks]
 allow_send = false
 allowed_recipients = []
+log_retention_days = 0
 
 [mcp]
 allowed_recipients = []
@@ -129,7 +130,7 @@ Polling intervals for connectors that poll (push-based connectors — WhatsApp, 
 
 An interval below 10 seconds (including `0`) is raised to 10 seconds, with a warning in the daemon log.
 
-`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output) and snoozes whose messages are gone. Saved messages are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
+`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output, see [`log_retention_days`](#hooks)) and snoozes whose messages are gone. Saved messages are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
 
 | Field | Default |
 |-------|---------|
@@ -159,6 +160,7 @@ What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbo
 |-------|---------|-------------|
 | `allow_send` | `false` | Let hook agents send, reply and forward |
 | `allowed_recipients` | `[]` | With `allow_send = true`: when non-empty, every recipient (including `cc` / `bcc`) must be on this list. Entries match an email address, phone number, Slack channel or user ID, or a void or connector-side conversation ID, case-insensitively, or an ntfy topic, exactly. Empty allows any recipient |
+| `log_retention_days` | `0` | Drop the prompt and the raw output of hook runs after this many days, and keep the rest (summary, error, actions) four times longer. `0`: whole runs are deleted after `[sync] retention_days` |
 
 ## `[mcp]`
 

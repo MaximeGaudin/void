@@ -133,11 +133,15 @@ pub enum HookCommand {
         /// Hook name (or slug)
         name: String,
     },
-    /// Test a hook (dry-run): execute it against a specific message or immediately for schedules
+    /// Run a hook now: against a given message, or at once for schedules
+    ///
+    /// The agent really runs, with real effects: whatever it archives, drafts
+    /// or sends is archived, drafted or sent. The run is recorded in `void
+    /// hook log` with the trigger "test".
     Test {
         /// Hook name (or slug)
         name: String,
-        /// Message ID to test against (for new_message hooks)
+        /// Message ID to run against (for new_message hooks)
         #[arg(long)]
         message_id: Option<String>,
     },
@@ -149,7 +153,10 @@ pub enum HookCommand {
         /// Hook names (or slugs) to push; all local hooks when omitted
         names: Vec<String>,
     },
-    /// Show recent hook execution logs
+    /// Show hook executions, newest first
+    ///
+    /// Each one has a status (running, success, failed, timeout, interrupted)
+    /// and the number of actions it took in void. --id shows one in full.
     Log {
         /// Number of log entries to show
         #[arg(long, short = 'n', default_value = "100")]
@@ -157,15 +164,24 @@ pub enum HookCommand {
         /// Filter by hook name
         #[arg(long)]
         hook: Option<String>,
-        /// Show full detail for a specific log entry ID
+        /// Only executions older than this log ID (next page)
+        #[arg(long, value_name = "ID")]
+        before: Option<i64>,
+        /// Include the prompt and the agent's raw output (up to several MB
+        /// per execution)
         #[arg(long)]
+        full: bool,
+        /// Show one execution in full: prompt, raw output and every action it
+        /// took in void
+        #[arg(long, conflicts_with_all = ["hook", "before", "full"])]
         id: Option<i64>,
     },
 }
 
-pub fn run(args: &HookArgs) -> anyhow::Result<()> {
+pub async fn run(args: &HookArgs) -> anyhow::Result<()> {
     use handlers::{
-        cmd_create, cmd_delete, cmd_list, cmd_log, cmd_push, cmd_show, cmd_test, cmd_toggle,
+        cmd_create, cmd_delete, cmd_list, cmd_log, cmd_log_detail, cmd_push, cmd_show, cmd_test,
+        cmd_toggle,
     };
 
     let dir = crate::context::hooks_dir();
@@ -215,8 +231,20 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
         HookCommand::Delete { name } => cmd_delete(&dir, name),
         HookCommand::Enable { name } => cmd_toggle(&dir, name, true),
         HookCommand::Disable { name } => cmd_toggle(&dir, name, false),
-        HookCommand::Test { name, message_id } => cmd_test(&dir, name, message_id.as_deref()),
+        HookCommand::Test { name, message_id } => cmd_test(&dir, name, message_id.as_deref()).await,
         HookCommand::Push { names } => cmd_push(&dir, names),
-        HookCommand::Log { limit, hook, id } => cmd_log(*limit, hook.as_deref(), *id),
+        HookCommand::Log { id: Some(id), .. } => cmd_log_detail(*id),
+        HookCommand::Log {
+            limit,
+            hook,
+            before,
+            full,
+            id: None,
+        } => cmd_log(&void_core::hooks::HookLogQuery {
+            limit: *limit,
+            hook: hook.as_deref(),
+            before: *before,
+            full: *full,
+        }),
     }
 }

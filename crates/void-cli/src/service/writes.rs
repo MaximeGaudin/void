@@ -17,6 +17,7 @@ use crate::commands::resolve::resolve_message;
 use crate::connectors;
 use crate::output::{parse_connector_type, resolve_connector_filter};
 use crate::service::guard::{self, AgentContext, Recipient};
+use crate::service::journal;
 
 pub struct SendParams<'a> {
     pub to: Option<&'a str>,
@@ -149,6 +150,7 @@ pub async fn send(
         params.to,
         params.conversation,
     )?;
+    journal::connection(&connection.id);
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
@@ -252,7 +254,10 @@ async fn send_ntfy(
         Some(to) => void_ntfy::validate_topic(to)?,
         None => ntfy.topic(),
     };
-    guard::check_recipients(cfg, agent, "send", &[Recipient::topic(topic)])?;
+    let recipient = Recipient::topic(topic);
+    journal::connection(&connection.id);
+    journal::recipient(&recipient.display());
+    guard::check_recipients(cfg, agent, "send", &[recipient])?;
 
     let deliver_at = params
         .at
@@ -286,12 +291,14 @@ pub async fn reply(
     guard::ensure_agent_may_send(cfg, &agent, "reply")?;
 
     let msg = resolve_message(db, params.message_id)?;
+    journal::message(0, &msg);
 
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
 
     let mut recipients = vec![reply_recipient(&msg, &conv)];
+    journal::recipient(&recipients[0].display());
     recipients.extend(guard::recipients_from_list(params.cc));
     recipients.extend(guard::recipients_from_list(params.bcc));
     guard::check_recipients(cfg, &agent, "reply", &recipients)?;
@@ -477,6 +484,7 @@ pub async fn edit(
     guard::ensure_agent_may_send(cfg, &agent, "slack edit")?;
 
     let msg = resolve_message(db, params.message_id)?;
+    journal::message(0, &msg);
 
     if msg.connector != "slack" {
         anyhow::bail!(
@@ -490,7 +498,9 @@ pub async fn edit(
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
 
-    guard::check_recipients(cfg, &agent, "slack edit", &[conversation_recipient(&conv)])?;
+    let recipient = conversation_recipient(&conv);
+    journal::recipient(&recipient.display());
+    guard::check_recipients(cfg, &agent, "slack edit", &[recipient])?;
 
     // The message's own workspace unless told otherwise, so multi-workspace
     // configs edit with the right token.
@@ -510,6 +520,7 @@ pub async fn forward(
     guard::check_outbound_lists(cfg, "forward", &[Some(params.to), params.cc, params.bcc])?;
 
     let msg = resolve_message(db, params.message_id)?;
+    journal::message(0, &msg);
 
     let conv = db
         .get_conversation(&msg.conversation_id)?
@@ -646,7 +657,12 @@ pub fn mute(
         }
     }
 
-    Ok(batch_envelope(results))
+    // Only now: the mutes take effect when the config is saved.
+    let mut batch = Batch::default();
+    for row in results {
+        batch.push(row);
+    }
+    Ok(batch.envelope())
 }
 
 /// The account a reply (or any outbound action on an existing message) must
@@ -791,6 +807,7 @@ fn archive_bulk_before(
     let connector_filter = resolve_connector_filter(connector)?;
 
     let messages = db.bulk_archive_before(before_ts, connector_filter.as_deref())?;
+    journal::spread(&messages);
     for msg in &messages {
         cleanup_cached_files(msg);
     }
@@ -805,9 +822,9 @@ async fn archive_by_ids(
     message_ids: &[String],
 ) -> anyhow::Result<Value> {
     let mut connectors = ConnectorCache::default();
-    let mut results = Vec::new();
+    let mut results = Batch::default();
 
-    for message_id in message_ids {
+    for (index, message_id) in message_ids.iter().enumerate() {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
             Err(e) => {
@@ -819,6 +836,7 @@ async fn archive_by_ids(
                 continue;
             }
         };
+        journal::message(index, &msg);
 
         let conv = match db.get_conversation(&msg.conversation_id)? {
             Some(c) => c,
@@ -833,6 +851,7 @@ async fn archive_by_ids(
         };
 
         let archived = db.mark_message_archived_with_context(&msg.id)?;
+        journal::along_with(index, &archived);
         // An explicit archive ends any snooze (and its resurfaced flag).
         db.delete_snooze_for_message(&msg)?;
 
@@ -867,7 +886,23 @@ async fn archive_by_ids(
         results.push(row);
     }
 
-    Ok(batch_envelope(results))
+    Ok(results.envelope())
+}
+
+/// Results of a batch write, one row per item in order, noted in the hook
+/// journal as they come.
+#[derive(Default)]
+struct Batch(Vec<Value>);
+
+impl Batch {
+    fn push(&mut self, row: Value) {
+        journal::batch_row(self.0.len(), &row);
+        self.0.push(row);
+    }
+
+    fn envelope(self) -> Value {
+        batch_envelope(self.0)
+    }
 }
 
 /// Undo `archive`: put each message back in the inbox with the messages that
@@ -883,9 +918,9 @@ pub async fn unarchive(
     }
 
     let mut connectors = ConnectorCache::default();
-    let mut results = Vec::new();
+    let mut results = Batch::default();
 
-    for message_id in message_ids {
+    for (index, message_id) in message_ids.iter().enumerate() {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
             Err(e) => {
@@ -899,7 +934,10 @@ pub async fn unarchive(
             }
         };
 
+        journal::message(index, &msg);
+
         let restored = db.unarchive_message_with_context(&msg.id)?;
+        journal::along_with(index, &restored);
         let remote_error = match connectors.get(cfg, store_path, &msg) {
             Ok(conn) => sync_remote_unarchive(db, conn.as_ref(), &msg, &restored).await?,
             Err(e) => Some(e),
@@ -918,7 +956,7 @@ pub async fn unarchive(
         results.push(row);
     }
 
-    Ok(batch_envelope(results))
+    Ok(results.envelope())
 }
 
 /// Envelope of a batch (`archive`, `unarchive`, `snooze`, `unsnooze`, `mute`,
@@ -1004,9 +1042,9 @@ pub async fn snooze(
     }
 
     let mut connectors = ConnectorCache::default();
-    let mut results = Vec::new();
+    let mut results = Batch::default();
 
-    for message_id in message_ids {
+    for (index, message_id) in message_ids.iter().enumerate() {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
             Err(e) => {
@@ -1018,6 +1056,7 @@ pub async fn snooze(
                 continue;
             }
         };
+        journal::message(index, &msg);
         let Some(conv) = db.get_conversation(&msg.conversation_id)? else {
             results.push(json!({
                 "message_id": message_id,
@@ -1030,6 +1069,7 @@ pub async fn snooze(
         // Archive first, then record the snooze: the daemon ends a snooze as
         // soon as a message of its group is unarchived.
         let archived = db.mark_message_archived_with_context(&msg.id)?;
+        journal::along_with(index, &archived);
         let remote_error = match connectors.get(cfg, store_path, &msg) {
             Ok(conn) => {
                 sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived).await?
@@ -1051,10 +1091,10 @@ pub async fn snooze(
         results.push(row);
     }
 
-    if results.iter().any(|r| r["is_snoozed"] == true) {
+    if results.0.iter().any(|r| r["is_snoozed"] == true) {
         warn_if_no_daemon(store_path);
     }
-    Ok(batch_envelope(results))
+    Ok(results.envelope())
 }
 
 /// Put snoozed messages back in the inbox now and forget their snooze.
@@ -1069,9 +1109,9 @@ pub async fn unsnooze(
     }
 
     let mut connectors = ConnectorCache::default();
-    let mut results = Vec::new();
+    let mut results = Batch::default();
 
-    for message_id in message_ids {
+    for (index, message_id) in message_ids.iter().enumerate() {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
             Err(e) => {
@@ -1083,6 +1123,7 @@ pub async fn unsnooze(
                 continue;
             }
         };
+        journal::message(index, &msg);
         let Some(snooze) = db.snooze_for_message(&msg)?.filter(|s| s.is_active()) else {
             results.push(json!({
                 "message_id": message_id,
@@ -1122,7 +1163,7 @@ pub async fn unsnooze(
         results.push(row);
     }
 
-    Ok(batch_envelope(results))
+    Ok(results.envelope())
 }
 
 /// Active snoozes, soonest wake-up first: each entry is the snoozed message

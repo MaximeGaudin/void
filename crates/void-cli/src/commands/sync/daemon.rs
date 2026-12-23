@@ -93,6 +93,15 @@ fn send_signal(pid: u32, _kill: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `pid` is a running `void` process.
+pub(super) fn is_void_process(pid: u32) -> bool {
+    sysinfo::System::new_all().is_ok_and(|system| {
+        system
+            .process(sysinfo::Pid::from_u32(pid))
+            .is_some_and(|p| p.name().to_string_lossy().starts_with("void"))
+    })
+}
+
 /// `--restart`: stop the running daemon so a new one can take the lock.
 pub(super) fn stop_for_restart() {
     if let Err(e) = stop_daemon() {

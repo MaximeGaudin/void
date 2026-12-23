@@ -17,10 +17,12 @@ use super::model::Hook;
 /// spawning processes.
 #[async_trait]
 pub trait HookExecutor: Send + Sync {
+    /// `run_id` identifies the run in `hook_logs` and in its journal.
     async fn execute(
         &self,
         hook: &Hook,
         prompt: &str,
+        run_id: &str,
         cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult>;
 }
@@ -34,11 +36,13 @@ impl HookExecutor for AgentExecutor {
         &self,
         hook: &Hook,
         prompt: &str,
+        run_id: &str,
         cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult> {
         let opts = HookExecOptions {
             extra_args: hook.extra_args.clone(),
             hook_name: hook.name.clone(),
+            run_id: run_id.to_string(),
             timeout: hook.timeout(),
         };
         execute_hook(&hook.agent, prompt, hook.max_turns, &opts, cancel).await
@@ -205,5 +209,8 @@ mod on_message;
 mod reload;
 mod run;
 mod schedule;
+
+pub use run::{run_recorded, TriggerKind};
+
 #[cfg(test)]
 mod tests;

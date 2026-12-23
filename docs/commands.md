@@ -242,8 +242,8 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | `void hook show <name>` | Show a hook's full configuration |
 | `void hook enable <name>` / `void hook disable <name>` | Toggle a hook |
 | `void hook delete <name>` | Delete a hook |
-| `void hook test <name>` | Dry-run a hook. `--message-id <id>` to test `new_message` hooks against a real message: says whether it matches and which filter rejected it |
-| `void hook log` | Execution logs. `-n/--limit`, `--hook <name>`, `--id <log-id>` |
+| `void hook test <name>` | Run a hook now, with real effects. `--message-id <id>` runs a `new_message` hook against a stored message, or says which filter rejected it |
+| `void hook log` | Executions, newest first, with their status and the number of actions they took. `-n/--limit`, `--before <log-id>` for the next page, `--hook <name>`, `--full` for prompts and raw outputs, `--id <log-id>` for one execution in full with [every action](hooks.md#what-a-run-did) |
 | `void hook push [<name>...]` | Remote store mode only: copy local hook files to the remote host (all when no name is given). Restart the remote daemon afterwards |
 
 ## System

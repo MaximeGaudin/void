@@ -232,3 +232,205 @@ fn renaming_keeps_the_execution_log() {
         .success()
         .stdout(predicate::str::contains("PANGOLIN"));
 }
+
+fn log(sb: &SeededStore, args: &[&str]) -> serde_json::Value {
+    let out = sb.cmd().args(["hook", "log"]).args(args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["data"].take()
+}
+
+#[test]
+fn log_lists_the_newest_first_without_the_bulky_fields() {
+    let sb = SeededStore::new();
+    for started_at in 1..=3 {
+        sb.db()
+            .insert_hook_log(&void_core::hooks::HookLogInsert {
+                hook_name: "alerts",
+                trigger_type: "new_message",
+                started_at,
+                duration_ms: 1,
+                success: started_at != 2,
+                result: None,
+                error: None,
+                message_id: None,
+                input_prompt: Some("PROMPT"),
+                raw_output: Some("OUTPUT"),
+            })
+            .unwrap();
+    }
+    let ids = |v: &serde_json::Value| -> Vec<i64> {
+        let rows = v.as_array().unwrap().iter();
+        rows.map(|r| r["id"].as_i64().unwrap()).collect()
+    };
+    let page = log(&sb, &["-n", "2"]);
+    assert_eq!(ids(&page), [3, 2]);
+    assert!(page[0].get("raw_output").is_none() && page[0].get("input_prompt").is_none());
+    assert_eq!(
+        (&page[0]["status"], &page[0]["success"]),
+        (&"success".into(), &true.into())
+    );
+    assert_eq!(
+        (&page[1]["status"], &page[1]["success"]),
+        (&"failed".into(), &false.into())
+    );
+    assert_eq!(page[0]["action_counts"], serde_json::json!({}));
+    assert_eq!(ids(&log(&sb, &["--before", "2"])), [1]);
+    assert_eq!(log(&sb, &["--full"])[0]["raw_output"], "OUTPUT");
+    let one = log(&sb, &["--id", "1"]);
+    assert_eq!(one["input_prompt"], "PROMPT");
+    assert_eq!(one["actions"], serde_json::json!([]));
+}
+
+/// Commands of a hook agent, each with the marker of the run `run`.
+fn as_agent(sb: &SeededStore, run: &str, args: &[&str]) -> std::process::Output {
+    sb.cmd()
+        .env("VOID_HOOK", "alerts")
+        .env("VOID_HOOK_RUN", run)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_run_journals_what_it_changes_and_what_is_refused() {
+    use void_core::hooks::ActionOutcome as Outcome;
+    let sb = SeededStore::new();
+    sb.cmd().args(CREATE).assert().success();
+    as_agent(&sb, "r1", &["archive", "m1", "missing"]);
+    as_agent(&sb, "r1", &["archive", "m1"]);
+    as_agent(&sb, "r1", &["inbox"]);
+    let send = as_agent(
+        &sb,
+        "r1",
+        &[
+            "send",
+            "--via",
+            "gmail",
+            "--to",
+            "spy@example.com",
+            "--subject",
+            "Hi",
+            "--message",
+            "SECRET",
+        ],
+    );
+    assert!(!send.status.success());
+
+    let rows = sb.db().hook_actions("r1").unwrap();
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|a| (a.action.as_str(), a.outcome, a.message_id.as_deref()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("archive", Outcome::Done, Some("m1")),
+            ("archive", Outcome::Failed, Some("missing")),
+            ("archive", Outcome::Unchanged, Some("m1")),
+            ("send", Outcome::Refused, None),
+        ],
+        "{rows:?}"
+    );
+    assert_eq!(rows[0].conversation_id.as_deref(), Some("c-dm"));
+    assert_eq!(rows[3].recipient.as_deref(), Some("spy@example.com"));
+    assert_eq!(rows[3].subject.as_deref(), Some("Hi"));
+    assert!(rows[3].error.as_deref().unwrap().contains("allow_send"));
+    assert!(!format!("{rows:?}").contains("SECRET"));
+
+    // Outside a run, nothing is recorded.
+    sb.cmd().args(["archive", "m2"]).output().unwrap();
+    assert_eq!(sb.db().hook_actions("r1").unwrap().len(), rows.len());
+}
+
+#[test]
+fn a_bulk_archive_journals_every_message() {
+    let sb = SeededStore::new();
+    let out = as_agent(&sb, "r1", &["archive", "--before", "2024-01-01"]);
+    assert!(out.status.success(), "{out:?}");
+    let mut ids: Vec<_> = sb
+        .db()
+        .hook_actions("r1")
+        .unwrap()
+        .into_iter()
+        .map(|a| a.message_id.unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["m1", "m2"]);
+}
+
+#[test]
+fn a_broken_journal_does_not_fail_the_action() {
+    let sb = SeededStore::new();
+    sb.drop_table("hook_actions");
+    let out = as_agent(&sb, "r1", &["archive", "--before", "2024-01-01"]);
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("missing from the hook's journal"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"archived_count\": 2"), "{stdout}");
+}
+
+/// `void hook test` with an agent that archives a message and tries to send.
+#[cfg(unix)]
+#[test]
+fn a_test_run_is_recorded_with_its_actions() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = SeededStore::new();
+    let agent = sb.dir().join("agent.sh");
+    let void = sb.shell_command();
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\n{void} archive --before 2024-01-01 > /dev/null\n\
+             {void} send --via gmail --to a@example.com --message x > /dev/null 2>&1\n\
+             echo '{{\"type\":\"result\",\"result\":\"tidied\",\"is_error\":false}}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sb.cmd()
+        .args(["hook", "create", "--name", "tidy", "--prompt", "p"])
+        .args(["--trigger", "schedule", "--cron", "0 8 * * *"])
+        .args(["--agent", agent.to_str().unwrap()])
+        .assert()
+        .success();
+    sb.cmd()
+        .args(["hook", "test", "tidy"])
+        .assert()
+        .success()
+        .stdout("tidied\n");
+
+    let run = &log(&sb, &[])[0];
+    assert_eq!(run["trigger_type"], "test");
+    assert_eq!(run["status"], "success");
+    assert_eq!(run["action_counts"], serde_json::json!({ "archive": 2 }));
+    assert_eq!(run["actions_refused"], 1);
+    let detail = log(&sb, &["--id", &run["id"].to_string()]);
+    assert_eq!(detail["actions"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["actions"][2]["outcome"], "refused");
+}
+
+#[test]
+fn a_missing_agent_program_is_named_with_the_path_searched() {
+    let sb = SeededStore::new();
+    sb.cmd()
+        .args(["hook", "create", "--name", "tidy", "--prompt", "p"])
+        .args(["--trigger", "schedule", "--cron", "0 8 * * *"])
+        .args(["--agent", "codex"])
+        .assert()
+        .success();
+    let empty = tempfile::tempdir().unwrap();
+    sb.cmd()
+        .env("PATH", empty.path())
+        .args(["hook", "test", "tidy"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("'codex' not found in PATH"))
+        .stderr(predicate::str::contains(empty.path().to_str().unwrap()));
+    let run = &log(&sb, &[])[0];
+    assert_eq!(run["status"], "failed");
+    assert!(run["error"].as_str().unwrap().contains("codex"));
+}

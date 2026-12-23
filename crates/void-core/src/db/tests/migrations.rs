@@ -107,3 +107,29 @@ fn newer_schema_is_refused() {
         .to_string();
     assert!(err.contains("newer"), "{err}");
 }
+
+#[test]
+fn v19_gives_former_hook_runs_a_status() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+        .unwrap();
+    for migration in &super::schema::MIGRATIONS[..18] {
+        migration(&conn).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO hook_logs (hook_name, trigger_type, started_at, duration_ms, success, error)
+         VALUES ('h', 'schedule', 1, 1, 1, NULL),
+                ('h', 'schedule', 2, 1, 0, 'claude timed out after 600s and was killed'),
+                ('h', 'schedule', 3, 1, 0, 'claude exited with 1');",
+    )
+    .unwrap();
+    super::schema::MIGRATIONS[18](&conn).unwrap();
+    let statuses: Vec<String> = conn
+        .prepare("SELECT status FROM hook_logs ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(statuses, ["success", "timeout", "failed"]);
+}
