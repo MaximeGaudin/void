@@ -49,6 +49,8 @@ pub(crate) enum Command {
     Conversations(commands::inbox::ConversationsArgs),
     /// Show messages in a conversation (--no-context: without related messages)
     Messages(commands::messages::MessagesArgs),
+    /// Show messages by ID (--no-context: without related messages)
+    Message(commands::messages::MessageArgs),
     /// List contacts across all connectors
     Contacts(commands::contacts::ContactsArgs),
     /// List channels and groups (excluding DMs)
@@ -359,6 +361,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Inbox(args)) => commands::inbox::run(args, !cli.no_context),
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
         Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context),
+        Some(Command::Message(args)) => commands::messages::run_by_id(args, !cli.no_context),
         Some(Command::Contacts(args)) => commands::contacts::run(args),
         Some(Command::Channels(args)) => commands::channels::run(args),
         Some(Command::Search(args)) => commands::search::run(args, !cli.no_context),

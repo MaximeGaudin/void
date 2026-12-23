@@ -143,6 +143,9 @@ fn reads_use_a_snapshot_of_the_server_store() {
     let out = r.void(&["search", "PANGOLIN"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(r.ssh_log().lines().count(), calls, "{}", r.ssh_log());
+    let out = r.void(&["message", "m1"]);
+    assert!(stdout(&out).contains("PANGOLIN"), "{}", stderr(&out));
+    assert_eq!(r.ssh_log().lines().count(), calls, "{}", r.ssh_log());
 }
 
 #[test]

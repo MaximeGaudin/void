@@ -241,6 +241,7 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         Command::Inbox(_)
         | Command::Conversations(_)
         | Command::Messages(_)
+        | Command::Message(_)
         | Command::Contacts(_)
         | Command::Avatar(_)
         | Command::Channels(_)

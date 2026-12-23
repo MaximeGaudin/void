@@ -848,8 +848,8 @@ pub async fn unarchive(
     Ok(batch_envelope(results))
 }
 
-/// Envelope of a batch write (`archive`, `unarchive`, `snooze`, `unsnooze`,
-/// `mute`): one row per item in `data`, and a top-level `error` when any item failed
+/// Envelope of a batch (`archive`, `unarchive`, `snooze`, `unsnooze`, `mute`,
+/// and the reads of `message`): one row per item in `data`, and a top-level `error` when any item failed
 /// (`error`) or could not be applied on the service (`remote_error`), so a
 /// caller checking `error` or the exit code sees it.
 pub(crate) fn batch_envelope(results: Vec<Value>) -> Value {
