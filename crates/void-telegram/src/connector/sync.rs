@@ -53,12 +53,17 @@ pub(super) async fn run_sync(
             }
             Err(e) => warn!(connection_id, error = %e, "telegram backfill failed"),
         }
+        super::avatars::refresh_dialogs(client, db, connection_id).await;
         void_core::status!("[telegram:{connection_id}] listening for new messages");
     };
 
+    let avatars = super::avatars::Refresher::default();
+    let avatars = &avatars;
     let updates_task = super::update_loop::run_update_loop(
         &mut stream,
-        |update: Arc<Update>| async move { handle_update(client, db, connection_id, &update).await },
+        |update: Arc<Update>| async move {
+            handle_update(client, db, connection_id, avatars, &update).await
+        },
         cancel,
         super::update_loop::Backoff::default(),
         super::update_loop::STATE_FLUSH_INTERVAL,
@@ -81,14 +86,15 @@ async fn handle_update(
     client: &Client,
     db: &Arc<Database>,
     connection_id: &str,
+    avatars: &super::avatars::Refresher,
     update: &Update,
 ) -> anyhow::Result<()> {
     match update {
         Update::NewMessage(msg) => {
-            handle_new_message(client, db, connection_id, msg, false).await?;
+            handle_new_message(client, db, connection_id, avatars, msg, false).await?;
         }
         Update::MessageEdited(msg) => {
-            handle_new_message(client, db, connection_id, msg, true).await?;
+            handle_new_message(client, db, connection_id, avatars, msg, true).await?;
         }
         Update::MessageDeleted(deletion) => {
             let removed = apply_deletion(
@@ -187,9 +193,10 @@ pub(crate) fn live_conversation(
 }
 
 async fn handle_new_message(
-    _client: &Client,
+    client: &Client,
     db: &Arc<Database>,
     connection_id: &str,
+    avatars: &super::avatars::Refresher,
     msg: &TgMessage,
     edited: bool,
 ) -> anyhow::Result<()> {
@@ -214,8 +221,13 @@ async fn handle_new_message(
     db.upsert_conversation(&conv)?;
     let conv_name = conv.name.clone().unwrap_or_else(|| "?".to_string());
 
-    let void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
+    let mut void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
+    void_msg.sender_avatar_url = super::avatars::cached_url(db, connection_id, &void_msg.sender);
     db.upsert_message(&void_msg)?;
+    avatars.spawn(client, db, connection_id, peer);
+    if let Some(sender) = msg.sender().filter(|s| s.id() != peer.id()) {
+        avatars.spawn(client, db, connection_id, sender);
+    }
 
     let sender_name = msg
         .sender()

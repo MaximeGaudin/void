@@ -103,7 +103,9 @@ In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & C
 
 ## Hacker News
 
-No credentials needed — the HN API is public. Run `void setup`, select Hacker News, enter keywords to watch and a minimum score threshold. Stories matching your keywords above the score threshold land in your inbox on each sync cycle.
+No credentials needed — the HN API is public. Run `void setup`, select Hacker News, enter keywords to watch and a minimum score threshold. Stories matching your keywords above the score threshold land in your inbox on each sync cycle, each in its own conversation named after the story.
+
+Muting a conversation (`void mute <story title>`) covers that story only. To silence every story while still storing them, add `hackernews_<connection id>_feed` to the connection's `ignore_conversations`.
 
 ```toml
 [[connections]]
@@ -198,8 +200,8 @@ GitHub syncs actionable activity into your inbox (read-only):
 - Comments on pull requests you authored
 - @mentions of your handle
 
-1. Create a [GitHub Personal Access Token](https://github.com/settings/tokens) with at least the `notifications` scope
-2. For private repositories, also grant `repo` (classic PAT) or Pull requests read access (fine-grained PAT)
+1. Create a **classic** [GitHub Personal Access Token](https://github.com/settings/tokens) (`ghp_...`) with the `notifications` scope. Fine-grained tokens (`github_pat_...`) do not work: GitHub's notifications API does not accept them
+2. For private repositories, also grant `repo`
 3. Run `void setup`, select GitHub, and paste the token
 
 ```toml

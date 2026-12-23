@@ -287,6 +287,27 @@ impl RedditClient {
         self.request_tokens(&body).await
     }
 
+    /// Address of a user's avatar; `None` for a deleted or suspended account.
+    pub async fn user_icon(&self, name: &str) -> anyhow::Result<Option<String>> {
+        let url = format!("{}/user/{}/about", self.api_base, urlencoding::encode(name));
+        let response = self
+            .send_authed(|token| {
+                self.http
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+            })
+            .await?;
+        if matches!(response.status().as_u16(), 403 | 404) {
+            return Ok(None);
+        }
+        let body: serde_json::Value = checked(response, "Reddit user").await?.json().await?;
+        // Reddit escapes the URL as HTML.
+        Ok(body["data"]["icon_img"]
+            .as_str()
+            .filter(|u| u.starts_with("https://"))
+            .map(|u| u.replace("&amp;", "&")))
+    }
+
     pub async fn subreddit_hot(
         &self,
         subreddit: &str,

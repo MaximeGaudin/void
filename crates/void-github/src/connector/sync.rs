@@ -26,6 +26,9 @@ pub(super) async fn run_sync(
     health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
+    if let Err(e) = fill_missing_avatars(db, connection_id) {
+        warn!(connection_id, error = %e, "could not fill in GitHub avatars");
+    }
     let spec = PollSpec::new(
         format!("github:{connection_id}"),
         Duration::from_secs(poll_interval_secs),
@@ -191,6 +194,11 @@ async fn sync_review_requests(
         let msg = Message {
             sender: pr.user.login.clone(),
             sender_name: Some(pr.user.login.clone()),
+            sender_avatar_url: pr
+                .user
+                .avatar_url
+                .clone()
+                .or_else(|| owner_avatar_url(&pr.user.login)),
             body: Some(body.clone()),
             timestamp,
             metadata: Some(serde_json::json!({
@@ -302,6 +310,7 @@ async fn sync_notifications(
         let msg = Message {
             sender: sender.clone(),
             sender_name: Some(sender.clone()),
+            sender_avatar_url: owner_avatar_url(&sender),
             body: Some(body.clone()),
             timestamp,
             metadata: Some(serde_json::json!({
@@ -391,10 +400,38 @@ fn upsert_repo_conversation(
         last_message_at: None,
         unread_count: 0,
         is_muted: false,
-        metadata: None,
+        metadata: owner_avatar_url(repo_full_name)
+            .map(|url| serde_json::json!({ "avatar_url": url })),
     };
     db.upsert_conversation(&conv)?;
     Ok((conv_id, conv_external_id))
+}
+
+/// Picture of a user or organisation, given its login or one of its
+/// repositories (`owner/repo`). GitHub serves it at a fixed address.
+fn owner_avatar_url(name: &str) -> Option<String> {
+    let owner = name.split('/').next()?;
+    let valid = !owner.is_empty()
+        && owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    valid.then(|| format!("https://github.com/{owner}.png?size=96"))
+}
+
+/// Give a picture to the messages and conversations stored without one.
+fn fill_missing_avatars(db: &Database, connection_id: &str) -> anyhow::Result<()> {
+    for sender in db.senders_missing_avatar(connection_id, "github")? {
+        if let Some(url) = owner_avatar_url(&sender) {
+            db.set_sender_avatar(connection_id, &[sender], Some(&url))?;
+        }
+    }
+    for conv in db.list_conversations(Some(connection_id), Some("github"), i64::MAX, true)? {
+        if conv.metadata.is_none() {
+            let url = conv.name.as_deref().and_then(owner_avatar_url);
+            db.set_conversation_avatar(&conv.id, url.as_deref())?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_github_timestamp(value: &str) -> i64 {
@@ -717,6 +754,7 @@ mod tests {
             repository_url: "https://api.github.com/repos/o/r".to_string(),
             user: crate::api::GhSearchUser {
                 login: "alice".to_string(),
+                avatar_url: None,
             },
             updated_at: "2024-01-01T00:00:00Z".to_string(),
         };
@@ -724,5 +762,43 @@ mod tests {
             repo_full_name_from_url(&issue.repository_url).as_deref(),
             Some("o/r")
         );
+    }
+
+    #[test]
+    fn owners_have_a_picture_address() {
+        let url = Some("https://github.com/octo-org.png?size=96".to_string());
+        assert_eq!(owner_avatar_url("octo-org"), url);
+        assert_eq!(owner_avatar_url("octo-org/repo.rs"), url);
+        assert_eq!(owner_avatar_url("dependabot[bot]"), None);
+        assert_eq!(owner_avatar_url(""), None);
+    }
+
+    #[test]
+    fn stored_messages_and_repositories_get_their_picture() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_conversation(&Conversation {
+            id: "gh-octo/r".into(),
+            connection_id: "gh".into(),
+            connector: "github".into(),
+            external_id: "github_gh_octo/r".into(),
+            name: Some("octo/r".into()),
+            kind: ConversationKind::Channel,
+            last_message_at: None,
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        })
+        .unwrap();
+        db.upsert_message(&Message {
+            sender: "octo/r".into(),
+            ..Message::new("github", "gh", "gh-octo/r", "m", "m")
+        })
+        .unwrap();
+        fill_missing_avatars(&db, "gh").unwrap();
+        let url = "https://github.com/octo.png?size=96";
+        let msg = db.get_message("m").unwrap().unwrap();
+        assert_eq!(msg.sender_avatar_url.as_deref(), Some(url));
+        let conv = db.get_conversation("gh-octo/r").unwrap().unwrap();
+        assert_eq!(conv.metadata.unwrap()["avatar_url"], url);
     }
 }

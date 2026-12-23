@@ -31,8 +31,7 @@ impl Connector for WhatsAppConnector {
         // wa-rs keeps "run the initial full sync" in memory only.)
         let db = self.store_for_connection();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-        let mut bot = self.build_bot(db, Some(tx)).await?;
-        let bot_future = bot.run().await?;
+        let bot_future = self.host(db, Some(tx)).await?.run().await?;
         self.await_ready(bot_future, &mut rx, true).await
     }
 
@@ -42,24 +41,41 @@ impl Connector for WhatsAppConnector {
         super::jid_alias::merge_known_duplicates(&db, &self.config_id);
         *self.terminal.lock().expect("mutex") = None;
 
-        // build_bot publishes this run's client: a restarted sync must not
-        // keep serving RPC sends through the dead client of the previous run.
-        let mut bot = self.build_bot(Some(db), None).await?;
+        let host = self.host(Some(Arc::clone(&db)), None).await?;
 
         super::presence::spawn_unavailable_refresher(Arc::clone(&self.client), cancel.clone());
+        super::avatars::spawn_refresher(
+            Arc::clone(&self.client),
+            db,
+            self.config_id.clone(),
+            cancel.clone(),
+        );
 
-        let bot_future = bot.run().await?;
+        let mut bot_task = host.run().await?;
 
         let (cancelled, task_result) = tokio::select! {
-            result = bot_future => (false, result),
+            result = &mut bot_task => (false, result),
             _ = cancel.cancelled() => {
                 info!("WhatsApp sync cancelled");
                 (true, Ok(()))
             }
         };
-        *self.client.lock().await = None;
+        // Return only once the connection is closed: after a config change the
+        // next run connects right away, and two connections with one session
+        // make WhatsApp drop the first with "stream replaced" (#167).
+        if let Some(client) = self.client.lock().await.take() {
+            if !super::lifecycle::close(client.disconnect(), &mut bot_task).await {
+                super::host::forget(&self.session_db_path).await;
+            }
+        }
         task_result.map_err(|e| anyhow::anyhow!("WhatsApp bot error: {e}"))?;
         let terminal = self.terminal.lock().expect("mutex").clone();
+        if matches!(
+            terminal,
+            Some(super::lifecycle::TerminalReason::LoggedOut(_))
+        ) {
+            super::host::forget(&self.session_db_path).await;
+        }
         classify_bot_exit(terminal.as_ref(), cancelled)
     }
 

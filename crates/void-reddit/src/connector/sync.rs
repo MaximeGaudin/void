@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use void_core::avatars::{Round, Usage};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
@@ -51,9 +52,44 @@ pub(super) async fn run_sync(
             info!(connection_id, "polling Reddit");
         }
         poll_subreddits(client, db, subs, &ctx.cancel, ctx.catching_up).await?;
+        let avatars = refresh_avatars(client, db, connection_id, COMMENT_FETCH_DELAY);
+        if let Some(Err(e)) = ctx.cancel.run_until_cancelled(avatars).await {
+            warn!(connection_id, error = %e, "could not fetch Reddit avatars");
+        }
         Ok(PollOutcome::Continue)
     })
     .await
+}
+
+/// Requests for avatars per poll: one per author, within Reddit's rate limit.
+const MAX_AVATAR_REQUESTS: usize = 30;
+
+/// Give the authors of the stored posts and comments their avatar.
+async fn refresh_avatars(
+    client: &RedditClient,
+    db: &Database,
+    connection_id: &str,
+    spacing: Duration,
+) -> anyhow::Result<usize> {
+    let usages = db
+        .list_senders(connection_id)?
+        .into_iter()
+        // "[deleted]" is nobody.
+        .filter(|name| !name.starts_with('['))
+        .map(|name| Usage {
+            key: name.clone(),
+            ask: name.clone(),
+            senders: vec![name],
+            conversations: Vec::new(),
+        })
+        .collect();
+    let round = Round {
+        now: chrono::Utc::now().timestamp(),
+        max_requests: MAX_AVATAR_REQUESTS,
+        spacing,
+    };
+    let fetch = |name: String| async move { client.user_icon(&name).await };
+    void_core::avatars::run_round(db, connection_id, usages, round, fetch).await
 }
 
 fn ensure_subreddit_conversation(
@@ -127,6 +163,7 @@ async fn poll_subreddits_stored(
     });
 
     let (mut fetched, mut failed) = (0usize, 0usize);
+    let mut hot: HashSet<String> = HashSet::new();
     let mut last_error: Option<anyhow::Error> = None;
     for subreddit in subreddits {
         if cancel.is_cancelled() {
@@ -206,6 +243,7 @@ async fn poll_subreddits_stored(
         if !cancel.is_cancelled() {
             save_ids(db, connection_id, &seen_key, &seen)?;
         }
+        hot.extend(seen);
     }
 
     if let Some(p) = progress {
@@ -220,6 +258,9 @@ async fn poll_subreddits_stored(
     }
 
     if !cancel.is_cancelled() {
+        if failed == 0 {
+            forget_old_threads(db, connection_id, &hot)?;
+        }
         db.set_sync_state(
             connection_id,
             LAST_SYNC_KEY,
@@ -228,6 +269,25 @@ async fn poll_subreddits_stored(
     }
 
     Ok(())
+}
+
+/// Drop the state of the threads that left the hot listings and whose messages
+/// retention has deleted.
+fn forget_old_threads(
+    db: &Database,
+    connection_id: &str,
+    hot: &HashSet<String>,
+) -> anyhow::Result<usize> {
+    let stored: HashSet<String> = db
+        .list_conversations(Some(connection_id), Some("reddit"), i64::MAX, true)?
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    Ok(db.retain_sync_state(connection_id, |key| {
+        key.strip_prefix(THREAD_KEY_PREFIX).is_none_or(|id| {
+            hot.contains(id) || stored.contains(&format!("{connection_id}-post-{id}"))
+        })
+    })?)
 }
 
 /// Per-thread state: the comment count when the thread was last read, and
@@ -577,6 +637,74 @@ mod poll_tests {
             min_score: 0,
             comment_sync_enabled: false,
         }
+    }
+
+    #[test]
+    fn threads_are_forgotten_once_neither_hot_nor_stored() {
+        let db = Database::open_in_memory().unwrap();
+        let stored = Conversation {
+            id: "rd-post-kept".into(),
+            connection_id: "rd".into(),
+            connector: "reddit".into(),
+            external_id: "reddit_rd_post_kept".into(),
+            name: None,
+            kind: ConversationKind::Thread,
+            last_message_at: None,
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        };
+        db.upsert_conversation(&stored).unwrap();
+        for key in [
+            "reddit_thread_kept",
+            "reddit_thread_hot",
+            "reddit_thread_gone",
+            "reddit_seen_rust",
+        ] {
+            db.set_sync_state("rd", key, "{}").unwrap();
+        }
+        let hot = HashSet::from(["hot".to_string()]);
+        assert_eq!(forget_old_threads(&db, "rd", &hot).unwrap(), 1);
+        assert!(db
+            .get_sync_state("rd", "reddit_thread_gone")
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_sync_state("rd", "reddit_seen_rust")
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn authors_get_their_avatar_once_asked() {
+        let server = reddit_server(vec![]).await;
+        Mock::given(method("GET"))
+            .and(path("/user/alice/about"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "icon_img": "https://styles.redditmedia.com/a.png?w=1&amp;s=2" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        let db = Arc::new(db);
+        ensure_subreddit_conversation(&db, "rd", "rust").unwrap();
+        for (id, author) in [("a", "alice"), ("b", "gone"), ("c", "[deleted]")] {
+            db.upsert_message(&Message {
+                sender: author.into(),
+                ..Message::new("reddit", "rd", "rd-rust", id, id)
+            })
+            .unwrap();
+        }
+        let client = client(&server);
+        for expected in [2, 0] {
+            let asked = refresh_avatars(&client, &db, "rd", Duration::ZERO).await;
+            assert_eq!(asked.unwrap(), expected);
+        }
+        let avatar = |id: &str| db.get_message(id).unwrap().unwrap().sender_avatar_url;
+        let url = "https://styles.redditmedia.com/a.png?w=1&s=2";
+        assert_eq!(avatar("a").as_deref(), Some(url));
+        assert_eq!((avatar("b"), avatar("c")), (None, None));
     }
 
     /// CORE-04: the first poll stores the current hot posts without firing

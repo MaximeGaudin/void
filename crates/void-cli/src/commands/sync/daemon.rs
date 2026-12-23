@@ -118,6 +118,9 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
     create_private_dir(&store_path)?;
 
     let log_path = store_path.join("void-sync.log");
+    if let Ok(log) = open_private_log(&log_path) {
+        super::log_limit::rotate_file(&log);
+    }
     let log_file = open_private_log(&log_path)
         .map_err(|e| anyhow::anyhow!("Cannot open log file {}: {e}", log_path.display()))?;
     let log_err = log_file
@@ -335,6 +338,7 @@ pub fn run_daemon_inner(args: &super::SyncArgs, verbose: bool) -> anyhow::Result
                     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&filter)),
             )
             .with_writer(std::io::stderr)
+            .with_ansi(false)
             .try_init();
 
         let inner_args = super::SyncArgs {

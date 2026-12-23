@@ -7,6 +7,7 @@
 //! reads rows appended since the previous one (catch-up after downtime is the
 //! first pass).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -16,6 +17,7 @@ use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll;
 
+use super::contacts::{ContactBook, Contacts};
 use super::store::{self, ImessageRow, StoreError};
 use crate::CONNECTOR_ID;
 
@@ -35,6 +37,7 @@ pub(super) async fn run_sync(
     db_path: &std::path::Path,
     poll_interval_secs: u64,
     backfill_days: u64,
+    contacts_dir: Option<PathBuf>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     run_sync_with(
@@ -43,18 +46,21 @@ pub(super) async fn run_sync(
         db_path,
         poll_interval_secs,
         backfill_days,
+        contacts_dir,
         cancel,
         MAX_CONSECUTIVE_FAILURES,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_sync_with(
     db: &Arc<Database>,
     connection_id: &str,
     db_path: &std::path::Path,
     poll_interval_secs: u64,
     backfill_days: u64,
+    contacts_dir: Option<PathBuf>,
     cancel: CancellationToken,
     max_failures: u32,
 ) -> anyhow::Result<()> {
@@ -67,11 +73,19 @@ async fn run_sync_with(
 
     // Passes triggered by the watcher and by the fallback interval never
     // overlap; both count toward the same failure limit.
-    let pass_lock = tokio::sync::Mutex::new(());
+    let pass_lock = tokio::sync::Mutex::new(ContactBook::new(contacts_dir));
     let failures = std::sync::atomic::AtomicU32::new(0);
     let run_pass = || async {
-        let _pass = pass_lock.lock().await;
-        let result = poll_once(db, connection_id, db_path, backfill_days, &cancel).await;
+        let mut book = pass_lock.lock().await;
+        let result = run_pass_with_names(
+            db,
+            connection_id,
+            db_path,
+            backfill_days,
+            &mut book,
+            &cancel,
+        )
+        .await;
         match result {
             Ok(_) => {
                 failures.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -224,6 +238,102 @@ fn store_signature(db_path: &std::path::Path) -> StoreSignature {
     [stat(db_path), stat(std::path::Path::new(&wal))]
 }
 
+/// One pass, with contact names. When Contacts changed (or was just loaded),
+/// the names already stored are updated too.
+async fn run_pass_with_names(
+    db: &Arc<Database>,
+    connection_id: &str,
+    db_path: &std::path::Path,
+    backfill_days: u64,
+    book: &mut ContactBook,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    let mut taken = std::mem::take(book);
+    let (reloaded, returned) =
+        tokio::task::spawn_blocking(move || (taken.refresh(), taken)).await?;
+    *book = returned;
+    let contacts = &book.contacts;
+    poll_once(db, connection_id, db_path, backfill_days, contacts, cancel).await?;
+    if reloaded {
+        let (db, id, contacts) = (
+            Arc::clone(db),
+            connection_id.to_string(),
+            Arc::clone(contacts),
+        );
+        let renamed =
+            tokio::task::spawn_blocking(move || apply_contact_names(&db, &id, &contacts)).await?;
+        // Cosmetic: must not stop messages from being synced.
+        match renamed {
+            Ok(n) if n > 0 => info!(connection_id, updated = n, "applied Contacts names"),
+            Ok(_) => {}
+            Err(e) => warn!(connection_id, error = %e, "could not apply Contacts names"),
+        }
+    }
+    Ok(())
+}
+
+/// Give the conversations and senders already stored the name and picture of
+/// their contact.
+/// Returns the number of conversations and messages updated.
+fn apply_contact_names(
+    db: &Database,
+    connection_id: &str,
+    contacts: &Contacts,
+) -> anyhow::Result<usize> {
+    let mut updated = 0;
+    for mut conv in
+        db.list_conversations(Some(connection_id), Some(CONNECTOR_ID), i64::MAX, true)?
+    {
+        let name = match conv.kind {
+            // `iMessage;-;<handle>`, or the bare handle.
+            ConversationKind::Dm => contacts
+                .name(chat_handle(&conv.external_id))
+                .map(str::to_string),
+            // An unnamed group is called after its participants' handles; a
+            // display name contains no handle and is left alone.
+            _ => conv.name.as_deref().map(|n| contacts.name_list(n)),
+        };
+        if name.is_some() && name != conv.name {
+            conv.name = name;
+            db.upsert_conversation(&conv)?;
+            updated += 1;
+        }
+        if conv.kind == ConversationKind::Dm {
+            let url = avatar_of(db, contacts, Some(chat_handle(&conv.external_id)))?;
+            updated += usize::from(db.set_conversation_avatar(&conv.id, url.as_deref())?);
+        }
+    }
+    updated += db.update_sender_names(connection_id, |sender| match sender {
+        OWN_SENDER => Some(OWN_SENDER.to_string()),
+        handle => contacts.name(handle).map(str::to_string),
+    })?;
+    for sender in db.list_senders(connection_id)? {
+        let url = avatar_of(db, contacts, Some(&sender))?;
+        updated += db.set_sender_avatar(connection_id, &[sender], url.as_deref())?;
+    }
+    Ok(updated)
+}
+
+/// Reference to the picture of the contact behind `handle`, stored if needed.
+fn avatar_of(
+    db: &Database,
+    contacts: &Contacts,
+    handle: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    match handle.and_then(|h| contacts.picture(h)) {
+        Some(picture) => Ok(db.save_avatar(picture)?),
+        None => Ok(None),
+    }
+}
+
+/// The handle a 1:1 chat GUID ends with.
+fn chat_handle(guid: &str) -> &str {
+    guid.rsplit(';').next().unwrap_or(guid)
+}
+
+/// Sender of the messages sent from this account.
+const OWN_SENDER: &str = "me";
+
 /// One pass: read everything past the cursor and store it, one batch at a
 /// time. Each batch runs on the blocking pool (SQLite calls must not hold an
 /// async worker), and cancellation is checked between batches, so a first
@@ -233,32 +343,37 @@ async fn poll_once(
     connection_id: &str,
     db_path: &std::path::Path,
     backfill_days: u64,
+    contacts: &Arc<Contacts>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<usize> {
     let mut total = 0;
     while !cancel.is_cancelled() {
-        let (db, id, path) = (
+        let (db, id, path, contacts) = (
             Arc::clone(db),
             connection_id.to_string(),
             db_path.to_path_buf(),
+            Arc::clone(contacts),
         );
         let now = chrono::Utc::now().timestamp();
-        let read =
-            tokio::task::spawn_blocking(move || poll_batch(&db, &id, &path, backfill_days, now))
-                .await??;
+        let read = tokio::task::spawn_blocking(move || {
+            poll_batch(&db, &id, &path, backfill_days, &contacts, now)
+        })
+        .await??;
         if read == 0 {
             break;
         }
         total += read;
     }
     if !cancel.is_cancelled() {
-        let (db, id, path) = (
+        let (db, id, path, contacts) = (
             Arc::clone(db),
             connection_id.to_string(),
             db_path.to_path_buf(),
+            Arc::clone(contacts),
         );
         let now = chrono::Utc::now().timestamp();
-        tokio::task::spawn_blocking(move || refresh_changed(&db, &id, &path, now)).await??;
+        tokio::task::spawn_blocking(move || refresh_changed(&db, &id, &path, &contacts, now))
+            .await??;
     }
     Ok(total)
 }
@@ -276,6 +391,7 @@ fn poll_batch(
     connection_id: &str,
     db_path: &std::path::Path,
     backfill_days: u64,
+    contacts: &Contacts,
     now_unix: i64,
 ) -> anyhow::Result<usize> {
     poll_batch_with(
@@ -283,6 +399,7 @@ fn poll_batch(
         connection_id,
         db_path,
         backfill_days,
+        contacts,
         now_unix,
         |db, msgs| {
             db.upsert_messages(msgs)?;
@@ -296,6 +413,7 @@ fn poll_batch_with(
     connection_id: &str,
     db_path: &std::path::Path,
     backfill_days: u64,
+    contacts: &Contacts,
     now_unix: i64,
     write_messages: impl Fn(&Database, &[Message]) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
@@ -346,7 +464,7 @@ fn poll_batch_with(
                 batch.done(row.rowid);
                 continue;
             }
-            match plan_row(db, connection_id, row, &batch.conversations)? {
+            match plan_row(db, connection_id, row, &batch.conversations, contacts)? {
                 Some((conv, message)) => batch.add(conv, message, row.rowid),
                 None => batch.skip(row.rowid),
             }
@@ -454,6 +572,7 @@ fn plan_row(
     connection_id: &str,
     row: &ImessageRow,
     pending: &std::collections::HashMap<String, Conversation>,
+    contacts: &Contacts,
 ) -> anyhow::Result<Option<(Conversation, Message)>> {
     // A message with neither a chat nor a handle cannot be addressed or
     // displayed; Messages keeps such rows for internal bookkeeping.
@@ -469,8 +588,22 @@ fn plan_row(
         Some(conv) => Some(conv.clone()),
         None => db.get_conversation(&conv_id)?,
     };
-    let conv = conversation_for(existing, connection_id, &conv_id, &conv_external, row);
-    let message = build_message(connection_id, &conv_id, &conv_external, row, None);
+    let mut conv = conversation_for(
+        existing,
+        connection_id,
+        &conv_id,
+        &conv_external,
+        row,
+        contacts,
+    );
+    let mut message = build_message(connection_id, &conv_id, &conv_external, row, None, contacts);
+    if !row.is_from_me {
+        message.sender_avatar_url = avatar_of(db, contacts, row.handle.as_deref())?;
+    }
+    if conv.kind == ConversationKind::Dm && conv.metadata.is_none() {
+        conv.metadata = avatar_of(db, contacts, Some(chat_handle(&conv_external)))?
+            .map(|url| serde_json::json!({ "avatar_url": url }));
+    }
     Ok(Some((conv, message)))
 }
 
@@ -486,6 +619,7 @@ fn conversation_for(
     conv_id: &str,
     conv_external: &str,
     row: &ImessageRow,
+    contacts: &Contacts,
 ) -> Conversation {
     let display_name = row
         .chat_display_name
@@ -508,9 +642,15 @@ fn conversation_for(
             name: display_name
                 .or_else(|| {
                     if is_group {
-                        row.chat_participants.clone().filter(|p| !p.is_empty())
+                        row.chat_participants
+                            .as_deref()
+                            .filter(|p| !p.is_empty())
+                            .map(|p| contacts.name_list(p))
                     } else {
-                        row.handle.clone().filter(|h| !h.is_empty())
+                        contacts
+                            .name(chat_handle(conv_external))
+                            .or(row.handle.as_deref().filter(|h| !h.is_empty()))
+                            .map(str::to_string)
                     }
                 })
                 .or_else(|| Some(conv_external.to_string())),
@@ -546,13 +686,23 @@ fn build_message(
     conv_external: &str,
     row: &ImessageRow,
     previous: Option<&serde_json::Value>,
+    contacts: &Contacts,
 ) -> Message {
     let sender = if row.is_from_me {
-        "me".to_string()
+        OWN_SENDER.to_string()
     } else {
         row.handle
             .clone()
             .unwrap_or_else(|| conv_external.to_string())
+    };
+
+    // On my own messages `handle` is the recipient, not the sender.
+    let sender_name = if row.is_from_me {
+        Some(OWN_SENDER.to_string())
+    } else {
+        row.handle
+            .as_deref()
+            .map(|h| contacts.name(h).unwrap_or(h).to_string())
     };
 
     let mut metadata = serde_json::json!({
@@ -590,7 +740,7 @@ fn build_message(
         connector: CONNECTOR_ID.to_string(),
         external_id: external_id(connection_id, &row.guid),
         sender,
-        sender_name: row.handle.clone(),
+        sender_name,
         sender_avatar_url: None,
         body: message_body(row),
         timestamp: row.date_unix,
@@ -678,7 +828,7 @@ fn apply_tapback(db: &Database, connection_id: &str, row: &ImessageRow) -> anyho
     };
 
     let sender = if row.is_from_me {
-        "me".to_string()
+        OWN_SENDER.to_string()
     } else {
         row.handle.clone().unwrap_or_default()
     };
@@ -718,6 +868,7 @@ fn refresh_changed(
     db: &Database,
     connection_id: &str,
     db_path: &std::path::Path,
+    contacts: &Contacts,
     now_unix: i64,
 ) -> anyhow::Result<usize> {
     let Some(cursor) = load_cursor(db, connection_id)? else {
@@ -755,6 +906,7 @@ fn refresh_changed(
             &conv_external,
             row,
             existing.metadata.as_ref(),
+            contacts,
         );
         db.upsert_message(&Message {
             id: existing.id,

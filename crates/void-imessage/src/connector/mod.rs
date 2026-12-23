@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+mod contacts;
+#[cfg(target_os = "macos")]
 pub mod send;
 #[cfg(target_os = "macos")]
 pub mod store;
@@ -99,6 +101,7 @@ impl Connector for ImessageConnector {
                 &self.db_path,
                 self.poll_interval_secs,
                 self.backfill_days,
+                contacts::default_dir(),
                 _cancel,
             )
             .await

@@ -179,6 +179,63 @@ impl Database {
         })
     }
 
+    /// Move one message, with its snooze, to another conversation of the
+    /// store. The message keeps its id and its archived and saved state.
+    /// Returns `false` when the message or the target does not exist.
+    pub fn move_message(&self, message_id: &str, into: &str) -> Result<bool, DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            if get(conn, into)?.is_none() {
+                return Ok(false);
+            }
+            let moved = conn.execute(
+                "UPDATE messages SET conversation_id = ?2 WHERE id = ?1",
+                params![message_id, into],
+            )?;
+            conn.execute(
+                "UPDATE snoozes SET conversation_id = ?2 WHERE message_id = ?1",
+                params![message_id, into],
+            )?;
+            Ok(moved > 0)
+        })
+    }
+
+    /// Set (or remove, with `None`) `avatar_url` in a conversation's metadata.
+    /// Returns whether something changed.
+    pub fn set_conversation_avatar(&self, id: &str, url: Option<&str>) -> Result<bool, DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let Some(conv) = get(conn, id)? else {
+                return Ok(false);
+            };
+            let known = conv.metadata.as_ref().and_then(|m| m.get("avatar_url"));
+            if known.and_then(|v| v.as_str()) == url {
+                return Ok(false);
+            }
+            let mut fields = match conv.metadata {
+                Some(serde_json::Value::Object(fields)) => fields,
+                _ => serde_json::Map::new(),
+            };
+            match url {
+                Some(url) => fields.insert("avatar_url".into(), url.into()),
+                None => fields.remove("avatar_url"),
+            };
+            conn.execute(
+                "UPDATE conversations SET metadata = ?2 WHERE id = ?1",
+                params![id, serde_json::Value::Object(fields).to_string()],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Delete a conversation that holds no message. Returns whether it was
+    /// deleted.
+    pub fn delete_empty_conversation(&self, id: &str) -> Result<bool, DbError> {
+        Ok(self.conn()?.execute(
+            "DELETE FROM conversations WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ?1)",
+            params![id],
+        )? > 0)
+    }
+
     /// Number of conversations (muted included), without loading them.
     pub fn count_conversations(&self) -> Result<i64, DbError> {
         Ok(self

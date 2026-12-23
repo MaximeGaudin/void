@@ -356,3 +356,53 @@ async fn running_connections_are_served_over_rpc() {
     cancel.cancel();
     task.await.unwrap();
 }
+
+/// Files left by messages deleted in Slack go, after a day; files in use, and
+/// anything outside the Slack folders, stay.
+#[test]
+fn orphan_slack_files_are_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("files/slack-sl");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::create_dir_all(dir.path().join("files/other")).unwrap();
+    let two_days_ago =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+    let create = |name: &str, old: bool| {
+        let file = std::fs::File::create(dir.path().join("files").join(name)).unwrap();
+        if old {
+            file.set_modified(two_days_ago).unwrap();
+        }
+    };
+    create("slack-sl/used.png", true);
+    create("slack-sl/orphan.png", true);
+    create("slack-sl/recent.png", false);
+    create("other/file.png", true);
+
+    let db = Database::open(&dir.path().join("void.db")).unwrap();
+    db.upsert_conversation(&void_core::models::Conversation {
+        id: "c".into(),
+        connection_id: "sl".into(),
+        connector: "slack".into(),
+        external_id: "C1".into(),
+        name: None,
+        kind: void_core::models::ConversationKind::Channel,
+        last_message_at: None,
+        unread_count: 0,
+        is_muted: false,
+        metadata: None,
+    })
+    .unwrap();
+    db.upsert_message(&void_core::models::Message {
+        // The store was moved since the download: another folder, same name.
+        metadata: Some(serde_json::json!({
+            "files": [{ "local_path": "/old/store/files/slack-sl/used.png" }]
+        })),
+        ..void_core::models::Message::new("slack", "sl", "c", "m", "m")
+    })
+    .unwrap();
+
+    assert_eq!(remove_orphan_files(&db, dir.path()).unwrap(), 1);
+    let exists = |name: &str| dir.path().join("files").join(name).exists();
+    assert!(exists("slack-sl/used.png") && exists("slack-sl/recent.png"));
+    assert!(exists("other/file.png") && !exists("slack-sl/orphan.png"));
+}

@@ -56,7 +56,7 @@ impl Connector for GitHubConnector {
                 "GitHub username differs from configured value; using configured username"
             );
         }
-        Ok(())
+        client.check_notifications_access().await
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
@@ -73,7 +73,12 @@ impl Connector for GitHubConnector {
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
         let client = crate::api::GitHubClient::new(&self.token);
-        let ok_message = match client.current_user().await {
+        let checked = async {
+            let user = client.current_user().await?;
+            client.check_notifications_access().await?;
+            anyhow::Ok(user)
+        };
+        let ok_message = match checked.await {
             Ok(user) => format!("Authenticated as @{}", user.login),
             Err(e) => {
                 let mut status = void_core::poll::health_status(

@@ -213,6 +213,8 @@ impl Server {
                     }
                     Some(Err(e)) => {
                         warn!("WhatsApp RPC accept error: {e}");
+                        // Out of file descriptors, this fails again at once.
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
                 }
             }
@@ -285,6 +287,7 @@ type RpcStream = tokio::net::UnixStream;
 type RpcStream = tokio::net::windows::named_pipe::NamedPipeServer;
 
 /// How long a client has to send its request line once connected.
+const RESPONSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Largest request line accepted. A request is one JSON line holding at most
@@ -324,8 +327,15 @@ async fn handle_connection(
 
     let request = RpcRequest::decode_line(&line)?;
     let response = dispatch(&handlers, request).await;
-    writer.write_all(response.encode_line()?.as_bytes()).await?;
-    writer.flush().await?;
+    let line = response.encode_line()?;
+    let write = async {
+        writer.write_all(line.as_bytes()).await?;
+        writer.flush().await
+    };
+    // A client that stopped reading must not hold its response for ever.
+    tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, write)
+        .await
+        .map_err(|_| anyhow::anyhow!("RPC client did not read its response"))??;
     Ok(())
 }
 

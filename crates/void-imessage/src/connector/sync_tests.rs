@@ -65,9 +65,16 @@ fn stored(db: &Database, rowid: i64) -> bool {
 }
 
 async fn poll(db: &Arc<Database>, path: &Path, backfill_days: u64) -> usize {
-    poll_once(db, CONN, path, backfill_days, &CancellationToken::new())
-        .await
-        .unwrap()
+    poll_once(
+        db,
+        CONN,
+        path,
+        backfill_days,
+        &Arc::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
 }
 
 /// The first sync must not import the whole history: only the backfill
@@ -147,7 +154,9 @@ async fn cancelled_poll_returns_promptly_without_reading() {
     let cancel = CancellationToken::new();
     cancel.cancel();
 
-    let read = poll_once(&db, CONN, &f.path, 15, &cancel).await.unwrap();
+    let read = poll_once(&db, CONN, &f.path, 15, &Arc::default(), &cancel)
+        .await
+        .unwrap();
 
     assert_eq!(read, 0);
     assert!(!stored(&db, 1));
@@ -184,11 +193,14 @@ async fn failed_batch_leaves_the_cursor_and_is_retried() {
     let failing = |_: &Database, _: &[void_core::models::Message]| -> anyhow::Result<()> {
         anyhow::bail!("database is locked")
     };
-    assert!(poll_batch_with(&db, CONN, &f.path, 15, now, failing).is_err());
+    assert!(poll_batch_with(&db, CONN, &f.path, 15, &Contacts::default(), now, failing).is_err());
     assert_eq!(load_cursor(&db, CONN).unwrap(), Some(0));
     assert!(!stored(&db, 1));
 
-    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 4);
+    assert_eq!(
+        poll_batch(&db, CONN, &f.path, 15, &Contacts::default(), now).unwrap(),
+        4
+    );
     assert!(stored(&db, 1) && stored(&db, 4));
     assert_eq!(load_cursor(&db, CONN).unwrap(), Some(4));
 }
@@ -211,7 +223,7 @@ async fn a_batch_is_written_in_one_call() {
         Ok(())
     };
     assert_eq!(
-        poll_batch_with(&db, CONN, &f.path, 15, now, counting).unwrap(),
+        poll_batch_with(&db, CONN, &f.path, 15, &Contacts::default(), now, counting).unwrap(),
         5
     );
     assert_eq!(*calls.lock().unwrap(), vec![5]);
@@ -233,12 +245,18 @@ async fn fresh_row_without_chat_join_is_retried_not_misfiled() {
     let db = Database::open_in_memory().unwrap();
     save_cursor(&db, CONN, 0).unwrap();
 
-    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 0);
+    assert_eq!(
+        poll_batch(&db, CONN, &f.path, 15, &Contacts::default(), now).unwrap(),
+        0
+    );
     assert_eq!(load_cursor(&db, CONN).unwrap(), Some(0));
 
     // Messages writes the join; the next pass files it under the chat.
     join_chat(&f.conn, f.chat, 1);
-    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 1);
+    assert_eq!(
+        poll_batch(&db, CONN, &f.path, 15, &Contacts::default(), now).unwrap(),
+        1
+    );
     let msg = db
         .find_message_by_external_id(CONN, &format!("imessage_{CONN}_g1"))
         .unwrap()
@@ -459,7 +477,7 @@ async fn new_row_is_synced_without_waiting_for_the_interval() {
     let cancel = CancellationToken::new();
     let task = {
         let (db, path, cancel) = (Arc::clone(&db), f.path.clone(), cancel.clone());
-        tokio::spawn(async move { run_sync(&db, CONN, &path, 3600, 15, cancel).await })
+        tokio::spawn(async move { run_sync(&db, CONN, &path, 3600, 15, None, cancel).await })
     };
     // Let the initial pass run and the watcher start.
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -565,7 +583,7 @@ async fn zero_poll_interval_does_not_panic() {
     let cancel = CancellationToken::new();
     let task = {
         let (db, path, cancel) = (Arc::clone(&db), f.path.clone(), cancel.clone());
-        tokio::spawn(async move { run_sync(&db, CONN, &path, 0, 15, cancel).await })
+        tokio::spawn(async move { run_sync(&db, CONN, &path, 0, 15, None, cancel).await })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     cancel.cancel();
@@ -584,7 +602,7 @@ async fn repeated_poll_failures_end_the_sync_with_an_error() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(120),
-        run_sync_with(&db, CONN, &path, 1, 15, CancellationToken::new(), 2),
+        run_sync_with(&db, CONN, &path, 1, 15, None, CancellationToken::new(), 2),
     )
     .await
     .expect("sync must give up, not loop forever");
@@ -688,4 +706,117 @@ async fn first_sync_backfill_fires_no_hook_but_later_messages_do() {
     f.add_message(3, now, "new");
     poll(&db, &f.path, 15).await;
     assert_eq!(hook_runs_after_settling(&exec).await, 1);
+}
+
+// -- names from Contacts --
+
+fn contacts_dir(entries: &[(&str, &str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Sources/ACCOUNT");
+    std::fs::create_dir_all(&source).unwrap();
+    let conn = rusqlite::Connection::open(source.join("AddressBook-v22.abcddb")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZFIRSTNAME VARCHAR,
+             ZLASTNAME VARCHAR, ZNICKNAME VARCHAR, ZORGANIZATION VARCHAR,
+             ZTHUMBNAILIMAGEDATA BLOB);
+         CREATE TABLE ZABCDPHONENUMBER (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZFULLNUMBER VARCHAR);
+         CREATE TABLE ZABCDEMAILADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZADDRESS VARCHAR);",
+    )
+    .unwrap();
+    for (first, last, phone) in entries {
+        conn.execute(
+            "INSERT INTO ZABCDRECORD (ZFIRSTNAME, ZLASTNAME, ZTHUMBNAILIMAGEDATA)
+             VALUES (?1, ?2, X'01FFD8FF')",
+            [first, last],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ZABCDPHONENUMBER (ZOWNER, ZFULLNUMBER) VALUES (last_insert_rowid(), ?1)",
+            [phone],
+        )
+        .unwrap();
+    }
+    dir
+}
+
+async fn pass(db: &Arc<Database>, path: &Path, book: &mut ContactBook) {
+    run_pass_with_names(db, CONN, path, 15, book, &CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+/// New messages carry the contact's name; messages and conversations stored
+/// before Contacts could be read are renamed.
+#[tokio::test]
+async fn contact_names_apply_to_new_and_stored_messages() {
+    let f = fixture();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 100, "before");
+    f.add_message(2, now - 90, "mine");
+    f.conn
+        .execute("UPDATE message SET is_from_me = 1 WHERE ROWID = 2", [])
+        .unwrap();
+    pass(&db, &f.path, &mut ContactBook::new(None)).await;
+    let conv_id = format!("im_{CONN}_iMessage;-;+15551234567");
+    let message = |rowid: i64| {
+        db.find_message_by_external_id(CONN, &format!("imessage_{CONN}_g{rowid}"))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(message(1).sender_name.as_deref(), Some("+15551234567"));
+
+    let dir = contacts_dir(&[("Alice", "Martin", "(555) 123-4567")]);
+    let mut book = ContactBook::new(Some(dir.path().to_path_buf()));
+    f.add_message(3, now - 80, "after");
+    pass(&db, &f.path, &mut book).await;
+
+    for rowid in [1, 3] {
+        let m = message(rowid);
+        assert_eq!(m.sender_name.as_deref(), Some("Alice Martin"));
+        // The handle stays the sender: replies are addressed to it.
+        assert_eq!(m.sender, "+15551234567");
+        let picture = db.get_avatar(m.sender_avatar_url.as_deref().unwrap());
+        assert_eq!(picture.unwrap().unwrap(), [0xff, 0xd8, 0xff]);
+    }
+    assert_eq!(message(2).sender_name.as_deref(), Some("me"));
+    assert_eq!(message(2).sender_avatar_url, None);
+    let conv = db.get_conversation(&conv_id).unwrap().unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Alice Martin"));
+    assert_eq!(conv.external_id, "iMessage;-;+15551234567");
+    assert_eq!(
+        conv.metadata.unwrap()["avatar_url"].as_str(),
+        message(1).sender_avatar_url.as_deref()
+    );
+    assert!(!book.refresh(), "unchanged contacts are not read again");
+}
+
+/// An unnamed group is called after its participants; a named one keeps its
+/// name.
+#[test]
+fn group_names_use_contacts() {
+    let db = Database::open_in_memory().unwrap();
+    let mut contacts = Contacts::default();
+    contacts.add_phone("+33612345678", "Alice", None);
+    let group = |id: &str, name: &str| Conversation {
+        id: id.into(),
+        connection_id: CONN.into(),
+        connector: CONNECTOR_ID.into(),
+        external_id: format!("iMessage;+;{id}"),
+        name: Some(name.into()),
+        kind: ConversationKind::Group,
+        last_message_at: Some(1),
+        unread_count: 2,
+        is_muted: true,
+        metadata: None,
+    };
+    db.upsert_conversation(&group("a", "+33612345678, +33700000000"))
+        .unwrap();
+    db.upsert_conversation(&group("b", "Famille")).unwrap();
+    assert_eq!(apply_contact_names(&db, CONN, &contacts).unwrap(), 1);
+    let a = db.get_conversation("a").unwrap().unwrap();
+    assert_eq!(a.name.as_deref(), Some("Alice, +33700000000"));
+    assert_eq!((a.unread_count, a.is_muted), (2, true));
+    let b = db.get_conversation("b").unwrap().unwrap();
+    assert_eq!(b.name.as_deref(), Some("Famille"));
 }

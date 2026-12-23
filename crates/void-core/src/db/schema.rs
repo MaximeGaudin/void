@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 16;
+pub const SCHEMA_VERSION: i32 = 17;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -33,6 +33,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v14,
     migrate_v15,
     migrate_v16,
+    migrate_v17,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -420,6 +421,21 @@ fn migrate_v16(conn: &Connection) -> Result<(), DbError> {
         END;
 
         INSERT INTO schema_version (version) VALUES (16);
+    ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v17(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v17: create avatars table");
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS avatars (
+            hash TEXT PRIMARY KEY,
+            data BLOB NOT NULL
+        );
+
+        INSERT INTO schema_version (version) VALUES (17);
     ",
     )?;
     Ok(())

@@ -27,6 +27,9 @@ impl SenderProfile {
     }
 }
 
+/// Profiles kept before the cache starts over.
+const MAX_PROFILES: usize = 1000;
+
 /// In-memory cache for Unipile user/attendee lookups (avoids repeated profile API calls).
 ///
 /// Only successful lookups are cached: a transient failure (429, timeout)
@@ -93,6 +96,9 @@ impl ProfileCache {
     fn remember(&mut self, provider_id: &str, found: Option<SenderProfile>) -> SenderProfile {
         match found {
             Some(profile) => {
+                if self.by_provider_id.len() >= MAX_PROFILES {
+                    self.by_provider_id.clear();
+                }
                 self.by_provider_id
                     .insert(provider_id.to_string(), profile.clone());
                 profile

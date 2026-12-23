@@ -244,6 +244,7 @@ async fn sync_posts_for_user(ctx: &mut PostsSyncCtx<'_>) -> anyhow::Result<()> {
     let mut post_cursor: Option<String> = None;
     let mut posts_seen = 0u64;
     let mut posts_skipped = 0u64;
+    let mut recent: std::collections::HashSet<String> = Default::default();
 
     loop {
         if ctx.cancel.is_cancelled() {
@@ -275,6 +276,7 @@ async fn sync_posts_for_user(ctx: &mut PostsSyncCtx<'_>) -> anyhow::Result<()> {
                 stop_pagination = true;
                 continue;
             }
+            recent.insert(post.id.clone());
 
             if post.comment_counter.unwrap_or(0) <= 0 {
                 continue;
@@ -296,6 +298,14 @@ async fn sync_posts_for_user(ctx: &mut PostsSyncCtx<'_>) -> anyhow::Result<()> {
         }
     }
 
+    if !ctx.cancel.is_cancelled() {
+        // Posts past the cutoff are not walked any more.
+        ctx.db.retain_sync_state(ctx.connection_id, |key| {
+            key.strip_prefix(POST_COMMENTS_KEY_PREFIX)
+                .is_none_or(|id| recent.contains(id))
+        })?;
+    }
+
     debug!(
         connection_id = ctx.connection_id,
         posts_walked = posts_seen,
@@ -313,12 +323,12 @@ async fn sync_post_comments(
 ) -> anyhow::Result<bool> {
     let (conv_id, conv_external_id) = post_conversation_ids(ctx.connection_id, post);
     let conv = post_to_conversation(ctx.connection_id, post, &conv_id, &conv_external_id);
-    ctx.db.upsert_conversation(&conv)?;
     let mut ids = CommentIds::load(ctx.db, ctx.connection_id, &post.id)?;
     let now = chrono::Utc::now().timestamp();
     if ids.unchanged_since_recent_walk(post.comment_counter, ctx.full_walk_secs, now) {
         return Ok(false);
     }
+    ctx.db.upsert_conversation(&conv)?;
 
     let mut cursor: Option<String> = None;
     loop {

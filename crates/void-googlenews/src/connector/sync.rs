@@ -72,17 +72,25 @@ fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::
 /// sync_state key: article ids returned by the last poll.
 const SEEN_KEY: &str = "gn_seen";
 
-fn load_seen(db: &Database, connection_id: &str) -> anyhow::Result<HashSet<String>> {
-    Ok(db
-        .get_sync_state(connection_id, SEEN_KEY)?
-        .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+/// Article ids of the last successful search, per keyword.
+type Seen = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// Key of the ids stored before they were kept per keyword.
+const ANY_KEYWORD: &str = "";
+
+fn load_seen(db: &Database, connection_id: &str) -> anyhow::Result<Seen> {
+    let Some(raw) = db.get_sync_state(connection_id, SEEN_KEY)? else {
+        return Ok(Seen::new());
+    };
+    Ok(serde_json::from_str(&raw)
+        .or_else(|_| {
+            serde_json::from_str(&raw).map(|ids| Seen::from([(ANY_KEYWORD.to_string(), ids)]))
+        })
         .unwrap_or_default())
 }
 
-fn save_seen(db: &Database, connection_id: &str, seen: &HashSet<String>) -> anyhow::Result<()> {
-    let mut ids: Vec<&String> = seen.iter().collect();
-    ids.sort();
-    db.set_sync_state(connection_id, SEEN_KEY, &serde_json::to_string(&ids)?)?;
+fn save_seen(db: &Database, connection_id: &str, seen: &Seen) -> anyhow::Result<()> {
+    db.set_sync_state(connection_id, SEEN_KEY, &serde_json::to_string(seen)?)?;
     Ok(())
 }
 
@@ -133,8 +141,10 @@ async fn poll_keywords_stored(
             .with_secondary("ingested")
     });
 
-    let previously_seen = load_seen(db, connection_id)?;
+    let mut previous = load_seen(db, connection_id)?;
+    let previously_seen: HashSet<String> = previous.values().flatten().cloned().collect();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut found = Seen::new();
     let mut searched = 0usize;
     let mut failed = 0usize;
     let mut last_error: Option<anyhow::Error> = None;
@@ -150,10 +160,18 @@ async fn poll_keywords_stored(
                 warn!(keyword, error = %e, "Google News search failed");
                 failed += 1;
                 last_error = Some(e);
+                // It returned nothing: keep what it had, so its articles are
+                // not taken for new ones next time.
+                for key in [keyword, ANY_KEYWORD] {
+                    if let Some(ids) = previous.remove(key) {
+                        found.insert(key.to_string(), ids);
+                    }
+                }
                 continue;
             }
         };
 
+        let ids = found.entry(keyword.to_string()).or_default();
         for item in items {
             if cancel.is_cancelled() {
                 break;
@@ -175,6 +193,7 @@ async fn poll_keywords_stored(
             // Seen in the previous results: already stored once, even if
             // retention has deleted the row since (an article older than
             // `retention_days` would otherwise come back every day).
+            ids.insert(gid.clone());
             let first_sight = seen.insert(gid.clone())
                 && !previously_seen.contains(&gid)
                 && !previously_seen.contains(&legacy);
@@ -217,12 +236,7 @@ async fn poll_keywords_stored(
     }
 
     if !cancel.is_cancelled() {
-        // A failed keyword returned nothing: keep what it had, so its
-        // articles are not taken for new ones next time.
-        if failed > 0 {
-            seen.extend(previously_seen);
-        }
-        save_seen(db, connection_id, &seen)?;
+        save_seen(db, connection_id, &found)?;
         db.set_sync_state(
             connection_id,
             LAST_SYNC_KEY,

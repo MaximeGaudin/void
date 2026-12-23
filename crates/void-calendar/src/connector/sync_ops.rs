@@ -224,23 +224,7 @@ impl CalendarConnector {
 
     /// Delete every stored event of `cal_id` for this connection.
     fn delete_calendar_events(&self, db: &Database, cal_id: &str) -> anyhow::Result<usize> {
-        let mut deleted = 0;
-        for event in db.list_events(
-            None,
-            None,
-            Some(&self.connection_id),
-            Some(crate::CONNECTOR_ID),
-            i64::MAX,
-        )? {
-            // The connection filter is a substring match: compare exactly.
-            if event.connection_id == self.connection_id
-                && event.calendar_name.as_deref() == Some(cal_id)
-                && db.delete_event(&self.connection_id, &event.external_id)?
-            {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
+        Ok(db.delete_calendar_events(&self.connection_id, cal_id, "")?)
     }
 
     /// Rebuild `cal_id` from scratch after Google invalidated its sync token.
@@ -351,24 +335,7 @@ impl CalendarConnector {
         cal_id: &str,
         master_id: &str,
     ) -> anyhow::Result<usize> {
-        let prefix = format!("{master_id}_");
-        let mut deleted = 0;
-        for event in db.list_events(
-            None,
-            None,
-            Some(&self.connection_id),
-            Some(crate::CONNECTOR_ID),
-            i64::MAX,
-        )? {
-            if event.connection_id == self.connection_id
-                && event.calendar_name.as_deref() == Some(cal_id)
-                && event.external_id.starts_with(&prefix)
-                && db.delete_event(&self.connection_id, &event.external_id)?
-            {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
+        Ok(db.delete_calendar_events(&self.connection_id, cal_id, &format!("{master_id}_"))?)
     }
 
     /// Store the occurrences of `master_id` inside the materialised window.

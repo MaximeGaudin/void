@@ -1,4 +1,5 @@
 use super::fixtures::*;
+use crate::db::Database;
 
 #[test]
 fn prune_messages_before_drops_old_rows_and_keeps_saved() {
@@ -38,6 +39,14 @@ fn prune_messages_before_drops_old_rows_and_keeps_saved() {
     let mut gmail_old = make_message("gmail-old", "gmail", "me@gmail.com", "newsletter", 500);
     gmail_old.connector = "gmail".into();
     db.upsert_message(&gmail_old).unwrap();
+    let mut read_conv = make_conversation("gmail-read", "me@gmail.com", "G2");
+    read_conv.connector = "gmail".into();
+    db.upsert_conversation(&read_conv).unwrap();
+    let mut gmail_archived =
+        make_message("gmail-archived", "gmail-read", "me@gmail.com", "read", 500);
+    gmail_archived.connector = "gmail".into();
+    gmail_archived.is_archived = true;
+    db.upsert_message(&gmail_archived).unwrap();
 
     let pruned = db.prune_messages_before(2_000).unwrap();
 
@@ -45,9 +54,12 @@ fn prune_messages_before_drops_old_rows_and_keeps_saved() {
     assert_eq!(pruned.conversations_deleted, 1);
     assert_eq!(pruned.file_paths, vec!["/tmp/void-old.jpg".to_string()]);
 
-    assert!(db.get_message("old").unwrap().is_none());
-    assert!(db.get_message("gmail-old").unwrap().is_none());
-    assert!(db.get_conversation("gmail").unwrap().is_none());
+    assert!(db.get_message_exact("old").unwrap().is_none());
+    assert!(db.get_message("gmail-archived").unwrap().is_none());
+    // Still in the Gmail inbox.
+    assert!(db.get_message("gmail-old").unwrap().is_some());
+    assert!(db.get_conversation("gmail").unwrap().is_some());
+    assert!(db.get_conversation("gmail-read").unwrap().is_none());
 
     assert!(
         db.get_message("saved").unwrap().is_some(),
@@ -190,4 +202,58 @@ fn prune_drops_snoozes_resurfaced_before_the_cutoff() {
     let pruned = db.prune_messages_before(100).unwrap();
     assert_eq!(pruned.snoozes_deleted, 1);
     assert!(db.snooze_for_message(&m).unwrap().is_none());
+}
+
+#[test]
+fn a_file_shared_twice_is_kept_while_a_newer_message_uses_it() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "test-slack", "C"))
+        .unwrap();
+    for (id, ts) in [("old", 1_000), ("new", 3_000)] {
+        let mut m = make_message(id, "c", "test-slack", "file", ts);
+        m.metadata = Some(serde_json::json!({ "files": [{ "local_path": "/f/a.png" }] }));
+        db.upsert_message(&m).unwrap();
+    }
+    assert!(db
+        .prune_messages_before(2_000)
+        .unwrap()
+        .file_paths
+        .is_empty());
+    let pruned = db.prune_messages_before(4_000).unwrap();
+    assert_eq!(pruned.file_paths, ["/f/a.png"]);
+}
+
+/// VACUUM writes the whole database to the WAL, which used to keep that size.
+#[test]
+fn the_wal_is_emptied_after_a_vacuum() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    let db = Database::open(&path).unwrap();
+    db.upsert_conversation(&make_conversation("c", "test-slack", "C"))
+        .unwrap();
+    for i in 0..200 {
+        let body = "x".repeat(5_000);
+        db.upsert_message(&make_message(&format!("m{i}"), "c", "test-slack", &body, i))
+            .unwrap();
+    }
+    db.vacuum().unwrap();
+    let wal = std::fs::metadata(dir.path().join("void.db-wal")).unwrap();
+    assert_eq!(wal.len(), 0);
+}
+
+#[test]
+fn removing_a_connection_removes_what_was_remembered_for_it() {
+    let db = test_db();
+    for id in ["wa", "wa/avatar", "wa/jid-alias", "wa2", "wa2/avatar"] {
+        db.set_sync_state(id, "k", "v").unwrap();
+    }
+    db.clear_connection_data("wa").unwrap();
+    let mut left: Vec<String> = db
+        .list_sync_states()
+        .unwrap()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    left.sort();
+    assert_eq!(left, ["wa2", "wa2/avatar"]);
 }

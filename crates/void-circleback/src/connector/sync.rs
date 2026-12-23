@@ -123,6 +123,7 @@ async fn sync_once_stored(
     // walk must not record `last_poll_at`: the next one would only look back
     // 14 days and never import the rest of the history.
     let mut complete = false;
+    let mut listed: std::collections::HashSet<String> = Default::default();
     'pages: loop {
         if cancel.is_cancelled() {
             break;
@@ -141,6 +142,7 @@ async fn sync_once_stored(
                 break 'pages;
             }
             stats.seen += 1;
+            listed.insert(meeting.id.to_string());
             if let Some(ref mut p) = progress {
                 p.inc(1);
             }
@@ -171,6 +173,13 @@ async fn sync_once_stored(
         p.finish();
     }
     if complete {
+        // The horizon only moves forward: older meetings are not read again.
+        db.retain_sync_state(connection_id, |key| {
+            ["meeting:", "transcript:"]
+                .iter()
+                .find_map(|prefix| key.strip_prefix(prefix))
+                .is_none_or(|id| listed.contains(id))
+        })?;
         db.set_sync_state(connection_id, STATE_LAST_POLL, &now.to_string())?;
     }
     info!(

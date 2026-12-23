@@ -179,12 +179,16 @@ mod tests {
     /// only token-based connectors without an OAuth flow declare one.
     #[test]
     fn reauth_prompts_are_declared_by_plugins() {
-        let with_prompt: Vec<&str> = all()
+        let mut with_prompt: Vec<&str> = all()
             .into_iter()
             .filter(|p| p.reauth_prompt.is_some())
             .map(|p| p.id)
             .collect();
-        assert_eq!(with_prompt, [void_slack::CONNECTOR_ID]);
+        with_prompt.sort_unstable();
+        assert_eq!(
+            with_prompt,
+            [void_github::CONNECTOR_ID, void_slack::CONNECTOR_ID]
+        );
     }
 
     #[test]

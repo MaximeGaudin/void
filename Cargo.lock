@@ -5159,7 +5159,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "void-calendar"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5184,7 +5184,7 @@ dependencies = [
 
 [[package]]
 name = "void-circleback"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "void-cli"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -5252,7 +5252,7 @@ dependencies = [
 
 [[package]]
 name = "void-core"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5280,7 +5280,7 @@ dependencies = [
 
 [[package]]
 name = "void-github"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5299,7 +5299,7 @@ dependencies = [
 
 [[package]]
 name = "void-gmail"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5329,7 +5329,7 @@ dependencies = [
 
 [[package]]
 name = "void-googlenews"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5349,7 +5349,7 @@ dependencies = [
 
 [[package]]
 name = "void-hackernews"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5368,7 +5368,7 @@ dependencies = [
 
 [[package]]
 name = "void-imessage"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5387,7 +5387,7 @@ dependencies = [
 
 [[package]]
 name = "void-linkedin"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5408,7 +5408,7 @@ dependencies = [
 
 [[package]]
 name = "void-reddit"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5429,7 +5429,7 @@ dependencies = [
 
 [[package]]
 name = "void-slack"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5450,7 +5450,7 @@ dependencies = [
 
 [[package]]
 name = "void-telegram"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5473,23 +5473,31 @@ dependencies = [
 
 [[package]]
 name = "void-whatsapp"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "async-trait",
  "base64 0.23.1",
+ "bytes",
  "chrono",
+ "futures-util",
+ "http",
  "image",
  "libc",
  "libheif-rs",
  "prost",
  "qr2term",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
+ "tokio-websockets",
  "tracing",
  "uuid",
  "void-core",
@@ -5498,13 +5506,13 @@ dependencies = [
  "wa-rs-core",
  "wa-rs-proto",
  "wa-rs-sqlite-storage",
- "wa-rs-tokio-transport",
  "wa-rs-ureq-http",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "void-withings"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-trait",

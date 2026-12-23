@@ -33,7 +33,21 @@ wa-rs = "0.2"
 wa-rs-core = "0.2"
 wa-rs-binary = "0.2"
 wa-rs-sqlite-storage = "0.2"
-wa-rs-tokio-transport = "0.2"
+# WebSocket transport (src/transport.rs), with the versions and TLS backend
+# wa-rs-tokio-transport uses.
+tokio-websockets = { version = "0.13", features = [
+    "client",
+    "rand",
+    "ring",
+    "rustls-bring-your-own-connector",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+webpki-roots = "1"
+async-channel = "2"
+bytes = "1"
+futures-util = { workspace = true }
+http = { workspace = true }
 wa-rs-ureq-http = "0.2"
 wa-rs-proto = "0.2"
 qr2term = "0.3"
@@ -66,6 +80,9 @@ libheif-rs = { version = "3.0.0", optional = true, default-features = false, fea
 libc = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-websockets = { version = "0.13", features = ["server"] }
 uuid = { workspace = true }
 # Encodes protobuf fixtures for the history-sync tests. Must track the prost
 # version wa-rs-proto is built against.

@@ -129,18 +129,17 @@ pub(crate) async fn reauthenticate_specific_connection(
     let plugin = connectors::by_id(connection.connector_type.as_str());
 
     if let Some(reauth_prompt) = plugin.and_then(|p| p.reauth_prompt) {
-        reauth_prompt(&mut cfg.connections[choice])?;
-        cfg.save(config_path)?;
-
-        let mut conn = crate::commands::connector_factory::build_connector(
-            &cfg.connections[choice],
-            store_path,
-        )?;
-        if let Some(conn_mut) = std::sync::Arc::get_mut(&mut conn) {
-            match conn_mut.authenticate().await {
-                Ok(()) => eprintln!("  ✓ Re-authentication successful. Configuration saved."),
-                Err(e) => eprintln!("  ✗ Verification failed: {e}. (Tokens saved anyway)"),
+        // Checked before it is saved: a refused token must not replace one
+        // that works.
+        let mut updated = connection;
+        reauth_prompt(&mut updated)?;
+        match authenticate_connection(&updated, store_path).await {
+            Ok(()) => {
+                cfg.connections[choice] = updated;
+                cfg.save(config_path)?;
+                eprintln!("  ✓ Re-authentication successful. Configuration saved.");
             }
+            Err(e) => eprintln!("  ✗ Verification failed: {e:#}. The configuration is unchanged."),
         }
     } else {
         match authenticate_connection(&connection, store_path).await {

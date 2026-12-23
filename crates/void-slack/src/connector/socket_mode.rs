@@ -409,11 +409,7 @@ impl SlackConnector {
             return;
         }
         if event_type != "message" {
-            void_core::status!(
-                "[slack:{}] event type '{}' (not message, skipping)",
-                self.connection_id,
-                event_type
-            );
+            debug!(connection_id = %self.connection_id, event_type, "ignored Slack event");
             return;
         }
 

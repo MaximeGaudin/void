@@ -1001,7 +1001,7 @@ async fn disconnected_client() -> Arc<wa_rs::client::Client> {
     );
     let (client, _sync_rx) = wa_rs::client::Client::new(
         pm,
-        Arc::new(wa_rs_tokio_transport::TokioWebSocketTransportFactory::new()),
+        Arc::new(crate::transport::WebSocketTransportFactory::new()),
         Arc::new(wa_rs_ureq_http::UreqHttpClient::new()),
         None,
     )

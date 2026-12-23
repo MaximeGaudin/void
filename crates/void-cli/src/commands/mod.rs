@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod avatar;
 pub mod calendar;
 pub mod channels;
 pub mod config;
