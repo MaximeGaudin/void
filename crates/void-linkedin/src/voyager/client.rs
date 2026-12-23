@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 use super::contract::{self, Issue, Page, PageSpec, Severity};
 use super::limiter::{Limiter, Limits, Use};
 use super::media::OutgoingFile;
-use super::report::{sidecar, ApiReport, Recorder};
+use super::report::{replace_file, sidecar, ApiReport, Recorder};
 use super::session::{Session, Stamp};
 use super::types::{
     comment_id, Collection, Comment, Conversation, InvitationView, Me, Message, Post, Sent,
@@ -444,7 +444,7 @@ impl VoyagerClient {
         }
         let written = serde_json::to_vec(&pending)
             .map_err(std::io::Error::from)
-            .and_then(|json| std::fs::write(file, json));
+            .and_then(|json| replace_file(&file, &json));
         if let Err(e) = written {
             warn!(error = %e, "cannot save the LinkedIn message requests");
         }
