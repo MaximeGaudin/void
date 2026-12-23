@@ -205,6 +205,54 @@ pub(crate) fn live_conversation(
     }
 }
 
+/// The chat of a live message.
+pub(crate) struct LiveChat<'a> {
+    pub id: String,
+    pub name: Option<&'a str>,
+    pub kind: ConversationKind,
+}
+
+/// Store a live message and its conversation. `None` for the edit of a message
+/// that is not stored (past retention, older than the backfill): it must not
+/// come back as a new one.
+pub(crate) fn store_live(
+    db: &Database,
+    connection_id: &str,
+    chat: &LiveChat<'_>,
+    fields: &TgMessageFields,
+    edited: bool,
+) -> anyhow::Result<Option<Message>> {
+    let external_id = ids::message_external_id(connection_id, &chat.id, fields.id);
+    if edited && !db.message_exists(connection_id, &external_id)? {
+        debug!(external_id, "edit of a message that is not stored");
+        return Ok(None);
+    }
+    let conv_id = ids::conversation_row_id(connection_id, &chat.id);
+    let write_conversation = |counted: bool| -> anyhow::Result<()> {
+        let existing = db.get_conversation(&conv_id)?;
+        let conv = live_conversation(
+            existing.as_ref(),
+            connection_id,
+            &chat.id,
+            chat.name,
+            chat.kind,
+            fields.date,
+            fields.outgoing,
+            !counted,
+        );
+        Ok(db.upsert_conversation(&conv)?)
+    };
+    write_conversation(false)?;
+    let mut message = build_void_message(fields, connection_id, &chat.id, &conv_id);
+    message.sender_avatar_url = super::avatars::cached_url(db, connection_id, &message.sender);
+    // Telegram repeats the last updates after a restart, and a failed one is
+    // tried again: count a message once.
+    if db.upsert_message(&message)? {
+        write_conversation(true)?;
+    }
+    Ok(Some(message))
+}
+
 async fn handle_new_message(
     client: &Client,
     db: &Arc<Database>,
@@ -218,24 +266,15 @@ async fn handle_new_message(
         None => return Ok(()),
     };
 
-    let chat_id = peer.id().to_string();
-    let conv_id = ids::conversation_row_id(connection_id, &chat_id);
-    let existing = db.get_conversation(&conv_id)?;
-    let conv = live_conversation(
-        existing.as_ref(),
-        connection_id,
-        &chat_id,
-        peer.name(),
-        conversation_kind(peer),
-        msg.date().as_second(),
-        msg.outgoing(),
-        edited,
-    );
-    db.upsert_conversation(&conv)?;
-
-    let mut void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
-    void_msg.sender_avatar_url = super::avatars::cached_url(db, connection_id, &void_msg.sender);
-    db.upsert_message(&void_msg)?;
+    let fields = TgMessageFields::from_message(msg);
+    let chat = LiveChat {
+        id: peer.id().to_string(),
+        name: peer.name(),
+        kind: conversation_kind(peer),
+    };
+    let Some(void_msg) = store_live(db, connection_id, &chat, &fields, edited)? else {
+        return Ok(());
+    };
     avatars.spawn(client, db, connection_id, peer);
     if let Some(sender) = msg.sender().filter(|s| s.id() != peer.id()) {
         avatars.spawn(client, db, connection_id, sender);
@@ -252,7 +291,7 @@ async fn handle_new_message(
     debug!(
         connection_id,
         timestamp = void_msg.timestamp,
-        conversation = conv.name.as_deref().unwrap_or("?"),
+        conversation = void_msg.conversation_id,
         sender = void_msg.sender_name.as_deref().unwrap_or("unknown"),
         edited,
         outgoing = msg.outgoing(),
@@ -303,20 +342,6 @@ impl TgMessageFields {
             metadata: with_reactions(extract::extract_media_metadata(msg), &msg.raw),
         }
     }
-}
-
-fn tg_message_to_void(
-    msg: &TgMessage,
-    connection_id: &str,
-    chat_id: &str,
-    conv_id: &str,
-) -> Message {
-    build_void_message(
-        &TgMessageFields::from_message(msg),
-        connection_id,
-        chat_id,
-        conv_id,
-    )
 }
 
 /// Add the message's reactions to its metadata. A message without any is left
@@ -531,6 +556,48 @@ mod tests {
         );
         assert_eq!(c.unread_count, 0);
         assert_eq!(c.name.as_deref(), Some("renamed"));
+    }
+
+    fn live(db: &Database, id: i32, text: &str, edited: bool) -> Option<Message> {
+        let chat = LiveChat {
+            id: "42".into(),
+            name: Some("Alice"),
+            kind: ConversationKind::Dm,
+        };
+        let fields = TgMessageFields {
+            id,
+            date: 100 + i64::from(id),
+            text: Some(text.into()),
+            ..Default::default()
+        };
+        store_live(db, "tg", &chat, &fields, edited).unwrap()
+    }
+
+    /// CH-21: an update Telegram sends twice is one unread message.
+    #[test]
+    fn a_repeated_update_is_counted_once() {
+        let db = Database::open_in_memory().unwrap();
+        for id in [1, 1, 2, 1] {
+            live(&db, id, "x", false);
+        }
+        let conv = db.get_conversation("tg-42").unwrap().unwrap();
+        assert_eq!(conv.unread_count, 2);
+        assert_eq!(conv.last_message_at, Some(102));
+        assert_eq!(conv.name.as_deref(), Some("Alice"));
+    }
+
+    /// CH-8: the edit of a message void does not have is not a new message.
+    #[test]
+    fn an_edit_updates_only_a_stored_message() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(live(&db, 1, "old", true).is_none());
+        assert!(db.get_conversation("tg-42").unwrap().is_none());
+        let id = live(&db, 1, "first", false).unwrap().id;
+        live(&db, 1, "second", true).unwrap();
+        let body = db.get_message(&id).unwrap().unwrap().body;
+        assert_eq!(body.as_deref(), Some("second"));
+        let conv = db.get_conversation("tg-42").unwrap().unwrap();
+        assert_eq!(conv.unread_count, 1);
     }
 
     /// TG-01 / DB-03: two chats with the same message id are two rows, and

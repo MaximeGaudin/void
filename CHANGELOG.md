@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.
 - **Slack** — when the daemon started without network, your own messages were taken for those of others until it was restarted, and hooks ran on them.
 - **Slack** — `void conversations` moves a channel up as soon as a message arrives, instead of at the next catch-up.
-- **Slack** — the edit of an old message that is not in void any more no longer brings it back to the inbox, with hooks, as a new message.
+- **Slack, Telegram** — the edit of an old message that is not in void any more no longer brings it back to the inbox, with hooks, as a new message.
 - **Slack** — deleting a message that has replies removes it from void too.
 - **Slack** — the first reply to a message, sent while the daemon was stopped, is no longer missed. Edits, reactions and deletions of the two days before the last message read are picked up too.
 - **Slack** — a file that cannot be downloaded is given up after five attempts, also when its message is synced again in between.
@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Telegram** — messages deleted in a small group are removed from void also when the number of the group starts with 100.
 - **Telegram** — a picture named `IMG_1234.JPG`, in capitals, is sent as a picture and no longer as a document.
 - **Telegram** — the profile picture of someone who removed it goes away.
+- **Telegram** — a message that Telegram sends again after a restart no longer counts twice as unread.
 
 ## [1.6.0] - 2026-12-23
 
