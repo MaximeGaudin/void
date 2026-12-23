@@ -466,7 +466,7 @@ mod tests {
         for answer in [Answer::Ignore, Answer::Accept] {
             end(&db, answerable(&db, None).unwrap().remove(0), Some(answer)).unwrap();
         }
-        let sending = db.claim_next_change("li", 2_000).unwrap().unwrap();
+        let sending = db.claim_next_change("li", true, 2_000).unwrap().unwrap();
         db.change_given_up(&sending, "HTTP 422", 2_000).unwrap();
         assert!(answerable(&db, None).unwrap().is_empty());
         store(&db, "li", &invitation("1")).unwrap();

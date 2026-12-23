@@ -105,7 +105,7 @@ async fn make_waiting_changes(
     };
     // As without Unipile, which has no limits of its own.
     let spacing = Duration::from_secs(5) + random_up_to(Duration::from_secs(7));
-    if let Err(e) = drain(db, connection_id, &service, spacing, &unix_now).await {
+    if let Err(e) = drain(db, connection_id, &service, true, spacing, &unix_now).await {
         warn!(connection_id, error = %e, "waiting changes not made");
     }
 }

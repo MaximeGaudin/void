@@ -196,7 +196,7 @@ Not supported: quoting the message replied to, reactions, adding a first-level c
 With and without Unipile, `void archive`, `unarchive`, `snooze`, `unsnooze`, the end of a snooze and the answer to an invitation always apply in void at once. When LinkedIn cannot take the change (limits reached, pause, session to renew, network or server error), void keeps it in the store and `void sync` makes it later. There is nothing to run again.
 
 - The result has `remote_synced: false`, `remote_pending: true`, `remote_retry_at` when the time is known, and a `note` that says why. The exit code is 0. `remote_error` only appears for a change that will not be tried again.
-- Only `void sync` makes the changes that wait, after it reads the inbox: the change comes at the first poll after `remote_retry_at`. Without a running daemon, they wait for the next `void sync`.
+- Only `void sync` makes the changes that wait, after it reads the inbox: the change comes at the first poll after `remote_retry_at`. An archive waits longer when the inbox could not be read, since a new message may be there. Without a running daemon, they wait for the next `void sync`.
 - They follow the same limits as the commands. After a failure, void waits 5 minutes, then longer each time, up to 1 hour for the connection and 6 hours for the same change.
 - One change at most waits for a conversation: the last one you asked for. An archive taken back before it was sent makes no request.
 - A new message cancels the archive that waits: the conversation stays in the inbox on LinkedIn too. Your own replies do not.

@@ -246,14 +246,16 @@ impl NativeLinkedInConnector {
                 () = ctx.cancel.cancelled() => return Ok(PollOutcome::Continue),
                 result = poll => result,
             };
-            // Right after the inbox was read: a conversation with a new message
-            // is not archived any more. Nothing is asked without a session.
+            // Archives only right after the inbox was read: a conversation with
+            // a new message is not archived any more. Nothing is asked without
+            // a session.
             let logged_out =
                 |e: &anyhow::Error| matches!(e.downcast_ref(), Some(LinkedInError::Auth(_)));
             if !result.as_ref().is_err_and(logged_out) {
                 // The client spaces the requests.
                 let id = &self.connection_id;
-                let drained = drain(db, id, client, Duration::ZERO, &unix_now).await;
+                let read = result.is_ok();
+                let drained = drain(db, id, client, read, Duration::ZERO, &unix_now).await;
                 if let Err(e) = drained {
                     tracing::warn!(connection_id = %id, error = %e, "waiting changes not made");
                 }
