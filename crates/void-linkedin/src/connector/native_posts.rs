@@ -168,8 +168,15 @@ fn store(
         return Ok(());
     }
     let who = &comment.commenter;
+    // A comment of the user does not bring the post back in the inbox.
+    let archived = who.id() == ctx.me.id()
+        && ctx
+            .db
+            .last_message_in_conversation(&conv.id)?
+            .is_some_and(|m| m.is_archived);
     let name = Some(who.title.text.trim()).filter(|n| !n.is_empty());
     let message = Message {
+        is_archived: archived,
         sender: who.id().to_string(),
         sender_name: name.map(str::to_string),
         sender_avatar_url: who.avatar_url(),

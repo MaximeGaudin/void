@@ -199,7 +199,7 @@ With and without Unipile, `void archive`, `unarchive`, `snooze`, `unsnooze`, the
 - Only `void sync` makes the changes that wait, after it reads the inbox: the change comes at the first poll after `remote_retry_at`. Without a running daemon, they wait for the next `void sync`.
 - They follow the same limits as the commands. After a failure, void waits 5 minutes, then longer each time, up to 1 hour for the connection and 6 hours for the same change.
 - One change at most waits for a conversation: the last one you asked for. An archive taken back before it was sent makes no request.
-- A new message cancels the archive that waits: the conversation stays in the inbox on LinkedIn too.
+- A new message cancels the archive that waits: the conversation stays in the inbox on LinkedIn too. Your own replies do not.
 - When the session is refused, the changes wait until you re-authenticate.
 - When LinkedIn refuses a change for good (conversation deleted, invitation withdrawn), void gives it up and goes on with the others.
 - `void sync status` (`remote_changes`) and `void doctor` show how many wait, and those given up in the last 30 days.

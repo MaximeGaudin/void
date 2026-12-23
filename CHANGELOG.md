@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, pending invitations no longer leave the inbox when LinkedIn returns only a part of them once.
 - **LinkedIn** — without Unipile, `void inbox` no longer says that LinkedIn changed its API when only the reading of older conversations has to start over.
 - **LinkedIn** — without Unipile, a reply to a message request no longer fails to accept it when the sync is updating its files at that moment.
+- **LinkedIn** — your own reply or comment, read by the sync after you archived or snoozed the conversation, no longer brings it back in the inbox nor cancels an archive that waits. With and without Unipile.
 
 ## [1.6.0] - 2026-12-23
 

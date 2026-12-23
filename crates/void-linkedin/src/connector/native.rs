@@ -726,11 +726,16 @@ impl Walk<'_> {
         messages.sort_by_key(|m| m.delivered_at);
         // Older messages must not bring an archived conversation back.
         let last = self.db.last_message_in_conversation(&conv.id)?;
-        let archived =
-            category == Category::Archived || rewind && last.is_some_and(|m| m.is_archived);
+        // Nor must a message of the user, who archives what is dealt with.
+        let mut out_of_inbox = last.map_or(!first, |m| m.is_archived);
         for message in &messages {
-            if wanted(message.delivered_at) && !message.is_recalled() && !message.id().is_empty() {
-                self.store(message, &conv, conversation, archived, &participants)?;
+            if !wanted(message.delivered_at) || message.is_recalled() || message.id().is_empty() {
+                continue;
+            }
+            let quiet = rewind || message.sender.id() == self.me.id();
+            let archived = category == Category::Archived || quiet && out_of_inbox;
+            if self.store(message, &conv, conversation, archived, &participants)? && !archived {
+                out_of_inbox = false;
             }
         }
         if skipped > 0 {
@@ -746,6 +751,7 @@ impl Walk<'_> {
         Ok(Synced::Read)
     }
 
+    /// Returns whether the message is new.
     fn store(
         &self,
         message: &voyager::Message,
@@ -753,7 +759,7 @@ impl Walk<'_> {
         conversation: &voyager::Conversation,
         archived: bool,
         participants: &HashMap<&str, &voyager::Participant>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let id = message.id();
         let external_id = format!("linkedin_{}_{id}", self.connection_id);
         let body = message.text();
@@ -763,7 +769,7 @@ impl Walk<'_> {
             .find_message_by_external_id(self.connection_id, &external_id)?
             .is_some_and(|m| m.body == body)
         {
-            return Ok(());
+            return Ok(false);
         }
         let sender_id = message.sender.id();
         let sender = match message.sender.name() {
@@ -819,7 +825,8 @@ impl Walk<'_> {
                 external_id,
             )
         };
-        if self.db.upsert_message(&stored)? {
+        let new = self.db.upsert_message(&stored)?;
+        if new {
             let direction = if sender_id == self.me.id() {
                 "sent"
             } else {
@@ -838,7 +845,7 @@ impl Walk<'_> {
                 name.as_deref().unwrap_or(sender_id),
             );
         }
-        Ok(())
+        Ok(new)
     }
 }
 
@@ -961,6 +968,73 @@ pub(super) mod tests {
         walk(&client, &db).poll(15).await.unwrap();
         let after = server.received_requests().await.unwrap().len();
         assert_eq!(after - before, 1);
+    }
+
+    /// The list of conversations, and the messages of `2-c`: `(id, sender, at)`.
+    async fn mount_conversation(server: &MockServer, messages: &[(&str, &str, i64)]) {
+        server.reset().await;
+        let last = messages.iter().map(|m| m.2).max().unwrap();
+        mount_inbox(server, &["2-c"], last).await;
+        let elements: Vec<_> = messages
+            .iter()
+            .map(|(id, sender, at)| {
+                json!({"entityUrn": format!("urn:li:msg_message:(urn:li:fsd_profile:ME,{id})"),
+                       "body": {"text": "hello"}, "deliveredAt": at, "sender": {"entityUrn":
+                        format!("urn:li:msg_messagingParticipant:urn:li:fsd_profile:{sender}")}})
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(query_param_contains("queryId", "messengerMessages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerMessagesByAnchorTimestamp": {"elements": elements}}})))
+            .mount(server)
+            .await;
+    }
+
+    fn is_archived(db: &Database, id: &str) -> bool {
+        let message = db.find_message_by_external_id("li", &format!("linkedin_li_{id}"));
+        message.unwrap().unwrap().is_archived
+    }
+
+    /// The user replies, then archives, but LinkedIn takes the archive later:
+    /// their own reply is read in between. An answer brings it back.
+    #[tokio::test]
+    async fn a_reply_of_the_user_does_not_cancel_an_archive_that_waits() {
+        use void_core::db::{ChangeKind, NewChange};
+        let server = MockServer::start().await;
+        let at = chrono::Utc::now().timestamp_millis() - 120_000;
+        let messages = [
+            ("bob-1", "BOB", at),
+            ("me-1", "ME", at + 10_000),
+            ("bob-2", "BOB", at + 20_000),
+            ("me-2", "ME", at + 30_000),
+        ];
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let client = client(&server, 100);
+        mount_conversation(&server, &messages[..1]).await;
+        walk(&client, &db).poll(15).await.unwrap();
+
+        db.set_conversation_archived("li-2-c", true).unwrap();
+        let archive = NewChange {
+            conversation_id: "li-2-c".into(),
+            connection_id: "li".into(),
+            external_id: "linkedin_li_2-c".into(),
+            kind: ChangeKind::Archive,
+            data: None,
+            archived_up_to: at / 1000,
+            from_inbox: true,
+        };
+        db.request_change(&archive, Some(i64::MAX), 0).unwrap();
+        mount_conversation(&server, &messages[..2]).await;
+        walk(&client, &db).poll(15).await.unwrap();
+        assert!(is_archived(&db, "me-1"));
+        assert!(db.remote_change("li-2-c").unwrap().is_some());
+
+        mount_conversation(&server, &messages).await;
+        walk(&client, &db).poll(15).await.unwrap();
+        assert!(!is_archived(&db, "bob-2") && !is_archived(&db, "me-2"));
+        assert!(db.remote_change("li-2-c").unwrap().is_none());
     }
 
     /// A backfill larger than the budget goes on where it stopped.
