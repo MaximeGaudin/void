@@ -307,20 +307,84 @@ pub async fn fresh_token(
     credentials_file: Option<&str>,
 ) -> Result<TokenCache, GmailError> {
     let token_path = token_cache_path(store_path, connection_id);
-    fresh_token_at(http, &token_path, connection_id, credentials_file).await
+    fresh_token_at(http, &token_path, connection_id, credentials_file, None).await
+}
+
+/// The access token a connector keeps in memory, so that a poll does not read
+/// the token file until it is about to expire.
+#[derive(Default)]
+pub struct AccessToken(std::sync::Mutex<Known>);
+
+#[derive(Default)]
+struct Known {
+    current: Option<TokenCache>,
+    /// The last one Google refused, whatever its expiry says: revoked, or the
+    /// clock of this machine is late. The token file may still hold it.
+    refused: Option<String>,
+}
+
+impl AccessToken {
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A usable access token: the one in memory, that of the token cache at
+    /// `token_path`, or a refreshed one, written back there.
+    pub async fn get(
+        &self,
+        http: &reqwest::Client,
+        token_path: &Path,
+        connection_id: &str,
+        credentials_file: Option<&str>,
+    ) -> Result<String, GmailError> {
+        let refused = {
+            let known = self.known();
+            match &known.current {
+                Some(token) if !token.expires_within(60) => return Ok(token.access_token.clone()),
+                _ => known.refused.clone(),
+            }
+        };
+        let token = fresh_token_at(
+            http,
+            token_path,
+            connection_id,
+            credentials_file,
+            refused.as_deref(),
+        )
+        .await?;
+        let access_token = token.access_token.clone();
+        self.known().current = Some(token);
+        Ok(access_token)
+    }
+
+    /// Read the token file again next time: it has a new token.
+    pub fn forget(&self) {
+        self.known().current = None;
+    }
+
+    /// Google answered 401: do not use this token again, not even from the
+    /// token file.
+    pub fn refused(&self) {
+        let mut known = self.known();
+        if let Some(token) = known.current.take() {
+            known.refused = Some(token.access_token);
+        }
+    }
 }
 
 /// [`fresh_token`] for the token cache at `token_path` (Calendar keeps its
-/// own file, see `void_calendar::connector::calendar_token_path`).
-pub async fn fresh_token_at(
+/// own file, see `void_calendar::connector::calendar_token_path`), unless it
+/// is the `refused` one.
+async fn fresh_token_at(
     http: &reqwest::Client,
     token_path: &Path,
     connection_id: &str,
     credentials_file: Option<&str>,
+    refused: Option<&str>,
 ) -> Result<TokenCache, GmailError> {
     let token_path = token_path.to_path_buf();
     let cache = TokenCache::load(&token_path)?;
-    if !cache.expires_within(60) {
+    if !cache.expires_within(60) && refused != Some(cache.access_token.as_str()) {
         debug!(connection_id, "token fresh, reusing");
         return Ok(cache);
     }

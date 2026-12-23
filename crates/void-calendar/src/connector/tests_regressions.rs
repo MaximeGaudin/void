@@ -1014,3 +1014,32 @@ async fn a_rebuilt_calendar_leaves_its_former_meetings_to_the_others() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].external_id, "ev1");
 }
+
+// R3-CO-8: a token that Google refuses before its expiry is not used again.
+#[tokio::test]
+async fn a_token_refused_before_its_expiry_is_not_used_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(google_error(401, "Invalid Credentials"))
+        .mount(&server)
+        .await;
+    let store = tempfile::tempdir().unwrap();
+    let file = store.path().join("token.json");
+    void_gmail::auth::TokenCache {
+        access_token: "ya29.old".into(),
+        refresh_token: None,
+        expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+    }
+    .save(&file)
+    .unwrap();
+    let c = conn(&server, &["primary"]);
+    let token = || c.token.get(&c.http, &file, "cal", None);
+    assert_eq!(token().await.unwrap(), "ya29.old");
+
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("cal", "sync_token:primary", "t").unwrap();
+    c.incremental_sync(&db).await.unwrap_err();
+    // It has to be refreshed, which this file does not allow.
+    let error = token().await.unwrap_err().to_string();
+    assert!(error.contains("no refresh token"), "{error}");
+}

@@ -72,7 +72,7 @@ impl Connector for GmailConnector {
 
         let cache = auth::authorize_interactive(&creds, Some(&self.setup_scopes())).await?;
         cache.save(&token_path)?;
-        self.invalidate_token();
+        self.token.forget();
 
         let api = GmailApiClient::new(&cache.access_token)
             .with_store_limiter(&self.store_path, &self.config_id);
@@ -469,6 +469,7 @@ impl GmailConnector {
                 true
             }
             Err(e) => {
+                self.note_refusal(&e);
                 warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
                 false
             }
@@ -503,6 +504,7 @@ impl GmailConnector {
                         refresh.due = due;
                     }
                     Err(e) => {
+                        self.note_refusal(&e);
                         warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
                         last_wake = SystemTime::now();
                         period = poll;

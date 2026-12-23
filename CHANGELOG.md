@@ -178,6 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Download** — in remote store mode, `void download` of a message with several files says at once to pass `--index`. It first listed files as saved, in a folder of the server.
 - **Doctor** — `void doctor` also shows the last successful poll of each connection in remote store mode.
 - **Snooze** — the snoozes of a connection removed from `config.toml` also end when no other connection works.
+- **Gmail, Calendar** — when Google refuses an access token before its expiry (revoked, or the clock of the computer is late), the sync daemon renews it at the next poll. It used the same one for up to an hour.
 
 ## [1.6.0] - 2026-12-23
 

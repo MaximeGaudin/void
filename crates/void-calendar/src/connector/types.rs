@@ -40,7 +40,7 @@ pub struct CalendarConnector {
     /// One HTTP client for the connector's lifetime (keep-alive between polls).
     pub(crate) http: reqwest::Client,
     /// The current access token, reused until a minute before it expires.
-    pub(crate) token: std::sync::Mutex<Option<void_gmail::auth::TokenCache>>,
+    pub(crate) token: void_gmail::auth::AccessToken,
     /// Push notifications (`events.watch`); `None` (the default) polls only.
     pub(crate) push: Option<super::push::PushConfig>,
     /// Push channels the notification listener accepts.
@@ -70,7 +70,7 @@ impl CalendarConnector {
             store_path: store_path.to_path_buf(),
             poll_interval_secs,
             http: void_gmail::api::build_http_client(),
-            token: std::sync::Mutex::new(None),
+            token: Default::default(),
             push: None,
             push_channels: Default::default(),
             #[cfg(test)]
