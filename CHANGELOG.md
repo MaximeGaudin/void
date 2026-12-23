@@ -133,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Slack** — the first reply to a message, sent while the daemon was stopped, is no longer missed. Edits, reactions and deletions of the two days before the last message read are picked up too.
 - **Slack** — a file that cannot be downloaded is given up after five attempts, also when its message is synced again in between.
 - **Slack** — Slack's sign-in page is no longer saved in place of a file when the app may not read files: `void download` and the daemon say which scope is missing. The pages already saved are removed, and the files downloaded once the scope is there.
+- **Slack** — old replies of a thread that is still active no longer come back to the inbox after `retention_days` deleted them, when nothing else was posted in the conversation since.
 - **Slack** — when one conversation can never be read, messages received while the daemon was stopped fire hooks again in the others. The first import then never counted as complete, and hooks do not run on it.
 - **WhatsApp, Telegram** — a command that sends while the daemon restarts its connections (after a change of `config.toml`) waits for it, 15 seconds at most, instead of opening the same session a second time, which could disconnect the daemon.
 - **Telegram** — messages deleted in a small group are removed from void also when the number of the group starts with 100.

@@ -352,6 +352,22 @@ impl SlackConnector {
                 }
             }
 
+            // The cursor of a quiet conversation can be older than what is kept:
+            // the replies of its active threads came back at each pass, in the
+            // inbox, once deleted for their age.
+            if let Some(cutoff) = self.history_cutoff() {
+                let mut kept = Vec::with_capacity(all_messages.len());
+                for msg in all_messages {
+                    let external_id = super::ids::message_external_id(&conv.id, &msg.ts);
+                    if ts_sort_key(&msg.ts).0 >= cutoff
+                        || db.message_exists(&self.connection_id, &external_id)?
+                    {
+                        kept.push(msg);
+                    }
+                }
+                all_messages = kept;
+            }
+
             if !all_messages.is_empty() {
                 let mut mapped: Vec<Message> = all_messages
                     .iter()

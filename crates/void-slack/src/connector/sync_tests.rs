@@ -618,3 +618,42 @@ async fn an_incomplete_import_does_not_silence_new_messages() {
         vec![format!("test-slack-C1-{missed}")]
     );
 }
+
+/// R2-CH-4: the cursor of a quiet channel is older than the retention period;
+/// the old replies of its active thread do not come back after they were
+/// deleted for their age.
+#[tokio::test]
+async fn replies_past_retention_do_not_come_back() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let now = chrono::Utc::now().timestamp();
+    let ts = |days: i64| format!("{}.000100", now - days * 86_400);
+    let (parent, expired, recent, missed) = (ts(40), ts(20), ts(3), ts(1));
+    let reply = |ts: &str| serde_json::json!({"ts": ts, "thread_ts": parent, "user": "U1", "text": "reply"});
+
+    Mock::given(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![])))
+        .mount(&server)
+        .await;
+    Mock::given(path("/conversations.replies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "messages": [reply(&parent), reply(&expired), reply(&recent), reply(&missed)]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", &recent);
+    let id = |ts: &str| format!("test-slack-C1-{ts}");
+    let mut stored = db.get_message(&id(&recent)).unwrap().unwrap();
+    stored.context_id = Some(format!("test-slack-thread-{parent}"));
+    db.upsert_message(&stored).unwrap();
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), &parent)
+        .unwrap();
+
+    let connector = test_connector(&server.uri()).with_history_days(15);
+    assert_eq!(connector.catch_up(&db).await.unwrap(), 0);
+    assert!(db.get_message(&id(&missed)).unwrap().is_some());
+    assert!(db.get_message(&id(&expired)).unwrap().is_none());
+}
