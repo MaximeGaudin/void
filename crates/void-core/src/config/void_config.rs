@@ -405,6 +405,41 @@ impl VoidConfig {
         Ok(result)
     }
 
+    /// Replace the text of `path`, which was `original` when a person started
+    /// to edit it, with their `edited` text. What another process changed in
+    /// the file meanwhile (the daemon stores a rotated Slack token) is kept.
+    pub fn replace_edited(path: &Path, original: &str, edited: &str) -> Result<Self, ConfigError> {
+        let _lock = ConfigLock::acquire(path)?;
+        let current = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let text = if current == original {
+            edited.to_string()
+        } else {
+            let (mut before, mut now) = (Self::parse(original)?, Self::parse(&current)?);
+            let kept = Self::parse(edited)?;
+            // A connection the person removed does not come back.
+            before.connections.retain(|c| {
+                let removed = kept.find_connection(&c.id).is_none();
+                if removed {
+                    now.connections.retain(|n| n.id != c.id);
+                }
+                !removed
+            });
+            let (before, now) = (
+                toml::Table::try_from(&before)?,
+                toml::Table::try_from(&now)?,
+            );
+            apply_diff(&normalize_legacy(edited), &before, &now)?
+        };
+        let mut config = Self::parse(&text)?;
+        config.loaded_from = config.snapshot()?;
+        super::write_secure(path, text)?;
+        Ok(config)
+    }
+
     fn snapshot(&self) -> Result<LoadedSnapshot, ConfigError> {
         Ok(LoadedSnapshot(Some(std::sync::Arc::new(
             toml::Table::try_from(self)?,

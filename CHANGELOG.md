@@ -173,6 +173,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WhatsApp** — a muted contact whose two conversations are merged stays muted; the next start of the daemon showed it again. `void unmute` works on it too.
 - **Snooze** — a snoozed Slack message that moves to a thread no longer leaves a snooze behind for a deleted message of its former group.
 - **Config** — when `config.toml` is a symbolic link to a file that is missing (a volume not mounted), void says so instead of replacing the link with a new default file.
+- **Setup** — "Edit config file" keeps what the sync daemon wrote in `config.toml` while the editor was open. It put back a former Slack refresh token, which no longer works.
 
 ## [1.6.0] - 2026-12-23
 
