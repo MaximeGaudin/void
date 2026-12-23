@@ -34,7 +34,8 @@ pub async fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResul
     if let Some(command) = parse_run_args(params.args)? {
         if let Err(refusal) = check_run(&command, params.args) {
             let open = || Ok(crate::context::current()?.open_database_writable()?);
-            crate::service::journal::refused(Some(&command), open, &refusal);
+            let run_id = crate::service::journal::run_id();
+            crate::service::journal::refused(run_id.as_deref(), Some(&command), open, &refusal);
             return Err(refusal);
         }
     }

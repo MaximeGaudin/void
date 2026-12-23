@@ -74,9 +74,18 @@ impl Recorder {
         command: Option<&Command>,
         open: impl FnOnce() -> anyhow::Result<Database>,
     ) -> anyhow::Result<Self> {
-        let ctx = AgentContext::detect();
-        if let Err(refusal) = guard::check_command(&ctx, command) {
-            refused(command, open, &refusal);
+        Self::begin_as(&AgentContext::detect(), run_id().as_deref(), command, open)
+    }
+
+    /// [`Self::begin`] for a known agent and run, whatever the environment.
+    pub fn begin_as(
+        ctx: &AgentContext,
+        run_id: Option<&str>,
+        command: Option<&Command>,
+        open: impl FnOnce() -> anyhow::Result<Database>,
+    ) -> anyhow::Result<Self> {
+        if let Err(refusal) = guard::check_command(ctx, command) {
+            refused(run_id, command, open, &refusal);
             return Err(refusal);
         }
         let actions = command.map(describe::changes).unwrap_or_default();
@@ -85,17 +94,19 @@ impl Recorder {
             (!actions.is_empty()).then_some((hook.name.as_str(), max))
         });
         let Some((hook, max)) = limit else {
-            return Ok(Self::new(command, actions, open, |db, run_id, actions| {
-                Ok(db.begin_hook_actions(run_id, actions)?)
-            })
-            .unwrap_or_else(|e| {
-                warn(e);
-                Self::default()
-            }));
+            return Ok(
+                Self::new(run_id, command, actions, open, |db, run_id, actions| {
+                    Ok(db.begin_hook_actions(run_id, actions)?)
+                })
+                .unwrap_or_else(|e| {
+                    warn(e);
+                    Self::default()
+                }),
+            );
         };
 
         // The limit is counted from the journal: no journal, no action.
-        let counted = Self::new(command, actions, open, |db, run_id, actions| {
+        let counted = Self::new(run_id, command, actions, open, |db, run_id, actions| {
             if let Some(ids) = db.begin_limited_hook_actions(run_id, hook, max, actions)? {
                 return Ok(ids);
             }
@@ -127,12 +138,13 @@ impl Recorder {
 
     /// A recorder whose rows `insert` adds; without a journal outside a run.
     fn new(
+        run_id: Option<&str>,
         command: Option<&Command>,
         mut actions: Vec<HookAction>,
         open: impl FnOnce() -> anyhow::Result<Database>,
         insert: impl FnOnce(&Database, &str, &[HookAction]) -> anyhow::Result<Vec<i64>>,
     ) -> anyhow::Result<Self> {
-        let Some(run_id) = run_id() else {
+        let Some(run_id) = run_id else {
             return Ok(Self::default());
         };
         let now = chrono::Utc::now().timestamp();
@@ -143,7 +155,7 @@ impl Recorder {
         let db = open()?;
         let ids = match actions.as_slice() {
             [] => Vec::new(),
-            actions => insert(&db, &run_id, actions)?,
+            actions => insert(&db, run_id, actions)?,
         };
         Ok(Self {
             draft: Arc::new(Mutex::new(Draft {
@@ -152,7 +164,7 @@ impl Recorder {
             })),
             journal: Some(Journal {
                 db,
-                run_id,
+                run_id: run_id.to_string(),
                 path: command.map_or("status", describe::path),
                 ids,
             }),
@@ -224,12 +236,13 @@ pub async fn recorded<T>(
 
 /// Record that `command` was refused before it could begin.
 pub fn refused(
+    run_id: Option<&str>,
     command: Option<&Command>,
     open: impl FnOnce() -> anyhow::Result<Database>,
     refusal: &anyhow::Error,
 ) {
     let actions = command.map(describe::changes).unwrap_or_default();
-    let recorder = Recorder::new(command, actions, open, |db, run_id, actions| {
+    let recorder = Recorder::new(run_id, command, actions, open, |db, run_id, actions| {
         Ok(db.begin_hook_actions(run_id, actions)?)
     });
     match recorder {

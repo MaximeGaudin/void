@@ -148,6 +148,9 @@ fn writes_leave_the_other_connections_alone() {
         .is_empty());
     assert!(!archived("other-m1"));
 
+    db.unarchive_message_with_context("mine-m1").unwrap();
+    assert!(db.mark_message_archived("mine-m1").unwrap());
+
     let everything = ["*".to_string()];
     db.sync_ignore_conversations("mine", &everything).unwrap();
     db.sync_ignore_conversations("other", &everything).unwrap();

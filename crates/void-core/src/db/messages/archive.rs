@@ -188,7 +188,7 @@ impl Database {
     /// in the inbox.
     pub fn mark_message_archived(&self, id: &str) -> Result<bool, DbError> {
         let updated = self.conn()?.execute(
-            "UPDATE messages SET is_archived = 1, archive_batch = ?2
+            "UPDATE main.messages SET is_archived = 1, archive_batch = ?2
              WHERE id = ?1 AND is_archived = 0",
             params![id, new_batch_id()],
         )?;
