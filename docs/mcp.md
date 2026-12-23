@@ -118,6 +118,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `inbox` | `void inbox` | Recent unarchived messages |
 | `conversations` | `void conversations` | List conversations |
 | `messages` | `void messages` | Messages in a conversation or connector |
+| — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
 | `search` | `void search` | FTS5 search across messages |
 | `contacts` | `void contacts` | List contacts |
 | `channels` | `void channels` | List channels/groups |
@@ -129,18 +130,19 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 
 | Tool | CLI equivalent | Description |
 |------|----------------|-------------|
-| `send` | `void send` | Send a message. Optional Gmail-only `cc` / `bcc` (comma-separated) and `signature` / `signature_from` (append the account HTML send-as signature) |
+| `send` | `void send` | Send a message. Optional Gmail-only `cc` / `bcc` (comma-separated) and `signature` / `signature_from` (append the account HTML send-as signature). With `via: "ntfy"`, `to` is optional and `priority`, `click` and `tags` are available |
 | `reply` | `void reply` | Reply to a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` |
 | `edit` | `void slack edit` | Edit a Slack message you sent (`chat.update`). Accepts void message IDs (`{connection}-{channel}-{ts}`) or Slack permalinks. Slack-only. |
 | `forward` | `void forward` | Forward a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` (signature sits between comment and quote) |
 | `archive` | `void archive` | Archive by IDs or bulk `--before` |
+| `unarchive` | `void unarchive` | Put archived messages back in the inbox |
 | `mute` | `void mute` | Mute/unmute conversations |
 
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
 
 ### Tool annotations and send guardrails
 
-Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `forward`, `edit`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`. Configure your client to ask before calling destructive tools.
+Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `forward`, `edit`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` changes the inbox but destroys nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
@@ -149,7 +151,7 @@ An agent that reads your messages through MCP can be steered by their content (p
 
 The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
 
-In-process write tools (`send`, `reply`, `edit`, `forward`, `archive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
+In-process write tools (`send`, `reply`, `edit`, `forward`, `archive`, `unarchive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
 
 ## Architecture
 

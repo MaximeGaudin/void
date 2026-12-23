@@ -7,7 +7,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange.svg)](Cargo.toml)
 
-**One inbox for everything.** `void` unifies WhatsApp, iMessage, Telegram, Slack, Gmail, Google Calendar, LinkedIn, GitHub, Circleback, Withings, Hacker News, Google News, and Reddit into a single local-first command-line tool — one inbox, one search index, one set of commands.
+**One inbox for everything.** `void` unifies WhatsApp, iMessage, Telegram, Slack, Gmail, Google Calendar, LinkedIn, GitHub, Circleback, Withings, Hacker News, Google News, and Reddit into a single local-first command-line tool — one inbox, one search index, one set of commands. It also sends push notifications to your phone through [ntfy](docs/connectors.md#ntfy).
 
 It is built for terminals, shell scripts, and AI agents:
 
@@ -73,6 +73,7 @@ void send --via slack --to "#general" --message "Hello team"
 void send --via whatsapp --to "Alice" --message "Running 5 min late"
 void send --via telegram --to "Notes" --file ./screenshot.png
 void send --via imessage --to "+33612345678" --message "On my way"
+void send --via ntfy --message "Build done" --priority high    # push notification
 
 # Threads, reactions, edits, scheduled messages
 void reply <id> --message "Agreed" --in-thread
@@ -121,7 +122,7 @@ void calendar respond <id> --status accepted
 
 ### GitHub
 
-Review requests, comments on your pull requests and @mentions land in your inbox, one conversation per repository. Needs a classic token with the `notifications` scope ([setup](docs/connectors.md#github)).
+Review requests, assignments, @mentions and updates on your issues and pull requests land in your inbox, one conversation per repository. Needs a classic token with the `notifications` scope ([setup](docs/connectors.md#github)).
 
 ```bash
 void inbox --connector github
@@ -205,6 +206,7 @@ A background daemon keeps a local SQLite database in sync with every connected s
         WhatsApp │ Telegram │ Slack │ iMessage ──── push (WebSocket / MTProto / file events)
         Gmail │ Calendar ──── polling, or push (opt-in)
         LinkedIn │ GitHub │ Reddit │ HN │ Google News │ Circleback │ Withings ──── polling
+        ntfy ──── send only
 ```
 
 Senders come with names and profile pictures wherever the service offers them, so a client built on the JSON output can show them. Edits to `config.toml` apply to the running daemon within seconds, without a restart.
@@ -213,7 +215,7 @@ Senders come with names and profile pictures wherever the service offers them, s
 |-------|------|
 | `void-core` | Config, database, models, hooks, `Connector` trait, sync engine |
 | `void-cli` | The `void` binary: clap commands, output formatting |
-| `void-slack`, `void-gmail`, `void-calendar`, `void-whatsapp`, `void-imessage`, `void-telegram`, `void-hackernews`, `void-googlenews`, `void-linkedin`, `void-github`, `void-reddit`, `void-circleback`, `void-withings` | One crate per connector |
+| `void-slack`, `void-gmail`, `void-calendar`, `void-whatsapp`, `void-imessage`, `void-telegram`, `void-hackernews`, `void-googlenews`, `void-linkedin`, `void-github`, `void-reddit`, `void-circleback`, `void-withings`, `void-ntfy` | One crate per connector |
 
 All data stays on your machine in `~/.local/share/void` — no external database, no Docker, no cloud. Layout details: [Configuration](docs/configuration.md#data-storage-layout).
 

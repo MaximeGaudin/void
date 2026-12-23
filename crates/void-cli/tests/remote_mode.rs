@@ -143,6 +143,9 @@ fn reads_use_a_snapshot_of_the_server_store() {
     let out = r.void(&["search", "PANGOLIN"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(r.ssh_log().lines().count(), calls, "{}", r.ssh_log());
+    let out = r.void(&["message", "m1"]);
+    assert!(stdout(&out).contains("PANGOLIN"), "{}", stderr(&out));
+    assert_eq!(r.ssh_log().lines().count(), calls, "{}", r.ssh_log());
 }
 
 #[test]
@@ -165,6 +168,11 @@ fn writes_are_proxied_to_the_server_store() {
         !log.contains(&r.client_config.display().to_string()),
         "client-only --config stripped: {log}"
     );
+
+    let out = r.void(&["unarchive", "m1"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let restored = r.server_db().get_message("m1").unwrap().unwrap();
+    assert!(!restored.is_archived, "unarchived on the server");
 
     // The remote exit code is relayed.
     let out = r.void(&["archive", "nope"]);

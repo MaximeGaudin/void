@@ -19,6 +19,7 @@ Most connectors need nothing but that wizard. Slack, Reddit, GitHub, Circleback 
 | [GitHub](#github) | Personal Access Token | GitHub REST API polling |
 | [Circleback](#circleback) | Circleback API key | Circleback API polling |
 | [Withings](#withings) | Withings app OAuth | Withings API polling |
+| [ntfy](#ntfy) | A topic; access token if the topic is protected | None — send only |
 
 ## WhatsApp
 
@@ -150,7 +151,7 @@ Conversation ids differ from Unipile's: a connection that changes mode keeps its
 - **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB. Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it.
-- **Archive** — `void archive` archives the whole conversation on LinkedIn too, and a snooze that ends puts it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated, the result has a `remote_error`: run the same command again. Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
+- **Archive** — `void archive` archives the whole conversation on LinkedIn too; `void unarchive` and a snooze that ends put it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated, the result has a `remote_error`: run the same command again. Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
 
 Limits, which cannot be raised in the configuration:
 
@@ -263,12 +264,14 @@ void send --via reddit --to reddit_reddit_post_abc123 --message "Great post!"
 GitHub syncs actionable activity into your inbox (read-only):
 
 - Open pull requests requesting your review
-- Comments on pull requests you authored
-- @mentions of your handle
+- Issues and pull requests assigned to you
+- Updates on issues and pull requests you opened or commented on
+- @mentions of your handle or of a team you belong to
 
 1. Create a **classic** [GitHub Personal Access Token](https://github.com/settings/tokens) (`ghp_...`) with the `notifications` scope. Fine-grained tokens (`github_pat_...`) do not work: GitHub's notifications API does not accept them
 2. For private repositories, also grant `repo`
-3. Run `void setup`, select GitHub, and paste the token
+3. When an organization you belong to uses SAML SSO, authorize the token for it: on the [tokens page](https://github.com/settings/tokens), **Configure SSO**, then **Authorize**
+4. Run `void setup`, select GitHub, and paste the token
 
 ```toml
 [[connections]]
@@ -277,6 +280,28 @@ type = "github"
 token = "ghp_..."
 username = "your-github-handle"
 ```
+
+Without the SSO authorization, GitHub leaves the notifications of that organization out and reports no error. `void setup`, "Re-authenticate a connection" and `void doctor` warn about it, and the sync log says so once. After you authorize the token, new notifications of the organization arrive; those older than the last sync do not, unless they are updated again. To fetch the unread ones, stop the daemon and run `void sync clear --connector github`: it deletes the GitHub messages stored by void, then syncs from the start, without running hooks for that history.
+
+`reasons` chooses which notifications are synced, by the reason GitHub gives for them. The default is every reason below marked as such:
+
+| Reason | You receive the notification because | Default |
+|--------|--------------------------------------|---------|
+| `mention` | you were @mentioned | yes |
+| `team_mention` | a team you belong to was @mentioned | yes |
+| `assign` | you were assigned | yes |
+| `author` | you opened the issue, pull request or discussion | yes |
+| `comment` | you commented on it | yes |
+| `state_change` | you closed, merged or reopened it | no |
+| `manual` | you subscribed to it | no |
+
+```toml
+reasons = ["mention", "assign", "author"]
+```
+
+or `void config set github reasons mention assign author`. Any other value is refused. Review requests are always synced and are not a value of `reasons`; `reasons = []` keeps only them. Repositories you only watch are not synced. A change applies to notifications updated after it: older ones are not fetched again.
+
+The first sync reads the 500 most recent unread notifications; older ones are skipped, and the sync log says so. Later syncs read everything updated since the previous one.
 
 Each repository appears as its own conversation. Mute noisy repos with `void mute owner/repo` or add them to `ignore_conversations`:
 
@@ -473,6 +498,51 @@ your Withings connection. That reruns the browser flow and rewrites the token fi
 | Sleep, workouts or activity stay empty | `user.activity` was not granted | add the scope in the dashboard, then re-authenticate |
 | `could not listen on 127.0.0.1:8765` | another process holds the port | `lsof -nP -iTCP:8765 -sTCP:LISTEN`, stop it, re-run |
 | `Withings is rate limiting this app` (status 601) | too many calls | the connector retries on its own; raise `withings_poll_interval_secs` if it persists |
+
+## ntfy
+
+[ntfy](https://ntfy.sh) sends push notifications to a phone or a browser. The connector only sends: nothing is synced into the inbox, and there is nothing to reply to or forward.
+
+1. Install the ntfy app on your phone
+2. Run `void setup`, pick **Add a connection** → **ntfy**, and give the server, the topic (press Enter to get a long random one) and, for a protected topic, an access token (`tk_...`, from **Account** in the ntfy web app or `ntfy token add` on your own server)
+3. Subscribe to the topic in the app, then accept the test notification
+
+```toml
+[[connections]]
+id = "alerts"
+type = "ntfy"
+server = "https://ntfy.sh"     # default; or your own server
+topic = "<topic>"
+token = "<access token>"       # optional, for protected topics
+default_priority = "default"   # min, low, default, high, urgent
+```
+
+```bash
+void send --via ntfy --message "Production is down" --subject "Incident" --priority urgent
+void send --via ntfy --to other-topic --message "Backup failed" --click "https://example.com/incident/1" --tags rotating_light
+void send --via ntfy --message "Stand-up" --at "tomorrow 9:25"
+```
+
+| Option | Notification |
+|--------|--------------|
+| `--to` | Topic; default: the connection's `topic` |
+| `--subject` | Title |
+| `--priority` | `min`, `low`, `default`, `high` or `urgent`; default: `default_priority` |
+| `--click` | Address opened by a tap on the notification |
+| `--tags` | Tags, repeated or comma-separated; [emoji names](https://docs.ntfy.sh/emojis/) show as emojis |
+| `--at` | Delayed delivery, from 10 seconds to 3 days ahead (limits of the server) |
+
+`--file`, `--cc`, `--bcc`, `--signature` and `--conversation` are refused, and so is a message over 4096 bytes, which ntfy would turn into an attached file.
+
+**The topic works like a password.** On ntfy.sh, anyone who knows an unprotected topic can read its notifications and send to it. Use a long random name. void redacts topics and tokens in `void setup`, `void doctor`, `void config`, its logs and its errors.
+
+**HTTPS** is required, except for a server on the same machine (`localhost`, `127.0.0.1`, `[::1]`). For a server on your own network without HTTPS, set `allow_http = true`: the topic and the token then travel in clear text. void does not follow redirects, so `server` must be the final address.
+
+`void doctor` checks the server and the token without publishing anything. It cannot tell whether the token may write to the topic: send a test notification for that.
+
+A notification is sent once and never retried. When the answer of the server is lost, the error says that the notification may have been sent.
+
+To let a hook agent notify you and nobody else, see [Push notifications from a hook](hooks.md#push-notifications-from-a-hook).
 
 ## Multiple accounts
 

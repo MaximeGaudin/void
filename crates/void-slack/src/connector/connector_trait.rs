@@ -117,6 +117,7 @@ impl Connector for SlackConnector {
                     message: format!("Auth failed: {e}"),
                     last_sync: None,
                     message_count: None,
+                    warning: None,
                 });
             }
         };
@@ -131,6 +132,7 @@ impl Connector for SlackConnector {
                 ),
                 last_sync: None,
                 message_count: None,
+                warning: None,
             });
         }
 
@@ -142,6 +144,7 @@ impl Connector for SlackConnector {
                 message: "Auth OK, but missing config_refresh_token (run void setup again to restore auto-repair)".to_string(),
                 last_sync: None,
                 message_count: None,
+                warning: None,
             });
         }
 
@@ -156,6 +159,7 @@ impl Connector for SlackConnector {
             ),
             last_sync: None,
             message_count: None,
+            warning: None,
         })
     }
 

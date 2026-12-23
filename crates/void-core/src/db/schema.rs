@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 17;
+pub const SCHEMA_VERSION: i32 = 18;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -34,6 +34,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v15,
     migrate_v16,
     migrate_v17,
+    migrate_v18,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -436,6 +437,18 @@ fn migrate_v17(conn: &Connection) -> Result<(), DbError> {
         );
 
         INSERT INTO schema_version (version) VALUES (17);
+    ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v18(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v18: record which messages were archived together");
+    conn.execute_batch(
+        "
+        ALTER TABLE messages ADD COLUMN archive_batch TEXT;
+
+        INSERT INTO schema_version (version) VALUES (18);
     ",
     )?;
     Ok(())

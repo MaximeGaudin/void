@@ -44,9 +44,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS is a release target, so it must be in the matrix — path
-        # handling and the ~/Library config fallback only run here.
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS is a release target: path handling and the ~/Library config
+        # fallback only run there. Its runners are often short (jobs wait, or
+        # are cancelled after 15 minutes in the queue), so pull requests do
+        # not wait for one: it runs on main and on manual runs, and
+        # release.yml only releases a commit whose whole CI run passed.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

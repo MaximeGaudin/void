@@ -14,7 +14,7 @@ cargo test --locked       # exactly what CI runs
 CI (`.github/workflows/ci.yml`) also runs, on every push and PR:
 
 - **fmt** — `cargo fmt --all --check`
-- **check** matrix — clippy `-D warnings` + tests on ubuntu / windows / macOS, all `--locked`
+- **check** matrix — clippy `-D warnings` + tests on ubuntu / windows, and macOS on `main` only (not on pull requests), all `--locked`
 - **msrv** — `cargo check` on the declared MSRV (pinned in `Cargo.toml` `rust-version`); fails when a dependency raises the real floor, signalling a bump is needed
 - **deny** — `cargo deny check` (license allow-list + RUSTSEC advisories)
 - **coverage** — `cargo llvm-cov`; fails when a crate drops below its line-coverage floor (`.github/scripts/coverage-floor.py`), then uploads to Codecov (best-effort)
@@ -66,6 +66,7 @@ Line coverage per crate (`cargo llvm-cov --workspace`, December 2026) and the fl
 | void-reddit | 1,197 | 76.0 % | 73 % |
 | void-gmail | 3,390 | 76.6 % | 73 % |
 | void-withings | 2,383 | 76.6 % | 73 % |
+| void-ntfy | 489 | 94.9 % | 91 % |
 | **workspace** | 35,965 | 61.0 % | 58 % |
 
 The least covered code is what runs unattended: the sync daemon start-up and supervision (`void-cli/src/commands/sync/`), connector sync loops, and the remote-store paths.

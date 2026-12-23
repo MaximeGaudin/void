@@ -49,6 +49,8 @@ pub(crate) enum Command {
     Conversations(commands::inbox::ConversationsArgs),
     /// Show messages in a conversation (--no-context: without related messages)
     Messages(commands::messages::MessagesArgs),
+    /// Show messages by ID (--no-context: without related messages)
+    Message(commands::messages::MessageArgs),
     /// List contacts across all connectors
     Contacts(commands::contacts::ContactsArgs),
     /// List channels and groups (excluding DMs)
@@ -67,6 +69,8 @@ pub(crate) enum Command {
     Avatar(commands::avatar::AvatarArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
+    /// Put archived messages back in the inbox (undoes `archive`)
+    Unarchive(commands::archive::UnarchiveArgs),
     /// Hide messages from the inbox until a given time (the sync daemon brings them back)
     Snooze(commands::snooze::SnoozeArgs),
     /// Put snoozed messages back in the inbox now
@@ -233,11 +237,30 @@ fn client_resolved_times(cmd: &Command) -> anyhow::Result<Vec<(&'static str, Str
     Ok(out)
 }
 
+/// The error clap gave when it required a recipient for every connector;
+/// `--via ntfy` can do without one, which clap cannot express.
+fn missing_send_recipient() -> clap::Error {
+    let mut cmd = Cli::command();
+    cmd.build();
+    let send = cmd.find_subcommand_mut("send").expect("`send` exists");
+    send.error(
+        clap::error::ErrorKind::MissingRequiredArgument,
+        "the following required arguments were not provided:\n  \
+         <--to <TO>|--conversation <CONVERSATION>>",
+    )
+}
+
 pub fn run() -> anyhow::Result<()> {
     let mut cmd = Cli::command();
     crate::output::patch_connector_arg_help(&mut cmd);
     let matches = cmd.get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
+
+    if let Some(Command::Send(args)) = &cli.command {
+        if args.lacks_recipient() {
+            missing_send_recipient().exit();
+        }
+    }
 
     let refresh = refresh_policy_for_cli(&cli);
     context::init(
@@ -357,6 +380,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Inbox(args)) => commands::inbox::run(args, !cli.no_context),
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
         Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context),
+        Some(Command::Message(args)) => commands::messages::run_by_id(args, !cli.no_context),
         Some(Command::Contacts(args)) => commands::contacts::run(args),
         Some(Command::Channels(args)) => commands::channels::run(args),
         Some(Command::Search(args)) => commands::search::run(args, !cli.no_context),
@@ -366,6 +390,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Avatar(args)) => commands::avatar::run(args),
         Some(Command::Archive(args)) => commands::archive::run(args).await,
+        Some(Command::Unarchive(args)) => commands::archive::run_unarchive(args).await,
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
         Some(Command::Unsnooze(args)) => commands::snooze::run_unsnooze(args).await,
         Some(Command::Mute(args)) => commands::mute::run(args),
@@ -487,11 +512,12 @@ mod tests {
     }
 
     #[test]
-    fn snooze_commands_parse_and_use_remote_proxy() {
+    fn inbox_state_commands_parse_and_use_remote_proxy() {
         for args in [
             &["void", "snooze", "m1", "m2", "--until", "tomorrow"][..],
             &["void", "snooze", "--list"][..],
             &["void", "unsnooze", "m1"][..],
+            &["void", "unarchive", "m1", "m2"][..],
         ] {
             let cli = parse(args);
             let cmd = cli.command.as_ref().expect("command");
@@ -756,6 +782,7 @@ mod tests {
         parse_err(&["void", "snooze", "--until", "3h"]);
         parse_err(&["void", "snooze", "--list", "m1"]);
         parse_err(&["void", "unsnooze"]);
+        parse_err(&["void", "unarchive"]);
     }
 
     #[test]

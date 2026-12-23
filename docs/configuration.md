@@ -109,6 +109,11 @@ type = "github"
 token = "ghp_..."
 username = "your-github-handle"
 ignore_conversations = ["facebook/react"]
+
+[[connections]]
+id = "alerts"
+type = "ntfy"
+topic = "<long random topic>"
 ```
 
 ## `[store]`
@@ -153,7 +158,7 @@ What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbo
 | Field | Default | Description |
 |-------|---------|-------------|
 | `allow_send` | `false` | Let hook agents send, reply and forward |
-| `allowed_recipients` | `[]` | With `allow_send = true`: when non-empty, every recipient (including `cc` / `bcc`) must be on this list. Entries match an email address, phone number, Slack channel or user ID, or a void or connector-side conversation ID, case-insensitively. Empty allows any recipient |
+| `allowed_recipients` | `[]` | With `allow_send = true`: when non-empty, every recipient (including `cc` / `bcc`) must be on this list. Entries match an email address, phone number, Slack channel or user ID, or a void or connector-side conversation ID, case-insensitively, or an ntfy topic, exactly. Empty allows any recipient |
 
 ## `[mcp]`
 
@@ -172,7 +177,7 @@ Each connection is one account on one service. Every connection has:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `id` | yes | Unique name you choose — used by `--connection <id>`. Letters, digits and `. _ @ + -` only, unique across all connections whatever their type. `void doctor` reports duplicates. (Calendar keeps its OAuth token in `{id}-calendar-token.json`; earlier versions used `{id}-token.json`, the Gmail file name, and the token is copied to the new name on first use) |
-| `type` | yes | One of `whatsapp`, `telegram`, `slack`, `gmail`, `calendar`, `hackernews`, `googlenews`, `linkedin`, `reddit`, `github`, `circleback`, `withings`, `imessage` |
+| `type` | yes | One of `whatsapp`, `telegram`, `slack`, `gmail`, `calendar`, `hackernews`, `googlenews`, `linkedin`, `reddit`, `github`, `circleback`, `withings`, `imessage`, `ntfy` |
 | `ignore_conversations` | no | List of conversations to auto-mute (see below) |
 
 Per-type fields:
@@ -188,10 +193,11 @@ Per-type fields:
 | `googlenews` | — | `keywords`, `when`, `language`, `country` |
 | `reddit` | `client_id`, `client_secret` | `refresh_token` (optional, enables commenting), `subreddits` (default: `[]`), `keywords` (default: `[]`), `min_score` (default: 0) |
 | `linkedin` | `api_key`, `dsn`, `account_id` (Unipile) | — |
-| `github` | `token`, `username` | — |
+| `github` | `token`, `username` | `reasons` (default: `["mention", "team_mention", "assign", "author", "comment"]`, see [GitHub](connectors.md#github)) |
 | `circleback` | `api_key` | `backfill_days` (default: 365), `include_transcript` (default: `true`) |
 | `withings` | `client_id`, `client_secret` | `streams` (default: all of `measures`, `activity`, `sleep`, `workouts`, `heart`, `devices`), `backfill_days` (default: 365) |
 | `imessage` | — (macOS only) | `db_path` (default: `~/Library/Messages/chat.db`), `backfill_days` (history imported by the first sync, default: 15) |
+| `ntfy` | `topic` | `server` (default: `https://ntfy.sh`), `token` (for protected topics), `default_priority` (`min`, `low`, `default`, `high` or `urgent`; default: `default`), `allow_http` (default: `false`; `true` accepts a server without HTTPS on your own network) |
 
 You can declare multiple connections of the same type (two Slack workspaces, several Gmail accounts, …) — give each a distinct `id`.
 
