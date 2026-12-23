@@ -76,7 +76,8 @@ inventory::submit! {
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
         files: None, // or Some(FileLimits { .. }) when messages can carry files
-        supports_reactions: false, // true when `Connector::react` is implemented
+        supports_reactions: false, // true when `Connector::react` or `deferred_reactions` is implemented
+        writes_from_store: false, // true for `deferred_reactions` and `reply_quoting` (LinkedIn)
         session_files,
         build,
         setup,

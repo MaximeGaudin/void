@@ -173,6 +173,8 @@ Messages and comments of yours, also those written on linkedin.com or on your ph
 
 **Invitations to connect** you received are conversations too: see [Invitations](#linkedin-invitations).
 
+**Reactions and quotes** — `void react` adds or removes your reaction on a message, and `void reply --in-thread` quotes the message. Received reactions are stored when void reads their message. Unipile only lists new messages to void, so a reaction added later to an older message does not show. The reactions and quotes were not tried on a real account yet.
+
 Raising `linkedin_backfill_days` after the first sync reads the missing period, without running hooks. Raise `retention_days` too, or older messages are deleted again. Unipile does not say which chats are message requests, so those older than the window are only read by raising it.
 
 ### Without Unipile (beta)
@@ -197,6 +199,8 @@ The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable 
 Conversation ids differ from Unipile's: a connection that changes mode keeps its old conversations and gets new ones.
 
 - **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB, one per message (see [Files](commands.md#files)). Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
+- **Quotes** — `void reply <id> --in-thread` shows the message above your answer. For a message stored by void 1.6 or earlier, the date sent with the quote is exact to the second only. The messages of a page cannot be quoted. A received message that quotes another has its id in `reply_to_id`.
+- **Reactions** — `void react <id> --emoji 👍`, and `--remove --emoji 👍` to take it back: see [Reactions](commands.md#reactions). When LinkedIn cannot take it now, `void sync` makes it later: see [Changes that wait](#linkedin-changes-that-wait). Comments on posts and invitations take no reaction in void. Received reactions come with what void already reads, without another request: the last message of the most recent conversations at each poll, and the last messages of a conversation when it has something new. A reaction on an older message shows the next time void reads that message. LinkedIn does not say there who reacted.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it.
 - **Message requests** — unanswered requests are kept whatever their age, and `retention_days` does not delete them. Their conversation and their messages have `message_request: true` in `metadata` until they are answered. The ones older than `linkedin_backfill_days` are looked for after the first sync, in the focused and "Other" lists; a request answered on linkedin.com loses the mark within a week.
@@ -208,28 +212,30 @@ Limits, which cannot be raised in the configuration:
 
 - one request at a time, 5 to 12 seconds apart;
 - at most 40 requests per hour and 250 per day; a long first sync stops there and resumes later;
-- at most 20 messages, downloads, archived conversations or answered invitations per hour and 80 per day, counted apart so that a long sync does not hold back a reply. Archiving, unarchiving and answering invitations only use half of it (10 per hour, 40 per day), so that you can still reply after a cleanup;
+- at most 20 messages, downloads, archived conversations, reactions or answered invitations per hour and 80 per day, counted apart so that a long sync does not hold back a reply. Archiving, unarchiving, reacting and answering invitations only use half of it (10 per hour, 40 per day), so that you can still reply after a cleanup;
 - one poll of the focused inbox every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new; "Other" conversations, post comments and invitations every 2 hours, archived ones once a day;
 - if LinkedIn limits a request, a pause of 2 hours, doubled each time in a row up to 48;
 - if LinkedIn refuses the session, no request until you re-authenticate.
 
 This state is kept in the store, so a restart does not reset it.
 
-LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When something can no longer be read, `void inbox` (with a remote store too), `void doctor` and the sync log say so, and nothing unread is marked as synced: it comes once void is updated. Requests pause when messages are concerned; comments, invitations, "Other" and archived conversations are only left alone for a day. Smaller changes only show in `void doctor`. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` in the store directory; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
+LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When something can no longer be read, `void inbox` (with a remote store too), `void doctor` and the sync log say so, and nothing unread is marked as synced: it comes once void is updated. Requests pause when messages are concerned; comments, invitations, "Other" and archived conversations are only left alone for a day. Smaller changes only show in `void doctor`: when the reactions have another form, for example, void leaves the stored ones as they are and goes on with the messages. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` in the store directory; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
 
-Not supported: quoting the message replied to, reactions, adding a first-level comment, message requests that LinkedIn filtered as spam, sending or withdrawing invitations, and invitations to follow a page or a newsletter or to attend an event.
+> **Reactions and quotes were not tried on a real account yet.** void sends and reads them as [mautrix-linkedin](https://github.com/mautrix/linkedin) does. Please report what does not work.
+
+Not supported: reactions on comments, adding a first-level comment, message requests that LinkedIn filtered as spam, sending or withdrawing invitations, and invitations to follow a page or a newsletter or to attend an event.
 
 ### LinkedIn changes that wait
 
-With and without Unipile, `void archive`, `unarchive`, `snooze`, `unsnooze`, the end of a snooze and the answer to an invitation always apply in void at once. When LinkedIn cannot take the change (limits reached, pause, session to renew, network or server error), void keeps it in the store and `void sync` makes it later. There is nothing to run again.
+With and without Unipile, `void archive`, `unarchive`, `snooze`, `unsnooze`, the end of a snooze, a reaction and the answer to an invitation always apply in void at once. When LinkedIn cannot take the change (limits reached, pause, session to renew, network or server error), void keeps it in the store and `void sync` makes it later. There is nothing to run again.
 
 - The result has `remote_synced: false`, `remote_pending: true`, `remote_retry_at` when the time is known, and a `note` that says why. The exit code is 0. `remote_error` only appears for a change that will not be tried again.
 - Only `void sync` makes the changes that wait, after it reads the inbox: the change comes at the first poll after `remote_retry_at`. Without a running daemon, they wait for the next `void sync`.
 - They follow the same limits as the commands. After a failure, void waits 5 minutes, then longer each time, up to 1 hour for the connection and 6 hours for the same change.
-- One change at most waits for a conversation: the last one you asked for. An archive taken back before it was sent makes no request.
+- One change at most waits for a conversation: the last one you asked for. Reactions wait apart, one per emoji of a message. An archive or a reaction taken back before it was sent makes no request.
 - A new message cancels the archive that waits: the conversation stays in the inbox on LinkedIn too.
 - When the session is refused, the changes wait until you re-authenticate.
-- When LinkedIn refuses a change for good (conversation deleted, invitation withdrawn), void gives it up and goes on with the others.
+- When LinkedIn refuses a change for good (conversation deleted, invitation withdrawn), void gives it up and goes on with the others. A refused reaction no longer shows in void, unless LinkedIn may have taken an earlier request.
 - `void sync status` (`remote_changes`) and `void doctor` show how many wait, and those given up in the last 30 days.
 
 Messages and replies never wait: `void send` and `void reply` fail when LinkedIn cannot take them, and nothing is sent later.

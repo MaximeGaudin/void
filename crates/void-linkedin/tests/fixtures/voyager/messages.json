@@ -23,7 +23,22 @@
      "messageBodyRenderFormat": "DEFAULT",
      "renderContent": [],
      "renderContentFallbackText": null,
-     "reactionSummaries": [],
+     "reactionSummaries": [
+      {
+       "_type": "com.linkedin.messenger.ReactionSummary",
+       "count": 2,
+       "firstReactedAt": 1749999990000,
+       "emoji": "👍",
+       "viewerReacted": true
+      },
+      {
+       "_type": "com.linkedin.messenger.ReactionSummary",
+       "count": 1,
+       "firstReactedAt": 1749999990000,
+       "emoji": "🎉",
+       "viewerReacted": false
+      }
+     ],
      "sender": {
       "_type": "com.linkedin.messenger.MessagingParticipant",
       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID2",
@@ -84,9 +99,44 @@
      },
      "subject": null,
      "messageBodyRenderFormat": "DEFAULT",
-     "renderContent": [],
+     "renderContent": [
+      {
+       "audio": null,
+       "awayMessage": null,
+       "callMessageContent": null,
+       "externalMedia": null,
+       "file": null,
+       "forwardedMessageContent": null,
+       "hostUrnData": null,
+       "repliedMessageContent": {
+        "_type": "com.linkedin.messenger.RepliedMessage",
+        "originalMessage": {
+         "_type": "com.linkedin.messenger.Message",
+         "entityUrn": "urn:li:msg_message:(urn:li:fsd_profile:ID1,2-ID20)",
+         "body": {
+          "_type": "com.linkedin.pemberly.text.AttributedText",
+          "attributes": [],
+          "text": "Hello"
+         },
+         "deliveredAt": 1749999989000
+        }
+       },
+       "unavailableContent": null,
+       "vectorImage": null,
+       "video": null,
+       "videoMeeting": null
+      }
+     ],
      "renderContentFallbackText": null,
-     "reactionSummaries": [],
+     "reactionSummaries": [
+      {
+       "_type": "com.linkedin.messenger.ReactionSummary",
+       "count": 1,
+       "firstReactedAt": 1749999990000,
+       "emoji": "❤️",
+       "viewerReacted": false
+      }
+     ],
      "sender": {
       "_type": "com.linkedin.messenger.MessagingParticipant",
       "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:ID1",

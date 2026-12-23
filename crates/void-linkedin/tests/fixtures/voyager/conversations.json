@@ -120,7 +120,22 @@
       }
      ],
      "messages": {
-      "elements": []
+      "elements": [
+       {
+        "_type": "com.linkedin.messenger.Message",
+        "entityUrn": "urn:li:msg_message:(urn:li:fsd_profile:ID1,2-ID20)",
+        "deliveredAt": 1750000000000,
+        "reactionSummaries": [
+         {
+          "_type": "com.linkedin.messenger.ReactionSummary",
+          "count": 1,
+          "firstReactedAt": 1749999990000,
+          "emoji": "👍",
+          "viewerReacted": false
+         }
+        ]
+       }
+      ]
      },
      "unreadCount": 2
     },
@@ -266,7 +281,22 @@
       }
      ],
      "messages": {
-      "elements": []
+      "elements": [
+       {
+        "_type": "com.linkedin.messenger.Message",
+        "entityUrn": "urn:li:msg_message:(urn:li:fsd_profile:ID1,2-ID21)",
+        "deliveredAt": 1749999000000,
+        "reactionSummaries": [
+         {
+          "_type": "com.linkedin.messenger.ReactionSummary",
+          "count": 2,
+          "firstReactedAt": 1749999990000,
+          "emoji": "👍",
+          "viewerReacted": true
+         }
+        ]
+       }
+      ]
      },
      "unreadCount": 0
     },
@@ -412,7 +442,22 @@
       }
      ],
      "messages": {
-      "elements": []
+      "elements": [
+       {
+        "_type": "com.linkedin.messenger.Message",
+        "entityUrn": "urn:li:msg_message:(urn:li:fsd_profile:ID1,2-ID22)",
+        "deliveredAt": 1749998000000,
+        "reactionSummaries": [
+         {
+          "_type": "com.linkedin.messenger.ReactionSummary",
+          "count": 1,
+          "firstReactedAt": 1749999990000,
+          "emoji": "🎉",
+          "viewerReacted": false
+         }
+        ]
+       }
+      ]
      },
      "unreadCount": 0
     },

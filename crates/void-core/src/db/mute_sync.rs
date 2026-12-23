@@ -436,21 +436,25 @@ impl Database {
         }
 
         // remote_changes
-        let rows: Vec<(String, String)> = tx
+        let rows: Vec<(i64, String, String, String)> = tx
             .prepare(
-                "SELECT conversation_id, external_id FROM remote_changes WHERE connection_id = ?1",
+                "SELECT rowid, conversation_id, external_id, message_id
+                 FROM remote_changes WHERE connection_id = ?1",
             )?
-            .query_map(params![old_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![old_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<_, _>>()?;
-        for (id, ext) in rows {
+        for (rowid, id, ext, message_id) in rows {
             tx.execute(
                 "UPDATE remote_changes SET connection_id = ?2, conversation_id = ?3,
-                 external_id = ?4 WHERE conversation_id = ?1",
+                 external_id = ?4, message_id = ?5 WHERE rowid = ?1",
                 params![
-                    id,
+                    rowid,
                     new_id,
-                    rewrite_or_keep(id.clone(), old_id, new_id),
-                    rewrite_or_keep(ext, old_id, new_id)
+                    rewrite_or_keep(id, old_id, new_id),
+                    rewrite_or_keep(ext, old_id, new_id),
+                    rewrite_or_keep(message_id, old_id, new_id)
                 ],
             )?;
         }
