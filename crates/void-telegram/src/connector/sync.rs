@@ -226,7 +226,6 @@ async fn handle_new_message(
         edited,
     );
     db.upsert_conversation(&conv)?;
-    let conv_name = conv.name.clone().unwrap_or_else(|| "?".to_string());
 
     let mut void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
     void_msg.sender_avatar_url = super::avatars::cached_url(db, connection_id, &void_msg.sender);
@@ -236,27 +235,23 @@ async fn handle_new_message(
         avatars.spawn(client, db, connection_id, sender);
     }
 
-    let sender_name = msg
-        .sender()
-        .and_then(|s| s.name().map(|n| n.to_string()))
-        .unwrap_or_else(|| "unknown".to_string());
-    let preview: String = extract::extract_text(msg)
-        .unwrap_or_default()
-        .chars()
+    // Message text stays out of the daemon log (a plain file in the store)
+    // unless debug logging is on.
+    let preview: String = void_msg
+        .body
+        .iter()
+        .flat_map(|b| b.chars())
         .take(80)
         .collect();
-    let time = chrono::DateTime::from_timestamp(msg.date().as_second(), 0)
-        .unwrap_or_default()
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S %Z")
-        .to_string();
-    let direction = match (edited, msg.outgoing()) {
-        (true, _) => "edited",
-        (false, true) => "sent",
-        (false, false) => "new",
-    };
-    void_core::status!(
-        "[telegram:{connection_id}] {time} ({direction}) {conv_name} — {sender_name}: {preview}"
+    debug!(
+        connection_id,
+        timestamp = void_msg.timestamp,
+        conversation = conv.name.as_deref().unwrap_or("?"),
+        sender = void_msg.sender_name.as_deref().unwrap_or("unknown"),
+        edited,
+        outgoing = msg.outgoing(),
+        preview,
+        "stored Telegram message"
     );
 
     Ok(())

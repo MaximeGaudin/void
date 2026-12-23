@@ -655,25 +655,21 @@ impl SlackConnector {
                 {
                     self.downloads_wanted.notify_one();
                 }
-                let conv_name = conv.name.clone().unwrap_or_else(|| channel_id.to_string());
-                let time = chrono::DateTime::from_timestamp(message.timestamp, 0)
-                    .map(|utc| utc.with_timezone(&chrono::Local))
-                    .map(|local| local.format("%Y-%m-%d %H:%M:%S %Z").to_string())
-                    .unwrap_or_default();
+                // Message text stays out of the daemon log (a plain file in
+                // the store) unless debug logging is on.
                 let preview: String = message
                     .body
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
+                    .iter()
+                    .flat_map(|b| b.chars())
                     .take(80)
                     .collect();
-                void_core::status!(
-                    "[slack:{}] {} {} — {}: {}",
-                    self.connection_id,
-                    time,
-                    conv_name,
-                    message.sender_name.as_deref().unwrap_or(&message.sender),
-                    preview
+                debug!(
+                    connection_id = %self.connection_id,
+                    timestamp = message.timestamp,
+                    conversation = %conv.name.as_deref().unwrap_or(channel_id),
+                    sender = %message.sender_name.as_deref().unwrap_or(&message.sender),
+                    preview,
+                    "stored Slack message"
                 );
             }
             Err(e) => {
