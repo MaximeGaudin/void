@@ -164,7 +164,7 @@ type = "linkedin"
 mode = "browser"
 ```
 
-The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable by you only. void saves the ones LinkedIn renews by itself. When LinkedIn ends the session, `void doctor` says so: run `void setup` > **Re-authenticate a connection**, paste a new request, then restart the sync.
+The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable by you only. void saves the ones LinkedIn renews by itself. When LinkedIn ends the session, `void doctor` says so: run `void setup` > **Re-authenticate a connection**, paste a new request. There is no need to restart a running sync.
 
 Conversation ids differ from Unipile's: a connection that changes mode keeps its old conversations and gets new ones.
 

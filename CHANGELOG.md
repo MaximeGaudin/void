@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — with Unipile, a message or comment that was sent is no longer reported as failed when the answer cannot be read; a timeout or a server error now says that it may have been sent, so that it is not sent twice.
 - **LinkedIn** — without Unipile, downloading many old pictures stays within the limits of downloads.
 - **LinkedIn** — `void doctor` no longer reports a failure when a long first sync without Unipile reaches void's own hourly or daily limit.
+- **LinkedIn** — without Unipile, re-authenticating while the sync runs no longer has the new session refused or replaced by the former cookies, and the sync uses it without a restart.
 
 ## [1.6.0] - 2026-12-23
 

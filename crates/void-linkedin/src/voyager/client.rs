@@ -12,7 +12,7 @@ use super::contract::{self, Issue, Page, PageSpec, Severity};
 use super::limiter::{Limiter, Limits, Use};
 use super::media::OutgoingFile;
 use super::report::{sidecar, ApiReport, Recorder};
-use super::session::Session;
+use super::session::{Session, Stamp};
 use super::types::{
     comment_id, Collection, Comment, Conversation, InvitationView, Me, Message, Post, Sent,
 };
@@ -79,14 +79,36 @@ pub struct VoyagerClient {
 
 pub(super) struct State {
     session: Session,
+    /// Where the session is kept, but for one that is only tried.
+    source: Option<Source>,
     limiter: Limiter,
     pub(super) recorder: Recorder,
 }
 
+struct Source {
+    file: PathBuf,
+    /// As the files were when the session was read.
+    stamp: Stamp,
+}
+
 impl VoyagerClient {
     pub fn from_file(cookies_file: &Path) -> Result<Self, LinkedInError> {
+        Self::from_file_at(BASE_URL, Limits::default(), cookies_file)
+    }
+
+    fn from_file_at(
+        base_url: &str,
+        limits: Limits,
+        cookies_file: &Path,
+    ) -> Result<Self, LinkedInError> {
+        // Before: a file changed in between is then read again.
+        let stamp = Stamp::of(cookies_file);
         let session = Session::load(cookies_file)?;
-        Self::new(BASE_URL, session, Limits::default(), Some(cookies_file))
+        let mut client = Self::new(base_url, session, limits, Some(cookies_file))?;
+        if let Some(source) = &mut client.state.get_mut().source {
+            source.stamp = stamp;
+        }
+        Ok(client)
     }
 
     /// Try cookies the user just copied and, once LinkedIn accepts them,
@@ -105,6 +127,7 @@ impl VoyagerClient {
         let mut client = Self::new(base_url, session, limits, Some(cookies_file))?;
         // Renewed cookies must not be saved over a session still in use.
         client.cookies_file = None;
+        client.state.get_mut().source = None;
         client.state.get_mut().limiter.new_session();
         let me = client.me().await?;
         let state = client.state.into_inner();
@@ -134,6 +157,10 @@ impl VoyagerClient {
             cookies_file: cookies_file.map(Path::to_path_buf),
             state: Mutex::new(State {
                 session,
+                source: cookies_file.map(|file| Source {
+                    file: file.to_path_buf(),
+                    stamp: Stamp::of(file),
+                }),
                 limiter: Limiter::new(limits, cookies_file),
                 recorder: Recorder::new(cookies_file),
             }),
@@ -178,7 +205,7 @@ impl VoyagerClient {
         let me = me.ok_or_else(|| state.changed(&issues, true))?;
         if state.session.member_id.as_deref() != Some(me.id()) {
             state.session.member_id = Some(me.id().to_string());
-            self.save_session(&state.session);
+            state.save_session();
         }
         Ok(me)
     }
@@ -223,6 +250,7 @@ impl VoyagerClient {
         file: Option<OutgoingFile>,
     ) -> Result<String, LinkedInError> {
         let mut state = self.state.lock().await;
+        state.refresh_session();
         let own_id = match state.session.member_id.clone() {
             Some(id) => id,
             None => self.me_locked(&mut state).await?.id().to_string(),
@@ -281,6 +309,7 @@ impl VoyagerClient {
         // Before the request for `me`, which has its own limits.
         let now = chrono::Utc::now().timestamp_millis();
         state.limiter.check(now, Use::Change)?;
+        state.refresh_session();
         let own_id = match state.session.member_id.clone() {
             Some(id) => id,
             None => self.me_locked(&mut state).await?.id().to_string(),
@@ -404,14 +433,6 @@ impl VoyagerClient {
             .and_then(|json| std::fs::write(file, json));
         if let Err(e) = written {
             warn!(error = %e, "cannot save the LinkedIn message requests");
-        }
-    }
-
-    fn save_session(&self, session: &Session) {
-        if let Some(file) = &self.cookies_file {
-            if let Err(e) = session.save_renewed(file) {
-                warn!(error = %e, "cannot save the cookies LinkedIn renewed");
-            }
         }
     }
 
@@ -753,10 +774,14 @@ impl VoyagerClient {
         usage: Use,
         mut request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, Failure> {
-        let State {
-            session, limiter, ..
-        } = state;
-        limiter.acquire(usage).await.map_err(Failure::Before)?;
+        state
+            .limiter
+            .acquire(usage)
+            .await
+            .map_err(Failure::Before)?;
+        // `void setup`, or another process, may have written it meanwhile.
+        state.refresh_session();
+        let session = &mut state.session;
         request = request
             .header("cookie", session.cookie_header())
             .header("csrf-token", session.csrf_token())
@@ -778,12 +803,9 @@ impl VoyagerClient {
         debug!(endpoint = response.url().path(), status, "LinkedIn request");
         let set_cookies = response.headers().get_all(SET_COOKIE).iter();
         match session.apply_set_cookies(set_cookies.filter_map(|v| v.to_str().ok())) {
-            Ok(true) => self.save_session(session),
+            Ok(true) => state.save_session(),
             Ok(false) => {}
-            Err(e) => {
-                limiter.refused();
-                return Err(Failure::Before(e));
-            }
+            Err(e) => return Err(Failure::Before(state.ended(e))),
         }
         Ok(response)
     }
@@ -832,18 +854,66 @@ pub(super) enum Failure {
 }
 
 impl State {
+    /// Read the session again when its files changed since.
+    fn refresh_session(&mut self) {
+        let Some(source) = &mut self.source else {
+            return;
+        };
+        let stamp = Stamp::of(&source.file);
+        if stamp == source.stamp {
+            return;
+        }
+        match Session::load(&source.file) {
+            Ok(session) => {
+                self.session = session;
+                source.stamp = stamp;
+            }
+            Err(e) => warn!(error = %e, "cannot read the new LinkedIn session"),
+        }
+    }
+
+    /// Whether the user logged in again since the session was read.
+    fn is_replaced(&self) -> bool {
+        let source = self.source.as_ref();
+        source.is_some_and(|s| !Stamp::of(&s.file).is_same_login(&s.stamp))
+    }
+
+    /// Keep the cookies LinkedIn renewed, unless there is a newer session.
+    fn save_session(&mut self) {
+        if self.is_replaced() {
+            return;
+        }
+        if let Some(source) = &mut self.source {
+            match self.session.save_renewed(&source.file) {
+                Ok(()) => source.stamp = Stamp::of(&source.file),
+                Err(e) => warn!(error = %e, "cannot save the cookies LinkedIn renewed"),
+            }
+        }
+    }
+
+    /// LinkedIn ended the session (`error`): make no request until another
+    /// one is there. A former session says nothing about the one that replaced it.
+    fn ended(&mut self, error: LinkedInError) -> LinkedInError {
+        if self.is_replaced() {
+            return LinkedInError::Connection(
+                "the LinkedIn session was replaced during the request, try again".into(),
+            );
+        }
+        self.limiter.refused();
+        error
+    }
+
     /// LinkedIn refused the session or limits requests.
     pub(super) fn refusal(&mut self, status: u16) -> LinkedInError {
         if matches!(status, 429 | 999) {
             self.limiter.limited();
             return LinkedInError::Throttled;
         }
-        self.limiter.refused();
-        LinkedInError::Auth(format!(
+        self.ended(LinkedInError::Auth(format!(
             "LinkedIn refused the session (HTTP {status}): log in to linkedin.com, \
              check for a security notice, then run `void setup` > Re-authenticate \
              a connection"
-        ))
+        )))
     }
 
     /// Asking again would not help and would be noticed: pause, unless the
@@ -989,6 +1059,82 @@ mod tests {
         assert!(Session::load(&file).ok().unwrap() == signed_in("second"));
         let client = VoyagerClient::from_file(&file).unwrap();
         assert!(client.check_limits().await.is_ok());
+    }
+
+    /// `void setup` writes other cookies while the sync daemon runs.
+    fn log_in_again(file: &Path, seconds: u64) {
+        Session::parse("li_at=new; JSESSIONID=b")
+            .ok()
+            .unwrap()
+            .save(file)
+            .unwrap();
+        let at = std::time::SystemTime::now() + Duration::from_secs(seconds);
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_session_replaces_the_one_in_use() {
+        let limits = Limits {
+            min_gap: Duration::ZERO,
+            jitter: Duration::ZERO,
+            ..Limits::default()
+        };
+        let me = serde_json::json!({"miniProfile": {"entityUrn": "urn:li:fs_miniProfile:ME"}});
+        // Replaced before the request, then while it is made.
+        for during in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("cookies");
+            std::fs::write(&file, "li_at=old; JSESSIONID=b").unwrap();
+            let server = MockServer::start().await;
+            Mock::given(header("cookie", "JSESSIONID=b; li_at=new"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&me))
+                .mount(&server)
+                .await;
+            let cookies = file.clone();
+            Mock::given(header("cookie", "JSESSIONID=b; li_at=old"))
+                .respond_with(move |_: &wiremock::Request| {
+                    log_in_again(&cookies, 60);
+                    ResponseTemplate::new(401).insert_header("set-cookie", "lidc=x; Path=/")
+                })
+                .expect(u64::from(during))
+                .mount(&server)
+                .await;
+            let c = VoyagerClient::from_file_at(&server.uri(), limits, &file).unwrap();
+            if during {
+                let refused = c.me().await;
+                assert!(matches!(refused, Err(LinkedInError::Connection(_))));
+            } else {
+                log_in_again(&file, 60);
+            }
+            // Neither refused, nor hidden by the former cookies.
+            assert!(c.check_limits().await.is_ok());
+            assert!(!Session::load(&file)
+                .ok()
+                .unwrap()
+                .cookie_header()
+                .contains("old"));
+            assert!(c.me().await.is_ok());
+        }
+    }
+
+    /// The cookies a command had renewed are not put back by the daemon.
+    #[tokio::test]
+    async fn cookies_renewed_by_another_process_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cookies");
+        std::fs::write(&file, "li_at=old; JSESSIONID=b").unwrap();
+        let server = MockServer::start().await;
+        Mock::given(header("cookie", "JSESSIONID=b; li_at=renewed"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"miniProfile": {"entityUrn": "urn:li:fs_miniProfile:ME"}})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = VoyagerClient::from_file_at(&server.uri(), Limits::default(), &file).unwrap();
+        let renewed = Session::parse("li_at=renewed; JSESSIONID=b").ok().unwrap();
+        renewed.save_renewed(&file).unwrap();
+        assert!(c.me().await.is_ok());
     }
 
     /// Every HTTP status is either retried later, a pause, a refusal or a
