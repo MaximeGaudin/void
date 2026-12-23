@@ -84,6 +84,14 @@ pub(crate) fn save_numbered(
     dir: &str,
     files: Vec<(String, anyhow::Result<Vec<u8>>)>,
 ) -> anyhow::Result<()> {
+    if void_core::store::is_stdout_path(dir) {
+        anyhow::bail!(
+            "the message has {} files: pass --index N to write one to stdout, or a directory",
+            files.len()
+        );
+    }
+    // Before the directory is created, which an agent may not do anywhere.
+    crate::service::guard::check_download_target(dir)?;
     std::fs::create_dir_all(dir)?;
     let mut saved = Vec::new();
     for (i, (name, data)) in files.into_iter().enumerate() {
@@ -202,6 +210,15 @@ mod tests {
         let err = save_numbered(out, vec![failed, good()]).unwrap_err();
         assert_eq!(err.to_string(), "1 of 2 item(s) failed");
         assert!(std::path::Path::new(out).join("1_a.txt").exists());
+    }
+
+    #[test]
+    fn several_files_do_not_fit_stdout() {
+        for out in ["-", "/dev/stdout"] {
+            let err = save_numbered(out, Vec::new()).unwrap_err().to_string();
+            assert!(err.contains("--index"), "{err}");
+        }
+        assert!(!std::path::Path::new("-").exists());
     }
 
     #[test]
