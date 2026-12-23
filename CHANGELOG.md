@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Sync daemon** — uses less memory: two worker threads instead of one per CPU core (`TOKIO_WORKER_THREADS` still sets the number).
+
 ## [1.1.0] - 2026-12-23
 
 ### Added
