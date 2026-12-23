@@ -41,6 +41,6 @@ pub use media::{OutgoingFile, MAX_UPLOAD_BYTES};
 pub use report::{sidecar_files, ApiReport};
 pub use session::{is_complete_request, Session};
 pub use types::{
-    Attachment, Collection, Comment, Conversation, InvitationView, Me, Message, Participant, Post,
-    ReceivedInvitation, RenderContent,
+    Attachment, Collection, Comment, Conversation, InvitationView, Me, Message, MutualConnections,
+    Participant, Post, ReceivedInvitation, RenderContent,
 };

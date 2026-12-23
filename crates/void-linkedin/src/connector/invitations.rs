@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 
+use crate::voyager::MutualConnections;
 use crate::CONNECTOR_ID;
 
 /// `metadata.source` of the conversation and of its message.
@@ -35,6 +36,8 @@ pub(super) struct Invitation {
     pub note: Option<String>,
     /// Unix seconds.
     pub sent_at: Option<i64>,
+    /// Only known without Unipile.
+    pub mutual: Option<MutualConnections>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +96,32 @@ pub fn secret(db: &Database, conversation: &Conversation) -> anyhow::Result<Opti
     Ok(db.get_sync_state(&conversation.connection_id, &key)?)
 }
 
+/// What `void inbox` shows: who asks, then their note.
+fn body(invitation: &Invitation) -> String {
+    let mut body = "Invitation to connect".to_string();
+    let mutual = invitation.mutual.as_ref().map(|m| {
+        let named = match m.names.join(", ") {
+            names if names.is_empty() => String::new(),
+            names if m.count > m.names.len() as i64 => format!(", including {names}"),
+            names => format!(": {names}"),
+        };
+        let s = if m.count == 1 { "" } else { "s" };
+        format!("{} mutual connection{s}{named}", m.count)
+    });
+    for line in [&invitation.headline, &mutual, &invitation.profile_url]
+        .into_iter()
+        .flatten()
+    {
+        body.push('\n');
+        body.push_str(line);
+    }
+    if let Some(note) = &invitation.note {
+        body.push_str("\n\n");
+        body.push_str(note);
+    }
+    body
+}
+
 /// Store a listed invitation. One already there is left as the user left it,
 /// archived or not.
 pub(super) fn store(
@@ -117,14 +146,41 @@ pub(super) fn store(
             db.set_sync_state(connection_id, &key, secret)?;
         }
     }
-    let stored = db.message_exists(connection_id, &message_external_id)?;
-    if stored && known.as_ref().is_some_and(is_pending) {
-        return Ok(());
-    }
-
+    let body = body(invitation);
+    let stored = db.find_message_by_external_id(connection_id, &message_external_id)?;
     let sent_at = invitation
         .sent_at
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let metadata = json!({
+        "source": SOURCE,
+        "pending": true,
+        "invitation_id": invitation.id,
+        "member_id": invitation.member_id,
+        "headline": invitation.headline,
+        "profile_url": invitation.profile_url,
+        "avatar_url": invitation.avatar_url,
+        "note": invitation.note,
+        "sent_at": sent_at,
+        "mutual_connections": invitation.mutual.as_ref().map(|m| json!({
+            "count": m.count,
+            "names": m.names,
+        })),
+    });
+    if let (Some(known), Some(message)) = (known.as_ref().filter(|c| is_pending(c)), &stored) {
+        if message.body.as_ref() != Some(&body) {
+            // Stored by a version that showed less, or changed since.
+            db.upsert_conversation(&Conversation {
+                metadata: Some(metadata),
+                ..known.clone()
+            })?;
+            db.upsert_message(&Message {
+                body: Some(body),
+                ..message.clone()
+            })?;
+        }
+        return Ok(());
+    }
+
     db.upsert_conversation(&Conversation {
         id: id.clone(),
         connection_id: connection_id.to_string(),
@@ -135,28 +191,14 @@ pub(super) fn store(
         last_message_at: Some(sent_at),
         unread_count: 1,
         is_muted: false,
-        metadata: Some(json!({
-            "source": SOURCE,
-            "pending": true,
-            "invitation_id": invitation.id,
-            "member_id": invitation.member_id,
-            "headline": invitation.headline,
-            "profile_url": invitation.profile_url,
-            "avatar_url": invitation.avatar_url,
-            "note": invitation.note,
-            "sent_at": sent_at,
-        })),
+        metadata: Some(metadata),
     })?;
-    if stored {
+    if stored.is_some() {
         // It had only been missing from the last listing.
         if !known.is_some_and(|c| field(&c, "was_archived") == true) {
             db.set_conversation_archived(&id, false)?;
         }
         return Ok(());
-    }
-    let mut body = "Invitation to connect".to_string();
-    if let Some(note) = &invitation.note {
-        body = format!("{body}\n\n{note}");
     }
     let name = invitation.name.as_deref().unwrap_or("someone");
     let message = Message {
@@ -323,6 +365,35 @@ mod tests {
         end_unlisted(&db, "li", &HashSet::new()).unwrap();
         db.prune_messages_before(2_000).unwrap();
         assert!(db.get_conversation("li-invitation-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_message_says_who_asks_also_once_stored() {
+        let db = Database::open_in_memory().unwrap();
+        store(&db, "li", &invitation("1")).unwrap();
+        db.set_conversation_archived("li-invitation-1", true)
+            .unwrap();
+        let detailed = Invitation {
+            headline: Some("CTO at Example".into()),
+            profile_url: Some("https://www.linkedin.com/in/bob".into()),
+            mutual: Some(MutualConnections {
+                count: 4,
+                names: vec!["Ada Roe".into()],
+            }),
+            ..invitation("1")
+        };
+        store(&db, "li", &detailed).unwrap();
+        let message = db.get_message_exact("li-invitation-1-message");
+        let message = message.unwrap().unwrap();
+        assert_eq!(
+            message.body.unwrap(),
+            "Invitation to connect\nCTO at Example\n4 mutual connections, including Ada Roe\n\
+             https://www.linkedin.com/in/bob\n\nHi!"
+        );
+        assert!(message.is_archived, "the user's choice is kept");
+        let conv = pending(&db, None).unwrap().remove(0);
+        assert_eq!(field(&conv, "mutual_connections")["count"], 4);
+        assert_eq!(field(&conv, "headline"), "CTO at Example");
     }
 
     #[test]

@@ -180,13 +180,14 @@ Not supported: quoting the message replied to, reactions, adding a first-level c
 With and without Unipile, each invitation to connect you received is a conversation with one message: the name of its author, their headline and profile address in `metadata`, their picture (not given by Unipile), the note when there is one, and the date. `metadata.source` is `linkedin_invitation`, on the conversation and on the message.
 
 - All the pending ones are read, whatever `linkedin_backfill_days` says, every 2 hours. `retention_days` does not delete them while they are pending.
+- The message says who asks: headline, mutual connections (their number and the one LinkedIn names; not with Unipile), profile address, then the note. LinkedIn does not give the company there.
 - `void linkedin invitations list` shows them, `accept <id>` and `ignore <id>` answer. void sends an answer once: when LinkedIn does not confirm it, void says so and you check on linkedin.com.
 - `void archive` only takes the invitation out of the void inbox. It stays pending on LinkedIn and in the list.
 - One that was answered or withdrawn elsewhere leaves the inbox at the next listing. Nothing leaves it when the list could not be read completely.
 - The first import runs no hook. Later, a new invitation triggers the `new_message` hooks. `--conversation "linkedin_*_invitation_*"` selects them; a hook on LinkedIn without a filter runs for them too.
 - Agents need the same permission as for sending a message: see [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
-> **Not tried on a real account yet.** void reads and answers invitations as Unipile documents it and, without Unipile, as two open-source clients do ([open-linkedin-api](https://github.com/EseToni/open-linkedin-api) and [LinkedinMechaWarrior](https://github.com/MarcZX10/LinkedinMechaWarrior)). If that turns out to be wrong, the messages go on without the invitations. The sync log says why, and `void inbox` too when the response has another form; without Unipile, so does `void doctor`. Please report it.
+> **Answers were not tried on a real account yet**; reading the list without Unipile was. void reads and answers invitations as Unipile documents it and, without Unipile, as two open-source clients do ([open-linkedin-api](https://github.com/EseToni/open-linkedin-api) and [LinkedinMechaWarrior](https://github.com/MarcZX10/LinkedinMechaWarrior)). If that turns out to be wrong, the messages go on without the invitations. The sync log says why, and `void inbox` too when the response has another form; without Unipile, so does `void doctor`. Please report it.
 
 ## Hacker News
 

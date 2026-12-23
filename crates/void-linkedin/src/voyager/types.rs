@@ -456,6 +456,42 @@ pub struct InvitationView {
     #[serde(deserialize_with = "nullable")]
     pub invitation: ReceivedInvitation,
     pub generic_invitation_type: Option<String>,
+    /// Read by [`InvitationView::mutual_connections`]. Kept as it comes: a
+    /// change there must not lose the invitation.
+    pub insights: serde_json::Value,
+}
+
+/// Connections the user and an inviter have in common.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MutualConnections {
+    pub count: i64,
+    /// Those LinkedIn names, usually one.
+    pub names: Vec<String>,
+}
+
+impl InvitationView {
+    pub fn mutual_connections(&self) -> Option<MutualConnections> {
+        const KEY: &str = "com.linkedin.voyager.relationships.shared.SharedConnectionsInsight";
+        let insights = self.insights.as_array()?.iter();
+        let shared = insights
+            .map(|i| &i["sharedInsight"][KEY])
+            .find(|s| s.is_object())?;
+        let people = shared["connections"].as_array();
+        let names: Vec<String> = people
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let name = |key: &str| p[key].as_str().unwrap_or_default().trim().to_string();
+                format!("{} {}", name("firstName"), name("lastName"))
+                    .trim()
+                    .to_string()
+            })
+            .filter(|name| !name.is_empty())
+            .collect();
+        let count = shared["totalCount"].as_i64().unwrap_or(0);
+        let count = count.max(names.len() as i64);
+        (count > 0).then_some(MutualConnections { count, names })
+    }
 }
 
 impl InvitationView {
