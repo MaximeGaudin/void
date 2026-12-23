@@ -24,6 +24,8 @@ enum SyncBehavior {
     FailThenBlock(usize),
     /// Fail the first `n` health checks; sync until cancelled.
     UnhealthyFor(usize),
+    /// A health check that never answers.
+    NoAnswer,
 }
 
 struct MockConnector {
@@ -77,7 +79,9 @@ impl Connector for MockConnector {
         let call = self.start_sync_calls.load(Ordering::SeqCst);
         let result = match self.behavior {
             SyncBehavior::FailThenBlock(n) if call <= n => Err(anyhow::anyhow!("offline")),
-            SyncBehavior::FailThenBlock(_) | SyncBehavior::UnhealthyFor(_) => {
+            SyncBehavior::FailThenBlock(_)
+            | SyncBehavior::UnhealthyFor(_)
+            | SyncBehavior::NoAnswer => {
                 cancel.cancelled().await;
                 Ok(())
             }
@@ -96,6 +100,9 @@ impl Connector for MockConnector {
         let checks = self.health_checks.fetch_add(1, Ordering::SeqCst) + 1;
         if matches!(self.behavior, SyncBehavior::UnhealthyFor(n) if checks <= n) {
             anyhow::bail!("no network");
+        }
+        if matches!(self.behavior, SyncBehavior::NoAnswer) {
+            std::future::pending::<()>().await;
         }
         Ok(HealthStatus {
             connection_id: self.connection_id.clone(),
@@ -548,5 +555,27 @@ async fn an_unhealthy_connector_syncs_once_its_check_passes() {
     assert!(status().starts_with("running since"), "{}", status());
     cancel.cancel();
     run.await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Ctrl+C, or a change of config.toml, waited ten seconds for the check.
+#[tokio::test(start_paused = true)]
+async fn a_health_check_without_answer_does_not_delay_the_stop() {
+    let dir = temp_store_dir("no-answer");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let conn = Arc::new(MockConnector::new("mute", SyncBehavior::NoAnswer));
+    let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
+    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], db)
+        .with_unhealthy(["mute".to_string()].into());
+
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { engine.run_supervised(cancel, &lock).await }
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    cancel.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(1), run).await;
+    stopped.expect("the engine stops at once").unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }

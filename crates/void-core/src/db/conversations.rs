@@ -109,6 +109,22 @@ impl Database {
         rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
+    /// Conversations of a connector with exactly this name, the most recently
+    /// active first.
+    pub fn find_conversations_named(
+        &self,
+        name: &str,
+        connector: &str,
+    ) -> Result<Vec<Conversation>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations
+             WHERE name = ?1 AND connector = ?2 ORDER BY last_message_at DESC, id"
+        ))?;
+        let rows = stmt.query_map(params![name, connector], row::row_to_conversation)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     pub fn find_conversation_by_connector_external_id(
         &self,
         connector: &str,
@@ -147,7 +163,10 @@ impl Database {
     /// (a no-op when either conversation does not exist).
     pub fn merge_conversation(&self, from: &str, into: &str) -> Result<bool, DbError> {
         let conn = self.conn()?;
-        if from == into || get(&conn, from)?.is_none() || get(&conn, into)?.is_none() {
+        let (Some(former), Some(kept)) = (get(&conn, from)?, get(&conn, into)?) else {
+            return Ok(false);
+        };
+        if from == into {
             return Ok(false);
         }
         super::in_immediate_tx(&conn, |conn| {
@@ -169,6 +188,15 @@ impl Database {
                 params![from, into],
             )?;
             conn.execute("DELETE FROM conversations WHERE id = ?1", params![from])?;
+            // `ignore_conversations` in config.toml still names `from`.
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)",
+                params![
+                    super::mute_sync::merged_namespace(&kept.connection_id),
+                    kept.external_id,
+                    former.external_id
+                ],
+            )?;
             Ok(true)
         })
     }

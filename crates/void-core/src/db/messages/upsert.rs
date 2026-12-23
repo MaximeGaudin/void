@@ -109,7 +109,10 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             return Ok(NOT_NEW);
         }
     }
-    let stored = stored.and_then(|s| s.metadata);
+    let (id, context, stored) = match stored {
+        Some(s) => (s.id, s.context_id, s.metadata),
+        None => (msg.id.clone(), None, None),
+    };
     let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
     reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
     let metadata = metadata.map(|v| v.to_string());
@@ -139,6 +142,11 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             is_from_me,
         ],
     )?;
+    if let Some(to) = msg.context_id.as_deref().filter(|_| updated > 0) {
+        if context.as_deref() != Some(to) {
+            super::super::snooze::follow_context(conn, &id, context.as_deref(), to)?;
+        }
+    }
     if updated == 0 {
         // Same native id, other conversation: a connector whose ids are
         // only unique per chat. Overwriting would put this message's text

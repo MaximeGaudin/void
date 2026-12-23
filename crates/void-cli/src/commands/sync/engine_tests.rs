@@ -251,8 +251,16 @@ async fn a_connection_down_at_start_needs_allow_broken() {
     h.shutdown.cancel();
     daemon.await.unwrap().unwrap();
 
+    // Also when it is the only one, such as at a boot without network.
+    let (h, mut params) = Harness::new(&config_text(&[("late", "hackernews")], ""));
+    params.allow_broken = true;
+    let daemon = tokio::spawn(run_daemon(params));
+    h.wait_for("start:late").await;
+    h.shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+
     // Nothing to sync at all is an error anyway.
-    let (_h, mut params) = Harness::new(&config_text(&[("late", "hackernews")], ""));
+    let (_h, mut params) = Harness::new(&config_text(&[("broken-gh", "github")], ""));
     params.allow_broken = true;
     let err = run_daemon(params).await.unwrap_err().to_string();
     assert!(err.contains("No connectors to sync"), "{err}");

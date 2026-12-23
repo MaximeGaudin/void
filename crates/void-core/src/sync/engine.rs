@@ -160,7 +160,14 @@ async fn supervise_connector(
             async move {
                 let id = conn.connection_id();
                 if lock(&unhealthy).contains(id) {
-                    check_health(conn.as_ref()).await?;
+                    // Stopping does not wait for the network.
+                    match cancel
+                        .run_until_cancelled(check_health(conn.as_ref()))
+                        .await
+                    {
+                        Some(checked) => checked?,
+                        None => return Ok(()),
+                    }
                     lock(&unhealthy).remove(id);
                     // Its due snoozes were waiting.
                     super::notify_snooze_activity();

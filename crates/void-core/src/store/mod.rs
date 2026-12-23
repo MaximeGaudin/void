@@ -273,6 +273,19 @@ impl ResolvedContext {
         self.mode == StoreMode::Remote
     }
 
+    /// Whether a proxied command made the cached copies stale since this
+    /// context was loaded: it may have written to the store or the config.
+    pub fn copies_invalidated(&self) -> bool {
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        CacheMeta::load(&remote.cache_dir).is_some_and(|now| {
+            now.invalidated_at != remote.meta.invalidated_at
+                || now.config_fetched_at == 0
+                || now.database_fetched_at == 0
+        })
+    }
+
     pub fn config(&self) -> &VoidConfig {
         &self.config
     }
