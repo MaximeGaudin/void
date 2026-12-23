@@ -267,7 +267,8 @@ GitHub syncs actionable activity into your inbox (read-only):
 
 1. Create a **classic** [GitHub Personal Access Token](https://github.com/settings/tokens) (`ghp_...`) with the `notifications` scope. Fine-grained tokens (`github_pat_...`) do not work: GitHub's notifications API does not accept them
 2. For private repositories, also grant `repo`
-3. Run `void setup`, select GitHub, and paste the token
+3. When an organization you belong to uses SAML SSO, authorize the token for it: on the [tokens page](https://github.com/settings/tokens), **Configure SSO**, then **Authorize**
+4. Run `void setup`, select GitHub, and paste the token
 
 ```toml
 [[connections]]
@@ -276,6 +277,8 @@ type = "github"
 token = "ghp_..."
 username = "your-github-handle"
 ```
+
+Without the SSO authorization, GitHub leaves the notifications of that organization out and reports no error. `void setup`, "Re-authenticate a connection" and `void doctor` warn about it, and the sync log says so once. After you authorize the token, new notifications of the organization arrive; those older than the last sync do not, unless they are updated again. To fetch the unread ones, stop the daemon and run `void sync clear --connector github`: it deletes the GitHub messages stored by void, then syncs from the start, without running hooks for that history.
 
 `reasons` chooses which notifications are synced, by the reason GitHub gives for them. The default is every reason below marked as such:
 

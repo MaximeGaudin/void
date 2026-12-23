@@ -19,6 +19,7 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     say!("  https://github.com/settings/tokens");
     say!("For private repositories, also grant `repo`. Fine-grained tokens (github_pat_...)");
     say!("do not work: GitHub's notifications API does not accept them.");
+    say!("If an organization uses SSO, authorize the token for it: Configure SSO > Authorize.");
 
     let gh_type = ConnectorType::from_static(void_github::CONNECTOR_ID);
     let Some(slot) = begin_setup(cfg, gh_type, "GitHub", add_only)? else {
@@ -33,13 +34,16 @@ pub(crate) async fn setup_github(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     }
 
     let client = void_github::api::GitHubClient::new(token.trim());
-    let user = ui::busy("Checking the token with GitHub…", async {
+    let (user, warning) = ui::busy("Checking the token with GitHub…", async {
         let user = client.current_user().await?;
-        client.check_notifications_access().await?;
-        anyhow::Ok(user)
+        let warning = client.check_notifications_access().await?;
+        anyhow::Ok((user, warning))
     })
     .await?;
     say!("  ✓ Token valid for @{}", user.login);
+    if let Some(warning) = warning {
+        say!("  ⚠️  {warning}");
+    }
 
     let username = prompt_default("GitHub username", &user.login)?;
 

@@ -108,6 +108,7 @@ impl Connector for WhatsAppConnector {
             message,
             last_sync: None,
             message_count: None,
+            warning: None,
         })
     }
 

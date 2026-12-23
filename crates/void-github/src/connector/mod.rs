@@ -43,6 +43,35 @@ impl GitHubConnector {
         self.reasons = reasons;
         self
     }
+
+    async fn check(&self, client: &crate::api::GitHubClient) -> anyhow::Result<HealthStatus> {
+        let checked = async {
+            let user = client.current_user().await?;
+            let warning = client.check_notifications_access().await?;
+            anyhow::Ok((user, warning))
+        };
+        let (ok_message, warning) = match checked.await {
+            Ok((user, warning)) => (format!("Authenticated as @{}", user.login), warning),
+            Err(e) => {
+                let mut status = void_core::poll::health_status(
+                    &self.config_id,
+                    ConnectorType::from_static(CONNECTOR_ID),
+                    &self.health,
+                    "",
+                );
+                status.ok = false;
+                status.message = format!("{e:#}");
+                return Ok(status);
+            }
+        };
+        Ok(void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(CONNECTOR_ID),
+            &self.health,
+            &ok_message,
+        )
+        .with_warning(warning))
+    }
 }
 
 #[async_trait]
@@ -65,7 +94,10 @@ impl Connector for GitHubConnector {
                 "GitHub username differs from configured value; using configured username"
             );
         }
-        client.check_notifications_access().await
+        if let Some(warning) = client.check_notifications_access().await? {
+            eprintln!("  ⚠️  {warning}");
+        }
+        Ok(())
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
@@ -82,31 +114,39 @@ impl Connector for GitHubConnector {
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
-        let client = crate::api::GitHubClient::new(&self.token);
-        let checked = async {
-            let user = client.current_user().await?;
-            client.check_notifications_access().await?;
-            anyhow::Ok(user)
-        };
-        let ok_message = match checked.await {
-            Ok(user) => format!("Authenticated as @{}", user.login),
-            Err(e) => {
-                let mut status = void_core::poll::health_status(
-                    &self.config_id,
-                    ConnectorType::from_static(CONNECTOR_ID),
-                    &self.health,
-                    "",
-                );
-                status.ok = false;
-                status.message = format!("{e:#}");
-                return Ok(status);
-            }
-        };
-        Ok(void_core::poll::health_status(
-            &self.config_id,
-            ConnectorType::from_static(CONNECTOR_ID),
-            &self.health,
-            &ok_message,
-        ))
+        self.check(&crate::api::GitHubClient::new(&self.token))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// #169: missing SSO organizations are a warning, the connection is fine.
+    #[tokio::test]
+    async fn the_health_check_warns_about_sso_and_stays_ok() {
+        let server = MockServer::start().await;
+        Mock::given(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"login": "octo"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/notifications"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-github-sso", "partial-results; organizations=11")
+                    .set_body_json(serde_json::json!([])),
+            )
+            .mount(&server)
+            .await;
+        let connector = GitHubConnector::new("gh", "t".into(), "octo".into(), 120);
+        let client = crate::api::GitHubClient::with_base_url(server.uri(), "t");
+        let status = connector.check(&client).await.unwrap();
+        assert!(status.ok);
+        assert!(status.warning.unwrap().contains("1 organization using SSO"));
     }
 }
