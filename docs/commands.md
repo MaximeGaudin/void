@@ -26,11 +26,12 @@ Complete reference for every `void` command. For per-service credential setup, s
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
 void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | channels
-void send | reply <id> | react <id> | forward <id> | download <id>
+void send | reply <id> | react <id> | forward <id> | download <id> | avatar <reference>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
 void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
 void slack react|edit|schedule|open|saved
+void linkedin invitations list|accept|ignore
 void calendar list|create|update|respond|delete|search|availability|calendars
 void hook list|show|create|edit|delete|enable|disable|test|push|log
 void remote status|refresh|update
@@ -68,9 +69,9 @@ Most read commands accept:
 
 | Flag | Description |
 |------|-------------|
-| `--connector <type>` | Filter by connector: `slack`, `gmail`, `whatsapp`, `telegram`, `calendar`, `linkedin` (alias: `li`), `hackernews` (alias: `hn`), `googlenews` (alias: `gn`), `reddit` (alias: `rd`), `circleback` (alias: `cb`) |
+| `--connector <type>` | Filter by connector: `slack`, `gmail`, `whatsapp`, `telegram`, `imessage`, `calendar`, `linkedin` (alias: `li`), `github` (alias: `gh`), `hackernews` (alias: `hn`), `googlenews` (alias: `gn`), `reddit` (alias: `rd`), `circleback` (alias: `cb`), `withings`, `ntfy` (send only) |
 | `--connection <id>` | Filter by connection ID (when you have several accounts of one type). A connection ID matches that connection only; any other value matches connection IDs that contain it |
-| `-n`, `--limit <N>` | Limit number of results, 1 to 10000 (default: 50; `--size` still works) |
+| `-n`, `--limit <N>` | Limit number of results, 1 to 10000 (default: 50; 100 for `messages`, `contacts` and `channels`; `--size` still works) |
 | `--page <N>` | Page through results |
 | `--include-muted` | Include muted conversations |
 
@@ -128,15 +129,15 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void unarchive <ids...>` | Put archived messages back in the inbox, undoing `archive` (Gmail: the `INBOX` label is put back; LinkedIn without Unipile: the conversation leaves the archived list). An id brings back the messages of its group that were archived by the same command, and reports `unarchived_count`; those archived earlier stay archived. A Gmail thread comes back whole, as in Gmail. Messages archived by an earlier version of void come back with all of their group archived then. Ends the snooze of a snoozed message. A message that is not archived is not an error (`unarchived_count` is 0) |
 | `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `void snooze list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
+| `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
+| `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
+| `void mute list` | Show muted conversations. `--connection`/`--connector` to scope |
 
 The options marked "Gmail only", and `--subject` where a message has none, are an error on another service: nothing is sent.
 
 `void archive`, `unarchive`, `snooze` and `unsnooze` say for each id whether the service was updated too: `remote_synced`, with `remote_error` when it was not and will not be. On LinkedIn, a change that cannot be made now has `remote_pending: true` instead, with `remote_retry_at` when it is known and a `note`: it is not an error, `void sync` makes it later. See [LinkedIn changes that wait](connectors.md#linkedin-changes-that-wait).
 
 `void mute --unmute`, `void mute --list` and `void snooze --list` still work (hidden former spellings).
-| `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
-| `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
-| `void mute list` | Show muted conversations. `--connection`/`--connector` to scope |
 
 ## Calendar
 
@@ -301,7 +302,7 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | Command | Description |
 |---------|-------------|
 | `void hook list` | List all hooks |
-| `void hook create --name <n> --trigger <new_message\|schedule> --prompt <text>` | Create a hook. `--prompt-file <path>` instead of inline text, `--connector`, `--connection`, `--from`, `--conversation`, `--kind` and `--match` to [filter messages](hooks.md#filtering-messages), `--cron <expr>` for schedules, `--agent <cli>` (default: `claude`; a supported agent name or an absolute path, see [Choosing the agent](hooks.md#choosing-the-agent)), `--max-turns <N>`, `--max-message-age-secs <N>`, `--extra-arg <arg>` (repeatable) passed to the agent, `--runner container --image <image>` to [run it in a container](hooks.md#running-the-agent-in-a-container), `--active-days`/`--active-start`/`--active-end`/`--active-utc-offset` to restrict when it fires, `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient`, `--allow-invitation-answer` and `--max-actions` to limit [what its agent may do](hooks.md#permissions) |
+| `void hook create --name <n> --trigger <new_message\|schedule> --prompt <text>` | Create a hook. `--prompt-file <path>` instead of inline text, `--connector`, `--connection`, `--from`, `--conversation`, `--kind` and `--match` to [filter messages](hooks.md#filtering-messages), `--cron <expr>` for schedules, `--agent <cli>` (default: `claude`; a supported agent name or an absolute path, see [Choosing the agent](hooks.md#choosing-the-agent)), `--max-turns <N>`, `--max-message-age-secs <N>`, `--extra-arg <arg>` (repeatable) passed to the agent, `--runner container --image <image>` (with `--allow-host`, `--pass-env`, `--memory`, `--runtime`) to [run it in a container](hooks.md#running-the-agent-in-a-container), `--active-days`/`--active-start`/`--active-end`/`--active-utc-offset` to restrict when it fires, `--timeout-secs <N>`, `--force` to replace the hook of that name, `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient`, `--allow-invitation-answer` and `--max-actions` to limit [what its agent may do](hooks.md#permissions) |
 | `void hook edit <name>` | Change the given fields and keep the others: `--name`, the flags of `create`, `--clear-connector`, `--clear-filters`, `--clear-extra-args`, `--clear-active-window`, `--clear-permissions`. See [Editing a hook](hooks.md#editing-a-hook) |
 | `void hook show <name>` | Show a hook's full configuration, and what its agent may do (`effective_permissions`) |
 | `void hook enable <name>` / `void hook disable <name>` | Toggle a hook |
@@ -321,6 +322,7 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`). Under launchd or systemd, the supervisor starts it again |
 | `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram) |
 | `void doctor` | Check configuration and connectivity. `--non-interactive` for scripts/CI |
+| `void update` | Install the latest release after a confirmation, and restart the sync daemon if it runs. `--check` only says whether there is one, `-y`/`--yes` does not ask. An installation made by Homebrew is updated with `brew upgrade void` |
 
 On a terminal, `void setup`, `void doctor` and `void update` use colours, lists and live fields. `--no-tui` gives plain text and line-based questions instead, as does `VOID_NO_TUI=1` for good; so do `--verbose`, `TERM=dumb`, and output that is not a terminal. `NO_COLOR` only removes the colours (and the animation of the logo), and `VOID_THEME=light` or `dark` sets the background when it is not detected.
 
@@ -332,7 +334,7 @@ The former flags still work: `void sync --daemon`, `--status`, `--stop`, `--rest
 
 | Command | Description |
 |---------|-------------|
-| `void mcp` | Start the stdio MCP server (read tools). See [MCP guide](mcp.md) |
+| `void mcp` | Start the stdio MCP server: read and write tools, and `run` for every other command. See [MCP guide](mcp.md) |
 
 ## Remote store
 
@@ -342,3 +344,4 @@ Requires `store.mode = "remote"` — see the [Remote store guide](remote-store.m
 |---------|-------------|
 | `void remote status` | SSH connection, cache age, and remote daemon state |
 | `void remote refresh` | Force-refresh cached remote config and database snapshot |
+| `void remote update` | Update the `void` of the remote host to the latest release, over SSH |
