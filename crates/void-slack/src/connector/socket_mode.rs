@@ -34,6 +34,10 @@ const EVENT_SUBSCRIPTION_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 /// Pause before reopening the socket after a disconnect.
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
+/// A connection that ends sooner than this counts as a failed one, but for the
+/// first: Slack accepts and drops at once an app that has too many of them.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
 /// Socket connection timing (overridable in tests).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SocketTiming {
@@ -245,6 +249,7 @@ impl SlackConnector {
 
         let timing = self.socket_timing;
         let mut failures = 0u32;
+        let mut short_lived = 0u32;
         loop {
             if cancel.is_cancelled() {
                 info!(connection_id = %self.connection_id, "Slack sync cancelled");
@@ -310,6 +315,7 @@ impl SlackConnector {
                 }
             };
             failures = 0;
+            let connected_at = tokio::time::Instant::now();
             void_core::status!("[slack:{}] Socket Mode connected", self.connection_id);
             let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -417,10 +423,18 @@ impl SlackConnector {
             if idle_timeout_triggered {
                 work.repair.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            short_lived = match connected_at.elapsed() < STABLE_AFTER {
+                true => short_lived + 1,
+                false => 0,
+            };
+            let pause = match short_lived {
+                0 | 1 => RECONNECT_DELAY,
+                n => timing.backoff(n - 1),
+            };
             void_core::status!("[slack:{}] reconnecting Socket Mode", self.connection_id);
             tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+                _ = tokio::time::sleep(pause) => {}
             }
         }
     }

@@ -529,3 +529,29 @@ async fn only_what_was_not_read_is_tried_again() {
     let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
     result.unwrap();
 }
+
+/// R3-CH-6: a socket that is accepted and dropped at once is not reopened twice
+/// a second for ever.
+#[tokio::test]
+async fn a_socket_dropped_at_once_is_reopened_more_and_more_slowly() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![]).await;
+    let mut ws = start_ws_server(|_| {
+        vec![r#"{"type":"disconnect","reason":"too_many_websockets"}"#.to_string()]
+    })
+    .await;
+    mount_connections_open(&server, &ws.url).await;
+    let db = Database::open_in_memory().unwrap();
+    let mut connector = test_connector(&server.uri());
+    connector.socket_timing.backoff_base = Duration::from_secs(60);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let check = async {
+        assert_eq!(ws.accepted.recv().await, Some(0));
+        assert_eq!(ws.accepted.recv().await, Some(1), "the first time at once");
+        let third = tokio::time::timeout(Duration::from_secs(2), ws.accepted.recv()).await;
+        cancel.cancel();
+        assert!(third.is_err(), "reopened again without a pause");
+    };
+    let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
+    result.unwrap();
+}
