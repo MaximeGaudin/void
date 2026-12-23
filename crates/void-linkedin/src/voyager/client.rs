@@ -69,6 +69,20 @@ pub enum Recipient<'a> {
     Member(&'a str),
 }
 
+/// How to make a request, and what its refusal means.
+struct Ask {
+    usage: Use,
+    /// See [`PageSpec`].
+    essential: bool,
+    old_cursor: bool,
+}
+
+const ME: Ask = Ask {
+    usage: Use::Read,
+    essential: true,
+    old_cursor: false,
+};
+
 /// Client for LinkedIn messaging.
 pub struct VoyagerClient {
     pub(super) http: reqwest::Client,
@@ -198,9 +212,7 @@ impl VoyagerClient {
     }
 
     async fn me_locked(&self, state: &mut State) -> Result<Me, LinkedInError> {
-        let root = self
-            .get(state, "me", "/voyager/api/me", None, (true, Use::Read))
-            .await?;
+        let root = self.get(state, "me", "/voyager/api/me", None, ME).await?;
         state.recorder.capture("me", &root);
         let (me, issues) = contract::read_object::<Me>(root.clone(), contract::ME);
         state.recorder.record("me", &issues, true, Some(&root));
@@ -455,14 +467,20 @@ impl VoyagerClient {
     }
 
     /// The same, for older conversations: a cursor LinkedIn no longer accepts
-    /// must not pause the reading of new messages.
+    /// must not pause the reading of new messages. With `old_cursor` it is not
+    /// even taken for a change of the API.
     pub async fn older_conversations(
         &self,
         own_id: &str,
         category: Category,
         cursor: Option<&str>,
+        old_cursor: bool,
     ) -> Result<Collection<Conversation>, LinkedInError> {
-        let spec = &contract::OLDER_CONVERSATIONS;
+        let spec = if old_cursor {
+            &contract::RESUMED_CONVERSATIONS
+        } else {
+            &contract::OLDER_CONVERSATIONS
+        };
         self.list_conversations(own_id, category, cursor, spec)
             .await
     }
@@ -668,10 +686,13 @@ impl VoyagerClient {
         spec: &PageSpec,
         usage: Use,
     ) -> Result<Collection<T>, LinkedInError> {
+        let ask = Ask {
+            usage,
+            essential: spec.essential,
+            old_cursor: spec.old_cursor,
+        };
         let mut state = self.state.lock().await;
-        let mut root = self
-            .get(&mut state, spec.name, path, accept, (spec.essential, usage))
-            .await?;
+        let mut root = self.get(&mut state, spec.name, path, accept, ask).await?;
         if accept.is_none() {
             root = serde_json::json!({"data": {spec.collection: root}});
             name_pictures(&mut root);
@@ -715,14 +736,15 @@ impl VoyagerClient {
         name: &str,
         path: &str,
         accept: Option<&str>,
-        (essential, usage): (bool, Use),
+        ask: Ask,
     ) -> Result<Value, LinkedInError> {
+        let essential = ask.essential;
         let mut request = self.http.get(format!("{}{path}", self.base_url));
         if let Some(accept) = accept {
             request = request.header("accept", accept);
         }
         let response = self
-            .exchange(state, usage, request)
+            .exchange(state, ask.usage, request)
             .await
             .map_err(|e| match e {
                 Failure::Before(e) => e,
@@ -739,7 +761,9 @@ impl VoyagerClient {
             400 | 403 | 404 | 405 | 410 => {
                 let problem = format!("HTTP {status}: retired query or address");
                 let issues = [Issue::new(Severity::Breaking, "request", problem)];
-                state.recorder.record(name, &issues, true, None);
+                if !ask.old_cursor {
+                    state.recorder.record(name, &issues, true, None);
+                }
                 return Err(state.changed(&issues, essential));
             }
             _ => {

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, re-authenticating while the sync runs no longer has the new session refused or replaced by the former cookies, and the sync uses it without a restart.
 - **LinkedIn** — without Unipile, pasting cookies that LinkedIn refuses in `void setup` no longer stops a session that still works.
 - **LinkedIn** — without Unipile, pending invitations no longer leave the inbox when LinkedIn returns only a part of them once.
+- **LinkedIn** — without Unipile, `void inbox` no longer says that LinkedIn changed its API when only the reading of older conversations has to start over.
 
 ## [1.6.0] - 2026-12-23
 
