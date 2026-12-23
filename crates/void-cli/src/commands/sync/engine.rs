@@ -435,7 +435,9 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
             warn!("no usable connector in config.toml, waiting for a change");
             gen_cancel.cancelled().await;
         } else {
-            let engine = SyncEngine::new(gen.connectors, Arc::clone(&db));
+            let ids = running_cfg.connections.iter().map(|c| c.id.clone());
+            let engine =
+                SyncEngine::new(gen.connectors, Arc::clone(&db)).with_configured(ids.collect());
             engine.run_supervised(gen_cancel.clone(), &lock).await;
         }
         gen_cancel.cancel();

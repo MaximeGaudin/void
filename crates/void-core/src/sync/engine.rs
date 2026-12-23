@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -12,11 +13,24 @@ use super::supervise::{supervise, Backoff, SuperviseEvent};
 pub struct SyncEngine {
     connectors: Vec<Arc<dyn Connector>>,
     db: Arc<Database>,
+    /// See [`Self::with_configured`].
+    configured: Vec<String>,
 }
 
 impl SyncEngine {
     pub fn new(connectors: Vec<Arc<dyn Connector>>, db: Arc<Database>) -> Self {
-        Self { connectors, db }
+        Self {
+            connectors,
+            db,
+            configured: Vec::new(),
+        }
+    }
+
+    /// Ids of every connection of the config, those not synced now included:
+    /// their snoozes wait until they are.
+    pub fn with_configured(mut self, ids: Vec<String>) -> Self {
+        self.configured = ids;
+        self
     }
 
     /// Run every connector until `cancel` fires.
@@ -44,9 +58,16 @@ impl SyncEngine {
 
         let mut handles = Vec::new();
         // Snooze wake-ups run beside the connectors and stop with them.
+        let idle: HashSet<String> = self
+            .configured
+            .iter()
+            .filter(|id| !self.connectors.iter().any(|c| c.connection_id() == *id))
+            .cloned()
+            .collect();
         let wake_loop = tokio::spawn(super::snooze::run_wake_loop(
             Arc::clone(&self.db),
             self.connectors.clone(),
+            move |id| idle.contains(id),
             cancel.clone(),
             || chrono::Utc::now().timestamp(),
         ));
