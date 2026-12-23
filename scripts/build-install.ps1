@@ -38,14 +38,82 @@ New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 $TmpDest = Join-Path $InstallDir ".$($BinName).tmp.$PID"
 Copy-Item $Src $TmpDest -Force
 
+# PID of the sync daemon $Bin would stop, or $null: `sync --status` reads it
+# from <store>\LOCK.pid (or LOCK); the files are read directly when the status
+# has no PID but names the store (through its log file).
+function Get-DaemonPid([string]$Bin) {
+    try {
+        $status = (& $Bin sync --status 2>$null | Out-String) | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $daemon = if ($status.data) { $status.data.daemon } else { $status.daemon }
+    if ($daemon -and $daemon.pid) { return [int]$daemon.pid }
+    $log = if ($status.data) { $status.data.log_file } else { $status.log_file }
+    if ($log) {
+        $store = Split-Path -Parent $log
+        foreach ($name in @("LOCK.pid", "LOCK")) {
+            try {
+                $text = Get-Content -Raw -ErrorAction Stop (Join-Path $store $name)
+                if ($text -match '^\s*(pid=)?(\d+)') { return [int]$Matches[2] }
+            } catch {
+                # LOCK is unreadable while held on Windows; try the next one.
+            }
+        }
+    }
+    return $null
+}
+
+# Arguments that start the daemon again the way it was running: --verbose,
+# --config, --store, --connectors and --allow-broken from its command line
+# (never --clear*). Falls back to `sync start --daemon`.
+function Get-DaemonRestartArgs([string]$CommandLine) {
+    $fallback = @("sync", "start", "--daemon")
+    if (-not $CommandLine) { return $fallback }
+    $tokens = [regex]::Matches($CommandLine, '"([^"]*)"|(\S+)') | ForEach-Object {
+        if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value }
+    }
+    if (-not ($tokens -contains "sync")) { return $fallback }
+    $globals = @()
+    $connectors = @()
+    $allowBroken = $false
+    for ($i = 1; $i -lt $tokens.Count; $i++) {
+        $t = $tokens[$i]
+        switch -regex ($t) {
+            '^(--verbose|-v)$' { $globals += "--verbose" }
+            '^--(config|store)$' {
+                if ($i + 1 -lt $tokens.Count) { $globals += $t; $globals += $tokens[++$i] }
+            }
+            '^--(config|store)=' { $globals += ($t -split '=', 2) }
+            '^--allow-broken$' { $allowBroken = $true }
+            '^--connectors$' {
+                if ($i + 1 -lt $tokens.Count) { $connectors += $tokens[++$i] }
+            }
+            '^--connectors=' { $connectors += ($t -split '=', 2)[1] }
+        }
+    }
+    $out = $globals + $fallback
+    if ($connectors.Count -gt 0) { $out += @("--connectors", ($connectors -join ",")) }
+    if ($allowBroken) { $out += "--allow-broken" }
+    return $out
+}
+
 # Stop a running sync daemon right before replacing the binary, and
-# remember to start it again afterwards.
+# remember to start it again afterwards, with the arguments it was running
+# with.
 $DaemonWasRunning = $false
+$RestartArgs = @("sync", "start", "--daemon")
 if (Test-Path $Dest) {
     try {
+        $commandLine = $null
+        $daemonPid = Get-DaemonPid $Dest
+        if ($daemonPid) {
+            $commandLine = (Get-CimInstance Win32_Process -Filter "ProcessId = $daemonPid" -ErrorAction SilentlyContinue).CommandLine
+        }
         $out = & $Dest sync --stop 2>&1 | Out-String
         if ($out -match "Sync daemon stopped") {
             $DaemonWasRunning = $true
+            $RestartArgs = Get-DaemonRestartArgs $commandLine
             Write-Host "==> Stopped running sync daemon"
         }
     } catch {
@@ -59,9 +127,10 @@ Write-Host "==> Installed $BinName -> $Dest"
 
 if ($DaemonWasRunning) {
     Write-Host "==> Restarting sync daemon..."
-    & $Dest sync --daemon
+    Write-Host "    $BinName $($RestartArgs -join ' ')"
+    & $Dest @RestartArgs
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Could not restart the sync daemon; run ``void sync --daemon``."
+        Write-Warning "Could not restart the sync daemon; run ``void sync start --daemon``."
     }
 }
 

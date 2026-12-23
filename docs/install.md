@@ -92,6 +92,8 @@ cd void
 .\scripts\build-install.ps1 -InstallDir "$HOME\bin"
 ```
 
+If the sync daemon is running, the scripts stop it just before replacing the binary and start it again afterwards with the same options (`--config`, `--store`, `--connectors`, `--allow-broken`, `--verbose`), read from the daemon's command line; when that cannot be read, it is restarted with `void sync start --daemon`.
+
 Or plain cargo:
 
 ```bash
