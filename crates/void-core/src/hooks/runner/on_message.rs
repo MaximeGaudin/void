@@ -7,9 +7,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use tracing::{debug, warn};
 
-use crate::models::Message;
+use crate::models::{Conversation, Message};
 
-use super::super::model::{Hook, HookLogInsert, Trigger};
+use super::super::model::{is_own_message, Hook, HookLogInsert};
 use super::super::placeholders::expand_placeholders;
 use super::super::suppress::hooks_suppressed;
 use super::run::{run_and_log, TriggerKind};
@@ -44,42 +44,33 @@ pub(crate) enum Skip {
     Muted,
 }
 
-/// Whether `msg` was written by the account owner. Connectors mark their own
-/// messages with `sender = "me"` or an `is_from_me` / `from_me` metadata flag.
-pub(crate) fn is_own_message(msg: &Message) -> bool {
-    if msg.sender == "me" {
-        return true;
-    }
-    let flag = |key: &str| {
-        msg.metadata
-            .as_ref()
-            .and_then(|m| m.get(key))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    };
-    flag("is_from_me") || flag("from_me")
-}
-
-/// Whether `msg` is older than the hook accepts (`max_message_age_secs`).
-fn too_old(hook: &Hook, msg: &Message, now: DateTime<Utc>) -> bool {
-    hook.max_message_age_secs > 0
-        && now.timestamp().saturating_sub(msg.timestamp) > hook.max_message_age_secs as i64
-}
-
-fn trigger_matches(hook: &Hook, msg: &Message) -> bool {
+/// Whether `hook` should run for `msg` at `now` (trigger, filters, age,
+/// window). `conversation` is the message's, as stored.
+fn hook_wants(
+    hook: &Hook,
+    msg: &Message,
+    conversation: Option<&Conversation>,
+    now: DateTime<Utc>,
+) -> bool {
     hook.enabled
-        && matches!(&hook.trigger, Trigger::NewMessage { connector } if
-            connector.is_none() || connector.as_deref() == Some(&msg.connector))
-}
-
-/// Whether `hook` should run for `msg` at `now` (trigger, age, window).
-fn hook_wants(hook: &Hook, msg: &Message, now: DateTime<Utc>) -> bool {
-    trigger_matches(hook, msg)
-        && !too_old(hook, msg, now)
+        && !hook.too_old(msg, now.timestamp())
+        && matches!(hook.trigger.message_rejection(msg, conversation), Ok(None))
         && hook
             .active_window
             .as_ref()
             .is_none_or(|w| w.is_active_at(now))
+}
+
+fn skip_reason(msg: &Message, conversation: Option<&Conversation>) -> Option<Skip> {
+    if hooks_suppressed() {
+        return Some(Skip::Suppressed);
+    }
+    if is_own_message(msg) {
+        return Some(Skip::OwnMessage);
+    }
+    conversation
+        .is_some_and(|c| c.is_muted)
+        .then_some(Skip::Muted)
 }
 
 impl HookRunner {
@@ -87,13 +78,15 @@ impl HookRunner {
     ///
     /// A message is an event only when it was not stored by a backfill
     /// (`without_hooks`), was not sent by the account, is not in a muted
-    /// conversation and is recent enough for the hook. Matching hooks are
+    /// conversation, is recent enough for the hook and passes the trigger's
+    /// filters. Matching hooks are
     /// queued; at most [`QUEUE_CAPACITY`] runs wait at any time.
     pub fn on_new_message(self: &Arc<Self>, msg: &Message) {
         // A new message can interrupt a snoozed thread: let the daemon's
         // wake loop check now rather than at its next deadline.
         crate::sync::notify_snooze_activity();
-        if let Some(skip) = self.skip_reason(msg) {
+        let conversation = self.conversation_of(msg);
+        if let Some(skip) = skip_reason(msg, conversation.as_ref()) {
             debug!(message_id = %msg.id, ?skip, "new message does not fire hooks");
             return;
         }
@@ -102,7 +95,7 @@ impl HookRunner {
         let names: Vec<String> = self
             .hooks()
             .iter()
-            .filter(|h| hook_wants(h, msg, now))
+            .filter(|h| hook_wants(h, msg, conversation.as_ref(), now))
             .map(|h| h.name.clone())
             .collect();
         for hook_name in names {
@@ -114,19 +107,9 @@ impl HookRunner {
         }
     }
 
-    pub(crate) fn skip_reason(&self, msg: &Message) -> Option<Skip> {
-        if hooks_suppressed() {
-            return Some(Skip::Suppressed);
-        }
-        if is_own_message(msg) {
-            return Some(Skip::OwnMessage);
-        }
-        let muted = self
-            .db
-            .as_ref()
-            .and_then(|db| db.get_conversation(&msg.conversation_id).ok().flatten())
-            .is_some_and(|c| c.is_muted);
-        muted.then_some(Skip::Muted)
+    fn conversation_of(&self, msg: &Message) -> Option<Conversation> {
+        let db = self.db.as_ref()?;
+        db.get_conversation(&msg.conversation_id).ok().flatten()
     }
 
     fn enqueue(self: &Arc<Self>, item: Pending) {
@@ -186,10 +169,13 @@ impl HookRunner {
         // Re-check at run time: the hook may have changed, and a run queued
         // just before the window closed must not run after it.
         let now = self.clock.now();
+        let conversation = self.conversation_of(&item.msg);
         let Some(hook) = self
             .hooks()
             .iter()
-            .find(|h| h.name == item.hook_name && hook_wants(h, &item.msg, now))
+            .find(|h| {
+                h.name == item.hook_name && hook_wants(h, &item.msg, conversation.as_ref(), now)
+            })
             .cloned()
         else {
             debug!(hook = %item.hook_name, message_id = %item.msg.id, "queued hook no longer applies");

@@ -664,6 +664,11 @@ fn parse_email_address_extracts_email() {
         "bob@example.com"
     );
     assert_eq!(
+        parse_email_address("\"<alice@example.com>\" <mallory@example.net>"),
+        "mallory@example.net",
+        "an address in the display name is not the sender"
+    );
+    assert_eq!(
         parse_email_address("charlie@example.com"),
         "charlie@example.com"
     );

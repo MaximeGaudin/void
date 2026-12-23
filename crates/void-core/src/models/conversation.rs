@@ -13,6 +13,23 @@ pub enum ConversationKind {
     SelfChat,
 }
 
+impl std::str::FromStr for ConversationKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_lowercase().as_str() {
+            "dm" => Ok(Self::Dm),
+            "group" => Ok(Self::Group),
+            "channel" => Ok(Self::Channel),
+            "thread" => Ok(Self::Thread),
+            "self" | "selfchat" => Ok(Self::SelfChat),
+            _ => Err(format!(
+                "unknown conversation kind '{s}': use dm, group, channel, thread or self"
+            )),
+        }
+    }
+}
+
 impl std::fmt::Display for ConversationKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

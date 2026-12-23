@@ -1,5 +1,5 @@
 use crate::output::resolve_connector_filter;
-use void_core::hooks::{self, ActiveWindow, Hook, PromptConfig, Trigger, Weekday};
+use void_core::hooks::{self, ActiveWindow, Hook, MessageFilter, PromptConfig, Trigger, Weekday};
 
 /// Remote mode: the daemon on the remote host never reads this machine's
 /// hooks. Say so on stderr, since `hook list` shows the remote set.
@@ -83,12 +83,29 @@ pub(crate) fn cmd_list(dir: &std::path::Path) -> anyhow::Result<()> {
     crate::output::emit(hooks::load_hooks(dir))
 }
 
+/// The filters given on the command line, checked.
+fn message_filter(args: &super::FilterArgs) -> anyhow::Result<MessageFilter> {
+    fn list<T: Clone>(values: &[T]) -> Option<Vec<T>> {
+        (!values.is_empty()).then(|| values.to_vec())
+    }
+    let filter = MessageFilter {
+        connection: args.connection.clone(),
+        from: list(&args.from),
+        conversation: list(&args.conversation),
+        kind: list(&args.kind),
+        pattern: args.pattern.clone(),
+    };
+    filter.validate().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(filter)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_create(
     dir: &std::path::Path,
     name: &str,
     trigger: super::TriggerKind,
     connector: Option<&str>,
+    filter: &super::FilterArgs,
     cron: Option<&str>,
     prompt: Option<&str>,
     prompt_file: Option<&str>,
@@ -112,10 +129,16 @@ pub(crate) fn cmd_create(
 
     let resolved_connector = resolve_connector_filter(connector)?;
 
+    let filter = message_filter(filter)?;
+
     let trigger = match trigger {
         super::TriggerKind::NewMessage => Trigger::NewMessage {
             connector: resolved_connector,
+            filter,
         },
+        super::TriggerKind::Schedule if !filter.is_empty() => anyhow::bail!(
+            "--connection, --from, --conversation, --kind and --match only apply to new_message triggers"
+        ),
         super::TriggerKind::Schedule => {
             let cron_expr =
                 cron.ok_or_else(|| anyhow::anyhow!("--cron is required for schedule triggers"))?;
@@ -221,6 +244,22 @@ pub(crate) fn cmd_test(
         (Trigger::NewMessage { .. }, Some(mid)) => {
             let db = crate::context::open_db()?;
             let msg = super::super::resolve::resolve_message(&db, mid)?;
+            let conversation = db.get_conversation(&msg.conversation_id)?;
+            match hook
+                .trigger
+                .message_rejection(&msg, conversation.as_ref())
+                .map_err(|e| anyhow::anyhow!("Hook '{}' never runs: {e}", hook.name))?
+            {
+                Some(rejection) => {
+                    eprintln!(
+                        "Message {} does not match hook '{}': rejected by {rejection}.\n\
+                         The agent was not started.",
+                        msg.id, hook.name
+                    );
+                    return Ok(());
+                }
+                None => eprintln!("Message {} matches hook '{}'.", msg.id, hook.name),
+            }
             Some(msg)
         }
         (Trigger::NewMessage { .. }, None) => {
@@ -294,7 +333,7 @@ mod tests {
     fn select_hook_files_all_or_by_name() {
         let dir = temp_hooks_dir();
         let write = |file: &str, name: &str| {
-            let hook = Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+            let hook = Hook::new(name, Trigger::new_message(None), "p");
             std::fs::write(dir.join(file), toml::to_string(&hook).unwrap()).unwrap();
         };
         write("slack-triage.toml", "slack-triage");

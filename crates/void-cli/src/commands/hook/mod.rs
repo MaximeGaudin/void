@@ -3,6 +3,7 @@ mod handlers;
 pub(crate) use handlers::warn_local_hooks_ignored;
 
 use clap::{Args, Subcommand, ValueEnum};
+use void_core::models::ConversationKind;
 
 /// `hook create --trigger` values (case-insensitive; the former spellings
 /// `new-message`, `message` and `cron` are still accepted).
@@ -14,6 +15,29 @@ pub enum TriggerKind {
     /// Run on a cron schedule (`--cron`)
     #[value(alias = "cron")]
     Schedule,
+}
+
+/// Filters of a `new_message` trigger, besides `--connector`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct FilterArgs {
+    /// Only messages received by this connection (account), by its id
+    #[arg(long)]
+    pub connection: Option<String>,
+    /// Only messages from this sender: address or connector-side ID, `*`
+    /// matches any text (e.g. "*@example.org"). Repeatable
+    #[arg(long, value_name = "SENDER")]
+    pub from: Vec<String>,
+    /// Only messages of this conversation, by its id. Repeatable
+    #[arg(long, value_name = "ID")]
+    pub conversation: Vec<String>,
+    /// Only this kind of conversation: dm, group, channel, thread or self.
+    /// Repeatable
+    #[arg(long)]
+    pub kind: Vec<ConversationKind>,
+    /// Only messages whose subject or body matches this regular expression
+    /// (e.g. "(?i)urgent|outage")
+    #[arg(long = "match", value_name = "REGEX")]
+    pub pattern: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -38,6 +62,8 @@ pub enum HookCommand {
         /// Connector filter (only for new_message triggers)
         #[arg(long)]
         connector: Option<String>,
+        #[command(flatten)]
+        filter: FilterArgs,
         /// Cron expression (only for schedule triggers)
         #[arg(long)]
         cron: Option<String>,
@@ -138,6 +164,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             name,
             trigger,
             connector,
+            filter,
             cron,
             prompt,
             prompt_file,
@@ -154,6 +181,7 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             name,
             *trigger,
             connector.as_deref(),
+            filter,
             cron.as_deref(),
             prompt.as_deref(),
             prompt_file.as_deref(),

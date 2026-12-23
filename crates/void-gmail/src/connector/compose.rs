@@ -454,7 +454,9 @@ fn wrap_base64(bytes: &[u8]) -> String {
 }
 
 pub fn parse_email_address(from: &str) -> String {
-    if let Some(start) = from.find('<') {
+    // The last `<`: a quoted display name may hold one too, and must not be
+    // taken for the address.
+    if let Some(start) = from.rfind('<') {
         from[start + 1..].trim_end_matches('>').trim().to_string()
     } else {
         from.trim().to_string()
@@ -462,7 +464,7 @@ pub fn parse_email_address(from: &str) -> String {
 }
 
 pub fn parse_email_name(from: &str) -> String {
-    if let Some(start) = from.find('<') {
+    if let Some(start) = from.rfind('<') {
         from[..start].trim().trim_matches('"').to_string()
     } else {
         from.to_string()

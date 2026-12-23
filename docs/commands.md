@@ -233,11 +233,11 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | Command | Description |
 |---------|-------------|
 | `void hook list` | List all hooks |
-| `void hook create --name <n> --trigger <new_message\|schedule> --prompt <text>` | Create a hook. `--prompt-file <path>` instead of inline text, `--connector` to filter trigger, `--cron <expr>` for schedules, `--agent <cli>` (default: `claude`; a supported agent name or an absolute path, see [Choosing the agent](hooks.md#choosing-the-agent)), `--max-turns <N>`, `--active-days`/`--active-start`/`--active-end`/`--active-utc-offset` to restrict when it fires |
+| `void hook create --name <n> --trigger <new_message\|schedule> --prompt <text>` | Create a hook. `--prompt-file <path>` instead of inline text, `--connector`, `--connection`, `--from`, `--conversation`, `--kind` and `--match` to [filter messages](hooks.md#filtering-messages), `--cron <expr>` for schedules, `--agent <cli>` (default: `claude`; a supported agent name or an absolute path, see [Choosing the agent](hooks.md#choosing-the-agent)), `--max-turns <N>`, `--active-days`/`--active-start`/`--active-end`/`--active-utc-offset` to restrict when it fires |
 | `void hook show <name>` | Show a hook's full configuration |
 | `void hook enable <name>` / `void hook disable <name>` | Toggle a hook |
 | `void hook delete <name>` | Delete a hook |
-| `void hook test <name>` | Dry-run a hook. `--message-id <id>` to test `new_message` hooks against a real message |
+| `void hook test <name>` | Dry-run a hook. `--message-id <id>` to test `new_message` hooks against a real message: says whether it matches and which filter rejected it |
 | `void hook log` | Execution logs. `-n/--limit`, `--hook <name>`, `--id <log-id>` |
 | `void hook push [<name>...]` | Remote store mode only: copy local hook files to the remote host (all when no name is given). Restart the remote daemon afterwards |
 

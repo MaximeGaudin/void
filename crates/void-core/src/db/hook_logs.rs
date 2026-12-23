@@ -1,9 +1,13 @@
 //! Hook execution log persistence.
 
+use std::collections::HashMap;
+
 use rusqlite::params;
 
+use super::row::{row_to_conversation, row_to_message, CONVERSATION_COLUMNS, MESSAGE_COLUMNS};
 use super::Database;
 use crate::error::DbError;
+use crate::hooks::{Hook, Trigger};
 
 impl Database {
     pub fn insert_hook_log(&self, log: &crate::hooks::HookLogInsert<'_>) -> Result<(), DbError> {
@@ -76,19 +80,34 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Count messages ingested (by `synced_at`) after `since` (unix seconds),
-    /// optionally for one connector.
-    pub fn count_messages_synced_since(
-        &self,
-        connector: Option<&str>,
-        since: i64,
-    ) -> Result<i64, DbError> {
-        let count = self.conn()?.query_row(
-            "SELECT COUNT(*) FROM messages
-         WHERE synced_at > ?1 AND (?2 IS NULL OR connector = ?2)",
-            params![since, connector],
-            |row| row.get(0),
-        )?;
+    /// Count the messages ingested (by `synced_at`) after `since` (unix
+    /// seconds) that `hook` should have run for: accepted by its trigger and
+    /// filters, recent enough when stored, not sent by the account, not in a
+    /// muted conversation. `0` for a schedule hook or an invalid filter.
+    pub fn count_messages_for_hook(&self, hook: &Hook, since: i64) -> Result<i64, DbError> {
+        let Trigger::NewMessage { connector, .. } = &hook.trigger else {
+            return Ok(0);
+        };
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations
+             WHERE ?1 IS NULL OR connector = ?1"
+        ))?;
+        let conversations = stmt
+            .query_map(params![connector], row_to_conversation)?
+            .map(|c| c.map(|c| (c.id.clone(), c)))
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages
+             WHERE synced_at > ?1 AND (?2 IS NULL OR connector = ?2)"
+        ))?;
+        let mut count = 0;
+        for msg in stmt.query_map(params![since, connector], row_to_message)? {
+            let msg = msg?;
+            if hook.accepts_stored(&msg, conversations.get(&msg.conversation_id)) {
+                count += 1;
+            }
+        }
         Ok(count)
     }
 }

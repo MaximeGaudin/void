@@ -2216,7 +2216,7 @@ fn db_with_counting_hook() -> (Arc<void_core::db::Database>, Arc<CountingExecuto
     let exec = Arc::new(CountingExecutor::default());
     let mut hook = void_core::hooks::Hook::new(
         "count",
-        void_core::hooks::Trigger::NewMessage { connector: None },
+        void_core::hooks::Trigger::new_message(None),
         "{message_id}",
     );
     hook.max_message_age_secs = 0;
