@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+mod attachments;
+#[cfg(target_os = "macos")]
 mod contacts;
 #[cfg(target_os = "macos")]
 pub mod send;
@@ -8,6 +10,8 @@ pub mod store;
 mod sync;
 pub mod typedstream;
 
+#[cfg(all(test, target_os = "macos"))]
+mod attachments_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod send_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -24,12 +28,15 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::models::{ConnectorType, HealthStatus, Message, MessageContent};
 
 use crate::CONNECTOR_ID;
 
 /// Days of history the first sync imports unless configured otherwise.
 pub const DEFAULT_BACKFILL_DAYS: u64 = 15;
+
+/// Name and content of an attachment, or why it could not be read.
+pub type DownloadedFile = (String, anyhow::Result<Vec<u8>>);
 
 /// Off macOS the two store fields are carried but never read: every code path
 /// that touches them is `#[cfg(target_os = "macos")]`, so `-D warnings` turns
@@ -60,6 +67,29 @@ impl ImessageConnector {
     pub fn with_backfill_days(mut self, days: u64) -> Self {
         self.backfill_days = days;
         self
+    }
+
+    /// Read the files attached to `msg`, each with its name: the one at
+    /// `index` (position in `metadata.attachments`), or all of them. With
+    /// `to_jpeg`, HEIC pictures are converted to JPEG.
+    ///
+    /// One result means a single file; several keep the order, and thus the
+    /// indexes, of `metadata.attachments`.
+    pub async fn download(
+        &self,
+        msg: &Message,
+        index: Option<usize>,
+        to_jpeg: bool,
+    ) -> anyhow::Result<Vec<DownloadedFile>> {
+        #[cfg(target_os = "macos")]
+        {
+            attachments::download(&self.db_path, &self.config_id, msg, index, to_jpeg).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (msg, index, to_jpeg);
+            anyhow::bail!("iMessage attachments can only be read on the Mac that synced them")
+        }
     }
 }
 

@@ -17,12 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Messages** — `void message <ids...>` reads messages by ID (void ID, external ID or Slack link), archived, snoozed and muted ones included: the objects of `void inbox` plus `conversation_name`, in the order of the arguments (#189).
 - **GitHub** — `void archive` marks the notifications as done on GitHub, and a notification read or marked as done on GitHub is archived in void at the next sync, including those already in the void inbox (#190). `archive_marks_done = false` in the connection turns both off. See docs/connectors.md.
 
+- **iMessage** — `void download` saves the files of a message (`--index`, `--out -` and remote store mode work as for the other services). `--convert jpeg` turns HEIC pictures into JPEG, for browsers that cannot display them. A file that is only in iCloud gives an error that says so (#184).
+
 ### Changed
 
 - **Doctor** — the "has not run while new messages kept arriving" check only counts messages the hook should have run for: not your own, nor those of muted conversations, nor old messages of a history import.
 
 ### Fixed
 
+- **iMessage** — stickers and link previews are no longer listed as attachments of a message; messages already stored are corrected at the next `void sync` (#184).
 - **Hooks** — `--active-utc-offset` accepts negative values (`-5`).
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.
