@@ -49,7 +49,8 @@ impl Database {
 
     /// Delete the pictures no message or conversation uses any more.
     pub fn prune_avatars(&self) -> Result<usize, DbError> {
-        Ok(self.conn()?.execute(
+        let conn = self.conn()?;
+        let pruned = conn.execute(
             "DELETE FROM avatars WHERE ?1 || hash NOT IN (
                  SELECT sender_avatar_url FROM messages
                  WHERE sender_avatar_url LIKE ?1 || '%'
@@ -58,7 +59,16 @@ impl Database {
                  WHERE metadata LIKE '%' || ?1 || '%' AND json_valid(metadata)
                    AND json_extract(metadata, '$.avatar_url') IS NOT NULL)",
             [AVATAR_SCHEME],
-        )?)
+        )?;
+        // What a connector remembers of a picture (`<photo id> void-avatar:…`)
+        // is of no use without it.
+        conn.execute(
+            "DELETE FROM sync_state
+             WHERE connection_id LIKE '%/avatar' AND instr(value, ?1) > 0
+               AND substr(value, instr(value, ?1) + length(?1)) NOT IN (SELECT hash FROM avatars)",
+            [AVATAR_SCHEME],
+        )?;
+        Ok(pruned)
     }
 }
 
@@ -84,7 +94,13 @@ mod tests {
         db.set_sender_avatar("im", &[sender], Some(&a)).unwrap();
         db.set_conversation_avatar("c1", Some(&b)).unwrap();
 
+        for (peer, reference) in [("1", &a), ("2", &unused)] {
+            db.set_sync_state("tg/avatar", peer, &format!("7 {reference}"))
+                .unwrap();
+        }
         assert_eq!(db.prune_avatars().unwrap(), 1);
+        assert!(db.get_sync_state("tg/avatar", "1").unwrap().is_some());
+        assert!(db.get_sync_state("tg/avatar", "2").unwrap().is_none());
         assert_eq!(db.get_avatar(&a).unwrap().unwrap(), b"jpeg a");
         assert!(db.get_avatar(&b).unwrap().is_some());
         assert!(db.get_avatar(&unused).unwrap().is_none());

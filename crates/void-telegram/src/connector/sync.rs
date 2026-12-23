@@ -57,9 +57,13 @@ pub(super) async fn run_sync(
         void_core::status!("[telegram:{connection_id}] listening for new messages");
     };
 
+    let avatars = super::avatars::Refresher::default();
+    let avatars = &avatars;
     let updates_task = super::update_loop::run_update_loop(
         &mut stream,
-        |update: Arc<Update>| async move { handle_update(client, db, connection_id, &update).await },
+        |update: Arc<Update>| async move {
+            handle_update(client, db, connection_id, avatars, &update).await
+        },
         cancel,
         super::update_loop::Backoff::default(),
         super::update_loop::STATE_FLUSH_INTERVAL,
@@ -82,14 +86,15 @@ async fn handle_update(
     client: &Client,
     db: &Arc<Database>,
     connection_id: &str,
+    avatars: &super::avatars::Refresher,
     update: &Update,
 ) -> anyhow::Result<()> {
     match update {
         Update::NewMessage(msg) => {
-            handle_new_message(client, db, connection_id, msg, false).await?;
+            handle_new_message(client, db, connection_id, avatars, msg, false).await?;
         }
         Update::MessageEdited(msg) => {
-            handle_new_message(client, db, connection_id, msg, true).await?;
+            handle_new_message(client, db, connection_id, avatars, msg, true).await?;
         }
         Update::MessageDeleted(deletion) => {
             let removed = apply_deletion(
@@ -191,6 +196,7 @@ async fn handle_new_message(
     client: &Client,
     db: &Arc<Database>,
     connection_id: &str,
+    avatars: &super::avatars::Refresher,
     msg: &TgMessage,
     edited: bool,
 ) -> anyhow::Result<()> {
@@ -218,9 +224,9 @@ async fn handle_new_message(
     let mut void_msg = tg_message_to_void(msg, connection_id, &chat_id, &conv_id);
     void_msg.sender_avatar_url = super::avatars::cached_url(db, connection_id, &void_msg.sender);
     db.upsert_message(&void_msg)?;
-    super::avatars::spawn_refresh(client, db, connection_id, peer);
+    avatars.spawn(client, db, connection_id, peer);
     if let Some(sender) = msg.sender().filter(|s| s.id() != peer.id()) {
-        super::avatars::spawn_refresh(client, db, connection_id, sender);
+        avatars.spawn(client, db, connection_id, sender);
     }
 
     let sender_name = msg

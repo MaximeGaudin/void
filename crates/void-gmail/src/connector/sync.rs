@@ -127,21 +127,19 @@ impl GmailConnector {
         }
 
         // Fetch with a few requests in flight (the shared limiter still
-        // bounds the rate); store in listing order.
-        let fetched: Vec<(String, Result<GmailMessage, GmailError>)> =
-            futures_util::stream::iter(new_msg_ids.iter().cloned())
-                .map(|id| async move {
-                    let result = api.get_message(&id).await;
-                    (id, result)
-                })
-                .buffered(FETCH_CONCURRENCY)
-                .collect()
-                .await;
+        // bounds the rate); store in listing order, as they arrive: an inbox
+        // holds up to 10,000 of them.
+        let mut fetched = std::pin::pin!(futures_util::stream::iter(new_msg_ids.iter().cloned())
+            .map(|id| async move {
+                let result = api.get_message(&id).await;
+                (id, result)
+            })
+            .buffered(FETCH_CONCURRENCY));
 
         // A large first pass can outlive the 1h access token `api` was built
         // with: on 401, renew it once and retry those messages with it.
         let mut renewed: Option<GmailApiClient> = None;
-        for (msg_id, mut result) in fetched {
+        while let Some((msg_id, mut result)) = fetched.next().await {
             if result.as_ref().is_err_and(is_unauthorized) {
                 if renewed.is_none() {
                     self.invalidate_token();

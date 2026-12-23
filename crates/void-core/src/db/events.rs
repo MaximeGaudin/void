@@ -57,6 +57,22 @@ impl Database {
         Ok(deleted > 0)
     }
 
+    /// Delete the events of one calendar, or only those whose external id
+    /// starts with `prefix` (the occurrences of a recurring event). Returns the
+    /// number deleted.
+    pub fn delete_calendar_events(
+        &self,
+        connection_id: &str,
+        calendar_name: &str,
+        prefix: &str,
+    ) -> Result<usize, DbError> {
+        Ok(self.conn()?.execute(
+            "DELETE FROM events WHERE connection_id = ?1 AND calendar_name = ?2
+             AND substr(external_id, 1, length(?3)) = ?3",
+            params![connection_id, calendar_name, prefix],
+        )?)
+    }
+
     /// Delete all data (messages, conversations, events, sync_state) for a
     /// connector type, in one transaction. Returns how many rows were deleted
     /// from each table: (messages, conversations, events, sync_states).
@@ -90,8 +106,10 @@ impl Database {
 
             let mut sync_deleted = 0usize;
             for aid in &connection_ids {
+                // The remembered pictures go with the messages showing them.
                 sync_deleted += conn.execute(
-                    "DELETE FROM sync_state WHERE connection_id = ?1",
+                    "DELETE FROM sync_state
+                     WHERE connection_id = ?1 OR connection_id = ?1 || '/avatar'",
                     params![aid],
                 )?;
             }
@@ -174,6 +192,12 @@ impl Database {
                     params![connection_id],
                 )?;
             }
+            // `<connection>/avatar`, `<connection>/jid-alias`...
+            deleted += conn.execute(
+                "DELETE FROM sync_state
+                 WHERE substr(connection_id, 1, length(?1) + 1) = ?1 || '/'",
+                params![connection_id],
+            )?;
             Ok(deleted)
         })
     }

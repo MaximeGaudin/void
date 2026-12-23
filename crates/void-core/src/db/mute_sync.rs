@@ -140,6 +140,29 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// Keep only the `sync_state` keys of `connection_id` that `keep` accepts.
+    /// Returns the number of keys removed.
+    pub fn retain_sync_state(
+        &self,
+        connection_id: &str,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<usize, DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let keys = conn
+                .prepare("SELECT key FROM sync_state WHERE connection_id = ?1")?
+                .query_map(params![connection_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut removed = 0;
+            for key in keys.iter().filter(|k| !keep(k)) {
+                removed += conn.execute(
+                    "DELETE FROM sync_state WHERE connection_id = ?1 AND key = ?2",
+                    params![connection_id, key],
+                )?;
+            }
+            Ok(removed)
+        })
+    }
+
     pub fn set_sync_state(
         &self,
         connection_id: &str,

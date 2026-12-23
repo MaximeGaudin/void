@@ -108,7 +108,12 @@ pub async fn wake_snoozes_with_retry(
     retry: &mut RetryState,
 ) -> anyhow::Result<Vec<WokenSnooze>> {
     let mut woken = Vec::new();
-    for (snooze, reason) in db.snoozes_to_wake(now)? {
+    let to_wake = db.snoozes_to_wake(now)?;
+    // A snooze cancelled while its wake-up was failing is not coming back.
+    retry
+        .failures
+        .retain(|key, _| to_wake.iter().any(|(s, _)| s.group_key == *key));
+    for (snooze, reason) in to_wake {
         if reason == WakeReason::Due {
             if retry.not_before(&snooze.group_key).is_some_and(|t| t > now) {
                 continue;

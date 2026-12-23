@@ -372,7 +372,10 @@ impl CalendarConnector {
             id,
             token,
         };
-        self.store_channel(db, cal_id, Some(&channel))?;
+        if let Err(e) = self.store_channel(db, cal_id, Some(&channel)) {
+            self.close_channel(api, &channel).await;
+            return Err(e);
+        }
         info!(connection_id = %self.connection_id, calendar = %cal_id, channel = %channel.id,
               expires = channel.expiration / 1000, "Calendar push channel opened");
         Ok(channel)
@@ -511,6 +514,8 @@ impl CalendarConnector {
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let server_cancel = cancel.child_token();
+        // Also frees the port if this function panics and is started again.
+        let _stop_server = server_cancel.clone().drop_guard();
         tokio::spawn(serve(
             listener,
             self.push_channels.clone(),

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Retention** — mail still in the Gmail inbox is kept past `retention_days`: it was deleted every day, then downloaded again by the hourly inbox refresh. Calendar events are deleted from the store a year after they ended (they stay in Google Calendar).
+- **Sync daemon** — the log is limited to 20 MB: past that it is copied to `<log>.1` and emptied, whether the daemon was started with `--daemon` or by launchd/systemd with an append-mode log file (macOS and Linux). Log files no longer contain colour codes.
+
+### Fixed
+
+- **WhatsApp** — a change of `config.toml`, or a restart of the connector after an error, no longer keeps the previous client in memory with its session database connections.
+- **Sync daemon** — `void.db-wal` no longer stays as large as the database after a start.
+- **Slack** — downloaded files are deleted when their message is deleted in Slack, or edited to remove them. A file shared twice is kept while one of the messages is.
+- **Gmail** — the refresh of a large inbox stores messages as they arrive instead of holding them all in memory, and no longer delays a config reload.
+- **Hooks** — a process left behind by an agent no longer keeps the reading of its output running; at most 2 MB of output is kept per run.
+- **Sync daemon** — what is remembered for deleted items no longer accumulates: Reddit threads, LinkedIn posts, Circleback meetings, Google News results of a failing search, profile pictures, and everything of a removed connection.
+- **Telegram** — profile pictures are downloaded once per person, with a limited queue that stops with the connection.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

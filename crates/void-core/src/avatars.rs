@@ -110,13 +110,16 @@ where
     let Round { now, .. } = round;
     let mut requests = 0;
     let mut failures = 0;
-    for usage in usages {
+    // Forget the people whose messages are gone (retention).
+    let current: std::collections::HashSet<&str> = usages.iter().map(|u| u.key.as_str()).collect();
+    db.retain_sync_state(&namespace(connection_id), |key| current.contains(key))?;
+    for usage in &usages {
         let known = load(db, connection_id, &usage.key);
         let due = known.as_ref().is_none_or(|a| a.refresh_at <= now);
         if !due || requests >= round.max_requests {
             // Also covers messages stored since the last round.
             if let Some(answer) = known {
-                apply(db, connection_id, &usage, answer.url.as_deref())?;
+                apply(db, connection_id, usage, answer.url.as_deref())?;
             }
             continue;
         }
@@ -135,7 +138,7 @@ where
                 url: known.and_then(|a| a.url),
             },
         };
-        apply(db, connection_id, &usage, answer.url.as_deref())?;
+        apply(db, connection_id, usage, answer.url.as_deref())?;
         db.set_sync_state(
             &namespace(connection_id),
             &usage.key,

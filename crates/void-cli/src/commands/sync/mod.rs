@@ -5,6 +5,7 @@
 mod args;
 mod daemon;
 mod engine;
+mod log_limit;
 mod reload;
 mod status;
 

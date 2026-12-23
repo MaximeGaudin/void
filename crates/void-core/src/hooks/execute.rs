@@ -1,4 +1,5 @@
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -207,27 +208,50 @@ enum Ended {
     Cancelled,
 }
 
-fn spawn_reader<R>(pipe: Option<R>) -> tokio::task::JoinHandle<Vec<u8>>
+/// Output kept per stream: the end, where agents report their result.
+const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// A task reading one of the agent's output pipes.
+struct Reader {
+    output: Arc<Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn spawn_reader<R>(pipe: Option<R>) -> Reader
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = pipe {
-            use tokio::io::AsyncReadExt;
-            let _ = pipe.read_to_end(&mut buf).await;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&output);
+    let task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = vec![0u8; 16 * 1024];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+            let mut kept = sink.lock().unwrap_or_else(|e| e.into_inner());
+            kept.extend_from_slice(&chunk[..n]);
+            if kept.len() > 2 * MAX_OUTPUT_BYTES {
+                let extra = kept.len() - MAX_OUTPUT_BYTES;
+                kept.drain(..extra);
+            }
         }
-        buf
-    })
+    });
+    Reader { output, task }
 }
 
 /// Collect what a reader task got, without waiting forever for a pipe that a
-/// surviving grandchild keeps open.
-async fn drain(reader: tokio::task::JoinHandle<Vec<u8>>) -> String {
-    match tokio::time::timeout(PIPE_DRAIN_GRACE, reader).await {
-        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-        _ => String::new(),
+/// surviving grandchild keeps open. The task is stopped: left alone it would
+/// hold the pipe, and go on collecting, for as long as that process lives.
+async fn drain(mut reader: Reader) -> String {
+    if tokio::time::timeout(PIPE_DRAIN_GRACE, &mut reader.task)
+        .await
+        .is_err()
+    {
+        reader.task.abort();
     }
+    let kept = std::mem::take(&mut *reader.output.lock().unwrap_or_else(|e| e.into_inner()));
+    let start = kept.len().saturating_sub(MAX_OUTPUT_BYTES);
+    String::from_utf8_lossy(&kept[start..]).into_owned()
 }
 
 /// Kill the agent and, on Unix, every process in its process group.
@@ -358,4 +382,41 @@ pub(crate) fn extract_result_from_stream(stream: &str) -> String {
         }
     }
     result.or(last_text).unwrap_or_default()
+}
+
+#[cfg(all(test, unix))]
+mod reader_tests {
+    use super::*;
+
+    /// A process the agent leaves behind keeps the pipe open: its output so
+    /// far is returned and nothing keeps reading.
+    #[tokio::test]
+    async fn a_pipe_held_open_does_not_keep_its_reader() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut tx, b"done")
+            .await
+            .unwrap();
+        let reader = spawn_reader(Some(rx));
+        let task = reader.task.abort_handle();
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        assert_eq!(drain(reader).await, "done");
+        tokio::time::resume();
+        for _ in 0..100 {
+            if task.is_finished() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the reader is still running");
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_huge_output_is_kept() {
+        let mut data = vec![b'a'; 5 * MAX_OUTPUT_BYTES];
+        data.extend_from_slice(b"result");
+        let text = drain(spawn_reader(Some(std::io::Cursor::new(data)))).await;
+        assert_eq!(text.len(), MAX_OUTPUT_BYTES);
+        assert!(text.ends_with("result"));
+    }
 }

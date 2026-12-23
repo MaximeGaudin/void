@@ -76,8 +76,10 @@ impl Connector for GmailConnector {
                 self.run_push(settings, &db, &cancel).await;
             }
         };
-        let (_, result) = tokio::join!(push, self.poll_loop(&db, &cancel));
-        result
+        // A first sync of a large inbox takes minutes: do not wait for it.
+        let poll = cancel.run_until_cancelled(self.poll_loop(&db, &cancel));
+        let (_, result) = tokio::join!(push, poll);
+        result.unwrap_or(Ok(()))
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {

@@ -163,6 +163,7 @@ async fn poll_subreddits_stored(
     });
 
     let (mut fetched, mut failed) = (0usize, 0usize);
+    let mut hot: HashSet<String> = HashSet::new();
     let mut last_error: Option<anyhow::Error> = None;
     for subreddit in subreddits {
         if cancel.is_cancelled() {
@@ -242,6 +243,7 @@ async fn poll_subreddits_stored(
         if !cancel.is_cancelled() {
             save_ids(db, connection_id, &seen_key, &seen)?;
         }
+        hot.extend(seen);
     }
 
     if let Some(p) = progress {
@@ -256,6 +258,9 @@ async fn poll_subreddits_stored(
     }
 
     if !cancel.is_cancelled() {
+        if failed == 0 {
+            forget_old_threads(db, connection_id, &hot)?;
+        }
         db.set_sync_state(
             connection_id,
             LAST_SYNC_KEY,
@@ -264,6 +269,25 @@ async fn poll_subreddits_stored(
     }
 
     Ok(())
+}
+
+/// Drop the state of the threads that left the hot listings and whose messages
+/// retention has deleted.
+fn forget_old_threads(
+    db: &Database,
+    connection_id: &str,
+    hot: &HashSet<String>,
+) -> anyhow::Result<usize> {
+    let stored: HashSet<String> = db
+        .list_conversations(Some(connection_id), Some("reddit"), i64::MAX, true)?
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    Ok(db.retain_sync_state(connection_id, |key| {
+        key.strip_prefix(THREAD_KEY_PREFIX).is_none_or(|id| {
+            hot.contains(id) || stored.contains(&format!("{connection_id}-post-{id}"))
+        })
+    })?)
 }
 
 /// Per-thread state: the comment count when the thread was last read, and
@@ -613,6 +637,42 @@ mod poll_tests {
             min_score: 0,
             comment_sync_enabled: false,
         }
+    }
+
+    #[test]
+    fn threads_are_forgotten_once_neither_hot_nor_stored() {
+        let db = Database::open_in_memory().unwrap();
+        let stored = Conversation {
+            id: "rd-post-kept".into(),
+            connection_id: "rd".into(),
+            connector: "reddit".into(),
+            external_id: "reddit_rd_post_kept".into(),
+            name: None,
+            kind: ConversationKind::Thread,
+            last_message_at: None,
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        };
+        db.upsert_conversation(&stored).unwrap();
+        for key in [
+            "reddit_thread_kept",
+            "reddit_thread_hot",
+            "reddit_thread_gone",
+            "reddit_seen_rust",
+        ] {
+            db.set_sync_state("rd", key, "{}").unwrap();
+        }
+        let hot = HashSet::from(["hot".to_string()]);
+        assert_eq!(forget_old_threads(&db, "rd", &hot).unwrap(), 1);
+        assert!(db
+            .get_sync_state("rd", "reddit_thread_gone")
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_sync_state("rd", "reddit_seen_rust")
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

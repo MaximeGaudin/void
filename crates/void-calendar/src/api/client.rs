@@ -20,19 +20,16 @@ pub struct CalendarApiClient {
 
 impl CalendarApiClient {
     pub fn new(access_token: &str) -> Self {
-        Self {
-            http: void_gmail::api::build_http_client(),
-            access_token: access_token.to_string(),
-            base_url: DEFAULT_BASE_URL.to_string(),
-            retry: RetryPolicy::default(),
-        }
+        Self::with_http(void_gmail::api::build_http_client(), access_token)
     }
 
     /// A client reusing an existing HTTP client (and its connection pool).
     pub fn with_http(http: reqwest::Client, access_token: &str) -> Self {
         Self {
             http,
-            ..Self::new(access_token)
+            access_token: access_token.to_string(),
+            base_url: DEFAULT_BASE_URL.to_string(),
+            retry: RetryPolicy::default(),
         }
     }
 

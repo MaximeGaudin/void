@@ -356,7 +356,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     // Mute patterns are applied when a conversation is stored and whenever
     // config.toml changes; no periodic re-scan that could undo `void mute`.
     apply_mute_rules(&db, &initial);
-    apply_retention(&db, initial.sync.retention_days(), true);
+    apply_retention(&db, &store_path, initial.sync.retention_days(), true);
 
     if let Some(runner) = &hook_runner {
         db.set_hook_runner(Arc::clone(runner));
@@ -369,7 +369,13 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         generation: Mutex::new(shutdown.child_token()),
     });
     spawn_config_watch(&config_path, Arc::clone(&live), Arc::clone(&db), &shutdown);
-    spawn_retention(Arc::clone(&live), Arc::clone(&db), shutdown.clone());
+    spawn_retention(
+        Arc::clone(&live),
+        Arc::clone(&db),
+        store_path.clone(),
+        shutdown.clone(),
+    );
+    spawn_log_limit(shutdown.clone());
 
     on_ready();
 
@@ -492,7 +498,12 @@ fn spawn_config_watch(
 
 /// Prune past `retention_days` once a day, with the value currently in
 /// `config.toml`.
-fn spawn_retention(live: Arc<Live>, db: Arc<Database>, cancel: CancellationToken) {
+fn spawn_retention(
+    live: Arc<Live>,
+    db: Arc<Database>,
+    store_path: PathBuf,
+    cancel: CancellationToken,
+) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(24 * 60 * 60));
         interval.tick().await;
@@ -506,21 +517,89 @@ fn spawn_retention(live: Arc<Live>, db: Arc<Database>, cancel: CancellationToken
                         .unwrap_or_else(|e| e.into_inner())
                         .sync
                         .retention_days();
-                    apply_retention(&db, days, false);
+                    apply_retention(&db, &store_path, days, false);
                 }
             }
         }
     });
 }
 
-fn apply_retention(db: &Database, retention_days: u64, vacuum: bool) {
+/// Check the size of the log every hour.
+fn spawn_log_limit(cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+        while cancel.run_until_cancelled(interval.tick()).await.is_some() {
+            super::log_limit::rotate_stderr();
+        }
+    });
+}
+
+/// Past calendar events are kept this long: they are not messages, so
+/// `retention_days` does not apply to them.
+const EVENT_RETENTION_DAYS: i64 = 365;
+
+/// Delete what is past retention or no longer used, then give the space back.
+/// `vacuum` rewrites the database file, at start only.
+fn apply_retention(db: &Database, store_path: &Path, retention_days: u64, vacuum: bool) {
+    prune_messages(db, retention_days, vacuum);
+    match remove_orphan_files(db, store_path) {
+        Ok(0) => {}
+        Ok(files) => info!(files, "deleted downloaded files no message uses any more"),
+        Err(e) => warn!(error = %e, "could not clean up downloaded files"),
+    }
+    let events_cutoff = chrono::Utc::now().timestamp() - EVENT_RETENTION_DAYS * 86_400;
+    if let Err(e) = db.prune_events_before(events_cutoff) {
+        warn!(error = %e, "could not delete old calendar events");
+    }
+    if let Err(e) = db.prune_avatars() {
+        warn!(error = %e, "could not delete unused avatars");
+    }
+    if let Err(e) = db.checkpoint() {
+        warn!(error = %e, "could not checkpoint the database");
+    }
+}
+
+/// A file younger than this may belong to a message about to be stored.
+const ORPHAN_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Delete the Slack files (`files/slack-<connection>/`) no stored message
+/// refers to: its message was deleted or edited in Slack, or the download was
+/// interrupted. Files are compared by name, so that a store that was moved
+/// keeps them.
+fn remove_orphan_files(db: &Database, store_path: &Path) -> anyhow::Result<usize> {
+    let used: std::collections::HashSet<std::ffi::OsString> = db
+        .referenced_files()?
+        .iter()
+        .filter_map(|p| Path::new(p).file_name().map(ToOwned::to_owned))
+        .collect();
+    let mut removed = 0;
+    let Ok(dirs) = std::fs::read_dir(store_path.join("files")) else {
+        return Ok(0);
+    };
+    for dir in dirs.flatten() {
+        if !dir.file_name().to_string_lossy().starts_with("slack-") {
+            continue;
+        }
+        for file in std::fs::read_dir(dir.path())?.flatten() {
+            let meta = file.metadata()?;
+            let old = meta
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age > ORPHAN_MIN_AGE);
+            if meta.is_file() && old && !used.contains(&file.file_name()) {
+                std::fs::remove_file(file.path())?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn prune_messages(db: &Database, retention_days: u64, vacuum: bool) {
     if retention_days == 0 {
         return;
     }
     let cutoff = chrono::Utc::now().timestamp() - (retention_days as i64) * 86_400;
-    if let Err(e) = db.prune_avatars() {
-        warn!(error = %e, "could not delete unused avatars");
-    }
     let pruned = match db.prune_messages_before(cutoff) {
         Ok(pruned) => pruned,
         Err(e) => {

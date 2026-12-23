@@ -43,6 +43,9 @@ pub struct Database {
     ignore_patterns: std::sync::RwLock<std::collections::HashMap<String, Vec<String>>>,
 }
 
+/// Size the WAL file is cut back to once its content is in the database.
+const MAX_WAL_BYTES: i64 = 16 * 1024 * 1024;
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         info!(path = %path.display(), "opening database");
@@ -84,6 +87,10 @@ impl Database {
         // Saves one fsync per commit.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // SQLite reuses the WAL but never shrinks it: after one large write
+        // (VACUUM rewrites the whole database through it) it stayed as big as
+        // the database for good.
+        conn.pragma_update(None, "journal_size_limit", MAX_WAL_BYTES)?;
         Ok(())
     }
 
