@@ -291,23 +291,21 @@ impl SlackApiClient {
         Ok(written)
     }
 
-    /// Finish an upload and share the file. Returns the files Slack confirms it
+    /// Finish the upload of `files`, each an id and a title, and share them in
+    /// one message. Returns the files Slack confirms it
     /// shared: an `ok: true` with an empty array means nothing reached the channel.
     pub async fn files_complete_upload_external(
         &self,
-        file_id: &str,
-        title: &str,
+        files: &[(&str, &str)],
         channel_id: Option<&str>,
         initial_comment: Option<&str>,
         thread_ts: Option<&str>,
     ) -> anyhow::Result<FilesCompleteUploadResponse> {
-        debug!(
-            file_id,
-            title, channel_id, "slack: files.completeUploadExternal"
-        );
-        let mut body = serde_json::json!({
-            "files": [{"id": file_id, "title": title}],
-        });
+        debug!(?files, channel_id, "slack: files.completeUploadExternal");
+        let entries = files
+            .iter()
+            .map(|(id, title)| serde_json::json!({"id": id, "title": title}));
+        let mut body = serde_json::json!({ "files": entries.collect::<Vec<_>>() });
         if let Some(c) = channel_id {
             body["channel_id"] = serde_json::Value::String(c.to_string());
         }

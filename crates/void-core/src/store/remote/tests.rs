@@ -606,6 +606,7 @@ mod fake_ssh_tests {
             stdin: std::process::Stdio::null(),
             stdout: std::process::Stdio::null(),
             stderr: std::process::Stdio::null(),
+            framed_stdin: None,
         }
     }
 
@@ -638,6 +639,7 @@ mod fake_ssh_tests {
                 .into(),
             stdout: std::fs::File::create(&out_path).unwrap().into(),
             stderr: std::fs::File::create(&err_path).unwrap().into(),
+            framed_stdin: None,
         };
         let args = strings(&["hook", "create", "--name", "it's", "--prompt-file", "-"]);
         let code = with_path_prefix(dir.path(), || ctx.proxy_command_with(&args, io).unwrap());

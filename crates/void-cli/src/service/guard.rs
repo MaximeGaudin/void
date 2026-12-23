@@ -188,6 +188,14 @@ pub fn check_command(ctx: &AgentContext, command: Option<&Command>) -> anyhow::R
             "`{shown}` is never allowed to the agent of a hook (hook '{name}'): run it from a terminal"
         );
     }
+    // It writes to the store without the hooks that sync runs, and only the
+    // reads of the store are limited to the hook's `connections`.
+    if matches!(command, Some(Command::Messages(a)) if a.live) {
+        refuse!(
+            "`{shown} --live` is never allowed to the agent of a hook (hook '{name}'): \
+             without --live, the thread is read from the store"
+        );
+    }
     // Every tool of the MCP server is checked on its own.
     // `slack react` is the former spelling of `react`: allowing `react` allows
     // both, and a hook that lists `slack react` still runs that spelling.
@@ -1117,6 +1125,7 @@ mod tests {
             ("messages", No),
             ("message", No),
             ("contacts", No),
+            ("me", No),
             ("channels", No),
             ("search", No),
             ("send", Guarded),
@@ -1440,6 +1449,23 @@ mod tests {
             assert_eq!(refused(&ctx, old), None, "{listed}");
             assert!(refused(&ctx, new).is_some(), "{listed}: Slack only");
         }
+    }
+
+    #[test]
+    fn a_hook_reads_threads_from_the_store_only() {
+        let parse = |args: &[&str]| {
+            let argv = ["void", "messages", "--thread", "m1"].iter().chain(args);
+            <crate::cli::Cli as clap::Parser>::try_parse_from(argv)
+                .unwrap()
+                .command
+        };
+        assert!(check_command(&hook_ctx(), parse(&[]).as_ref()).is_ok());
+        let err = check_command(&hook_ctx(), parse(&["--live"]).as_ref()).unwrap_err();
+        assert!(
+            is_refusal(&err) && err.to_string().contains("--live"),
+            "{err}"
+        );
+        assert!(check_command(&AgentContext::default(), parse(&["--live"]).as_ref()).is_ok());
     }
 
     #[test]

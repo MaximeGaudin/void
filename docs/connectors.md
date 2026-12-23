@@ -21,6 +21,22 @@ Most connectors need nothing but that wizard. Slack, Reddit, GitHub, Circleback 
 | [Withings](#withings) | Withings app OAuth | Withings API polling |
 | [ntfy](#ntfy) | A topic; access token if the topic is protected | None — send only |
 
+### Who you are
+
+void learns your own ids when `void sync` connects, keeps them in the store (`void me`) and uses them to say which messages are yours ([`is_from_me`](commands.md#your-own-messages)):
+
+| Connector | Your ids | Messages already stored |
+|-----------|----------|-------------------------|
+| WhatsApp | Phone number and LID | By sender |
+| iMessage | `me`, the `sender` of your messages, and the numbers and addresses you sent recent ones from | By sender |
+| Telegram | User id | By sender. Posts signed by a channel and messages without sender stay `null` |
+| Slack | User id. Messages of apps are not yours | By sender |
+| Gmail | Address of the account, and the aliases you wrote from | With Gmail's `SENT` label, read once |
+| LinkedIn | Member id, for messages and comments | By sender. Invitations you received are not yours |
+| Google Calendar | Address of the account | Events have no `is_from_me` |
+| GitHub | Your login | Always `false`: they are notices from GitHub, also about what you did |
+| Hacker News, Google News, Reddit, Circleback, Withings | None | Always `false`: nobody writes as you in a feed |
+
 ## WhatsApp
 
 No external credentials needed.
@@ -31,6 +47,8 @@ No external credentials needed.
 The sync daemon keeps the linked session in `unavailable` presence so contacts do not see you as permanently online (and phone push notifications keep working). Sending a message may briefly flip presence; void re-asserts unavailable shortly after.
 
 Reactions work in direct chats and groups (`void react`, see [Reactions](commands.md#reactions)), not in channels or on statuses.
+
+Edits and deletions of messages are followed: see [Edited and deleted messages](commands.md#edited-and-deleted-messages). When someone deletes the message of another member of a group, void asks WhatsApp who the admins are, at most once a minute per group, and ignores the deletion if the sender is not one of them or if WhatsApp does not answer.
 
 ## Telegram
 
@@ -151,6 +169,8 @@ Send messages with `void send --via linkedin --to <chat-id-or-linkedin-member-id
 
 In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs. A poll skips a post whose comment count is unchanged since its last full read; each post is read in full again at least every `linkedin_full_comment_walk_hours` (default 6), since the count may not include replies.
 
+Messages and comments of yours, also those written on linkedin.com or on your phone, have `is_from_me: true` and run no `new_message` hook.
+
 **Invitations to connect** you received are conversations too: see [Invitations](#linkedin-invitations).
 
 Raising `linkedin_backfill_days` after the first sync reads the missing period, without running hooks. Raise `retention_days` too, or older messages are deleted again. Unipile does not say which chats are message requests, so those older than the window are only read by raising it.
@@ -176,7 +196,7 @@ The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable 
 
 Conversation ids differ from Unipile's: a connection that changes mode keeps its old conversations and gets new ones.
 
-- **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB. Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
+- **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB, one per message (see [Files](commands.md#files)). Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it.
 - **Message requests** — unanswered requests are kept whatever their age, and `retention_days` does not delete them. Their conversation and their messages have `message_request: true` in `metadata` until they are answered. The ones older than `linkedin_backfill_days` are looked for after the first sync, in the focused and "Other" lists; a request answered on linkedin.com loses the mark within a week.

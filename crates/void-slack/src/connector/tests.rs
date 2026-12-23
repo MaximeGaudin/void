@@ -409,9 +409,11 @@ fn slack_message_detects_thread_parent() {
         msg_type: None,
         subtype: None,
         reply_count: Some(3),
+        latest_reply: None,
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(parent.is_thread_parent_with_replies());
 
@@ -423,9 +425,11 @@ fn slack_message_detects_thread_parent() {
         msg_type: None,
         subtype: None,
         reply_count: None,
+        latest_reply: None,
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(
         !reply.is_thread_parent_with_replies(),
@@ -440,9 +444,11 @@ fn slack_message_detects_thread_parent() {
         msg_type: None,
         subtype: None,
         reply_count: None,
+        latest_reply: None,
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(!flat.is_thread_parent_with_replies());
 
@@ -454,9 +460,11 @@ fn slack_message_detects_thread_parent() {
         msg_type: None,
         subtype: None,
         reply_count: Some(0),
+        latest_reply: None,
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(!zero_replies.is_thread_parent_with_replies());
 }
@@ -872,6 +880,7 @@ async fn catch_up_fetches_messages_since_latest() {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     };
     db.upsert_message(&existing_msg).unwrap();
 
@@ -1202,6 +1211,7 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     };
     db.upsert_message(&existing_msg).unwrap();
 
@@ -1329,6 +1339,71 @@ async fn upload_file_returns_id_confirmed_by_server() {
         id, "F_SHARED",
         "must return the id Slack confirmed sharing, not the upload ticket id"
     );
+}
+
+/// Several files: each uploaded, then shared together in one message.
+#[tokio::test]
+async fn several_files_are_shared_in_one_message() {
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for name in ["a.txt", "b.txt"] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, name).unwrap();
+        files.push(file);
+        let answer = serde_json::json!({
+            "ok": true, "upload_url": format!("{}/up/{name}", server.uri()),
+            "file_id": format!("F_{name}"),
+        });
+        Mock::given(method("GET"))
+            .and(path("/files.getUploadURLExternal"))
+            .and(query_param("filename", name))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/up/{name}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let shared =
+        |id: &str| serde_json::json!({"id": id, "shares": {"public": {"C1": [{"ts": "1.2"}]}}});
+    Mock::given(method("POST"))
+        .and(path("/files.completeUploadExternal"))
+        .and(body_json(serde_json::json!({
+            "files": [{"id": "F_a.txt", "title": "a.txt"}, {"id": "F_b.txt", "title": "b.txt"}],
+            "channel_id": "C1", "initial_comment": "both",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "files": [shared("F_a.txt"), shared("F_b.txt")],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let content = void_core::models::MessageContent::File {
+        path: files[0].clone(),
+        caption: Some("both".into()),
+        mime_type: None,
+        subject: None,
+        append_signature: false,
+        signature_from: None,
+        cc: None,
+        bcc: None,
+        more_files: vec![void_core::models::AttachedFile {
+            path: files[1].clone(),
+            mime_type: None,
+        }],
+    };
+    let sent = test_connector(&server.uri())
+        .send_message("C1", content)
+        .await;
+    assert_eq!(sent.unwrap(), "F_a.txt");
 }
 
 /// A file too large for Slack must fail before any byte leaves the machine.

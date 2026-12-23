@@ -215,18 +215,20 @@ pub(super) fn gmail_message_from_store(msg: &Message, thread_id: &str) -> GmailM
         }
     }
 
-    let labels = if msg.is_archived {
-        None
-    } else {
-        Some(vec!["INBOX".into()])
-    };
+    let mut labels: Vec<String> = Vec::new();
+    if !msg.is_archived {
+        labels.push("INBOX".into());
+    }
+    if msg.is_from_me == Some(true) {
+        labels.push("SENT".into());
+    }
 
     GmailMessage {
         id: Some(msg.external_id.clone()),
         thread_id: Some(thread_id.to_string()),
         snippet,
         internal_date: Some((msg.timestamp * 1000).to_string()),
-        label_ids: labels,
+        label_ids: (!labels.is_empty()).then_some(labels),
         payload: Some(MessagePayload {
             mime_type: Some("multipart/mixed".into()),
             filename: None,
@@ -234,6 +236,7 @@ pub(super) fn gmail_message_from_store(msg: &Message, thread_id: &str) -> GmailM
             body: None,
             parts: Some(parts),
         }),
+        stored_from_me: Some(msg.is_from_me),
     }
 }
 
@@ -268,6 +271,7 @@ mod tests {
             metadata: Some(serde_json::Value::Object(metadata)),
             context_id: None,
             context: None,
+            is_from_me: None,
         }
     }
 

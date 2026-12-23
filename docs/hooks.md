@@ -103,11 +103,14 @@ The result is checked as a whole, with the rules of `create`, before the file is
 A newly stored message does **not** fire `new_message` hooks when:
 
 - it is older than the hook's `max_message_age_secs` (default 3600 s = 1 hour; `0` accepts any age). This keeps history backfills (first sync, `void sync --clear`, a new account) and long catch-ups from starting one agent per old message. Raise it for feeds whose items are already old when they are first seen (Hacker News, GitHub, Circleback notes);
-- the account sent it (your own messages, including a hook agent's own replies);
+- the account sent it (`is_from_me` is `true`: your own messages from any device, including a hook agent's own replies). On LinkedIn, earlier versions could not tell: a hook that reacted to your own messages or comments no longer does. A message whose `is_from_me` is `null` does run hooks;
 - its conversation is muted (`void mute`, `ignore_conversations`);
+- it is already [deleted](commands.md#edited-and-deleted-messages) on its service;
 - the connector stored it as part of a history import that it marks as backfill.
 
-At most 100 runs wait in the queue; when it is full the oldest pending run is dropped and logged in `void hook log` ("hook queue full"). The active window and the hook's settings are checked again when a queued run starts.
+Editing or deleting a message is not a new message: it runs nothing.
+
+At most 100 runs wait in the queue; when it is full the oldest pending run is dropped and logged in `void hook log` ("hook queue full"). The active window and the hook's settings are checked again when a queued run starts, and `{message}` is the message as it is then: edited if its author edited it. If it was deleted meanwhile, the run is skipped.
 
 **`schedule`** — fires on a cron expression, evaluated by the running sync daemon in the **local time zone** of the machine it runs on (the remote host in remote store mode), the same clock as an active window without `--active-utc-offset`. `0 8 * * mon-fri` runs at 08:00 local time on weekdays, across daylight saving changes. `void hook create` prints the next run. If the machine was asleep at a slot, the run happens on wake-up when it is less than an hour late, and is skipped (with a log line) otherwise.
 
@@ -159,7 +162,7 @@ Expanded just before the agent runs:
 |-------------|-------|
 | `{now}` | Current time, RFC 3339 (UTC) |
 | `{today}` | Current date, `YYYY-MM-DD` |
-| `{message}` | Full triggering message as pretty-printed JSON, wrapped in `<untrusted_message>` tags (`new_message` only, see below) |
+| `{message}` | Full triggering message as pretty-printed JSON, with [`is_from_me`](commands.md#your-own-messages), wrapped in `<untrusted_message>` tags (`new_message` only, see below) |
 | `{message_id}` | Triggering message ID |
 | `{connector}` | Triggering message's connector |
 | `{connection_id}` | Triggering message's connection ID |
@@ -375,13 +378,13 @@ max_actions = 50
 | `connections` | `--allow-connection` (repeatable) | The only connections (accounts) it may read and change, by `id`. The others do not exist for it: `inbox`, `search`, `conversations` and `contacts` leave them out, and their messages are "not found". `doctor` and `hook log`, which cover all of them, are refused |
 | `allow_send`, `allowed_recipients` | `--allow-send`, `--allow-recipient` (repeatable) | See [Security: hooks and sending](#security-hooks-and-sending) |
 | `answer_invitations` | `--allow-invitation-answer` (repeatable) | Answers it may give to LinkedIn invitations, `accept` and `ignore`, without being allowed to send. See [Sorting LinkedIn invitations](#sorting-linkedin-invitations). Absent: guarded like sending |
-| `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts, even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
+| `max_actions` | `--max-actions` | Changes one run may make; `0` for none. Each message, draft, event or conversation named counts (several files can take [several messages](commands.md#files)), even if the change then fails; the rest of a thread archived with a message does not. A command that would go over is refused as a whole, and so are `archive --before` and `mute --all-matches`, whose number is not known beforehand |
 
 `void hook edit` replaces a list with the one given, and `--clear-permissions` removes every permission but those given with it.
 
 An absent key limits nothing, and a hook without `[permissions]` works as before; `void doctor` points it out. A refused command fails with a message that names the hook and the missing permission, and shows in [the run's actions](#what-a-run-did). `void hook show` prints `effective_permissions`: the hook's combined with the `[hooks]` settings (`null` means no limit).
 
-Some commands are refused to every hook agent, with or without `[permissions]`, because they act on void itself: `setup`, `update`, `sync`, `config`, `hook` and `remote`. Their read-only forms stay available, since a hook may watch over void: `sync status`, `config get`, `hook list`, `hook show`, `hook log` and `remote status`. An agent can therefore never change its own permissions.
+Some commands are refused to every hook agent, with or without `[permissions]`, because they act on void itself: `setup`, `update`, `sync`, `config`, `hook` and `remote`. Their read-only forms stay available, since a hook may watch over void: `sync status`, `config get`, `hook list`, `hook show`, `hook log` and `remote status`. An agent can therefore never change its own permissions. `void messages --thread <id> --live` is refused too: it writes to the store. Without `--live`, the agent reads the thread as stored.
 
 void fails closed. If the hook named in `VOID_HOOK` cannot be found or read (deleted, renamed or broken during the run), everything is refused. A misspelled key in `[permissions]` makes the file invalid; an empty list stops the hook from running. The agent's void commands use the config file of the daemon (`VOID_HOOK_CONFIG`) and refuse another `--config`. If `max_actions` cannot be counted, changes are refused.
 

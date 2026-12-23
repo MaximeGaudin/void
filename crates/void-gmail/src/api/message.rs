@@ -33,6 +33,15 @@ impl GmailMessage {
             .unwrap_or_default()
     }
 
+    /// Whether the account wrote it: Gmail's `SENT` (or `DRAFT`) label. Gmail
+    /// leaves `labelIds` out of a message that has none.
+    pub fn is_from_me(&self) -> Option<bool> {
+        self.stored_from_me.unwrap_or_else(|| {
+            let labels = self.label_ids.as_deref().unwrap_or_default();
+            Some(labels.iter().any(|l| l == "SENT" || l == "DRAFT"))
+        })
+    }
+
     /// When the message was received, as RFC 3339 UTC.
     ///
     /// Uses Gmail's `internalDate` (always present on API responses and on

@@ -43,6 +43,7 @@ pub fn path(command: &Command) -> &'static str {
         Command::Messages(_) => "messages",
         Command::Message(_) => "message",
         Command::Contacts(_) => "contacts",
+        Command::Me => "me",
         Command::Channels(_) => "channels",
         Command::Search(_) => "search",
         Command::Send(_) => "send",
@@ -192,6 +193,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             ..rest
         }]
     };
+    // One per message sent, see `service::attach`.
+    let several =
+        |count: usize, action: &str, rest: HookAction| vec![one(action, rest); count].concat();
     let each_message = |action: &str, ids: &[String], detail: Option<String>| {
         ids.iter()
             .map(|id| HookAction {
@@ -228,7 +232,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
     };
 
     match command {
-        Command::Send(a) => one(
+        Command::Send(a) => several(
+            a.files
+                .max_messages(crate::connectors::by_alias_or_id(&a.via).and_then(|p| p.files)),
             "send",
             HookAction {
                 conversation_id: a.recipient.conversation.clone(),
@@ -244,7 +250,8 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 ..Default::default()
             },
         ),
-        Command::Reply(a) => one(
+        Command::Reply(a) => several(
+            a.files.max_messages(None),
             "reply",
             HookAction {
                 message_id: Some(a.message_id.clone()),
@@ -493,6 +500,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
         | Command::Messages(_)
         | Command::Message(_)
         | Command::Contacts(_)
+        | Command::Me
         | Command::Channels(_)
         | Command::Search(_)
         | Command::Download(_)
@@ -551,6 +559,7 @@ mod tests {
         ("messages c1", "messages", &[]),
         ("message m1", "message", &[]),
         ("contacts", "contacts", &[]),
+        ("me", "me", &[]),
         ("channels", "channels", &[]),
         ("search x", "search", &[]),
         ("send --via slack --to C1 --message x", "send", &["send"]),

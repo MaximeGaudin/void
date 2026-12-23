@@ -3,6 +3,14 @@ use serde::{Deserialize, Serialize};
 use super::connector::ConnectorType;
 use super::serde_ts::epoch_iso8601_opt;
 
+/// A file to send, already on disk. Its name is the one the recipient sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedFile {
+    pub path: std::path::PathBuf,
+    /// `None`: the connector tells the type from the name.
+    pub mime_type: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum MessageContent {
     Text {
@@ -32,6 +40,9 @@ pub enum MessageContent {
         cc: Option<String>,
         /// Bcc recipient(s), comma-separated (Gmail only).
         bcc: Option<String>,
+        /// Files after the first one, in the same message. Only given to a
+        /// connector whose service takes several (Gmail, Slack).
+        more_files: Vec<AttachedFile>,
     },
 }
 
@@ -53,6 +64,27 @@ impl MessageContent {
         match self {
             MessageContent::Text { body, .. } => body.as_str(),
             MessageContent::File { caption, .. } => caption.as_deref().unwrap_or(""),
+        }
+    }
+
+    /// Every file of the message, in order; empty for [`Text`](Self::Text).
+    pub fn files(&self) -> Vec<AttachedFile> {
+        match self {
+            MessageContent::Text { .. } => Vec::new(),
+            MessageContent::File {
+                path,
+                mime_type,
+                more_files,
+                ..
+            } => {
+                let first = AttachedFile {
+                    path: path.clone(),
+                    mime_type: mime_type.clone(),
+                };
+                std::iter::once(first)
+                    .chain(more_files.iter().cloned())
+                    .collect()
+            }
         }
     }
 

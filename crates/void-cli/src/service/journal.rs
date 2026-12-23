@@ -398,6 +398,45 @@ pub async fn also<F: std::future::Future>(action: &str, count: usize, fut: F) ->
     output
 }
 
+/// The other actions of the command are about what the first one is about.
+pub fn same_target() {
+    note(|d| {
+        let Some((first, others)) = d.actions.split_first_mut() else {
+            return;
+        };
+        for action in others {
+            action.message_id = first.message_id.clone();
+            action.conversation_id = first.conversation_id.clone();
+            action.connection_id = first.connection_id.clone();
+            action.recipient = first.recipient.clone();
+            action.subject = first.subject.clone();
+        }
+    });
+}
+
+/// How the `index`-th message of a command that sends several ended.
+pub fn delivery(index: usize, id: Option<&str>, error: Option<&str>) {
+    note(|d| {
+        if let Some(action) = d.actions.get_mut(index) {
+            action.object_id = id.map(String::from);
+            action.error = error.map(String::from);
+            action.outcome = match error {
+                Some(_) => ActionOutcome::Failed,
+                None => ActionOutcome::Done,
+            };
+        }
+    });
+}
+
+/// The command took `count` actions, fewer than it could have.
+pub fn unused_from(count: usize) {
+    note(|d| {
+        for action in d.actions.iter_mut().skip(count) {
+            action.outcome = ActionOutcome::Unchanged;
+        }
+    });
+}
+
 /// The change is made in void, but not on the service: why it waits.
 pub fn waiting(reason: String) {
     note(|d| {

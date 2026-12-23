@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::serde_ts::{epoch_iso8601, epoch_iso8601_opt};
 
@@ -15,6 +16,54 @@ pub fn parse_reply_id(message_id: &str) -> anyhow::Result<(String, String)> {
         )
     })?;
     Ok((conv.to_string(), msg.to_string()))
+}
+
+/// Metadata key: epoch seconds of the last edit, on any connector.
+pub const EDITED_AT: &str = "edited_at";
+/// Metadata key: epoch seconds of the deletion, on any connector. A message
+/// that has it is a tombstone: no body, no media, no reactions.
+pub const DELETED_AT: &str = "deleted_at";
+
+fn time_of(metadata: &Value, key: &str) -> Option<i64> {
+    metadata.get(key).and_then(Value::as_i64)
+}
+
+pub(crate) fn is_deleted(metadata: &Value) -> bool {
+    time_of(metadata, DELETED_AT).is_some()
+}
+
+mod metadata_and_changes {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize)]
+    struct Fields<'a> {
+        metadata: Option<&'a Value>,
+        #[serde(with = "epoch_iso8601_opt")]
+        edited_at: Option<i64>,
+        #[serde(with = "epoch_iso8601_opt")]
+        deleted_at: Option<i64>,
+    }
+
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        metadata: Option<Value>,
+    }
+
+    pub fn serialize<S: Serializer>(value: &Option<Value>, s: S) -> Result<S::Ok, S::Error> {
+        let time = |key| value.as_ref().and_then(|m| time_of(m, key));
+        Fields {
+            metadata: value.as_ref(),
+            edited_at: time(EDITED_AT),
+            deleted_at: time(DELETED_AT),
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+        Stored::deserialize(d).map(|fields| fields.metadata)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,15 +88,39 @@ pub struct Message {
     pub is_saved: bool,
     pub reply_to_id: Option<String>,
     pub media_type: Option<String>,
+    /// Written as `metadata`, next to `edited_at` and `deleted_at` that are
+    /// read from it.
+    #[serde(flatten, with = "metadata_and_changes")]
     pub metadata: Option<serde_json::Value>,
     /// Groups related messages (thread, email chain, time-proximity window). Stored in DB.
     pub context_id: Option<String>,
     /// Related messages sharing the same context_id. Populated at query time, never stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<Vec<Message>>,
+    /// Whether the connection's own account sent this message; `None` when
+    /// void does not know. A connector that is told sets it; else
+    /// [`upsert_message`](crate::db::Database::upsert_message) works it out
+    /// from [`Identity`](super::Identity).
+    #[serde(default)]
+    pub is_from_me: Option<bool>,
 }
 
 impl Message {
+    /// When the body last changed on the service (epoch seconds), if it did.
+    pub fn edited_at(&self) -> Option<i64> {
+        self.metadata.as_ref().and_then(|m| time_of(m, EDITED_AT))
+    }
+
+    /// When the message was deleted on the service (epoch seconds), if it was.
+    pub fn deleted_at(&self) -> Option<i64> {
+        self.metadata.as_ref().and_then(|m| time_of(m, DELETED_AT))
+    }
+
+    /// Whether the message was deleted on the service: only a tombstone is left.
+    pub fn is_deleted(&self) -> bool {
+        self.metadata.as_ref().is_some_and(is_deleted)
+    }
+
     /// A message with its identity set and every other field empty: no
     /// sender, no body, not archived or saved, `timestamp` and `synced_at`
     /// = now. Connectors fill in the rest with struct-update syntax:
@@ -88,6 +161,7 @@ impl Message {
             metadata: None,
             context_id: None,
             context: None,
+            is_from_me: None,
         }
     }
 }

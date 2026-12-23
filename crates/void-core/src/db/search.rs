@@ -88,11 +88,10 @@ pub struct SearchHit {
     pub snippet: Option<Snippet>,
 }
 
-/// SQL condition: message `m` was written by the user. The only place that
-/// knows how the store tells; an unknown author is not the user.
+/// SQL condition: message `m` was written by the user (`db/identity.rs`). An
+/// unknown author is not the user.
 fn from_me_clause() -> &'static str {
-    " AND CASE WHEN json_valid(m.metadata)
-          THEN json_type(m.metadata, '$.is_from_me') = 'true' ELSE 0 END"
+    " AND m.is_from_me = 1"
 }
 
 /// Every condition but the query, on `messages m`.
@@ -116,6 +115,8 @@ fn add_filters(f: &mut Filter, conn: &Connection, filter: &SearchFilter) -> Resu
             &conversation_is("c.kind = ?"),
             filter.kind.as_ref().map(ToString::to_string),
         );
+    // A deleted message still matches by its sender, date or conversation.
+    f.raw(&format!(" AND {}", row::not_deleted("m")));
     if !filter.include_muted {
         f.raw(
             " AND NOT EXISTS (SELECT 1 FROM conversations c
@@ -225,7 +226,7 @@ impl Database {
             ("fts.rid IS NOT NULL", "LEFT JOIN fts ON fts.rid = m.rowid")
         };
         let sql = format!(
-            "{cte}SELECT {MESSAGE_COLUMNS_M}, m.rowid, {in_text}
+            "{cte}SELECT {MESSAGE_COLUMNS_M}, m.rowid AS row_id, {in_text} AS in_text
              FROM messages m {join}
              WHERE 1=1{}{tail}",
             f.sql()
@@ -233,7 +234,11 @@ impl Database {
         let mut stmt = conn.prepare(&sql)?;
         let rows: Vec<(Message, i64, bool)> = stmt
             .query_map(params.as_slice(), |row| {
-                Ok((row::row_to_message(row)?, row.get(17)?, row.get(18)?))
+                Ok((
+                    row::row_to_message(row)?,
+                    row.get("row_id")?,
+                    row.get("in_text")?,
+                ))
             })?
             .collect::<Result<_, _>>()?;
 

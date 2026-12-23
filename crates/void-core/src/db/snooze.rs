@@ -136,7 +136,8 @@ impl Database {
         let conn: &Connection = &guard;
         let mut out = Vec::new();
         let mut has_unarchived = conn.prepare(&format!(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE {GROUP_CLAUSE} AND is_archived = 0)"
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE {GROUP_CLAUSE} AND is_archived = 0 AND {})",
+            super::row::not_deleted("messages")
         ))?;
         for snooze in list_active(conn)? {
             if snooze.snoozed_until <= now {

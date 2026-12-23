@@ -126,12 +126,25 @@ pub struct SlackMessage {
     /// returned by `conversations.history`. Absent on replies themselves.
     #[serde(default)]
     pub reply_count: Option<u32>,
+    /// `ts` of the last reply, next to `reply_count`.
+    #[serde(default)]
+    pub latest_reply: Option<String>,
     #[serde(default)]
     pub reactions: Vec<SlackReaction>,
     #[serde(default)]
     pub files: Vec<SlackFile>,
     #[serde(default)]
     pub attachments: Vec<SlackAttachment>,
+    /// Set once the author changed the text.
+    #[serde(default)]
+    pub edited: Option<SlackEdited>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackEdited {
+    /// When it was last edited.
+    #[serde(default)]
+    pub ts: Option<String>,
 }
 
 impl SlackMessage {
