@@ -27,9 +27,9 @@ your machine
 ```
 
 ```bash
-void setup            # connect your accounts
+void setup                  # connect your accounts
 void sync start --daemon    # start the daemon
-void inbox            # instant, offline-capable reads
+void inbox                  # instant, offline-capable reads
 ```
 
 **Strengths**
