@@ -53,6 +53,52 @@ async fn a_failed_send_is_not_retried_and_its_body_is_truncated() {
     assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
 }
 
+/// Sending again what was sent would have it received twice.
+#[tokio::test]
+async fn a_send_fails_only_when_nothing_was_sent() {
+    let send =
+        |client: UnipileClient| async move { client.send_message_in_chat("c1", "hi", None).await };
+    for body in [
+        "cut {",
+        "{\"object\": \"MessageSent\", \"text\": \"secret\"}",
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_string(body))
+            .mount(&server)
+            .await;
+        assert!(!send(test_client(&server)).await.unwrap().is_empty());
+    }
+    for status in [400, 404, 422, 500, 502, 504] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let err = send(test_client(&server)).await.unwrap_err();
+        let certain = matches!(err, LinkedInError::Rejected(_));
+        assert_eq!(certain, status < 500, "{status}: {err:?}");
+        assert_eq!(err.to_string().contains("may have been sent"), !certain);
+    }
+    // Nobody listens there.
+    let nowhere = UnipileClient::with_api_base("http://127.0.0.1:1/api/v1", "k");
+    let err = send(nowhere).await.unwrap_err();
+    assert!(matches!(err, LinkedInError::Connection(_)), "{err:?}");
+
+    // The connection ends once the request was read.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        use std::io::Read;
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 1024]);
+    });
+    let err = send(UnipileClient::with_api_base(&base, "k")).await;
+    server.join().unwrap();
+    let err = err.unwrap_err();
+    assert!(matches!(err, LinkedInError::Unconfirmed(_)), "{err:?}");
+}
+
 #[tokio::test]
 async fn get_account_returns_linked_account() {
     let server = MockServer::start().await;
@@ -447,8 +493,8 @@ async fn send_post_comment_failure_returns_error() {
         .await
         .unwrap_err();
     match err {
-        LinkedInError::Connection(msg) => assert!(msg.contains("500"), "msg: {msg}"),
-        other => panic!("expected Connection error, got {other:?}"),
+        LinkedInError::Unconfirmed(msg) => assert!(msg.contains("500"), "msg: {msg}"),
+        other => panic!("expected Unconfirmed error, got {other:?}"),
     }
 }
 
