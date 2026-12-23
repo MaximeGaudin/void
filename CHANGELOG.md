@@ -174,6 +174,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Snooze** — a snoozed Slack message that moves to a thread no longer leaves a snooze behind for a deleted message of its former group.
 - **Config** — when `config.toml` is a symbolic link to a file that is missing (a volume not mounted), void says so instead of replacing the link with a new default file.
 - **Setup** — "Edit config file" keeps what the sync daemon wrote in `config.toml` while the editor was open. It put back a former Slack refresh token, which no longer works.
+- **Calendar** — in remote store mode, `void calendar list --refresh` lists the days of your time zone, not of the server's.
 
 ## [1.6.0] - 2026-12-23
 

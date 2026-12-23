@@ -209,8 +209,10 @@ pub fn run_remote_update() -> anyhow::Result<i32> {
 }
 
 /// Run this command on the remote host, with its args changed by `rewrite`.
-pub fn proxy_current_command(rewrite: impl FnOnce(&[String]) -> Vec<String>) -> anyhow::Result<()> {
-    let raw_args = rewrite(&collect_proxy_args());
+pub fn proxy_current_command(
+    rewrite: impl FnOnce(&[String]) -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<()> {
+    let raw_args = rewrite(&collect_proxy_args())?;
     let code = get()
         .proxy_command(&raw_args)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
