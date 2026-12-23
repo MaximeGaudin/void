@@ -94,7 +94,7 @@ void hook edit email-triage --trigger schedule --cron "0 8 * * *"   # drops conn
 
 It takes the flags of `create`, plus `--clear-connector`, `--clear-filters`, `--clear-extra-args`, `--clear-active-window` and `--clear-permissions` to remove a setting. A repeatable flag (`--extra-arg`, `--from`, `--allow-command`, …) replaces the whole list. `--active-start`, `--active-end` and `--active-utc-offset` alone adjust the existing window.
 
-The result is checked as a whole, with the rules of `create`, before the file is replaced in one step: a refused edit changes nothing. The command prints the resulting hook as JSON, like `show`. Comments in a hand-written hook file are lost.
+The result is checked as a whole, with the rules of `create`, before the file is replaced in one step: a refused edit changes nothing. The command prints the resulting hook as JSON, like `show`. Only what changes is written: the comments of a hand-written hook file stay (`create --force` replaces the whole file).
 
 ## Triggers
 

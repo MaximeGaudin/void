@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — processes that an agent leaves in the background are killed when it exits. They could go on using void after the run was logged as finished.
 - **Hooks** — a hook whose name starts or ends with a space can use `max_actions` and `answer_invitations`: every change was refused.
 - **Hooks** — a change to a hook file in the seconds before a scheduled run no longer makes void skip that run, for any hook. A scheduled run that waits for others to end uses the hook as it is when it starts: disabled or edited meanwhile, it ran as before.
+- **Hooks** — `void hook enable`, `disable` and `edit` write only what they change: comments and unknown sections of a hand-written hook file are kept. A misspelled `[permission]` vanished with its content, warning included.
 
 ## [1.6.0] - 2026-12-23
 
