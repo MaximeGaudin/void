@@ -863,9 +863,10 @@ fn connection_for_send<'c>(
         .iter()
         .find(|a| a.connector_type.as_str() == connector_type && explicit.is_none_or(|n| a.id == n))
         .ok_or_else(|| {
-            guard::not_found(format!(
-                "No {connector_type} connection found in config.toml"
-            ))
+            guard::not_found(match explicit {
+                Some(id) => connector_factory::no_connection_named(connector_type, id),
+                None => format!("No {connector_type} connection found in config.toml"),
+            })
         })
 }
 
@@ -2034,6 +2035,21 @@ type = "slack"
         .expect("contradicting --connection is refused")
         .to_string();
         assert!(err.contains("wa-work"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_connection_is_named_in_the_error() {
+        let cfg = two_account_config();
+        let error = |id| {
+            connection_for_send(&cfg, "slack", id)
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(
+            error(Some("typo")).unwrap(),
+            "No slack connection named 'typo' in config.toml"
+        );
+        assert_eq!(error(None), None);
     }
 
     #[test]

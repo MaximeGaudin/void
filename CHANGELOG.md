@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup** — an error while signing in again goes back to the menu instead of ending setup.
 - **Setup** — Ctrl+C at a hidden question of `void setup --no-tui` no longer leaves the terminal without echo.
 - **Documentation** — the examples of `void send` for WhatsApp and Telegram used a name as recipient: WhatsApp refuses it, and Telegram takes it for a public username, maybe that of a stranger. They now use a number and `--to "#name"`, which sends to the conversation of that name.
+- **Connections** — the error for a `--connection` that does not exist names it, instead of saying that no connection of the service is configured.
 
 ## [1.6.0] - 2026-12-23
 
