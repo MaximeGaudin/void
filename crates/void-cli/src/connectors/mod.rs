@@ -6,7 +6,7 @@ mod github;
 mod gmail;
 mod googlenews;
 mod hackernews;
-mod imessage;
+pub(crate) mod imessage;
 pub(crate) mod linkedin;
 mod ntfy;
 mod reddit;

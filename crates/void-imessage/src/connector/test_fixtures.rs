@@ -50,7 +50,8 @@ CREATE TABLE attachment (
     filename TEXT,
     mime_type TEXT,
     transfer_name TEXT,
-    total_bytes INTEGER DEFAULT 0
+    total_bytes INTEGER DEFAULT 0,
+    is_sticker INTEGER DEFAULT 0
 );
 CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
 ";
@@ -93,6 +94,32 @@ pub(crate) fn join_chat(conn: &rusqlite::Connection, chat_id: i64, message_id: i
     conn.execute(
         "INSERT INTO chat_message_join (chat_id, message_id) VALUES (?1, ?2)",
         [chat_id, message_id],
+    )
+    .unwrap();
+}
+
+/// Attach a file to a message.
+pub(crate) fn add_attachment(
+    conn: &rusqlite::Connection,
+    message_id: i64,
+    filename: Option<&str>,
+    transfer_name: &str,
+    is_sticker: bool,
+) {
+    conn.execute(
+        "INSERT INTO attachment (guid, filename, transfer_name, total_bytes, is_sticker)
+         VALUES (?1, ?2, ?1, 10, ?3)",
+        rusqlite::params![transfer_name, filename, is_sticker],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (?1, ?2)",
+        [message_id, conn.last_insert_rowid()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE message SET cache_has_attachments = 1 WHERE ROWID = ?1",
+        [message_id],
     )
     .unwrap();
 }
