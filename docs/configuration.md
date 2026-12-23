@@ -183,7 +183,7 @@ Per-type fields:
 | `telegram` | — | `api_id`, `api_hash` (custom Telegram API credentials) |
 | `slack` | `app_token` (`xapp-…`), `user_token` (`xoxp-…`) | `app_id`, `config_refresh_token` |
 | `gmail` | — | `credentials_file` (custom Google OAuth client), `push` (`"imap_idle"` for instant new mail over IMAP IDLE, needs re-running `void setup`; default off, see [Gmail push](connectors.md#instant-new-mail-imap-idle-push-opt-in)), `push_poll_interval_secs` (API safety-net poll while push is connected, default 300) |
-| `calendar` | — | `credentials_file`, `calendar_ids` (default: primary), `push_url` + `push_listen` (opt-in push notifications for a daemon reachable from the internet, both or neither: public `https://` URL Google calls, and the local `host:port` the reverse proxy forwards it to; see [Calendar push notifications](deployment.md#calendar-push-notifications-optional)) |
+| `calendar` | — | `credentials_file`, `calendar_ids` (default: primary), `push_url` + `push_listen` (opt-in push notifications for a daemon reachable from the internet: public `https://` URL Google calls, and the local `host:port` the reverse proxy forwards it to; push is on when `push_url` is set, which needs `push_listen`; see [Calendar push notifications](deployment.md#calendar-push-notifications-optional)) |
 | `hackernews` | — | `keywords` (default: `[]`), `min_score` (default: 0) |
 | `googlenews` | — | `keywords`, `when`, `language`, `country` |
 | `reddit` | `client_id`, `client_secret` | `refresh_token` (optional, enables commenting), `subreddits` (default: `[]`), `keywords` (default: `[]`), `min_score` (default: 0) |

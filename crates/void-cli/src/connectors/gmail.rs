@@ -21,6 +21,7 @@ inventory::submit! {
         session_files,
         build,
         setup,
+        parse_settings,
         show_config,
         ..ConnectorPlugin::DEFAULTS
     }
@@ -65,6 +66,12 @@ fn push_settings(
         settings_i64(settings, "push_poll_interval_secs").and_then(|secs| u64::try_from(secs).ok());
     void_gmail::connector::PushSettings::from_setting(settings_str(settings, "push"), fallback)
         .map_err(anyhow::Error::msg)
+}
+
+/// Settings the connector would refuse at build time (an unknown `push`
+/// mode), checked up front by `void config`, `void doctor` and the daemon.
+fn parse_settings(settings: &toml::Table) -> anyhow::Result<()> {
+    push_settings(settings).map(|_| ())
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {

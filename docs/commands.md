@@ -206,7 +206,10 @@ Change a connection's settings without editing `config.toml` (comments and layou
 | `github` | `username` |
 | `circleback` | `backfill_days` |
 | `withings` | `streams` (list), `backfill_days` |
-| `calendar` | `calendar_ids` (list) |
+| `gmail` | `push` (`imap_idle` or `off`; needs the permission granted by `void setup`, see [Gmail push](connectors.md#instant-new-mail-imap-idle-push-opt-in)), `push_poll_interval_secs` (default 300, at least 1) |
+| `calendar` | `calendar_ids` (list), `push_listen` then `push_url` (opt-in push, see [Calendar push notifications](deployment.md#calendar-push-notifications-optional); `push_url` needs `push_listen`, so set `push_listen` first and clear `push_url` first) |
+
+`push`, `push_url` and `push_listen` can only be changed from a terminal: an agent (MCP server, hook) is refused.
 
 Examples: `void config add hn keywords rust llm`, `void config set reddit min_score 50`, `void config clear googlenews when`.
 

@@ -70,8 +70,8 @@ pub enum Edit {
 enum Kind {
     /// A list of strings, each normalised by the function (empty = dropped).
     List(fn(&str) -> String),
-    /// A non-negative integer, with the default the connector applies.
-    Number(Option<u32>),
+    /// An integer, with the default the connector applies and its minimum.
+    Number(Option<u32>, u32),
     /// A string, normalised or rejected by the function.
     Text(fn(&str) -> Result<String, String>),
 }
@@ -83,6 +83,9 @@ struct Setting {
     kind: Kind,
     /// The list may not be emptied (the connector needs one entry).
     non_empty: bool,
+    /// Only from a terminal: an agent (MCP, hook) may not change it. Push
+    /// settings open a listener or reach for a broader permission.
+    terminal_only: bool,
 }
 
 const fn list(connector: &'static str, key: &'static str, f: fn(&str) -> String) -> Setting {
@@ -91,6 +94,7 @@ const fn list(connector: &'static str, key: &'static str, f: fn(&str) -> String)
         key,
         kind: Kind::List(f),
         non_empty: false,
+        terminal_only: false,
     }
 }
 
@@ -98,8 +102,9 @@ const fn number(connector: &'static str, key: &'static str, default: Option<u32>
     Setting {
         connector,
         key,
-        kind: Kind::Number(default),
+        kind: Kind::Number(default, 0),
         non_empty: false,
+        terminal_only: false,
     }
 }
 
@@ -113,6 +118,7 @@ const fn text(
         key,
         kind: Kind::Text(f),
         non_empty: false,
+        terminal_only: false,
     }
 }
 
@@ -134,6 +140,29 @@ const SETTINGS: &[Setting] = &[
     list("withings", "streams", lowercase),
     number("withings", "backfill_days", None),
     list("calendar", "calendar_ids", |s| s.trim().to_string()),
+    // Opt-in push (CAL-09): checked as a pair by the connector's own
+    // validation, which runs after every change.
+    // `push_listen` alone is push off, so set it first.
+    Setting {
+        terminal_only: true,
+        ..text("calendar", "push_url", non_empty_text)
+    },
+    Setting {
+        terminal_only: true,
+        ..text("calendar", "push_listen", non_empty_text)
+    },
+    // Opt-in IMAP IDLE push (GML-09), checked by the connector too.
+    Setting {
+        terminal_only: true,
+        ..text("gmail", "push", gmail_push_mode)
+    },
+    Setting {
+        kind: Kind::Number(
+            Some(void_gmail::connector::DEFAULT_PUSH_POLL_SECS as u32),
+            1,
+        ),
+        ..number("gmail", "push_poll_interval_secs", None)
+    },
 ];
 
 fn lowercase(s: &str) -> String {
@@ -150,6 +179,13 @@ fn non_empty_text(s: &str) -> Result<String, String> {
         return Err("value may not be empty".into());
     }
     Ok(s.to_string())
+}
+
+/// Gmail `push`: `imap_idle` or `off`.
+fn gmail_push_mode(s: &str) -> Result<String, String> {
+    let s = s.trim().to_lowercase();
+    void_gmail::connector::PushSettings::from_setting(Some(&s), None)?;
+    Ok(s)
 }
 
 /// Google News `when:` window: a number followed by h, d, m or y (`24h`,
@@ -239,7 +275,7 @@ fn current_value(conn: &ConnectionConfig, setting: &Setting) -> Value {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
             .unwrap_or_default()),
-        (Kind::Number(default), v) => match v.and_then(|v| v.as_integer()) {
+        (Kind::Number(default, _), v) => match v.and_then(|v| v.as_integer()) {
             Some(n) => json!(n),
             None => json!(default),
         },
@@ -333,23 +369,23 @@ fn apply(conn: &mut ConnectionConfig, key: &str, edit: &Edit) -> anyhow::Result<
             }
             toml::Value::Array(items.into_iter().map(toml::Value::String).collect())
         }
-        (Kind::Number(_), Edit::Set(values)) => {
+        (Kind::Number(_, min), Edit::Set(values)) => {
             let raw = single(values, key)?;
-            let n: u32 = raw
-                .parse()
-                .map_err(|_| anyhow::anyhow!("{key} must be a whole number >= 0, got \"{raw}\""))?;
+            let n: u32 = raw.parse().ok().filter(|n| n >= min).ok_or_else(|| {
+                anyhow::anyhow!("{key} must be a whole number >= {min}, got \"{raw}\"")
+            })?;
             toml::Value::Integer(n.into())
         }
         (Kind::Text(normalise), Edit::Set(values)) => {
             let raw = single(values, key)?;
             toml::Value::String(normalise(raw).map_err(|e| anyhow::anyhow!("{key}: {e}"))?)
         }
-        (Kind::Number(_) | Kind::Text(_), Edit::Clear) => {
+        (Kind::Number(..) | Kind::Text(_), Edit::Clear) => {
             conn.settings.remove(key);
             validate(conn)?;
             return Ok(current_value(conn, s));
         }
-        (Kind::Number(_) | Kind::Text(_), Edit::Add(_) | Edit::Remove(_)) => {
+        (Kind::Number(..) | Kind::Text(_), Edit::Add(_) | Edit::Remove(_)) => {
             anyhow::bail!("{key} is a single value: use `void config set`")
         }
     };
@@ -461,6 +497,26 @@ impl ConfigArgs {
     }
 }
 
+/// Refuse an agent's change to a terminal-only setting.
+fn check_agent_may_change(
+    cfg: &VoidConfig,
+    spec: &str,
+    key: &str,
+    agent: &crate::service::guard::AgentContext,
+) -> anyhow::Result<()> {
+    if agent.hook.is_none() && !agent.mcp {
+        return Ok(());
+    }
+    let Ok(conn) = find_connection(cfg, spec) else {
+        return Ok(()); // `edit` reports the unknown connection
+    };
+    let terminal_only = setting(conn.connector_type.as_str(), key).is_ok_and(|s| s.terminal_only);
+    if terminal_only {
+        anyhow::bail!("{key} can only be changed from a terminal, not by an agent");
+    }
+    Ok(())
+}
+
 /// Run a request: reads use the effective config (the remote snapshot in
 /// remote store mode), changes the client config file (on the remote host
 /// the command is proxied to).
@@ -472,6 +528,12 @@ pub fn run_request(req: &Request) -> anyhow::Result<()> {
             key.as_deref(),
         )?),
         (Some(change), Some(key)) => {
+            check_agent_may_change(
+                crate::context::config(),
+                &req.connection,
+                key,
+                &crate::service::guard::AgentContext::detect(),
+            )?;
             let config_path = crate::context::client_config_path();
             print_changed(edit(&config_path, &req.connection, key, change.clone())?)
         }
@@ -612,6 +674,108 @@ subreddits = ["rust"]
             .unwrap(),
             json!(["rust", "programming"])
         );
+    }
+
+    const PUSH_CONFIG: &str = r#"
+[[connections]]
+id = "cal"
+type = "calendar"
+
+[[connections]]
+id = "mail"
+type = "gmail"
+"#;
+
+    // G1/G2 follow-up: the push settings are settable and checked like the
+    // connectors check them.
+    #[test]
+    fn push_settings_are_settable_and_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, PUSH_CONFIG).unwrap();
+        let set =
+            |conn: &str, key: &str, v: &str| edit(&path, conn, key, Edit::Set(vec![v.into()]));
+
+        // Calendar: push_url needs push_listen, which may be set alone.
+        let err = set("cal", "push_url", "https://void.example.com/cal").unwrap_err();
+        assert!(err.to_string().contains("push_listen"), "{err}");
+        assert!(set("cal", "push_listen", "localhost").is_err());
+        assert_eq!(
+            set("cal", "push_listen", "127.0.0.1:8787").unwrap(),
+            json!("127.0.0.1:8787")
+        );
+        assert!(set("cal", "push_url", "http://void.example.com/cal").is_err());
+        assert_eq!(
+            set("cal", "push_url", "https://void.example.com/cal").unwrap(),
+            json!("https://void.example.com/cal")
+        );
+        // Clearing push_listen under a push_url would break the connection.
+        assert!(edit(&path, "cal", "push_listen", Edit::Clear).is_err());
+        assert_eq!(
+            edit(&path, "cal", "push_url", Edit::Clear).unwrap(),
+            json!("")
+        );
+        let cal = get(&load(&path), "cal", None).unwrap();
+        assert_eq!(cal["push_listen"], json!("127.0.0.1:8787"));
+        assert_eq!(cal["push_url"], json!(""));
+
+        // Gmail: imap_idle or off; the safety-net poll is a number >= 1.
+        assert_eq!(get(&load(&path), "mail", Some("push")).unwrap(), json!(""));
+        assert_eq!(
+            get(&load(&path), "mail", Some("push_poll_interval_secs")).unwrap(),
+            json!(300)
+        );
+        assert!(set("mail", "push", "webhook").is_err());
+        assert_eq!(
+            set("mail", "push", " IMAP_IDLE ").unwrap(),
+            json!("imap_idle")
+        );
+        assert_eq!(set("mail", "push", "off").unwrap(), json!("off"));
+        assert!(set("mail", "push_poll_interval_secs", "0").is_err());
+        assert_eq!(
+            set("mail", "push_poll_interval_secs", "900").unwrap(),
+            json!(900)
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("push_poll_interval_secs = 900"), "{text}");
+    }
+
+    #[test]
+    fn agents_cannot_change_push_settings() {
+        use crate::service::guard::AgentContext;
+        let cfg: VoidConfig = toml::from_str(PUSH_CONFIG).unwrap();
+        let mcp = AgentContext {
+            hook: None,
+            mcp: true,
+        };
+        let hook = AgentContext {
+            hook: Some("triage".into()),
+            mcp: false,
+        };
+        let user = AgentContext {
+            hook: None,
+            mcp: false,
+        };
+        for (conn, key) in [
+            ("cal", "push_url"),
+            ("cal", "push_listen"),
+            ("mail", "push"),
+        ] {
+            assert!(
+                check_agent_may_change(&cfg, conn, key, &mcp).is_err(),
+                "{key}"
+            );
+            assert!(
+                check_agent_may_change(&cfg, conn, key, &hook).is_err(),
+                "{key}"
+            );
+            assert!(
+                check_agent_may_change(&cfg, conn, key, &user).is_ok(),
+                "{key}"
+            );
+        }
+        assert!(check_agent_may_change(&cfg, "mail", "push_poll_interval_secs", &mcp).is_ok());
+        assert!(check_agent_may_change(&cfg, "cal", "calendar_ids", &mcp).is_ok());
     }
 
     #[test]

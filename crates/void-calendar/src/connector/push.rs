@@ -65,17 +65,27 @@ pub struct PushConfig {
 }
 
 impl PushConfig {
-    /// Build from the `push_url` / `push_listen` settings: `None` when both
-    /// are unset, an error when only one is set or a value is invalid.
+    /// Build from the `push_url` / `push_listen` settings: `None` when
+    /// `push_url` is unset (a `push_listen` alone is kept for later and
+    /// unused, so the two can be set one after the other), an error when
+    /// `push_url` has no `push_listen` or a value is invalid.
     pub fn from_settings(url: Option<&str>, listen: Option<&str>) -> anyhow::Result<Option<Self>> {
         let url = url.map(str::trim).filter(|s| !s.is_empty());
-        let listen = listen.map(str::trim).filter(|s| !s.is_empty());
+        let listen = listen
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|l| {
+                l.parse::<SocketAddr>().map_err(|e| {
+                    anyhow::anyhow!("push_listen '{l}' is not an address like 127.0.0.1:8787: {e}")
+                })
+            })
+            .transpose()?;
         let (url, listen) = match (url, listen) {
-            (None, None) => return Ok(None),
+            (None, _) => return Ok(None),
             (Some(u), Some(l)) => (u, l),
-            _ => anyhow::bail!(
+            (Some(_), None) => anyhow::bail!(
                 "calendar push needs both push_url (public HTTPS URL) and push_listen \
-                 (local address, e.g. 127.0.0.1:8787)"
+                 (local address, e.g. 127.0.0.1:8787): set push_listen first"
             ),
         };
         let parsed = reqwest::Url::parse(url)
@@ -83,9 +93,6 @@ impl PushConfig {
         if parsed.scheme() != "https" || parsed.host_str().is_none_or(str::is_empty) {
             anyhow::bail!("push_url '{url}' must be an https:// URL (Google refuses plain HTTP)");
         }
-        let listen: SocketAddr = listen.parse().map_err(|e| {
-            anyhow::anyhow!("push_listen '{listen}' is not an address like 127.0.0.1:8787: {e}")
-        })?;
         Ok(Some(Self {
             url: url.to_string(),
             listen,

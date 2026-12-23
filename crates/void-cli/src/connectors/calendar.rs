@@ -119,9 +119,13 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(push.listen.port(), 8787);
+        // push_listen alone is push off, so the two can be set one at a time.
+        assert!(push_config(&table(&[("push_listen", "127.0.0.1:8787")]))
+            .unwrap()
+            .is_none());
         for bad in [
             table(&[("push_url", "https://void.example.com/calendar")]),
-            table(&[("push_listen", "127.0.0.1:8787")]),
+            table(&[("push_listen", "localhost")]),
             table(&[
                 ("push_url", "http://void.example.com/calendar"),
                 ("push_listen", "127.0.0.1:8787"),
