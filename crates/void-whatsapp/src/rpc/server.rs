@@ -356,7 +356,8 @@ async fn dispatch(handlers: &RwLock<HashMap<String, Handler>>, request: RpcReque
         Ok(result) => RpcResponse::ok(result),
         Err(e) => {
             error!(connection_id = %connection_id, error = %e, "WhatsApp RPC handler failed");
-            RpcResponse::error(e.to_string())
+            // The whole chain: its first line alone often hides the reason.
+            RpcResponse::error(format!("{e:#}"))
         }
     }
 }
@@ -775,6 +776,9 @@ mod tests {
             to: &str,
             _content: void_core::models::MessageContent,
         ) -> anyhow::Result<String> {
+            if to == "nobody" {
+                return Err(anyhow::anyhow!("invalid_auth").context("send failed"));
+            }
             Ok(format!("sent-to-{to}"))
         }
         async fn reply(
@@ -840,6 +844,18 @@ mod tests {
                 result: crate::rpc::RpcResult::MessageId {
                     message_id: "sent-to-bob".into()
                 }
+            }
+        );
+        // An error comes back with its causes.
+        let failed = call(RpcMethod::Send {
+            to: "nobody".into(),
+            content: RpcContent::text("x"),
+        })
+        .await;
+        assert_eq!(
+            failed.body,
+            RpcResponseBody::Error {
+                error: "send failed: invalid_auth".into()
             }
         );
         let replied = call(RpcMethod::Reply {

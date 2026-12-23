@@ -42,6 +42,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — a sync daemon that starts while `void hook test` prepares its container no longer removes it.
 - **Hooks** — stopping the daemon, or Ctrl+C on `void hook test`, also interrupts a run whose container is being prepared, and the run is logged as interrupted even when the container runtime is slow to answer.
 - **Hooks** — the value of a variable given to a container (`env`) is also hidden in the hook log when it has quotes or new lines, such as a JSON key, and in the daemon log when the agent puts it in the name of a host.
+- **WhatsApp** — messages edited or deleted for everyone after they were received are updated or deleted in the store too. A group message deleted by an admin is deleted once WhatsApp confirms that they are an admin.
+- **WhatsApp** — the text sent with a document (`--file` and `--message`) is no longer lost: it is the document's caption. With an audio file, which cannot have one, it follows as a second message.
+- **Sync** — when a send, reply, forward or reaction through the daemon fails, the error says why, as it does without the daemon.
+- **WhatsApp** — without the daemon, a second send, reply, reaction or download from the same `void mcp` no longer fails with "WhatsApp disconnected before connecting". The connection is closed after each one, so it cannot disturb a daemon started later.
+- **WhatsApp** — a quoted reply (`void reply --in-thread`) carries the author and the text of the message it quotes.
+- **WhatsApp** — the reactions of messages imported with the history are imported too.
+- **WhatsApp** — history received while messages arrive no longer resets the name, date and unread count of a conversation.
+- **WhatsApp** — group messages that WhatsApp sends again together with an encryption key are no longer dropped.
+- **iMessage** — a reaction with an emoji of your choice is stored with that emoji instead of the word `emoji`.
+- **iMessage** — changing a tapback no longer loses the new one when Messages writes the removal of the old one last.
+- **iMessage** — `--file` with a relative path sends that file, and a missing file is an error before anything is sent.
 
 ## [1.6.0] - 2026-12-23
 

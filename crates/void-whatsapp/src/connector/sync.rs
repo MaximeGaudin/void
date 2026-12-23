@@ -14,19 +14,34 @@ use super::avatars;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
 use super::jid_alias;
 use super::reaction::own_reaction;
+use super::revision;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 
 /// Returns true for system/protocol messages that have no user-visible content.
+///
+/// A group message can carry the sender's encryption key next to its text
+/// (WhatsApp resends it that way to a device that lacks the key): a key makes
+/// a system message only on its own.
 pub(super) fn is_system_message(msg: &WaMessage) -> bool {
     let base = msg.get_base_message();
-    base.sender_key_distribution_message.is_some()
-        || base.protocol_message.is_some()
+    base.protocol_message.is_some()
         || base.sticker_sync_rmr_message.is_some()
         || base.keep_in_chat_message.is_some()
         || base.pin_in_chat_message.is_some()
+        || (carries_sender_key(base) && !has_content(base))
+}
+
+fn carries_sender_key(base: &WaMessage) -> bool {
+    base.sender_key_distribution_message.is_some()
         || base
             .fast_ratchet_key_sender_key_distribution_message
             .is_some()
+}
+
+fn has_content(base: &WaMessage) -> bool {
+    base.reaction_message.is_some()
+        || extract_text(base).is_some()
+        || extract_media_type(base).is_some()
 }
 
 /// Stores one history conversation and its messages. Returns the number stored.
@@ -69,6 +84,7 @@ fn store_conversation_quiet(
     let is_group = chat_jid.ends_with("@g.us");
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
 
+    let existing = db.get_conversation(&conv_id)?;
     let last_ts = conv
         .messages
         .iter()
@@ -76,7 +92,15 @@ fn store_conversation_quiet(
         .max()
         .map(|t| t as i64);
 
-    let conv_name = conv.name.clone().unwrap_or_else(|| chat_jid.clone());
+    // History comes in chunks, also while live messages are stored: a chunk
+    // that does not say the name or the unread count must not reset them.
+    let stored = existing.as_ref();
+    let conv_name = conv
+        .name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| stored.and_then(|c| c.name.clone()))
+        .unwrap_or_else(|| chat_jid.clone());
     let is_self = own_identity.is_self_chat(chat_jid);
     let conversation = Conversation {
         id: conv_id.clone(),
@@ -89,11 +113,13 @@ fn store_conversation_quiet(
             conv_name
         }),
         kind: conversation_kind(is_group, is_self),
-        last_message_at: last_ts,
-        unread_count: conv.unread_count.unwrap_or(0) as i64,
+        last_message_at: last_ts.max(stored.and_then(|c| c.last_message_at)),
+        unread_count: conv
+            .unread_count
+            .map_or_else(|| stored.map_or(0, |c| c.unread_count), i64::from),
         is_muted: false,
         // Keeps the picture set by `avatars`.
-        metadata: db.get_conversation(&conv_id)?.and_then(|c| c.metadata),
+        metadata: existing.and_then(|c| c.metadata),
     };
     db.upsert_conversation(&conversation)?;
 
@@ -173,11 +199,78 @@ fn store_conversation_quiet(
             context_id: Some(context_id),
             context: None,
         };
+        // Asked before the write, which keeps the stored reactions.
+        let import_reactions =
+            !wmi.reactions.is_empty() && !has_stored_reactions(db, connection_id, msg_id)?;
         db.upsert_message(&message)?;
+        if import_reactions {
+            for reaction in &wmi.reactions {
+                if let Some(change) =
+                    history_reaction(db, connection_id, own_identity, chat_jid, reaction)
+                {
+                    db.apply_reaction_change(&message.id, &change)?;
+                }
+            }
+        }
         total_stored += 1;
     }
 
     Ok(total_stored)
+}
+
+/// Whether void already knows the reactions of a message, removed ones
+/// included. Those came live or from an earlier chunk; a chunk may have been
+/// written before them.
+fn has_stored_reactions(db: &Database, connection_id: &str, msg_id: &str) -> anyhow::Result<bool> {
+    Ok(db
+        .find_message_by_external_id(connection_id, msg_id)?
+        .and_then(|m| m.metadata)
+        .is_some_and(|m| {
+            ["reactions", "reactions_updated_at"]
+                .iter()
+                .any(|key| m.get(key).is_some())
+        }))
+}
+
+/// A reaction listed with its message in the history. `None` when it is empty
+/// or does not say who reacted.
+fn history_reaction(
+    db: &Database,
+    connection_id: &str,
+    own_identity: &OwnIdentity,
+    chat_jid: &str,
+    reaction: &wa_rs_proto::whatsapp::Reaction,
+) -> Option<ReactionChange> {
+    let emoji = reaction.text.clone().filter(|text| !text.is_empty())?;
+    let key = reaction.key.as_ref()?;
+    if key.from_me.unwrap_or(false) {
+        return Some(own_reaction(own_identity, connection_id, None, Some(emoji)));
+    }
+    let sender = match &key.participant {
+        Some(participant) if !participant.is_empty() => participant.clone(),
+        _ if chat_jid.ends_with("@g.us") => return None,
+        _ => chat_jid.to_string(),
+    };
+    Some(reaction_of(db, connection_id, sender, None, Some(emoji)))
+}
+
+/// The change for the reaction of someone else.
+fn reaction_of(
+    db: &Database,
+    connection_id: &str,
+    sender: String,
+    name: Option<&str>,
+    emoji: Option<String>,
+) -> ReactionChange {
+    ReactionChange::Single {
+        aliases: jid_alias::lookup(db, connection_id, &sender)
+            .into_iter()
+            .collect(),
+        sender_name: Some(name.unwrap_or(&sender).to_string()),
+        sender,
+        is_from_me: false,
+        emoji,
+    }
 }
 
 /// Mark my own messages in their metadata (`"is_from_me": true`), so a
@@ -206,6 +299,13 @@ pub(super) fn handle_message(
     info: &MessageInfo,
     own_identity: &OwnIdentity,
 ) -> anyhow::Result<Option<StoredMessageInfo>> {
+    if revision::change_of(msg).is_some() {
+        let outcome = revision::apply(db, connection_id, msg, info, own_identity, false)?;
+        if outcome == revision::Outcome::NeedsAdmin {
+            debug!(msg_id = %info.id, "not deleting a message for someone who is not known to be a group admin");
+        }
+        return Ok(None);
+    }
     if is_system_message(msg) {
         debug!(msg_id = %info.id, "skipping system message");
         return Ok(None);
@@ -218,7 +318,6 @@ pub(super) fn handle_message(
         return Ok(None);
     }
 
-    let raw_chat_jid = info.source.chat.to_string();
     // `sender` carries the device suffix of the stanza's `from`; store the
     // bare user JID, and the same value for my own messages on every path.
     let sender_jid = if info.source.is_from_me {
@@ -227,20 +326,8 @@ pub(super) fn handle_message(
         info.source.sender.to_non_ad().to_string()
     };
     let is_group = info.source.is_group;
-    let is_self = own_identity.is_self_chat(&raw_chat_jid);
-    let chat_jid = if is_group || is_self {
-        raw_chat_jid
-    } else {
-        // The other identity of the chat: the sender's for an inbound DM,
-        // the recipient's for my own.
-        let alt = if info.source.is_from_me {
-            info.source.recipient_alt.as_ref()
-        } else {
-            info.source.sender_alt.as_ref()
-        }
-        .map(|j| j.to_non_ad().to_string());
-        jid_alias::canonical_chat_jid(db, connection_id, &raw_chat_jid, alt.as_deref())
-    };
+    let is_self = own_identity.is_self_chat(&info.source.chat.to_string());
+    let chat_jid = chat_jid_of(db, connection_id, info, own_identity);
 
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
     let msg_ts = info.timestamp.timestamp();
@@ -313,6 +400,28 @@ pub(super) fn handle_message(
         body_preview,
         timestamp: msg_ts,
     }))
+}
+
+/// The JID a live message's chat is filed under.
+pub(super) fn chat_jid_of(
+    db: &Database,
+    connection_id: &str,
+    info: &MessageInfo,
+    own_identity: &OwnIdentity,
+) -> String {
+    let raw_chat_jid = info.source.chat.to_string();
+    if info.source.is_group || own_identity.is_self_chat(&raw_chat_jid) {
+        return raw_chat_jid;
+    }
+    // The other identity of the chat: the sender's for an inbound DM, the
+    // recipient's for my own.
+    let alt = if info.source.is_from_me {
+        info.source.recipient_alt.as_ref()
+    } else {
+        info.source.sender_alt.as_ref()
+    }
+    .map(|j| j.to_non_ad().to_string());
+    jid_alias::canonical_chat_jid(db, connection_id, &raw_chat_jid, alt.as_deref())
 }
 
 pub(super) struct LiveConversationInput<'a> {
@@ -554,16 +663,7 @@ fn handle_reaction(
         own_reaction(own_identity, connection_id, name, emoji)
     } else {
         let sender = info.source.sender.to_non_ad().to_string();
-        let sender_name = name.unwrap_or(&sender).to_string();
-        ReactionChange::Single {
-            aliases: jid_alias::lookup(db, connection_id, &sender)
-                .into_iter()
-                .collect(),
-            sender,
-            sender_name: Some(sender_name),
-            is_from_me: false,
-            emoji,
-        }
+        reaction_of(db, connection_id, sender, name, emoji)
     };
 
     let Some(original) = db.find_message_by_external_id(connection_id, target_id)? else {

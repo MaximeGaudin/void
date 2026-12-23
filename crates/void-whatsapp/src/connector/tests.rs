@@ -982,6 +982,20 @@ fn text_content(body: &str) -> MessageContent {
 /// is false and its noise socket slot is empty. This is the dead-socket state
 /// the 2026-09-11 failure sent into.
 async fn disconnected_client() -> Arc<wa_rs::client::Client> {
+    client_with(crate::transport::WebSocketTransportFactory::new(), None).await
+}
+
+/// A client that can be run without reaching WhatsApp: nothing listens on its
+/// address, and the version it announces is given instead of downloaded.
+pub(super) async fn offline_client() -> Arc<wa_rs::client::Client> {
+    let nowhere = crate::transport::WebSocketTransportFactory::to("ws://127.0.0.1:1");
+    client_with(nowhere, Some((2, 3000, 0))).await
+}
+
+async fn client_with(
+    transport: crate::transport::WebSocketTransportFactory,
+    version: Option<(u32, u32, u32)>,
+) -> Arc<wa_rs::client::Client> {
     use wa_rs::store::persistence_manager::PersistenceManager;
     use wa_rs::store::traits::Backend;
 
@@ -1001,9 +1015,9 @@ async fn disconnected_client() -> Arc<wa_rs::client::Client> {
     );
     let (client, _sync_rx) = wa_rs::client::Client::new(
         pm,
-        Arc::new(crate::transport::WebSocketTransportFactory::new()),
+        Arc::new(transport),
         Arc::new(wa_rs_ureq_http::UreqHttpClient::new()),
-        None,
+        version,
     )
     .await;
     client
@@ -2419,4 +2433,427 @@ async fn daemon_refuses_a_relative_download_path() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("relative"), "{err}");
+}
+
+// -- group messages carrying the sender's key --
+
+#[test]
+fn content_next_to_a_sender_key_is_stored() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    let chat = "120363@g.us";
+    let bob = "33611111111@s.whatsapp.net";
+    let with_key = |msg: WaMessage| WaMessage {
+        sender_key_distribution_message: Some(Default::default()),
+        ..msg
+    };
+    let with_fast_key = |msg: WaMessage| WaMessage {
+        fast_ratchet_key_sender_key_distribution_message: Some(Default::default()),
+        ..msg
+    };
+    let live = |id: &str, msg: &WaMessage| {
+        let info = live_info(id, chat, bob, false, "Bob");
+        sync::handle_message(&db, "c", msg, &info, &identity).unwrap();
+    };
+    live("M1", &with_key(text_msg("resent")));
+    live("M2", &with_fast_key(text_msg("resent too")));
+    live("R1", &with_key(reaction_msg("M1", "👍")));
+    live("KEY", &with_key(WaMessage::default()));
+
+    let body = |id: &str| {
+        db.find_message_by_external_id("c", id)
+            .unwrap()
+            .and_then(|m| m.body)
+    };
+    assert_eq!(body("M1").as_deref(), Some("resent"));
+    assert_eq!(body("M2").as_deref(), Some("resent too"));
+    assert_eq!(reactions_of(&db, "M1")[0]["emoji"], "👍");
+    assert_eq!(body("KEY"), None);
+
+    let history = history_chat(
+        chat,
+        vec![history_msg("H1", bob, with_key(text_msg("old")))],
+    );
+    sync::store_conversation(&db, "c", &identity, &history).unwrap();
+    assert_eq!(body("H1").as_deref(), Some("old"));
+}
+
+fn history_msg(
+    id: &str,
+    participant: &str,
+    message: WaMessage,
+) -> wa_rs_proto::whatsapp::WebMessageInfo {
+    wa_rs_proto::whatsapp::WebMessageInfo {
+        key: wa_rs_proto::whatsapp::MessageKey {
+            id: Some(id.into()),
+            from_me: Some(false),
+            participant: Some(participant.into()),
+            ..Default::default()
+        },
+        message: Some(message),
+        message_timestamp: Some(1_700_000_000),
+        ..Default::default()
+    }
+}
+
+fn history_chat(
+    jid: &str,
+    messages: Vec<wa_rs_proto::whatsapp::WebMessageInfo>,
+) -> wa_rs_proto::whatsapp::Conversation {
+    wa_rs_proto::whatsapp::Conversation {
+        id: jid.into(),
+        messages: messages
+            .into_iter()
+            .map(|message| wa_rs_proto::whatsapp::HistorySyncMsg {
+                message: Some(message),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+// -- edits and "delete for everyone" --
+
+const BOB: &str = "33611111111@s.whatsapp.net";
+const CAROL: &str = "33633333333@s.whatsapp.net";
+const GROUP: &str = "120363@g.us";
+
+fn protocol_msg(
+    target: &str,
+    kind: wa_rs_proto::whatsapp::message::protocol_message::Type,
+    edited: Option<WaMessage>,
+) -> WaMessage {
+    WaMessage {
+        protocol_message: Some(Box::new(wa_rs_proto::whatsapp::message::ProtocolMessage {
+            key: Some(wa_rs_proto::whatsapp::MessageKey {
+                id: Some(target.into()),
+                ..Default::default()
+            }),
+            r#type: Some(kind as i32),
+            edited_message: edited.map(Box::new),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn revoke_msg(target: &str) -> WaMessage {
+    use wa_rs_proto::whatsapp::message::protocol_message::Type;
+    protocol_msg(target, Type::Revoke, None)
+}
+
+/// An edit, in the wrapper WhatsApp puts around it.
+fn edit_msg(target: &str, content: WaMessage) -> WaMessage {
+    use wa_rs_proto::whatsapp::message::protocol_message::Type;
+    WaMessage {
+        edited_message: Some(Box::new(
+            wa_rs_proto::whatsapp::message::FutureProofMessage {
+                message: Some(Box::new(protocol_msg(
+                    target,
+                    Type::MessageEdit,
+                    Some(content),
+                ))),
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+/// Handle a live message of connection `c` sent by `sender` (me: `ME`).
+fn live(db: &void_core::db::Database, id: &str, chat: &str, sender: &str, msg: &WaMessage) {
+    let identity = own_identity();
+    let me = identity.is_own_address(sender);
+    let info = live_info(id, chat, sender, me, "x");
+    sync::handle_message(db, "c", msg, &info, &identity).unwrap();
+}
+
+fn stored(db: &void_core::db::Database, id: &str) -> Option<void_core::models::Message> {
+    db.find_message_by_external_id("c", id).unwrap()
+}
+
+const ME: &str = "33600000000@s.whatsapp.net";
+
+#[test]
+fn a_message_deleted_by_its_author_is_deleted() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    for (id, chat, author) in [
+        ("DM", BOB, BOB),
+        ("MINE", BOB, ME),
+        ("GROUP", GROUP, BOB),
+        ("MINE-G", GROUP, ME),
+    ] {
+        live(&db, id, chat, author, &text_msg("oops"));
+        assert!(stored(&db, id).is_some());
+        live(&db, "DEL", chat, author, &revoke_msg(id));
+        assert!(stored(&db, id).is_none(), "{id}");
+        assert!(stored(&db, "DEL").is_none());
+    }
+    // A message that is not stored: nothing to do.
+    live(&db, "DEL", BOB, BOB, &revoke_msg("UNKNOWN"));
+}
+
+#[test]
+fn a_message_is_kept_when_someone_else_deletes_it() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    live(&db, "G", GROUP, BOB, &text_msg("bob"));
+    live(&db, "MINE", BOB, ME, &text_msg("mine"));
+    live(&db, "THEIRS", BOB, BOB, &text_msg("theirs"));
+
+    // Another member of the group, not known to be an admin.
+    live(&db, "D", GROUP, CAROL, &revoke_msg("G"));
+    // The other person of a direct chat, and me for theirs.
+    live(&db, "D", BOB, BOB, &revoke_msg("MINE"));
+    live(&db, "D", BOB, ME, &revoke_msg("THEIRS"));
+    // The author, but from another chat.
+    live(&db, "D", BOB, BOB, &revoke_msg("G"));
+    for id in ["G", "MINE", "THEIRS"] {
+        assert!(stored(&db, id).is_some(), "{id}");
+    }
+
+    let info = live_info("D", GROUP, CAROL, false, "Carol");
+    let revoke = |by_admin| {
+        revision::apply(&db, "c", &revoke_msg("G"), &info, &own_identity(), by_admin).unwrap()
+    };
+    assert_eq!(revoke(false), revision::Outcome::NeedsAdmin);
+    assert_eq!(revoke(true), revision::Outcome::Applied);
+    assert!(stored(&db, "G").is_none());
+
+    // My phone only lets me do it as an admin.
+    live(&db, "G2", GROUP, BOB, &text_msg("bob"));
+    live(&db, "D", GROUP, ME, &revoke_msg("G2"));
+    assert!(stored(&db, "G2").is_none());
+}
+
+#[tokio::test]
+async fn an_edit_updates_the_stored_message_and_nothing_else() {
+    let (db, exec) = db_with_counting_hook();
+    live(&db, "M", GROUP, BOB, &text_msg("helo"));
+    live(&db, "R", GROUP, CAROL, &reaction_msg("M", "👍"));
+    let before = stored(&db, "M").unwrap();
+    db.mark_message_archived(&before.id).unwrap();
+
+    live(&db, "E1", GROUP, BOB, &edit_msg("M", text_msg("hello")));
+    let after = stored(&db, "M").unwrap();
+    assert_eq!(after.body.as_deref(), Some("hello"));
+    assert!(after.is_archived);
+    assert_eq!(after.timestamp, before.timestamp);
+    assert!(after.metadata.unwrap()["edited_at"].is_i64());
+    assert_eq!(reactions_of(&db, "M")[0]["emoji"], "👍");
+
+    // Not by the author, from another chat, of a message that is not stored.
+    live(&db, "E2", GROUP, CAROL, &edit_msg("M", text_msg("forged")));
+    live(&db, "E3", BOB, BOB, &edit_msg("M", text_msg("forged")));
+    live(&db, "E4", GROUP, BOB, &edit_msg("GONE", text_msg("new")));
+    assert_eq!(stored(&db, "M").unwrap().body.as_deref(), Some("hello"));
+    for id in ["E1", "E2", "E3", "E4", "GONE"] {
+        assert!(stored(&db, id).is_none(), "{id}");
+    }
+    assert_eq!(hook_runs_after_settling(&exec).await, 1, "only for M");
+}
+
+/// The edited caption of a photo may come without the photo's keys.
+#[test]
+fn an_edited_caption_keeps_the_download_metadata() {
+    let photo = |caption: &str, media_key| WaMessage {
+        image_message: Some(Box::new(wa_rs_proto::whatsapp::message::ImageMessage {
+            caption: Some(caption.into()),
+            media_key,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    live(&db, "P", BOB, BOB, &photo("sunst", Some(vec![1])));
+    live(&db, "E", BOB, BOB, &edit_msg("P", photo("sunset", None)));
+    let message = stored(&db, "P").unwrap();
+    assert_eq!(message.body.as_deref(), Some("sunset"));
+    assert_eq!(message.media_type.as_deref(), Some("image"));
+    assert!(message.metadata.unwrap()["media_key"].is_string());
+}
+
+// -- history chunks and what is already stored --
+
+#[test]
+fn a_history_chunk_does_not_reset_a_live_conversation() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    seed_conversation(&db, BOB, "Bob", 4);
+    live(&db, "NEW", BOB, BOB, &text_msg("now"));
+    let before = db
+        .get_conversation(&format!("wa_c_{BOB}"))
+        .unwrap()
+        .unwrap();
+    assert!(before.last_message_at > Some(1_700_000_000));
+    let after = |chunk: &wa_rs_proto::whatsapp::Conversation| {
+        sync::store_conversation(&db, "c", &own_identity(), chunk).unwrap();
+        db.get_conversation(&format!("wa_c_{BOB}"))
+            .unwrap()
+            .unwrap()
+    };
+
+    let mut chunk = history_chat(BOB, vec![history_msg("OLD", BOB, text_msg("then"))]);
+    let merged = after(&chunk);
+    assert_eq!(merged.name, before.name);
+    assert_eq!(merged.last_message_at, before.last_message_at);
+    assert_eq!(merged.unread_count, 4);
+
+    // What the chunk does say is taken.
+    chunk.name = Some("Robert".into());
+    chunk.unread_count = Some(0);
+    let merged = after(&chunk);
+    assert_eq!(merged.name.as_deref(), Some("Robert"));
+    assert_eq!(merged.unread_count, 0);
+}
+
+#[test]
+fn reactions_listed_in_the_history_are_imported() {
+    let reaction =
+        |participant: Option<&str>, from_me: bool, emoji: &str| wa_rs_proto::whatsapp::Reaction {
+            key: Some(wa_rs_proto::whatsapp::MessageKey {
+                from_me: Some(from_me),
+                participant: participant.map(Into::into),
+                ..Default::default()
+            }),
+            text: Some(emoji.into()),
+            ..Default::default()
+        };
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let import = |chat: &str, id: &str, reactions: Vec<wa_rs_proto::whatsapp::Reaction>| {
+        let mut message = history_msg(id, BOB, text_msg("hi"));
+        message.reactions = reactions;
+        let chat = history_chat(chat, vec![message]);
+        sync::store_conversation(&db, "c", &own_identity(), &chat).unwrap();
+        let stored = reactions_of(&db, id);
+        stored
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let by = r["sender"].as_str().unwrap().to_string();
+                let emoji = r["emoji"].as_str().unwrap().to_string();
+                (by, emoji, r["is_from_me"].as_bool().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let own = own_identity().own_sender("c");
+    let group = || {
+        vec![
+            reaction(Some(CAROL), false, "👍"),
+            reaction(None, true, "😂"),
+            reaction(Some(BOB), false, ""),
+            reaction(None, false, "❓"),
+        ]
+    };
+    let imported = [
+        (CAROL.to_string(), "👍".to_string(), false),
+        (own, "😂".to_string(), true),
+    ];
+    assert_eq!(import(GROUP, "G", group()), imported);
+    assert_eq!(import(GROUP, "G", group()), imported, "once");
+    assert_eq!(
+        import(BOB, "D", vec![reaction(None, false, "👍")]),
+        [(BOB.to_string(), "👍".to_string(), false)]
+    );
+
+    // Carol takes hers back; an older chunk does not bring it back.
+    live(&db, "R", GROUP, CAROL, &reaction_msg("G", ""));
+    assert_eq!(import(GROUP, "G", group()), imported[1..]);
+}
+
+// -- text that goes with a file --
+
+#[test]
+fn a_document_carries_its_caption() {
+    let document = |caption| {
+        media::media_message(
+            media::prepare_media("report.pdf", vec![0]),
+            fake_upload(),
+            caption,
+            "report.pdf",
+            quoting("Q").map(|b| *b),
+        )
+    };
+    let msg = document(Some("the Q3 report"));
+    assert!(msg.document_message.is_none());
+    let inner = msg.document_with_caption_message.as_ref().unwrap();
+    let doc = inner.message.as_ref().unwrap().document_message.as_ref();
+    assert_eq!(doc.unwrap().caption.as_deref(), Some("the Q3 report"));
+    // What is stored for the send.
+    assert_eq!(
+        extract::extract_text(&msg).as_deref(),
+        Some("the Q3 report")
+    );
+    assert_eq!(extract::extract_quoted_id(&msg).as_deref(), Some("Q"));
+    assert_eq!(
+        extract::extract_media_metadata(&msg).unwrap()["file_name"],
+        "report.pdf"
+    );
+    assert!(document(Some(" ")).document_message.is_some());
+}
+
+#[test]
+fn only_the_text_of_an_audio_file_is_sent_apart() {
+    let after = |file: &str, caption| media::text_after_file(file.as_ref(), caption);
+    assert_eq!(
+        after("/tmp/memo.mp3", Some("listen")).as_deref(),
+        Some("listen")
+    );
+    assert_eq!(after("/tmp/memo.mp3", Some(" ")), None);
+    assert_eq!(after("/tmp/memo.mp3", None), None);
+    // These carry their caption.
+    for file in ["a.pdf", "a.jpg", "a.mp4", "a.wav"] {
+        assert_eq!(after(file, Some("look")), None, "{file}");
+    }
+}
+
+// -- quoted replies --
+
+#[test]
+fn a_quote_names_the_author_and_the_text() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    live(&db, "DM", BOB, BOB, &text_msg("lunch?"));
+    live(&db, "DM-ME", BOB, ME, &text_msg("sure"));
+    live(&db, "G", GROUP, CAROL, &text_msg("hello all"));
+    live(&db, "G-ME", GROUP, ME, &text_msg("hi"));
+
+    let my_lid = own_identity().lid_jid.unwrap();
+    let quote = |id: &str, chat: &str| {
+        let to = parse_jid(chat).unwrap();
+        let ctx = quote::quote_context(Some(&db), "c", &own_identity(), chat, &to, id.to_string());
+        assert_eq!(ctx.stanza_id.as_deref(), Some(id));
+        let text = ctx.quoted_message.and_then(|m| m.conversation);
+        (ctx.participant, text)
+    };
+    let known = |author: &str, text: &str| (Some(author.to_string()), Some(text.to_string()));
+    assert_eq!(quote("DM", BOB), known(BOB, "lunch?"));
+    assert_eq!(quote("DM-ME", BOB), known(ME, "sure"));
+    assert_eq!(quote("G", GROUP), known(CAROL, "hello all"));
+    assert_eq!(quote("G-ME", GROUP), known(&my_lid, "hi"));
+
+    // Not stored, or in another chat: its text must not leak into this one.
+    assert_eq!(quote("UNKNOWN", BOB), (None, None));
+    assert_eq!(quote("G", BOB), (None, None));
+}
+
+/// A run that ends on its own must stop its periodic tasks: the supervisor's
+/// token is not cancelled, and the next run starts new ones.
+#[tokio::test]
+async fn the_refreshers_of_a_run_stop_with_it() {
+    let db = Arc::new(void_core::db::Database::open_in_memory().unwrap());
+    let connector = WhatsAppConnector::new("c", "/nonexistent/whatsapp-c.db");
+    let supervisor = tokio_util::sync::CancellationToken::new();
+    // Each task holds the connector's client slot.
+    let holders = || Arc::strong_count(&connector.client);
+
+    let run = connector.spawn_refreshers(db, &supervisor);
+    assert_eq!(holders(), 3);
+    drop(run);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while holders() > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both tasks stop");
+    assert!(!supervisor.is_cancelled());
 }

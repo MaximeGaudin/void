@@ -326,6 +326,67 @@ async fn tapback_is_folded_into_its_target_not_stored_as_a_message() {
     assert_eq!(target.metadata.unwrap()["reactions"], serde_json::json!([]));
 }
 
+/// Changing a tapback adds the new one and removes the old one; the removal
+/// can come last.
+#[tokio::test]
+async fn removing_a_tapback_leaves_one_of_another_kind() {
+    let f = fixture();
+    f.add_message(1, chrono::Utc::now().timestamp() - 120, "see you at 8");
+    let columns = "associated_message_type, associated_message_guid, associated_message_emoji";
+    let emojis = |db: &Database| -> Vec<String> {
+        message(db, 1).metadata.unwrap()["reactions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| r["emoji"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    for (rowid, values, expected) in [
+        (2, "2000, 'p:0/g1', NULL", vec!["❤️"]),
+        (3, "2001, 'p:0/g1', NULL", vec!["👍"]),
+        (4, "3000, 'p:0/g1', NULL", vec!["👍"]),
+        (5, "2006, 'p:0/g1', '🎉'", vec!["🎉"]),
+        (6, "3001, 'p:0/g1', NULL", vec!["🎉"]),
+        (7, "3006, 'p:0/g1', '🔥'", vec!["🎉"]),
+        (8, "3006, 'p:0/g1', '🎉'", vec![]),
+    ] {
+        insert_row(&f, rowid, columns, values);
+        poll(&db, &f.path, 15).await;
+        assert_eq!(emojis(&db), expected, "after row {rowid}");
+    }
+}
+
+/// A reaction with any emoji (type 2006) names it in its own column, which
+/// older macOS versions do not have.
+#[tokio::test]
+async fn a_custom_emoji_reaction_is_stored_with_its_emoji() {
+    for (column, expected) in [(true, "🎉"), (false, "emoji")] {
+        let f = fixture();
+        f.add_message(1, chrono::Utc::now().timestamp() - 120, "we won");
+        insert_row(
+            &f,
+            2,
+            "associated_message_type, associated_message_guid, associated_message_emoji",
+            "2006, 'p:0/g1', '🎉'",
+        );
+        if !column {
+            f.conn
+                .execute(
+                    "ALTER TABLE message DROP COLUMN associated_message_emoji",
+                    [],
+                )
+                .unwrap();
+        }
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        poll(&db, &f.path, 15).await;
+
+        let reactions = &message(&db, 1).metadata.unwrap()["reactions"];
+        assert_eq!(reactions[0]["emoji"], expected);
+    }
+}
+
 #[tokio::test]
 async fn attachment_row_gets_a_media_type_and_a_readable_body() {
     let f = fixture();
@@ -438,13 +499,8 @@ async fn edited_and_unsent_messages_are_refreshed() {
     f.add_message(2, now - 110, "oops");
     let db = Arc::new(Database::open_in_memory().unwrap());
     poll(&db, &f.path, 15).await;
-    // The first pass only sets the edit watermark.
-    let watermark: i64 = db
-        .get_sync_state(CONN, "imessage_edit_watermark")
-        .unwrap()
-        .unwrap()
-        .parse()
-        .unwrap();
+    // The first pass only sets the edit watermark, to the current time.
+    let watermark = chrono::Utc::now().timestamp();
 
     f.conn
         .execute(
@@ -464,6 +520,36 @@ async fn edited_and_unsent_messages_are_refreshed() {
     let unsent = message(&db, 2);
     assert_eq!(unsent.body, None);
     assert_eq!(unsent.metadata.unwrap()["retracted"], true);
+}
+
+/// An edit has a sub-second date: it is refreshed once, not on every pass.
+#[tokio::test]
+async fn an_edit_is_refreshed_once() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 120, "original");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    // As void 1.6 and older wrote it.
+    db.set_sync_state(CONN, "imessage_edit_watermark", &now.to_string())
+        .unwrap();
+    let edit = |text: &str, date: i64| {
+        f.conn
+            .execute(
+                "UPDATE message SET text = ?1, date_edited = ?2 WHERE ROWID = 1",
+                rusqlite::params![text, date],
+            )
+            .unwrap();
+    };
+    let refresh = || refresh_changed(&db, CONN, &f.path, &Contacts::default(), now).unwrap();
+
+    edit("edited", apple_ns(now + 5) + 123_456_789);
+    assert_eq!(refresh(), 1);
+    assert_eq!(refresh(), 0, "nothing changed since");
+    // A second edit within the same second is still seen.
+    edit("edited again", apple_ns(now + 5) + 987_654_321);
+    assert_eq!(refresh(), 1);
+    assert_eq!(message(&db, 1).body.as_deref(), Some("edited again"));
 }
 
 /// Stores from older macOS versions lack the newer columns: sync still works.

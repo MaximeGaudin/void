@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, RwLock};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 use wa_rs::bot::Bot;
@@ -26,6 +26,23 @@ use super::events::EventSink;
 use crate::transport::WebSocketTransportFactory;
 
 static HOSTS: LazyLock<Mutex<HashMap<String, Arc<Host>>>> = LazyLock::new(Default::default);
+
+/// One lock per session file, see [`turn`].
+static TURNS: LazyLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// Wait until no other operation uses the session at `path`. They share one
+/// client, which can only be started once and reports to one sink.
+pub(crate) async fn turn(path: &str) -> OwnedMutexGuard<()> {
+    let turn = Arc::clone(
+        TURNS
+            .lock()
+            .expect("mutex")
+            .entry(path.to_string())
+            .or_default(),
+    );
+    turn.lock_owned().await
+}
 
 pub(crate) struct Host {
     client: Arc<Client>,

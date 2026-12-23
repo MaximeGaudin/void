@@ -54,6 +54,16 @@ pub enum StoreError {
     },
 }
 
+/// Anything past this magnitude cannot be a number of seconds: it would sit
+/// tens of thousands of years in the future.
+pub const NANOSECOND_THRESHOLD: i64 = 1_000_000_000_000;
+
+/// Convert a Unix time in seconds to Apple nanoseconds.
+pub fn unix_to_apple_ns(unix: i64) -> i64 {
+    unix.saturating_sub(APPLE_EPOCH_OFFSET)
+        .saturating_mul(1_000_000_000)
+}
+
 /// Convert an Apple nanosecond timestamp to Unix seconds.
 ///
 /// Messages has used two encodings: seconds since 2001 in older databases, and
@@ -65,9 +75,6 @@ pub fn apple_time_to_unix(raw: i64) -> i64 {
     if raw == 0 {
         return 0;
     }
-    // Anything past this magnitude cannot be a seconds-since-2001 value: it
-    // would sit tens of thousands of years in the future.
-    const NANOSECOND_THRESHOLD: i64 = 1_000_000_000_000;
     if raw.abs() > NANOSECOND_THRESHOLD {
         raw / 1_000_000_000 + APPLE_EPOCH_OFFSET
     } else {
@@ -215,12 +222,17 @@ pub struct ImessageRow {
     pub associated_type: i64,
     /// Target of a tapback, as stored (`p:0/<guid>`, `bp:<guid>`).
     pub associated_guid: Option<String>,
+    /// The emoji of a custom reaction (types 2006 and 3006), macOS 15+.
+    pub associated_emoji: Option<String>,
     /// GUID of the message an inline reply answers.
     pub thread_originator_guid: Option<String>,
     /// Unix time of the last edit, 0 when never edited (or unknown).
     pub date_edited_unix: i64,
     /// Unix time the sender unsent the message, 0 when not unsent.
     pub date_retracted_unix: i64,
+    /// The later of the edit and the unsend, as stored by Messages
+    /// (nanoseconds since 2001), 0 for neither.
+    pub changed_apple_ns: i64,
     /// `cache_has_attachments`.
     pub has_attachments: bool,
     /// Files attached by the sender, without stickers and link previews.
@@ -246,6 +258,7 @@ const OPTIONAL_MESSAGE_COLUMNS: &[&str] = &[
     "date_edited",
     "date_retracted",
     "cache_has_attachments",
+    "associated_message_emoji",
 ];
 
 /// Column names of `table`, empty when it does not exist.
@@ -384,10 +397,7 @@ pub fn initial_cursor(
     backfill_days: u64,
 ) -> Result<i64> {
     let window = i64::try_from(backfill_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
-    let cutoff_apple_ns = now_unix
-        .saturating_sub(window)
-        .saturating_sub(APPLE_EPOCH_OFFSET)
-        .saturating_mul(1_000_000_000);
+    let cutoff_apple_ns = unix_to_apple_ns(now_unix.saturating_sub(window));
     let first_recent: Option<i64> = conn
         .query_row(
             "SELECT MIN(ROWID) FROM message WHERE date >= ?1",
@@ -420,12 +430,12 @@ pub fn fetch_since(
     )
 }
 
-/// Messages up to `max_rowid` edited or unsent after `after_unix`, so rows
+/// Messages up to `max_rowid` edited or unsent after `after_apple_ns`, so rows
 /// already synced pick up their new text. Empty on stores without the
 /// `date_edited` / `date_retracted` columns.
 pub fn fetch_changed_since(
     conn: &rusqlite::Connection,
-    after_unix: i64,
+    after_apple_ns: i64,
     max_rowid: i64,
     limit: usize,
 ) -> Result<Vec<ImessageRow>> {
@@ -433,14 +443,11 @@ pub fn fetch_changed_since(
     if !select.contains("m.date_edited") || !select.contains("m.date_retracted") {
         return Ok(Vec::new());
     }
-    let after_ns = after_unix
-        .saturating_sub(APPLE_EPOCH_OFFSET)
-        .saturating_mul(1_000_000_000);
     fetch_where(
         conn,
         "m.ROWID <= ?1 AND (m.date_edited > ?2 OR m.date_retracted > ?2)
          ORDER BY MAX(COALESCE(m.date_edited, 0), COALESCE(m.date_retracted, 0)) ASC LIMIT ?3",
-        rusqlite::params![max_rowid, after_ns, limit as i64],
+        rusqlite::params![max_rowid, after_apple_ns, limit as i64],
     )
 }
 
@@ -469,11 +476,8 @@ fn fetch_where(
         .query_map(params, |row| {
             let text: Option<String> = row.get(2)?;
             let blob: Option<Vec<u8>> = row.get(3)?;
-            let opt_time = |idx: usize| -> rusqlite::Result<i64> {
-                Ok(apple_time_to_unix(
-                    row.get::<_, Option<i64>>(idx)?.unwrap_or(0),
-                ))
-            };
+            let edited: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(0);
+            let retracted: i64 = row.get::<_, Option<i64>>(15)?.unwrap_or(0);
             Ok(ImessageRow {
                 rowid: row.get(0)?,
                 guid: row.get(1)?,
@@ -488,10 +492,12 @@ fn fetch_where(
                 associated_type: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
                 associated_guid: row.get(12)?,
                 thread_originator_guid: row.get(13)?,
-                date_edited_unix: opt_time(14)?,
-                date_retracted_unix: opt_time(15)?,
+                date_edited_unix: apple_time_to_unix(edited),
+                date_retracted_unix: apple_time_to_unix(retracted),
+                changed_apple_ns: edited.max(retracted),
                 has_attachments: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
-                chat_participants: row.get(17)?,
+                associated_emoji: row.get(17)?,
+                chat_participants: row.get(18)?,
                 // Filled below for the rows that have attachments.
                 attachments: Vec::new(),
                 decoration: None,

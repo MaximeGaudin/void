@@ -13,12 +13,16 @@ use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 use wa_rs::client::Client;
+use wa_rs::features::GroupParticipant;
 use wa_rs::types::events::Event;
+use wa_rs::types::message::{MessageInfo, MessageSource};
+use wa_rs_binary::jid::JidExt;
 
 use void_core::db::Database;
 
 use super::lifecycle::TerminalReason;
 use super::presence::schedule_unavailable;
+use super::revision::{self, Change, Outcome};
 use super::self_chat::OwnIdentity;
 use super::sync::{handle_message, render_qr, store_conversation};
 
@@ -96,13 +100,66 @@ impl EventSink {
             _ => {}
         }
 
-        self.store(&event).await;
+        if !self.delete_revoked(&event, &client).await {
+            self.store(&event).await;
+        }
 
         if let Some(tx) = &self.waiter {
             if is_connection_state(&event) {
                 let _ = tx.send(event);
             }
         }
+    }
+
+    /// Delete the message that `event` deletes for everyone, asking WhatsApp
+    /// for the group's admins when its author is someone else. Returns `false`
+    /// for any other event.
+    ///
+    /// Admin rights that cannot be confirmed count as none: a message kept by
+    /// mistake can still be archived, one deleted by mistake is lost.
+    async fn delete_revoked(&self, event: &Event, client: &Client) -> bool {
+        let (Event::Message(msg, info), Some(db)) = (event, self.db.as_deref()) else {
+            return false;
+        };
+        if !matches!(revision::change_of(msg), Some((_, Change::Revoke))) {
+            return false;
+        }
+        let mut outcome = self.revoke(db, msg, info, false).await;
+        if matches!(outcome, Ok(Outcome::NeedsAdmin)) {
+            let lookup = is_group_admin(client, &info.source);
+            let is_admin = match tokio::time::timeout(ADMIN_LOOKUP_TIMEOUT, lookup).await {
+                Ok(Ok(is_admin)) => is_admin,
+                Ok(Err(e)) => {
+                    warn!(connection_id = %self.config_id, error = %e, "cannot tell who the admins of a WhatsApp group are");
+                    false
+                }
+                Err(_) => {
+                    warn!(connection_id = %self.config_id, "WhatsApp did not name the admins of a group in time");
+                    false
+                }
+            };
+            if is_admin {
+                outcome = self.revoke(db, msg, info, true).await;
+            } else {
+                debug!(msg_id = %info.id, "keeping a message deleted by someone not known to be an admin");
+            }
+        }
+        if let Err(e) = outcome {
+            warn!(connection_id = %self.config_id, error = %e, "failed to delete a WhatsApp message");
+        }
+        true
+    }
+
+    async fn revoke(
+        &self,
+        db: &Database,
+        msg: &wa_rs_proto::whatsapp::Message,
+        info: &MessageInfo,
+        by_admin: bool,
+    ) -> anyhow::Result<Outcome> {
+        let _guard = self.live_gate.lock().await;
+        let own_identity = self.own_identity.lock().expect("mutex").clone();
+        revision::apply(db, &self.config_id, msg, info, &own_identity, by_admin)
     }
 
     /// Store what `event` carries. Needs no client, so it is testable on its own.
@@ -194,6 +251,26 @@ impl EventSink {
     }
 }
 
+/// Longest wait for the participants of a group.
+const ADMIN_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Ask WhatsApp whether the sender of a group message is one of its admins.
+async fn is_group_admin(client: &Client, source: &MessageSource) -> anyhow::Result<bool> {
+    let group = client.groups().get_metadata(&source.chat).await?;
+    Ok(admins_include(&group.participants, source))
+}
+
+/// The group and the message may each name a person by phone number or LID.
+fn admins_include(participants: &[GroupParticipant], source: &MessageSource) -> bool {
+    let sender = [Some(&source.sender), source.sender_alt.as_ref()];
+    participants.iter().filter(|p| p.is_admin).any(|admin| {
+        [Some(&admin.jid), admin.phone_number.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|jid| sender.into_iter().flatten().any(|s| s.is_same_user_as(jid)))
+    })
+}
+
 /// Events a caller waiting for the connection to come up cares about.
 fn is_connection_state(event: &Event) -> bool {
     matches!(
@@ -208,4 +285,41 @@ fn is_connection_state(event: &Event) -> bool {
             | Event::TemporaryBan(_)
             | Event::ConnectFailure(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_admin_is_known_by_either_address() {
+        let jid = |jid: &str| jid.parse::<wa_rs::Jid>().unwrap();
+        let member = |lid: &str, phone: &str, is_admin| GroupParticipant {
+            jid: jid(lid),
+            phone_number: Some(jid(phone)),
+            is_admin,
+        };
+        let group = [
+            member("111@lid", "33611111111@s.whatsapp.net", true),
+            member("222@lid", "33622222222@s.whatsapp.net", false),
+        ];
+        let from = |sender: &str, alt: Option<&str>| MessageSource {
+            sender: jid(sender),
+            sender_alt: alt.map(jid),
+            ..Default::default()
+        };
+        for (sender, alt, expected) in [
+            ("111:3@lid", None, true),
+            ("33611111111@s.whatsapp.net", None, true),
+            ("999@lid", Some("33611111111@s.whatsapp.net"), true),
+            ("222@lid", None, false),
+            ("333@lid", None, false),
+        ] {
+            assert_eq!(
+                admins_include(&group, &from(sender, alt)),
+                expected,
+                "{sender}"
+            );
+        }
+    }
 }
