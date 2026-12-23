@@ -259,7 +259,7 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         Command::Sync(args) => args.is_status(),
         // Exhaustive on purpose: a new command must be classified here, not
         // proxied by default.
-        Command::Setup
+        Command::Setup(_)
         | Command::Send(_)
         | Command::Reply(_)
         | Command::Forward(_)

@@ -5,6 +5,8 @@ use std::str::FromStr;
 use void_core::db::Database;
 use void_core::hooks::{Hook, HookRunSummary, Trigger};
 
+use crate::ui::{self, say};
+
 /// An enabled hook is stale when it has not run for this long while its
 /// trigger fired (new messages arrived, or a cron slot passed).
 const STALE_AFTER_SECS: i64 = 24 * 3600;
@@ -38,16 +40,20 @@ pub(crate) fn report(
     db: Option<&Database>,
     created_at: &dyn Fn(&str) -> Option<i64>,
 ) -> usize {
-    eprintln!();
+    if ui::styled() {
+        ui::section("Hooks");
+    } else {
+        eprintln!();
+    }
     let hooks = match hooks {
         Ok(hooks) => hooks,
         Err(e) => {
-            eprintln!("[!!] Hooks: cannot list hooks from {source}: {e}");
+            say!("[!!] Hooks: cannot list hooks from {source}: {e}");
             return 1;
         }
     };
     if hooks.is_empty() {
-        eprintln!("[--] Hooks: none configured in {source}");
+        say!("[--] Hooks: none configured in {source}");
         return 0;
     }
 
@@ -56,7 +62,7 @@ pub(crate) fn report(
         .unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
     let enabled = hooks.iter().filter(|h| h.enabled).count();
-    eprintln!(
+    say!(
         "Hooks: {} configured ({enabled} enabled) in {source}:",
         hooks.len()
     );
@@ -82,15 +88,15 @@ pub(crate) fn report(
                 "[!!]"
             }
         };
-        eprintln!(
+        say!(
             "  {tag} {} ({}) — {}",
             hook.name,
             trigger_label(&hook.trigger),
             last_run_label(last)
         );
         match verdict {
-            Verdict::Stale(reason) | Verdict::NotYet(reason) => eprintln!("       {reason}"),
-            Verdict::Disabled => eprintln!("       disabled"),
+            Verdict::Stale(reason) | Verdict::NotYet(reason) => ui::detail(7, &reason),
+            Verdict::Disabled => ui::detail(7, "disabled"),
             Verdict::Ok => {}
         }
     }

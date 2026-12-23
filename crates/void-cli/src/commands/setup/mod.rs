@@ -23,7 +23,7 @@ mod wizard;
 #[cfg(test)]
 mod tests;
 
-use void_core::config::VoidConfig;
+use void_core::config::{ConnectionConfig, VoidConfig};
 
 use crate::connectors;
 
@@ -31,10 +31,12 @@ use self::config_ui::{edit_config_file, show_configuration};
 use self::connection_menu::{
     add_connection, reauthenticate_connection, remove_connection, rename_connection,
 };
-use self::prompt::select;
+use self::prompt::{back_is_no, select};
 use self::wizard::{exit_setup, run_full_wizard};
+use crate::ui::{self, say};
 
 pub async fn run() -> anyhow::Result<()> {
+    ui::use_pages();
     crate::context::ensure_local_setup_allowed()?;
     let config_path = crate::context::client_config_path();
 
@@ -47,7 +49,9 @@ pub async fn run() -> anyhow::Result<()> {
     std::fs::create_dir_all(&store_path)?;
 
     loop {
-        show_menu_header(&cfg);
+        if !ui::interactive() {
+            show_menu_header(&cfg);
+        }
 
         let options = if cfg.connections.is_empty() {
             vec![
@@ -70,12 +74,21 @@ pub async fn run() -> anyhow::Result<()> {
             ]
         };
 
-        if cfg.connections.is_empty() {
-            eprintln!("No connections configured yet. Run the full setup wizard to get started.");
-            eprintln!();
+        if cfg.connections.is_empty() && !ui::interactive() {
+            say!("No connections configured yet. Run the full setup wizard to get started.");
+            say!();
         }
 
-        let choice = select("What would you like to do?", &options)?;
+        let question = "What would you like to do?";
+        let answer = if ui::interactive() {
+            ui::home("setup", connection_lines(&cfg), question, &options)
+        } else {
+            select(question, &options)
+        };
+        let choice = match answer {
+            Err(e) if e.is::<prompt::Back>() => options.len() - 1,
+            other => other?,
+        };
 
         let action_idx = if cfg.connections.is_empty() {
             match choice {
@@ -92,30 +105,39 @@ pub async fn run() -> anyhow::Result<()> {
 
         match action_idx {
             1 => {
+                ui::page("setup › Add a connection")?;
                 let result = add_connection(&mut cfg, &store_path).await;
                 cfg.save(&config_path)?;
                 match result {
-                    Ok(()) => eprintln!("\nConfiguration saved."),
+                    Ok(()) => say!("\nConfiguration saved."),
                     Err(e) if e.is::<prompt::StdinClosed>() => return Err(e),
-                    Err(e) => eprintln!("\n  ✗ Setup failed: {e:#}"),
+                    Err(e) if e.is::<prompt::Back>() => {}
+                    Err(e) => say!("\n  ✗ Setup failed: {e:#}"),
                 }
             }
             2 => {
-                if remove_connection(&mut cfg, &store_path)? {
+                ui::page("setup › Remove a connection")?;
+                if back_is_no(remove_connection(&mut cfg, &store_path))? {
                     cfg.save(&config_path)?;
-                    eprintln!("\nConnection removed. Configuration saved.");
+                    say!("\nConnection removed. Configuration saved.");
                 }
             }
             3 => {
-                if rename_connection(&mut cfg, &store_path)? {
+                ui::page("setup › Rename a connection")?;
+                if back_is_no(rename_connection(&mut cfg, &store_path))? {
                     cfg.save(&config_path)?;
-                    eprintln!("\nConnection renamed. Configuration saved.");
+                    say!("\nConnection renamed. Configuration saved.");
                 }
             }
             4 => {
-                reauthenticate_connection(&mut cfg, &config_path, &store_path).await?;
+                ui::page("setup › Re-authenticate")?;
+                match reauthenticate_connection(&mut cfg, &config_path, &store_path).await {
+                    Err(e) if e.is::<prompt::Back>() => {}
+                    other => other?,
+                }
             }
             5 => {
+                ui::page("setup › Configuration")?;
                 show_configuration(&config_path, &cfg);
             }
             6 => {
@@ -132,31 +154,52 @@ pub async fn run() -> anyhow::Result<()> {
             _ => {}
         }
 
-        eprintln!();
+        say!();
     }
 }
 
 fn warn_invalid_connections(cfg: &VoidConfig) {
     if let Err(e) = connectors::validate_all_connections(cfg) {
-        eprintln!("Warning: invalid connection settings in config: {e}");
-        eprintln!("Fix settings in config.toml or remove broken [[connections]] entries.");
-        eprintln!();
+        say!("Warning: invalid connection settings in config: {e}");
+        say!("Fix settings in config.toml or remove broken [[connections]] entries.");
+        say!();
     }
 }
 
 fn show_menu_header(cfg: &VoidConfig) {
-    eprintln!("╔══════════════════════════════════════════════╗");
-    eprintln!("║              Void — Setup                    ║");
-    eprintln!("╚══════════════════════════════════════════════╝");
-    eprintln!();
+    say!("╔══════════════════════════════════════════════╗");
+    say!("║              Void — Setup                    ║");
+    say!("╚══════════════════════════════════════════════╝");
+    say!();
 
     if cfg.connections.is_empty() {
-        eprintln!("Current connections: (none)");
+        say!("Current connections: (none)");
     } else {
-        eprintln!("Current connections:");
-        for acc in &cfg.connections {
-            eprintln!("  • {} ({})", acc.id, acc.connector_type);
-        }
+        say!("Current connections:");
+        list_connections(cfg);
     }
-    eprintln!();
+    say!();
+}
+
+fn list_connections(cfg: &VoidConfig) {
+    if ui::styled() {
+        for l in connection_lines(cfg) {
+            eprintln!("{l}");
+        }
+        return;
+    }
+    for c in &cfg.connections {
+        eprintln!("  • {} ({})", c.id, c.connector_type);
+    }
+}
+
+fn connection_lines(cfg: &VoidConfig) -> Vec<String> {
+    let names = cfg.connections.iter().map(|c| ui::width(&c.id)).max();
+    let line = |c: &ConnectionConfig| {
+        ui::connection_line(&c.id, c.connector_type.as_str(), names.unwrap_or(0))
+    };
+    match cfg.connections.is_empty() {
+        true => vec![format!("{}No connections yet.", ui::MARGIN)],
+        false => cfg.connections.iter().map(line).collect(),
+    }
 }

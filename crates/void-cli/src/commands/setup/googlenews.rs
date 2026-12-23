@@ -5,23 +5,22 @@ use void_core::models::ConnectorType;
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{prompt, prompt_default};
+use crate::ui::{self, say};
 
 pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
-    eprintln!("📰  GOOGLE NEWS");
-    eprintln!();
-    eprintln!("Monitors Google News for articles matching your keywords.");
-    eprintln!("Matching articles appear in your inbox (read-only, no auth needed).");
+    ui::service(void_googlenews::CONNECTOR_ID, "📰  GOOGLE NEWS")?;
+    say!();
+    say!("Monitors Google News for articles matching your keywords.");
+    say!("Matching articles appear in your inbox (read-only, no auth needed).");
 
     let gn_type = ConnectorType::from_static(void_googlenews::CONNECTOR_ID);
     let Some(slot) = begin_setup(cfg, gn_type, "Google News", add_only)? else {
         return Ok(());
     };
 
-    eprintln!();
-    eprintln!("Enter keywords to watch (comma-separated).");
-    eprintln!(
-        "Each keyword triggers its own Google News search; matching articles land in your inbox."
-    );
+    say!();
+    say!("Enter keywords to watch (comma-separated).");
+    say!("Each keyword triggers its own Google News search; matching articles land in your inbox.");
     let kw_input = prompt("Keywords: ")?;
     let keywords: Vec<String> = kw_input
         .split(',')
@@ -29,13 +28,13 @@ pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
         .filter(|s| !s.is_empty())
         .collect();
 
-    eprintln!();
-    eprintln!("Recency window — only ingest articles published within this window.");
-    eprintln!("Examples: 24h, 7d. Leave empty for no limit.");
+    say!();
+    say!("Recency window — only ingest articles published within this window.");
+    say!("Examples: 24h, 7d. Leave empty for no limit.");
     let when = prompt_default("Recency", "7d")?.trim().to_lowercase();
 
-    eprintln!();
-    eprintln!("Edition — UI language (hl) and country (gl), e.g. fr/FR or en/US.");
+    say!();
+    say!("Edition — UI language (hl) and country (gl), e.g. fr/FR or en/US.");
     let language = prompt_default("Language", "fr")?.trim().to_lowercase();
     let country = prompt_default("Country", "FR")?.trim().to_uppercase();
 
@@ -55,6 +54,6 @@ pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
     };
 
     finish_setup(cfg, slot, connection);
-    eprintln!("  ✓ Google News configured (no authentication needed).");
+    say!("  ✓ Google News configured (no authentication needed).");
     Ok(())
 }

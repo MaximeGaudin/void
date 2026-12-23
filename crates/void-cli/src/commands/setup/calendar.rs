@@ -8,16 +8,17 @@ use void_core::models::ConnectorType;
 
 use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{confirm, confirm_default_yes, prompt, prompt_default};
+use crate::ui::{self, say};
 
 pub(crate) async fn setup_calendar(
     cfg: &mut VoidConfig,
     store_path: &Path,
     add_only: bool,
 ) -> anyhow::Result<()> {
-    eprintln!("📅  GOOGLE CALENDAR");
-    eprintln!();
-    eprintln!("Syncs your Google Calendar events. Lets you view today's agenda,");
-    eprintln!("this week's schedule, and upcoming events from the CLI.");
+    ui::service(void_calendar::CONNECTOR_ID, "📅  GOOGLE CALENDAR")?;
+    say!();
+    say!("Syncs your Google Calendar events. Lets you view today's agenda,");
+    say!("this week's schedule, and upcoming events from the CLI.");
 
     let cal_type = ConnectorType::from_static(void_calendar::CONNECTOR_ID);
     let gmail_type = ConnectorType::from_static(void_gmail::CONNECTOR_ID);
@@ -25,7 +26,7 @@ pub(crate) async fn setup_calendar(
         return Ok(());
     };
 
-    eprintln!();
+    say!();
 
     let existing_custom_creds: Option<String> = cfg.connections.iter().find_map(|a| {
         if a.connector_type == gmail_type || a.connector_type == cal_type {
@@ -36,8 +37,8 @@ pub(crate) async fn setup_calendar(
     });
 
     let custom_creds = if let Some(ref existing_path) = existing_custom_creds {
-        eprintln!("You have a custom credentials file configured: {existing_path}");
-        eprintln!();
+        say!("You have a custom credentials file configured: {existing_path}");
+        say!();
         if confirm_default_yes("Reuse this credentials file?")? {
             Some(existing_path.clone())
         } else if confirm("Use built-in credentials instead?")? {
@@ -54,10 +55,10 @@ pub(crate) async fn setup_calendar(
         None
     };
 
-    eprintln!();
-    eprintln!("Which calendars should Void sync?");
-    eprintln!("Enter calendar IDs separated by commas.");
-    eprintln!("Use \"primary\" for your main calendar.");
+    say!();
+    say!("Which calendars should Void sync?");
+    say!("Enter calendar IDs separated by commas.");
+    say!("Use \"primary\" for your main calendar.");
     let cal_input = prompt_default("Calendar IDs", "primary")?;
     let calendar_ids: Vec<String> = cal_input
         .split(',')
@@ -80,14 +81,14 @@ pub(crate) async fn setup_calendar(
 
     if confirm_default_yes("Authenticate now? (opens browser for Google sign-in)")? {
         match authenticate_connection(&connection, store_path).await {
-            Ok(()) => eprintln!("  ✓ Calendar authenticated successfully."),
+            Ok(()) => say!("  ✓ Calendar authenticated successfully."),
             Err(e) => {
-                eprintln!("  ✗ Authentication failed: {e}");
-                eprintln!("    You can retry later with: void setup");
+                say!("  ✗ Authentication failed: {e}");
+                say!("    You can retry later with: void setup");
             }
         }
     } else {
-        eprintln!("  You can authenticate later with: void setup");
+        say!("  You can authenticate later with: void setup");
     }
 
     finish_setup(cfg, slot, connection);

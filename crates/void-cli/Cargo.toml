@@ -56,6 +56,10 @@ sha2 = { workspace = true }
 # Ed25519 verification of signed release checksums (`void update`); already
 # in the dependency tree through rustls.
 ring = "0.17"
+# Questions of `void setup` and `void doctor`; the crossterm version already
+# in the tree (QR codes).
+crossterm = "0.28"
+unicode-width = "0.2"
 
 [dev-dependencies]
 async-trait = { workspace = true }

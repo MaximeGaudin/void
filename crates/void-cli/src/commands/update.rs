@@ -6,7 +6,8 @@ use std::time::Duration;
 use clap::Args;
 use sha2::{Digest, Sha256};
 
-use crate::commands::setup::prompt::confirm_default_yes;
+use crate::commands::setup::prompt::{back_is_no, confirm_default_yes};
+use crate::ui::{self, say, UiArgs};
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const CHECKSUMS_ASSET_NAME: &str = "checksums.txt";
@@ -31,6 +32,8 @@ pub struct UpdateArgs {
     /// Install without prompting for confirmation
     #[arg(long, short = 'y')]
     pub yes: bool,
+    #[command(flatten)]
+    pub(crate) ui: UiArgs,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -454,13 +457,13 @@ fn running_daemon(store_path: &Path) -> Option<DaemonLaunch> {
         })
         .unwrap_or_default();
     if argv.is_empty() {
-        eprintln!("[warn] could not read the daemon's arguments; it will restart with defaults");
+        say!("[warn] could not read the daemon's arguments; it will restart with defaults");
     }
     Some(daemon_launch_from_argv(&argv))
 }
 
 fn restart_daemon(launch: &DaemonLaunch) -> anyhow::Result<()> {
-    eprintln!("Restarting sync daemon...");
+    say!("Restarting sync daemon...");
     let sync_args = crate::commands::sync::SyncArgs {
         connectors: launch.connectors.clone(),
         daemon: false,
@@ -476,27 +479,32 @@ fn restart_daemon(launch: &DaemonLaunch) -> anyhow::Result<()> {
 }
 
 pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
+    ui::title("update");
     let current = env!("CARGO_PKG_VERSION");
-    eprintln!("Current version: {current}");
+    say!("Current version: {current}");
 
-    let release = fetch_latest_release(Duration::from_secs(10)).await?;
+    let release = ui::busy(
+        "Looking for the latest release…",
+        fetch_latest_release(Duration::from_secs(10)),
+    )
+    .await?;
     let latest = release.tag_name.trim_start_matches('v').to_string();
 
     if latest == current {
-        eprintln!("Already up to date.");
+        ui::done("Already up to date.");
         return Ok(());
     }
     if !is_newer(&latest, current) {
-        eprintln!(
+        say!(
             "Running {current}, which is newer than the latest published release ({latest}). Nothing to do."
         );
         return Ok(());
     }
 
-    eprintln!("New version available: {latest}");
+    say!("New version available: {latest}");
 
     if is_homebrew_managed(&current_exe_resolved()?) {
-        eprintln!(
+        say!(
             "This void was installed via Homebrew. Run `brew upgrade void` instead of `void update`: \
              self-replacing a Homebrew-managed binary in place would leave `brew` thinking it still has \
              {current} installed, corrupting its bookkeeping on the next `brew upgrade`/`uninstall`."
@@ -505,7 +513,7 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
     }
 
     if args.check {
-        eprintln!("Run `void update` to install it.");
+        say!("Run `void update` to install it.");
         return Ok(());
     }
 
@@ -514,8 +522,12 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
             "stdin is not a terminal, so the update cannot be confirmed; re-run with `void update -y`"
         );
     }
-    if !args.yes && !confirm_default_yes(&format!("Update void {current} -> {latest}?"))? {
-        eprintln!("Update cancelled.");
+    if !args.yes
+        && !back_is_no(confirm_default_yes(&format!(
+            "Update void {current} -> {latest}?"
+        )))?
+    {
+        say!("Update cancelled.");
         return Ok(());
     }
 
@@ -532,15 +544,15 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
         .find(|a| a.name == asset_name)
         .ok_or_else(|| anyhow::anyhow!("release {latest} has no asset named {asset_name}"))?;
 
-    eprintln!("Downloading {asset_name}...");
+    if !ui::styled() {
+        eprintln!("Downloading {asset_name}...");
+    }
     let client = http_client(Duration::from_secs(120))?;
-    let archive_bytes = client
-        .get(&asset.browser_download_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let download = async {
+        let response = client.get(&asset.browser_download_url).send().await?;
+        response.error_for_status()?.bytes().await
+    };
+    let archive_bytes = ui::busy(&format!("Downloading {asset_name}…"), download).await?;
 
     let checksums = download_asset(&client, &release, CHECKSUMS_ASSET_NAME)
         .await?
@@ -557,9 +569,9 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
         RELEASE_SIGNING_PUBLIC_KEY,
     )?;
     if RELEASE_SIGNING_PUBLIC_KEY.is_some() {
-        eprintln!("Signature and checksum verified.");
+        ui::done("Signature and checksum verified.");
     } else {
-        eprintln!("Checksum verified.");
+        ui::done("Checksum verified.");
     }
 
     let install_dir = current_exe_resolved()?
@@ -597,15 +609,15 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
     let installed = install_binary(staged, &target);
     drop(work_dir);
     if installed.is_ok() {
-        eprintln!("Updated to void {latest}.");
+        ui::done(&format!("Updated to void {latest}."));
     }
 
     // Restart on every path: after a failed install the old binary is still
     // in place and must keep syncing.
     if let Some(launch) = daemon {
         if let Err(e) = restart_daemon(&launch) {
-            eprintln!("[warn] could not restart the sync daemon: {e}");
-            eprintln!("       Start it again with `void sync --daemon`.");
+            say!("[warn] could not restart the sync daemon: {e}");
+            say!("       Start it again with `void sync --daemon`.");
         }
     }
 

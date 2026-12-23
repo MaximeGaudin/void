@@ -6,17 +6,18 @@ use void_core::config::{
 use void_core::models::ConnectorType;
 
 use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{confirm_default_yes, confirm_typed, prompt, prompt_secret, separator};
+use super::prompt::{confirm_default_yes, confirm_typed, prompt, prompt_secret, separator, Back};
+use crate::ui::{self, say};
 
 pub(crate) async fn setup_slack(
     cfg: &mut VoidConfig,
     store_path: &Path,
     add_only: bool,
 ) -> anyhow::Result<()> {
-    eprintln!("💬  SLACK");
-    eprintln!();
-    eprintln!("Connects a Slack workspace. Void syncs your channels, DMs,");
-    eprintln!("and lets you search and reply from the CLI.");
+    ui::service(void_slack::CONNECTOR_ID, "💬  SLACK")?;
+    say!();
+    say!("Connects a Slack workspace. Void syncs your channels, DMs,");
+    say!("and lets you search and reply from the CLI.");
 
     let slack_type = ConnectorType::from_static(void_slack::CONNECTOR_ID);
     let Some(slot) = begin_setup(cfg, slack_type, "Slack", add_only)? else {
@@ -24,133 +25,141 @@ pub(crate) async fn setup_slack(
     };
 
     // ── Critical warning: User mode, not Bot mode ───────────────────────
-    eprintln!();
-    eprintln!("┌─────────────────────────────────────────────────────────┐");
-    eprintln!("│                    ⚠️  IMPORTANT  ⚠️                     │");
-    eprintln!("├─────────────────────────────────────────────────────────┤");
-    eprintln!("│  ALL Slack app settings must be configured for USER     │");
-    eprintln!("│  tokens, NOT bot tokens.                                │");
-    eprintln!("│                                                         │");
-    eprintln!("│  This means:                                            │");
-    eprintln!("│  • Add scopes under \"User Token Scopes\"                 │");
-    eprintln!("│    (NOT \"Bot Token Scopes\")                             │");
-    eprintln!("│  • Subscribe to events under \"on behalf of users\"       │");
-    eprintln!("│    (NOT \"bot events\")                                   │");
-    eprintln!("│                                                         │");
-    eprintln!("│  Why? Void acts as YOU — it reads and sends messages    │");
-    eprintln!("│  with your identity. No need to invite a bot to every   │");
-    eprintln!("│  channel. You get access to everything you can see.     │");
-    eprintln!("└─────────────────────────────────────────────────────────┘");
-    eprintln!();
+    ui::note(
+        "Important: user tokens, not bot tokens",
+        &[
+            "Everything in the Slack app must be set for USER tokens:",
+            "• add scopes under \"User Token Scopes\", not \"Bot Token Scopes\"",
+            "• subscribe to events \"on behalf of users\", not \"bot events\"",
+            "",
+            "Void acts as you: it reads and sends messages with your identity, and sees",
+            "everything you see, without a bot to invite to every channel.",
+        ],
+    );
 
     if !confirm_typed("Please confirm you understand the above.", "user not bot")? {
-        eprintln!("  Slack setup skipped.");
+        say!("  Slack setup skipped.");
         return Ok(());
     }
 
     // ── Step 1: Create the Slack App ────────────────────────────────────
     separator();
-    eprintln!("STEP 1 — Create a Slack App");
-    eprintln!();
-    eprintln!("  1. Go to https://api.slack.com/apps");
-    eprintln!("  2. Click \"Create New App\" > \"From scratch\"");
-    eprintln!("  3. Pick a name (e.g. \"Void\") and select your workspace");
-    eprintln!();
+    ui::step(1, 6, "Create a Slack App", "STEP 1 — Create a Slack App");
+    say!();
+    say!("  1. Go to https://api.slack.com/apps");
+    say!("  2. Click \"Create New App\" > \"From scratch\"");
+    say!("  3. Pick a name (e.g. \"Void\") and select your workspace");
+    say!();
     if !confirm_default_yes("Done? Continue to next step")? {
-        eprintln!("  Slack setup skipped.");
+        say!("  Slack setup skipped.");
         return Ok(());
     }
 
     // ── Step 2: User Token Scopes ───────────────────────────────────────
     separator();
-    eprintln!("STEP 2 — Add User Token Scopes");
-    eprintln!();
-    eprintln!("  Go to \"OAuth & Permissions\" in your app settings.");
-    eprintln!("  Scroll down to \"User Token Scopes\" (NOT Bot Token Scopes!).");
-    eprintln!("  Add ALL of the following scopes:");
-    eprintln!();
-    eprintln!("    channels:history    — View messages in public channels");
-    eprintln!("    channels:read       — View basic channel info");
-    eprintln!("    chat:write          — Send messages as you");
-    eprintln!("    files:write         — Upload and share files");
-    eprintln!("    groups:history      — View messages in private channels");
-    eprintln!("    groups:read         — View basic info about private channels");
-    eprintln!("    im:history          — View messages in DMs");
-    eprintln!("    im:read             — View basic info about DMs");
-    eprintln!("    mpim:history        — View messages in group DMs");
-    eprintln!("    mpim:read           — View basic info about group DMs");
-    eprintln!("    reactions:read      — View emoji reactions");
-    eprintln!("    reactions:write     — Add emoji reactions");
-    eprintln!("    search:read         — Search workspace content (Saved for Later)");
-    eprintln!("    users:read          — View people in the workspace");
-    eprintln!();
+    ui::step(
+        2,
+        6,
+        "Add User Token Scopes",
+        "STEP 2 — Add User Token Scopes",
+    );
+    say!();
+    say!("  Go to \"OAuth & Permissions\" in your app settings.");
+    say!("  Scroll down to \"User Token Scopes\" (NOT Bot Token Scopes!).");
+    say!("  Add ALL of the following scopes:");
+    say!();
+    say!("    channels:history    — View messages in public channels");
+    say!("    channels:read       — View basic channel info");
+    say!("    chat:write          — Send messages as you");
+    say!("    files:write         — Upload and share files");
+    say!("    groups:history      — View messages in private channels");
+    say!("    groups:read         — View basic info about private channels");
+    say!("    im:history          — View messages in DMs");
+    say!("    im:read             — View basic info about DMs");
+    say!("    mpim:history        — View messages in group DMs");
+    say!("    mpim:read           — View basic info about group DMs");
+    say!("    reactions:read      — View emoji reactions");
+    say!("    reactions:write     — Add emoji reactions");
+    say!("    search:read         — Search workspace content (Saved for Later)");
+    say!("    users:read          — View people in the workspace");
+    say!();
     if !confirm_default_yes("Done? Continue to next step")? {
-        eprintln!("  Slack setup skipped.");
+        say!("  Slack setup skipped.");
         return Ok(());
     }
 
     // ── Step 3: Enable Socket Mode ──────────────────────────────────────
     separator();
-    eprintln!("STEP 3 — Enable Socket Mode");
-    eprintln!();
-    eprintln!("  Go to \"Socket Mode\" in the left sidebar.");
-    eprintln!("  Toggle \"Enable Socket Mode\" ON.");
-    eprintln!("  When prompted, create an app-level token:");
-    eprintln!("    • Name it anything (e.g. \"void-socket\")");
-    eprintln!("    • Add the scope: connections:write");
-    eprintln!("    • Click \"Generate\"");
-    eprintln!("  Save this token — it starts with xapp-");
-    eprintln!();
+    ui::step(3, 6, "Enable Socket Mode", "STEP 3 — Enable Socket Mode");
+    say!();
+    say!("  Go to \"Socket Mode\" in the left sidebar.");
+    say!("  Toggle \"Enable Socket Mode\" ON.");
+    say!("  When prompted, create an app-level token:");
+    say!("    • Name it anything (e.g. \"void-socket\")");
+    say!("    • Add the scope: connections:write");
+    say!("    • Click \"Generate\"");
+    say!("  Save this token — it starts with xapp-");
+    say!();
     if !confirm_default_yes("Done? Continue to next step")? {
-        eprintln!("  Slack setup skipped.");
+        say!("  Slack setup skipped.");
         return Ok(());
     }
 
     // ── Step 4: Event Subscriptions ─────────────────────────────────────
     separator();
-    eprintln!("STEP 4 — Subscribe to Events (on behalf of users)");
-    eprintln!();
-    eprintln!("  Go to \"Event Subscriptions\" in the left sidebar.");
-    eprintln!("  Toggle \"Enable Events\" ON.");
-    eprintln!("  Expand \"Subscribe to events on behalf of users\"");
-    eprintln!("  (NOT \"Subscribe to bot events\"!)");
-    eprintln!("  Add these events:");
-    eprintln!();
-    eprintln!("    message.channels    — Messages in public channels");
-    eprintln!("    message.groups      — Messages in private channels");
-    eprintln!("    message.im          — Messages in DMs");
-    eprintln!("    message.mpim        — Messages in group DMs");
-    eprintln!();
-    eprintln!("  Click \"Save Changes\" at the bottom.");
-    eprintln!();
+    ui::step(
+        4,
+        6,
+        "Subscribe to Events (on behalf of users)",
+        "STEP 4 — Subscribe to Events (on behalf of users)",
+    );
+    say!();
+    say!("  Go to \"Event Subscriptions\" in the left sidebar.");
+    say!("  Toggle \"Enable Events\" ON.");
+    say!("  Expand \"Subscribe to events on behalf of users\"");
+    say!("  (NOT \"Subscribe to bot events\"!)");
+    say!("  Add these events:");
+    say!();
+    say!("    message.channels    — Messages in public channels");
+    say!("    message.groups      — Messages in private channels");
+    say!("    message.im          — Messages in DMs");
+    say!("    message.mpim        — Messages in group DMs");
+    say!();
+    say!("  Click \"Save Changes\" at the bottom.");
+    say!();
     if !confirm_default_yes("Done? Continue to next step")? {
-        eprintln!("  Slack setup skipped.");
+        say!("  Slack setup skipped.");
         return Ok(());
     }
 
     // ── Step 5: Install & collect tokens ────────────────────────────────
     separator();
-    eprintln!("STEP 5 — Install the App & Collect Tokens");
-    eprintln!();
-    eprintln!("  Go to \"Install App\" in the left sidebar and install to your workspace.");
-    eprintln!("  (If already installed, click \"Reinstall to Workspace\" to apply scope changes,");
-    eprintln!("   including search:read for Saved for Later sync.)");
-    eprintln!();
-    eprintln!("  You need two tokens:");
-    eprintln!("  • User OAuth Token (xoxp-...)  →  found under \"OAuth & Permissions\"");
-    eprintln!("  • App-Level Token   (xapp-...)  →  found under \"Basic Information\"");
-    eprintln!("                                      > \"App-Level Tokens\"");
-    eprintln!();
+    ui::step(
+        5,
+        6,
+        "Install the App & Collect Tokens",
+        "STEP 5 — Install the App & Collect Tokens",
+    );
+    say!();
+    say!("  Go to \"Install App\" in the left sidebar and install to your workspace.");
+    say!("  (If already installed, click \"Reinstall to Workspace\" to apply scope changes,");
+    say!("   including search:read for Saved for Later sync.)");
+    say!();
+    say!("  You need two tokens:");
+    say!("  • User OAuth Token (xoxp-...)  →  found under \"OAuth & Permissions\"");
+    say!("  • App-Level Token   (xapp-...)  →  found under \"Basic Information\"");
+    say!("                                      > \"App-Level Tokens\"");
+    say!();
 
     let user_token = prompt_secret("User OAuth Token (xoxp-...): ")?;
     if user_token.is_empty() {
-        eprintln!("  Skipped (no token provided).");
+        say!("  Skipped (no token provided).");
         return Ok(());
     }
 
     let app_token = prompt_secret("App-Level Token  (xapp-...): ")?;
     if app_token.is_empty() {
-        eprintln!("  Skipped (no token provided).");
+        say!("  Skipped (no token provided).");
         return Ok(());
     }
 
@@ -168,57 +177,76 @@ pub(crate) async fn setup_slack(
     };
 
     if confirm_default_yes("Verify tokens now?")? {
-        match authenticate_connection(&connection, store_path).await {
-            Ok(()) => eprintln!("  ✓ Slack tokens verified successfully."),
+        match ui::busy(
+            "Checking the tokens with Slack…",
+            authenticate_connection(&connection, store_path),
+        )
+        .await
+        {
+            Ok(()) => say!("  ✓ Slack tokens verified successfully."),
             Err(e) => {
-                eprintln!("  ✗ Verification failed: {e}");
-                eprintln!("    Check your tokens and retry with: void setup");
+                say!("  ✗ Verification failed: {e}");
+                say!("    Check your tokens and retry with: void setup");
             }
         }
     } else {
-        eprintln!("  You can verify later with: void setup");
+        say!("  You can verify later with: void setup");
     }
 
     // ── Step 6 (optional): Auto-repair Event Subscriptions ───────────
     separator();
-    eprintln!("STEP 6 (optional) — Auto-repair Event Subscriptions");
-    eprintln!();
-    eprintln!("  Slack may disable your event subscriptions if void is not");
-    eprintln!("  running for a while. To let void auto-repair them on each");
-    eprintln!("  sync, provide your App ID and a Config Refresh Token.");
-    eprintln!();
-    eprintln!("  1. Your App ID is shown above (from \"Basic Information\" >");
-    eprintln!("     \"App Credentials\"). It looks like A0123ABC456.");
-    eprintln!("  2. Go to https://api.slack.com/apps (the main apps list).");
-    eprintln!("     Scroll DOWN past your list of apps — below the app list");
-    eprintln!("     you'll find a section called \"Your App Configuration Tokens\".");
-    eprintln!("     Click \"Generate Token\" and select your workspace.");
-    eprintln!("     Copy the Refresh Token (starts with xoxe-).");
-    eprintln!();
+    ui::step(
+        6,
+        6,
+        "Auto-repair Event Subscriptions (optional)",
+        "STEP 6 (optional) — Auto-repair Event Subscriptions",
+    );
+    say!();
+    say!("  Slack may disable your event subscriptions if void is not");
+    say!("  running for a while. To let void auto-repair them on each");
+    say!("  sync, provide your App ID and a Config Refresh Token.");
+    say!();
+    say!("  1. Your App ID is shown above (from \"Basic Information\" >");
+    say!("     \"App Credentials\"). It looks like A0123ABC456.");
+    say!("  2. Go to https://api.slack.com/apps (the main apps list).");
+    say!("     Scroll DOWN past your list of apps — below the app list");
+    say!("     you'll find a section called \"Your App Configuration Tokens\".");
+    say!("     Click \"Generate Token\" and select your workspace.");
+    say!("     Copy the Refresh Token (starts with xoxe-).");
+    say!();
 
-    if confirm_default_yes("Set up auto-repair?")? {
-        let input_app_id = prompt("App ID (e.g. A012ABCD0A0): ")?;
-        if !input_app_id.is_empty() {
-            let refresh_token = prompt_secret("Config Refresh Token (xoxe-...): ")?;
-            if !refresh_token.is_empty() {
-                settings_set_opt_string(&mut connection.settings, "app_id", Some(input_app_id));
-                settings_set_opt_string(
-                    &mut connection.settings,
-                    "config_refresh_token",
-                    Some(refresh_token),
-                );
-                eprintln!("  ✓ Auto-repair configured. Event subscriptions will be");
-                eprintln!("    checked and restored automatically on each `void sync`.");
-            } else {
-                eprintln!("  Skipped (no refresh token provided).");
-            }
-        } else {
-            eprintln!("  Skipped (no App ID provided).");
+    match ask_auto_repair() {
+        Ok(Some((app_id, refresh_token))) => {
+            settings_set_opt_string(&mut connection.settings, "app_id", Some(app_id));
+            settings_set_opt_string(
+                &mut connection.settings,
+                "config_refresh_token",
+                Some(refresh_token),
+            );
+            say!("  ✓ Auto-repair configured. Event subscriptions will be");
+            say!("    checked and restored automatically on each `void sync`.");
         }
-    } else {
-        eprintln!("  Skipped. You can configure this later in config.toml.");
+        Ok(None) => say!("  Skipped. You can configure this later in config.toml."),
+        // The tokens given above must not be lost with this optional step.
+        Err(e) if e.is::<Back>() => {
+            say!("  Skipped. You can configure this later in config.toml.");
+        }
+        Err(e) => return Err(e),
     }
 
     finish_setup(cfg, slot, connection);
     Ok(())
+}
+
+/// App ID and config refresh token, or `None` without both.
+fn ask_auto_repair() -> anyhow::Result<Option<(String, String)>> {
+    if !confirm_default_yes("Set up auto-repair?")? {
+        return Ok(None);
+    }
+    let app_id = prompt("App ID (e.g. A012ABCD0A0): ")?;
+    if app_id.is_empty() {
+        return Ok(None);
+    }
+    let refresh_token = prompt_secret("Config Refresh Token (xoxe-...): ")?;
+    Ok((!refresh_token.is_empty()).then_some((app_id, refresh_token)))
 }

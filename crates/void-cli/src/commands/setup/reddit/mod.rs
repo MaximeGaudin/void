@@ -8,16 +8,17 @@ use void_core::models::ConnectorType;
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{confirm_default_yes, prompt, prompt_default, prompt_secret};
+use crate::ui::{self, say};
 
 pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
-    eprintln!("🔶  REDDIT");
-    eprintln!();
-    eprintln!("Monitors Reddit subreddits for posts matching your keywords.");
-    eprintln!("Matching posts appear in your inbox. Enable commenting to sync");
-    eprintln!("thread comments and reply from the CLI.");
-    eprintln!();
-    eprintln!("Create a Reddit \"web\" app at https://www.reddit.com/prefs/apps");
-    eprintln!(
+    ui::service(void_reddit::CONNECTOR_ID, "🔶  REDDIT")?;
+    say!();
+    say!("Monitors Reddit subreddits for posts matching your keywords.");
+    say!("Matching posts appear in your inbox. Enable commenting to sync");
+    say!("thread comments and reply from the CLI.");
+    say!();
+    say!("Create a Reddit \"web\" app at https://www.reddit.com/prefs/apps");
+    say!(
         "with redirect URI {oauth_uri}.",
         oauth_uri = oauth::REDIRECT_URI
     );
@@ -27,23 +28,23 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
         return Ok(());
     };
 
-    eprintln!();
+    say!();
     let client_id = prompt("Reddit client ID: ")?;
     if client_id.trim().is_empty() {
-        eprintln!("  Skipped (no client ID provided).");
+        say!("  Skipped (no client ID provided).");
         return Ok(());
     }
 
-    eprintln!();
+    say!();
     let client_secret = prompt_secret("Reddit client secret: ")?;
     if client_secret.trim().is_empty() {
-        eprintln!("  Skipped (no client secret provided).");
+        say!("  Skipped (no client secret provided).");
         return Ok(());
     }
 
-    eprintln!();
-    eprintln!("Enter subreddits to watch (comma-separated, without r/ prefix).");
-    eprintln!("Example: rust, programming, startups");
+    say!();
+    say!("Enter subreddits to watch (comma-separated, without r/ prefix).");
+    say!("Example: rust, programming, startups");
     let sub_input = prompt("Subreddits: ")?;
     let subreddits: Vec<String> = sub_input
         .split(',')
@@ -51,14 +52,14 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
         .filter(|s| !s.is_empty())
         .collect();
     if subreddits.is_empty() {
-        eprintln!("  Skipped (no subreddit provided).");
+        say!("  Skipped (no subreddit provided).");
         return Ok(());
     }
 
-    eprintln!();
-    eprintln!("Enter keywords to watch (comma-separated).");
-    eprintln!("Posts whose title contains any of these keywords will land in your inbox.");
-    eprintln!("Leave empty to get all posts above the minimum score.");
+    say!();
+    say!("Enter keywords to watch (comma-separated).");
+    say!("Posts whose title contains any of these keywords will land in your inbox.");
+    say!("Leave empty to get all posts above the minimum score.");
     let kw_input = prompt("Keywords: ")?;
     let keywords: Vec<String> = kw_input
         .split(',')
@@ -66,8 +67,8 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
         .filter(|s| !s.is_empty())
         .collect();
 
-    eprintln!();
-    eprintln!("Minimum score (upvotes) for a post to appear in your inbox.");
+    say!();
+    say!("Minimum score (upvotes) for a post to appear in your inbox.");
     let min_score_input = prompt_default("Minimum score", "50")?;
     let min_score: u32 = min_score_input.parse().unwrap_or(50);
 
@@ -76,12 +77,12 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     )? {
         match oauth::obtain_refresh_token(&client_id, &client_secret).await {
             Ok(token) => {
-                eprintln!("  ✓ Reddit commenting authorized.");
+                say!("  ✓ Reddit commenting authorized.");
                 Some(token)
             }
             Err(e) => {
-                eprintln!("  ✗ Reddit authorization failed: {e}");
-                eprintln!("    Continuing in read-only mode.");
+                say!("  ✗ Reddit authorization failed: {e}");
+                say!("    Continuing in read-only mode.");
                 None
             }
         }
@@ -107,6 +108,6 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     };
 
     finish_setup(cfg, slot, connection);
-    eprintln!("  ✓ Reddit configured.");
+    say!("  ✓ Reddit configured.");
     Ok(())
 }
