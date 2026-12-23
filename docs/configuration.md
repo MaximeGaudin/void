@@ -194,7 +194,7 @@ Per-type fields:
 | `hackernews` | — | `keywords` (default: `[]`), `min_score` (default: 0) |
 | `googlenews` | — | `keywords`, `when`, `language`, `country` |
 | `reddit` | `client_id`, `client_secret` | `refresh_token` (optional, enables commenting), `subreddits` (default: `[]`), `keywords` (default: `[]`), `min_score` (default: 0) |
-| `linkedin` | `api_key`, `dsn`, `account_id` (Unipile) | — |
+| `linkedin` | `api_key`, `dsn`, `account_id` (Unipile), or `mode = "browser"` alone, which `void setup` writes with the session it needs (see [Without Unipile](connectors.md#without-unipile-beta)) | — |
 | `github` | `token`, `username` | `reasons` (default: `["mention", "team_mention", "assign", "author", "comment"]`, see [GitHub](connectors.md#github)), `archive_marks_done` (default: `true`; `false` keeps the archive of void and the notifications of GitHub apart) |
 | `circleback` | `api_key` | `backfill_days` (default: 365), `include_transcript` (default: `true`) |
 | `withings` | `client_id`, `client_secret` | `streams` (default: all of `measures`, `activity`, `sleep`, `workouts`, `heart`, `devices`), `backfill_days` (default: 365) |
@@ -225,7 +225,11 @@ Everything lives locally under `store.path` — no external database, no Docker:
 | `void.db` | Main SQLite database (WAL mode), plus `void.db-shm` / `void.db-wal` |
 | `whatsapp-<connection-id>.db` | WhatsApp session |
 | `telegram-<connection-id>.json` | Telegram session |
-| `<connection-id>-token.json` | OAuth2 token cache (Gmail, Calendar) |
+| `linkedin-<connection-id>.cookies` | LinkedIn session, without Unipile, with a few files of the same name |
+| `<connection-id>-token.json` | OAuth2 token cache of Gmail |
+| `<connection-id>-calendar-token.json` | OAuth2 token cache of Calendar |
+| `<connection-id>-withings-token.json` | OAuth2 token cache of Withings |
+| `void-sync.log` | Log of the sync daemon |
 | `LOCK` | Single-instance lock: the running sync daemon holds an OS advisory lock on it (and writes its PID in it). A file left behind by a crash is harmless |
 
 The config file lives at the platform config path (above), separate from the store.
