@@ -562,7 +562,7 @@ pub(super) enum Synced {
     Read,
     /// Void does not understand some messages; they are read again later.
     Partly,
-    /// It could not be read several times: it is left alone for some hours.
+    /// It could not be read several times, or it is not for this walk.
     LeftAlone,
     /// The request failed; it is made again at the next poll.
     Failed,
@@ -1162,7 +1162,11 @@ impl Walk<'_> {
         let is_due = |rest: &Rest| is_mine(rest) && rest.is_due(self.memory);
         let has_rest = rests.iter().any(is_due);
         let is_partial = |rests: &[Rest]| rests.iter().any(|r| is_mine(r) && r.is_unreadable());
-        if history && (is_news || !first && !rewind && !has_rest) {
+        if is_news {
+            // Maybe not as far back: the next pass will tell.
+            return Ok(Synced::LeftAlone);
+        }
+        if history && !first && !rewind && !has_rest {
             return Ok(Synced::Unchanged);
         }
         let conv = self.store_conversation(conversation)?;
@@ -1292,6 +1296,28 @@ impl Walk<'_> {
         let stored = self.db.get_sync_state(self.connection_id, &key)?;
         let rests = stored.and_then(|json| serde_json::from_str(&json).ok());
         Ok(rests.unwrap_or_default())
+    }
+
+    /// Whether a conversation was not read back to `oldest`.
+    pub(super) fn has_history_left(&self, oldest: i64) -> anyhow::Result<bool> {
+        let is_left = |rest: &Rest| rest.history && !rest.is_unreadable();
+        for (connection, key, value) in self.db.list_sync_states()? {
+            if connection != self.connection_id {
+                continue;
+            }
+            let left = if key.starts_with(REST_KEY) {
+                serde_json::from_str::<Vec<Rest>>(&value).is_ok_and(|r| r.iter().any(is_left))
+            } else {
+                key.starts_with(FROM_KEY)
+                    && value
+                        .parse::<i64>()
+                        .is_ok_and(|from| from > oldest + HOUR_MS)
+            };
+            if left {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn set_rests(&self, id: &str, rests: &[Rest]) -> anyhow::Result<()> {

@@ -166,6 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, a comment that void does not understand no longer has all the comments of the post read again every two hours.
 - **LinkedIn** — without Unipile, when a part of the history cannot be read, void reads the lists again after one day, then two, four and seven, instead of every day.
 - **LinkedIn** — without Unipile, a conversation you read on LinkedIn some time after its last message is now read in void too, when it is among the recent ones that each poll lists.
+- **LinkedIn** — without Unipile, after `linkedin_backfill_days` was raised, the older messages of a conversation that got a new message or was archived while the history was read are no longer left out.
 - **LinkedIn** — without Unipile, a message that came just before a poll is no longer missed when the clock of the computer is late.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
 - **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.

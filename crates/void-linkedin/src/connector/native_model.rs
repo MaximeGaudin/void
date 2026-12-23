@@ -879,7 +879,12 @@ impl Story {
     async fn poll_for(&mut self, days: i64) {
         let end = lock(&self.world).now() + days * DAY_MS;
         while lock(&self.world).now() < end {
+            let before = lock(&self.world).requests;
             self.poll().await;
+            // Without anything to read, fewer polls: the test is over sooner.
+            let mut world = lock(&self.world);
+            let is_busy = world.requests > before + 6;
+            world.setup.interval_ms = if is_busy { HOUR_MS } else { 6 * HOUR_MS };
         }
     }
 
@@ -892,12 +897,8 @@ impl Story {
                 conv.fails_until = 0;
             }
             world.log("nothing happens any more");
-            // Fewer polls, to be over sooner.
-            world.setup.interval_ms = 2 * HOUR_MS;
         }
-        self.poll_for(2).await;
-        lock(&self.world).setup.interval_ms = 6 * HOUR_MS;
-        self.poll_for(SETTLE_DAYS - 2).await;
+        self.poll_for(SETTLE_DAYS).await;
         let missing = lock(&self.world).missing(self.backfill_days);
         if !missing.is_empty() {
             let what = format!("{} not stored: {missing:?}", missing.len());

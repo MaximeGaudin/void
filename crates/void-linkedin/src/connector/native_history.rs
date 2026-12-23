@@ -139,7 +139,9 @@ pub(super) async fn run(ctx: &Walk<'_>, backfill_days: u64) -> anyhow::Result<()
             pass.left_out
         );
     }
-    if !pass.complete {
+    // Of a conversation that came to a list once the pass had read it: the next
+    // one finds it.
+    if !pass.complete || ctx.has_history_left(oldest)? {
         // Again, but less and less often: it reads all the lists.
         let failed = ctx.number(INCOMPLETE_KEY)?.unwrap_or(0);
         ctx.set_number(INCOMPLETE_KEY, failed + 1)?;
