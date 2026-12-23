@@ -129,7 +129,11 @@ const fn text(
 
 const SETTINGS: &[Setting] = &[
     list("hackernews", "keywords", lowercase),
-    number("hackernews", "min_score", Some(100)),
+    number(
+        "hackernews",
+        "min_score",
+        Some(crate::connectors::hackernews::DEFAULT_MIN_SCORE),
+    ),
     list("googlenews", "keywords", lowercase),
     text("googlenews", "when", recency_window),
     text("googlenews", "language", |s| Ok(s.trim().to_lowercase())),
@@ -695,7 +699,7 @@ subreddits = ["rust"]
         );
         assert_eq!(
             edit(&path, "hn", "min_score", Edit::Clear).unwrap(),
-            json!(100)
+            json!(crate::connectors::hackernews::DEFAULT_MIN_SCORE)
         );
     }
 

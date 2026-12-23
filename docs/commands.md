@@ -268,7 +268,7 @@ Change a connection's settings without editing `config.toml` (comments and layou
 
 | Connector | Settings |
 |-----------|----------|
-| `hackernews` | `keywords` (list), `min_score` (default 100) |
+| `hackernews` | `keywords` (list), `min_score` (default 0: every story; `void setup` suggests 100) |
 | `googlenews` | `keywords` (list), `when` (`24h`, `7d`, ...: a number and `h`/`d`/`m`/`y`; empty = no limit), `language`, `country` |
 | `reddit` | `subreddits` (list, at least one), `keywords` (list), `min_score` |
 | `github` | `username`, `reasons` (list; `clear` restores the default) |
