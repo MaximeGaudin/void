@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Snooze** — a snoozed message older than `retention_days` is no longer deleted before it comes back. A Gmail mail older than 15 days was lost as soon as it was snoozed. It is kept until `retention_days` after its return.
 - **Snooze** — deleting a snoozed message on Slack or Telegram removes its snooze from `void snooze list`, and a message whose id changed can be unsnoozed.
+- **Setup** — renaming a connection keeps the pictures of its contacts and, for WhatsApp, which ids are the same person: such a contact could get a second conversation.
 
 ## [1.6.0] - 2026-12-23
 

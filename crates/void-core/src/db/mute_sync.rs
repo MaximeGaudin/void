@@ -254,8 +254,18 @@ impl Database {
             }
         }
 
+        // Also `<connection>/avatar`, `<connection>/jid-alias`...
+        const SIDE_NAMESPACE: &str = "substr(connection_id, 1, length(?1) + 1) = ?1 || '/'";
+        // Those of the new name, if any, were left by a former connection.
         tx.execute(
-            "UPDATE sync_state SET connection_id = ?2 WHERE connection_id = ?1",
+            &format!("DELETE FROM sync_state WHERE {SIDE_NAMESPACE}"),
+            params![new_id],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE sync_state SET connection_id = ?2 || substr(connection_id, length(?1) + 1)
+                 WHERE connection_id = ?1 OR {SIDE_NAMESPACE}"
+            ),
             params![old_id, new_id],
         )?;
 
