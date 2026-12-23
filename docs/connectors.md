@@ -52,6 +52,12 @@ Edits and deletions of messages are followed: see [Edited and deleted messages](
 
 The `--message` sent with a `--file` is its caption. WhatsApp has no caption on audio files: there the text follows as a second message.
 
+Messages you sent show whether they arrived and were read: see [Delivery and read status](commands.md#delivery-and-read-status).
+
+`void edit` and `void delete` change messages you sent in direct chats and groups, within WhatsApp's time limits: see [Editing and deleting](commands.md#editing-and-deleting-your-messages).
+
+**Read state** — `void read` sends read receipts, so **the sender sees a blue tick** if read receipts are on in WhatsApp. void sends none otherwise: not when it syncs, lists, archives or replies. What you read on your phone is followed. WhatsApp names only one message of those you read at once; when void receives this live, it counts the earlier ones as read too. `void unread` does not exist here: the library void uses cannot send it. This was not tried on a real account yet. See [Read and unread](commands.md#read-and-unread).
+
 ## Telegram
 
 No external credentials are required to start.
@@ -62,6 +68,10 @@ No external credentials are required to start.
 By default void identifies itself to Telegram with a built-in `api_id` / `api_hash` pair that was not registered for void. Telegram's API terms ask every client to use its own credentials and may limit accounts whose client behaves unlike the application those credentials belong to. To avoid that risk, register an application at <https://my.telegram.org/apps> and set its `api_id` / `api_hash` in the connection config (see [Configuration](configuration.md#connections)); they replace the built-in pair. The daemon logs a warning at start while the built-in pair is in use.
 
 Reactions are stored when Telegram announces them to void, which it does not always do for the messages of others in large groups. See [Reactions](commands.md#reactions).
+
+Messages you sent show whether they were read: see [Delivery and read status](commands.md#delivery-and-read-status).
+
+What you read on another device is followed, and `void read` and `void unread` work (see [Read and unread](commands.md#read-and-unread)). The topics of a forum are not followed one by one.
 
 ## Slack
 
@@ -79,6 +89,10 @@ user_token = "xoxp-..."
 
 Files shared in a conversation are downloaded only if the Slack app has the user scope `files:read`. `void setup` did not ask for it up to void 1.6.0. If your app does not have it, add it at <https://api.slack.com/apps> under **OAuth & Permissions → User Token Scopes**, reinstall the app in the workspace, and give the new user token to `void setup` if Slack shows another one. The daemon then downloads the files it is missing at its next catch-up.
 
+### Editing and deleting
+
+`void edit` and `void delete` need the user scope `chat:write`, the one that sends messages: there is nothing to add. The time limits, and whether members may delete their messages, are settings of the workspace. See [Editing and deleting](commands.md#editing-and-deleting-your-messages).
+
 ### Reactions
 
 `void react` needs the user scope `reactions:write`, and reading reactions `reactions:read`; `void setup` asks for both. The reactions of others are stored live when the app also subscribes to the events `reaction_added` and `reaction_removed` (**Event Subscriptions → Subscribe to events on behalf of users**).
@@ -89,6 +103,20 @@ A Slack app created with void 1.4.0 or earlier does not have these events:
 - Otherwise add them at <https://api.slack.com/apps>, and the scopes if they are missing. Reinstall the app when Slack asks for it; if that gives a new user token, put it in void with `void setup`.
 
 Without them, reactions are only read with the message when it is synced. `void react` works either way.
+
+### Read state
+
+`void read` and `void unread` need the user scopes `channels:write`, `groups:write`, `im:write` and `mpim:write`, one for each kind of conversation. `void setup` asks for them. If your app does not have them, add them at <https://api.slack.com/apps> (**OAuth & Permissions → User Token Scopes**) and reinstall the app. If that gives a new user token, put it in void with `void setup`. Until then both commands fail and name the scopes, and everything else works.
+
+Slack does not send an app what you read: there is no event to subscribe to. `void sync` asks instead, every 2 minutes, for at most 40 conversations active in the last 7 days that are unread or unknown. So:
+
+- what you read in Slack shows in void in about 2 minutes, later when more than 40 conversations are unread;
+- a conversation that void knows as read, and that you mark as unread in Slack, shows as unread at its next message only;
+- quieter conversations stay at `null` until something happens in them.
+
+### Mentions and user groups
+
+The names of [mentioned](commands.md#mentions) user groups (`@backend`), and whether you are in one, need the user scope `usergroups:read`, which `void setup` asks for. An app created with void 1.6.0 or earlier does not have it: add it as for [the emoji](#custom-emoji) below. Until then `void doctor` says that the scope is missing, a group keeps its ID, and `--mentions-me` misses the messages that only mention a group. Nothing else needs a new scope: `void members` uses `channels:read`, `groups:read`, `im:read`, `mpim:read` and `users:read`.
 
 ### Custom emoji
 
@@ -147,6 +175,8 @@ type = "imessage"
 Conversations and senders show the name and picture saved in the Contacts app; numbers match however they were written. New messages arrive as soon as Messages stores them.
 
 - **Reactions** — tapbacks are read, with `is_from_me` for yours. void cannot send one: Messages gives other apps no way to, so `void react` is an error.
+- **Read state** — what you read in Messages is followed, from its database. `void read` and `void unread` are errors: Messages gives other apps no way to do it.
+- **Delivery and read status** — of the messages you sent: see [Delivery and read status](commands.md#delivery-and-read-status).
 - **Attachments** — `void download <message id> --out <path>`, with `--index N` for one file of `metadata.attachments`. void reads them from the folder of the Messages app, with no other permission, and refuses a path that leads outside it. A file that is only in iCloud gives an error: open the conversation in Messages to download it. Stickers and link previews are not listed.
 - **HEIC pictures**, the iPhone's default, are not displayed by most browsers: add `--convert jpeg`.
 - **After an update of `void`**, macOS may treat the new binary as another program and refuse access. Remove `void` from the Full Disk Access list and add it again: switching the old entry back on is not enough.
@@ -177,7 +207,13 @@ In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & C
 
 Messages and comments of yours, also those written on linkedin.com or on your phone, have `is_from_me: true` and run no `new_message` hook.
 
+Messages you sent show whether they were seen, when Unipile says it: see [Delivery and read status](commands.md#delivery-and-read-status).
+
+**Read state** — `void read` marks the whole conversation, and what you read on LinkedIn is followed for the 20 most recent unread conversations of the last 7 days. LinkedIn gives void no way to mark as unread. Not tried on a real account yet. See [Read and unread](commands.md#read-and-unread).
+
 **Invitations to connect** you received are conversations too: see [Invitations](#linkedin-invitations).
+
+**Reactions and quotes** — `void react` adds or removes your reaction on a message, and `void reply --in-thread` quotes the message. Received reactions are stored when void reads their message. Unipile only lists new messages to void, so a reaction added later to an older message does not show. The reactions and quotes were not tried on a real account yet.
 
 Raising `linkedin_backfill_days` after the first sync reads the missing period, without running hooks. Raise `retention_days` too, or older messages are deleted again. Unipile does not say which chats are message requests, so those older than the window are only read by raising it.
 
@@ -203,39 +239,44 @@ The cookies are kept in the store directory (`linkedin-<id>.cookies`), readable 
 Conversation ids differ from Unipile's: a connection that changes mode keeps its old conversations and gets new ones.
 
 - **Send** — `void reply`, or `void send --via linkedin --to <member id>` (`ACo…`) for a new conversation. `--file` adds a file of up to 20 MB, one per message (see [Files](commands.md#files)). Replying to a message request accepts it. void never sends twice by itself: when LinkedIn does not confirm, it says so and you check on linkedin.com. A sent message shows in void at the next poll.
+- **Quotes** — `void reply <id> --in-thread` shows the message above your answer. For a message stored by void 1.6 or earlier, the date sent with the quote is exact to the second only. The messages of a page cannot be quoted. A received message that quotes another has its id in `reply_to_id`.
+- **Reactions** — `void react <id> --emoji 👍`, and `--remove --emoji 👍` to take it back: see [Reactions](commands.md#reactions). When LinkedIn cannot take it now, `void sync` makes it later: see [Changes that wait](#linkedin-changes-that-wait). Comments on posts and invitations take no reaction in void. Received reactions come with what void already reads, without another request: the last message of the most recent conversations at each poll, and the last messages of a conversation when it has something new. A reaction on an older message shows the next time void reads that message. LinkedIn does not say there who reacted.
 - **Files** — `void download <message id> --out <path>`, with `--index N` for one file of several.
 - **Post comments** — each of your posts of the last `linkedin_backfill_days` that has comments is a conversation (`kind: thread`), as with Unipile. `void reply` on a comment answers **publicly** under it. A post with many comments is read over several hours, to leave requests for the messages.
 - **Message requests** — unanswered requests are kept whatever their age, and `retention_days` does not delete them. Their conversation and their messages have `message_request: true` in `metadata` until they are answered. The ones older than `linkedin_backfill_days` are looked for after the first sync, in the focused and "Other" lists; a request answered on linkedin.com loses the mark within a week.
 - **History** — the first sync reads the last `linkedin_backfill_days` (15 by default; with more, the last 15 days first, then the rest while new messages come), and the sync log then says how many conversations were left out. Raise the setting at any time to read the missing period: the session is kept, and no hook runs for it. Raise `retention_days` too, for all connectors, or older messages are deleted again. This takes hours on a large mailbox: it only uses half of the hourly and daily requests, so that new messages keep coming.
 - **Invitations** — see [below](#linkedin-invitations).
 - **Archive** — `void archive` archives the whole conversation on LinkedIn too; `void unarchive` and a snooze that ends put it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated now, `void sync` does it later: see [Changes that wait](#linkedin-changes-that-wait). What you archive on LinkedIn leaves `void inbox` too, within a day, if it is among the hundred or so most recently active archived conversations of the last `linkedin_backfill_days`. A conversation with a message that you have not opened on LinkedIn stays in `void inbox`: it may have been archived before anyone saw that message. So does a message that came just before `void archive`, which void finds within a day.
+- **Read state** — `void read` marks the whole conversation on LinkedIn; when LinkedIn cannot take it now, `void sync` does it later. There is no `void unread`. What you read on LinkedIn comes with the polls, without another request. Not tried on a real account yet.
 
 Limits, which cannot be raised in the configuration:
 
 - one request at a time, 5 to 12 seconds apart;
 - at most 40 requests per hour and 250 per day; a long first sync stops there and resumes later;
-- at most 20 messages, downloads, archived conversations or answered invitations per hour and 80 per day, counted apart so that a long sync does not hold back a reply. Archiving, unarchiving and answering invitations only use half of it (10 per hour, 40 per day), so that you can still reply after a cleanup;
+- at most 20 messages, downloads, archived or read conversations, reactions or answered invitations per hour and 80 per day, counted apart so that a long sync does not hold back a reply. Archiving, unarchiving, marking as read, reacting and answering invitations only use half of it (10 per hour, 40 per day), so that you can still reply after a cleanup;
 - one poll of the focused inbox every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new; "Other" conversations, post comments and invitations every 2 hours, archived ones once a day;
 - if LinkedIn limits a request, a pause of 2 hours, doubled each time in a row up to 48;
 - if LinkedIn refuses the session, no request until you re-authenticate.
 
 This state is kept in the store, so a restart does not reset it.
 
-LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When something can no longer be read, `void inbox` (with a remote store too), `void doctor` and the sync log say so, and nothing unread is marked as synced: it comes once void is updated (except in a conversation with hundreds of messages to read at once, where void goes on without the ones it does not understand). Requests pause when messages are concerned; comments, invitations, "Other" and archived conversations are only left alone for a day. When LinkedIn fails to give one conversation or one of these lists, the others are still read, and that one is asked for again later. Smaller changes only show in `void doctor`. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` in the store directory; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
+LinkedIn changes this API without notice, so void checks every response against what it expects, without any extra request. When something can no longer be read, `void inbox` (with a remote store too), `void doctor` and the sync log say so, and nothing unread is marked as synced: it comes once void is updated (except in a conversation with hundreds of messages to read at once, where void goes on without the ones it does not understand). Requests pause when messages are concerned; comments, invitations, "Other" and archived conversations are only left alone for a day. When LinkedIn fails to give one conversation or one of these lists, the others are still read, and that one is asked for again later. Smaller changes only show in `void doctor`: when the reactions have another form, for example, void leaves the stored ones as they are and goes on with the messages. The structure of the response, without names, texts, ids or links, is saved in `.shape.<response>.json` in the store directory; attach it to a bug report. To adapt void, see `crates/void-linkedin/tests/fixtures/voyager/README.md`.
 
-Not supported: quoting the message replied to, reactions, adding a first-level comment, message requests that LinkedIn filtered as spam, sending or withdrawing invitations, and invitations to follow a page or a newsletter or to attend an event.
+> **Reactions and quotes were not tried on a real account yet.** void sends and reads them as [mautrix-linkedin](https://github.com/mautrix/linkedin) does. Please report what does not work.
+
+Not supported: reactions on comments, adding a first-level comment, message requests that LinkedIn filtered as spam, sending or withdrawing invitations, and invitations to follow a page or a newsletter or to attend an event.
 
 ### LinkedIn changes that wait
 
-With and without Unipile, `void archive`, `unarchive`, `snooze`, `unsnooze`, the end of a snooze and the answer to an invitation always apply in void at once. When LinkedIn cannot take the change (limits reached, pause, session to renew, network or server error), void keeps it in the store and `void sync` makes it later. There is nothing to run again.
+With and without Unipile, `void archive`, `unarchive`, `snooze`, `unsnooze`, the end of a snooze, a read mark, a reaction and the answer to an invitation always apply in void at once. When LinkedIn cannot take the change (limits reached, pause, session to renew, network or server error), void keeps it in the store and `void sync` makes it later. There is nothing to run again.
 
 - The result has `remote_synced: false`, `remote_pending: true`, `remote_retry_at` when the time is known, and a `note` that says why. The exit code is 0. `remote_error` only appears for a change that will not be tried again.
 - Only `void sync` makes the changes that wait, after it reads the inbox: the change comes at the first poll after `remote_retry_at`. An archive waits longer when the inbox could not be read, since a new message may be there. Without a running daemon, they wait for the next `void sync`.
 - They follow the same limits as the commands. After a failure, void waits 5 minutes, then longer each time, up to 1 hour for the connection and 6 hours for the same change.
-- One change at most waits for a conversation: the last one you asked for. An archive taken back before it was sent makes no request.
+- One change at most waits for a conversation: the last one you asked for. Reactions wait apart, one per emoji of a message. An archive or a reaction taken back before it was sent makes no request.
 - A new message cancels the archive that waits: the conversation stays in the inbox on LinkedIn too. Your own replies do not.
 - When the session is refused, the changes wait until you re-authenticate.
-- When LinkedIn refuses a change for good (conversation deleted, invitation withdrawn), void gives it up and goes on with the others.
+- When LinkedIn refuses a change for good (conversation deleted, invitation withdrawn), void gives it up and goes on with the others. A refused reaction no longer shows in void, unless LinkedIn may have taken an earlier request.
 - `void sync status` (`remote_changes`) and `void doctor` show how many wait, and those given up in the last 30 days.
 
 Messages and replies never wait: `void send` and `void reply` fail when LinkedIn cannot take them, and nothing is sent later.

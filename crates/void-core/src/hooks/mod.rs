@@ -31,7 +31,7 @@ pub use hook_fs::{
 };
 pub use journal::{ActionCounts, ActionOutcome, HookAction, RunTrigger};
 pub use log_queries::HookLogQuery;
-pub(crate) use model::is_own_message;
+pub use model::is_own_message;
 pub use model::{
     validate_agent, ActiveWindow, Hook, HookLog, HookLogInsert, HookRunStart, HookRunSummary,
     PromptConfig, RunStatus, Trigger, Weekday, DEFAULT_MAX_MESSAGE_AGE_SECS, DEFAULT_TIMEOUT_SECS,

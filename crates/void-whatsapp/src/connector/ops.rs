@@ -6,17 +6,24 @@ use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tracing::{debug, info, warn};
+use void_core::connector::Connector;
+use void_core::mentions::{Member, MentionTarget};
 use void_core::models::MessageContent;
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 use wa_rs::client::Client;
-use wa_rs::send::SendOptions;
+use wa_rs::send::{RevokeType, SendOptions};
 use wa_rs::Jid;
 use wa_rs_proto::whatsapp::Message as WaMessage;
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, text_after_file, upload_and_build_media_message};
+use super::mentions;
+use super::own_messages::{check_chat, check_delete, check_edit};
 use super::quote::quote_context;
 use super::reaction::{build_reaction, own_reaction, reaction_emoji};
+use super::read_state::{receipts, receipts_setting, tick_for};
 use super::self_chat::OwnIdentity;
 use super::send::{address_dm_by_phone, build_wa_message, normalize_recipient, parse_jid};
 use super::{SentTo, WhatsAppConnector};
@@ -62,7 +69,7 @@ impl WhatsAppConnector {
                 to,
                 email,
             } => {
-                let message_id = void_core::connector::Connector::forward(
+                let message_id = Connector::forward(
                     self,
                     &external_id,
                     &conversation_external_id,
@@ -77,6 +84,39 @@ impl WhatsAppConnector {
                 Ok(RpcResult::Reacted {
                     change: Some(change),
                 })
+            }
+            RpcMethod::MarkRead { request, unread } => {
+                let warning = if unread {
+                    Connector::mark_unread(self, &request).await?
+                } else {
+                    self.mark_read_via_sync(&request).await?
+                };
+                Ok(RpcResult::Marked { warning })
+            }
+            RpcMethod::SendMentioning {
+                target,
+                content,
+                mentions,
+            } => {
+                check_rpc_content(&content)?;
+                let content = rpc_to_message_content(content);
+                let message_id = self
+                    .send_mentioning_via_sync(&target, content, &mentions)
+                    .await?;
+                Ok(RpcResult::MessageId { message_id })
+            }
+            RpcMethod::Members {
+                conversation_external_id,
+            } => Ok(RpcResult::Members {
+                members: self.members_via_sync(&conversation_external_id).await?,
+            }),
+            RpcMethod::Edit { request } => {
+                let edited = self.edit_via_sync(&request).await?;
+                Ok(RpcResult::Edited { edited })
+            }
+            RpcMethod::Delete { request } => {
+                self.delete_via_sync(&request).await?;
+                Ok(RpcResult::Deleted)
             }
             RpcMethod::DownloadMedia { params } => {
                 let data = self
@@ -112,7 +152,7 @@ impl WhatsAppConnector {
 
     pub async fn send_via_sync(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
         info!(connection_id = %self.config_id, "sending WhatsApp message via sync");
-        self.send_to(to, content, None).await
+        self.send_to(to, content, None, &[]).await
     }
 
     pub async fn reply_via_sync(
@@ -128,8 +168,40 @@ impl WhatsAppConnector {
             in_thread,
             "sending WhatsApp reply via sync"
         );
-        self.send_to(&chat_jid, content, in_thread.then_some(quoted_msg_id))
-            .await
+        let quote = in_thread.then_some(quoted_msg_id);
+        self.send_to(&chat_jid, content, quote, &[]).await
+    }
+
+    /// Send or reply, notifying `mentioned`.
+    pub(crate) async fn send_mentioning_via_sync(
+        &self,
+        target: &MentionTarget,
+        content: MessageContent,
+        mentioned: &[String],
+    ) -> anyhow::Result<String> {
+        mentions::check(&content, mentioned)?;
+        info!(connection_id = %self.config_id, mentions = mentioned.len(), "sending WhatsApp message with mentions via sync");
+        match target {
+            MentionTarget::New { recipient } => {
+                self.send_to(recipient, content, None, mentioned).await
+            }
+            MentionTarget::Reply {
+                message_id,
+                in_thread,
+            } => {
+                let (chat_jid, quoted) = parse_reply_id(message_id)?;
+                let quote = in_thread.then_some(quoted);
+                self.send_to(&chat_jid, content, quote, mentioned).await
+            }
+        }
+    }
+
+    pub(crate) async fn members_via_sync(&self, chat: &str) -> anyhow::Result<Vec<Member>> {
+        let client = self.require_sync_client().await?;
+        let identity = self.own_identity.lock().expect("mutex").clone();
+        let identity = identity.enrich_from_client(&client).await;
+        let db = self.store_db.lock().expect("mutex").clone();
+        mentions::members(&client, db.as_deref(), &self.config_id, &identity, chat).await
     }
 
     /// The one send sequence behind send, reply and notes-to-self: liveness
@@ -139,6 +211,7 @@ impl WhatsAppConnector {
         target: &str,
         content: MessageContent,
         quote: Option<String>,
+        mentioned: &[String],
     ) -> anyhow::Result<String> {
         let client = self.require_sync_client().await?;
         let identity = self.own_identity.lock().expect("mutex").clone();
@@ -161,6 +234,16 @@ impl WhatsAppConnector {
                 id,
             )
         });
+        let (content, context_info) = if mentioned.is_empty() {
+            (content, context_info)
+        } else {
+            let db = self.store_db.lock().expect("mutex").clone();
+            let people =
+                mentions::addresses(&client, db.as_deref(), &self.config_id, &jid, mentioned)
+                    .await?;
+            let (content, jids) = mentions::render(content, &people);
+            (content, mentions::notifying(context_info, jids))
+        };
         let msg = match &content {
             MessageContent::File {
                 path,
@@ -279,6 +362,97 @@ impl WhatsAppConnector {
         confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
         super::presence::schedule_unavailable(Arc::clone(&client));
         Ok(own_reaction(&identity, &self.config_id, None, emoji))
+    }
+
+    /// Send the read receipts of `request`'s messages. Only what the user asked
+    /// for with `void read` comes here.
+    pub(crate) async fn mark_read_via_sync(
+        &self,
+        request: &ReadRequest,
+    ) -> anyhow::Result<Option<String>> {
+        if request.messages.is_empty() {
+            return Ok(None);
+        }
+        let client = self.require_sync_client().await?;
+        let identity = self.own_identity.lock().expect("mutex").clone();
+        let identity = identity.enrich_from_client(&client).await;
+        precheck(&client, &self.config_id).await?;
+
+        let (_, jid) = self
+            .address(&client, &identity, &request.conversation_external_id)
+            .await?;
+        let (tick, warning) = tick_for(receipts_setting(&client).await.as_ref());
+        let now = chrono::Utc::now().timestamp();
+        info!(connection_id = %self.config_id, messages = request.messages.len(), ?tick, "sending WhatsApp read receipts");
+        for node in receipts(request, &jid, tick, now)? {
+            with_send_timeout(&self.config_id, async {
+                client.send_node(node).await.map_err(anyhow::Error::from)
+            })
+            .await?;
+        }
+        confirm_stream_past_write(&client, &self.config_id, &request.external_id).await?;
+        super::presence::schedule_unavailable(Arc::clone(&client));
+        Ok(warning)
+    }
+
+    /// Give a message the user sent a new text.
+    pub(crate) async fn edit_via_sync(
+        &self,
+        request: &EditRequest,
+    ) -> anyhow::Result<EditedMessage> {
+        check_edit(request, chrono::Utc::now().timestamp())?;
+        let content = build_wa_message(&MessageContent::from_text(&request.text), None)?;
+        info!(connection_id = %self.config_id, message_id = %request.external_id, "editing a WhatsApp message via sync");
+        self.change_own_message(
+            &request.conversation_external_id,
+            &request.external_id,
+            |client, jid| async move {
+                client
+                    .edit_message(jid, &request.external_id, content)
+                    .await
+                    .map(drop)
+            },
+        )
+        .await?;
+        Ok(EditedMessage::default())
+    }
+
+    /// Delete a message the user sent, for everyone.
+    pub(crate) async fn delete_via_sync(&self, request: &DeleteRequest) -> anyhow::Result<()> {
+        check_delete(request, chrono::Utc::now().timestamp())?;
+        info!(connection_id = %self.config_id, message_id = %request.external_id, "deleting a WhatsApp message via sync");
+        self.change_own_message(
+            &request.conversation_external_id,
+            &request.external_id,
+            |client, jid| async move {
+                client
+                    .revoke_message(jid, &request.external_id, RevokeType::Sender)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// The send sequence of [`Self::send_to`], for a change of the message
+    /// `message_id` of `chat`.
+    async fn change_own_message<F>(
+        &self,
+        chat: &str,
+        message_id: &str,
+        change: impl FnOnce(Arc<Client>, Jid) -> F,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        let client = self.require_sync_client().await?;
+        let identity = self.own_identity.lock().expect("mutex").clone();
+        precheck(&client, &self.config_id).await?;
+        let (_, jid) = self.address(&client, &identity, chat).await?;
+        check_chat(&jid)?;
+        with_send_timeout(&self.config_id, change(Arc::clone(&client), jid)).await?;
+        confirm_stream_past_write(&client, &self.config_id, message_id).await?;
+        super::presence::schedule_unavailable(client);
+        Ok(())
     }
 
     pub async fn download_media_via_sync(

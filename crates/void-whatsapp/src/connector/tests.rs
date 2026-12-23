@@ -1351,7 +1351,7 @@ fn existing_dm(db: &void_core::db::Database, chat_jid: &str, name: &str) {
         name: Some(name.into()),
         kind: void_core::models::ConversationKind::Dm,
         last_message_at: Some(1_000),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     })
@@ -1523,7 +1523,7 @@ fn seed_conversation(db: &void_core::db::Database, jid: &str, name: &str, unread
             void_core::models::ConversationKind::Dm
         },
         last_message_at: Some(1),
-        unread_count: unread,
+        unread_count: Some(unread),
         is_muted: false,
         metadata: None,
     })
@@ -1532,7 +1532,7 @@ fn seed_conversation(db: &void_core::db::Database, jid: &str, name: &str, unread
 
 /// A live group message must not rename the group to its JID (WA-04).
 #[test]
-fn live_group_message_keeps_the_history_name_and_unread_count() {
+fn live_group_message_keeps_the_history_name_and_adds_to_the_unread_count() {
     let db = void_core::db::Database::open_in_memory().unwrap();
     seed_conversation(&db, "120363@g.us", "Family", 4);
     let info = live_info(
@@ -1547,7 +1547,7 @@ fn live_group_message_keeps_the_history_name_and_unread_count() {
 
     let conv = db.get_conversation("wa_c_120363@g.us").unwrap().unwrap();
     assert_eq!(conv.name.as_deref(), Some("Family"));
-    assert_eq!(conv.unread_count, 4);
+    assert_eq!(conv.unread_count, Some(5));
     assert_eq!(conv.kind, void_core::models::ConversationKind::Group);
 }
 
@@ -2187,7 +2187,7 @@ fn history_keeps_unread_count_and_falls_back_to_the_participant() {
     };
     sync::store_conversation(&db, "c", &OwnIdentity::default(), &conv).unwrap();
     let stored = db.get_conversation("wa_c_120363@g.us").unwrap().unwrap();
-    assert_eq!(stored.unread_count, 3);
+    assert_eq!(stored.unread_count, Some(3));
     let msg = db.find_message_by_external_id("c", "H1").unwrap().unwrap();
     assert_eq!(msg.sender, "33611111111@s.whatsapp.net");
 }
@@ -2420,7 +2420,8 @@ fn learning_a_pair_merges_the_two_existing_conversations() {
         .is_none());
     let conv = db.get_conversation(&format!("wa_c_{PN}")).unwrap().unwrap();
     assert_eq!(conv.name.as_deref(), Some("Alice"));
-    assert_eq!(conv.unread_count, 3);
+    // 1 and 2 before, and the three messages received since.
+    assert_eq!(conv.unread_count, Some(6));
     for id in ["TO_PN", "FROM_LID", "NEW"] {
         let msg = db.find_message_by_external_id("c", id).unwrap().unwrap();
         assert_eq!(msg.conversation_id, format!("wa_c_{PN}"), "{id}");
@@ -2603,14 +2604,14 @@ fn a_history_chunk_does_not_reset_a_live_conversation() {
     let merged = after(&chunk);
     assert_eq!(merged.name, before.name);
     assert_eq!(merged.last_message_at, before.last_message_at);
-    assert_eq!(merged.unread_count, 4);
+    assert_eq!(merged.unread_count, before.unread_count);
 
     // What the chunk does say is taken.
     chunk.name = Some("Robert".into());
-    chunk.unread_count = Some(0);
+    chunk.unread_count = Some(7);
     let merged = after(&chunk);
     assert_eq!(merged.name.as_deref(), Some("Robert"));
-    assert_eq!(merged.unread_count, 0);
+    assert_eq!(merged.unread_count, Some(7));
 }
 
 #[test]

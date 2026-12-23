@@ -38,6 +38,11 @@ pub fn emit_envelope(envelope: &serde_json::Value) -> anyhow::Result<()> {
     crate::service::emit(envelope)
 }
 
+/// serde default of what an MCP tool does unless told not to.
+pub(crate) fn default_true() -> bool {
+    true
+}
+
 /// serde `deserialize_with` for a list flag (`--cc`, `--bcc`) taken by an
 /// MCP tool: the tools have always accepted one comma-separated string
 /// (their schema says `string`), and an array of strings is accepted too.

@@ -18,7 +18,8 @@ pub struct ReactArgs {
     /// custom emoji of the workspace. Required unless --remove is given
     #[arg(long, required_unless_present = "remove")]
     pub emoji: Option<String>,
-    /// Remove your reaction instead. Slack also needs --emoji, to know which one
+    /// Remove your reaction instead. Slack and LinkedIn also need --emoji, to
+    /// know which one
     #[arg(long)]
     #[serde(default)]
     pub remove: bool,
@@ -38,12 +39,16 @@ impl ReactArgs {
             remove: self.remove,
             connection: None,
         };
-        let message_id = writes::react(db, cfg, store_path, params).await?;
-        Ok(serde_json::json!({
-            "message_id": message_id,
+        let reacted = writes::react(db, cfg, store_path, params).await?;
+        let mut row = serde_json::json!({
+            "message_id": reacted.message_id,
             "emoji": self.emoji,
             "removed": self.remove,
-        }))
+        });
+        if let Some(remote) = &reacted.remote {
+            remote.describe(&mut row, store_path);
+        }
+        Ok(row)
     }
 }
 
@@ -53,7 +58,9 @@ pub async fn run(args: &ReactArgs) -> anyhow::Result<()> {
     let data = args
         .execute(&db, crate::context::config(), &crate::context::store_path())
         .await?;
-    if args.remove {
+    if let Some(note) = data["note"].as_str() {
+        eprintln!("Reaction kept for later: {note}");
+    } else if args.remove {
         eprintln!("Reaction removed.");
     } else {
         eprintln!("Reaction sent.");

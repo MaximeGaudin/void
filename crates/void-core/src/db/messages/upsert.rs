@@ -3,7 +3,7 @@ use tracing::debug;
 
 use crate::db::message_changes::{self, MessageChange};
 use crate::db::row::{row_to_message, MESSAGE_COLUMNS};
-use crate::db::{identity, Database};
+use crate::db::{delivery, identity, read_state, Database};
 use crate::error::DbError;
 use crate::models::Message;
 use crate::reactions;
@@ -43,13 +43,18 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
     let now = chrono::Utc::now().timestamp();
     let said = identity::said_from_me(msg);
     let is_from_me = identity::resolve(conn, msg)?;
+    let is_read = read_state::of_new_message(conn, msg, is_from_me)?;
     let mut metadata = msg.metadata.clone();
     reactions::drop_empty(&mut metadata);
-    let inserted = conn.execute(
-        "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id, is_from_me)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+    // Cached: preparing a write compiles its triggers too, which costs more
+    // than running it.
+    let inserted = conn
+        .prepare_cached(
+        "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id, is_from_me, is_read)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(connection_id, external_id) DO NOTHING",
-        params![
+        )?
+        .execute(params![
             msg.id,
             msg.conversation_id,
             msg.connection_id,
@@ -68,9 +73,21 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             metadata.map(|v| v.to_string()),
             msg.context_id,
             is_from_me,
-        ],
-    )?;
+            is_read,
+        ])?;
     if inserted > 0 {
+        read_state::stored(conn, &msg.conversation_id, is_read)?;
+        if is_from_me != Some(true) {
+            super::super::remote_changes::cancel_read(
+                conn,
+                &msg.conversation_id,
+                msg.timestamp,
+                now,
+            )?;
+        }
+        if is_from_me == Some(true) && tombstone.is_none() {
+            delivery::apply_waiting(conn, msg)?;
+        }
         let changed = message_changes::apply_waiting(conn, msg)?.or_else(|| tombstone.clone());
         if !changed.as_ref().unwrap_or(msg).is_archived {
             super::super::remote_changes::cancel_archive(conn, &msg.conversation_id, now)?;
@@ -105,6 +122,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             return Ok(NOT_NEW);
         }
         if stored.edited_at() > msg.edited_at() {
+            delivery::advance(conn, stored, msg)?;
             debug!(message_id = %msg.id, "kept the edited message over an older version");
             return Ok(NOT_NEW);
         }
@@ -115,9 +133,11 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
     };
     let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
     reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
+    delivery::merge_on_upsert(&mut metadata, stored.as_ref());
     let metadata = metadata.map(|v| v.to_string());
-    let updated = conn.execute(
-        "UPDATE messages SET
+    let updated = conn
+        .prepare_cached(
+            "UPDATE messages SET
             body = ?3,
             connector = ?4,
             sender_name = COALESCE(?5, sender_name),
@@ -127,7 +147,8 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             context_id = COALESCE(?9, context_id),
             is_from_me = COALESCE(?11, is_from_me, ?12)
          WHERE connection_id = ?1 AND external_id = ?2 AND conversation_id = ?10",
-        params![
+        )?
+        .execute(params![
             msg.connection_id,
             msg.external_id,
             msg.body,
@@ -140,8 +161,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             msg.conversation_id,
             said,
             is_from_me,
-        ],
-    )?;
+        ])?;
     if let Some(to) = msg.context_id.as_deref().filter(|_| updated > 0) {
         if context.as_deref() != Some(to) {
             super::super::snooze::follow_context(conn, &id, context.as_deref(), to)?;

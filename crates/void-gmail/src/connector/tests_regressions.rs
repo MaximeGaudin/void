@@ -86,8 +86,14 @@ async fn profile_401_and_modify_403_are_errors() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/gmail/v1/users/me/messages/m1/modify"))
+        .and(path("/gmail/v1/users/me/messages/batchModify"))
         .respond_with(google_error(403, "forbidden", "Forbidden"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1", "messages": [{"id": "m1", "internalDate": "1000"}]})))
         .mount(&server)
         .await;
 
@@ -104,7 +110,14 @@ async fn profile_401_and_modify_403_are_errors() {
     );
     assert!(health.message.contains("Invalid Credentials"));
 
-    assert!(c.mark_read("m1", "t1").await.is_err());
+    let request = void_core::read_state::ReadRequest {
+        conversation_external_id: "t1".into(),
+        external_id: "m1".into(),
+        timestamp: 1,
+        messages: vec![],
+    };
+    let err = c.mark_read(&request).await.unwrap_err();
+    assert!(err.to_string().contains("Forbidden"), "{err}");
 }
 
 // GML-01: initial sync stops at a failing profile and writes nothing.
@@ -1352,7 +1365,7 @@ async fn remote_read_state_is_mirrored_locally() {
             .unwrap()
             .unread_count
     };
-    assert_eq!(unread(&db), 1);
+    assert_eq!(unread(&db), Some(1));
 
     // Read on the phone: history reports UNREAD removed.
     db.set_sync_state("gmail", "history_id", "100").unwrap();
@@ -1365,7 +1378,9 @@ async fn remote_read_state_is_mirrored_locally() {
         .mount(&server)
         .await;
     c.incremental_sync(&db).await.unwrap();
-    assert_eq!(unread(&db), 0);
+    assert_eq!(unread(&db), Some(0));
+    let stored = db.get_message("gmail-m1").unwrap().unwrap();
+    assert_eq!(stored.is_read, Some(true));
     let flag = db
         .get_message("gmail-m1")
         .unwrap()
@@ -1614,4 +1629,60 @@ async fn a_token_refused_before_its_expiry_is_renewed() {
         .await;
     assert_eq!(token().await, "ya29.new");
     assert_eq!(token().await, "ya29.new");
+}
+
+/// Reading a thread leaves the messages after the one named, and marking it
+/// unread leaves those before it and the user's own.
+#[tokio::test]
+async fn a_thread_is_read_up_to_a_message_and_unread_from_it() {
+    let request = void_core::read_state::ReadRequest {
+        conversation_external_id: "t1".into(),
+        external_id: "b".into(),
+        timestamp: 2,
+        messages: vec![],
+    };
+    for (unread, labels, expected) in [
+        (
+            false,
+            serde_json::json!(["INBOX", "UNREAD"]),
+            serde_json::json!({"ids": ["a", "b"], "addLabelIds": [], "removeLabelIds": ["UNREAD"]}),
+        ),
+        (
+            true,
+            serde_json::json!(["INBOX"]),
+            serde_json::json!({"ids": ["b", "c"], "addLabelIds": ["UNREAD"], "removeLabelIds": []}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/gmail/v1/users/me/threads/t1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1",
+            "messages": [
+                {"id": "a", "internalDate": "1000", "labelIds": labels},
+                {"id": "b", "internalDate": "2000", "labelIds": labels},
+                {"id": "c", "internalDate": "3000", "labelIds": labels},
+                {"id": "mine", "internalDate": "4000", "labelIds": ["SENT"]}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/gmail/v1/users/me/messages/batchModify"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = connector(&server, no_store());
+        if unread {
+            c.mark_unread(&request).await.unwrap();
+        } else {
+            c.mark_read(&request).await.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        let lists = |key: &str| body.get(key).cloned().unwrap_or(serde_json::json!([]));
+        for key in ["ids", "addLabelIds", "removeLabelIds"] {
+            assert_eq!(lists(key), expected[key], "{key}");
+        }
+    }
 }

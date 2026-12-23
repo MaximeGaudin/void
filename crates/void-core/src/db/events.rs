@@ -129,6 +129,7 @@ impl Database {
                     params![aid],
                 )?;
                 sync_deleted += delete_sync_state(conn, aid)?;
+                super::changes::log_reset(conn, Some(aid))?;
             }
 
             Ok((msgs, convs, evts, sync_deleted))
@@ -210,6 +211,7 @@ impl Database {
                 )?;
             }
             deleted += delete_sync_state(conn, connection_id)?;
+            super::changes::log_reset(conn, Some(connection_id))?;
             Ok(deleted)
         })
     }

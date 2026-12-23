@@ -143,7 +143,10 @@ impl SlackConnector {
         let worker = self.history_worker(db, &stop, &work);
         let downloader = self.download_worker(db, &stop);
         let emoji = self.emoji_worker(db, &stop);
-        let (result, (), (), ()) = tokio::join!(socket, worker, downloader, emoji);
+        let reads = self.read_state_worker(db, &stop);
+        let mentions = self.mentions_worker(db, &stop);
+        let (result, (), (), (), (), ()) =
+            tokio::join!(socket, worker, downloader, emoji, reads, mentions);
         result
     }
 
@@ -496,7 +499,7 @@ impl SlackConnector {
 
         let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if event_type == "user_change" || event_type == "team_join" {
-            self.apply_user_event(event);
+            self.apply_user_event(db, event);
             return;
         }
         if event_type == "emoji_changed" {
@@ -581,7 +584,11 @@ impl SlackConnector {
             external_id,
             conversation_id: &conversation_id,
         };
-        let change = MessageChange::Edited { body, at };
+        let change = MessageChange::Edited {
+            body,
+            at,
+            mentions: None,
+        };
         if let Err(e) = db.apply_message_change(target, &ChangeAuthor::Trusted, &change) {
             warn!(connection_id = %self.connection_id, external_id, error = %e, "failed to record a Slack edit");
         }
@@ -725,6 +732,8 @@ impl SlackConnector {
         let mut batch = [message];
         self.assign_group_context(db, &conv.id, channel_id, &mut batch);
         let [message] = batch;
+        // Before it is stored: a hook that starts now reads the names.
+        self.learn_live_mentions(db, message.body.as_deref()).await;
 
         // Store first; files are fetched by the background downloader, so
         // a large attachment never stalls the socket read loop.

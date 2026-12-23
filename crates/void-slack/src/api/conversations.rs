@@ -181,6 +181,40 @@ impl SlackApiClient {
             .await
     }
 
+    /// The workspace's user groups with their members. Needs `usergroups:read`.
+    pub async fn usergroups_list(&self) -> Result<UserGroupsListResponse, SlackError> {
+        self.get_with_retry(
+            &format!("{}/usergroups.list", self.base_url),
+            &[
+                ("include_users", "true".to_string()),
+                ("include_disabled", "true".to_string()),
+            ],
+            "usergroups.list",
+        )
+        .await
+    }
+
+    /// One page of the ids of who is in a channel.
+    pub async fn conversations_members(
+        &self,
+        channel: &str,
+        cursor: Option<&str>,
+    ) -> Result<ConversationsMembersResponse, SlackError> {
+        let mut params: Vec<(&str, String)> = vec![
+            ("channel", channel.to_string()),
+            ("limit", "1000".to_string()),
+        ];
+        if let Some(c) = cursor {
+            params.push(("cursor", c.to_string()));
+        }
+        self.get_with_retry(
+            &format!("{}/conversations.members", self.base_url),
+            &params,
+            "conversations.members",
+        )
+        .await
+    }
+
     /// Resolve a channel name (without `#`) to its ID via `conversations.list` pagination.
     pub async fn resolve_channel_id_by_name(&self, name: &str) -> anyhow::Result<String> {
         let mut cursor: Option<String> = None;
@@ -217,6 +251,19 @@ impl SlackApiClient {
             )
             .await?;
         Ok(resp.channel)
+    }
+
+    /// How far the user has read a conversation.
+    pub async fn last_read(&self, channel: &str) -> Result<Option<String>, SlackError> {
+        debug!(channel, "slack: conversations.info (last_read)");
+        let resp: LastReadResponse = self
+            .get_with_retry(
+                &format!("{}/conversations.info", self.base_url),
+                &[("channel", channel.to_string())],
+                "conversations.info",
+            )
+            .await?;
+        Ok(resp.channel.last_read)
     }
 
     pub async fn conversations_mark(&self, channel: &str, ts: &str) -> Result<(), SlackError> {

@@ -1,6 +1,7 @@
 //! `[permissions]` of a hook: what its agent may do through void.
 //!
-//! Every setting narrows; an absent one restricts nothing. They are enforced
+//! Every setting narrows; an absent one restricts nothing, but
+//! `allow_mention_everyone`, which is no by default. They are enforced
 //! by void itself (commands, MCP tools), whatever the agent's own options.
 
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,7 @@ impl std::str::FromStr for InvitationAnswer {
 pub struct HookPermissions {
     /// Commands it may run: a full name (`gmail draft create`) or a group
     /// (`gmail draft`, but see [`needs_own_name`]). Absent: all of them but
-    /// `gmail unsubscribe`.
+    /// `gmail unsubscribe`, `read` and `unread`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<String>>,
     /// Connections (accounts) it may read and change, by id.
@@ -52,6 +53,14 @@ pub struct HookPermissions {
     /// Recipients it may send to, on top of the `[hooks]` list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_recipients: Option<Vec<String>>,
+    /// Whether a message it sends may notify everyone of a conversation
+    /// (`--mention-everyone`), when it may send at all. Absent: no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_mention_everyone: Option<bool>,
+    /// `true` lets it delete messages the user sent; `allowed_recipients` then
+    /// also limits the conversations. Absent: it may not, whatever it may send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_delete: Option<bool>,
     /// Answers it may give to LinkedIn invitations, whatever it may send: to
     /// the one that started the run, or to any, up to `max_actions`, for a
     /// schedule. Absent: an answer is guarded like sending.
@@ -70,9 +79,11 @@ pub fn needs_own_name(path: &str) -> bool {
 
 /// Commands a hook may only run when it lists them, even if it has no
 /// `commands`. Unsubscribing follows a link written by the sender, and tells
-/// them that the address is read.
+/// them that the address is read. `read` tells the sender on WhatsApp, and
+/// hides from the user what they have not seen; a hook that archives has no
+/// need for it.
 fn off_by_default(path: &str) -> bool {
-    path == "gmail unsubscribe"
+    matches!(path, "gmail unsubscribe" | "read" | "unread")
 }
 
 impl HookPermissions {
@@ -148,6 +159,12 @@ mod tests {
         assert!(!HookPermissions::default().allows_command(unsubscribe));
         assert!(!with_commands(&["gmail", "inbox"]).allows_command(unsubscribe));
         assert!(with_commands(&[unsubscribe]).allows_command(unsubscribe));
+        for mark in ["read", "unread"] {
+            assert!(!HookPermissions::default().allows_command(mark));
+            assert!(!with_commands(&["archive", "inbox"]).allows_command(mark));
+            assert!(with_commands(&[mark]).allows_command(mark));
+        }
+        assert!(!with_commands(&["read"]).allows_command("unread"));
         assert!(!with_commands(&["message"]).allows_command("messages"));
         assert!(!with_commands(&[]).allows_command("inbox"));
         assert!(!with_commands(&[" "]).allows_command("inbox"));

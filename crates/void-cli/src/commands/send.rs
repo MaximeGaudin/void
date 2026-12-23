@@ -8,6 +8,7 @@ use void_core::config::VoidConfig;
 use void_core::db::Database;
 
 use crate::service::attach::FileArgs;
+use crate::service::mentions::MentionArgs;
 use crate::service::writes::{self, OutboundResult, SendParams};
 
 /// `void send` parameters, also the MCP `send` tool's (one definition, so
@@ -50,6 +51,9 @@ pub struct SendArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub files: FileArgs,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub mentions: MentionArgs,
     /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"; Slack and ntfy only)
     #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: Option<String>,
@@ -124,6 +128,7 @@ impl SendArgs {
             cc: cc.as_deref(),
             bcc: bcc.as_deref(),
             files: &self.files,
+            mentions: &self.mentions,
             at: self.at.as_deref(),
             priority: self.priority.as_deref(),
             click: self.click.as_deref(),
@@ -176,7 +181,7 @@ mod tests {
             name: Some("Message yourself".into()),
             kind: ConversationKind::SelfChat,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })

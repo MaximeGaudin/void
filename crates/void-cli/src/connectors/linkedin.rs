@@ -29,12 +29,16 @@ inventory::submit! {
         ))),
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
         reply_id_style: ReplyIdStyle::ConvMsg,
+        supports_reactions: true,
+        supports_read: true,
+        writes_from_store: true,
         reauth: Some(reauth),
         session_files,
         build,
         setup,
         parse_settings,
         show_config,
+        message_changes: Err("LinkedIn gives void no safe way to do it: use its website or app"),
         ..ConnectorPlugin::DEFAULTS
     }
 }

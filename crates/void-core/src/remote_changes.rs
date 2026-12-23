@@ -1,10 +1,11 @@
 //! Changes a service cannot take now, kept to be made later.
 //!
-//! Archiving, or answering an invitation, can wait and does no harm when it is
-//! done twice, unlike sending a message. So when the service's limits, or a
+//! Archiving, marking as read, answering an invitation, or a reaction can wait and does no harm
+//! when it is done twice, unlike sending a message. So when the service's limits, or a
 //! network error, refuse such a change, it stays in the database and the sync
-//! daemon makes it later. There is one per conversation: the last thing the
-//! user asked for. See [`crate::connector::Connector::deferrable`].
+//! daemon makes it later. A conversation has one for its place in the inbox, one for its
+//! read state, and one per emoji of a message for reactions: the last thing the user asked
+//! for. They do not replace each other. See [`crate::connector::Connector::deferrable`].
 //!
 //! [`request`] is for the command, [`drain`] for the daemon.
 
@@ -14,7 +15,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-pub use crate::db::{ChangeKind, NewChange, RemoteChange};
+pub use crate::db::{ChangeKind, NewChange, OwnReaction, RemoteChange};
 use crate::db::{Database, Requested};
 
 /// Pause of a connection after a request that failed; doubles each time in a
@@ -265,6 +266,7 @@ mod tests {
             data: None,
             archived_up_to: 0,
             from_inbox: true,
+            reaction: None,
         }
     }
 

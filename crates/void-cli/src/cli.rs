@@ -51,26 +51,44 @@ pub(crate) enum Command {
     Messages(commands::messages::MessagesArgs),
     /// Show messages by ID (--no-context: without related messages)
     Message(commands::messages::MessageArgs),
+    /// Print the changes of the store as they happen, one JSON object per line
+    Watch(commands::watch::WatchArgs),
     /// List contacts across all connectors
     Contacts(commands::contacts::ContactsArgs),
     /// Show who you are on each connection: your ids, name and picture
     Me,
     /// List channels and groups (excluding DMs)
     Channels(commands::channels::ChannelsArgs),
+    /// List who is in a conversation: Slack, WhatsApp, Telegram, LinkedIn, iMessage
+    Members(commands::members::MembersArgs),
     /// Full-text search across messages (--no-context: without related messages)
     Search(commands::search::SearchArgs),
     /// Send a new message
     Send(commands::send::SendArgs),
     /// Reply to a message
     Reply(commands::reply::ReplyArgs),
-    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram)
+    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram, LinkedIn)
     React(commands::react::ReactArgs),
+    /// Edit a message you sent (Slack, WhatsApp, Telegram)
+    Edit(commands::edit::EditArgs),
+    /// Delete a message you sent, for everyone (Slack, WhatsApp, Telegram)
+    Delete(commands::delete::DeleteArgs),
     /// Forward a message to another recipient
     Forward(commands::forward::ForwardArgs),
     /// Save a message's media or attachments to a file
     Download(commands::download::DownloadArgs),
     /// Save a profile picture kept in the store (`void-avatar:...`) to a file
     Avatar(commands::avatar::AvatarArgs),
+    /// Mark conversations as read up to a message, here and on the service.
+    ///
+    /// Slack, Gmail, Telegram, WhatsApp and LinkedIn. Nothing else in void does
+    /// it: listing, replying or archiving marks nothing as read. On WhatsApp the
+    /// sender sees a blue tick, unless read receipts are off in your WhatsApp
+    /// privacy settings; if void cannot read that setting it sends none and says
+    /// so. LinkedIn marks the whole conversation.
+    Read(commands::read::ReadArgs),
+    /// Mark conversations as unread from a message on (Slack, Gmail, Telegram)
+    Unread(commands::read::UnreadArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
     /// Put archived messages back in the inbox (undoes `archive`)
@@ -131,7 +149,22 @@ fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
     }
 }
 
-/// Name of the outbound (message-sending) action `cmd` performs, if any.
+/// Who `cmd` asks to notify.
+fn mentions_of(cmd: &Command) -> Option<&crate::service::mentions::MentionArgs> {
+    use commands::slack::SlackCommand;
+    match cmd {
+        Command::Send(a) => Some(&a.mentions),
+        Command::Reply(a) => Some(&a.mentions),
+        Command::Slack(a) => match &a.command {
+            SlackCommand::Schedule(s) => Some(&s.mentions),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Name of the outbound action `cmd` performs, if any: it sends a message, or
+/// changes one that people have received.
 /// Writing a draft (`gmail draft create`) is not outbound, sending one is.
 fn outbound_action(cmd: &Command) -> Option<&'static str> {
     use commands::calendar::CalendarCommand;
@@ -142,6 +175,8 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
     match cmd {
         Command::Send(_) => Some("send"),
         Command::Reply(_) => Some("reply"),
+        Command::Edit(_) => Some("edit"),
+        Command::Delete(_) => Some(crate::service::guard::DELETE_ACTION),
         Command::Forward(_) => Some("forward"),
         Command::Slack(a) => match &a.command {
             SlackCommand::Forward(_) => Some("slack forward"),
@@ -385,11 +420,18 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
                 if matches!(cmd, Command::Hook(_)) {
                     commands::hook::warn_local_hooks_ignored(&context::hooks_dir());
                 }
+                if matches!(cmd, Command::Watch(_)) {
+                    // Reads only, and no hook's agent may run it.
+                    context::stream_current_command()?;
+                }
                 // The agent marker does not travel over SSH: apply the
                 // guardrails here, before proxying.
                 let agent = crate::service::guard::AgentContext::detect();
                 if let Some(action) = outbound_action(cmd) {
                     crate::service::guard::check_before_proxy(context::config(), &agent, action)?;
+                }
+                if mentions_of(cmd).is_some_and(|m| m.mention_everyone.is_some()) {
+                    crate::service::guard::ensure_agent_may_mention_everyone(&agent)?;
                 }
                 crate::service::guard::check_hook_before_proxy(&agent, cmd)?;
                 context::proxy_current_command(|args| args_for_server(cmd, args))?;
@@ -468,16 +510,22 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
         Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context).await,
         Some(Command::Message(args)) => commands::messages::run_by_id(args, !cli.no_context),
+        Some(Command::Watch(args)) => commands::watch::run(args),
         Some(Command::Contacts(args)) => commands::contacts::run(args),
         Some(Command::Me) => commands::me::run(),
         Some(Command::Channels(args)) => commands::channels::run(args),
+        Some(Command::Members(args)) => commands::members::run(args).await,
         Some(Command::Search(args)) => commands::search::run(args, !cli.no_context),
         Some(Command::Send(args)) => commands::send::run(args).await,
         Some(Command::Reply(args)) => commands::reply::run(args).await,
         Some(Command::React(args)) => commands::react::run(args).await,
+        Some(Command::Edit(args)) => commands::edit::run(args).await,
+        Some(Command::Delete(args)) => commands::delete::run(args).await,
         Some(Command::Forward(args)) => commands::forward::run(args).await,
         Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Avatar(args)) => commands::avatar::run(args),
+        Some(Command::Read(args)) => commands::read::run(args).await,
+        Some(Command::Unread(args)) => commands::read::run_unread(args).await,
         Some(Command::Archive(args)) => commands::archive::run(args).await,
         Some(Command::Unarchive(args)) => commands::archive::run_unarchive(args).await,
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
@@ -611,6 +659,8 @@ mod tests {
             &["void", "snooze", "--list"][..],
             &["void", "unsnooze", "m1"][..],
             &["void", "unarchive", "m1", "m2"][..],
+            &["void", "read", "m1", "c2"][..],
+            &["void", "unread", "m1"][..],
         ] {
             let cli = parse(args);
             let cmd = cli.command.as_ref().expect("command");

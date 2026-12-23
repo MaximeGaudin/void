@@ -351,7 +351,8 @@ async fn dispatch(handlers: &RwLock<HashMap<String, Handler>>, request: RpcReque
     };
 
     let result = match handler {
-        Handler::WhatsApp(connector) => connector.dispatch_rpc(request.method).await,
+        // On the heap: the futures of the WhatsApp library are large.
+        Handler::WhatsApp(connector) => Box::pin(connector.dispatch_rpc(request.method)).await,
         Handler::Generic(connector) => dispatch_generic(connector.as_ref(), request.method).await,
     };
     match result {
@@ -422,6 +423,38 @@ async fn dispatch_generic(
                     Ok(RpcResult::FileWritten { path, bytes })
                 }
             };
+        }
+        RpcMethod::MarkRead { request, unread } => {
+            let warning = if unread {
+                connector.mark_unread(&request).await?
+            } else {
+                connector.mark_read(&request).await?
+            };
+            return Ok(RpcResult::Marked { warning });
+        }
+        RpcMethod::SendMentioning {
+            target,
+            content,
+            mentions,
+        } => {
+            check_rpc_content(&content)?;
+            connector
+                .send_mentioning(&target, rpc_to_message_content(content), &mentions)
+                .await?
+        }
+        RpcMethod::Members {
+            conversation_external_id,
+        } => {
+            let members = connector.members(&conversation_external_id).await?;
+            return Ok(RpcResult::Members { members });
+        }
+        RpcMethod::Edit { request } => {
+            let edited = connector.edit(&request).await?;
+            return Ok(RpcResult::Edited { edited });
+        }
+        RpcMethod::Delete { request } => {
+            connector.delete(&request).await?;
+            return Ok(RpcResult::Deleted);
         }
         RpcMethod::DownloadMedia { .. } | RpcMethod::DownloadMediaToFile { .. } => {
             anyhow::bail!(
@@ -856,6 +889,28 @@ mod tests {
         async fn download_media(&self, id: &str, chat: &str) -> anyhow::Result<Vec<u8>> {
             Ok(format!("{chat}/{id}").into_bytes())
         }
+        async fn mark_read(
+            &self,
+            request: &void_core::read_state::ReadRequest,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(Some(format!("read {}", request.external_id)))
+        }
+        async fn edit(
+            &self,
+            request: &void_core::own_messages::EditRequest,
+        ) -> anyhow::Result<void_core::own_messages::EditedMessage> {
+            Ok(void_core::own_messages::EditedMessage {
+                body: Some(request.text.clone()),
+                at: Some(request.sent_at + 1),
+            })
+        }
+        async fn delete(
+            &self,
+            request: &void_core::own_messages::DeleteRequest,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(!request.for_me, "for everyone only");
+            Ok(())
+        }
     }
 
     /// Any connector can be served through the daemon endpoint (WA-16).
@@ -941,6 +996,54 @@ mod tests {
         let line = reacted.encode_line().unwrap();
         assert_eq!(RpcResponse::decode_line(&line).unwrap(), reacted);
         assert!(line.contains("eyes"), "{line}");
+        let mark = |unread| RpcMethod::MarkRead {
+            request: void_core::read_state::ReadRequest {
+                external_id: "m1".into(),
+                ..Default::default()
+            },
+            unread,
+        };
+        let line = call(mark(false)).await.encode_line().unwrap();
+        assert!(line.contains("read m1"), "{line}");
+        // This one has no way to mark as unread.
+        let unread = call(mark(true)).await;
+        assert!(matches!(unread.body, RpcResponseBody::Error { .. }));
+        let edited = call(RpcMethod::Edit {
+            request: void_core::own_messages::EditRequest {
+                external_id: "m1".into(),
+                conversation_external_id: "c1".into(),
+                sent_at: 1,
+                media_type: None,
+                text: "new".into(),
+            },
+        })
+        .await;
+        let line = edited.encode_line().unwrap();
+        assert_eq!(RpcResponse::decode_line(&line).unwrap(), edited);
+        assert!(line.contains("new"), "{line}");
+        for (for_me, done) in [(false, true), (true, false)] {
+            let method = RpcMethod::Delete {
+                request: void_core::own_messages::DeleteRequest {
+                    external_id: "m1".into(),
+                    conversation_external_id: "c1".into(),
+                    sent_at: 1,
+                    for_me,
+                },
+            };
+            // `for_me` reaches the connector: lost, it would be for everyone.
+            let sent = RpcRequest {
+                connection_id: "echo".into(),
+                method: method.clone(),
+            };
+            let received = RpcRequest::decode_line(&sent.encode_line().unwrap()).unwrap();
+            assert_eq!(received, sent);
+            let deleted = call(method).await;
+            assert_eq!(
+                matches!(deleted.body, RpcResponseBody::Ok { .. }),
+                done,
+                "{deleted:?}"
+            );
+        }
         let download = call(RpcMethod::DownloadMedia {
             params: crate::rpc::RpcDownloadParams {
                 direct_path: String::new(),

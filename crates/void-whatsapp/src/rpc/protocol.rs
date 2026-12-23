@@ -1,9 +1,12 @@
 //! JSON-RPC-style request/response types for the sync daemon IPC (WhatsApp,
-//! and send / reply / forward / react for every connector the daemon runs).
+//! and send / reply / forward / react / edit / delete for every connector the daemon runs).
 
 use serde::{Deserialize, Serialize};
+use void_core::mentions::{Member, MentionTarget};
 use void_core::models::{AttachedFile, MessageContent};
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest {
@@ -36,6 +39,33 @@ pub enum RpcMethod {
     React {
         #[serde(flatten)]
         request: ReactionRequest,
+    },
+    /// Mark a conversation as read up to a message, or as unread from it.
+    MarkRead {
+        #[serde(flatten)]
+        request: ReadRequest,
+        unread: bool,
+    },
+    /// Send or reply, notifying people. Not a field of `Send`: a daemon that
+    /// does not know it must refuse, not send without the mentions.
+    SendMentioning {
+        target: MentionTarget,
+        content: RpcContent,
+        mentions: Vec<String>,
+    },
+    /// Who is in a conversation.
+    Members {
+        conversation_external_id: String,
+    },
+    /// Give a message the user sent a new text.
+    Edit {
+        #[serde(flatten)]
+        request: EditRequest,
+    },
+    /// Delete a message the user sent.
+    Delete {
+        #[serde(flatten)]
+        request: DeleteRequest,
     },
     DownloadMedia {
         #[serde(flatten)]
@@ -178,6 +208,10 @@ pub enum RpcResponseBody {
 pub enum RpcResult {
     MessageId { message_id: String },
     Reacted { change: Option<ReactionChange> },
+    Marked { warning: Option<String> },
+    Members { members: Vec<Member> },
+    Edited { edited: EditedMessage },
+    Deleted,
     MediaBytes { data_base64: String },
     FileWritten { path: String, bytes: u64 },
 }

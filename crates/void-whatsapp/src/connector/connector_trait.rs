@@ -7,8 +7,11 @@ use wa_rs::types::events::Event;
 
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::{Member, MentionTarget};
 use void_core::models::*;
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 
 use crate::CONNECTOR_ID;
 
@@ -139,11 +142,56 @@ impl Connector for WhatsAppConnector {
         sent
     }
 
+    async fn send_mentioning(
+        &self,
+        target: &MentionTarget,
+        content: MessageContent,
+        mentioned: &[String],
+    ) -> anyhow::Result<String> {
+        super::mentions::check(&content, mentioned)?;
+        let connection = self.connect().await?;
+        let done = self
+            .send_mentioning_via_sync(target, content, mentioned)
+            .await;
+        connection.close().await;
+        done
+    }
+
+    async fn members(&self, conversation_external_id: &str) -> anyhow::Result<Vec<Member>> {
+        let connection = self.connect().await?;
+        let done = self.members_via_sync(conversation_external_id).await;
+        connection.close().await;
+        done
+    }
+
     async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         super::reaction::reaction_emoji(request)?;
         let connection = self.connect().await?;
         let change = self.react_via_sync(request).await;
         connection.close().await;
         change.map(Some)
+    }
+
+    async fn mark_read(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        let connection = self.connect().await?;
+        let done = self.mark_read_via_sync(request).await;
+        connection.close().await;
+        done
+    }
+
+    async fn edit(&self, request: &EditRequest) -> anyhow::Result<EditedMessage> {
+        super::own_messages::check_edit(request, chrono::Utc::now().timestamp())?;
+        let connection = self.connect().await?;
+        let done = self.edit_via_sync(request).await;
+        connection.close().await;
+        done
+    }
+
+    async fn delete(&self, request: &DeleteRequest) -> anyhow::Result<()> {
+        super::own_messages::check_delete(request, chrono::Utc::now().timestamp())?;
+        let connection = self.connect().await?;
+        let done = self.delete_via_sync(request).await;
+        connection.close().await;
+        done
     }
 }

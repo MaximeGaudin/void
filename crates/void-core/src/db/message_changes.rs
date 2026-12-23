@@ -26,6 +26,7 @@ use super::row::{self, not_deleted, MESSAGE_COLUMNS};
 use super::Database;
 use crate::error::DbError;
 use crate::hooks::is_own_message;
+use crate::mentions::{Mentioned, MENTIONS};
 use crate::models::{Message, Snooze, DELETED_AT, EDITED_AT};
 
 /// How long a change waits for its message.
@@ -52,8 +53,16 @@ const KEPT_KEYS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageChange {
-    Edited { body: String, at: i64 },
-    Deleted { at: i64 },
+    Edited {
+        body: String,
+        at: i64,
+        /// Who the new body mentions, for a service that says it apart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mentions: Option<Vec<Mentioned>>,
+    },
+    Deleted {
+        at: i64,
+    },
 }
 
 /// Whose messages a change may touch.
@@ -154,6 +163,7 @@ pub(super) fn tombstone_of(msg: &Message, at: i64) -> Message {
         metadata: Some(tombstone_metadata(msg.metadata.as_ref(), at)),
         is_archived: true,
         is_saved: false,
+        is_read: None,
         ..msg.clone()
     }
 }
@@ -187,7 +197,7 @@ pub(super) fn apply(
         return Ok(ChangeOutcome::Unchanged);
     }
     match change {
-        MessageChange::Edited { body, at } => {
+        MessageChange::Edited { body, at, mentions } => {
             let superseded = msg.edited_at().is_some_and(|stored| {
                 stored > *at || (stored == *at && msg.body.as_ref() == Some(body))
             });
@@ -199,6 +209,11 @@ pub(super) fn apply(
                 _ => Map::new(),
             };
             metadata.insert(EDITED_AT.into(), json!(at));
+            // Those of the former body no longer hold.
+            metadata.remove(MENTIONS);
+            if let Some(mentions) = mentions {
+                metadata.insert(MENTIONS.into(), json!(mentions));
+            }
             conn.execute(
                 "UPDATE main.messages SET body = ?2, metadata = ?3 WHERE id = ?1",
                 params![msg.id, body, Value::Object(metadata).to_string()],
@@ -209,6 +224,7 @@ pub(super) fn apply(
                 super::messages::collect_local_paths(metadata, files);
             }
             let deleted = tombstone_of(msg, *at);
+            super::read_state::forget(conn, &msg.id)?;
             conn.execute(
                 "UPDATE main.messages SET body = NULL, media_type = NULL, metadata = ?2,
                      is_archived = 1, is_saved = 0
@@ -323,6 +339,12 @@ fn wait(
          ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value",
         params![namespace, key, value],
     )?;
+    drop_expired(conn, &namespace, now)
+}
+
+/// Keep what waits under `namespace` within [`MAX_WAIT_SECS`] and
+/// [`MAX_WAITING`].
+pub(super) fn drop_expired(conn: &Connection, namespace: &str, now: i64) -> Result<(), DbError> {
     conn.execute(
         "DELETE FROM main.sync_state WHERE connection_id = ?1 AND (
              json_extract(value, '$.queued_at') < ?2
@@ -348,6 +370,7 @@ impl Database {
             &MessageChange::Edited {
                 body: body.to_string(),
                 at: edited_at,
+                mentions: None,
             },
         )
     }
@@ -363,7 +386,8 @@ impl Database {
         self.change_stored_message(id, &MessageChange::Deleted { at: deleted_at })
     }
 
-    fn change_stored_message(
+    /// Apply a change to a stored message whoever made it.
+    pub fn change_stored_message(
         &self,
         id: &str,
         change: &MessageChange,

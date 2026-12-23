@@ -28,6 +28,7 @@ fn store() -> SeededStore {
         db.upsert_conversation(&conv).unwrap();
         let mut msg = make_message(&format!("li-m{n}"), &conv.id, "li", "hi", 1_700_000_000);
         msg.connector = "linkedin".into();
+        msg.external_id = format!("linkedin_li_2-m{n}");
         msg.context_id = Some(external_id);
         db.upsert_message(&msg).unwrap();
     }
@@ -111,6 +112,72 @@ fn a_change_that_waits_is_not_an_error() {
     let row = data(&sb, &["unarchive", "li-m2"])[0].take();
     assert_eq!(row["remote_pending"], true, "{row}");
     assert_eq!(kinds(&sb), [("li-2-2".into(), ChangeKind::Unarchive)]);
+}
+
+/// A read mark waits next to the archive of the same conversation.
+#[test]
+fn a_read_mark_waits_like_an_archive() {
+    let sb = store();
+    pause(&sb);
+    sb.db().set_unread_count("li-2-1", 1).unwrap();
+    data(&sb, &["archive", "li-m1"]);
+    // Archiving marked nothing as read.
+    let stored = || sb.db().get_conversation("li-2-1").unwrap().unwrap();
+    assert_eq!(stored().unread_count, Some(1));
+
+    let row = data(&sb, &["read", "li-2-1"])[0].take();
+    assert_eq!(row["remote_pending"], true, "{row}");
+    assert_eq!(row["remote_synced"], false);
+    assert_eq!(
+        (&row["is_read"], &row["unread_count"]),
+        (&json!(true), &json!(0))
+    );
+    let mark = |kind| ("li-2-1".to_string(), kind);
+    assert_eq!(
+        kinds(&sb),
+        [mark(ChangeKind::Archive), mark(ChangeKind::Read)]
+    );
+    // What LinkedIn still says does not bring it back meanwhile.
+    sb.db().set_unread_count("li-2-1", 1).unwrap();
+    assert_eq!(stored().unread_count, Some(0));
+
+    let out = command(&sb).args(["unread", "li-2-1"]).output().unwrap();
+    assert!(!out.status.success());
+    let answer = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        answer.contains("cannot mark LinkedIn messages as unread"),
+        "{answer}"
+    );
+}
+
+/// LinkedIn only knows whole conversations: one message must not mark the
+/// newer ones.
+#[test]
+fn a_read_mark_does_not_cover_newer_messages() {
+    let sb = store();
+    pause(&sb);
+    let db = sb.db();
+    let mut newer = db.get_message("li-m1").unwrap().unwrap();
+    newer.id = "li-m1b".into();
+    newer.external_id = "linkedin_li_2-m1b".into();
+    newer.timestamp += 60;
+    db.upsert_message(&newer).unwrap();
+    db.set_unread_count("li-2-1", 2).unwrap();
+    let row = data(&sb, &["read", "li-m1"])[0].take();
+    assert_eq!(
+        (&row["is_read"], &row["unread_count"]),
+        (&json!(false), &json!(2))
+    );
+    assert!(
+        row["note"]
+            .as_str()
+            .unwrap()
+            .contains("whole conversations"),
+        "{row}"
+    );
+    assert!(kinds(&sb).is_empty());
+    let row = data(&sb, &["read", "li-m1b"])[0].take();
+    assert_eq!(row["unread_count"], 0, "{row}");
 }
 
 #[test]
@@ -256,4 +323,125 @@ async fn an_answer_that_waits_can_be_changed() {
         kinds(&sb),
         [("li-invitation-1".to_string(), ChangeKind::Ignore)]
     );
+}
+
+/// Kept like an archive, next to it, and shown at once.
+#[test]
+fn a_reaction_waits_and_is_taken_back_without_a_request() {
+    let sb = store();
+    pause(&sb);
+    data(&sb, &["archive", "li-m1"]);
+    let row = data(&sb, &["react", "li-m1", "--emoji", "thumbsup"]);
+    assert_eq!(row["message_id"], "li-m1");
+    assert_eq!(row["remote_synced"], false, "{row}");
+    assert_eq!(row["remote_pending"], true, "{row}");
+    assert!(row["remote_retry_at"].is_string(), "{row}");
+    let reactions = || {
+        let shown = data(&sb, &["messages", "li-2-1"]);
+        shown[0]["metadata"]["reactions"].clone()
+    };
+    let thumb = json!({"emoji": "👍", "count": 1, "is_from_me": true});
+    assert_eq!(reactions(), json!([thumb]));
+    let conv = || "li-2-1".to_string();
+    use ChangeKind::{Archive, React};
+    assert_eq!(kinds(&sb), [(conv(), Archive), (conv(), React)]);
+    let status = data(&sb, &["sync", "status"]);
+    let all = status["connections"].as_array().unwrap();
+    let li = all.iter().find(|c| c["id"] == "li").unwrap();
+    assert_eq!(li["remote_changes"]["waiting"], 2);
+
+    let row = data(&sb, &["react", "li-m1", "--remove", "--emoji", "👍"]);
+    assert_eq!(row["remote_synced"], true, "{row}");
+    assert_eq!(reactions(), json!([]));
+    assert_eq!(kinds(&sb), [(conv(), Archive)]);
+}
+
+#[test]
+fn a_reaction_linkedin_cannot_take_is_an_error() {
+    let sb = store();
+    let db = sb.db();
+    let external_id = "linkedin_li_post_ugcPost-1";
+    let mut conv = make_conversation("li-post-1", "li", external_id);
+    conv.connector = "linkedin".into();
+    db.upsert_conversation(&conv).unwrap();
+    let mut comment = make_message("li-comment", &conv.id, "li", "hi", 1_700_000_000);
+    comment.connector = "linkedin".into();
+    db.upsert_message(&comment).unwrap();
+    for (args, expected) in [
+        (&["react", "li-m1", "--remove"][..], "--emoji"),
+        (&["react", "li-m1", "--emoji", "nope"], "not an emoji"),
+        (&["react", "li-comment", "--emoji", "👍"], "not to comments"),
+    ] {
+        let out = command(&sb).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(expected), "{args:?}: {error}");
+    }
+    assert!(kinds(&sb).is_empty());
+}
+
+/// Through Unipile, with a mock: a reaction, its removal, and a quote.
+#[tokio::test(flavor = "multi_thread")]
+async fn unipile_reacts_and_quotes() {
+    use wiremock::matchers::{body_json, body_string_contains, method, path};
+    let server = MockServer::start().await;
+    for verb in ["POST", "DELETE"] {
+        Mock::given(method(verb))
+            .and(path("/api/v1/messages/m1/reaction"))
+            .and(body_json(json!({"reaction": "👍"})))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v1/chats/c1/messages"))
+        .and(body_string_contains("name=\"quote_id\"\r\n\r\nm1\r\n"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "m2"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/messages/m3/reaction"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sb = SeededStore::new();
+    sb.append_config(&format!(
+        "[[connections]]\nid = \"li\"\ntype = \"linkedin\"\napi_key = \"key\"\n\
+         dsn = \"{}\"\naccount_id = \"acc\"\n",
+        server.uri()
+    ));
+    let db = sb.db();
+    let mut conv = make_conversation("li-c1", "li", "linkedin_li_c1");
+    conv.connector = "linkedin".into();
+    db.upsert_conversation(&conv).unwrap();
+    for id in ["m1", "m3"] {
+        let mut msg = make_message(&format!("li-{id}"), "li-c1", "li", "hi", 1_700_000_000);
+        msg.connector = "linkedin".into();
+        msg.external_id = format!("linkedin_li_{id}");
+        db.upsert_message(&msg).unwrap();
+    }
+    let void = |line: &str| {
+        let args = line.split(' ');
+        sb.cmd().args(args).output().unwrap()
+    };
+    let ok = |line: &str| {
+        let out = void(line);
+        assert!(out.status.success(), "{line}: {out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].take()
+    };
+    let row = ok("react li-m1 --emoji 👍");
+    assert_eq!(row["remote_synced"], true, "{row}");
+    ok("react li-m1 --remove --emoji 👍");
+    let sent = ok("reply li-m1 --message yes --in-thread");
+    assert_eq!(sent["id"], "m2");
+
+    let out = void("react li-m3 --emoji 👍");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("refused the reaction"));
+    let refused = db.get_message("li-m3").unwrap().unwrap();
+    let reactions = refused.metadata.unwrap()["reactions"].clone();
+    assert_eq!(reactions, json!([]), "not made: not shown");
 }

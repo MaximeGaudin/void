@@ -119,6 +119,7 @@ pub fn answer_change(conversation: &Conversation, secret: &str, answer: Answer) 
         data: Some(json!({"id": field(conversation, "invitation_id"), "secret": secret})),
         archived_up_to: 0,
         from_inbox: false,
+        reaction: None,
     }
 }
 
@@ -222,7 +223,8 @@ pub(super) fn store(
         name: invitation.name.clone(),
         kind: ConversationKind::Dm,
         last_message_at: Some(sent_at),
-        unread_count: 1,
+        // Its message, below.
+        unread_count: Some(0),
         is_muted: false,
         metadata: Some(metadata),
     })?;
@@ -231,6 +233,7 @@ pub(super) fn store(
         if !known.is_some_and(|c| field(&c, "was_archived") == true) {
             db.set_conversation_archived(&id, false)?;
         }
+        db.set_unread_count(&id, 1)?;
         return Ok(());
     }
     let name = invitation.name.as_deref().unwrap_or("someone");
@@ -304,8 +307,9 @@ pub fn end(
             metadata.insert("answer".into(), answer.as_str().into());
         }
     }
-    conversation.unread_count = 0;
+    conversation.unread_count = None;
     db.upsert_conversation(&conversation)?;
+    db.set_unread_count(&conversation.id, 0)?;
     db.retain_sync_state(&conversation.connection_id, |key| key != secret_key)?;
     Ok(())
 }

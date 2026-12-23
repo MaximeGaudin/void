@@ -92,6 +92,9 @@ pub struct UnipileMessage {
     pub seen: Option<bool>,
     #[serde(default, deserialize_with = "flexible::option_bool")]
     pub delivered: Option<bool>,
+    /// In a group: attendee id to when they saw it, or whether they did.
+    #[serde(default)]
+    pub seen_by: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "flexible::option_bool")]
     pub hidden: Option<bool>,
     #[serde(default, deserialize_with = "flexible::option_bool")]
@@ -104,6 +107,11 @@ pub struct UnipileMessage {
     pub event_type: Option<i32>,
     #[serde(default)]
     pub message_type: Option<String>,
+    /// As they come, like `quoted`: another shape must not lose the message.
+    #[serde(default)]
+    pub reactions: serde_json::Value,
+    #[serde(default)]
+    pub quoted: serde_json::Value,
 }
 
 impl UnipileMessage {
@@ -198,6 +206,18 @@ pub struct UnipileChatAttendee {
     pub profile_url: Option<String>,
     #[serde(default)]
     pub picture_url: Option<String>,
+    /// The user of the account: 1 or 0, or a boolean.
+    #[serde(default)]
+    pub is_self: Option<serde_json::Value>,
+}
+
+impl UnipileChatAttendee {
+    pub fn is_me(&self) -> Option<bool> {
+        match self.is_self.as_ref()? {
+            serde_json::Value::Bool(mine) => Some(*mine),
+            other => other.as_i64().map(|n| n != 0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

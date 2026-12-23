@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::models::{Conversation, ConversationKind, Message, DELIVERY};
 use void_core::poll::{
     fatal, run_polling, FatalPollError, PollContext, PollHealth, PollOutcome, PollSpec,
 };
@@ -15,7 +15,7 @@ use crate::api::{UnipileChat, UnipileClient, UnipileMessage};
 use crate::error::LinkedInError;
 use crate::voyager::random_up_to;
 
-use super::changes::UnipileAnswers;
+use super::changes::UnipileChanges;
 use super::extract;
 use super::native::API_WARNING_KEY;
 use super::posts_sync;
@@ -92,14 +92,14 @@ pub(super) async fn run_sync(
     .await
 }
 
-/// Answers to invitations that could not be given at once.
+/// Answers to invitations and reactions that could not be given at once.
 async fn make_waiting_changes(
     client: &UnipileClient,
     account_id: &str,
     db: &Database,
     connection_id: &str,
 ) {
-    let service = UnipileAnswers {
+    let service = UnipileChanges {
         client: client.clone(),
         account_id: account_id.to_string(),
     };
@@ -525,6 +525,9 @@ async fn sync_incremental(
         show_progress: false,
     })
     .await?;
+    if let Err(e) = follow_reads(client, db, connection_id, cancel).await {
+        warn!(connection_id, error = %e, "could not follow what is read on LinkedIn");
+    }
 
     if let Err(e) = posts_sync::sync_posts_incremental(
         client,
@@ -540,6 +543,39 @@ async fn sync_incremental(
         warn!(connection_id, error = %e, "LinkedIn post comments incremental sync failed");
     }
 
+    Ok(())
+}
+
+/// Chats asked about at each poll, and how long after their last message.
+const FOLLOWED_CHATS: i64 = 20;
+const FOLLOWED_DAYS: i64 = 7;
+
+/// Reading a chat on LinkedIn gives it no new activity, so the walk does not
+/// see it: ask about those that void has as unread.
+async fn follow_reads(
+    client: &UnipileClient,
+    db: &Database,
+    connection_id: &str,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    let since = unix_now() - FOLLOWED_DAYS * 86_400;
+    for conv in db.conversations_to_follow(connection_id, since, FOLLOWED_CHATS)? {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if super::send::is_post_conversation(&conv.external_id)
+            || super::invitations::is_invitation(connection_id, &conv.external_id)
+        {
+            continue;
+        }
+        let id = super::send::chat_id_from_conv_external(connection_id, &conv.external_id)?;
+        let chat = client.get_chat(&id).await?;
+        // A message may have come between the walk and this request.
+        let count = chat.unread_count.map(i64::from);
+        if count.is_some_and(|n| conv.unread_count.is_none_or(|stored| n < stored)) {
+            db.set_unread_count(&conv.id, count.unwrap_or_default())?;
+        }
+    }
     Ok(())
 }
 
@@ -571,7 +607,8 @@ async fn sync_chat_messages(
             .timestamp
             .as_deref()
             .map(|ts| extract::parse_timestamp(Some(ts))),
-        unread_count: i64::from(chat.unread_count.unwrap_or(0).max(0)),
+        // Set once its messages are stored.
+        unread_count: None,
         is_muted: false,
         metadata: None,
     };
@@ -586,6 +623,7 @@ async fn sync_chat_messages(
             break;
         }
 
+        let read_at = unix_now();
         let page = ctx
             .client
             .list_chat_messages(&chat.id, msg_cursor.as_deref(), after, MESSAGE_PAGE_LIMIT)
@@ -606,6 +644,10 @@ async fn sync_chat_messages(
             if !msg.is_syncable() {
                 continue;
             }
+            if let Some(reactions) = extract::reactions(&msg) {
+                let id = format!("{}-{}", ctx.connection_id, msg.id);
+                ctx.db.store_reactions(&id, &reactions, read_at)?;
+            }
             ingest_message(ctx, &conv_id, &conv_external_id, chat, &msg, last.as_ref()).await?;
         }
 
@@ -613,6 +655,9 @@ async fn sync_chat_messages(
         if msg_cursor.is_none() {
             break;
         }
+    }
+    if let Some(unread) = chat.unread_count.filter(|_| !cancel.is_cancelled()) {
+        ctx.db.set_unread_count(&conv_id, unread.into())?;
     }
 
     Ok(())
@@ -639,6 +684,7 @@ async fn ingest_message(
     last: Option<&Message>,
 ) -> anyhow::Result<()> {
     let msg_external_id = format!("linkedin_{}_{}", ctx.connection_id, msg.id);
+    let delivery = extract::extract_delivery(msg, chat.r#type == Some(1));
 
     // A stored message is rewritten only when its sender is still shown as
     // the raw provider id (the profile lookup failed when it was stored).
@@ -647,6 +693,10 @@ async fn ingest_message(
         .find_message_by_external_id(ctx.connection_id, &msg_external_id)?
     {
         Some(existing) if existing.sender_name.as_deref() != Some(existing.sender.as_str()) => {
+            if let Some(delivery) = delivery {
+                ctx.db
+                    .update_deliveries(ctx.connection_id, &[(msg_external_id, delivery)])?;
+            }
             return Ok(());
         }
         Some(_) => true,
@@ -658,6 +708,11 @@ async fn ingest_message(
         .resolve(ctx.client, ctx.account_id, msg)
         .await;
     let mut void_msg = message_to_void(msg, ctx.connection_id, conv_id, conv_external_id, &profile);
+    if let Some(delivery) = delivery {
+        void_msg
+            .metadata
+            .get_or_insert_with(|| serde_json::json!({}))[DELIVERY] = serde_json::json!(delivery);
+    }
     // History read once the window is larger must not bring an archived
     // conversation back, nor must a message of the user.
     let own = msg.is_sender == Some(true);
@@ -721,6 +776,7 @@ pub(super) fn message_to_void(
         body: extract::extract_text(msg),
         timestamp: extract::parse_timestamp(msg.timestamp.as_deref()),
         media_type: extract::extract_media_type(msg),
+        reply_to_id: extract::quoted_id(msg).map(|id| format!("linkedin_{connection_id}_{id}")),
         metadata: build_message_metadata(msg, profile),
         context_id: Some(conv_external_id.to_string()),
         // When absent, the store compares the sender with the member's id.
@@ -778,6 +834,62 @@ pub(crate) mod poll_tests {
             })
             .collect();
         ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": items}))
+    }
+
+    /// Reading a chat on LinkedIn does not move it in the list of the walk.
+    #[tokio::test]
+    async fn what_is_read_on_linkedin_is_followed() {
+        let server = MockServer::start().await;
+        let now = iso_ago(40);
+        let chat = |unread| serde_json::json!({"id": "A", "type": 0, "timestamp": now, "unread_count": unread});
+        Mock::given(path("/api/v1/chats"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": [chat(2)]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/v1/chats/A/messages"))
+            .respond_with(messages(
+                "A",
+                &[
+                    ("a1", &iso_ago(60)),
+                    ("a2", &iso_ago(50)),
+                    ("a3", &iso_ago(40)),
+                ],
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/v1/chats/A"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat(0)))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut cache = ProfileCache::default();
+        let cancel = CancellationToken::new();
+        let c = client(&server);
+        sync_chats_with_progress(ChatSyncParams {
+            client: &c,
+            account_id: "acc",
+            db: &db,
+            connection_id: "li",
+            after: &iso_ago(3_600),
+            profile_cache: &mut cache,
+            cancel: &cancel,
+            show_progress: false,
+        })
+        .await
+        .unwrap();
+        let count = || db.get_conversation("li-A").unwrap().unwrap().unread_count;
+        let read = |id: &str| {
+            let message = db.find_message_by_external_id("li", id).unwrap();
+            message.unwrap().is_read
+        };
+        assert_eq!(count(), Some(2));
+        assert_eq!(read("linkedin_li_a1"), Some(true));
+        assert_eq!(read("linkedin_li_a3"), Some(false));
+        follow_reads(&c, &db, "li", &cancel).await.unwrap();
+        assert_eq!(count(), Some(0));
+        assert_eq!(read("linkedin_li_a3"), Some(true));
     }
 
     /// POLL-29: a walk cancelled half-way does not move the watermark.
@@ -1051,6 +1163,46 @@ pub(crate) mod poll_tests {
         assert!(stored.is_deleted());
         assert_eq!(stored.body, None);
         assert!(!db.message_exists("li", "linkedin_li_a2").unwrap());
+    }
+
+    /// #240: a chat read again brings the seen marks of a stored message.
+    #[tokio::test]
+    async fn the_status_of_a_stored_message_is_followed() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        let mine = |seen: i32| {
+            let message = serde_json::json!({"id": "a1", "chat_id": "A", "text": "hello",
+                "timestamp": iso_ago(60), "sender_id": "ME", "is_sender": 1,
+                "delivered": 1, "seen": seen});
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": [message]}))
+        };
+        for (seen, times) in [(0, 1), (1, 1), (0, 5)] {
+            Mock::given(method("GET"))
+                .and(path("/api/v1/chats/A/messages"))
+                .respond_with(mine(seen))
+                .up_to_n_times(times)
+                .mount(&server)
+                .await;
+        }
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut cache = ProfileCache::default();
+        let ctx = PollContext {
+            catching_up: false,
+            last_success: None,
+            cancel: CancellationToken::new(),
+        };
+        let c = client(&server);
+        let mut statuses = Vec::new();
+        for _ in 0..3 {
+            let window = PostsWindow::days(15);
+            poll_once(&c, "acc", &db, "li", window, &mut cache, &ctx)
+                .await
+                .unwrap();
+            let stored = db.get_message("li-a1").unwrap().unwrap();
+            statuses.push(stored.delivery().unwrap().status);
+        }
+        use void_core::models::DeliveryStatus::*;
+        assert_eq!(statuses, [Delivered, Read, Read]);
     }
 
     /// A larger `linkedin_backfill_days` reads the missing period, silently.

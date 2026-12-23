@@ -52,7 +52,9 @@ pub struct Conversation {
     pub kind: ConversationKind,
     #[serde(with = "epoch_iso8601_opt")]
     pub last_message_at: Option<i64>,
-    pub unread_count: i64,
+    /// Messages not read yet. `None`: void does not know.
+    #[serde(default)]
+    pub unread_count: Option<i64>,
     pub is_muted: bool,
     pub metadata: Option<serde_json::Value>,
 }

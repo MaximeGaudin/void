@@ -4,12 +4,14 @@ use std::collections::HashMap;
 
 use void_core::models::{Conversation, ConversationKind, Message, EDITED_AT};
 
-use crate::api::{SlackConversation, SlackMessage, SlackReaction};
+use crate::api::{SlackConversation, SlackFile, SlackMessage, SlackReaction};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedUser {
     pub name: String,
     pub avatar_url: Option<String>,
+    /// The username, without `@`.
+    pub handle: Option<String>,
 }
 
 pub(crate) fn map_conversation(
@@ -43,13 +45,35 @@ pub(crate) fn map_conversation(
         name: Some(name),
         kind,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         // The raw Slack flags, so live messages are mapped exactly like
         // history ones (`channel_kind`, `is_private`, DM names).
         metadata: serde_json::to_value(conv)
             .ok()
             .map(|flags| serde_json::json!({ "slack": flags })),
+    }
+}
+
+/// The stored body of a message with files: its text, then what is attached.
+pub(crate) fn body_with_files(text: &str, files: &[SlackFile]) -> String {
+    let file_descriptions: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let name = f.name.as_deref().or(f.title.as_deref()).unwrap_or("file");
+            let icon = match f.mimetype.as_deref() {
+                Some(m) if m.starts_with("image/") => "🖼️",
+                Some(m) if m.starts_with("video/") => "🎬",
+                Some(m) if m.starts_with("audio/") => "🎵",
+                _ => "📎",
+            };
+            format!("{icon} {name}")
+        })
+        .collect();
+    if text.is_empty() {
+        file_descriptions.join(", ")
+    } else {
+        format!("{text}\n{}", file_descriptions.join(", "))
     }
 }
 
@@ -89,21 +113,6 @@ pub(crate) fn map_message_cached(
     let text = msg.text.clone().unwrap_or_default();
 
     let (body, media_type) = if !msg.files.is_empty() {
-        let file_descriptions: Vec<String> = msg
-            .files
-            .iter()
-            .map(|f| {
-                let name = f.name.as_deref().or(f.title.as_deref()).unwrap_or("file");
-                let icon = match f.mimetype.as_deref() {
-                    Some(m) if m.starts_with("image/") => "🖼️",
-                    Some(m) if m.starts_with("video/") => "🎬",
-                    Some(m) if m.starts_with("audio/") => "🎵",
-                    _ => "📎",
-                };
-                format!("{icon} {name}")
-            })
-            .collect();
-
         if let Some(meta) = metadata.as_mut() {
             let files_json: Vec<serde_json::Value> = msg
                 .files
@@ -118,12 +127,7 @@ pub(crate) fn map_message_cached(
             .as_deref()
             .map(|m| media_type_from_mime(m).to_string());
 
-        let body = if text.is_empty() {
-            file_descriptions.join(", ")
-        } else {
-            format!("{text}\n{}", file_descriptions.join(", "))
-        };
-        (Some(body), mtype)
+        (Some(body_with_files(&text, &msg.files)), mtype)
     } else if !msg.attachments.is_empty() && text.is_empty() {
         let fallback: Vec<String> = msg
             .attachments
@@ -172,6 +176,8 @@ pub(crate) fn map_message_cached(
         context_id,
         context: None,
         is_from_me: None,
+        is_read: None,
+        mentions: None,
     })
 }
 

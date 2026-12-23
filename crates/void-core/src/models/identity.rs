@@ -73,7 +73,7 @@ fn whatsapp_server(id: &str) -> Option<&'static str> {
 
 /// `id` in the form two spellings of it share: mail addresses ignore case,
 /// WhatsApp ones may name the device (`33612345678:5@s.whatsapp.net`).
-fn comparable(id: &str) -> String {
+pub(crate) fn comparable(id: &str) -> String {
     match (whatsapp_server(id), id.split_once('@')) {
         (Some(server), Some((user, _))) => {
             let user = user.split([':', '.']).next().unwrap_or(user);

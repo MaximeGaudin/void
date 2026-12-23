@@ -4,8 +4,11 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
+use crate::mentions::{Member, MentionTarget};
 use crate::models::{ConnectorType, HealthStatus, Identity, Message, MessageContent};
+use crate::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use crate::reactions::{ReactionChange, ReactionRequest};
+use crate::read_state::ReadRequest;
 use crate::remote_changes::ApplyChange;
 
 /// Options for [`Connector::forward`].
@@ -86,24 +89,31 @@ pub trait Connector: Send + Sync {
         anyhow::bail!("{} is a read-only connector", self.connector_type())
     }
 
-    /// Mark a message as read on the remote service.
-    /// `external_id` is the platform-specific message identifier.
-    /// `conversation_external_id` is the platform-specific conversation/channel ID.
-    async fn mark_read(
-        &self,
-        _external_id: &str,
-        _conversation_external_id: &str,
-    ) -> anyhow::Result<()> {
-        Ok(())
+    /// Tell the service that the user has read a conversation up to a message.
+    /// Only for `void read`: others may see it. Returns what the user has to
+    /// know about how it was done. Default: refused.
+    async fn mark_read(&self, _request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("{} cannot mark this as read", self.connector_type())
+    }
+
+    /// Mark a conversation as unread from a message on. Returns what the user
+    /// has to know about how it was done. Default: refused.
+    async fn mark_unread(&self, _request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("{} cannot mark this as unread", self.connector_type())
     }
 
     /// For a service whose limits can refuse a change that may as well be made
-    /// later: how to change `conversation_external_id` there. Its archive and
-    /// unarchive then go through [`crate::remote_changes::request`], and
+    /// later: how to change `conversation_external_id` there. Its archive
+    /// and unarchive then go through [`crate::remote_changes::request`], and
     /// [`Connector::archive`], [`Connector::archive_batch`] and
     /// [`Connector::unarchive`] are not called for it. `None`: they are.
     fn deferrable(&self, _conversation_external_id: &str) -> Option<Box<dyn ApplyChange>> {
         None
+    }
+
+    /// Likewise for its read mark, instead of [`Connector::mark_read`].
+    fn deferred_read(&self, conversation_external_id: &str) -> Option<Box<dyn ApplyChange>> {
+        self.deferrable(conversation_external_id)
     }
 
     /// Archive a message on the remote service (e.g., remove from inbox).
@@ -221,6 +231,62 @@ pub trait Connector: Send + Sync {
     async fn react(&self, _request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         anyhow::bail!("{} cannot send reactions", self.connector_type())
     }
+
+    /// Send a message that notifies `mentions`, people given by their ids.
+    /// The place of each is `@{<id>}` in the text. Only for a service whose
+    /// text alone cannot say a mention. Default: refused, so that no mention
+    /// is dropped.
+    async fn send_mentioning(
+        &self,
+        _target: &MentionTarget,
+        _content: MessageContent,
+        _mentions: &[String],
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("{} cannot send mentions", self.connector_type())
+    }
+
+    /// Who is in a conversation, asked to the service. Names and `is_me` are
+    /// completed by [`Database::complete_members`]. Default: refused.
+    async fn members(&self, _conversation_external_id: &str) -> anyhow::Result<Vec<Member>> {
+        anyhow::bail!(
+            "{} does not list the members of a conversation",
+            self.connector_type()
+        )
+    }
+
+    /// Give a message the user sent a new text. Default: refused.
+    async fn edit(&self, _request: &EditRequest) -> anyhow::Result<EditedMessage> {
+        anyhow::bail!("{} cannot edit messages", self.connector_type())
+    }
+
+    /// Delete a message the user sent, for everyone unless
+    /// [`DeleteRequest::for_me`]. Default: refused.
+    async fn delete(&self, _request: &DeleteRequest) -> anyhow::Result<()> {
+        anyhow::bail!("{} cannot delete messages", self.connector_type())
+    }
+
+    /// For a service whose limits can refuse a reaction that may as well be
+    /// made later: how to react there, in `conversation_external_id`. `void
+    /// react` then goes through [`crate::remote_changes::request`], and
+    /// [`Connector::react`] is not called. An error when the messages of this
+    /// conversation take no reaction.
+    fn deferred_reactions(
+        &self,
+        _conversation_external_id: &str,
+    ) -> anyhow::Result<Box<dyn ApplyChange>> {
+        anyhow::bail!("{} cannot send reactions", self.connector_type())
+    }
+
+    /// [`Connector::reply`] in thread, for a service that wants the content of
+    /// the message it quotes. Default: a plain `reply`.
+    async fn reply_quoting(
+        &self,
+        message_id: &str,
+        _quoted: &Message,
+        content: MessageContent,
+    ) -> anyhow::Result<String> {
+        self.reply(message_id, content, true).await
+    }
 }
 
 #[cfg(test)]
@@ -288,7 +354,37 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(react.to_string(), "feed cannot send reactions");
-        feed.mark_read("m", "c").await.unwrap();
+        let error = feed.mark_read(&ReadRequest::default()).await.unwrap_err();
+        assert!(error.to_string().contains("cannot mark"), "{error}");
+        let mention = feed
+            .send_mentioning(
+                &MentionTarget::New {
+                    recipient: "x".into(),
+                },
+                MessageContent::from_text("@{U1}"),
+                &["U1".into()],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mention.to_string(), "feed cannot send mentions");
+        assert!(feed.members("c").await.is_err());
+        let edit = EditRequest {
+            external_id: "m".into(),
+            conversation_external_id: "c".into(),
+            sent_at: 1,
+            media_type: None,
+            text: "new".into(),
+        };
+        let edit = feed.edit(&edit).await.unwrap_err();
+        assert_eq!(edit.to_string(), "feed cannot edit messages");
+        let delete = DeleteRequest {
+            external_id: "m".into(),
+            conversation_external_id: "c".into(),
+            sent_at: 1,
+            for_me: false,
+        };
+        let delete = feed.delete(&delete).await.unwrap_err();
+        assert_eq!(delete.to_string(), "feed cannot delete messages");
         feed.archive("m", "c").await.unwrap();
     }
 }

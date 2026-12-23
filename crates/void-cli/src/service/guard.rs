@@ -3,13 +3,14 @@
 //! An agent spawned by a hook reads untrusted inbound messages; one reached
 //! through MCP may too. A prompt injection in those messages could make the
 //! agent send the user's data to an attacker, so every outbound path (send,
-//! reply, forward, Gmail draft send and unsubscribe, Slack schedule / edit, an answer to a LinkedIn invitation) calls into this module first:
+//! reply, forward, edit, Gmail draft send and unsubscribe, Slack schedule, an answer to a LinkedIn invitation) calls into this module first:
 //!
 //! - **Hook agents** (`VOID_HOOK` set by the hook executor) are refused unless
 //!   `[hooks] allow_send = true`, or their own hook allows it for the
 //!   recipients it lists. A non-empty `[hooks] allowed_recipients` then
 //!   restricts who they may write to. An answer to a LinkedIn invitation has a
 //!   permission of its own, `answer_invitations` ([`check_answer`]).
+//!   So does the deletion of a sent message, `allow_delete` ([`check_delete`]).
 //! - **MCP** (`void mcp`, and subprocesses of its `run` tool via `VOID_MCP`)
 //!   keeps its current behavior unless `[mcp] allowed_recipients` is set.
 //!
@@ -23,6 +24,8 @@
 //!
 //! Writing a Gmail draft is deliberately not guarded: a human sends it. An agent
 //! that sends one is guarded, on the recipients the draft has in Gmail.
+//!
+//! `read` and `unread` are off for a hook that does not list them.
 //!
 //! `gmail unsubscribe` is off for a hook that does not list it. The email it
 //! may send is guarded like any other; its web request holds nothing of the
@@ -180,11 +183,12 @@ pub fn hook_store(given: Option<&str>, local_store: bool) -> anyhow::Result<Opti
 }
 
 /// Commands no hook agent may run, whatever its permissions: they act on void
-/// itself. Their read-only forms (`sync status`, `config get`, `hook list`,
-/// `hook show`, `hook log`, `remote status`) are left to the permissions.
+/// itself, or never end (`watch`: the run would last until its time limit).
+/// Their read-only forms (`sync status`, `config get`, `hook list`, `hook
+/// show`, `hook log`, `remote status`) are left to the permissions.
 pub fn never_for_hooks(path: &str) -> bool {
     match path.split_once(' ').unwrap_or((path, "")) {
-        ("setup" | "update", _) => true,
+        ("setup" | "update" | "watch", _) => true,
         ("sync" | "remote", form) => form != "status",
         ("config", form) => form != "get",
         ("hook", form) => !matches!(form, "list" | "show" | "log"),
@@ -221,10 +225,15 @@ pub fn check_command(ctx: &AgentContext, command: Option<&Command>) -> anyhow::R
         );
     }
     // Every tool of the MCP server is checked on its own.
-    // `slack react` is the former spelling of `react`: allowing `react` allows
-    // both, and a hook that lists `slack react` still runs that spelling.
-    let allowed = permissions.allows_command(path)
-        || (path == "slack react" && permissions.allows_command("react"));
+    // `slack react` and `slack edit` are the former spellings of `react` and
+    // `edit`: allowing `react` allows both, and a hook that lists `slack
+    // react` still runs that spelling.
+    let current = match path {
+        "slack react" => "react",
+        "slack edit" => "edit",
+        _ => path,
+    };
+    let allowed = permissions.allows_command(path) || permissions.allows_command(current);
     if path != "mcp" && !allowed {
         let group = match path.rsplit_once(' ') {
             Some((group, _)) if hooks::needs_own_name(path) => {
@@ -371,6 +380,11 @@ impl Recipient {
         }
     }
 
+    #[cfg(test)]
+    pub fn is(&self, allowed: &str) -> bool {
+        self.matches(allowed)
+    }
+
     fn matches(&self, allowed: &str) -> bool {
         let allowed = allowed.trim();
         self.aliases.iter().any(|a| {
@@ -484,6 +498,23 @@ pub fn ensure_agent_may_send(
     )
 }
 
+/// Refuse a message that notifies everyone in a conversation, unless the hook
+/// itself allows it: `[hooks] allow_send` alone does not.
+pub fn ensure_agent_may_mention_everyone(ctx: &AgentContext) -> anyhow::Result<()> {
+    let Some(HookAgent { name, permissions }) = &ctx.hook else {
+        return Ok(());
+    };
+    let own = permissions.as_ref().ok();
+    if own.is_some_and(|p| p.allow_mention_everyone == Some(true)) {
+        return Ok(());
+    }
+    refuse!(
+        "`--mention-everyone` is disabled for agents started by a hook (hook '{name}', \
+         {HOOK_ENV_VAR} is set): it needs `allow_mention_everyone = true` in its [permissions] \
+         (`void hook edit <hook> --allow-mention-everyone`), whatever it may send."
+    )
+}
+
 /// What an agent that may not send can do.
 fn instead_of(action: &str) -> &'static str {
     match action {
@@ -502,6 +533,16 @@ pub fn check_recipients(
     recipients: &[Recipient],
 ) -> anyhow::Result<()> {
     ensure_agent_may_send(cfg, ctx, action)?;
+    check_lists(cfg, ctx, action, recipients)
+}
+
+/// The lists of recipients that apply to `ctx`.
+fn check_lists(
+    cfg: &VoidConfig,
+    ctx: &AgentContext,
+    action: &str,
+    recipients: &[Recipient],
+) -> anyhow::Result<()> {
     if ctx.hook.is_some() {
         check_allow_list(
             &cfg.hooks.allowed_recipients,
@@ -523,6 +564,44 @@ pub fn check_recipients(
         )?;
     }
     Ok(())
+}
+
+/// The `action` of a deletion of a sent message.
+pub const DELETE_ACTION: &str = "delete";
+
+/// Refuse a deletion outright unless the hook's own `allow_delete` is `true`.
+/// Called before any lookup. A hook that may send, or that lists `delete` in
+/// its `commands`, may not delete for all that.
+pub fn ensure_agent_may_delete(cfg: &VoidConfig, ctx: &AgentContext) -> anyhow::Result<()> {
+    let Some(HookAgent { name, permissions }) = &ctx.hook else {
+        return Ok(());
+    };
+    let why = match permissions {
+        Err(_) => "its permissions cannot be read",
+        Ok(_) if cfg.hooks.allow_send == Some(false) => {
+            "`[hooks] allow_send = false` in config.toml forbids it to every hook"
+        }
+        Ok(p) if p.allow_delete == Some(true) => return Ok(()),
+        Ok(_) => {
+            "it needs `allow_delete = true` in its [permissions] (`void hook edit <hook> \
+             --allow-delete`), whatever it may send"
+        }
+    };
+    refuse!(
+        "`void {DELETE_ACTION}` is disabled for agents started by a hook (hook '{name}', \
+         {HOOK_ENV_VAR} is set): {why}."
+    )
+}
+
+/// Check the deletion of a message the user sent to `recipient`, against
+/// `allow_delete` and every list of recipients that applies to `ctx`.
+pub fn check_delete(
+    cfg: &VoidConfig,
+    ctx: &AgentContext,
+    recipient: Recipient,
+) -> anyhow::Result<()> {
+    ensure_agent_may_delete(cfg, ctx)?;
+    check_lists(cfg, ctx, DELETE_ACTION, &[recipient])
 }
 
 /// Start of the `action` of an answer to an invitation.
@@ -691,7 +770,11 @@ pub fn check_before_proxy(
              holds the store."
         );
     }
-    ensure_agent_may_send(cfg, ctx, action)?;
+    if action == DELETE_ACTION {
+        ensure_agent_may_delete(cfg, ctx)?;
+    } else {
+        ensure_agent_may_send(cfg, ctx, action)?;
+    }
     if has_recipient_list(cfg, ctx) {
         refuse!(
             "`void {action}` with an `allowed_recipients` list cannot be checked in remote store mode; \
@@ -856,6 +939,9 @@ pub fn effective_permissions(cfg: &VoidConfig, hook: &Hook) -> serde_json::Value
         "connections": hook.permissions.connections,
         "allow_send": may_send,
         "allowed_recipients": recipients.map(|r: Vec<String>| redact_topics(cfg, r)),
+        "allow_mention_everyone":
+            may_send && hook.permissions.allow_mention_everyone == Some(true),
+        "allow_delete": ensure_agent_may_delete(cfg, &ctx).is_ok(),
         "answer_invitations": answers,
         "max_actions": hook.permissions.max_actions,
     })
@@ -1145,16 +1231,24 @@ mod tests {
             ("conversations", No),
             ("messages", No),
             ("message", No),
+            ("watch", No),
             ("contacts", No),
             ("me", No),
             ("channels", No),
+            ("members", No),
             ("search", No),
             ("send", Guarded),
             ("reply", Guarded),
             ("react", RemoteNoPayload),
+            ("edit", Guarded),
+            // Its own permission, `allow_delete`.
+            ("delete", Guarded),
             ("forward", Guarded),
             ("download", No),
             ("avatar", No),
+            // Tells the sender on WhatsApp; has a permission of its own.
+            ("read", RemoteNoPayload),
+            ("unread", RemoteNoPayload),
             ("archive", RemoteNoPayload),
             ("unarchive", RemoteNoPayload),
             ("snooze list", No),
@@ -1238,7 +1332,7 @@ mod tests {
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
         assert_eq!(
-            guarded, 13,
+            guarded, 15,
             "update tests/agent_guardrails.rs for a new guarded command"
         );
     }
@@ -1412,6 +1506,24 @@ mod tests {
     }
 
     #[test]
+    fn marking_as_read_is_off_unless_the_hook_lists_it() {
+        for permissions in [
+            "",
+            "allow_send = true",
+            "commands = [\"archive\", \"inbox\"]",
+            "commands = [\"unread\"]",
+        ] {
+            let err = refused(&ctx_with(permissions), "read m1").expect(permissions);
+            assert!(err.contains("\"read\" is not in"), "{err}");
+        }
+        assert!(refused(&ctx_with(""), "unread m1").is_some());
+        let own = ctx_with("commands = [\"read\"]\nmax_actions = 2");
+        assert_eq!(refused(&own, "read m1 c1"), None);
+        assert!(refused(&own, "unread m1").is_some());
+        assert_eq!(refused(&AgentContext::default(), "read m1"), None);
+    }
+
+    #[test]
     fn unsubscribing_is_off_unless_the_hook_lists_it() {
         let line = "gmail unsubscribe m1";
         let all = "gmail unsubscribe m1 --archive-all";
@@ -1465,6 +1577,10 @@ mod tests {
         assert_eq!(refused(&ctx, new), None);
         assert_eq!(refused(&ctx, old), None);
         assert!(refused(&ctx, "slack edit m1 --message x").is_some());
+        let ctx = ctx_with("commands = [\"edit\"]");
+        assert_eq!(refused(&ctx, "slack edit m1 --message x"), None);
+        let ctx = ctx_with("commands = [\"slack edit\"]");
+        assert!(refused(&ctx, "edit m1 --message x").is_some());
         for listed in ["slack react", "slack"] {
             let ctx = ctx_with(&format!("commands = [\"{listed}\"]"));
             assert_eq!(refused(&ctx, old), None, "{listed}");
@@ -1508,6 +1624,12 @@ mod tests {
             }
             for line in ["sync status", "config get hn", "hook list", "hook log"] {
                 assert_eq!(refused(ctx, line), None, "{line}");
+            }
+        }
+        // Not even when listed, whichever connections it asks for.
+        for ctx in [&hook_ctx(), &ctx_with("commands = [\"watch\"]")] {
+            for line in ["watch", "watch --full --connection a"] {
+                assert!(refused(ctx, line).unwrap().contains("never"), "{line}");
             }
         }
         for line in ["update", "remote update", "remote refresh"] {
@@ -1587,6 +1709,51 @@ mod tests {
         assert!(!check(Some(true), &["me@example.com"], own, receipts));
         assert!(!check(None, &["me@example.com"], own, receipts));
         assert!(!check(Some(true), &[], "allowed_recipients = []", receipts));
+    }
+
+    /// Off by default, whatever else the hook may do.
+    #[test]
+    fn a_deletion_needs_its_own_permission() {
+        let check = |global: Option<bool>, list: &[&str], own: &str| {
+            let mut cfg = VoidConfig::default();
+            cfg.hooks.allow_send = global;
+            cfg.hooks.allowed_recipients = list.iter().map(|s| s.to_string()).collect();
+            let ctx = ctx_with(own);
+            let direct = check_delete(&cfg, &ctx, Recipient::new(["C1"]));
+            // Never laxer before the proxy, where the lists cannot be checked.
+            let proxied = check_before_proxy(&cfg, &ctx, DELETE_ACTION);
+            assert!(direct.is_ok() || proxied.is_err(), "{own}");
+            direct.is_ok()
+        };
+        let all_else = "commands = [\"delete\"]\nallow_send = true\nallowed_recipients = [\"C1\"]";
+        assert!(!check(Some(true), &[], ""));
+        assert!(!check(Some(true), &[], all_else));
+        assert!(!check(Some(true), &[], "allow_delete = false"));
+        let own = "allow_delete = true";
+        assert!(check(None, &[], own));
+        assert!(!check(Some(false), &[], own), "an explicit no");
+        assert!(!check(None, &["C2"], own));
+        assert!(check(None, &["C1"], own));
+        let listed = |r: &str| format!("{own}\nallowed_recipients = [\"{r}\"]");
+        assert!(check(None, &[], &listed("C1")));
+        assert!(!check(None, &[], &listed("C2")));
+
+        // It is not a permission to send, nor to edit.
+        let cfg = VoidConfig::default();
+        assert!(ensure_agent_may_send(&cfg, &ctx_with(own), "edit").is_err());
+
+        // A person deletes; an MCP client does within its list.
+        let person = AgentContext::default();
+        assert!(check_delete(&cfg, &person, Recipient::new(["C1"])).is_ok());
+        let mcp = AgentContext {
+            hook: None,
+            mcp: true,
+        };
+        assert!(check_delete(&cfg, &mcp, Recipient::new(["C1"])).is_ok());
+        let mut cfg = cfg;
+        cfg.mcp.allowed_recipients = vec!["C2".into()];
+        assert!(check_delete(&cfg, &mcp, Recipient::new(["C1"])).is_err());
+        assert!(check_before_proxy(&cfg, &mcp, DELETE_ACTION).is_err());
     }
 
     /// Every way an answer is decided, for a run started by the invitation

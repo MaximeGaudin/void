@@ -25,6 +25,7 @@ const FULL_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 use void_core::connector::{Connector, ForwardOptions};
 use void_core::db::Database;
 use void_core::models::*;
+use void_core::read_state::ReadRequest;
 
 use crate::api::GmailApiClient;
 use crate::auth;
@@ -213,15 +214,14 @@ impl Connector for GmailConnector {
         self.read_thread(db, message).await
     }
 
-    async fn mark_read(
-        &self,
-        external_id: &str,
-        _conversation_external_id: &str,
-    ) -> anyhow::Result<()> {
-        info!(message_id = %external_id, "marking Gmail message as read");
-        let api = self.get_client().await?;
-        api.modify_message(external_id, &[], &["UNREAD"]).await?;
-        Ok(())
+    async fn mark_read(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.change_unread(request, false).await?;
+        Ok(None)
+    }
+
+    async fn mark_unread(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.change_unread(request, true).await?;
+        Ok(None)
     }
 
     async fn archive(

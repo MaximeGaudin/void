@@ -234,16 +234,8 @@ mod tests {
     fn a_picture_shows_on_the_chat_and_its_messages() {
         let db = Database::open_in_memory().unwrap();
         let kind = ConversationKind::Dm;
-        let conv = super::super::sync::live_conversation(
-            None,
-            "tg",
-            "42",
-            Some("Alice"),
-            kind,
-            1,
-            false,
-            false,
-        );
+        let conv =
+            super::super::sync::live_conversation(None, "tg", "42", Some("Alice"), kind, 1, false);
         db.upsert_conversation(&conv).unwrap();
         db.upsert_message(&Message {
             sender: "42".into(),

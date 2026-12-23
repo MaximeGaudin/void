@@ -191,6 +191,19 @@ impl UnipileClient {
         serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
     }
 
+    /// Who is in a chat, one page.
+    pub async fn list_chat_attendees(
+        &self,
+        chat_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<ListResponse<UnipileChatAttendee>, LinkedInError> {
+        let mut query = vec![("limit", "250".to_string())];
+        query.extend(cursor.map(|c| ("cursor", c.to_string())));
+        let path = format!("chats/{}/attendees", urlencoding::encode(chat_id));
+        let value = self.get_json(&path, &query).await?;
+        serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
+    }
+
     pub async fn get_account(&self, account_id: &str) -> Result<AccountResponse, LinkedInError> {
         let value = self
             .get_json(&format!("accounts/{account_id}"), &[])
@@ -274,28 +287,73 @@ impl UnipileClient {
         accept: bool,
     ) -> Result<(), LinkedInError> {
         let path = format!("users/invite/received/{}", urlencoding::encode(id));
-        let request = self
-            .http
-            .post(self.url(&path))
+        let request = self.http.post(self.url(&path)).json(&serde_json::json!({
+            "provider": "LINKEDIN",
+            "account_id": account_id,
+            "shared_secret": secret,
+            "action": if accept { "accept" } else { "decline" },
+        }));
+        self.change(request).await
+    }
+
+    pub async fn get_chat(&self, chat_id: &str) -> Result<UnipileChat, LinkedInError> {
+        let path = format!("chats/{}", urlencoding::encode(chat_id));
+        let value = self.get_json(&path, &[]).await?;
+        serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
+    }
+
+    /// Mark a chat as read, all of it.
+    /// <https://developer.unipile.com/reference/chatscontroller_patchchat>
+    pub async fn mark_read(&self, chat_id: &str) -> Result<(), LinkedInError> {
+        let url = self.url(&format!("chats/{}", urlencoding::encode(chat_id)));
+        let action = serde_json::json!({"action": "setReadStatus", "value": true});
+        self.change(self.http.patch(url).json(&action)).await
+    }
+
+    /// Add the user's reaction to a message, or remove it.
+    /// <https://developer.unipile.com/reference/messagescontroller_addreaction>
+    /// and `messagescontroller_removereaction`.
+    pub async fn set_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        added: bool,
+    ) -> Result<(), LinkedInError> {
+        let url = self.url(&format!(
+            "messages/{}/reaction",
+            urlencoding::encode(message_id)
+        ));
+        let request = if added {
+            self.http.post(url)
+        } else {
+            self.http.delete(url)
+        };
+        self.change(request.json(&serde_json::json!({"reaction": emoji})))
+            .await
+    }
+
+    /// Make a change that can be asked for again later.
+    async fn change(&self, request: reqwest::RequestBuilder) -> Result<(), LinkedInError> {
+        let request = request
             .header("X-API-KEY", &self.api_key)
-            .header("accept", "application/json")
-            .json(&serde_json::json!({
-                "provider": "LINKEDIN",
-                "account_id": account_id,
-                "shared_secret": secret,
-                "action": if accept { "accept" } else { "decline" },
-            }));
+            .header("accept", "application/json");
         self.deliver(request).await?;
         Ok(())
     }
 
+    /// `quoted`: Unipile's id of the message it answers. See
+    /// <https://developer.unipile.com/reference/chatscontroller_sendmessageinchat>.
     pub async fn send_message_in_chat(
         &self,
         chat_id: &str,
         text: &str,
         file_path: Option<&Path>,
+        quoted: Option<&str>,
     ) -> Result<String, LinkedInError> {
         let mut form = Form::new().text("text", text.to_string());
+        if let Some(id) = quoted {
+            form = form.text("quote_id", id.to_string());
+        }
         if let Some(path) = file_path {
             let bytes = std::fs::read(path)
                 .map_err(|e| LinkedInError::Media(format!("read file {}: {e}", path.display())))?;

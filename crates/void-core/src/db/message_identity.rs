@@ -179,16 +179,16 @@ impl Database {
     ) -> Result<bool, DbError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let kept: Option<String> = tx
+        let kept: Option<(String, String)> = tx
             .query_row(
-                "SELECT m.id FROM messages m, messages o
+                "SELECT m.id, m.connection_id FROM messages m, messages o
                  WHERE o.id = ?1 AND m.id != ?1
                    AND m.connection_id = o.connection_id AND m.external_id = ?2",
                 params![old_id, new_external_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(kept) = kept else {
+        let Some((kept, connection)) = kept else {
             return Ok(false);
         };
         tx.execute(
@@ -212,6 +212,7 @@ impl Database {
             params![old_id, kept],
         )?;
         tx.execute("DELETE FROM messages WHERE id = ?1", params![old_id])?;
+        super::changes::log_reset(&tx, Some(&connection))?;
         tx.commit()?;
         Ok(true)
     }
@@ -255,7 +256,7 @@ mod tests {
             name: None,
             kind: ConversationKind::Dm,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })
@@ -280,6 +281,8 @@ mod tests {
             context_id: None,
             context: None,
             is_from_me: None,
+            is_read: None,
+            mentions: None,
         })
         .unwrap();
     }

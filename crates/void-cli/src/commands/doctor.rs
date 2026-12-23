@@ -208,7 +208,7 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
             if let Some(db) = &db {
                 report_last_poll(db, &conn_config.id, "");
                 report_waiting_changes(db, &conn_config.id);
-                report_emoji(db, &conn_config.id);
+                report_slack(db, &conn_config.id);
             }
         }
 
@@ -337,8 +337,8 @@ fn report_last_poll(db: &Database, connection_id: &str, prefix: &str) {
 }
 
 /// Not an issue either: the rest of the connection works.
-fn report_emoji(db: &Database, connection_id: &str) {
-    if let Some(warning) = crate::service::health::emoji_warning(db, connection_id) {
+fn report_slack(db: &Database, connection_id: &str) {
+    for warning in crate::service::health::slack_warnings(db, connection_id) {
         say!("         [WARN] {warning}");
     }
 }
@@ -420,7 +420,7 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
             for connection in &crate::context::config().connections {
                 report_last_poll(&db, &connection.id, &format!("{}: ", connection.id));
                 report_waiting_changes(&db, &connection.id);
-                report_emoji(&db, &connection.id);
+                report_slack(&db, &connection.id);
             }
             Some(db)
         }

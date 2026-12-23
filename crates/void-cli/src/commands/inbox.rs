@@ -39,6 +39,19 @@ pub struct InboxArgs {
     #[arg(long)]
     #[serde(default)]
     pub include_muted: bool,
+    /// Only what is unread. What void does not know about (`is_read` null) is
+    /// left out
+    #[arg(long)]
+    #[serde(default)]
+    pub unread: bool,
+    /// Only the messages that mention you, or a user group you are in
+    #[arg(long)]
+    #[serde(default)]
+    pub mentions_me: bool,
+    /// Put names in place of the mentions in the bodies: @Alice for <@U012AB3CD>
+    #[arg(long)]
+    #[serde(default = "crate::output::default_true")]
+    pub resolve_mentions: bool,
 }
 
 /// `void conversations` parameters, also the MCP `conversations` tool's.
@@ -73,6 +86,11 @@ pub struct ConversationsArgs {
     #[arg(long)]
     #[serde(default)]
     pub include_muted: bool,
+    /// Only conversations with unread messages. Those void does not know about
+    /// (`unread_count` null) are left out
+    #[arg(long)]
+    #[serde(default)]
+    pub unread: bool,
 }
 
 impl InboxArgs {
@@ -84,6 +102,9 @@ impl InboxArgs {
             page: self.page,
             all: self.all,
             include_muted: self.include_muted,
+            unread: self.unread,
+            mentions_me: self.mentions_me,
+            resolve_mentions: self.resolve_mentions,
         }
     }
 }
@@ -96,6 +117,7 @@ impl ConversationsArgs {
             size: self.size,
             page: self.page,
             include_muted: self.include_muted,
+            unread: self.unread,
         }
     }
 }

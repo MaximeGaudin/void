@@ -623,6 +623,9 @@ fn apply_retention(db: &Database, store_path: &Path, cfg: &VoidConfig, vacuum: b
     if let Err(e) = db.prune_events_before(events_cutoff) {
         warn!(error = %e, "could not delete old calendar events");
     }
+    if let Err(e) = db.prune_changes(chrono::Utc::now().timestamp()) {
+        warn!(error = %e, "could not delete old changes");
+    }
     if let Err(e) = db.prune_avatars() {
         warn!(error = %e, "could not delete unused avatars");
     }

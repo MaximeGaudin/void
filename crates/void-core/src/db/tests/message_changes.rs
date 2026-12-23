@@ -56,6 +56,7 @@ fn edit(body: &str, at: i64) -> MessageChange {
     MessageChange::Edited {
         body: body.into(),
         at,
+        mentions: None,
     }
 }
 

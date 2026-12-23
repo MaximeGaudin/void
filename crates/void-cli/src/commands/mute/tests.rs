@@ -45,7 +45,7 @@ fn make_muted_conversation(
         name: name.map(|s| s.to_string()),
         kind: ConversationKind::Channel,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: true,
         metadata: None,
     }

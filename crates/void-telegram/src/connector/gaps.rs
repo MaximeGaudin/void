@@ -229,10 +229,7 @@ pub(crate) async fn fill_gap<S: HistorySource>(
                 .or_else(|| existing.as_ref().and_then(|c| c.name.clone())),
             kind: dialog.kind,
             last_message_at: None,
-            unread_count: dialog
-                .unread_count
-                .or_else(|| existing.as_ref().map(|c| c.unread_count))
-                .unwrap_or(0),
+            unread_count: existing.is_none().then_some(0),
             is_muted: false,
             metadata: existing.and_then(|c| c.metadata),
         })?;
@@ -266,7 +263,8 @@ mod tests {
                     chat_id: chat.to_string(),
                     name: Some(format!("chat {chat}")),
                     kind: ConversationKind::Group,
-                    unread_count: None,
+                    read: None,
+                    read_outbox_max_id: None,
                     top: ids.first().map(|id| (*id, i64::from(*id))),
                     handle: i,
                 })

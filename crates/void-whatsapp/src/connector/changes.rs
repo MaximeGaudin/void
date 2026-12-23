@@ -24,6 +24,7 @@ use void_core::db::{ChangeAuthor, ChangeOutcome, ChangeTarget, Database, Message
 
 use super::extract::extract_text;
 use super::jid_alias;
+use super::mentions;
 use super::self_chat::OwnIdentity;
 use super::sync::live_chat_jid;
 
@@ -48,8 +49,11 @@ pub(super) fn parse(msg: &WaMessage, at: i64) -> Option<ReceivedChange> {
     let change = if kind == Type::Revoke as i32 {
         MessageChange::Deleted { at }
     } else if kind == Type::MessageEdit as i32 {
+        let edited = protocol.edited_message.as_deref()?;
+        let body = extract_text(edited)?;
         MessageChange::Edited {
-            body: extract_text(protocol.edited_message.as_deref()?)?,
+            mentions: Some(mentions::said(edited, &body)),
+            body,
             at,
         }
     } else {
@@ -204,6 +208,15 @@ pub(super) fn apply(
     received: &ReceivedChange,
     author: &ChangeAuthor,
 ) -> anyhow::Result<ChangeOutcome> {
+    let mut change = received.change.clone();
+    if let MessageChange::Edited {
+        body,
+        mentions: Some(said),
+        ..
+    } = &mut change
+    {
+        mentions::complete(db, connection_id, body, said);
+    }
     let outcome = db.apply_message_change(
         ChangeTarget {
             connection_id,
@@ -211,7 +224,7 @@ pub(super) fn apply(
             conversation_id: &format!("wa_{connection_id}_{chat_jid}"),
         },
         author,
-        &received.change,
+        &change,
     )?;
     if outcome == ChangeOutcome::Refused {
         warn!(connection_id, message_id = %received.target_id,
@@ -227,7 +240,7 @@ const ADMIN_TTL: Duration = Duration::from_secs(10 * 60);
 /// WhatsApp is asked about a group at most once per this period, whatever its
 /// members send.
 const MIN_QUERY_INTERVAL: Duration = Duration::from_secs(60);
-const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Admins of the groups where one deleted somebody else's message.
 #[derive(Default)]

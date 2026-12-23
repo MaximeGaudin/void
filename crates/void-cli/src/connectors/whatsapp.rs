@@ -18,6 +18,8 @@ inventory::submit! {
         ))),
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_reactions: true,
+        supports_read: true,
+        message_changes: Ok(()),
         session_files,
         build,
         setup,

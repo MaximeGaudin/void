@@ -177,6 +177,7 @@ async fn read_page(
     let mut left_out = 0;
     let mut failures = Failures::default();
     for conversation in page.elements.iter().filter(|c| !c.id().is_empty()) {
+        ctx.remember_members(conversation)?;
         let request = inbox && conversation.is_request();
         if inbox {
             ctx.refresh_request(conversation)?;

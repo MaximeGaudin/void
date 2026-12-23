@@ -5,8 +5,11 @@ use tracing::{debug, info, warn};
 
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::{clean_name, Member};
 use void_core::models::*;
+use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 
 use crate::CONNECTOR_ID;
 
@@ -120,19 +123,14 @@ impl Connector for SlackConnector {
         })
     }
 
-    async fn mark_read(
-        &self,
-        external_id: &str,
-        conversation_external_id: &str,
-    ) -> anyhow::Result<()> {
-        info!(connection_id = %self.connection_id, ts = %external_id, channel = %conversation_external_id, "marking Slack message as read");
-        self.api
-            .conversations_mark(
-                conversation_external_id,
-                super::ids::message_ts(external_id),
-            )
-            .await?;
-        Ok(())
+    async fn mark_read(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.mark_read_there(request).await?;
+        Ok(None)
+    }
+
+    async fn mark_unread(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.mark_unread_there(request).await?;
+        Ok(None)
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
@@ -195,6 +193,10 @@ impl Connector for SlackConnector {
         }
     }
 
+    async fn members(&self, conversation_external_id: &str) -> anyhow::Result<Vec<Member>> {
+        self.list_members(conversation_external_id).await
+    }
+
     async fn fetch_thread(
         &self,
         db: &Database,
@@ -228,6 +230,31 @@ impl Connector for SlackConnector {
         }))
     }
 
+    async fn edit(&self, request: &EditRequest) -> anyhow::Result<EditedMessage> {
+        info!(connection_id = %self.connection_id, message_id = %request.external_id, "editing Slack message");
+        let ts = super::ids::message_ts(&request.external_id);
+        let updated = self
+            .api
+            .chat_update(&request.conversation_external_id, ts, &request.text)
+            .await
+            .map_err(super::own_messages::refusal)?;
+        Ok(super::own_messages::edited(updated))
+    }
+
+    async fn delete(&self, request: &DeleteRequest) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !request.for_me,
+            "Slack has no deletion only for you: leave out --for-me to delete the message for \
+             everyone"
+        );
+        info!(connection_id = %self.connection_id, message_id = %request.external_id, "deleting Slack message");
+        let ts = super::ids::message_ts(&request.external_id);
+        self.api
+            .chat_delete(&request.conversation_external_id, ts)
+            .await
+            .map_err(super::own_messages::refusal)
+    }
+
     async fn forward(
         &self,
         external_id: &str,
@@ -259,13 +286,13 @@ impl Connector for SlackConnector {
                 .await
                 .ok()
                 .and_then(|r| r.user)
-                .map(|u| u.real_name.unwrap_or(u.name))
+                .and_then(|u| clean_name(&u.real_name.unwrap_or(u.name)))
                 .unwrap_or_else(|| user_id.clone())
         } else {
             "someone".into()
         };
 
-        let orig_text = orig.text.as_deref().unwrap_or("");
+        let orig_text = self.text_to_quote(orig.text.as_deref().unwrap_or("")).await;
 
         let mut forwarded = String::new();
         if let Some(c) = comment {

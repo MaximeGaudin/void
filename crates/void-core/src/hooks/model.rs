@@ -475,7 +475,7 @@ impl Hook {
 /// Whether `msg` was written by the account owner: `is_from_me`, or for a
 /// message void could not decide on, `sender = "me"` or an `is_from_me` /
 /// `from_me` metadata flag.
-pub(crate) fn is_own_message(msg: &Message) -> bool {
+pub fn is_own_message(msg: &Message) -> bool {
     if msg.is_from_me == Some(true) || msg.sender == "me" {
         return true;
     }

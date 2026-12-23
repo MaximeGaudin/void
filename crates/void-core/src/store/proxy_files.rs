@@ -171,20 +171,7 @@ pub fn proxied_command_script(
     remote_store_path: &str,
     plan: &ProxyFileTransferPlan,
 ) -> String {
-    let mut words = vec![
-        "void".to_string(),
-        "--config".to_string(),
-        remote_config_path.to_string(),
-        "--local-store".to_string(),
-        "--store".to_string(),
-        remote_store_path.to_string(),
-    ];
-    words.extend(plan.args.iter().cloned());
-    let command = words
-        .iter()
-        .map(|w| shell_quote(w))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let command = void_command(remote_config_path, remote_store_path, &plan.args);
 
     let mut script = format!("{REMOTE_PATH_PREFIX}; ");
     if !plan.uploads.is_empty() {
@@ -214,6 +201,35 @@ pub fn proxied_command_script(
     }
     script.push_str("exit $rc");
     script
+}
+
+/// The server's `void`, on its own store, with `args`.
+fn void_command(remote_config_path: &str, remote_store_path: &str, args: &[String]) -> String {
+    let globals = [
+        "void",
+        "--config",
+        remote_config_path,
+        "--local-store",
+        "--store",
+        remote_store_path,
+    ];
+    globals
+        .into_iter()
+        .chain(args.iter().map(String::as_str))
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Shell line of a command that lasts: `void` takes the place of the shell, so
+/// that nothing stands between it and the end of the connection.
+pub fn streamed_command_script(
+    remote_config_path: &str,
+    remote_store_path: &str,
+    args: &[String],
+) -> String {
+    let command = void_command(remote_config_path, remote_store_path, args);
+    format!("{REMOTE_PATH_PREFIX}; exec {command}")
 }
 
 /// Pull a staged download back to its local `--out` path and delete it on

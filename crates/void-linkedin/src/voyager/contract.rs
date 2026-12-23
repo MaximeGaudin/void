@@ -83,6 +83,11 @@ use Kind::{Array, Bool, Millis, Number, Object, Str, Urn};
 use Need::{Common, Optional, Required};
 
 const PARTICIPANT_URN: Kind = Urn("urn:li:msg_messagingParticipant:");
+const MESSAGE_URN: Kind = Urn("urn:li:msg_message:(");
+
+/// Lists that say nothing once a part of them cannot be read: without one
+/// reaction, it would pass for removed.
+const ALL_OR_NOTHING: &[&str] = &["reactionSummaries", "messages.elements[].reactionSummaries"];
 
 /// Parents come before their children, so that a parent of the wrong type is
 /// reported once.
@@ -126,11 +131,20 @@ pub(super) const CONVERSATION: &[Field] = &[
     field("conversationParticipants[].participantType.agent", Object, Optional),
     field("conversationParticipants[].participantType.agent.name", Object, Optional),
     field("conversationParticipants[].participantType.agent.name.text", Str, Optional),
+    field("messages", Object, Optional),
+    field("messages.elements", Array, Optional),
+    field("messages.elements[]", Object, Optional),
+    field("messages.elements[].entityUrn", MESSAGE_URN, Common),
+    field("messages.elements[].reactionSummaries", Array, Common),
+    field("messages.elements[].reactionSummaries[]", Object, Optional),
+    field("messages.elements[].reactionSummaries[].emoji", Str, Common),
+    field("messages.elements[].reactionSummaries[].count", Number, Common),
+    field("messages.elements[].reactionSummaries[].viewerReacted", Bool, Common),
 ];
 
 #[rustfmt::skip]
 pub(super) const MESSAGE: &[Field] = &[
-    field("entityUrn", Urn("urn:li:msg_message:("), Required),
+    field("entityUrn", MESSAGE_URN, Required),
     field("deliveredAt", Millis, Required),
     field("body", Object, Common),
     field("body.text", Str, Common),
@@ -162,6 +176,14 @@ pub(super) const MESSAGE: &[Field] = &[
     field("renderContent[].video.progressiveStreams[].streamingLocations", Array, Optional),
     field("renderContent[].video.progressiveStreams[].streamingLocations[]", Object, Optional),
     field("renderContent[].video.progressiveStreams[].streamingLocations[].url", Str, Optional),
+    field("renderContent[].repliedMessageContent", Object, Optional),
+    field("renderContent[].repliedMessageContent.originalMessage", Object, Optional),
+    field("renderContent[].repliedMessageContent.originalMessage.entityUrn", MESSAGE_URN, Optional),
+    field("reactionSummaries", Array, Common),
+    field("reactionSummaries[]", Object, Optional),
+    field("reactionSummaries[].emoji", Str, Common),
+    field("reactionSummaries[].count", Number, Common),
+    field("reactionSummaries[].viewerReacted", Bool, Common),
     field("sender", Object, Common),
     field("sender.entityUrn", PARTICIPANT_URN, Common),
     field("sender.participantType", Object, Optional),
@@ -588,6 +610,7 @@ fn check(elements: Vec<Value>, fields: &[Field]) -> (Vec<Option<Value>>, Vec<Iss
         if !usable {
             issues.push(wrong_type(Severity::Breaking, "element", "object", value));
         }
+        let mut unreadable = Vec::new();
         for field in fields {
             let mut present = false;
             visit(value, field.path, &mut |found| {
@@ -601,6 +624,8 @@ fn check(elements: Vec<Value>, fields: &[Field]) -> (Vec<Option<Value>>, Vec<Iss
                         _ => Severity::Notice,
                     };
                     issues.push(Issue::new(severity, field.path, problem));
+                    let list = ALL_OR_NOTHING.iter().find(|p| field.path.starts_with(**p));
+                    unreadable.extend(list);
                     if field.need == Required {
                         usable = false;
                     } else if !(matches!(field.kind, Urn(_)) && found.is_string()) {
@@ -621,6 +646,9 @@ fn check(elements: Vec<Value>, fields: &[Field]) -> (Vec<Option<Value>>, Vec<Iss
                 usable = false;
                 issues.push(Issue::new(Severity::Breaking, field.path, "missing"));
             }
+        }
+        for list in unreadable {
+            visit(value, list, &mut |list| *list = Value::Null);
         }
         check_vocabulary(value, &mut issues);
         if !usable {

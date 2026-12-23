@@ -447,6 +447,7 @@ async fn live_messages_date_their_conversation() {
         super::mapping::CachedUser {
             name: "Bob".into(),
             avatar_url: None,
+            handle: None,
         },
     );
     let db = Database::open_in_memory().unwrap();

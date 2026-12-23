@@ -151,7 +151,7 @@ async fn sync_post(
         name: Some(label(post)),
         kind: ConversationKind::Thread,
         last_message_at: Some(post.posted_at() / 1000),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: Some(serde_json::json!({
             "source": "linkedin_post",

@@ -334,6 +334,12 @@ impl ResolvedContext {
         }
     }
 
+    /// The local database, for a process that only reads and lasts. It must
+    /// exist with the current schema, and is never created nor migrated.
+    pub fn open_database_readonly(&self) -> Result<Database, crate::error::DbError> {
+        self.scoped(Database::open_readonly(&self.db_path())?)
+    }
+
     pub fn remote_status(&self) -> Result<serde_json::Value, ConfigError> {
         let remote = self.remote.as_ref().ok_or_else(|| {
             ConfigError::Remote("remote status requires store.mode = \"remote\"".into())
@@ -481,6 +487,30 @@ impl ResolvedContext {
             }
             _ => Ok(exit_code),
         }
+    }
+
+    /// Run `void <args>`, a command that only reads and lasts (`void watch`),
+    /// on the remote host, with its output on the caller's own stdout.
+    ///
+    /// On Unix `ssh` takes the place of this process, so that whatever stops
+    /// it, a signal included, closes the connection. Returns the exit code
+    /// elsewhere. `proxy_writes` does not matter: nothing is written.
+    pub fn stream_command(&self, args: &[String]) -> Result<i32, ConfigError> {
+        let remote = self.remote.as_ref().ok_or_else(|| {
+            ConfigError::Remote("cannot proxy commands in local store mode".into())
+        })?;
+        let targets = remote.cached_proxy_targets()?;
+        if let Some(warning) =
+            version_skew_message(targets.void_version.as_deref(), env!("CARGO_PKG_VERSION"))
+        {
+            eprintln!("{warning}");
+        }
+        let store_path = expand_remote_home(&remote.remote_store_path, &targets.home);
+        remote.ssh.stream(&proxy_files::streamed_command_script(
+            &targets.config_path,
+            &store_path,
+            args,
+        ))
     }
 
     pub fn ensure_local_sync_allowed(&self) -> Result<(), ConfigError> {

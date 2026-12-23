@@ -107,10 +107,10 @@ pub(super) use prune::collect_local_paths;
 pub use prune::PruneResult;
 #[cfg(test)]
 pub(crate) use prune::CONVERSATION_DELETE_SQL;
-pub(super) use read::get_exact;
+pub(super) use read::{get_exact, recent_filter};
 
 /// One page of the messages matching `f`, ordered by `order_by`.
-fn select_page(
+pub(super) fn select_page(
     conn: &rusqlite::Connection,
     f: &super::filter::Filter,
     order_by: &str,
@@ -129,7 +129,7 @@ fn select_page(
 }
 
 /// Number of messages matching `f`.
-fn count(
+pub(super) fn count(
     conn: &rusqlite::Connection,
     f: &super::filter::Filter,
 ) -> Result<i64, crate::error::DbError> {

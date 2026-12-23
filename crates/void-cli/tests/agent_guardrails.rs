@@ -95,6 +95,10 @@ fn hook_marker_blocks_send_reply_forward() {
 fn hook_marker_blocks_connector_specific_forwards() {
     let env = env_with_config("");
     for args in [
+        &["edit", "id", "--message", "hi"][..],
+        &["slack", "edit", "id", "--message", "hi"][..],
+        &["delete", "id"][..],
+        &["delete", "id", "--for-me"][..],
         &["gmail", "forward", "id", "--to", "a@example.com"][..],
         &["slack", "forward", "id", "--to", "C123"][..],
         &["telegram", "forward", "id", "--to", "123"][..],

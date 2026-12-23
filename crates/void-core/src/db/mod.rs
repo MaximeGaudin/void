@@ -4,17 +4,21 @@
 //! `Database` construction and the public type.
 
 mod avatars;
+mod changes;
 mod conversations;
+mod delivery;
 mod directory;
 mod events;
 mod filter;
 mod hook_logs;
 mod identity;
+mod mentions;
 mod message_changes;
 mod message_identity;
 mod messages;
 mod mute_sync;
 mod rate_limit;
+mod read_state;
 mod remote_changes;
 mod row;
 mod schema;
@@ -32,10 +36,14 @@ use tracing::{debug, info};
 use crate::error::DbError;
 
 pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
+pub use changes::{Change, Changes, CHANGE_TYPES, RESET};
+pub use delivery::ReceiptTarget;
 pub use identity::{ConnectionIdentity, Unattributed, IDENTITY_KEY};
+pub use mentions::{is_directory_key, KnownName};
 pub use message_changes::{ChangeAuthor, ChangeOutcome, ChangeTarget, MessageChange};
 pub use messages::{MessagePage, PageAt, PruneResult, StoredReplies};
-pub use remote_changes::{ChangeKind, NewChange, RemoteChange, Requested};
+pub use read_state::ReadPlace;
+pub use remote_changes::{ChangeKind, NewChange, OwnReaction, RemoteChange, Requested};
 pub use schema::SCHEMA_VERSION;
 pub use search::{Attached, Matched, SearchFilter, SearchHit, SearchSort};
 pub use search_text::{Snippet, Span};

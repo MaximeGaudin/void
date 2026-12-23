@@ -75,7 +75,7 @@ fn build_story_conversation(
         name: Some(title.to_string()),
         kind: ConversationKind::Thread,
         last_message_at: Some(timestamp),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: Some(serde_json::json!({
             "hn_id": id,
@@ -606,7 +606,7 @@ mod loop_tests {
             name: Some(name.into()),
             kind: ConversationKind::Channel,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted,
             metadata: None,
         })

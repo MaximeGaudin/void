@@ -315,34 +315,6 @@ impl GmailApiClient {
         })
     }
 
-    pub async fn modify_message(
-        &self,
-        message_id: &str,
-        add_labels: &[&str],
-        remove_labels: &[&str],
-    ) -> Result<GmailMessage, GmailError> {
-        debug!(
-            message_id,
-            ?add_labels,
-            ?remove_labels,
-            "gmail: modify_message"
-        );
-        let body = serde_json::json!({
-            "addLabelIds": add_labels,
-            "removeLabelIds": remove_labels,
-        });
-        let resp: GmailMessage = self
-            .send_json(
-                quota::MESSAGES_MODIFY,
-                self.http
-                    .post(self.url(&format!("messages/{}/modify", seg(message_id))))
-                    .json(&body),
-            )
-            .await?;
-        debug!(message_id, "gmail: message modified");
-        Ok(resp)
-    }
-
     pub async fn send_message(&self, raw: &str) -> Result<GmailMessage, GmailError> {
         self.send_message_in_thread(raw, None).await
     }

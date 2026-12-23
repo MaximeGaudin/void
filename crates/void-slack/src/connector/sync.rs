@@ -477,6 +477,7 @@ impl SlackConnector {
                 for message in &mut batch {
                     message.synced_at = Some(read_at);
                 }
+                self.learn_history_mentions(db, &batch).await;
                 // The first week is not news, unlike what comes after the
                 // cursor of a conversation, also while another one keeps the
                 // import from being complete.
@@ -728,6 +729,7 @@ impl SlackConnector {
 
         let mut batch = [message];
         self.assign_group_context(db, &conv_id, channel_id, &mut batch);
+        self.learn_history_mentions(db, &batch).await;
         self.upsert_slack_message(db, &batch[0])?;
         self.downloads_wanted.notify_one();
         Ok(true)

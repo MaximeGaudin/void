@@ -11,7 +11,6 @@ pub const LABELS_LIST: u32 = 1;
 pub const SETTINGS: u32 = 1;
 pub const HISTORY_LIST: u32 = 2;
 pub const MESSAGES_LIST: u32 = 5;
-pub const MESSAGES_MODIFY: u32 = 5;
 pub const DRAFTS_LIST: u32 = 5;
 pub const THREADS_MODIFY: u32 = 10;
 pub const DRAFTS_CREATE: u32 = 10;

@@ -1,10 +1,11 @@
 //! Tests for the sync loop, over a synthetic `chat.db` and an in-memory store.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 use void_core::db::Database;
+use void_core::test_fixtures::make_conversation;
 
 use super::super::store::APPLE_EPOCH_OFFSET;
 use super::super::test_fixtures::{add_attachment, add_chat, add_handle, join_chat, make_chat_db};
@@ -956,7 +957,7 @@ fn group_names_use_contacts() {
         name: Some(name.into()),
         kind: ConversationKind::Group,
         last_message_at: Some(1),
-        unread_count: 2,
+        unread_count: Some(2),
         is_muted: true,
         metadata: None,
     };
@@ -966,7 +967,164 @@ fn group_names_use_contacts() {
     assert_eq!(apply_contact_names(&db, CONN, &contacts).unwrap(), 1);
     let a = db.get_conversation("a").unwrap().unwrap();
     assert_eq!(a.name.as_deref(), Some("Alice, +33700000000"));
-    assert_eq!((a.unread_count, a.is_muted), (2, true));
+    assert_eq!((a.unread_count, a.is_muted), (Some(2), true));
     let b = db.get_conversation("b").unwrap().unwrap();
     assert_eq!(b.name.as_deref(), Some("Famille"));
+}
+
+/// What is read, or marked as unread, in Messages is followed, even for rows
+/// the cursor is past.
+#[tokio::test]
+async fn read_state_follows_messages() {
+    let f = fixture();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=4 {
+        f.add_message(rowid, now - 100 + rowid, "x");
+    }
+    let set = |sql: &str| f.conn.execute(sql, []).unwrap();
+    set("UPDATE message SET is_from_me = 1 WHERE ROWID = 4");
+    set("UPDATE message SET is_read = 1 WHERE ROWID = 1");
+    let conv_id = format!("im_{CONN}_iMessage;-;+15551234567");
+    let state = |rowid: i64| {
+        let count = db.get_conversation(&conv_id).unwrap().unwrap().unread_count;
+        let id = format!("imessage_{CONN}_g{rowid}");
+        let message = db.find_message_by_external_id(CONN, &id).unwrap().unwrap();
+        (count, message.is_read)
+    };
+    poll(&db, &f.path, 15).await;
+    assert_eq!(state(1), (Some(2), Some(true)));
+    assert_eq!(state(2), (Some(2), Some(false)));
+    assert_eq!(state(4), (Some(2), Some(true)), "mine");
+
+    set("UPDATE message SET is_read = 1");
+    poll(&db, &f.path, 15).await;
+    assert_eq!(state(2), (Some(0), Some(true)));
+
+    set("UPDATE message SET is_read = 0 WHERE ROWID = 3");
+    poll(&db, &f.path, 15).await;
+    assert_eq!(state(3), (Some(1), Some(false)));
+
+    // Stored by a version that did not know.
+    let known = db.find_message_by_external_id(CONN, &format!("imessage_{CONN}_g3"));
+    let known = known.unwrap().unwrap();
+    let mut old = make_conversation("old", CONN, "old");
+    old.connector = CONNECTOR_ID.into();
+    old.unread_count = None;
+    db.upsert_conversation(&old).unwrap();
+    f.add_message(5, now - 10, "y");
+    save_cursor(&db, CONN, 5).unwrap();
+    db.upsert_message(&Message {
+        id: "old-5".into(),
+        external_id: format!("imessage_{CONN}_g5"),
+        conversation_id: "old".into(),
+        is_read: None,
+        ..known
+    })
+    .unwrap();
+    db.retain_sync_state(CONN, |key| key != "imessage_read_state_learnt")
+        .unwrap();
+    poll(&db, &f.path, 15).await;
+    assert_eq!(
+        db.get_message("old-5").unwrap().unwrap().is_read,
+        Some(false)
+    );
+    let old = db.get_conversation("old").unwrap().unwrap();
+    assert_eq!(old.unread_count, Some(1));
+}
+
+/// GH-236: the people of a group, named by Contacts, and the user.
+#[test]
+fn members_of_a_group_come_from_the_store() {
+    let f = fixture();
+    let group = add_chat(&f.conn, "iMessage;+;chat1", 43, "chat1", None);
+    let bob = add_handle(&f.conn, "bob@example.com");
+    for handle in [f.handle, bob, bob] {
+        f.conn
+            .execute(
+                "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (?1, ?2)",
+                [group, handle],
+            )
+            .unwrap();
+    }
+    let mut contacts = Contacts::default();
+    contacts.add_phone("+15551234567", "Alice", None);
+    let found = members(&f.path, "iMessage;+;chat1", &contacts).unwrap();
+    let seen: Vec<_> = found
+        .iter()
+        .map(|m| (m.id.as_str(), m.name.as_deref(), m.is_me))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("+15551234567", Some("Alice"), Some(false)),
+            ("bob@example.com", None, Some(false)),
+            (OWN_SENDER, None, Some(true)),
+        ]
+    );
+    assert!(members(&f.path, "iMessage;+;other", &contacts).is_err());
+}
+
+impl Fixture {
+    fn add_own_message(&self, rowid: i64, unix: i64) {
+        self.add_message(rowid, unix, "mine");
+        self.set(rowid, "is_from_me = 1, is_sent = 1");
+    }
+
+    fn set(&self, rowid: i64, values: &str) {
+        self.conn
+            .execute(
+                &format!("UPDATE message SET {values} WHERE ROWID = ?1"),
+                [rowid],
+            )
+            .unwrap();
+    }
+}
+
+fn delivery(db: &Database, rowid: i64) -> Option<(DeliveryStatus, Option<i64>)> {
+    message(db, rowid).delivery().map(|d| (d.status, d.at))
+}
+
+/// #240: the status changes after the message was stored, in any order.
+#[tokio::test]
+async fn the_status_of_a_stored_message_is_followed() {
+    use DeliveryStatus::*;
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=3 {
+        f.add_own_message(rowid, now);
+    }
+    f.set(3, "is_sent = 0");
+    f.add_message(4, now, "theirs");
+    f.set(
+        4,
+        &format!("is_delivered = 1, date_read = {}", apple_ns(now)),
+    );
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    assert_eq!(delivery(&db, 1), Some((Sent, Some(now))));
+    assert_eq!(delivery(&db, 3), None);
+    assert_eq!(delivery(&db, 4), None);
+
+    f.set(
+        1,
+        &format!("is_delivered = 1, date_read = {}", apple_ns(now + 9)),
+    );
+    f.set(2, "error = 22, is_sent = 0");
+    f.set(3, "is_sent = 1");
+    poll(&db, &f.path, 15).await;
+    assert_eq!(delivery(&db, 1), Some((Read, Some(now + 9))));
+    assert_eq!(delivery(&db, 2), Some((Failed, None)));
+    assert_eq!(delivery(&db, 3), Some((Sent, Some(now))));
+
+    // Sent again as a text message; and a receipt older than the last one.
+    f.set(2, "error = 0, is_sent = 1");
+    f.set(
+        3,
+        &format!("is_delivered = 1, date_delivered = {}", apple_ns(now + 1)),
+    );
+    poll(&db, &f.path, 15).await;
+    assert_eq!(delivery(&db, 2), Some((Sent, Some(now))));
+    assert_eq!(delivery(&db, 3), Some((Delivered, Some(now + 1))));
+    assert_eq!(refresh_deliveries(&db, CONN, &f.path).unwrap(), 0);
 }

@@ -12,11 +12,14 @@ use crate::commands::archive::{ArchiveArgs, UnarchiveArgs};
 use crate::commands::calendar::ListArgs;
 use crate::commands::channels::ChannelsArgs;
 use crate::commands::contacts::ContactsArgs;
+use crate::commands::delete::DeleteArgs;
 use crate::commands::forward::ForwardArgs;
 use crate::commands::inbox::{ConversationsArgs, InboxArgs};
+use crate::commands::members::MembersArgs;
 use crate::commands::messages::MessagesArgs;
 use crate::commands::mute::{resolve::resolve_all, MuteArgs};
 use crate::commands::react::ReactArgs;
+use crate::commands::read::{ReadArgs, UnreadArgs};
 use crate::commands::reply::ReplyArgs;
 use crate::commands::search::SearchArgs;
 use crate::commands::send::SendArgs;
@@ -57,6 +60,9 @@ struct SlackSavedToolParams {
     size: i64,
     #[serde(default = "default_page")]
     page: i64,
+    /// Put names in place of the mentions in the bodies; default true
+    #[serde(default = "default_true")]
+    resolve_mentions: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -213,16 +219,14 @@ struct SearchToolParams {
     enrich_context: bool,
 }
 
+use crate::output::default_true;
+
 fn default_size() -> i64 {
     50
 }
 
 fn default_page() -> i64 {
     1
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn json_result(value: serde_json::Value) -> CallToolResult {
@@ -374,6 +378,30 @@ impl VoidMcpServer {
     }
 
     #[tool(
+        description = "List who is in a conversation (id, name, handle, avatar_url, is_me): Slack, WhatsApp, Telegram, LinkedIn and iMessage. The id is what `mention` of send and reply takes, except on LinkedIn and iMessage, where void does not mention.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn members(&self, params: Parameters<MembersArgs>) -> Result<CallToolResult, McpError> {
+        let ctx = tool_try!(live());
+        let args = params.0;
+        let list = async {
+            if ctx.is_remote() {
+                anyhow::bail!(
+                    "members requires local store mode: use the `run` tool, whose \
+                     `void members <id>` runs on the server"
+                );
+            }
+            let db = ctx.open_database()?;
+            let store_path = ctx.store_path();
+            crate::service::members::members(&db, ctx.config(), &store_path, &args.conversation)
+                .await
+        };
+        Ok(service_result(
+            recorded(&Command::Members(args.clone()), list).await,
+        ))
+    }
+
+    #[tool(
         description = "List calendar events from the local sync cache",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -441,6 +469,7 @@ impl VoidMcpServer {
                     connection: p.connection.as_deref(),
                     size: p.size,
                     page: p.page,
+                    resolve_mentions: p.resolve_mentions,
                 },
             )
         })
@@ -538,7 +567,7 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Add an emoji reaction to a message, or remove yours with remove=true. Slack, WhatsApp and Telegram.",
+        description = "Add an emoji reaction to a message, or remove yours with remove=true. Slack, WhatsApp, Telegram and LinkedIn. On LinkedIn, remote_pending means that void sync makes it later: do not call again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -564,7 +593,7 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Edit a Slack message you sent (chat.update). Accepts void message IDs or Slack permalinks. Slack-only.",
+        description = "Edit a message you sent, on Slack, WhatsApp (within 15 minutes) or Telegram. Accepts void message IDs or Slack permalinks. `connection` is for Slack only.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -577,14 +606,68 @@ impl VoidMcpServer {
         }
         let ctx = tool_try!(live());
         let db = tool_try!(open_db());
-        let command = Command::Slack(SlackArgs {
-            command: SlackCommand::Edit(params.0.clone()),
-        });
-        match recorded(&command, params.0.execute(&db, ctx.config())).await {
-            // `message_id` has always been Slack's `ts` here, unlike the CLI's.
-            Ok(ts) => Ok(tool_ok(serde_json::json!({
-                "message_id": ts, "ts": ts, "id": params.0.message_id
-            }))),
+        let args = params.0;
+        // A Slack message is edited as `slack edit`, which a hook allowed to
+        // use `edit` may run too: this tool was that command only.
+        let slack_ts = crate::commands::resolve::resolve_message(&db, &args.message_id)
+            .ok()
+            .filter(|m| m.connector == void_slack::CONNECTOR_ID)
+            .map(|m| void_slack::connector::ids::message_ts(&m.external_id).to_string());
+        let (action, command) = if slack_ts.is_some() {
+            let command = SlackCommand::Edit(args.clone());
+            ("slack edit", Command::Slack(SlackArgs { command }))
+        } else {
+            let edit = crate::commands::edit::EditArgs {
+                message_id: args.message_id.clone(),
+                message: args.message.clone(),
+            };
+            ("edit", Command::Edit(edit))
+        };
+        let edit = writes::EditParams {
+            message_id: &args.message_id,
+            message: &args.message,
+            connection: args.connection.as_deref(),
+            action,
+        };
+        let store_path = ctx.store_path();
+        match recorded(&command, writes::edit(&db, ctx.config(), &store_path, edit)).await {
+            // `message_id` has always been the `ts` of the Slack message.
+            Ok(msg) => {
+                let mut data = serde_json::json!({
+                    "id": msg.id,
+                    "message_id": slack_ts.as_deref().unwrap_or(&msg.id),
+                });
+                if let Some(ts) = &slack_ts {
+                    data["ts"] = ts.as_str().into();
+                }
+                Ok(tool_ok(data))
+            }
+            Err(e) => Ok(tool_failure(e)),
+        }
+    }
+
+    #[tool(
+        description = "Delete a message you sent, for everyone: Slack, WhatsApp (within 2 days and 12 hours) or Telegram. for_me=true deletes it only for you, in Telegram private chats and small groups. This cannot be undone.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn delete(&self, params: Parameters<DeleteArgs>) -> Result<CallToolResult, McpError> {
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        let command = Command::Delete(params.0.clone());
+        match recorded(
+            &command,
+            params.0.execute(&db, ctx.config(), &ctx.store_path()),
+        )
+        .await
+        {
+            Ok(data) => Ok(tool_ok(data)),
             Err(e) => Ok(tool_failure(e)),
         }
     }
@@ -613,6 +696,46 @@ impl VoidMcpServer {
             Ok(id) => Ok(json_result(OutboundResult::immediate(id).envelope())),
             Err(e) => Ok(tool_failure(e)),
         }
+    }
+
+    #[tool(
+        description = "Mark conversations as read up to a message, here and on the service (Slack, Gmail, Telegram, WhatsApp, LinkedIn). Only when the user asks for it: on WhatsApp the sender sees a blue tick, unless read receipts are off in the account. On LinkedIn the whole conversation is marked, and remote_pending means that void sync does it later: do not call again.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn read(&self, params: Parameters<ReadArgs>) -> Result<CallToolResult, McpError> {
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        let command = Command::Read(params.0.clone());
+        let store = ctx.store_path();
+        let read = params.0.execute(&db, ctx.config(), &store);
+        Ok(service_result(recorded(&command, read).await))
+    }
+
+    #[tool(
+        description = "Mark conversations as unread from a message on, here and on the service (Slack, Gmail, Telegram)",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn unread(&self, params: Parameters<UnreadArgs>) -> Result<CallToolResult, McpError> {
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        let command = Command::Unread(params.0.clone());
+        let store = ctx.store_path();
+        let unread = params.0.execute(&db, ctx.config(), &store);
+        Ok(service_result(recorded(&command, unread).await))
     }
 
     #[tool(
@@ -745,6 +868,7 @@ mod tests {
             "contacts",
             "me",
             "channels",
+            "members",
             "calendar",
             "health",
             "slack_saved",
@@ -753,7 +877,10 @@ mod tests {
             "reply",
             "react",
             "edit",
+            "delete",
             "forward",
+            "read",
+            "unread",
             "archive",
             "unarchive",
             "mute",
@@ -785,13 +912,23 @@ mod tests {
                     "page",
                     "all",
                     "include_muted",
+                    "unread",
+                    "mentions_me",
+                    "resolve_mentions",
                     "enrich_context",
                 ][..],
                 &[] as &[&str],
             ),
             (
                 "conversations",
-                &["connection", "connector", "size", "page", "include_muted"][..],
+                &[
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "include_muted",
+                    "unread",
+                ][..],
                 &[][..],
             ),
             (
@@ -808,6 +945,7 @@ mod tests {
                     "around",
                     "thread",
                     "live",
+                    "resolve_mentions",
                     "enrich_context",
                 ][..],
                 // Or one of the message ids: checked when the tool runs.
@@ -834,6 +972,7 @@ mod tests {
                     "size",
                     "page",
                     "include_muted",
+                    "resolve_mentions",
                     "enrich_context",
                 ][..],
                 &[][..],
@@ -855,6 +994,7 @@ mod tests {
                 ][..],
                 &[][..],
             ),
+            ("members", &["conversation"][..], &["conversation"][..]),
             (
                 "calendar",
                 &[
@@ -1099,6 +1239,9 @@ mod tests {
             crate::Command::Inbox(a) => {
                 let m: InboxToolParams = serde_json::from_value(serde_json::json!({})).unwrap();
                 assert_eq!((a.size, a.page), (m.args.size, m.args.page));
+                // The one default that differs: an agent reads the text, a
+                // program replaces the mentions itself.
+                assert!(!a.resolve_mentions && m.args.resolve_mentions);
             }
             other => panic!("{other:?}"),
         }
@@ -1137,6 +1280,7 @@ mod tests {
             "contacts",
             "me",
             "channels",
+            "members",
             "calendar",
             "health",
             "slack_saved",
@@ -1146,13 +1290,15 @@ mod tests {
             assert_ne!(a.destructive_hint, Some(true), "{name} destructive_hint");
         }
         for name in [
-            "send", "reply", "react", "forward", "edit", "archive", "mute", "run",
+            "send", "reply", "react", "forward", "edit", "delete", "read", "archive", "mute", "run",
         ] {
             let a = annotations(name);
             assert_eq!(a.read_only_hint, Some(false), "{name} read_only_hint");
             assert_eq!(a.destructive_hint, Some(true), "{name} destructive_hint");
         }
-        for name in ["send", "reply", "react", "forward", "run"] {
+        for name in [
+            "send", "reply", "react", "edit", "delete", "forward", "read", "unread", "run",
+        ] {
             assert_eq!(
                 annotations(name).open_world_hint,
                 Some(true),

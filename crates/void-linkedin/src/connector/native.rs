@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use void_core::connector::Connector;
 use void_core::db::{ChangeKind, Database};
+use void_core::mentions::Member;
 use void_core::models::{
     ConnectorType, Conversation, ConversationKind, HealthStatus, Identity, Message, MessageContent,
 };
@@ -22,7 +23,7 @@ use super::changes::FromCookies;
 use super::{invitations, native_history, native_invitations, native_posts};
 use crate::error::LinkedInError;
 use crate::voyager::{
-    self, mime_type_of, random_up_to, ApiReport, Category, Me, OutgoingFile, Recipient,
+    self, mime_type_of, random_up_to, ApiReport, Category, Me, OutgoingFile, Quote, Recipient,
     VoyagerClient, LIMITED, MAX_UPLOAD_BYTES,
 };
 use crate::CONNECTOR_ID;
@@ -210,11 +211,11 @@ impl Connector for NativeLinkedInConnector {
                 "unknown LinkedIn recipient: use a conversation, or a member id (ACo...)"
             ),
         };
-        self.send(recipient, &content).await
+        self.send(recipient, &content, None).await
     }
 
-    /// To a comment: a public reply under it. To a message: LinkedIn's own
-    /// quoted replies are not supported, the text is sent in the conversation.
+    /// To a comment: a public reply under it. To a message: the text is sent
+    /// in the conversation; see `reply_quoting` to show what it answers.
     async fn reply(
         &self,
         message_id: &str,
@@ -229,7 +230,40 @@ impl Connector for NativeLinkedInConnector {
                 .await;
         }
         let id = super::send::chat_id_from_conv_external(&self.connection_id, &conversation)?;
-        self.send(Recipient::Conversation(&id), &content).await
+        self.send(Recipient::Conversation(&id), &content, None)
+            .await
+    }
+
+    /// LinkedIn wants the author, date and text of the quoted message.
+    async fn reply_quoting(
+        &self,
+        message_id: &str,
+        quoted: &Message,
+        content: MessageContent,
+    ) -> anyhow::Result<String> {
+        let (conversation, _) = void_core::models::parse_reply_id(message_id)?;
+        invitations::refuse_message(&self.connection_id, &conversation)?;
+        if super::send::is_post_conversation(&conversation) {
+            return self.reply(message_id, content, true).await;
+        }
+        let Some(id) = archivable(&self.connection_id, &conversation) else {
+            anyhow::bail!(
+                "this conversation was synced through Unipile: void cannot quote its messages"
+            );
+        };
+        let quote = quote(&self.connection_id, quoted)?;
+        self.send(Recipient::Conversation(id), &content, Some(quote))
+            .await
+    }
+
+    fn deferred_reactions(&self, conversation: &str) -> anyhow::Result<Box<dyn ApplyChange>> {
+        if archivable(&self.connection_id, conversation).is_none() {
+            anyhow::bail!(
+                "{}, nor to what was synced through Unipile",
+                super::NOT_A_MESSAGE
+            );
+        }
+        Ok(self.changes())
     }
 
     /// LinkedIn archives whole conversations: one request for all messages.
@@ -246,6 +280,28 @@ pub(super) fn archivable<'a>(connection_id: &str, conversation: &'a str) -> Opti
     conversation
         .strip_prefix(&format!("linkedin_{connection_id}_"))
         .filter(|id| id.starts_with("2-"))
+}
+
+/// `message` as LinkedIn wants it to be quoted.
+fn quote(connection_id: &str, message: &Message) -> anyhow::Result<Quote> {
+    let prefix = format!("linkedin_{connection_id}_");
+    let id = message.external_id.strip_prefix(&prefix);
+    // Pages have numbers; `linkedingo` only quotes members.
+    let sender = Some(&message.sender).filter(|s| s.bytes().any(|b| !b.is_ascii_digit()));
+    let (Some(id), Some(sender)) = (id, sender) else {
+        anyhow::bail!("void cannot quote this message: reply without --in-thread");
+    };
+    // Missing from the messages stored by an older version: to the second.
+    let exact = message
+        .metadata
+        .as_ref()
+        .and_then(|m| m["delivered_at"].as_i64());
+    Ok(Quote {
+        message_id: id.to_string(),
+        sender_id: sender.clone(),
+        sent_at: exact.unwrap_or(message.timestamp * 1000),
+        text: message.body.clone().unwrap_or_default(),
+    })
 }
 
 impl NativeLinkedInConnector {
@@ -330,7 +386,8 @@ impl NativeLinkedInConnector {
         .await
     }
 
-    /// How to archive a conversation or answer an invitation.
+    /// How to archive a conversation or mark it as read, answer an invitation or
+    /// react.
     pub fn changes(&self) -> Box<dyn ApplyChange> {
         Box::new(FromCookies(self.cookies_file.clone()))
     }
@@ -339,6 +396,7 @@ impl NativeLinkedInConnector {
         &self,
         recipient: Recipient<'_>,
         content: &MessageContent,
+        quote: Option<Quote>,
     ) -> anyhow::Result<String> {
         let file = match content {
             MessageContent::File {
@@ -351,7 +409,7 @@ impl NativeLinkedInConnector {
             anyhow::bail!("the message is empty");
         }
         let client = VoyagerClient::from_file(&self.cookies_file)?;
-        Ok(client.send(recipient, text, file).await?)
+        Ok(client.send_quoting(recipient, text, file, quote).await?)
     }
 
     async fn reply_to_comment(
@@ -452,6 +510,14 @@ fn publish_api_warning(
         db.set_sync_state(connection_id, API_WARNING_KEY, &warning)?;
     }
     Ok(())
+}
+
+/// `https://www.linkedin.com/in/<public id>`.
+pub(super) fn public_id(profile_url: &str) -> Option<String> {
+    let (_, id) = profile_url.split_once("/in/")?;
+    let id = id.split(['/', '?', '#']).next()?;
+    // A member id there says nothing more than the id.
+    (!id.is_empty() && !id.starts_with("ACo")).then(|| id.to_string())
 }
 
 fn own_identity(me: &Me) -> Option<Identity> {
@@ -726,6 +792,7 @@ impl Walk<'_> {
         let is_archive = category == Category::Archived;
         let mut older_pages = 0;
         loop {
+            let read_at = unix_now();
             let page = self
                 .client
                 .conversations(self.me.id(), category, cursor.as_deref())
@@ -740,6 +807,14 @@ impl Walk<'_> {
                 for conversation in &page.elements {
                     self.follow_archive(conversation)?;
                 }
+            }
+            for conversation in page.elements.iter().filter(|c| !c.id().is_empty()) {
+                self.remember_members(conversation)?;
+            }
+            // The only news of a reaction in a conversation that is not read
+            // again. It comes with the list: no request is made for it.
+            for message in page.elements.iter().flat_map(|c| &c.messages.elements) {
+                self.refresh_reactions(message.id(), message.reactions(), read_at)?;
             }
             for conversation in &recent {
                 match self
@@ -837,6 +912,34 @@ impl Walk<'_> {
         format!("{}-{}", self.connection_id, conversation.id())
     }
 
+    /// Keep who is in a conversation: its list gives them, and LinkedIn is not
+    /// asked again for `void members`.
+    pub(super) fn remember_members(
+        &self,
+        conversation: &voyager::Conversation,
+    ) -> anyhow::Result<()> {
+        let members: Vec<Member> = conversation
+            .conversation_participants
+            .iter()
+            .filter(|p| !p.id().is_empty())
+            .map(|p| Member {
+                id: p.id().to_string(),
+                name: p.name(),
+                handle: p.profile_url().and_then(public_id),
+                avatar_url: p.avatar_url(),
+                is_me: self.is_me(p.id()),
+            })
+            .collect();
+        if !members.is_empty() {
+            self.db.remember_members(
+                self.connection_id,
+                &self.conversation_id(conversation),
+                &members,
+            )?;
+        }
+        Ok(())
+    }
+
     fn store_conversation(
         &self,
         conversation: &voyager::Conversation,
@@ -854,7 +957,8 @@ impl Walk<'_> {
                 ConversationKind::Dm
             },
             last_message_at: Some(conversation.last_activity_at / 1000),
-            unread_count: conversation.unread(),
+            // Set once its messages are stored.
+            unread_count: None,
             is_muted: false,
             metadata: conversation
                 .is_request()
@@ -862,6 +966,21 @@ impl Walk<'_> {
         };
         self.replace_conversation(&conv)?;
         Ok(conv)
+    }
+
+    /// Update the reactions of a message that is stored already. `read_at`:
+    /// unix seconds, before the request that gave them.
+    fn refresh_reactions(
+        &self,
+        id: &str,
+        reactions: Option<Vec<serde_json::Value>>,
+        read_at: i64,
+    ) -> anyhow::Result<()> {
+        if let Some(reactions) = reactions {
+            let id = format!("{}-{id}", self.connection_id);
+            self.db.store_reactions(&id, &reactions, read_at)?;
+        }
+        Ok(())
     }
 
     /// Update a stored conversation that became, or no longer is, a message
@@ -989,6 +1108,7 @@ impl Walk<'_> {
         };
         let newer = !(history && !first) && seen < conversation.last_activity_at;
         if !newer && !rewind && !has_rest {
+            self.db.set_unread_count(&conv.id, conversation.unread())?;
             return Ok(Synced::Unchanged);
         }
 
@@ -1105,6 +1225,7 @@ impl Walk<'_> {
     ) -> anyhow::Result<(Left, Option<anyhow::Error>)> {
         let urn = &reading.conversation.entity_urn;
         let mut messages = Vec::new();
+        let read_at = unix_now();
         let mut page = self.client.messages_before(urn, span.before).await?;
         let mut cursor: Option<String> = None;
         let mut skipped = 0;
@@ -1141,7 +1262,7 @@ impl Walk<'_> {
         }
         messages.sort_by_key(|m| m.delivered_at);
         let first = messages.first().map(|m| m.delivered_at);
-        self.store_messages(reading, &messages, span, old)?;
+        self.store_messages(reading, &messages, span, old, read_at)?;
         let goes_on = is_cut && pages >= MANY_PAGES;
         if skipped > 0 && goes_on {
             tracing::warn!(
@@ -1169,6 +1290,7 @@ impl Walk<'_> {
         messages: &[voyager::Message],
         span: Rest,
         old: bool,
+        read_at: i64,
     ) -> anyhow::Result<()> {
         let conversation = reading.conversation;
         let wanted =
@@ -1188,6 +1310,7 @@ impl Walk<'_> {
             archived_there && (old || reading.history || !self.must_show(reading, out_of_inbox)?);
         let mut shown = false;
         for message in messages {
+            self.refresh_reactions(message.id(), message.reactions(), read_at)?;
             if !wanted(message.delivered_at) || message.is_recalled() || message.id().is_empty() {
                 continue;
             }
@@ -1216,6 +1339,10 @@ impl Walk<'_> {
         if shown {
             let key = format!("{SHOWN_KEY}{}", conversation.id());
             self.set_number(&key, conversation.last_activity_at)?;
+        }
+        if !old {
+            self.db
+                .set_unread_count(&reading.conv.id, conversation.unread())?;
         }
         Ok(())
     }
@@ -1292,11 +1419,10 @@ impl Walk<'_> {
         let external_id = format!("linkedin_{}_{id}", self.connection_id);
         let body = message.text();
         // Stored before and not edited since.
-        if self
+        let known = self
             .db
-            .find_message_by_external_id(self.connection_id, &external_id)?
-            .is_some_and(|m| m.body == body)
-        {
+            .find_message_by_external_id(self.connection_id, &external_id)?;
+        if known.as_ref().is_some_and(|m| m.body == body) {
             return Ok(false);
         }
         let sender_id = message.sender.id();
@@ -1319,6 +1445,11 @@ impl Walk<'_> {
         if conversation.is_request() {
             metadata.insert("message_request".into(), true.into());
         }
+        metadata.insert("delivered_at".into(), message.delivered_at.into());
+        // Those of a stored message are up to date.
+        if let Some(reactions) = message.reactions().filter(|_| known.is_none()) {
+            metadata.insert("reactions".into(), reactions.into());
+        }
         let attachments = message.attachments();
         if !attachments.is_empty() {
             // What `void download` needs, even once the links have expired.
@@ -1327,7 +1458,6 @@ impl Walk<'_> {
                 "conversation_urn".into(),
                 conversation.entity_urn.clone().into(),
             );
-            metadata.insert("delivered_at".into(), message.delivered_at.into());
             let attachments = attachments.iter().map(|a| {
                 serde_json::json!({
                     "type": a.kind, "filename": a.name, "mimetype": a.mime_type, "url": a.url,
@@ -1343,6 +1473,9 @@ impl Walk<'_> {
             body: body.clone(),
             timestamp: message.delivered_at / 1000,
             media_type: message.media_type().map(str::to_string),
+            reply_to_id: message
+                .quoted_id()
+                .map(|quoted| format!("linkedin_{}_{quoted}", self.connection_id)),
             metadata: Some(metadata.into()),
             context_id: Some(conv.external_id.clone()),
             is_from_me: self.is_me(sender_id),
@@ -1494,6 +1627,13 @@ pub(super) mod tests {
         let recalled = db.find_message_by_external_id("li", "linkedin_li_r-2-c");
         assert!(recalled.unwrap().is_none());
 
+        // GH-236: who is in the conversation came with it.
+        let members = db.known_members("li", "li-2-c").unwrap().unwrap();
+        let of = |i: usize| (members[i].id.as_str(), members[i].name.as_deref());
+        assert_eq!([of(0), of(1)], [("ME", Some("Me")), ("BOB", Some("Bob"))]);
+        assert_eq!(members[0].is_me, Some(true));
+        assert_eq!(members[1].is_me, Some(false));
+
         let before = server.received_requests().await.unwrap().len();
         walk(&client, &db).poll(15).await.unwrap();
         let after = server.received_requests().await.unwrap().len();
@@ -1547,6 +1687,7 @@ pub(super) mod tests {
 
         db.set_conversation_archived("li-2-c", true).unwrap();
         let archive = NewChange {
+            reaction: None,
             conversation_id: "li-2-c".into(),
             connection_id: "li".into(),
             external_id: "linkedin_li_2-c".into(),
@@ -1729,6 +1870,7 @@ pub(super) mod tests {
         .unwrap();
         // LinkedIn does not have it yet.
         let unarchive = NewChange {
+            reaction: None,
             conversation_id: "li-2-back".into(),
             connection_id: "li".into(),
             external_id: "linkedin_li_2-back".into(),
@@ -1810,6 +1952,40 @@ pub(super) mod tests {
         );
     }
 
+    /// Reading on LinkedIn gives a conversation no new activity: its count
+    /// comes with the list.
+    #[tokio::test]
+    async fn what_is_read_on_linkedin_is_followed() {
+        let server = MockServer::start().await;
+        let at = chrono::Utc::now().timestamp_millis() - 60_000;
+        for (i, unread) in [1, 0].into_iter().enumerate() {
+            let element = json!({"lastActivityAt": at, "unreadCount": unread,
+                "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c)",
+                "conversationParticipants": [member("BOB", "Bob")]});
+            Mock::given(query_param_contains("queryId", "messengerConversations"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                    "messengerConversationsByCategoryQuery": {"elements": [element]}}})))
+                .up_to_n_times(1)
+                .with_priority(i as u8 + 1)
+                .mount(&server)
+                .await;
+        }
+        mount_message(&server, "2-c", at).await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let client = client(&server, 100);
+        for (count, read) in [(1, false), (0, true)] {
+            walk(&client, &db).poll(15).await.unwrap();
+            let conversation = db.get_conversation("li-2-c").unwrap().unwrap();
+            assert_eq!(conversation.unread_count, Some(count));
+            let message = db.get_message("li-m-2-c").unwrap().unwrap();
+            assert_eq!(message.is_read, Some(read));
+        }
+        // void itself never says that something was read.
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
     /// GH-226: LinkedIn names the sender only; the member's id tells which
     /// messages are theirs, whatever the device they wrote from.
     #[tokio::test]
@@ -1841,6 +2017,100 @@ pub(super) mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(stored.is_from_me, Some(mine), "{id}");
+        }
+    }
+
+    /// Reactions and quotes come with what is read anyway: the messages, then
+    /// the list of conversations.
+    #[tokio::test]
+    async fn received_reactions_and_quotes_make_no_request() {
+        let server = MockServer::start().await;
+        let at = chrono::Utc::now().timestamp_millis() - 60_000;
+        let urn = |id: &str| format!("urn:li:msg_message:(urn:li:fsd_profile:ME,{id})");
+        let summary = |emoji: &str, mine: bool| json!({"emoji": emoji, "count": 1, "firstReactedAt": at, "viewerReacted": mine});
+        // The list, before and after 🎉 is taken back, then in another shape.
+        let lists = [
+            json!([summary("👍", true), summary("🎉", false)]),
+            json!([summary("👍", true)]),
+            json!([{"reaction": "👍"}]),
+        ];
+        for (i, list) in lists.iter().enumerate() {
+            let last = json!({"entityUrn": urn("m1"), "reactionSummaries": list});
+            let element = json!({
+                "entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c)",
+                "lastActivityAt": at, "messages": {"elements": [last]},
+                "conversationParticipants": [member("BOB", "Bob")]});
+            Mock::given(method("GET"))
+                .and(query_param_contains("queryId", "messengerConversations"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                    "messengerConversationsByCategoryQuery": {"elements": [element]}}})))
+                .up_to_n_times(1)
+                .with_priority(i as u8 + 1)
+                .mount(&server)
+                .await;
+        }
+        let sender = json!({
+            "entityUrn": "urn:li:msg_messagingParticipant:urn:li:fsd_profile:BOB"});
+        let messages = json!([
+            {"entityUrn": urn("m1"), "body": {"text": "hello"}, "deliveredAt": at + 7,
+             "sender": sender, "reactionSummaries": lists[0]},
+            {"entityUrn": urn("m2"), "body": {"text": "yes"}, "deliveredAt": at + 8,
+             "sender": sender, "reactionSummaries": [],
+             "renderContent": [{"repliedMessageContent":
+                {"originalMessage": {"entityUrn": urn("m1")}}}]}]);
+        Mock::given(method("GET"))
+            .and(query_param_contains("queryId", "messengerMessages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerMessagesByAnchorTimestamp": {"elements": messages}}})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let client = client(&server, 100);
+        let get = |id: &str| db.get_message(id).unwrap().unwrap();
+        let shown = || get("li-m1").metadata.unwrap()["reactions"].clone();
+        let entry =
+            |emoji: &str, mine: bool| json!({"emoji": emoji, "count": 1, "is_from_me": mine});
+
+        walk(&client, &db).poll(15).await.unwrap();
+        assert_eq!(shown(), json!([entry("👍", true), entry("🎉", false)]));
+        let answer = get("li-m2");
+        assert_eq!(answer.reply_to_id.as_deref(), Some("linkedin_li_m1"));
+        assert!(get("li-m1").reply_to_id.is_none());
+
+        let requests = || async { server.received_requests().await.unwrap().len() };
+        let before = requests().await;
+        walk(&client, &db).poll(15).await.unwrap();
+        assert_eq!(requests().await - before, 1);
+        assert_eq!(shown(), json!([entry("👍", true)]));
+        assert!(client.api_report().await.warning().is_none());
+
+        // Not understood: kept as they are, and the rest goes on.
+        walk(&client, &db).poll(15).await.unwrap();
+        assert_eq!(shown(), json!([entry("👍", true)]));
+        assert!(!client.api_report().await.is_breaking());
+
+        // What `void reply --in-thread` sends about it.
+        let quoted = quote("li", &get("li-m1")).unwrap();
+        assert_eq!(quoted.sent_at, at + 7, "to the millisecond");
+        assert_eq!((&*quoted.message_id, &*quoted.sender_id), ("m1", "BOB"));
+        assert_eq!(quoted.text, "hello");
+        let mut page = get("li-m1");
+        page.sender = "1234".into();
+        assert!(quote("li", &page).is_err());
+    }
+
+    #[test]
+    fn only_messages_take_reactions() {
+        let c = NativeLinkedInConnector::new("li", Path::new("/nonexistent"), 60, 15);
+        assert!(c.deferred_reactions("linkedin_li_2-c").is_ok());
+        for other in [
+            "linkedin_li_post_ugcPost-1",
+            "linkedin_li_invitation_1",
+            "linkedin_li_UnipileChat",
+        ] {
+            assert!(c.deferred_reactions(other).is_err(), "{other}");
         }
     }
 
