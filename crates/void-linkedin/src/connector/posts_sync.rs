@@ -677,9 +677,17 @@ mod poll_tests {
         let mut cache = ProfileCache::default();
 
         for _ in 0..2 {
-            sync_posts_incremental(&client(&server), "acc", &db, "li", PostsWindow::days(15), &mut cache, &cancel)
-                .await
-                .unwrap();
+            sync_posts_incremental(
+                &client(&server),
+                "acc",
+                &db,
+                "li",
+                PostsWindow::days(15),
+                &mut cache,
+                &cancel,
+            )
+            .await
+            .unwrap();
         }
         assert!(db.message_exists("li", "linkedin_li_comment_r1").unwrap());
     }
@@ -803,14 +811,30 @@ mod poll_tests {
         let mut cache = ProfileCache::default();
         let id = "linkedin_li_comment_c1";
 
-        sync_posts_incremental(&client(&server), "acc", &db, "li", PostsWindow::days(60), &mut cache, &cancel)
-            .await
-            .unwrap();
+        sync_posts_incremental(
+            &client(&server),
+            "acc",
+            &db,
+            "li",
+            PostsWindow::days(60),
+            &mut cache,
+            &cancel,
+        )
+        .await
+        .unwrap();
         assert!(db.message_exists("li", id).unwrap());
         db.prune_messages_before(i64::MAX).unwrap();
-        sync_posts_incremental(&client(&server), "acc", &db, "li", PostsWindow::days(60), &mut cache, &cancel)
-            .await
-            .unwrap();
+        sync_posts_incremental(
+            &client(&server),
+            "acc",
+            &db,
+            "li",
+            PostsWindow::days(60),
+            &mut cache,
+            &cancel,
+        )
+        .await
+        .unwrap();
         assert!(!db.message_exists("li", id).unwrap());
     }
 }

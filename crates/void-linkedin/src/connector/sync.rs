@@ -699,15 +699,31 @@ pub(crate) mod poll_tests {
         };
         let c = client(&server);
 
-        poll_once(&c, "acc", &db, "li", PostsWindow::days(15), &mut cache, &ctx(true))
-            .await
-            .unwrap();
+        poll_once(
+            &c,
+            "acc",
+            &db,
+            "li",
+            PostsWindow::days(15),
+            &mut cache,
+            &ctx(true),
+        )
+        .await
+        .unwrap();
         assert!(db.message_exists("li", "linkedin_li_a1").unwrap());
         assert!(runs.settled_runs().await.is_empty());
 
-        poll_once(&c, "acc", &db, "li", PostsWindow::days(15), &mut cache, &ctx(false))
-            .await
-            .unwrap();
+        poll_once(
+            &c,
+            "acc",
+            &db,
+            "li",
+            PostsWindow::days(15),
+            &mut cache,
+            &ctx(false),
+        )
+        .await
+        .unwrap();
         assert_eq!(runs.settled_runs().await, vec!["li-a2".to_string()]);
     }
 
@@ -760,9 +776,18 @@ pub(crate) mod poll_tests {
             after.as_str() <= b_ts.as_str(),
             "cursor {after} skips B's message {b_ts}"
         );
-        sync_incremental(&c, "acc", &db, "li", Some(&after), PostsWindow::days(15), &mut cache, &cancel)
-            .await
-            .unwrap();
+        sync_incremental(
+            &c,
+            "acc",
+            &db,
+            "li",
+            Some(&after),
+            PostsWindow::days(15),
+            &mut cache,
+            &cancel,
+        )
+        .await
+        .unwrap();
         assert!(db.message_exists("li", "linkedin_li_b1").unwrap());
         assert!(
             effective_after_iso(&db, "li", 15).unwrap() > after,

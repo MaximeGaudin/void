@@ -129,7 +129,9 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
     connection_id: &str,
     cutoff: Option<i64>,
 ) -> anyhow::Result<usize> {
-    let rewalk = db.get_sync_state(connection_id, ids::IDENTITY_REWALK_KEY)?.as_deref()
+    let rewalk = db
+        .get_sync_state(connection_id, ids::IDENTITY_REWALK_KEY)?
+        .as_deref()
         == Some(ids::REWALK_PENDING);
     if !rewalk
         && db
@@ -323,7 +325,10 @@ mod tests {
             history_calls: 0,
             last_request: None,
         };
-        assert_eq!(backfill_dialogs(&mut src, &db, "tg", None).await.unwrap(), 1);
+        assert_eq!(
+            backfill_dialogs(&mut src, &db, "tg", None).await.unwrap(),
+            1
+        );
         assert!(stored(&db, "1", 10));
         assert!(stored(&db, "3", 30));
         assert!(db
@@ -412,7 +417,9 @@ mod tests {
             last_request: None,
         };
         assert_eq!(
-            backfill_dialogs(&mut src, &db, "tg", Some(5)).await.unwrap(),
+            backfill_dialogs(&mut src, &db, "tg", Some(5))
+                .await
+                .unwrap(),
             0
         );
         assert_eq!(src.history_calls, 2, "the re-walk reads every dialog");
@@ -437,7 +444,9 @@ mod tests {
         );
 
         // Done once: the next start makes no history call.
-        backfill_dialogs(&mut src, &db, "tg", Some(5)).await.unwrap();
+        backfill_dialogs(&mut src, &db, "tg", Some(5))
+            .await
+            .unwrap();
         assert_eq!(src.history_calls, 2);
     }
 
@@ -492,9 +501,15 @@ mod tests {
             history_calls: 0,
             last_request: None,
         };
-        assert_eq!(backfill_dialogs(&mut src, &db, "tg", None).await.unwrap(), 0);
+        assert_eq!(
+            backfill_dialogs(&mut src, &db, "tg", None).await.unwrap(),
+            0
+        );
         assert_eq!(src.history_calls, 1);
-        assert_eq!(backfill_dialogs(&mut src, &db, "tg", None).await.unwrap(), 0);
+        assert_eq!(
+            backfill_dialogs(&mut src, &db, "tg", None).await.unwrap(),
+            0
+        );
         assert_eq!(src.history_calls, 1);
     }
 }
