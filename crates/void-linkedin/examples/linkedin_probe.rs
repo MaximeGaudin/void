@@ -1,49 +1,58 @@
 //! Check a cookies file against LinkedIn without touching void's store:
-//! `cargo run -p void-linkedin --example linkedin_probe -- <cookies file> [dir]`.
+//! `cargo run -p void-linkedin --example linkedin_probe -- <cookies> [dir]`.
 //!
-//! Makes three requests: the profile, the inbox and one conversation. With
-//! `dir`, saves the shape of the responses there, without their content, to
-//! refresh `tests/fixtures/voyager`.
+//! Makes six requests: the profile, the three lists of conversations, one
+//! conversation and the posts, then the comments of a post. With `dir`, saves
+//! the shape of the responses there, without their content, to refresh
+//! `tests/fixtures/voyager`.
+//!
+//! `linkedin_probe <cookies> --get '/voyager/api/...'` prints the shape of any
+//! address instead, to look for what replaces a retired one.
 
-use void_linkedin::voyager::VoyagerClient;
+use void_linkedin::voyager::{Category, VoyagerClient};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let file = std::env::args()
-        .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("usage: linkedin_probe <cookies file>"))?;
+    let args: Vec<String> = std::env::args().collect();
+    let file = args
+        .get(1)
+        .ok_or_else(|| anyhow::anyhow!("usage: linkedin_probe <cookies> [dir | --get <path>]"))?;
     let client = VoyagerClient::from_file(file.as_ref())?;
-    if let Some(dir) = std::env::args().nth(2) {
-        std::fs::create_dir_all(&dir)?;
-        client.capture_shapes(dir.as_ref()).await;
+    match (args.get(2).map(String::as_str), args.get(3)) {
+        (Some("--get"), Some(path)) => {
+            let (status, response) = client.explore(path).await?;
+            println!("HTTP {status}");
+            let shape = VoyagerClient::shape_of(&response);
+            println!("{}", serde_json::to_string_pretty(&shape)?);
+            return Ok(());
+        }
+        (Some(dir), _) => {
+            std::fs::create_dir_all(dir)?;
+            client.capture_shapes(dir.as_ref()).await;
+        }
+        _ => {}
     }
+
     let me = client.me().await?;
     println!("Logged in as {}", me.name());
-
-    let page = client.conversations(me.id(), None).await?;
-    println!("{} conversations on the first page:", page.elements.len());
-    for c in &page.elements {
-        let name = c.display_name(me.id()).unwrap_or_else(|| "?".into());
-        let unread = if c.read == Some(false) {
-            " (unread)"
-        } else {
-            ""
-        };
-        println!("  {name}{unread}");
+    let mut first = None;
+    for category in [Category::Primary, Category::Secondary, Category::Archived] {
+        let page = client.conversations(me.id(), category, None).await?;
+        println!("{category:?}: {} conversations", page.elements.len());
+        first = first.or(page.elements.into_iter().next());
     }
-
-    if let Some(c) = page.elements.first() {
+    if let Some(c) = first {
         let now = chrono::Utc::now().timestamp_millis();
-        let messages = client.messages_before(&c.entity_urn, now).await?;
-        println!(
-            "Read {} messages of the first conversation, {} with text.",
-            messages.elements.len(),
-            messages
-                .elements
-                .iter()
-                .filter(|m| m.text().is_some())
-                .count()
-        );
+        let page = client.messages_before(&c.entity_urn, now).await?;
+        println!("First conversation: {} messages", page.elements.len());
+    }
+    let posts = client.posts(me.id(), 0, None).await?;
+    println!("{} posts and reposts", posts.elements.len());
+    if let Some(post) = posts.elements.iter().max_by_key(|p| p.comment_count()) {
+        let page = client
+            .comments(&post.social_detail.dash_entity_urn, 0)
+            .await?;
+        println!("Most commented: {} comments read", page.elements.len());
     }
     match client.api_report().await.warning() {
         Some(warning) => println!("⚠ {warning}"),

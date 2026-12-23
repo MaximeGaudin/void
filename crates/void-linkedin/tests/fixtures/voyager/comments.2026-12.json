@@ -1,0 +1,1024 @@
+{
+ "data": {
+  "socialDashCommentsBySocialDetail": {
+   "elements": [
+    {
+     "actions": [
+      "redacted",
+      "redacted",
+      "redacted",
+      "redacted",
+      "redacted"
+     ],
+     "annotation": null,
+     "annotationActionType": null,
+     "commentary": {
+      "accessibilityText": null,
+      "redacted": [],
+      "text": "redacted",
+      "textDirection": "redacted"
+     },
+     "commenter": {
+      "accessibilityText": "redacted",
+      "actor": {
+       "companyUrn": null,
+       "profileUrn": {
+        "entityUrn": "urn:li:fsd_profile:ID14"
+       },
+       "school": null
+      },
+      "author": false,
+      "commenterProfileId": "redacted",
+      "followAction": null,
+      "image": {
+       "accessibilityText": "redacted",
+       "accessibilityTextAttributes": [],
+       "accessibilityTextSourceType": null,
+       "actionTarget": null,
+       "attributes": [
+        {
+         "detailData": {
+          "companyLogo": null,
+          "ghostImage": null,
+          "groupLogo": null,
+          "icon": null,
+          "imageUrl": null,
+          "nonEntityCompanyLogo": null,
+          "nonEntityGroupLogo": null,
+          "nonEntityProfessionalEventLogo": null,
+          "nonEntityProfilePicture": {
+           "profile": {
+            "entityUrn": "urn:li:fsd_profile:ID14"
+           },
+           "ringStatus": null,
+           "vectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "attribution": null,
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID15",
+            "redacted": null,
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "nonEntitySchoolLogo": null,
+          "organizationalPageLogo": null,
+          "professionalEventLogo": null,
+          "profilePicture": null,
+          "profilePictureWithRingStatus": null,
+          "profilePictureWithoutFrame": null,
+          "schoolLogo": null,
+          "systemImage": null,
+          "vectorImage": null
+         },
+         "displayAspectRatio": null,
+         "scalingType": null,
+         "tapTargets": [],
+         "tintColor": null
+        }
+       ],
+       "editableAccessibilityText": false,
+       "totalCount": null
+      },
+      "navigationUrl": "https://redacted.invalid/",
+      "subtitle": "redacted",
+      "supplementaryActorInfo": {
+       "accessibilityText": "redacted",
+       "redacted": [
+        {
+         "detailData": {
+          "color": null,
+          "companyName": null,
+          "epoch": null,
+          "groupName": null,
+          "hashtag": null,
+          "hyperlink": null,
+          "hyperlinkOpenExternally": null,
+          "icon": null,
+          "jobPostingName": null,
+          "learningCourseName": null,
+          "listItemStyle": null,
+          "listStyle": null,
+          "organizationalPageName": null,
+          "profileFamiliarName": null,
+          "profileFullName": null,
+          "profileMention": null,
+          "schoolName": null,
+          "stringFieldReference": null,
+          "style": null,
+          "systemImage": "redacted",
+          "textLink": null
+         },
+         "length": 1,
+         "start": 1
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "title": {
+       "accessibilityText": null,
+       "redacted": [],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "trackingActionType": "redacted",
+      "trackingId": "redacted",
+      "urn": "urn:li:member:ID16"
+     },
+     "connectAction": null,
+     "content": null,
+     "contributed": false,
+     "createdAt": 1729515286096,
+     "displayReason": "redacted",
+     "edited": false,
+     "entityUrn": "urn:li:fsd_comment:(ID17,urn:li:ugcPost:ID5)",
+     "followAction": {
+      "companyFollowingTrackingContext": null,
+      "followTrackingActionType": "redacted",
+      "followingState": {
+       "entityUrn": "urn:li:fsd_followingState:urn:li:fsd_profile:ID14",
+       "followeeCount": null,
+       "followerCount": null,
+       "following": true,
+       "followingType": "redacted",
+       "preDashFollowingInfoUrn": "urn:li:fs_followingInfo:urn:li:member:ID14",
+       "trackingUrn": "urn:li:member:ID16"
+      },
+      "muteTrackingActionType": null,
+      "type": "redacted",
+      "unfollowTrackingActionType": "redacted",
+      "unmuteTrackingActionType": null
+     },
+     "headline": null,
+     "hideCommentAction": {
+      "entityUrn": "urn:li:fsd_hideCommentAction:urn:li:fsd_comment:(ID17,urn:li:ugcPost:ID5)",
+      "hideTrackingActionType": "redacted",
+      "preDashEntityUrn": "urn:li:fs_hideCommentAction:urn:li:fs_objectComment:(ID17,ID6:ID5)"
+     },
+     "parentComment": null,
+     "parentCommentBackendUrn": null,
+     "permalink": "https://redacted.invalid/",
+     "pinned": false,
+     "predashEntityUrn": "urn:li:fs_objectComment:(ID17,ID6:ID5)",
+     "rootSocialPermissions": null,
+     "socialDetail": {
+      "allowedCommentersScope": "redacted",
+      "comments": {
+       "elements": [],
+       "metadata": {
+        "annotation": null,
+        "nextStartOffset": null,
+        "paginationToken": null,
+        "replyNextCursor": null,
+        "replyPreviousCursor": null,
+        "socialActivityCounts": {
+         "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID6:ID5,ID17)"
+        },
+        "sortOrder": "redacted",
+        "updatedCommentCount": 1
+       },
+       "paging": {
+        "count": 1,
+        "start": 1,
+        "total": 1
+       }
+      },
+      "commentsTopicUrn": null,
+      "defaultRepliesSortOrder": null,
+      "entityUrn": "urn:li:fsd_socialDetail:(urn:li:comment:(ID6:ID5,ID17),urn:li:comment:(ID6:ID5,ID17),urn:li:highlightedReply:ID7)",
+      "hideFirstPrompt": false,
+      "hideSocialCountsIfAllowed": false,
+      "preDashEntityUrn": "urn:li:fs_socialDetail:urn:li:comment:(ID6:ID5,ID17)",
+      "quickComments": [],
+      "reactionsOnCommentsTopicUrn": null,
+      "reshareUpdateUrn": null,
+      "showPremiumAnalytics": false,
+      "socialPermissions": {
+       "canPostComments": true,
+       "canReact": true,
+       "canShare": false,
+       "entityUrn": "urn:li:fsd_socialPermissions:(urn:li:comment:(ID6:ID5,ID17),urn:li:fsd_profile:ID8)",
+       "messagePermission": "redacted",
+       "preDashEntityUrn": "urn:li:fs_socialPermissions:(urn:li:comment:(ID6:ID5,ID17),urn:li:fs_profile:(ID8,ID9))"
+      },
+      "socialUpdateType": null,
+      "threadUrn": "urn:li:comment:(ID6:ID5,ID17)",
+      "totalSocialActivityCounts": {
+       "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID6:ID5,ID17)",
+       "highlightedReactorName": null,
+       "liked": false,
+       "numComments": 1,
+       "numImpressions": null,
+       "numLikes": 1,
+       "numShares": null,
+       "numViews": null,
+       "preDashEntityUrn": "urn:li:fs_socialActivityCounts:urn:li:comment:(ID6:ID5,ID17)",
+       "reacted": null,
+       "reactionByOrganizationActor": null,
+       "reactionTypeCounts": [
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        }
+       ],
+       "urn": "urn:li:comment:(ID6:ID5,ID17)"
+      }
+     },
+     "threadUrn": null,
+     "timeOffset": 1,
+     "trackingId": "redacted",
+     "translation": {
+      "entityUrn": "urn:li:fsd_translation:(urn:li:comment:(ID6:ID5,ID17),ID18)",
+      "originalLanguage": "redacted",
+      "preDashEntityUrn": "urn:li:fs_translation:(urn:li:comment:(ID6:ID5,ID17),ID18)"
+     },
+     "urn": "urn:li:comment:(ID6:ID5,ID17)"
+    },
+    {
+     "actions": [
+      "redacted",
+      "redacted",
+      "redacted",
+      "redacted",
+      "redacted"
+     ],
+     "annotation": null,
+     "annotationActionType": null,
+     "commentary": {
+      "accessibilityText": null,
+      "redacted": [],
+      "text": "redacted",
+      "textDirection": "redacted"
+     },
+     "commenter": {
+      "accessibilityText": "redacted",
+      "actor": {
+       "companyUrn": null,
+       "profileUrn": {
+        "entityUrn": "urn:li:fsd_profile:ID37"
+       },
+       "school": null
+      },
+      "author": false,
+      "commenterProfileId": "redacted",
+      "followAction": null,
+      "image": {
+       "accessibilityText": "redacted",
+       "accessibilityTextAttributes": [],
+       "accessibilityTextSourceType": null,
+       "actionTarget": null,
+       "attributes": [
+        {
+         "detailData": {
+          "companyLogo": null,
+          "ghostImage": null,
+          "groupLogo": null,
+          "icon": null,
+          "imageUrl": null,
+          "nonEntityCompanyLogo": null,
+          "nonEntityGroupLogo": null,
+          "nonEntityProfessionalEventLogo": null,
+          "nonEntityProfilePicture": {
+           "profile": {
+            "entityUrn": "urn:li:fsd_profile:ID37"
+           },
+           "ringStatus": null,
+           "vectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "attribution": null,
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID38",
+            "redacted": null,
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "nonEntitySchoolLogo": null,
+          "organizationalPageLogo": null,
+          "professionalEventLogo": null,
+          "profilePicture": null,
+          "profilePictureWithRingStatus": null,
+          "profilePictureWithoutFrame": null,
+          "schoolLogo": null,
+          "systemImage": null,
+          "vectorImage": null
+         },
+         "displayAspectRatio": null,
+         "scalingType": null,
+         "tapTargets": [],
+         "tintColor": null
+        }
+       ],
+       "editableAccessibilityText": false,
+       "totalCount": null
+      },
+      "navigationUrl": "https://redacted.invalid/",
+      "subtitle": "redacted",
+      "supplementaryActorInfo": {
+       "accessibilityText": "redacted",
+       "redacted": [
+        {
+         "detailData": {
+          "color": null,
+          "companyName": null,
+          "epoch": null,
+          "groupName": null,
+          "hashtag": null,
+          "hyperlink": null,
+          "hyperlinkOpenExternally": null,
+          "icon": null,
+          "jobPostingName": null,
+          "learningCourseName": null,
+          "listItemStyle": null,
+          "listStyle": null,
+          "organizationalPageName": null,
+          "profileFamiliarName": null,
+          "profileFullName": null,
+          "profileMention": null,
+          "schoolName": null,
+          "stringFieldReference": null,
+          "style": null,
+          "systemImage": "redacted",
+          "textLink": null
+         },
+         "length": 1,
+         "start": 1
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "title": {
+       "accessibilityText": null,
+       "redacted": [],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "trackingActionType": "redacted",
+      "trackingId": "redacted",
+      "urn": "urn:li:member:ID39"
+     },
+     "connectAction": null,
+     "content": null,
+     "contributed": false,
+     "createdAt": 1729408646978,
+     "displayReason": "redacted",
+     "edited": false,
+     "entityUrn": "urn:li:fsd_comment:(ID40,urn:li:ugcPost:ID5)",
+     "followAction": {
+      "companyFollowingTrackingContext": null,
+      "followTrackingActionType": "redacted",
+      "followingState": {
+       "entityUrn": "urn:li:fsd_followingState:urn:li:fsd_profile:ID37",
+       "followeeCount": null,
+       "followerCount": null,
+       "following": true,
+       "followingType": "redacted",
+       "preDashFollowingInfoUrn": "urn:li:fs_followingInfo:urn:li:member:ID37",
+       "trackingUrn": "urn:li:member:ID39"
+      },
+      "muteTrackingActionType": null,
+      "type": "redacted",
+      "unfollowTrackingActionType": "redacted",
+      "unmuteTrackingActionType": null
+     },
+     "headline": null,
+     "hideCommentAction": {
+      "entityUrn": "urn:li:fsd_hideCommentAction:urn:li:fsd_comment:(ID40,urn:li:ugcPost:ID5)",
+      "hideTrackingActionType": "redacted",
+      "preDashEntityUrn": "urn:li:fs_hideCommentAction:urn:li:fs_objectComment:(ID40,ID6:ID5)"
+     },
+     "parentComment": null,
+     "parentCommentBackendUrn": null,
+     "permalink": "https://redacted.invalid/",
+     "pinned": false,
+     "predashEntityUrn": "urn:li:fs_objectComment:(ID40,ID6:ID5)",
+     "rootSocialPermissions": null,
+     "socialDetail": {
+      "allowedCommentersScope": "redacted",
+      "comments": {
+       "elements": [],
+       "metadata": {
+        "annotation": null,
+        "nextStartOffset": null,
+        "paginationToken": null,
+        "replyNextCursor": null,
+        "replyPreviousCursor": null,
+        "socialActivityCounts": {
+         "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID6:ID5,ID40)"
+        },
+        "sortOrder": "redacted",
+        "updatedCommentCount": 1
+       },
+       "paging": {
+        "count": 1,
+        "start": 1,
+        "total": 1
+       }
+      },
+      "commentsTopicUrn": null,
+      "defaultRepliesSortOrder": null,
+      "entityUrn": "urn:li:fsd_socialDetail:(urn:li:comment:(ID6:ID5,ID40),urn:li:comment:(ID6:ID5,ID40),urn:li:highlightedReply:ID7)",
+      "hideFirstPrompt": false,
+      "hideSocialCountsIfAllowed": false,
+      "preDashEntityUrn": "urn:li:fs_socialDetail:urn:li:comment:(ID6:ID5,ID40)",
+      "quickComments": [],
+      "reactionsOnCommentsTopicUrn": null,
+      "reshareUpdateUrn": null,
+      "showPremiumAnalytics": false,
+      "socialPermissions": {
+       "canPostComments": true,
+       "canReact": true,
+       "canShare": false,
+       "entityUrn": "urn:li:fsd_socialPermissions:(urn:li:comment:(ID6:ID5,ID40),urn:li:fsd_profile:ID8)",
+       "messagePermission": "redacted",
+       "preDashEntityUrn": "urn:li:fs_socialPermissions:(urn:li:comment:(ID6:ID5,ID40),urn:li:fs_profile:(ID8,ID9))"
+      },
+      "socialUpdateType": null,
+      "threadUrn": "urn:li:comment:(ID6:ID5,ID40)",
+      "totalSocialActivityCounts": {
+       "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID6:ID5,ID40)",
+       "highlightedReactorName": null,
+       "liked": false,
+       "numComments": 1,
+       "numImpressions": null,
+       "numLikes": 1,
+       "numShares": null,
+       "numViews": null,
+       "preDashEntityUrn": "urn:li:fs_socialActivityCounts:urn:li:comment:(ID6:ID5,ID40)",
+       "reacted": null,
+       "reactionByOrganizationActor": null,
+       "reactionTypeCounts": [
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        }
+       ],
+       "urn": "urn:li:comment:(ID6:ID5,ID40)"
+      }
+     },
+     "threadUrn": null,
+     "timeOffset": 1,
+     "trackingId": "redacted",
+     "translation": null,
+     "urn": "urn:li:comment:(ID6:ID5,ID40)"
+    },
+    {
+     "actions": [
+      "redacted",
+      "redacted",
+      "redacted",
+      "redacted",
+      "redacted"
+     ],
+     "annotation": null,
+     "annotationActionType": null,
+     "commentary": {
+      "accessibilityText": null,
+      "redacted": [],
+      "text": "redacted",
+      "textDirection": "redacted"
+     },
+     "commenter": {
+      "accessibilityText": "redacted",
+      "actor": {
+       "companyUrn": null,
+       "profileUrn": {
+        "entityUrn": "urn:li:fsd_profile:ID41"
+       },
+       "school": null
+      },
+      "author": false,
+      "commenterProfileId": "redacted",
+      "followAction": null,
+      "image": {
+       "accessibilityText": "redacted",
+       "accessibilityTextAttributes": [],
+       "accessibilityTextSourceType": null,
+       "actionTarget": null,
+       "attributes": [
+        {
+         "detailData": {
+          "companyLogo": null,
+          "ghostImage": null,
+          "groupLogo": null,
+          "icon": null,
+          "imageUrl": null,
+          "nonEntityCompanyLogo": null,
+          "nonEntityGroupLogo": null,
+          "nonEntityProfessionalEventLogo": null,
+          "nonEntityProfilePicture": {
+           "profile": {
+            "entityUrn": "urn:li:fsd_profile:ID41"
+           },
+           "ringStatus": null,
+           "vectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "attribution": null,
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID42",
+            "redacted": null,
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "nonEntitySchoolLogo": null,
+          "organizationalPageLogo": null,
+          "professionalEventLogo": null,
+          "profilePicture": null,
+          "profilePictureWithRingStatus": null,
+          "profilePictureWithoutFrame": null,
+          "schoolLogo": null,
+          "systemImage": null,
+          "vectorImage": null
+         },
+         "displayAspectRatio": null,
+         "scalingType": null,
+         "tapTargets": [],
+         "tintColor": null
+        }
+       ],
+       "editableAccessibilityText": false,
+       "totalCount": null
+      },
+      "navigationUrl": "https://redacted.invalid/",
+      "subtitle": "redacted",
+      "supplementaryActorInfo": {
+       "accessibilityText": "redacted",
+       "redacted": [
+        {
+         "detailData": {
+          "color": null,
+          "companyName": null,
+          "epoch": null,
+          "groupName": null,
+          "hashtag": null,
+          "hyperlink": null,
+          "hyperlinkOpenExternally": null,
+          "icon": null,
+          "jobPostingName": null,
+          "learningCourseName": null,
+          "listItemStyle": null,
+          "listStyle": null,
+          "organizationalPageName": null,
+          "profileFamiliarName": null,
+          "profileFullName": null,
+          "profileMention": null,
+          "schoolName": null,
+          "stringFieldReference": null,
+          "style": null,
+          "systemImage": "redacted",
+          "textLink": null
+         },
+         "length": 1,
+         "start": 1
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "title": {
+       "accessibilityText": null,
+       "redacted": [],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "trackingActionType": "redacted",
+      "trackingId": "redacted",
+      "urn": "urn:li:member:ID43"
+     },
+     "connectAction": null,
+     "content": null,
+     "contributed": false,
+     "createdAt": 1729405390019,
+     "displayReason": "redacted",
+     "edited": false,
+     "entityUrn": "urn:li:fsd_comment:(ID44,urn:li:ugcPost:ID5)",
+     "followAction": {
+      "companyFollowingTrackingContext": null,
+      "followTrackingActionType": "redacted",
+      "followingState": {
+       "entityUrn": "urn:li:fsd_followingState:urn:li:fsd_profile:ID41",
+       "followeeCount": null,
+       "followerCount": null,
+       "following": true,
+       "followingType": "redacted",
+       "preDashFollowingInfoUrn": "urn:li:fs_followingInfo:urn:li:member:ID41",
+       "trackingUrn": "urn:li:member:ID43"
+      },
+      "muteTrackingActionType": null,
+      "type": "redacted",
+      "unfollowTrackingActionType": "redacted",
+      "unmuteTrackingActionType": null
+     },
+     "headline": null,
+     "hideCommentAction": {
+      "entityUrn": "urn:li:fsd_hideCommentAction:urn:li:fsd_comment:(ID44,urn:li:ugcPost:ID5)",
+      "hideTrackingActionType": "redacted",
+      "preDashEntityUrn": "urn:li:fs_hideCommentAction:urn:li:fs_objectComment:(ID44,ID6:ID5)"
+     },
+     "parentComment": null,
+     "parentCommentBackendUrn": null,
+     "permalink": "https://redacted.invalid/",
+     "pinned": false,
+     "predashEntityUrn": "urn:li:fs_objectComment:(ID44,ID6:ID5)",
+     "rootSocialPermissions": null,
+     "socialDetail": {
+      "allowedCommentersScope": "redacted",
+      "comments": {
+       "elements": [],
+       "metadata": {
+        "annotation": null,
+        "nextStartOffset": null,
+        "paginationToken": null,
+        "replyNextCursor": null,
+        "replyPreviousCursor": null,
+        "socialActivityCounts": {
+         "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID6:ID5,ID44)"
+        },
+        "sortOrder": "redacted",
+        "updatedCommentCount": 1
+       },
+       "paging": {
+        "count": 1,
+        "start": 1,
+        "total": 1
+       }
+      },
+      "commentsTopicUrn": null,
+      "defaultRepliesSortOrder": null,
+      "entityUrn": "urn:li:fsd_socialDetail:(urn:li:comment:(ID6:ID5,ID44),urn:li:comment:(ID6:ID5,ID44),urn:li:highlightedReply:ID7)",
+      "hideFirstPrompt": false,
+      "hideSocialCountsIfAllowed": false,
+      "preDashEntityUrn": "urn:li:fs_socialDetail:urn:li:comment:(ID6:ID5,ID44)",
+      "quickComments": [],
+      "reactionsOnCommentsTopicUrn": null,
+      "reshareUpdateUrn": null,
+      "showPremiumAnalytics": false,
+      "socialPermissions": {
+       "canPostComments": true,
+       "canReact": true,
+       "canShare": false,
+       "entityUrn": "urn:li:fsd_socialPermissions:(urn:li:comment:(ID6:ID5,ID44),urn:li:fsd_profile:ID8)",
+       "messagePermission": "redacted",
+       "preDashEntityUrn": "urn:li:fs_socialPermissions:(urn:li:comment:(ID6:ID5,ID44),urn:li:fs_profile:(ID8,ID9))"
+      },
+      "socialUpdateType": null,
+      "threadUrn": "urn:li:comment:(ID6:ID5,ID44)",
+      "totalSocialActivityCounts": {
+       "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID6:ID5,ID44)",
+       "highlightedReactorName": null,
+       "liked": false,
+       "numComments": 1,
+       "numImpressions": null,
+       "numLikes": 1,
+       "numShares": null,
+       "numViews": null,
+       "preDashEntityUrn": "urn:li:fs_socialActivityCounts:urn:li:comment:(ID6:ID5,ID44)",
+       "reacted": null,
+       "reactionByOrganizationActor": null,
+       "reactionTypeCounts": [
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        },
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        }
+       ],
+       "urn": "urn:li:comment:(ID6:ID5,ID44)"
+      }
+     },
+     "threadUrn": null,
+     "timeOffset": 1,
+     "trackingId": "redacted",
+     "translation": null,
+     "urn": "urn:li:comment:(ID6:ID5,ID44)"
+    },
+    {
+     "actions": [
+      "redacted",
+      "redacted",
+      "redacted"
+     ],
+     "annotation": null,
+     "annotationActionType": null,
+     "commentary": {
+      "accessibilityText": null,
+      "redacted": [],
+      "text": "redacted",
+      "textDirection": "redacted"
+     },
+     "commenter": {
+      "accessibilityText": "redacted",
+      "actor": {
+       "companyUrn": null,
+       "profileUrn": {
+        "entityUrn": "urn:li:fsd_profile:ID8"
+       },
+       "school": null
+      },
+      "author": false,
+      "commenterProfileId": "redacted",
+      "followAction": null,
+      "image": {
+       "accessibilityText": "redacted",
+       "accessibilityTextAttributes": [],
+       "accessibilityTextSourceType": null,
+       "actionTarget": null,
+       "attributes": [
+        {
+         "detailData": {
+          "companyLogo": null,
+          "ghostImage": null,
+          "groupLogo": null,
+          "icon": null,
+          "imageUrl": null,
+          "nonEntityCompanyLogo": null,
+          "nonEntityGroupLogo": null,
+          "nonEntityProfessionalEventLogo": null,
+          "nonEntityProfilePicture": {
+           "profile": {
+            "entityUrn": "urn:li:fsd_profile:ID8"
+           },
+           "ringStatus": null,
+           "vectorImage": {
+            "artifacts": [
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             },
+             {
+              "expiresAt": 1750000000000,
+              "fileIdentifyingUrlPathSegment": "redacted",
+              "height": 1,
+              "width": 1
+             }
+            ],
+            "attribution": null,
+            "digitalmediaAsset": "urn:li:digitalmediaAsset:ID98",
+            "redacted": null,
+            "rootUrl": "https://redacted.invalid/"
+           }
+          },
+          "nonEntitySchoolLogo": null,
+          "organizationalPageLogo": null,
+          "professionalEventLogo": null,
+          "profilePicture": null,
+          "profilePictureWithRingStatus": null,
+          "profilePictureWithoutFrame": null,
+          "schoolLogo": null,
+          "systemImage": null,
+          "vectorImage": null
+         },
+         "displayAspectRatio": null,
+         "scalingType": null,
+         "tapTargets": [],
+         "tintColor": null
+        }
+       ],
+       "editableAccessibilityText": false,
+       "totalCount": null
+      },
+      "navigationUrl": "https://redacted.invalid/",
+      "subtitle": "redacted",
+      "supplementaryActorInfo": {
+       "accessibilityText": "redacted",
+       "redacted": [
+        {
+         "detailData": {
+          "color": null,
+          "companyName": null,
+          "epoch": null,
+          "groupName": null,
+          "hashtag": null,
+          "hyperlink": null,
+          "hyperlinkOpenExternally": null,
+          "icon": null,
+          "jobPostingName": null,
+          "learningCourseName": null,
+          "listItemStyle": null,
+          "listStyle": null,
+          "organizationalPageName": null,
+          "profileFamiliarName": null,
+          "profileFullName": null,
+          "profileMention": null,
+          "schoolName": null,
+          "stringFieldReference": null,
+          "style": null,
+          "systemImage": "redacted",
+          "textLink": null
+         },
+         "length": 1,
+         "start": 1
+        }
+       ],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "title": {
+       "accessibilityText": null,
+       "redacted": [],
+       "text": "redacted",
+       "textDirection": "redacted"
+      },
+      "trackingActionType": "redacted",
+      "trackingId": "redacted",
+      "urn": "urn:li:member:ID99"
+     },
+     "connectAction": null,
+     "content": null,
+     "contributed": false,
+     "createdAt": 1729403205829,
+     "displayReason": "redacted",
+     "edited": false,
+     "entityUrn": "urn:li:fsd_comment:(ID100,urn:li:ugcPost:ID5)",
+     "followAction": null,
+     "headline": null,
+     "hideCommentAction": null,
+     "parentComment": null,
+     "parentCommentBackendUrn": null,
+     "permalink": "https://redacted.invalid/",
+     "pinned": false,
+     "predashEntityUrn": "urn:li:fs_objectComment:(ID100,ID6:ID5)",
+     "rootSocialPermissions": null,
+     "socialDetail": {
+      "allowedCommentersScope": "redacted",
+      "comments": {
+       "elements": [],
+       "metadata": {
+        "annotation": null,
+        "nextStartOffset": null,
+        "paginationToken": null,
+        "replyNextCursor": null,
+        "replyPreviousCursor": null,
+        "socialActivityCounts": {
+         "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID6:ID5,ID100)"
+        },
+        "sortOrder": "redacted",
+        "updatedCommentCount": 1
+       },
+       "paging": {
+        "count": 1,
+        "start": 1,
+        "total": 1
+       }
+      },
+      "commentsTopicUrn": null,
+      "defaultRepliesSortOrder": null,
+      "entityUrn": "urn:li:fsd_socialDetail:(urn:li:comment:(ID6:ID5,ID100),urn:li:comment:(ID6:ID5,ID100),urn:li:highlightedReply:ID7)",
+      "hideFirstPrompt": false,
+      "hideSocialCountsIfAllowed": false,
+      "preDashEntityUrn": "urn:li:fs_socialDetail:urn:li:comment:(ID6:ID5,ID100)",
+      "quickComments": [],
+      "reactionsOnCommentsTopicUrn": null,
+      "reshareUpdateUrn": null,
+      "showPremiumAnalytics": false,
+      "socialPermissions": {
+       "canPostComments": true,
+       "canReact": true,
+       "canShare": false,
+       "entityUrn": "urn:li:fsd_socialPermissions:(urn:li:comment:(ID6:ID5,ID100),urn:li:fsd_profile:ID8)",
+       "messagePermission": "redacted",
+       "preDashEntityUrn": "urn:li:fs_socialPermissions:(urn:li:comment:(ID6:ID5,ID100),urn:li:fs_profile:(ID8,ID9))"
+      },
+      "socialUpdateType": null,
+      "threadUrn": "urn:li:comment:(ID6:ID5,ID100)",
+      "totalSocialActivityCounts": {
+       "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:comment:(ID6:ID5,ID100)",
+       "highlightedReactorName": null,
+       "liked": false,
+       "numComments": 1,
+       "numImpressions": 1,
+       "numLikes": 1,
+       "numShares": null,
+       "numViews": null,
+       "preDashEntityUrn": "urn:li:fs_socialActivityCounts:urn:li:comment:(ID6:ID5,ID100)",
+       "reacted": null,
+       "reactionByOrganizationActor": null,
+       "reactionTypeCounts": [
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        },
+        {
+         "count": 1,
+         "reactionType": "redacted"
+        }
+       ],
+       "urn": "urn:li:comment:(ID6:ID5,ID100)"
+      }
+     },
+     "threadUrn": null,
+     "timeOffset": 1,
+     "trackingId": "redacted",
+     "translation": null,
+     "urn": "urn:li:comment:(ID6:ID5,ID100)"
+    }
+   ],
+   "metadata": {
+    "annotation": null,
+    "nextStartOffset": null,
+    "paginationToken": null,
+    "pinnedComments": [],
+    "replyNextCursor": null,
+    "replyPreviousCursor": null,
+    "socialActivityCounts": {
+     "entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:ugcPost:ID5"
+    },
+    "sortOrder": "redacted",
+    "updatedCommentCount": 1
+   },
+   "paging": {
+    "count": 1,
+    "start": 1,
+    "total": 1
+   }
+  }
+ }
+}

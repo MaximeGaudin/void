@@ -59,10 +59,7 @@ pub async fn run(args: &DownloadArgs) -> anyhow::Result<()> {
             single("Telegram")?;
             super::telegram::download(&db, &msg, out, connection).await
         }
-        "linkedin" => {
-            single("LinkedIn")?;
-            super::linkedin::download(&msg, out, connection).await
-        }
+        "linkedin" => super::linkedin::download(&msg, out, args.index, connection).await,
         other => anyhow::bail!("Messages from {other} have no downloadable media"),
     }
 }

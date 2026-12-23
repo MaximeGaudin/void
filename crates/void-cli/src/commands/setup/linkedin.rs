@@ -22,8 +22,8 @@ pub(crate) async fn setup_linkedin(
     let choice = select(
         "How should void use LinkedIn?",
         &[
-            "With your browser session (beta): free, text messages only, against LinkedIn's rules",
-            "Through Unipile: paid, also files and post comments",
+            "With your browser session (beta): free, but against LinkedIn's rules",
+            "Through Unipile: a paid service",
         ],
     )?;
     if choice == 0 {

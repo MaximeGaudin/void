@@ -7,6 +7,8 @@ use void_core::config::{
     VoidConfig,
 };
 use void_core::connector::Connector;
+use void_core::db::Database;
+use void_linkedin::connector::native::NativeLinkedInConnector;
 
 use super::{ConnectorPlugin, ReauthFuture, ReplyIdStyle, SetupCtx};
 
@@ -72,46 +74,47 @@ fn build(
     sync: &SyncConfig,
 ) -> anyhow::Result<Arc<dyn Connector>> {
     if is_browser_mode(&connection.settings) {
-        return Ok(Arc::new(
-            void_linkedin::connector::native::NativeLinkedInConnector::new(
-                &connection.id,
-                &cookies_file(store_path, &connection.id),
-                sync.poll_interval_secs(void_linkedin::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS),
-                sync.linkedin_backfill_days(),
-            ),
-        ));
+        return Ok(Arc::new(build_native(connection, store_path, sync)));
     }
     Ok(Arc::new(build_linkedin(connection, sync)?))
 }
 
 /// Say on stderr that an inbox may lack LinkedIn messages because LinkedIn
-/// changed its API. Slight changes are only shown by `void doctor`.
-pub(crate) fn warn_api_changes(cfg: &VoidConfig, store_path: &Path) {
+/// changed its API. The sync writes it in the database, so a client of a
+/// remote store sees it too. Slight changes are only shown by `void doctor`.
+pub(crate) fn warn_api_changes(cfg: &VoidConfig, db: &Database) {
     for connection in &cfg.connections {
-        if connection.connector_type.as_str() != void_linkedin::CONNECTOR_ID
-            || !is_browser_mode(&connection.settings)
-        {
+        if connection.connector_type.as_str() != void_linkedin::CONNECTOR_ID {
             continue;
         }
-        let file = cookies_file(store_path, &connection.id);
-        let report = void_linkedin::voyager::ApiReport::load(&file);
-        if let Some(warning) = report.warning().filter(|_| report.is_breaking()) {
-            eprintln!("⚠ {}: {warning}", connection.id);
+        let key = void_linkedin::connector::native::API_WARNING_KEY;
+        if let Ok(Some(warning)) = db.get_sync_state(&connection.id, key) {
+            if !warning.is_empty() {
+                eprintln!("⚠ {}: {warning}", connection.id);
+            }
         }
     }
 }
 
-/// The concrete LinkedIn connector (for `void download`).
+/// The connector of a connection in browser mode.
+pub(crate) fn build_native(
+    connection: &ConnectionConfig,
+    store_path: &Path,
+    sync: &SyncConfig,
+) -> NativeLinkedInConnector {
+    NativeLinkedInConnector::new(
+        &connection.id,
+        &cookies_file(store_path, &connection.id),
+        sync.poll_interval_secs(void_linkedin::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS),
+        sync.linkedin_backfill_days(),
+    )
+}
+
+/// The concrete Unipile connector (for `void download`).
 pub(crate) fn build_linkedin(
     connection: &ConnectionConfig,
     sync: &SyncConfig,
 ) -> anyhow::Result<void_linkedin::connector::LinkedInConnector> {
-    if is_browser_mode(&connection.settings) {
-        anyhow::bail!(
-            "LinkedIn connection '{}' uses a browser session (beta) and cannot download attachments yet",
-            connection.id
-        );
-    }
     let api_key = settings_string(&connection.settings, "api_key").ok_or_else(|| {
         anyhow::anyhow!(
             "missing api_key for LinkedIn connection '{}'",

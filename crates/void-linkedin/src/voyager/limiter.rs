@@ -25,8 +25,8 @@ pub struct Limits {
     pub jitter: Duration,
     pub per_hour: usize,
     pub per_day: usize,
-    /// Messages the user sends are few and wanted now: counted apart, so
-    /// that reading a long history does not hold them back.
+    /// Messages and downloads the user asks for: few and wanted now, they are
+    /// counted apart so that reading a long history does not hold them back.
     pub sends_per_hour: usize,
     pub sends_per_day: usize,
     /// Pause after LinkedIn limits a request; doubles each time in a row.
@@ -68,7 +68,11 @@ struct State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Use {
     Read,
+    /// What the user asks for: sending, or downloading a file.
     Send,
+    /// The next requests of one such action (its file, then the message),
+    /// made at once as the browser does.
+    FollowUp,
 }
 
 pub(super) struct Limiter {
@@ -113,6 +117,7 @@ impl Limiter {
             ));
         }
         let (made, caps) = match usage {
+            Use::FollowUp => return Ok(()),
             Use::Read => (
                 &mut self.state.requests,
                 [
@@ -130,12 +135,12 @@ impl Limiter {
                     (
                         self.limits.sends_per_hour,
                         HOUR_MS,
-                        "hourly sending limit reached",
+                        "hourly limit of messages and downloads reached",
                     ),
                     (
                         self.limits.sends_per_day,
                         DAY_MS,
-                        "daily sending limit reached",
+                        "daily limit of messages and downloads reached",
                     ),
                 ],
             ),
@@ -158,6 +163,9 @@ impl Limiter {
     /// Wait for the next request's turn and count it, or say why it must not
     /// be made.
     pub(super) async fn acquire(&mut self, usage: Use) -> Result<(), LinkedInError> {
+        if usage == Use::FollowUp {
+            return self.check(now_ms(), usage);
+        }
         let gap = self.limits.min_gap + random_up_to(self.limits.jitter);
         loop {
             // Reads the file again: the sync and a command share the limits,
@@ -179,7 +187,7 @@ impl Limiter {
         // Counted before it is sent: a request that fails was still made.
         match usage {
             Use::Read => self.state.requests.push_back(now_ms()),
-            Use::Send => self.state.sends.push_back(now_ms()),
+            Use::Send | Use::FollowUp => self.state.sends.push_back(now_ms()),
         }
         self.save()
     }
@@ -387,6 +395,24 @@ mod tests {
         let start = std::time::Instant::now();
         l.acquire(Use::Read).await.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(70));
+    }
+
+    /// A message with a file is one action, but not during a pause.
+    #[tokio::test]
+    async fn follow_ups_are_neither_spaced_nor_counted() {
+        let mut l = Limiter::new(
+            Limits {
+                min_gap: Duration::from_secs(60),
+                ..limits()
+            },
+            None,
+        );
+        l.acquire(Use::Send).await.unwrap();
+        l.acquire(Use::FollowUp).await.unwrap();
+        l.acquire(Use::FollowUp).await.unwrap();
+        assert_eq!(l.state.sends.len(), 1);
+        l.limited();
+        wait_of(l.acquire(Use::FollowUp).await);
     }
 
     #[tokio::test]

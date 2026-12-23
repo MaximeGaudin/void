@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **LinkedIn** — **beta** connection without Unipile, to read and send text messages: `void setup` guides you to paste a request copied from your browser, and "Re-authenticate a connection" replaces an expired session. It uses LinkedIn's private web API, which LinkedIn does not allow and may restrict your account for; requests and sent messages are spaced and capped per hour and per day, and stop when LinkedIn limits or refuses them. Every response is checked, and `void inbox` and `void doctor` warn when LinkedIn changed its API. See docs/connectors.md.
+- **LinkedIn** — **beta** connection without Unipile: messages and their files, both ways, the "Other" and archived conversations, and the comments on your posts, with replies. `void setup` guides you to paste a request copied from your browser, and "Re-authenticate a connection" replaces an expired session. It uses LinkedIn's private web API, which LinkedIn does not allow and may restrict your account for; requests and sent messages are spaced and capped per hour and per day, and stop when LinkedIn limits or refuses them. Every response is checked, and `void inbox` and `void doctor` warn when LinkedIn changed its API. See docs/connectors.md.
 
 ### Changed
 

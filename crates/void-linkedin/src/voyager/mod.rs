@@ -8,6 +8,10 @@
 //! `scripts/check-linkedin-upstream.sh` compares them. [`contract`] checks
 //! every response and says what no longer matches.
 //!
+//! Listing posts comes from open-linkedin-api (MIT, Copyright (c) 2025 Jose
+//! Antonio Barba Rodríguez), commenting from lugh (MIT, Copyright (c) 2026
+//! Jovan Frandika).
+//!
 //! The API is undocumented and LinkedIn does not allow automated access to
 //! it. It never marks as read or acknowledges, and only sends what the user asks,
 //! and [`limiter`] bounds every request it makes.
@@ -17,14 +21,20 @@ mod contract;
 #[cfg(test)]
 mod contract_tests;
 mod limiter;
+mod media;
 mod report;
 mod session;
 mod shape;
 mod types;
 
-pub use client::{Recipient, VoyagerClient, BASE_URL};
+pub use client::{Category, Recipient, VoyagerClient, BASE_URL};
+pub(crate) use client::{COMMENTS_PER_PAGE, POSTS_PER_PAGE};
 pub(crate) use limiter::random_up_to;
 pub use limiter::Limits;
+pub(crate) use media::mime_type_of;
+pub use media::{OutgoingFile, MAX_UPLOAD_BYTES};
 pub use report::{sidecar_files, ApiReport};
 pub use session::{is_complete_request, Session};
-pub use types::{Collection, Conversation, Me, Message, Participant, RenderContent};
+pub use types::{
+    Attachment, Collection, Comment, Conversation, Me, Message, Participant, Post, RenderContent,
+};
