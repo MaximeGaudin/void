@@ -9,12 +9,18 @@ use crate::voyager::{ReceivedInvitation, INVITATIONS_PER_PAGE};
 /// More than that is not read, and nothing is then taken out of the inbox.
 const MAX_PAGES: usize = 10;
 
+/// Whether the last listing ended before the number LinkedIn announced.
+const SHORT_KEY: &str = "linkedin_native_invitations_short";
+
 pub(super) async fn walk(ctx: &Walk<'_>) -> anyhow::Result<()> {
     let mut listed = HashSet::new();
     // Whether every pending invitation was seen.
     let mut complete = false;
     let mut all_read = true;
     let mut start = 0;
+    let mut total = None;
+    let was_short = ctx.number(SHORT_KEY)? == Some(1);
+    let mut short = false;
     for _ in 0..MAX_PAGES {
         let page = ctx.client.invitations(start).await?;
         let count = page.elements.len() + page.skipped;
@@ -30,9 +36,12 @@ pub(super) async fn walk(ctx: &Walk<'_>) -> anyhow::Result<()> {
             listed.insert(invitation.id);
         }
         start += count;
-        let total = page.metadata.total.and_then(|t| usize::try_from(t).ok());
+        let announced = page.metadata.total.and_then(|t| usize::try_from(t).ok());
+        total = announced.or(total);
         if count == 0 {
-            complete = start > 0 || total.unwrap_or(0) == 0;
+            short = total.is_some_and(|t| t > start);
+            // LinkedIn may count some it never lists: twice is then the end.
+            complete = !short || start > 0 && was_short;
             break;
         }
         // A short page may not be the last one: only the total says so.
@@ -40,6 +49,9 @@ pub(super) async fn walk(ctx: &Walk<'_>) -> anyhow::Result<()> {
             complete = true;
             break;
         }
+    }
+    if short != was_short {
+        ctx.set_number(SHORT_KEY, i64::from(short))?;
     }
     if complete && all_read {
         invitations::end_unlisted(ctx.db, ctx.connection_id, &listed)?;
@@ -136,6 +148,26 @@ mod tests {
         assert_eq!(pending_after(&db, &server).await, ["1", "3"]);
         mount(&server, 0, vec![], Some(0)).await;
         assert!(pending_after(&db, &server).await.is_empty());
+    }
+
+    /// An empty page before the announced end may be a failure of LinkedIn, or
+    /// all there is.
+    #[tokio::test]
+    async fn an_early_end_is_believed_the_second_time() {
+        let server = MockServer::start().await;
+        let db = Database::open_in_memory().unwrap();
+        let listing = async |ids: &[u32], total| {
+            let views = ids.iter().map(|id| view(*id)).collect();
+            mount(&server, 0, views, total).await;
+            mount(&server, ids.len(), vec![], None).await;
+            pending_after(&db, &server).await
+        };
+        assert_eq!(listing(&[1, 2, 3], Some(3)).await, ["1", "2", "3"]);
+        assert_eq!(listing(&[1], Some(3)).await, ["1", "2", "3"]);
+        // A whole listing in between: it starts over.
+        assert_eq!(listing(&[1, 2, 3], Some(3)).await, ["1", "2", "3"]);
+        assert_eq!(listing(&[1], Some(3)).await, ["1", "2", "3"]);
+        assert_eq!(listing(&[1], Some(3)).await, ["1"]);
     }
 
     #[tokio::test]
