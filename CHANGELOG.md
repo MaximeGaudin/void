@@ -150,6 +150,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Slack** — `void slack emoji` lists the workspace's own emoji with the link to their image, aliases resolved, so that a client can show them in reactions and offer them (#237). `--search` and `--connection` filter, `--standard` lists the standard emoji under every name Slack gives them. The list is read from the store; `void sync` reads it from Slack once a day and when it changes. This needs the user scope `emoji:read`: without it, `void doctor` says how to add it and the rest works as before. See [Custom emoji](docs/connectors.md#custom-emoji).
 - **Gmail** — `void gmail draft send <draft-id>` sends a draft as it is in Gmail, with its thread, attachments and formatting, and Gmail removes it from the drafts (#235). `--if-unchanged <message-id>` refuses when the draft was changed since you read it. No new login is needed. For a hook it is a send: it needs `allow_send`, its recipients (To, Cc and Bcc) must be allowed, and a hook that lists `gmail draft` in `commands` does not get it; list `gmail draft send`. See docs/hooks.md.
 - **MCP** — in remote store mode, a message archived through the `run` tool leaves the `inbox` tool at once. It could stay for 30 seconds.
+- **Setup** — "Edit config file" also keeps a `config.toml` that is a symbolic link.
 
 ## [1.6.0] - 2026-12-23
 

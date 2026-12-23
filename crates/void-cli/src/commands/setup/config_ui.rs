@@ -136,8 +136,9 @@ fn editor_command(editor: &str) -> std::process::Command {
 /// `config_path`. On error `config_path` is left byte-for-byte unchanged.
 pub(crate) fn apply_edited_config(config_path: &Path, edited: &Path) -> anyhow::Result<VoidConfig> {
     let cfg = VoidConfig::load(edited)?;
-    std::fs::rename(edited, config_path)?;
-    void_core::config::restrict_file(config_path)?;
+    // Not a rename: it would replace a `config_path` that is a link.
+    void_core::config::write_secure(config_path, std::fs::read(edited)?)?;
+    let _ = std::fs::remove_file(edited);
     Ok(cfg)
 }
 
@@ -160,6 +161,23 @@ mod tests {
         let path = program.to_str().unwrap();
         assert_eq!(run(path), "1:a file\n");
         assert_eq!(run(&format!("'{path}' --wait")), "2:--wait\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_is_written_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = (dir.path().join("dotfile"), dir.path().join("config.toml"));
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let edited = edit_copy_path(&link);
+        std::fs::write(&edited, "[sync]\nretention_days = 3\n").unwrap();
+
+        let cfg = apply_edited_config(&link, &edited).unwrap();
+        assert_eq!(cfg.sync.retention_days(), 3);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(std::fs::read_to_string(&target).unwrap().contains("= 3"));
+        assert!(!edited.exists(), "the copy holds secrets");
     }
 
     #[test]
