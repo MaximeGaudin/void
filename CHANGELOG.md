@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages of the connectors that mark yours. See docs/commands.md.
+- **Search** — each result says where the query was found (`matched`: `body`, `sender` or `conversation`) and has a `snippet` with the positions of the matches, in characters (#231).
+
+### Changed
+
+- **Search** — double quotes in a query make an exact phrase (`'"weekly report"'`); they were ignored (#231).
+- **Search** — accents no longer matter when the query is searched in the names of conversations (#231).
+
 ## [1.6.0] - 2026-12-23
 
 ### Changed
