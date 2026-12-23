@@ -67,6 +67,8 @@ pub(crate) enum Command {
     Send(commands::send::SendArgs),
     /// Reply to a message
     Reply(commands::reply::ReplyArgs),
+    /// List, edit, cancel or send now the messages scheduled with `--at`
+    Scheduled(commands::scheduled::ScheduledArgs),
     /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram, LinkedIn)
     React(commands::react::ReactArgs),
     /// Edit a message you sent (Slack, WhatsApp, Telegram)
@@ -170,6 +172,7 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
     use commands::calendar::CalendarCommand;
     use commands::gmail::{DraftAction, DraftCommand, GmailCommand};
     use commands::linkedin::{InvitationsCommand, LinkedInCommand};
+    use commands::scheduled::ScheduledCommand;
     use commands::slack::SlackCommand;
     use commands::telegram::TelegramCommand;
     match cmd {
@@ -178,6 +181,12 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
         Command::Edit(_) => Some("edit"),
         Command::Delete(_) => Some(crate::service::guard::DELETE_ACTION),
         Command::Forward(_) => Some("forward"),
+        Command::Scheduled(a) => match &a.command {
+            ScheduledCommand::Edit(_) => Some("scheduled edit"),
+            ScheduledCommand::Send(_) => Some("scheduled send"),
+            ScheduledCommand::Cancel(_) => Some(crate::service::guard::CANCEL_ACTION),
+            ScheduledCommand::List(_) => None,
+        },
         Command::Slack(a) => match &a.command {
             SlackCommand::Forward(_) => Some("slack forward"),
             SlackCommand::Schedule(_) => Some("slack schedule"),
@@ -221,6 +230,7 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
 /// host parses to the same instant.
 fn client_resolved_times(cmd: &Command) -> anyhow::Result<Vec<(&'static str, String)>> {
     use commands::calendar::CalendarCommand;
+    use commands::scheduled::ScheduledCommand;
     use commands::slack::SlackCommand;
     use commands::time_args::{self as t, CALENDAR_DEFAULT_TIME, SCHEDULE_DEFAULT_TIME};
 
@@ -237,6 +247,13 @@ fn client_resolved_times(cmd: &Command) -> anyhow::Result<Vec<(&'static str, Str
         }
         Command::Reply(a) => {
             if let Some(v) = &a.at {
+                out.push(("--at", at(v)?));
+            }
+        }
+        Command::Scheduled(a) => {
+            if let ScheduledCommand::Edit(commands::scheduled::EditArgs { at: Some(v), .. }) =
+                &a.command
+            {
                 out.push(("--at", at(v)?));
             }
         }
@@ -475,6 +492,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Search(args)) => commands::search::run(args, !cli.no_context),
         Some(Command::Send(args)) => commands::send::run(args).await,
         Some(Command::Reply(args)) => commands::reply::run(args).await,
+        Some(Command::Scheduled(args)) => commands::scheduled::run(args).await,
         Some(Command::React(args)) => commands::react::run(args).await,
         Some(Command::Edit(args)) => commands::edit::run(args).await,
         Some(Command::Delete(args)) => commands::delete::run(args).await,

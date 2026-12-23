@@ -125,8 +125,14 @@ pub fn check_mention(id: &str) -> anyhow::Result<()> {
     person(id).map(drop)
 }
 
+/// [`check_mentions`], with an error that says it will never be possible.
+pub(super) fn check_all(content: &MessageContent, mentions: &[String]) -> anyhow::Result<()> {
+    check_mentions(content, mentions)
+        .map_err(|e| void_core::scheduled::RefusedError(e.to_string()).into())
+}
+
 /// Refuse what cannot carry a mention, before anything is uploaded.
-pub(super) fn check(content: &MessageContent, mentions: &[String]) -> anyhow::Result<()> {
+pub fn check_mentions(content: &MessageContent, mentions: &[String]) -> anyhow::Result<()> {
     for id in mentions {
         person(id)?;
     }

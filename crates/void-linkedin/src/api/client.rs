@@ -77,6 +77,22 @@ impl UnipileClient {
             .map_err(|e| LinkedInError::Connection(e.to_string()))
     }
 
+    /// Send what others will see, once. [`LinkedInError::Connection`]: Unipile
+    /// was not reached; [`LinkedInError::Unconfirmed`]: it may have been.
+    pub(in crate::api) async fn send_once(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, LinkedInError> {
+        http::send_with_retry(req, &self.retry, &self.cancel)
+            .await
+            .map_err(|e| match &e {
+                HttpError::Transport(t) if t.is_connect() || t.is_builder() => {
+                    LinkedInError::Connection(e.to_string())
+                }
+                _ => LinkedInError::Unconfirmed(e.to_string()),
+            })
+    }
+
     /// `Ok(resp)` for a 2xx; `401` as [`LinkedInError::Auth`]; anything else
     /// as `make(status-and-truncated-body)`.
     async fn checked(
@@ -346,7 +362,7 @@ impl UnipileClient {
         }
 
         let resp = self
-            .send(
+            .send_once(
                 self.http
                     .post(self.url(&format!("chats/{chat_id}/messages")))
                     .header("X-API-KEY", &self.api_key)
@@ -385,7 +401,7 @@ impl UnipileClient {
         }
 
         let resp = self
-            .send(
+            .send_once(
                 self.http
                     .post(self.url("chats"))
                     .header("X-API-KEY", &self.api_key)
@@ -447,8 +463,17 @@ impl UnipileClient {
         resp: reqwest::Response,
         action: &str,
     ) -> Result<String, LinkedInError> {
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(LinkedInError::Throttled);
+        }
+        let uncertain = resp.status().is_server_error();
         let resp = Self::checked(resp, |detail| {
-            LinkedInError::Connection(format!("{action} failed {detail}"))
+            let detail = format!("{action} failed {detail}");
+            if uncertain {
+                LinkedInError::Unconfirmed(detail)
+            } else {
+                LinkedInError::Rejected(detail)
+            }
         })
         .await?;
 

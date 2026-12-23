@@ -13,6 +13,7 @@ inventory::submit! {
         aliases: &["whatsapp", "wa"],
         menu_label: "WhatsApp",
         badge: "WA",
+        scheduling: super::Scheduling::Void,
         files: Some(super::FileLimits::one_per_message(Some(
             void_whatsapp::connector::MAX_UPLOAD_BYTES,
         ))),

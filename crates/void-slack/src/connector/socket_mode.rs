@@ -136,12 +136,14 @@ impl SlackConnector {
                 if repair {
                     self.repair_event_subscriptions().await;
                 }
-                if let Err(e) = self.catch_up(db).await {
-                    warn!(
+                match self.catch_up(db).await {
+                    Ok(0) => self.caught_up.read_all(db, &self.connection_id),
+                    Ok(_) => {}
+                    Err(e) => warn!(
                         connection_id = %self.connection_id,
                         error = %e,
                         "catch-up after reconnect failed"
-                    );
+                    ),
                 }
                 if let Err(e) = self.sync_saved(db).await {
                     warn!(
@@ -245,6 +247,10 @@ impl SlackConnector {
             };
             failures = 0;
             void_core::status!("[slack:{}] Socket Mode connected", self.connection_id);
+            if self.caught_up.connected() {
+                // What came between that catch-up and now.
+                work.notify.notify_one();
+            }
             let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
             let mut last_activity = SystemTime::now();
@@ -350,6 +356,7 @@ impl SlackConnector {
             if idle_timeout_triggered {
                 work.repair.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            self.caught_up.disconnected(db, &self.connection_id);
             // Catch up concurrently; reconnect now.
             work.notify.notify_one();
 

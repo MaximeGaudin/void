@@ -29,6 +29,7 @@ pub mod reddit;
 pub mod remote;
 pub mod reply;
 pub mod resolve;
+pub mod scheduled;
 pub mod search;
 pub mod send;
 pub mod setup;

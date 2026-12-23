@@ -11,6 +11,7 @@ pub mod members;
 pub mod mentions;
 pub mod read_state;
 pub mod reads;
+pub mod scheduled;
 pub mod threads;
 pub mod writes;
 

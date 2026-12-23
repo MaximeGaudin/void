@@ -8,6 +8,7 @@ use anyhow::Context;
 use tracing::debug;
 
 use void_core::config::{default_config_path, VoidConfig};
+use void_core::scheduled::not_sent;
 
 use crate::api::SlackApiClient;
 use crate::error::SlackError;
@@ -41,6 +42,9 @@ mod own_message_tests;
 mod reaction_tests;
 #[cfg(test)]
 mod saved_tests;
+mod scheduled;
+#[cfg(test)]
+mod scheduled_tests;
 #[cfg(test)]
 mod socket_tests;
 #[cfg(test)]
@@ -98,6 +102,7 @@ pub struct SlackConnector {
     pub(crate) download_lock: tokio::sync::Mutex<()>,
     /// Replaces `https://files.slack.com` in tests.
     pub(crate) files_host_override: Option<String>,
+    pub(crate) caught_up: scheduled::CaughtUp,
 }
 
 fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
@@ -167,6 +172,7 @@ impl SlackConnector {
             downloads_wanted: tokio::sync::Notify::new(),
             download_lock: tokio::sync::Mutex::new(()),
             files_host_override: None,
+            caught_up: Default::default(),
         })
     }
 
@@ -325,12 +331,12 @@ impl SlackConnector {
         text: &str,
         post_at: i64,
         thread_ts: Option<&str>,
-    ) -> anyhow::Result<String> {
-        let resp = self
+    ) -> anyhow::Result<crate::api::ChatScheduleMessageResponse> {
+        // A request made twice would leave two messages.
+        let scheduling = self
             .api
-            .chat_schedule_message(channel, text, post_at, thread_ts)
-            .await?;
-        Ok(resp.scheduled_message_id.unwrap_or_default())
+            .chat_schedule_message(channel, text, post_at, thread_ts);
+        crate::api::at_most_once(scheduling).await
     }
 
     pub async fn open_conversation(&self, users: &[&str]) -> anyhow::Result<String> {
@@ -512,13 +518,15 @@ impl SlackConnector {
         for path in paths {
             let len = tokio::fs::metadata(path)
                 .await
-                .with_context(|| format!("failed to stat file {}", path.display()))?
+                .with_context(|| format!("failed to stat file {}", path.display()))
+                .map_err(not_sent)?
                 .len();
-            check_upload_size(name_of(path), len)?;
+            check_upload_size(name_of(path), len).map_err(not_sent)?;
         }
         let mut uploaded = Vec::with_capacity(paths.len());
         for path in paths {
-            uploaded.push((self.upload_unshared(path).await?, name_of(path)));
+            let id = self.upload_unshared(path).await.map_err(not_sent)?;
+            uploaded.push((id, name_of(path)));
         }
         let files: Vec<(&str, &str)> = uploaded.iter().map(|(id, n)| (id.as_str(), *n)).collect();
         let completed = self

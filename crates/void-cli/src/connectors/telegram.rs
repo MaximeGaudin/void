@@ -15,6 +15,10 @@ inventory::submit! {
         aliases: &["telegram", "tg"],
         menu_label: "Telegram",
         badge: "TG",
+        scheduling: super::Scheduling::Service {
+            min_secs: void_core::scheduled::SERVICE_MIN_DELAY_SECS,
+            max_secs: 364 * 86_400,
+        },
         files: Some(super::FileLimits::one_per_message(Some(
             void_telegram::connector::MAX_UPLOAD_BYTES,
         ))),

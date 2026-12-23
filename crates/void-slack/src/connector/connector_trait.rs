@@ -10,6 +10,7 @@ use void_core::models::*;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 use void_core::read_state::ReadRequest;
+use void_core::scheduled::{not_sent, ScheduleOp, ScheduleReply, SendFailure};
 
 use crate::CONNECTOR_ID;
 
@@ -51,6 +52,7 @@ impl Connector for SlackConnector {
             warn!(connection_id = %self.connection_id, error = %e, "cannot tell which old messages are the user's");
         }
 
+        self.caught_up.disconnected(&db, &self.connection_id);
         let needs_backfill = db
             .get_sync_state(&self.connection_id, "backfill_done")?
             .is_none();
@@ -68,6 +70,7 @@ impl Connector for SlackConnector {
                     Ok(0) => {
                         db.set_sync_state(&self.connection_id, "backfill_done", "1")
                             .ok();
+                        self.caught_up.read_all(&db, &self.connection_id);
                     }
                     Ok(failed) => {
                         warn!(
@@ -85,8 +88,12 @@ impl Connector for SlackConnector {
                     connection_id = %self.connection_id,
                     "Slack backfill already complete, catching up missed messages"
                 );
-                if let Err(e) = self.catch_up(&db).await {
-                    warn!(connection_id = %self.connection_id, error = %e, "Slack catch-up failed");
+                match self.catch_up(&db).await {
+                    Ok(0) => self.caught_up.read_all(&db, &self.connection_id),
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(connection_id = %self.connection_id, error = %e, "Slack catch-up failed");
+                    }
                 }
             }
             if let Err(e) = self.sync_saved(&db).await {
@@ -184,14 +191,14 @@ impl Connector for SlackConnector {
             MessageContent::File { caption, .. } => {
                 let files = content.files();
                 let paths: Vec<_> = files.iter().map(|f| f.path.as_path()).collect();
-                let channel = self.resolve_channel_for_file(to).await?;
+                let channel = self.resolve_channel_for_file(to).await.map_err(not_sent)?;
                 self.upload_files(&channel, &paths, caption.as_deref(), None)
                     .await
             }
             MessageContent::Text { body, .. } => {
                 let channel = if to.contains(',') {
                     let users: Vec<&str> = to.split(',').map(|s| s.trim()).collect();
-                    let channel_id = self.open_conversation(&users).await?;
+                    let channel_id = self.open_conversation(&users).await.map_err(not_sent)?;
                     info!(users = ?users, channel_id = %channel_id, "opened group conversation");
                     channel_id
                 } else {
@@ -299,6 +306,28 @@ impl Connector for SlackConnector {
             .chat_delete(&request.conversation_external_id, ts)
             .await
             .map_err(super::own_messages::refusal)
+    }
+
+    async fn send_scheduled(
+        &self,
+        message: void_core::scheduled::Outgoing<'_>,
+    ) -> anyhow::Result<String> {
+        let reply = message.reply.map(|r| r.in_thread);
+        crate::api::at_most_once(async {
+            match reply {
+                Some(in_thread) => self.reply(message.target, message.content, in_thread).await,
+                None => self.send_message(message.target, message.content).await,
+            }
+        })
+        .await
+    }
+
+    fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
+        super::scheduled::failure(error)
+    }
+
+    async fn scheduling(&self, op: &ScheduleOp) -> anyhow::Result<ScheduleReply> {
+        self.scheduled(op).await
     }
 
     async fn forward(

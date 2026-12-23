@@ -145,6 +145,25 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// The conversation of a connection with this connector-side id.
+    pub fn find_connection_conversation(
+        &self,
+        connection_id: &str,
+        external_id: &str,
+    ) -> Result<Option<Conversation>, DbError> {
+        self.conn()?
+            .query_row(
+                &format!(
+                    "SELECT {CONVERSATION_COLUMNS}
+                 FROM conversations WHERE connection_id = ?1 AND external_id = ?2 LIMIT 1"
+                ),
+                params![connection_id, external_id],
+                row::row_to_conversation,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, DbError> {
         get(&*self.conn()?, id)
     }
@@ -178,6 +197,10 @@ impl Database {
             )?;
             conn.execute(
                 "UPDATE snoozes SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from, into],
+            )?;
+            conn.execute(
+                "UPDATE scheduled_messages SET conversation_id = ?2 WHERE conversation_id = ?1",
                 params![from, into],
             )?;
             conn.execute(

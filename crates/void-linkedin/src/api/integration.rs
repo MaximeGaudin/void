@@ -447,8 +447,8 @@ async fn send_post_comment_failure_returns_error() {
         .await
         .unwrap_err();
     match err {
-        LinkedInError::Connection(msg) => assert!(msg.contains("500"), "msg: {msg}"),
-        other => panic!("expected Connection error, got {other:?}"),
+        LinkedInError::Unconfirmed(msg) => assert!(msg.contains("500"), "msg: {msg}"),
+        other => panic!("expected Unconfirmed error, got {other:?}"),
     }
 }
 

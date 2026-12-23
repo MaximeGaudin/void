@@ -232,6 +232,7 @@ pub(crate) fn check_run_command(command: &crate::Command) -> anyhow::Result<()> 
         | Command::Search(_)
         | Command::Send(_)
         | Command::Reply(_)
+        | Command::Scheduled(_)
         | Command::React(_)
         | Command::Edit(_)
         | Command::Delete(_)

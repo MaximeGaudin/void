@@ -30,6 +30,8 @@ use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::mentions::Member;
 use void_core::models::{ConnectorType, HealthStatus, Message, MessageContent};
+#[cfg(target_os = "macos")]
+use void_core::scheduled::not_sent;
 
 use crate::CONNECTOR_ID;
 
@@ -223,8 +225,9 @@ impl Connector for ImessageConnector {
             // The reply id names a message, not a recipient: look up its chat
             // (or sender) in the Messages store.
             let to = {
-                let conn = store::open_read_only(&self.db_path)?;
-                send::resolve_reply_recipient(&conn, &self.config_id, message_id)?
+                let conn = store::open_read_only(&self.db_path).map_err(not_sent)?;
+                send::resolve_reply_recipient(&conn, &self.config_id, message_id)
+                    .map_err(not_sent)?
             };
             send::send_and_confirm(
                 &self.db_path,

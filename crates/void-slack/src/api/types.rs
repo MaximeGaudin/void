@@ -280,6 +280,23 @@ pub struct ChatScheduleMessageResponse {
     pub post_at: Option<i64>,
 }
 
+/// A message Slack holds until `post_at`.
+#[derive(Debug, Deserialize)]
+pub struct ScheduledMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub post_at: i64,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScheduledMessagesResponse {
+    #[serde(default)]
+    pub scheduled_messages: Vec<ScheduledMessage>,
+    pub response_metadata: Option<ResponseMetadata>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ConnectionsOpenResponse {
     pub url: String,

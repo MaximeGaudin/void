@@ -216,9 +216,9 @@ fn a_mention_is_sent_in_the_text_and_in_the_jids() {
 #[test]
 fn only_people_can_be_mentioned_and_not_in_a_document() {
     let hi = MessageContent::from_text("hi");
-    check(&hi, &["+33 6 11 11 11 11".into(), BOB_LID.into()]).unwrap();
+    check_mentions(&hi, &["+33 6 11 11 11 11".into(), BOB_LID.into()]).unwrap();
     for id in [GROUP, "all", "#Family"] {
-        assert!(check(&hi, &[id.into()]).is_err(), "{id}");
+        assert!(check_mentions(&hi, &[id.into()]).is_err(), "{id}");
     }
     let file = |path: &str| MessageContent::File {
         path: path.into(),
@@ -231,8 +231,8 @@ fn only_people_can_be_mentioned_and_not_in_a_document() {
         bcc: None,
         more_files: Vec::new(),
     };
-    check(&file("/x/a.jpg"), &[BOB.into()]).unwrap();
-    let err = check(&file("/x/a.pdf"), &[BOB.into()]).unwrap_err();
+    check_mentions(&file("/x/a.jpg"), &[BOB.into()]).unwrap();
+    let err = check_mentions(&file("/x/a.pdf"), &[BOB.into()]).unwrap_err();
     assert!(err.to_string().contains("no caption"), "{err}");
 }
 

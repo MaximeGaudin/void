@@ -1,4 +1,29 @@
+use std::time::Duration;
+
 use void_core::models::MessageContent;
+use void_core::scheduled::{unmarked, SendFailure};
+
+use crate::error::LinkedInError;
+
+/// What an error of a send proves. Every step before the message itself
+/// (session, upload) has other errors than [`LinkedInError::Unconfirmed`].
+pub(crate) fn failure(error: &anyhow::Error) -> SendFailure {
+    let later = |retry_in| SendFailure::NotSent { retry_in };
+    let (inner, before) = unmarked(error);
+    match inner.downcast_ref::<LinkedInError>() {
+        Some(LinkedInError::Paused { wait, .. }) => later(Some(*wait)),
+        Some(LinkedInError::Throttled) => later(Some(Duration::from_secs(15 * 60))),
+        Some(LinkedInError::Unconfirmed(_) | LinkedInError::Decode(_)) if !before => {
+            SendFailure::Unknown
+        }
+        // The session, a file or the API: someone has to do something.
+        Some(LinkedInError::Rejected(_) | LinkedInError::Auth(_) | LinkedInError::Media(_))
+        | Some(LinkedInError::ApiChanged(_)) => SendFailure::Refused,
+        Some(_) => later(None),
+        // Only the checks made before any request have other errors.
+        None => SendFailure::Refused,
+    }
+}
 
 pub(crate) fn file_path_for_message_content(content: &MessageContent) -> Option<&std::path::Path> {
     match content {

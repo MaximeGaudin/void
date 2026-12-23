@@ -22,6 +22,8 @@ pub struct SyncEngine {
     db: Arc<Database>,
     hook_runner: Option<Arc<HookRunner>>,
     lock_path: std::path::PathBuf,
+    store_path: std::path::PathBuf,
+    scheduled_max_late: Duration,
 }
 
 impl SyncEngine {
@@ -36,7 +38,15 @@ impl SyncEngine {
             db,
             hook_runner,
             lock_path: store_path.join("LOCK"),
+            store_path: store_path.to_path_buf(),
+            scheduled_max_late: Duration::from_secs(3600),
         }
+    }
+
+    /// How late a scheduled message may still leave (default: one hour).
+    pub fn with_scheduled_max_late(mut self, max_late: Duration) -> Self {
+        self.scheduled_max_late = max_late;
+        self
     }
 
     /// Run every connector until `cancel` fires (or SIGINT/SIGTERM).
@@ -115,6 +125,14 @@ impl SyncEngine {
             cancel.clone(),
             || chrono::Utc::now().timestamp(),
         ));
+        let sender = super::scheduled::Sender {
+            db: Arc::clone(&self.db),
+            connectors: self.connectors.clone(),
+            store: self.store_path.clone(),
+            max_late: i64::try_from(self.scheduled_max_late.as_secs()).unwrap_or(i64::MAX),
+            clock: crate::remote_changes::unix_now,
+        }
+        .start(cancel.clone());
         for conn in &self.connectors {
             let db = Arc::clone(&self.db);
             let cancel = cancel.clone();
@@ -130,6 +148,11 @@ impl SyncEngine {
             handle.await.ok();
         }
         wake_loop.abort();
+        // It ends by itself once cancelled; without any connector left, stop it.
+        if !cancel.is_cancelled() {
+            sender.abort();
+        }
+        sender.await.ok();
 
         // Kill running hook agents and wait for their log rows, so a stopped
         // daemon leaves no orphan agent behind.
@@ -175,7 +198,10 @@ async fn supervise_connector(
             let conn = Arc::clone(&conn);
             let db = Arc::clone(&db);
             let cancel = cancel.clone();
-            async move { conn.start_sync(db, cancel).await }
+            async move {
+                super::missed_something(&db, conn.connection_id());
+                conn.start_sync(db, cancel).await
+            }
         }
     };
     supervise(&name, cancel, Backoff::default(), task, |event| {

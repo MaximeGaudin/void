@@ -52,6 +52,10 @@ pub(crate) struct EventSink {
     live: AtomicBool,
 }
 
+/// Time given to the messages received while void was offline to be stored,
+/// once WhatsApp said that it sent the last one.
+const OFFLINE_STORE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl EventSink {
     pub(crate) fn new(
         config_id: &str,
@@ -97,6 +101,20 @@ impl EventSink {
                 }
                 // wa-rs marks available just before Connected; override it.
                 schedule_unavailable(Arc::clone(&client));
+            }
+            Event::Disconnected(_) => {
+                if let Some(db) = self.db.as_deref() {
+                    void_core::sync::missed_something(db, &self.config_id);
+                }
+            }
+            Event::OfflineSyncCompleted(_) => {
+                // The messages of that sync are stored by tasks of their own.
+                tokio::time::sleep(OFFLINE_STORE_DELAY).await;
+                let stored = self.live_gate.lock().await;
+                drop(stored);
+                if let Some(db) = self.db.as_deref().filter(|_| client.is_connected()) {
+                    void_core::sync::caught_up(db, &self.config_id);
+                }
             }
             Event::SelfPushNameUpdated(_) => {
                 // wa-rs may call set_available after pushname sync; beat that race.

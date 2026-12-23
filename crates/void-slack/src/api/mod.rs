@@ -12,6 +12,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use transport::at_most_once;
 pub use types::*;
 
 use crate::error::SlackError;

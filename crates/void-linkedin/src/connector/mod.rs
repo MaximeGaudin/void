@@ -26,6 +26,7 @@ use void_core::mentions::Member;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 use void_core::poll::PollHealth;
 use void_core::remote_changes::ApplyChange;
+use void_core::scheduled::{not_sent, SendFailure};
 
 use self::changes::UnipileChanges;
 use crate::api::UnipileClient;
@@ -197,8 +198,7 @@ impl Connector for LinkedInConnector {
         if is_new_recipient {
             let msg_id = client
                 .start_new_chat(&self.account_id, to, text, file)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                .await?;
             return Ok(msg_id);
         }
 
@@ -206,8 +206,7 @@ impl Connector for LinkedInConnector {
             .unwrap_or_else(|_| to.to_string());
         let msg_id = client
             .send_message_in_chat(&chat_id, text, file, None)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
         Ok(msg_id)
     }
 
@@ -233,15 +232,14 @@ impl Connector for LinkedInConnector {
                 .client()
                 .get_post(&self.account_id, &post_id)
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                .map_err(not_sent)?;
             if post.social_id.is_empty() {
                 anyhow::bail!("post {post_id} has no social_id for comment reply");
             }
             let msg_id = self
                 .client()
                 .send_post_comment(&self.account_id, &post.social_id, text, Some(&comment_id))
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                .await?;
             return Ok(msg_id);
         }
 
@@ -252,9 +250,12 @@ impl Connector for LinkedInConnector {
         let msg_id = self
             .client()
             .send_message_in_chat(&chat_id, text, file, quoted.as_deref())
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
         Ok(msg_id)
+    }
+
+    fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
+        send::failure(error)
     }
 
     fn deferred_read(&self, conversation: &str) -> Option<Box<dyn ApplyChange>> {

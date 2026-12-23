@@ -18,6 +18,7 @@ pub fn path(command: &Command) -> &'static str {
     };
     use crate::commands::mute::MuteAction;
     use crate::commands::remote::RemoteCommand as Remote;
+    use crate::commands::scheduled::ScheduledCommand as Scheduled;
     use crate::commands::slack::SlackCommand as Slack;
     use crate::commands::telegram::TelegramCommand as Telegram;
 
@@ -50,6 +51,12 @@ pub fn path(command: &Command) -> &'static str {
         Command::Search(_) => "search",
         Command::Send(_) => "send",
         Command::Reply(_) => "reply",
+        Command::Scheduled(a) => match &a.command {
+            Scheduled::List(_) => "scheduled list",
+            Scheduled::Edit(_) => "scheduled edit",
+            Scheduled::Cancel(_) => "scheduled cancel",
+            Scheduled::Send(_) => "scheduled send",
+        },
         Command::React(_) => "react",
         Command::Edit(_) => "edit",
         Command::Delete(_) => "delete",
@@ -202,6 +209,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
         InvitationsCommand as Invitations, LinkedInCommand as Linkedin,
     };
     use crate::commands::mute::MuteAction;
+    use crate::commands::scheduled::ScheduledCommand as Scheduled;
     use crate::commands::slack::SlackCommand as Slack;
     use crate::commands::telegram::TelegramCommand as Telegram;
 
@@ -277,6 +285,21 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 ..Default::default()
             },
         ),
+        Command::Scheduled(a) => {
+            let (id, detail) = match &a.command {
+                Scheduled::List(_) => return Vec::new(),
+                Scheduled::Edit(e) => (&e.id, e.at.as_ref().map(|at| format!("at {at}"))),
+                Scheduled::Cancel(i) | Scheduled::Send(i) => (&i.id, None),
+            };
+            one(
+                &path(command).replace(' ', "_"),
+                HookAction {
+                    object_id: Some(id.clone()),
+                    detail,
+                    ..Default::default()
+                },
+            )
+        }
         Command::React(a) => one(
             "react",
             HookAction {
@@ -603,6 +626,18 @@ mod tests {
         ("search x", "search", &[]),
         ("send --via slack --to C1 --message x", "send", &["send"]),
         ("reply m1 --message x", "reply", &["reply"]),
+        ("scheduled list", "scheduled list", &[]),
+        (
+            "scheduled edit s1 --message x",
+            "scheduled edit",
+            &["scheduled_edit"],
+        ),
+        (
+            "scheduled cancel s1",
+            "scheduled cancel",
+            &["scheduled_cancel"],
+        ),
+        ("scheduled send s1", "scheduled send", &["scheduled_send"]),
         ("react m1 --emoji eyes", "react", &["react"]),
         ("react m1 --remove", "react", &["react"]),
         ("edit m1 --message x", "edit", &["edit"]),
