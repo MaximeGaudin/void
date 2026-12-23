@@ -726,3 +726,22 @@ fn a_hook_forwards_to_its_own_recipient_only() {
     let refused = forward("receipts@example.com");
     assert!(refused.contains("forbids it to every hook"), "{refused}");
 }
+
+/// Such a file defines no hook, so nothing else would mention it.
+#[test]
+fn doctor_names_a_hook_file_it_cannot_read() {
+    let sb = SeededStore::new();
+    let dir = sb.dir().join("hooks");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("typo.toml"),
+        "name = \"typo\"\n[permissions]\ncommand = [\"inbox\"]\n",
+    )
+    .unwrap();
+    sb.cmd()
+        .args(["doctor", "--non-interactive"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("[!!] Hook file ignored: "))
+        .stderr(predicate::str::contains("unknown field `command`"));
+}

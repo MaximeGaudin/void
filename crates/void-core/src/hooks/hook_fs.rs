@@ -51,38 +51,49 @@ pub fn slugify(name: &str) -> String {
 pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
     let mut loaded: Vec<(PathBuf, Hook)> = Vec::new();
     for path in hook_files(dir) {
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match toml::from_str::<Hook>(&content) {
-                Ok(mut hook) => {
-                    // Agents are given the name in a variable, and runs are
-                    // logged and found by it: one spelling everywhere.
-                    hook.name = hook.name.trim().to_string();
-                    if let Err(e) = hook.validate() {
-                        warn!(path = %path.display(), "hook will not run: {e}");
-                    }
-                    for key in unknown_trigger_keys(&content, &hook) {
-                        warn!(path = %path.display(), "unknown key `{key}` in [trigger] is ignored");
-                    }
-                    for key in unknown_top_level_keys(&content) {
-                        warn!(path = %path.display(), "unknown key `{key}` is ignored");
-                    }
-                    let slug = slugify(&hook.name);
-                    if let Some((other, _)) = loaded.iter().find(|(_, h)| slugify(&h.name) == slug)
-                    {
-                        warn!(
-                            path = %path.display(),
-                            other = %other.display(),
-                            "two hook files define the hook '{}'", hook.name
-                        );
-                    }
-                    loaded.push((path, hook));
-                }
-                Err(e) => warn!(path = %path.display(), "invalid hook file: {e}"),
-            },
-            Err(e) => warn!(path = %path.display(), "cannot read hook file: {e}"),
+        let (content, hook) = match read_hook(&path) {
+            Ok(read) => read,
+            Err(e) => {
+                warn!(path = %path.display(), "invalid hook file: {e}");
+                continue;
+            }
+        };
+        if let Err(e) = hook.validate() {
+            warn!(path = %path.display(), "hook will not run: {e}");
         }
+        for key in unknown_trigger_keys(&content, &hook) {
+            warn!(path = %path.display(), "unknown key `{key}` in [trigger] is ignored");
+        }
+        for key in unknown_top_level_keys(&content) {
+            warn!(path = %path.display(), "unknown key `{key}` is ignored");
+        }
+        let slug = slugify(&hook.name);
+        if let Some((other, _)) = loaded.iter().find(|(_, h)| slugify(&h.name) == slug) {
+            warn!(
+                path = %path.display(),
+                other = %other.display(),
+                "two hook files define the hook '{}'", hook.name
+            );
+        }
+        loaded.push((path, hook));
     }
     loaded
+}
+
+/// The hook files of `dir` that define no hook, and why: void ignores them.
+pub fn invalid_hook_files(dir: &Path) -> Vec<(PathBuf, String)> {
+    let invalid = |path: PathBuf| read_hook(&path).err().map(|e| (path, e));
+    hook_files(dir).into_iter().filter_map(invalid).collect()
+}
+
+/// The content of a hook file and the hook it defines.
+fn read_hook(path: &Path) -> Result<(String, Hook), String> {
+    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut hook: Hook = toml::from_str(&content).map_err(|e| e.to_string())?;
+    // Agents are given the name in a variable, and runs are logged and found
+    // by it: one spelling everywhere.
+    hook.name = hook.name.trim().to_string();
+    Ok((content, hook))
 }
 
 /// Keys and sections a hook file does not have: a misspelled `[permissions]`

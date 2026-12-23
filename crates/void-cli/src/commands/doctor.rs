@@ -307,6 +307,7 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         &hooks_dir.display().to_string(),
         db.as_ref(),
         &|name| created.get(name).copied(),
+        super::doctor_hooks::Host::Here(&void_core::hooks::invalid_hook_files(&hooks_dir)),
     );
 
     if let Some(latest) = ui::busy(
@@ -436,6 +437,7 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
         &remote_hooks_source,
         snapshot.as_ref(),
         &|_| None,
+        super::doctor_hooks::Host::Remote,
     );
     super::hook::warn_local_hooks_ignored(&crate::context::hooks_dir());
 

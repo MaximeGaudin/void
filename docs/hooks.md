@@ -518,7 +518,10 @@ Every agent process gets the run's ID in `VOID_HOOK_RUN`, which is how void comm
 
 - a `new_message` hook has not run for 24h (72h with an `active_window`) while new messages that match its connector and filters kept arriving (`void hook test` does not count as a run; your own messages, muted conversations and messages older than `max_message_age_secs` do not count);
 - a `new_message` hook has an invalid filter;
+- its agent cannot be started as written (not a program void accepts, an invalid `[runner]`), or its active window is invalid;
 - its `[permissions]` name a command void does not have, or have an empty list;
 - a `schedule` hook missed a cron slot by more than 1h (72h with an `active_window`), or its cron expression is invalid.
+
+A hook file that cannot be read (a syntax error, a misspelled key in `[permissions]`) defines no hook: `void doctor` names it, with the error, and counts an issue. In remote mode, run `void doctor` on the server to see these files and to check the agents.
 
 An enabled hook without `[permissions]` gets a `[warn]` line, which is not an issue. No configured hooks is reported as info (`[--]`). In remote mode the hook list comes from the remote host and executions from the synced database snapshot.

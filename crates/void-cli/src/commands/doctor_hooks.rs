@@ -27,6 +27,14 @@ pub(crate) enum Verdict {
     Stale(String),
 }
 
+/// Where the hooks run.
+pub(crate) enum Host<'a> {
+    /// On this machine, with the files that define no hook and why.
+    Here(&'a [(std::path::PathBuf, String)]),
+    /// On the remote host: its agents cannot be looked up from here.
+    Remote,
+}
+
 /// Print the Hooks section. Returns the number of issues found.
 ///
 /// `hooks` is `Err` when the hook list could not be read (e.g. remote SSH
@@ -39,6 +47,7 @@ pub(crate) fn report(
     source: &str,
     db: Option<&Database>,
     created_at: &dyn Fn(&str) -> Option<i64>,
+    host: Host<'_>,
 ) -> usize {
     if ui::styled() {
         ui::section("Hooks");
@@ -52,7 +61,17 @@ pub(crate) fn report(
             return 1;
         }
     };
-    if hooks.is_empty() {
+    let mut issues = 0;
+    if let Host::Here(invalid) = host {
+        for (path, error) in invalid {
+            issues += 1;
+            say!("[!!] Hook file ignored: {}", path.display());
+            for line in error.lines().filter(|l| !l.trim().is_empty()) {
+                ui::detail(7, line);
+            }
+        }
+    }
+    if hooks.is_empty() && issues == 0 {
         say!("[--] Hooks: none configured in {source}");
         return 0;
     }
@@ -67,7 +86,6 @@ pub(crate) fn report(
         hooks.len()
     );
 
-    let mut issues = 0;
     for hook in &hooks {
         let last = runs.iter().find(|r| r.hook_name == hook.name);
         let verdict = assess(hook, last, created_at(&hook.name), now, |since| {
@@ -101,12 +119,28 @@ pub(crate) fn report(
                  `void hook edit --help` (--allow-command, --allow-connection)",
             );
         }
-        for problem in permission_problems(hook) {
+        let mut problems = permission_problems(hook);
+        if hook.enabled {
+            problems.extend(start_problems(hook, matches!(host, Host::Here(_))));
+        }
+        for problem in problems {
             issues += 1;
             say!("  [!!] {}: {problem}", hook.name);
         }
     }
     issues
+}
+
+/// What stops an enabled hook from ever running, besides its trigger and its
+/// permissions; its agent is checked when it runs on this machine.
+fn start_problems(hook: &Hook, here: bool) -> Vec<String> {
+    let agent = match here {
+        true => hook.runner.validate(&hook.agent).err(),
+        false => None,
+    };
+    let window = hook.active_window.as_ref().and_then(|w| w.validate().err());
+    let problems = agent.into_iter().chain(window);
+    problems.map(|e| format!("never runs: {e}")).collect()
 }
 
 /// Mistakes in the `[permissions]` of a hand-written hook file.
@@ -406,9 +440,18 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let now = chrono::Utc::now().timestamp();
         let unknown = |_: &str| None;
-        assert_eq!(report(Ok(Vec::new()), "test", Some(&db), &unknown), 0);
         assert_eq!(
-            report(Err("ssh down".into()), "test", Some(&db), &unknown),
+            report(Ok(Vec::new()), "test", Some(&db), &unknown, Host::Here(&[])),
+            0
+        );
+        assert_eq!(
+            report(
+                Err("ssh down".into()),
+                "test",
+                Some(&db),
+                &unknown,
+                Host::Here(&[])
+            ),
             1
         );
         let hourly = hook(Trigger::Schedule {
@@ -417,11 +460,49 @@ mod tests {
         // Created just now: not stale.
         let just_created = move |_: &str| Some(now);
         assert_eq!(
-            report(Ok(vec![hourly.clone()]), "test", Some(&db), &just_created),
+            report(
+                Ok(vec![hourly.clone()]),
+                "test",
+                Some(&db),
+                &just_created,
+                Host::Here(&[])
+            ),
             0
         );
         // Created a week ago and never ran: stale.
-        assert_eq!(report(Ok(vec![hourly]), "test", Some(&db), &unknown), 1);
+        assert_eq!(
+            report(
+                Ok(vec![hourly]),
+                "test",
+                Some(&db),
+                &unknown,
+                Host::Here(&[])
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn what_never_runs_is_an_issue() {
+        let count = |hooks: Vec<Hook>, host| report(Ok(hooks), "test", None, &|_| Some(NOW), host);
+        let invalid = [("bad.toml".into(), "line 3\nunknown field".to_string())];
+        assert_eq!(count(Vec::new(), Host::Here(&invalid)), 1);
+
+        let mut no_agent = hook(slack());
+        no_agent.agent = "/not/a/program".into();
+        assert_eq!(count(vec![no_agent.clone()], Host::Here(&[])), 1);
+        assert_eq!(count(vec![no_agent.clone()], Host::Remote), 0);
+        no_agent.enabled = false;
+        assert_eq!(count(vec![no_agent], Host::Here(&[])), 0);
+
+        let mut no_window = hook(slack());
+        no_window.active_window = Some(ActiveWindow {
+            days: vec![Weekday::Mon],
+            start: "25:00".into(),
+            end: "09:00".into(),
+            utc_offset_hours: None,
+        });
+        assert_eq!(count(vec![no_window], Host::Remote), 1);
     }
 
     #[test]

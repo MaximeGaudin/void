@@ -26,7 +26,8 @@ pub use execute::{
 pub use filter::{MessageFilter, MessageMatcher, Rejection};
 pub use hook_fs::{
     create_hook, delete_hook, find_hook, find_hook_file, hook_files, hooks_dir, hooks_dir_for,
-    load_hook_files, load_hooks, replace_hook, save_hook, slugify, update_hook_enabled,
+    invalid_hook_files, load_hook_files, load_hooks, replace_hook, save_hook, slugify,
+    update_hook_enabled,
 };
 pub use journal::{ActionCounts, ActionOutcome, HookAction, RunTrigger};
 pub use log_queries::HookLogQuery;

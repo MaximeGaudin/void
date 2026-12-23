@@ -129,7 +129,7 @@ impl Runner {
     }
 
     /// Check the settings and that `agent` can run there.
-    pub(crate) fn validate(&self, agent: &str) -> Result<(), String> {
+    pub fn validate(&self, agent: &str) -> Result<(), String> {
         match self {
             Self::Host => super::validate_agent(agent),
             Self::Container(container) => container.validate(agent),
