@@ -22,23 +22,29 @@ pub(crate) fn file_metadata_entry(f: &SlackFile) -> serde_json::Value {
     })
 }
 
-/// Whether the file is a web page, by what Slack says of it.
+/// Whether the file is a web page, by what Slack says of it. The source of a
+/// page shared as a snippet has the type `text/plain`.
 pub(crate) fn is_html(file: &serde_json::Value) -> bool {
-    file["mimetype"]
-        .as_str()
-        .is_some_and(|m| m.starts_with("text/html") || m.starts_with("application/xhtml"))
+    let text = |key: &str| file[key].as_str().unwrap_or("").to_ascii_lowercase();
+    let mime = text("mimetype");
+    mime.starts_with("text/html")
+        || mime.starts_with("application/xhtml")
+        || text("filetype") == "html"
+        || has_html_name(std::path::Path::new(&text("name")))
+}
+
+fn has_html_name(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
 }
 
 /// Whether a cached file is a web page although its name says otherwise.
 fn is_misnamed_page(path: &std::path::Path) -> bool {
     use std::io::Read;
-    let named_html = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"));
     let mut start = Vec::new();
     let read = std::fs::File::open(path).and_then(|f| f.take(256).read_to_end(&mut start));
-    if named_html || read.is_err() {
+    if has_html_name(path) || read.is_err() {
         return false;
     }
     let start = String::from_utf8_lossy(&start).to_ascii_lowercase();

@@ -224,10 +224,18 @@ async fn a_shared_web_page_is_downloaded() {
         .mount(&server)
         .await;
     let store = tempfile::tempdir().unwrap();
-    let file = serde_json::json!({"mimetype": "text/html",
-        "url_private": "https://files.slack.com/files-pri/T-F1/big.bin"});
-    let data = connector(&server, store.path()).download_file(&file).await;
-    assert_eq!(data.unwrap(), SIGN_IN.as_bytes());
+    for (key, value) in [
+        ("mimetype", "text/html"),
+        // R2-CH-5: a snippet.
+        ("filetype", "html"),
+        ("name", "Page.HTML"),
+    ] {
+        let mut file = serde_json::json!({"mimetype": "text/plain",
+            "url_private": "https://files.slack.com/files-pri/T-F1/big.bin"});
+        file[key] = value.into();
+        let data = connector(&server, store.path()).download_file(&file).await;
+        assert_eq!(data.unwrap(), SIGN_IN.as_bytes(), "{key}");
+    }
 }
 
 /// CL-8: sign-in pages saved by earlier versions are forgotten, once.
