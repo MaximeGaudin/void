@@ -248,7 +248,8 @@ impl Limiter {
     }
 
     /// Keep other processes from changing the state, until dropped.
-    fn lock(&self) -> Result<Option<std::fs::File>, LinkedInError> {
+    /// Not twice at the same time: it would wait for itself.
+    pub(super) fn lock(&self) -> Result<Option<std::fs::File>, LinkedInError> {
         let Some(file) = &self.cookies_file else {
             return Ok(None);
         };
@@ -294,8 +295,17 @@ impl Limiter {
         self.update(|state| state.refused_at = refused_at);
     }
 
-    pub(super) fn refused(&mut self) {
-        self.update(|state| state.refused_at = Some(now_ms()));
+    /// LinkedIn refused the session, unless `is_replaced` says that there is
+    /// another one by now. Returns whether that is so.
+    pub(super) fn refused(&mut self, is_replaced: impl FnOnce() -> bool) -> bool {
+        let mut replaced = false;
+        self.update(|state| {
+            replaced = is_replaced();
+            if !replaced {
+                state.refused_at = Some(now_ms());
+            }
+        });
+        replaced
     }
 
     fn cookies_modified(&self) -> Option<i64> {
@@ -450,7 +460,7 @@ mod tests {
     fn a_refused_session_stays_refused_until_the_cookies_change() {
         let dir = tempfile::tempdir().unwrap();
         let file = cookies(&dir);
-        Limiter::new(limits(), Some(&file)).refused();
+        Limiter::new(limits(), Some(&file)).refused(|| false);
         let mut l = Limiter::new(limits(), Some(&file));
         assert!(matches!(
             l.check(now_ms(), Use::Read),
