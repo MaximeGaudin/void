@@ -323,7 +323,7 @@ fn daemon_child_args(
 }
 
 pub fn run_daemon_inner(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = crate::cli::runtime()?;
     let connectors = args.connectors.clone();
     let clear = args.clear;
     let clear_connector = args.clear_connector.clone();

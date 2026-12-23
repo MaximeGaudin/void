@@ -172,7 +172,7 @@ Each connection is one account on one service. Every connection has:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `id` | yes | Unique name you choose — used by `--connection <id>`. Letters, digits and `. _ @ + -` only, unique across all connections whatever their type. `void doctor` reports duplicates. (Calendar keeps its OAuth token in `{id}-calendar-token.json`; earlier versions used `{id}-token.json`, the Gmail file name, and the token is copied to the new name on first use) |
-| `type` | yes | One of `whatsapp`, `telegram`, `slack`, `gmail`, `calendar`, `hackernews`, `googlenews`, `linkedin`, `reddit`, `github`, `circleback`, `withings` |
+| `type` | yes | One of `whatsapp`, `telegram`, `slack`, `gmail`, `calendar`, `hackernews`, `googlenews`, `linkedin`, `reddit`, `github`, `circleback`, `withings`, `imessage` |
 | `ignore_conversations` | no | List of conversations to auto-mute (see below) |
 
 Per-type fields:
