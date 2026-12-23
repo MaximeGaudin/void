@@ -261,8 +261,9 @@ void send --via reddit --to reddit_reddit_post_abc123 --message "Great post!"
 GitHub syncs actionable activity into your inbox (read-only):
 
 - Open pull requests requesting your review
-- Comments on pull requests you authored
-- @mentions of your handle
+- Issues and pull requests assigned to you
+- Updates on issues and pull requests you opened or commented on
+- @mentions of your handle or of a team you belong to
 
 1. Create a **classic** [GitHub Personal Access Token](https://github.com/settings/tokens) (`ghp_...`) with the `notifications` scope. Fine-grained tokens (`github_pat_...`) do not work: GitHub's notifications API does not accept them
 2. For private repositories, also grant `repo`
@@ -275,6 +276,24 @@ type = "github"
 token = "ghp_..."
 username = "your-github-handle"
 ```
+
+`reasons` chooses which notifications are synced, by the reason GitHub gives for them. The default is every reason below marked as such:
+
+| Reason | You receive the notification because | Default |
+|--------|--------------------------------------|---------|
+| `mention` | you were @mentioned | yes |
+| `team_mention` | a team you belong to was @mentioned | yes |
+| `assign` | you were assigned | yes |
+| `author` | you opened the issue, pull request or discussion | yes |
+| `comment` | you commented on it | yes |
+| `state_change` | you closed, merged or reopened it | no |
+| `manual` | you subscribed to it | no |
+
+```toml
+reasons = ["mention", "assign", "author"]
+```
+
+or `void config set github reasons mention assign author`. Any other value is refused. Review requests are always synced and are not a value of `reasons`; `reasons = []` keeps only them. Repositories you only watch are not synced. A change applies to notifications updated after it: older ones are not fetched again.
 
 The first sync reads the 500 most recent unread notifications; older ones are skipped, and the sync log says so. Later syncs read everything updated since the previous one.
 

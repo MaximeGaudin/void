@@ -121,7 +121,7 @@ void calendar respond <id> --status accepted
 
 ### GitHub
 
-Review requests, comments on your pull requests and @mentions land in your inbox, one conversation per repository. Needs a classic token with the `notifications` scope ([setup](docs/connectors.md#github)).
+Review requests, assignments, @mentions and updates on your issues and pull requests land in your inbox, one conversation per repository. Needs a classic token with the `notifications` scope ([setup](docs/connectors.md#github)).
 
 ```bash
 void inbox --connector github

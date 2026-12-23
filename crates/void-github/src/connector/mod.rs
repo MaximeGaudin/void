@@ -9,6 +9,7 @@ use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus};
 use void_core::poll::PollHealth;
 
+use crate::reasons::DEFAULT_REASONS;
 use crate::CONNECTOR_ID;
 
 pub struct GitHubConnector {
@@ -16,6 +17,7 @@ pub struct GitHubConnector {
     token: String,
     username: String,
     poll_interval_secs: u64,
+    reasons: Vec<&'static str>,
     health: PollHealth,
 }
 
@@ -31,8 +33,15 @@ impl GitHubConnector {
             token,
             username,
             poll_interval_secs,
+            reasons: DEFAULT_REASONS.to_vec(),
             health: PollHealth::new(),
         }
+    }
+
+    /// Notification reasons to sync, from [`crate::reasons::parse_reasons`].
+    pub fn with_reasons(mut self, reasons: Vec<&'static str>) -> Self {
+        self.reasons = reasons;
+        self
     }
 }
 
@@ -64,6 +73,7 @@ impl Connector for GitHubConnector {
             &db,
             &self.config_id,
             &crate::api::GitHubClient::new(&self.token),
+            &self.reasons,
             self.poll_interval_secs,
             self.health.clone(),
             cancel,

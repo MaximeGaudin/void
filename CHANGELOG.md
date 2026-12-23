@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Hooks** — `new_message` triggers can be filtered by account, sender, conversation, kind of conversation and text (`--connection`, `--from`, `--conversation`, `--kind`, `--match`, or the same keys in `[trigger]`). A message that does not match starts no agent, and `void hook test` says which filter rejected it (#180). See docs/hooks.md.
+- **GitHub** — notifications of issues and pull requests assigned to you, that you commented on, or that mention your team are synced too, and those of issues you opened (#170). `reasons` in the connection, or `void config set github reasons ...`, chooses which ones; see docs/connectors.md. Notifications skipped before come back only when they are updated again.
 
 ### Changed
 
@@ -18,9 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Gmail** — a sender whose quoted display name contains `<` no longer has part of that name stored as their address.
-
-### Fixed
-
 - **LinkedIn (beta, without Unipile)** — `void archive` and `void snooze` now archive the conversation on LinkedIn too, and the end of a snooze puts it back in the inbox there. Before, it was only archived in void.
 - **GitHub** — more than 50 pending notifications are all read: only the first page was, and the rest was lost (#172). The first sync reads the 500 most recent ones. Notifications skipped by earlier versions come back only when they are updated again.
 

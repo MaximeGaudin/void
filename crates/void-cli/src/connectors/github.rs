@@ -10,6 +10,8 @@ use void_core::connector::Connector;
 use super::{ConnectorPlugin, SetupCtx};
 use crate::ui::say;
 
+use void_github::reasons::{parse_reasons, DEFAULT_REASONS};
+
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 120;
 
 inventory::submit! {
@@ -55,12 +57,22 @@ fn build(
         anyhow::anyhow!("missing username for GitHub connection '{}'", connection.id)
     })?;
     let poll_secs = sync.poll_interval_secs(void_github::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS);
-    Ok(Arc::new(void_github::connector::GitHubConnector::new(
-        &connection.id,
-        token,
-        username,
-        poll_secs,
-    )))
+    let connector =
+        void_github::connector::GitHubConnector::new(&connection.id, token, username, poll_secs)
+            .with_reasons(reasons(&connection.settings)?);
+    Ok(Arc::new(connector))
+}
+
+/// The `reasons` setting. Unlike an absent one, an empty list syncs no
+/// notification (review requests only).
+fn reasons(table: &toml::Table) -> anyhow::Result<Vec<&'static str>> {
+    let Some(value) = table.get("reasons") else {
+        return Ok(DEFAULT_REASONS.to_vec());
+    };
+    let values: Option<Vec<&str>> = value
+        .as_array()
+        .and_then(|list| list.iter().map(|v| v.as_str()).collect());
+    parse_reasons(values.ok_or_else(|| anyhow::anyhow!("reasons must be a list of strings"))?)
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {
@@ -77,6 +89,7 @@ fn parse_settings(table: &toml::Table) -> anyhow::Result<()> {
     if settings_str(table, "username").is_none() {
         anyhow::bail!("missing username");
     }
+    reasons(table)?;
     Ok(())
 }
 
@@ -87,5 +100,28 @@ fn show_config(table: &toml::Table, out: &mut dyn std::fmt::Write) -> std::fmt::
     if let Some(username) = settings_str(table, "username") {
         writeln!(out, "    username: {username}")?;
     }
+    if let Ok(reasons) = reasons(table) {
+        writeln!(out, "    reasons:  {}", reasons.join(", "))?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(reasons: &str) -> anyhow::Result<()> {
+        let toml = format!("token = \"t\"\nusername = \"u\"\n{reasons}");
+        parse_settings(&toml::from_str(&toml).unwrap())
+    }
+
+    #[test]
+    fn bad_reasons_are_refused_when_the_config_loads() {
+        check("").unwrap();
+        check("reasons = []").unwrap();
+        check("reasons = [\"assign\"]").unwrap();
+        for bad in ["[\"asign\"]", "\"assign\"", "[\"assign\", 1]"] {
+            check(&format!("reasons = {bad}")).unwrap_err();
+        }
+    }
 }

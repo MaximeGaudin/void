@@ -204,7 +204,7 @@ Change a connection's settings without editing `config.toml` (comments and layou
 | `hackernews` | `keywords` (list), `min_score` (default 100) |
 | `googlenews` | `keywords` (list), `when` (`24h`, `7d`, ...: a number and `h`/`d`/`m`/`y`; empty = no limit), `language`, `country` |
 | `reddit` | `subreddits` (list, at least one), `keywords` (list), `min_score` |
-| `github` | `username` |
+| `github` | `username`, `reasons` (list; `clear` restores the default) |
 | `circleback` | `backfill_days` |
 | `withings` | `streams` (list), `backfill_days` |
 | `gmail` | `push` (`imap_idle` or `off`; needs the permission granted by `void setup`, see [Gmail push](connectors.md#instant-new-mail-imap-idle-push-opt-in)), `push_poll_interval_secs` (default 300, at least 1) |
