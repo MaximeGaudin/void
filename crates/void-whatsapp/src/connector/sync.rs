@@ -199,11 +199,78 @@ fn store_conversation_quiet(
             context_id: Some(context_id),
             context: None,
         };
+        // Asked before the write, which keeps the stored reactions.
+        let import_reactions =
+            !wmi.reactions.is_empty() && !has_stored_reactions(db, connection_id, msg_id)?;
         db.upsert_message(&message)?;
+        if import_reactions {
+            for reaction in &wmi.reactions {
+                if let Some(change) =
+                    history_reaction(db, connection_id, own_identity, chat_jid, reaction)
+                {
+                    db.apply_reaction_change(&message.id, &change)?;
+                }
+            }
+        }
         total_stored += 1;
     }
 
     Ok(total_stored)
+}
+
+/// Whether void already knows the reactions of a message, removed ones
+/// included. Those came live or from an earlier chunk; a chunk may have been
+/// written before them.
+fn has_stored_reactions(db: &Database, connection_id: &str, msg_id: &str) -> anyhow::Result<bool> {
+    Ok(db
+        .find_message_by_external_id(connection_id, msg_id)?
+        .and_then(|m| m.metadata)
+        .is_some_and(|m| {
+            ["reactions", "reactions_updated_at"]
+                .iter()
+                .any(|key| m.get(key).is_some())
+        }))
+}
+
+/// A reaction listed with its message in the history. `None` when it is empty
+/// or does not say who reacted.
+fn history_reaction(
+    db: &Database,
+    connection_id: &str,
+    own_identity: &OwnIdentity,
+    chat_jid: &str,
+    reaction: &wa_rs_proto::whatsapp::Reaction,
+) -> Option<ReactionChange> {
+    let emoji = reaction.text.clone().filter(|text| !text.is_empty())?;
+    let key = reaction.key.as_ref()?;
+    if key.from_me.unwrap_or(false) {
+        return Some(own_reaction(own_identity, connection_id, None, Some(emoji)));
+    }
+    let sender = match &key.participant {
+        Some(participant) if !participant.is_empty() => participant.clone(),
+        _ if chat_jid.ends_with("@g.us") => return None,
+        _ => chat_jid.to_string(),
+    };
+    Some(reaction_of(db, connection_id, sender, None, Some(emoji)))
+}
+
+/// The change for the reaction of someone else.
+fn reaction_of(
+    db: &Database,
+    connection_id: &str,
+    sender: String,
+    name: Option<&str>,
+    emoji: Option<String>,
+) -> ReactionChange {
+    ReactionChange::Single {
+        aliases: jid_alias::lookup(db, connection_id, &sender)
+            .into_iter()
+            .collect(),
+        sender_name: Some(name.unwrap_or(&sender).to_string()),
+        sender,
+        is_from_me: false,
+        emoji,
+    }
 }
 
 /// Mark my own messages in their metadata (`"is_from_me": true`), so a
@@ -596,16 +663,7 @@ fn handle_reaction(
         own_reaction(own_identity, connection_id, name, emoji)
     } else {
         let sender = info.source.sender.to_non_ad().to_string();
-        let sender_name = name.unwrap_or(&sender).to_string();
-        ReactionChange::Single {
-            aliases: jid_alias::lookup(db, connection_id, &sender)
-                .into_iter()
-                .collect(),
-            sender,
-            sender_name: Some(sender_name),
-            is_from_me: false,
-            emoji,
-        }
+        reaction_of(db, connection_id, sender, name, emoji)
     };
 
     let Some(original) = db.find_message_by_external_id(connection_id, target_id)? else {

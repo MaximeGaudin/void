@@ -2690,3 +2690,58 @@ fn a_history_chunk_does_not_reset_a_live_conversation() {
     assert_eq!(merged.name.as_deref(), Some("Robert"));
     assert_eq!(merged.unread_count, 0);
 }
+
+#[test]
+fn reactions_listed_in_the_history_are_imported() {
+    let reaction =
+        |participant: Option<&str>, from_me: bool, emoji: &str| wa_rs_proto::whatsapp::Reaction {
+            key: Some(wa_rs_proto::whatsapp::MessageKey {
+                from_me: Some(from_me),
+                participant: participant.map(Into::into),
+                ..Default::default()
+            }),
+            text: Some(emoji.into()),
+            ..Default::default()
+        };
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let import = |chat: &str, id: &str, reactions: Vec<wa_rs_proto::whatsapp::Reaction>| {
+        let mut message = history_msg(id, BOB, text_msg("hi"));
+        message.reactions = reactions;
+        let chat = history_chat(chat, vec![message]);
+        sync::store_conversation(&db, "c", &own_identity(), &chat).unwrap();
+        let stored = reactions_of(&db, id);
+        stored
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let by = r["sender"].as_str().unwrap().to_string();
+                let emoji = r["emoji"].as_str().unwrap().to_string();
+                (by, emoji, r["is_from_me"].as_bool().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let own = own_identity().own_sender("c");
+    let group = || {
+        vec![
+            reaction(Some(CAROL), false, "👍"),
+            reaction(None, true, "😂"),
+            reaction(Some(BOB), false, ""),
+            reaction(None, false, "❓"),
+        ]
+    };
+    let imported = [
+        (CAROL.to_string(), "👍".to_string(), false),
+        (own, "😂".to_string(), true),
+    ];
+    assert_eq!(import(GROUP, "G", group()), imported);
+    assert_eq!(import(GROUP, "G", group()), imported, "once");
+    assert_eq!(
+        import(BOB, "D", vec![reaction(None, false, "👍")]),
+        [(BOB.to_string(), "👍".to_string(), false)]
+    );
+
+    // Carol takes hers back; an older chunk does not bring it back.
+    live(&db, "R", GROUP, CAROL, &reaction_msg("G", ""));
+    assert_eq!(import(GROUP, "G", group()), imported[1..]);
+}
