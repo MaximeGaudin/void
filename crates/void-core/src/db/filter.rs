@@ -95,6 +95,26 @@ impl Filter {
         )
     }
 
+    /// A condition (not added): `column` contains every one of `words`, given
+    /// by `search_text::fold`, without regard to case and accents. Without words
+    /// it is false.
+    pub(super) fn contains_all<'w>(
+        &mut self,
+        column: &str,
+        words: impl Iterator<Item = &'w str>,
+    ) -> String {
+        let conds: Vec<String> = words
+            .map(|w| {
+                let p = self.param(w.to_string());
+                format!("ifnull(instr(void_fold({column}), {p}), 0) > 0")
+            })
+            .collect();
+        if conds.is_empty() {
+            return "0".to_string();
+        }
+        format!("({})", conds.join(" AND "))
+    }
+
     /// The accumulated `AND ...` clauses.
     pub(super) fn sql(&self) -> &str {
         &self.sql

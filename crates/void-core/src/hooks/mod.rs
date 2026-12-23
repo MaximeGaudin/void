@@ -36,7 +36,7 @@ pub use model::{
     PromptConfig, RunStatus, Trigger, Weekday, DEFAULT_MAX_MESSAGE_AGE_SECS, DEFAULT_TIMEOUT_SECS,
     SUPPORTED_AGENTS,
 };
-pub use permissions::{HookPermissions, InvitationAnswer};
+pub use permissions::{needs_own_name, HookPermissions, InvitationAnswer};
 pub use placeholders::expand_placeholders;
 pub use runner::{
     run_recorded, AgentExecutor, Clock, HookExecutor, HookRunner, SystemClock, TriggerKind,

@@ -68,6 +68,14 @@ A Slack app created with void 1.4.0 or earlier does not have these events:
 
 Without them, reactions are only read with the message when it is synced. `void react` works either way.
 
+### Custom emoji
+
+[`void slack emoji`](commands.md#slack) lists the workspace's own emoji. It needs the user scope `emoji:read`, which `void setup` asks for. An app created with void 1.6.0 or earlier does not have it: add it at <https://api.slack.com/apps> (**OAuth & Permissions → User Token Scopes**) and reinstall the app. If that gives a new user token, put it in void with `void setup`. Then run `void sync restart`. Until then `void doctor` says that the scope is missing, and everything else works.
+
+The sync daemon reads the list once a day, and within seconds of a change when the app subscribes to the event `emoji_changed`. As for reactions, the daemon adds the event itself with `app_id` and `config_refresh_token`; otherwise add it under **Event Subscriptions → Subscribe to events on behalf of users**.
+
+void stores the links to the images, not the images. They are on Slack's public image server (`emoji.slack-edge.com`) and open without a token. Slack's documentation does not promise it, so a client should show the name when an image does not load.
+
 ## Gmail & Google Calendar
 
 Built-in OAuth2 credentials are included — **no Google Cloud setup required**:

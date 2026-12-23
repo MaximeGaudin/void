@@ -324,7 +324,10 @@ fn hook_runs_locally(args: &crate::commands::hook::HookArgs) -> bool {
 fn slack_reads_local_cache(args: &crate::commands::slack::SlackArgs) -> bool {
     use crate::commands::slack::SlackCommand;
 
-    matches!(args.command, SlackCommand::Saved(_))
+    matches!(
+        args.command,
+        SlackCommand::Saved(_) | SlackCommand::Emoji(_)
+    )
 }
 
 fn linkedin_reads_local_cache(args: &crate::commands::linkedin::LinkedInArgs) -> bool {
