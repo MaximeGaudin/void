@@ -171,20 +171,7 @@ pub fn proxied_command_script(
     remote_store_path: &str,
     plan: &ProxyFileTransferPlan,
 ) -> String {
-    let mut words = vec![
-        "void".to_string(),
-        "--config".to_string(),
-        remote_config_path.to_string(),
-        "--local-store".to_string(),
-        "--store".to_string(),
-        remote_store_path.to_string(),
-    ];
-    words.extend(plan.args.iter().cloned());
-    let command = words
-        .iter()
-        .map(|w| shell_quote(w))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let command = void_command(remote_config_path, remote_store_path, &plan.args);
 
     let mut script = format!("{REMOTE_PATH_PREFIX}; ");
     if !plan.uploads.is_empty() {
@@ -214,6 +201,35 @@ pub fn proxied_command_script(
     }
     script.push_str("exit $rc");
     script
+}
+
+/// The server's `void`, on its own store, with `args`.
+fn void_command(remote_config_path: &str, remote_store_path: &str, args: &[String]) -> String {
+    let globals = [
+        "void",
+        "--config",
+        remote_config_path,
+        "--local-store",
+        "--store",
+        remote_store_path,
+    ];
+    globals
+        .into_iter()
+        .chain(args.iter().map(String::as_str))
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Shell line of a command that lasts: `void` takes the place of the shell, so
+/// that nothing stands between it and the end of the connection.
+pub fn streamed_command_script(
+    remote_config_path: &str,
+    remote_store_path: &str,
+    args: &[String],
+) -> String {
+    let command = void_command(remote_config_path, remote_store_path, args);
+    format!("{REMOTE_PATH_PREFIX}; exec {command}")
 }
 
 /// Pull a staged download back to its local `--out` path and delete it on
@@ -270,6 +286,15 @@ fn staging_path(staging_dir: &str, local_path: &Path) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     format!("{staging_dir}/{}-{basename}", Uuid::new_v4())
+}
+
+/// Whether `out` is where a client asked for the download it will pull back,
+/// one file (see [`staging_path`]).
+pub fn is_staged_download(out: &str) -> bool {
+    let mut parts = out.rsplit('/');
+    let name = parts.next().unwrap_or_default();
+    let id = name.get(..36).filter(|_| name[36..].starts_with('-'));
+    parts.next() == Some("staging") && id.is_some_and(|id| Uuid::parse_str(id).is_ok())
 }
 
 fn take_flag_value(args: &[String], flag_index: usize) -> Option<&str> {
@@ -388,6 +413,9 @@ mod tests {
             .collect();
         let plan = plan_proxy_file_transfer("/store", &args).unwrap();
         let download = plan.download.expect("staged download");
+        assert!(is_staged_download(&download.remote_path));
+        assert!(!is_staged_download("/store/staging/photo.jpg"));
+        assert!(!is_staged_download("/tmp/photo.jpg"));
         assert_eq!(download.local_out, PathBuf::from("/tmp/photo.jpg"));
         assert!(download.remote_path.starts_with("/store/staging/"));
         assert_eq!(plan.args[3], format!("--out={}", download.remote_path));

@@ -5,7 +5,8 @@
 //! - one entry per person: `{emoji, sender, sender_name, is_from_me}`
 //!   (WhatsApp, iMessage);
 //! - one entry per emoji: `{name, count, users, is_from_me}` (Slack) or
-//!   `{emoji, count, users, is_from_me}` (Telegram).
+//!   `{emoji, count, users, is_from_me}` (Telegram, LinkedIn). LinkedIn does
+//!   not say who reacted: no `users`.
 //!
 //! `is_from_me` tells the user's own reaction. An entry without it was stored
 //! by an older version, or the service did not say: unknown, not `false`.
@@ -62,6 +63,9 @@ pub enum ReactionChange {
         /// `false` when the service answered that it was already so.
         changed: bool,
     },
+    /// The user added or removed one emoji, on a service where a person can
+    /// have several (LinkedIn).
+    Own { emoji: String, added: bool },
     /// Every reaction of the message, as the service reports them (Telegram).
     All { reactions: Vec<Value> },
 }
@@ -109,6 +113,7 @@ impl ReactionChange {
                 added,
                 changed,
             } => apply_named(stored, name, user, *is_from_me, *added, *changed),
+            Self::Own { emoji, added } => apply_own(stored, emoji, *added),
             Self::All { reactions } => {
                 let mut list = reactions.clone();
                 carry_is_from_me(&mut list, &stored);
@@ -118,6 +123,49 @@ impl ReactionChange {
         metadata[REACTIONS] = Value::Array(reactions);
         metadata[UPDATED_AT] = json!(chrono::Utc::now().timestamp());
     }
+}
+
+/// `❤` is `❤️`: the variation selector is not always there.
+fn same_emoji(a: &str, b: &str) -> bool {
+    let bare = |c: &char| *c != '\u{FE0F}';
+    a.chars().filter(bare).eq(b.chars().filter(bare))
+}
+
+fn is_emoji(entry: &Value, emoji: &str) -> bool {
+    let stored = entry.get("emoji").and_then(Value::as_str);
+    stored.is_some_and(|stored| same_emoji(stored, emoji))
+}
+
+/// Whether the reactions in `metadata` have this one of the user.
+pub(crate) fn has_own(metadata: &Value, emoji: &str) -> bool {
+    let list = metadata.get(REACTIONS).and_then(Value::as_array);
+    list.into_iter()
+        .flatten()
+        .any(|e| is_emoji(e, emoji) && is_mine(e) == Some(true))
+}
+
+fn apply_own(mut list: Vec<Value>, emoji: &str, added: bool) -> Vec<Value> {
+    let Some(index) = list.iter().position(|e| is_emoji(e, emoji)) else {
+        if added {
+            list.push(json!({"emoji": emoji, "count": 1, "is_from_me": true}));
+        }
+        return list;
+    };
+    let entry = &mut list[index];
+    let mine = is_mine(entry) == Some(true);
+    let count = entry.get("count").and_then(Value::as_u64).unwrap_or(1);
+    let count = match (mine, added) {
+        (false, true) => count + 1,
+        (true, false) => count.saturating_sub(1),
+        _ => count,
+    };
+    if count == 0 {
+        list.remove(index);
+        return list;
+    }
+    entry["count"] = json!(count);
+    entry["is_from_me"] = json!(added);
+    list
 }
 
 fn is_mine(entry: &Value) -> Option<bool> {
@@ -375,6 +423,32 @@ mod tests {
         assert_eq!(list[0]["sender"], "bob");
     }
 
+    fn own(added: bool) -> ReactionChange {
+        ReactionChange::Own {
+            emoji: "❤️".into(),
+            added,
+        }
+    }
+
+    #[test]
+    fn one_of_several_reactions_of_the_user_changes_alone() {
+        let stored = json!([
+            {"emoji": "👍", "count": 1, "is_from_me": true},
+            {"emoji": "❤", "count": 1, "is_from_me": false},
+        ]);
+        let list = after(stored.clone(), &own(true));
+        assert_eq!(list[0], stored[0]);
+        let both = json!({"emoji": "❤", "count": 2, "is_from_me": true});
+        assert_eq!(list[1], both);
+        assert_eq!(after(list.clone(), &own(true)), list, "twice is once");
+        let list = after(list, &own(false));
+        assert_eq!(list, stored);
+        assert_eq!(after(list, &own(false)), stored);
+        let alone = after(json!([]), &own(true));
+        assert_eq!(alone[0]["count"], 1);
+        assert_eq!(after(alone, &own(false)), json!([]));
+    }
+
     #[test]
     fn a_full_state_keeps_what_it_does_not_say() {
         let stored = json!([{"emoji": "A", "count": 1, "is_from_me": true}]);
@@ -397,6 +471,7 @@ mod tests {
         for change in [
             named("U", true, true, false),
             single("bob", false, None),
+            own(true),
             ReactionChange::All {
                 reactions: vec![json!({"emoji": "A"})],
             },

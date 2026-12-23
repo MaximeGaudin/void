@@ -61,7 +61,7 @@ fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::
         name: Some("Google News".to_string()),
         kind: ConversationKind::Channel,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     };

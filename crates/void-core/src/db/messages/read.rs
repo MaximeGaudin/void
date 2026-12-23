@@ -30,7 +30,7 @@ fn conversation_filter(
 }
 
 /// Look a message up by its exact id (primary-key lookup).
-pub(super) fn get_exact(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
+pub(in crate::db) fn get_exact(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
     conn.query_row(
         &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"),
         params![id],
@@ -70,7 +70,7 @@ fn resolve_conversation_id(conn: &Connection, input: &str) -> Result<String, DbE
     }
 }
 
-fn recent_filter(
+pub(in crate::db) fn recent_filter(
     conn: &Connection,
     connection_filter: Option<&str>,
     connector_filter: Option<&str>,
@@ -81,6 +81,9 @@ fn recent_filter(
     let mut f = Filter::new();
     if !include_archived {
         f.raw(" AND is_archived = 0");
+        // Archived when it was deleted, but a snooze or `void unarchive` can
+        // bring its thread back.
+        f.raw(&format!(" AND {}", row::not_deleted("messages")));
     }
     if !include_muted {
         f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = messages.conversation_id AND c.is_muted = 1)");
@@ -161,8 +164,34 @@ impl Database {
         include_muted: bool,
         dedup_context: bool,
     ) -> Result<(Vec<Message>, i64), DbError> {
+        self.inbox_page(
+            connection_filter,
+            connector_filter,
+            limit,
+            offset,
+            include_archived,
+            include_muted,
+            dedup_context,
+            false,
+        )
+    }
+
+    /// [`Self::recent_messages_paginated`]; `unread`: only what is known to be
+    /// unread, or belongs to a context with something unread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inbox_page(
+        &self,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        limit: i64,
+        offset: i64,
+        include_archived: bool,
+        include_muted: bool,
+        dedup_context: bool,
+        unread: bool,
+    ) -> Result<(Vec<Message>, i64), DbError> {
         let conn = self.conn()?;
-        let f = recent_filter(
+        let mut f = recent_filter(
             &conn,
             connection_filter,
             connector_filter,
@@ -170,6 +199,16 @@ impl Database {
             include_muted,
             dedup_context,
         )?;
+        if unread && dedup_context {
+            f.raw(
+                " AND (is_read = 0 OR (context_id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM messages u
+                    WHERE u.conversation_id = messages.conversation_id
+                      AND u.context_id = messages.context_id AND u.is_read = 0)))",
+            );
+        } else if unread {
+            f.raw(" AND is_read = 0");
+        }
         Ok((
             select_page(&conn, &f, "timestamp DESC", limit, offset)?,
             count(&conn, &f)?,

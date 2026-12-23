@@ -6,6 +6,13 @@ use grammers_client::message::InputMessage;
 
 use crate::error::TelegramError;
 
+/// Largest file of an account without Telegram Premium: 4000 parts of 512 KB.
+/// Premium accounts have twice as much, but void does not know which one it is.
+pub const MAX_UPLOAD_BYTES: u64 = 4000 * 512 * 1024;
+
+/// Largest photo; a bigger image is sent as a document.
+const MAX_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Decide whether a file should be sent as a Telegram photo (vs. a generic
 /// document) based on its MIME type and/or file extension.
 pub(crate) fn is_image_media(path: &Path, mime_type: Option<&str>) -> bool {
@@ -26,12 +33,18 @@ pub(crate) async fn upload_and_build_media_message(
     let uploaded = client.upload_file(path).await?;
     let caption_text = caption.unwrap_or("");
 
-    let is_image = is_image_media(path, mime_type);
+    let size = tokio::fs::metadata(path).await?.len();
+    let is_photo = is_image_media(path, mime_type) && size <= MAX_PHOTO_BYTES;
 
-    let msg = if is_image {
-        InputMessage::new().text(caption_text).photo(uploaded)
+    let mut msg = InputMessage::new().text(caption_text);
+    if let Some(mime_type) = mime_type {
+        // Before the file, or it has no effect.
+        msg = msg.mime_type(mime_type);
+    }
+    let msg = if is_photo {
+        msg.photo(uploaded)
     } else {
-        InputMessage::new().text(caption_text).document(uploaded)
+        msg.document(uploaded)
     };
 
     Ok(msg)

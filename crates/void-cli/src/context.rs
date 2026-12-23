@@ -128,7 +128,8 @@ impl LiveContext {
     }
 
     /// The current context: reloaded when `config.toml` changed, and in
-    /// remote mode every [`LIVE_REMOTE_TTL`]. A reload that fails keeps the
+    /// remote mode every [`LIVE_REMOTE_TTL`] and after a proxied command,
+    /// which may have written on the server. A reload that fails keeps the
     /// previous context (and logs why).
     pub(crate) fn get(&self) -> anyhow::Result<Arc<ResolvedContext>> {
         let path = resolve_config_path(self.config_path.as_deref());
@@ -136,7 +137,8 @@ impl LiveContext {
         let connections = hook_connections(&path);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = state.as_ref() {
-            let stale_remote = s.ctx.is_remote() && s.loaded.elapsed() >= LIVE_REMOTE_TTL;
+            let stale_remote = s.ctx.is_remote()
+                && (s.loaded.elapsed() >= LIVE_REMOTE_TTL || s.ctx.copies_invalidated());
             if s.stamp == stamp && s.connections == connections && !stale_remote {
                 return Ok(Arc::clone(&s.ctx));
             }
@@ -206,17 +208,21 @@ pub fn run_remote_update() -> anyhow::Result<i32> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-pub fn proxy_current_command() -> anyhow::Result<()> {
-    proxy_current_command_with(|args| args.to_vec())
-}
-
-/// Like [`proxy_current_command`], rewriting the forwarded args first.
-pub fn proxy_current_command_with(
-    rewrite: impl FnOnce(&[String]) -> Vec<String>,
+/// Run this command on the remote host, with its args changed by `rewrite`.
+pub fn proxy_current_command(
+    rewrite: impl FnOnce(&[String]) -> anyhow::Result<Vec<String>>,
 ) -> anyhow::Result<()> {
-    let raw_args = rewrite(&collect_proxy_args());
+    let raw_args = rewrite(&collect_proxy_args())?;
     let code = get()
         .proxy_command(&raw_args)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    std::process::exit(code);
+}
+
+/// Run the current command, one that only reads and lasts, on the remote host.
+pub fn stream_current_command() -> anyhow::Result<()> {
+    let code = get()
+        .stream_command(&collect_proxy_args())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     std::process::exit(code);
 }
@@ -261,9 +267,9 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
     match command {
         Command::Inbox(_)
         | Command::Conversations(_)
-        | Command::Messages(_)
         | Command::Message(_)
         | Command::Contacts(_)
+        | Command::Me
         | Command::Avatar(_)
         | Command::Channels(_)
         | Command::Search(_)
@@ -271,6 +277,8 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Remote(_)
         | Command::Mcp(_)
         | Command::Update(_) => true,
+        // `--live` stores what it reads: in remote mode the server does it.
+        Command::Messages(args) => !args.live,
         Command::Calendar(args) => calendar_reads_local_cache(args),
         Command::Config(args) => args.request().is_read_only(),
         Command::Hn(args) => args.request().is_read_only(),
@@ -286,7 +294,11 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Send(_)
         | Command::Reply(_)
         | Command::React(_)
+        | Command::Edit(_)
+        | Command::Delete(_)
         | Command::Forward(_)
+        | Command::Read(_)
+        | Command::Unread(_)
         | Command::Archive(_)
         | Command::Unarchive(_)
         | Command::Snooze(_)
@@ -294,6 +306,10 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Mute(_)
         | Command::Unmute(_)
         | Command::Download(_)
+        // It asks the service.
+        | Command::Members(_)
+        // The snapshot does not move: the server's store is followed.
+        | Command::Watch(_)
         | Command::Gmail(_)
         | Command::Whatsapp(_)
         | Command::Telegram(_) => false,

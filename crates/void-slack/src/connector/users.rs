@@ -13,9 +13,12 @@ use std::time::{Duration, SystemTime};
 
 use tracing::{debug, warn};
 
+use void_core::db::Database;
+
 use crate::api::SlackUser;
 use crate::connector::mapping::CachedUser;
 use crate::connector::SlackConnector;
+use crate::error::SlackError;
 
 /// A full `users.list` crawl older than this is refreshed.
 const FULL_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
@@ -37,7 +40,12 @@ pub(crate) fn cached_user_from(user: &SlackUser) -> CachedUser {
         .or_else(|| user.real_name.clone())
         .unwrap_or_else(|| user.name.clone());
     let avatar_url = profile.and_then(|p| p.image_72.clone());
-    CachedUser { name, avatar_url }
+    let handle = Some(user.name.clone()).filter(|h| !h.is_empty());
+    CachedUser {
+        name,
+        avatar_url,
+        handle,
+    }
 }
 
 impl UserDirectory {
@@ -108,23 +116,31 @@ impl SlackConnector {
         if known_unknown || user_id.is_empty() || user_id == "unknown" {
             return None;
         }
+        self.ask_user(user_id).await.ok().flatten()
+    }
+
+    /// Ask Slack about someone who is not in the directory. `Ok(None)`: Slack
+    /// does not know them. After an error too, [`Self::lookup_user`] does not
+    /// ask again.
+    pub(crate) async fn ask_user(&self, user_id: &str) -> Result<Option<CachedUser>, SlackError> {
         debug!(user_id, "Slack user not cached, calling users.info");
-        match self.api.users_info(user_id).await {
-            Ok(resp) => match resp.user {
-                Some(user) => {
-                    let cached = cached_user_from(&user);
-                    self.users.insert(&user.id, cached.clone());
-                    Some(cached)
-                }
-                None => {
-                    self.remember_unknown(user_id);
-                    None
-                }
-            },
+        let answer = match self.api.users_info(user_id).await {
+            Ok(resp) => Ok(resp.user),
+            Err(SlackError::Api(e)) if e.ends_with("user_not_found") => Ok(None),
             Err(e) => {
                 warn!(user_id, error = %e, "users.info failed");
+                Err(e)
+            }
+        };
+        match answer {
+            Ok(Some(user)) => {
+                let cached = cached_user_from(&user);
+                self.users.insert(&user.id, cached.clone());
+                Ok(Some(cached))
+            }
+            other => {
                 self.remember_unknown(user_id);
-                None
+                other.map(|_| None)
             }
         }
     }
@@ -136,7 +152,7 @@ impl SlackConnector {
     }
 
     /// Apply a `user_change` / `team_join` event (`event.user`).
-    pub(crate) fn apply_user_event(&self, event: &serde_json::Value) {
+    pub(crate) fn apply_user_event(&self, db: &Database, event: &serde_json::Value) {
         let Some(user) = event
             .get("user")
             .and_then(|u| serde_json::from_value::<SlackUser>(u.clone()).ok())
@@ -144,5 +160,6 @@ impl SlackConnector {
             return;
         };
         self.users.insert(&user.id, cached_user_from(&user));
+        self.refresh_known_user(db, &user.id);
     }
 }

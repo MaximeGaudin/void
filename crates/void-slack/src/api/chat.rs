@@ -87,6 +87,21 @@ impl SlackApiClient {
         Ok(result)
     }
 
+    /// Delete a message for everyone. One that Slack no longer has counts as
+    /// deleted: a retried request finds what the first one did.
+    pub async fn chat_delete(&self, channel: &str, ts: &str) -> Result<(), SlackError> {
+        debug!(channel, ts, "slack: chat.delete");
+        let body = serde_json::json!({ "channel": channel, "ts": ts });
+        let url = format!("{}/chat.delete", self.base_url);
+        match self
+            .post_with_retry::<serde_json::Value>(&url, &body, "chat.delete")
+            .await
+        {
+            Err(SlackError::Api(error)) if error.ends_with("message_not_found") => Ok(()),
+            other => other.map(drop),
+        }
+    }
+
     /// Call apps.connections.open with an app-level token to get a WebSocket URL for Socket Mode.
     ///
     /// Goes through the retry helper (429, 5xx, transport errors): opening a
@@ -315,23 +330,21 @@ impl SlackApiClient {
         Ok(written)
     }
 
-    /// Finish an upload and share the file. Returns the files Slack confirms it
+    /// Finish the upload of `files`, each an id and a title, and share them in
+    /// one message. Returns the files Slack confirms it
     /// shared: an `ok: true` with an empty array means nothing reached the channel.
     pub async fn files_complete_upload_external(
         &self,
-        file_id: &str,
-        title: &str,
+        files: &[(&str, &str)],
         channel_id: Option<&str>,
         initial_comment: Option<&str>,
         thread_ts: Option<&str>,
     ) -> anyhow::Result<FilesCompleteUploadResponse> {
-        debug!(
-            file_id,
-            title, channel_id, "slack: files.completeUploadExternal"
-        );
-        let mut body = serde_json::json!({
-            "files": [{"id": file_id, "title": title}],
-        });
+        debug!(?files, channel_id, "slack: files.completeUploadExternal");
+        let entries = files
+            .iter()
+            .map(|(id, title)| serde_json::json!({"id": id, "title": title}));
+        let mut body = serde_json::json!({ "files": entries.collect::<Vec<_>>() });
         if let Some(c) = channel_id {
             body["channel_id"] = serde_json::Value::String(c.to_string());
         }

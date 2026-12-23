@@ -7,6 +7,7 @@ use crate::api::GmailApiClient;
 use crate::auth;
 use crate::error::GmailError;
 use void_core::db::Database;
+use void_core::read_state::ReadRequest;
 
 use super::GmailConnector;
 
@@ -16,32 +17,21 @@ impl GmailConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(GmailApiClient::with_base_url("test-token", base_url));
         }
-        let cached = self
+        let token = self
             .token
-            .lock()
-            .expect("token mutex")
-            .clone()
-            .filter(|t| !t.expires_within(60));
-        let token = match cached {
-            Some(token) => token,
-            None => {
-                let token = auth::fresh_token(
-                    &self.http,
-                    &self.store_path,
-                    &self.config_id,
-                    self.credentials_file.as_deref(),
-                )
-                .await?;
-                *self.token.lock().expect("token mutex") = Some(token.clone());
-                token
-            }
-        };
+            .get(
+                &self.http,
+                &self.token_path(),
+                &self.config_id,
+                self.credentials_file.as_deref(),
+            )
+            .await?;
         let limiter = self
             .limiter_store
             .get_or_init(|| crate::api::open_limiter_store(&self.store_path))
             .clone()
             .map(|db| crate::api::StoreRateLimiter::new(db, self.config_id.clone()));
-        let api = GmailApiClient::with_http(self.http.clone(), &token.access_token);
+        let api = GmailApiClient::with_http(self.http.clone(), &token);
         Ok(match limiter {
             Some(limiter) => api.with_limiter(limiter),
             None => api,
@@ -76,10 +66,15 @@ impl GmailConnector {
         ids
     }
 
-    /// Forget the in-memory access token (after a 401), so the next
-    /// [`Self::get_client`] reloads or refreshes it.
-    pub(crate) fn invalidate_token(&self) {
-        *self.token.lock().expect("token mutex") = None;
+    /// When `e` is Gmail's 401, make the next [`Self::get_client`] get another
+    /// access token.
+    pub(crate) fn note_refusal(&self, e: &anyhow::Error) {
+        let refused = e
+            .downcast_ref::<GmailError>()
+            .is_some_and(|e| e.status() == Some(reqwest::StatusCode::UNAUTHORIZED));
+        if refused {
+            self.token.refused();
+        }
     }
 
     pub async fn search_api(
@@ -186,6 +181,49 @@ impl GmailConnector {
             }
         }
         ids
+    }
+
+    /// Take the `UNREAD` label off the messages of a thread up to one of them,
+    /// or put it on those from that one on. The thread is read first: void may
+    /// not have all of it. The user's own messages are not marked unread.
+    pub(crate) async fn change_unread(
+        &self,
+        request: &ReadRequest,
+        unread: bool,
+    ) -> anyhow::Result<()> {
+        let api = self.get_client().await?;
+        let thread = api
+            .get_thread_minimal(&request.conversation_external_id)
+            .await?;
+        let messages = thread.messages.unwrap_or_default();
+        let ids: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| {
+                let id = m.id.as_deref()?;
+                let labels = m.label_ids.as_deref().unwrap_or_default();
+                let has = |label: &str| labels.iter().any(|l| l == label);
+                let date = m.internal_date.as_deref()?.parse::<i64>().ok()? / 1000;
+                let wanted = if unread {
+                    date >= request.timestamp && !has("SENT") && !has("DRAFT") && !has("UNREAD")
+                } else {
+                    date <= request.timestamp && has("UNREAD")
+                };
+                (wanted || id == request.external_id).then_some(id)
+            })
+            .collect();
+        if ids.is_empty() {
+            anyhow::bail!("the message is not in its Gmail thread any more");
+        }
+        tracing::info!(thread = %request.conversation_external_id, count = ids.len(), unread, "changing the read state of Gmail messages");
+        let (add, remove): (&[&str], &[&str]) = if unread {
+            (&["UNREAD"], &[])
+        } else {
+            (&[], &["UNREAD"])
+        };
+        for chunk in ids.chunks(1000) {
+            api.batch_modify_messages(chunk, add, remove).await?;
+        }
+        Ok(())
     }
 
     pub async fn get_attachment_data(
@@ -389,7 +427,7 @@ impl GmailConnector {
         let mut cache = auth::authorize_interactive(&creds, Some(&scopes)).await?;
         cache.preserve_refresh_token(prior_refresh);
         cache.save(&token_path)?;
-        self.invalidate_token();
+        self.token.forget();
         Ok(())
     }
 }
@@ -774,6 +812,7 @@ async fn complete_stored_thread(
     for msg in stored_messages.iter_mut() {
         if let Some(remote) = remote_messages.iter().find(|r| r.id == msg.id) {
             msg.label_ids = remote.label_ids.clone();
+            msg.stored_from_me = None;
         }
     }
     Some(stored)

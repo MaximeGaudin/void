@@ -86,6 +86,16 @@ pub fn google_error_message(body: &str) -> String {
     }
 }
 
+/// [`google_error_message`], with the reason of a 403 that means "come back
+/// later": it tells it from a refusal ([`is_retryable_quota_body`]).
+pub fn google_status_message(status: reqwest::StatusCode, body: &str) -> String {
+    let message = google_error_message(body);
+    match retryable_quota_reason(body) {
+        Some(reason) if status == reqwest::StatusCode::FORBIDDEN => format!("{message} ({reason})"),
+        _ => message,
+    }
+}
+
 /// The `reason` values carried by a Google API error body, lowercased.
 ///
 /// Google uses two shapes for the same field: the classic
@@ -166,21 +176,25 @@ pub fn is_insufficient_scope_body(body: &str) -> bool {
 /// is a real answer that must keep failing fast. Retrying those burns quota and
 /// hides an auth problem.
 pub fn is_retryable_quota_body(body: &str) -> bool {
+    retryable_quota_reason(body).is_some()
+}
+
+/// Google's reason, in lower case, when [`is_retryable_quota_body`].
+fn retryable_quota_reason(body: &str) -> Option<&'static str> {
     // A scope error wins: it is a 403 that will never clear on its own, and some
     // bodies mention both a permission reason and quota-looking prose.
     if is_insufficient_scope_body(body) {
-        return false;
+        return None;
     }
-    if google_error_reasons(body)
-        .iter()
-        .any(|r| RETRYABLE_REASONS.contains(&r.as_str()))
-    {
-        return true;
-    }
+    let reasons = google_error_reasons(body);
     // Non-JSON or an unparsed shape: match the reason token itself, never loose
     // prose like "quota", which shows up in unrelated messages.
     let lower = body.to_ascii_lowercase();
-    RETRYABLE_REASONS.iter().any(|r| lower.contains(r))
+    let given = |r: &&str| reasons.iter().any(|given| given == *r);
+    RETRYABLE_REASONS
+        .into_iter()
+        .find(given)
+        .or_else(|| RETRYABLE_REASONS.into_iter().find(|r| lower.contains(r)))
 }
 
 /// How long to wait before retrying a quota 403, taken from the error body.

@@ -193,6 +193,7 @@ async fn unarchive_remote(
             data: None,
             archived_up_to: 0,
             from_inbox: false,
+            reaction: None,
         };
         // What the service cannot take now is kept: the item comes back here
         // on time either way.

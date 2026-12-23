@@ -3,10 +3,13 @@
 mod archive;
 mod inbox;
 mod lookup;
+mod page;
 mod prune;
 mod read;
 mod saved;
 mod upsert;
+
+use super::row::not_deleted;
 
 /// SQL clause that keeps only the most recent message per `context_id`,
 /// letting NULL-context messages pass through unchanged.
@@ -16,17 +19,23 @@ mod upsert;
 /// the latest *unarchived* message of the thread wins: otherwise a thread
 /// whose newest message is archived disappears from a listing that also
 /// filters `is_archived = 0`, although older unarchived messages exist.
+///
+/// A deleted message does not stand for its thread while another one can: the
+/// inbox shows what was written before it, or nothing.
 pub(super) fn dedup_context_clause(table: &str, unarchived_only: bool) -> String {
-    let unarchived = if unarchived_only {
-        " AND m2.is_archived = 0"
-    } else {
-        ""
+    let newest = |filter: &str| {
+        format!(
+            "(SELECT m2.id FROM messages m2 WHERE m2.context_id = {table}.context_id{filter} \
+             ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1)"
+        )
     };
-    format!(
-        " AND ({table}.context_id IS NULL OR {table}.id = (SELECT m2.id FROM messages m2 \
-         WHERE m2.context_id = {table}.context_id{unarchived} \
-         ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))"
-    )
+    let live = format!(" AND {}", not_deleted("m2"));
+    let representative = if unarchived_only {
+        newest(&format!(" AND m2.is_archived = 0{live}"))
+    } else {
+        format!("COALESCE({}, {})", newest(&live), newest(""))
+    };
+    format!(" AND ({table}.context_id IS NULL OR {table}.id = {representative})")
 }
 
 /// A boolean message column kept in step with a set of keys reported by the
@@ -93,12 +102,15 @@ pub(super) fn reconcile_flag(
 }
 
 pub(super) use archive::archive_with_context_in_tx;
+pub use page::{MessagePage, PageAt, StoredReplies};
+pub(super) use prune::collect_local_paths;
 pub use prune::PruneResult;
 #[cfg(test)]
 pub(crate) use prune::CONVERSATION_DELETE_SQL;
+pub(super) use read::{get_exact, recent_filter};
 
 /// One page of the messages matching `f`, ordered by `order_by`.
-fn select_page(
+pub(super) fn select_page(
     conn: &rusqlite::Connection,
     f: &super::filter::Filter,
     order_by: &str,
@@ -117,31 +129,10 @@ fn select_page(
 }
 
 /// Number of messages matching `f`.
-fn count(
+pub(super) fn count(
     conn: &rusqlite::Connection,
     f: &super::filter::Filter,
 ) -> Result<i64, crate::error::DbError> {
     let sql = format!("SELECT COUNT(*) FROM messages WHERE 1=1{}", f.sql());
     Ok(conn.query_row(&sql, f.params().as_slice(), |row| row.get(0))?)
-}
-
-#[cfg(test)]
-mod dedup_clause_tests {
-    use super::dedup_context_clause;
-
-    #[test]
-    fn one_builder_yields_the_three_former_clauses() {
-        assert_eq!(
-            dedup_context_clause("messages", false),
-            " AND (messages.context_id IS NULL OR messages.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = messages.context_id ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))"
-        );
-        assert_eq!(
-            dedup_context_clause("messages", true),
-            " AND (messages.context_id IS NULL OR messages.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = messages.context_id AND m2.is_archived = 0 ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))"
-        );
-        assert_eq!(
-            dedup_context_clause("m", false),
-            " AND (m.context_id IS NULL OR m.id = (SELECT m2.id FROM messages m2 WHERE m2.context_id = m.context_id ORDER BY m2.timestamp DESC, m2.id DESC LIMIT 1))"
-        );
-    }
 }

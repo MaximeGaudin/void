@@ -10,7 +10,7 @@ pub struct SlackArgs {
 pub enum SlackCommand {
     /// Add an emoji reaction to a message
     React(ReactArgs),
-    /// Edit an existing message
+    /// Edit a message you sent (former spelling of `void edit`)
     Edit(EditArgs),
     /// Schedule a message to be sent later
     Schedule(ScheduleArgs),
@@ -40,10 +40,11 @@ pub struct ReactArgs {
     pub connection: Option<String>,
 }
 
-/// `void slack edit` parameters, also the MCP `edit` tool's.
+/// `void slack edit` parameters, also those of the MCP `edit` tool, which edits
+/// the messages of every service `void edit` does.
 #[derive(Debug, Clone, Args, serde::Deserialize, schemars::JsonSchema)]
 pub struct EditArgs {
-    /// Void message ID (`{connection}-{channel}-{ts}`) or Slack permalink
+    /// Void message ID, or Slack permalink
     pub message_id: String,
     /// Replacement message text
     #[arg(long)]
@@ -51,27 +52,6 @@ pub struct EditArgs {
     /// Slack connection id (defaults to the message's connection)
     #[arg(long)]
     pub connection: Option<String>,
-}
-
-impl EditArgs {
-    /// Edit the message: the one call behind `void slack edit` and the MCP
-    /// `edit` tool. Returns the edited message's Slack `ts`.
-    pub async fn execute(
-        &self,
-        db: &void_core::db::Database,
-        cfg: &void_core::config::VoidConfig,
-    ) -> anyhow::Result<String> {
-        crate::service::writes::edit(
-            db,
-            cfg,
-            crate::service::writes::EditParams {
-                message_id: &self.message_id,
-                message: &self.message,
-                connection: self.connection.as_deref(),
-            },
-        )
-        .await
-    }
 }
 
 #[derive(Debug, Args)]
@@ -85,6 +65,8 @@ pub struct ScheduleArgs {
     /// When to send, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00")
     #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: String,
+    #[command(flatten)]
+    pub mentions: crate::service::mentions::MentionArgs,
     /// Thread timestamp to reply in a thread
     #[arg(long)]
     pub thread: Option<String>,

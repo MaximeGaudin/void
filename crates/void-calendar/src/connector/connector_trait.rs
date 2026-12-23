@@ -54,7 +54,7 @@ impl Connector for CalendarConnector {
 
         let cache = void_gmail::auth::authorize_interactive(&creds, Some(super::SCOPES)).await?;
         cache.save(&token_path)?;
-        *self.token.lock().expect("token mutex") = None;
+        self.token.forget();
 
         let api = CalendarApiClient::new(&cache.access_token);
         let cals = api.list_calendars().await?;
@@ -71,6 +71,9 @@ impl Connector for CalendarConnector {
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
         let sync = async {
+            if let Err(e) = self.learn_own_id(&db).await {
+                warn!(connection_id = %self.connection_id, error = %e, "cannot read the calendar account's address");
+            }
             // A failed first sync (no network at daemon start) is not fatal:
             // every poll bootstraps the calendars that still have no token.
             if let Err(e) = self.initial_sync(&db).await {

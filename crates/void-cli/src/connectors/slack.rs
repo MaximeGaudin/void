@@ -18,7 +18,15 @@ inventory::submit! {
         badge: "SL",
         reply_id_style: ReplyIdStyle::ConvMsg,
         supports_reactions: true,
+        supports_read: true,
+        supports_unread: true,
+        message_changes: Ok(()),
         supports_scheduling: true,
+        files: Some(super::FileLimits {
+            per_message: void_slack::connector::MAX_FILES_PER_MESSAGE,
+            max_bytes: Some(void_slack::connector::MAX_UPLOAD_BYTES),
+            total: false,
+        }),
         reauth_prompt: Some(reauth_prompt),
         build,
         setup,
@@ -69,7 +77,7 @@ fn build(
 pub(crate) fn build_slack(
     connection: &ConnectionConfig,
     store_path: &Path,
-    _sync: &SyncConfig,
+    sync: &SyncConfig,
 ) -> anyhow::Result<void_slack::connector::SlackConnector> {
     let user_token = settings_string(&connection.settings, "user_token").ok_or_else(|| {
         anyhow::anyhow!(
@@ -90,7 +98,8 @@ pub(crate) fn build_slack(
         config_refresh_token.as_deref(),
         store_path,
         Some(&crate::context::client_config_path()),
-    )?)
+    )?
+    .with_history_days(sync.retention_days()))
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {

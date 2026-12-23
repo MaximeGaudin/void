@@ -6,10 +6,13 @@ use std::path::Path;
 use serde_json::{json, Value};
 use void_core::config::VoidConfig;
 use void_core::connector::Connector;
-use void_core::db::Database;
-use void_core::models::{Conversation, MessageContent};
+use void_core::db::{ChangeOutcome, Database, MessageChange};
+use void_core::error::DbError;
+use void_core::mentions::MentionTarget;
+use void_core::models::{Conversation, Message, MessageContent};
+use void_core::own_messages::{DeleteRequest, EditRequest};
 use void_core::reactions::{ReactionChange, ReactionRequest};
-use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange};
+use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange, OwnReaction};
 use void_core::sync::is_daemon_running;
 
 use tracing::{debug, warn};
@@ -18,8 +21,10 @@ use crate::commands::connector_factory;
 use crate::commands::resolve::resolve_message;
 use crate::connectors;
 use crate::output::{parse_connector_type, resolve_connector_filter};
+use crate::service::attach::{Attachments, FileArgs};
 use crate::service::guard::{self, AgentContext, Recipient};
 use crate::service::journal;
+use crate::service::mentions::{self, MentionArgs};
 
 pub struct SendParams<'a> {
     pub to: Option<&'a str>,
@@ -32,7 +37,8 @@ pub struct SendParams<'a> {
     pub signature_from: Option<&'a str>,
     pub cc: Option<&'a str>,
     pub bcc: Option<&'a str>,
-    pub file: Option<&'a str>,
+    pub files: &'a FileArgs,
+    pub mentions: &'a MentionArgs,
     pub at: Option<&'a str>,
     pub priority: Option<&'a str>,
     pub click: Option<&'a str>,
@@ -42,7 +48,8 @@ pub struct SendParams<'a> {
 pub struct ReplyParams<'a> {
     pub message_id: &'a str,
     pub message: &'a str,
-    pub file: Option<&'a str>,
+    pub files: &'a FileArgs,
+    pub mentions: &'a MentionArgs,
     pub in_thread: bool,
     pub signature: bool,
     pub signature_from: Option<&'a str>,
@@ -69,11 +76,18 @@ pub struct ForwardParams<'a> {
     pub bcc: Option<&'a str>,
 }
 
-/// Slack-only edit (`chat.update`). Accepts void message IDs or Slack permalinks.
 pub struct EditParams<'a> {
     pub message_id: &'a str,
     pub message: &'a str,
+    /// Connection to edit from, when not the message's own.
     pub connection: Option<&'a str>,
+    /// The command, for the guardrails: `edit` or its former spelling.
+    pub action: &'static str,
+}
+
+pub struct DeleteParams<'a> {
+    pub message_id: &'a str,
+    pub for_me: bool,
 }
 
 pub struct ArchiveParams<'a> {
@@ -93,6 +107,14 @@ pub struct MuteParams<'a> {
 pub struct OutboundResult {
     pub id: String,
     pub scheduled_at: Option<i64>,
+    /// With several files: the id of each message sent, `id` first.
+    pub ids: Option<Vec<String>>,
+    /// With several files: what became of each message.
+    pub messages: Option<Vec<Value>>,
+    /// Some messages were sent (`ids`), not all.
+    pub failure: Option<String>,
+    /// What was not sent as it was written.
+    pub warnings: Vec<String>,
 }
 
 impl OutboundResult {
@@ -100,23 +122,49 @@ impl OutboundResult {
         Self {
             id,
             scheduled_at: None,
+            ids: None,
+            messages: None,
+            failure: None,
+            warnings: Vec::new(),
         }
+    }
+
+    fn with_warnings(self, warnings: Vec<String>) -> Self {
+        Self { warnings, ..self }
     }
 
     fn scheduled(id: String, at: i64) -> Self {
         Self {
-            id,
             scheduled_at: Some(at),
+            ..Self::immediate(id)
         }
     }
 
-    /// The JSON envelope of a send, reply or forward for the MCP tools: the CLI's
-    /// `output::outbound_data` (`id`, `status`, RFC 3339 `scheduled_at`), plus
-    /// `message_id`, the key the MCP tools have always returned.
-    pub fn envelope(&self) -> Value {
+    /// The JSON envelope of a send or reply: `output::outbound_data` (`id`,
+    /// `status`, RFC 3339 `scheduled_at`), plus `ids` and `messages` with
+    /// several files. `status` is `partial` when some were not sent.
+    /// `warnings` is there when a part of the text was changed.
+    pub fn cli_envelope(&self) -> Value {
         let mut data = crate::output::outbound_data(&self.id, self.scheduled_at);
-        data["message_id"] = json!(self.id);
-        json!({ "data": data, "error": null })
+        if let Some(ids) = &self.ids {
+            data["ids"] = json!(ids);
+            data["messages"] = json!(self.messages);
+        }
+        if !self.warnings.is_empty() {
+            data["warnings"] = json!(self.warnings);
+        }
+        if self.failure.is_some() {
+            data["status"] = json!("partial");
+        }
+        json!({ "data": data, "error": self.failure })
+    }
+
+    /// [`Self::cli_envelope`] for the MCP tools, plus `message_id`, the key
+    /// they have always returned.
+    pub fn envelope(&self) -> Value {
+        let mut envelope = self.cli_envelope();
+        envelope["data"]["message_id"] = json!(self.id);
+        envelope
     }
 }
 
@@ -156,6 +204,7 @@ pub async fn send(
             anyhow::bail!("{flag} is only supported for ntfy, not for {target_type}");
         }
     }
+    params.mentions.check(&agent, &target_type)?;
     let SendTarget { connection, to } = resolve_send(
         db,
         cfg,
@@ -173,7 +222,7 @@ pub async fn send(
         if !plugin.supports_scheduling {
             anyhow::bail!("Scheduled sending (--at) is only supported for Slack and ntfy.");
         }
-        reject_unschedulable(params.file, params.subject, params.cc, params.bcc)?;
+        reject_unschedulable(params.files, params.subject, params.cc, params.bcc)?;
     }
 
     check_gmail_options(
@@ -199,7 +248,14 @@ pub async fn send(
     };
     recipients.extend(guard::recipients_from_list(params.cc));
     recipients.extend(guard::recipients_from_list(params.bcc));
+    recipients.extend(
+        params
+            .mentions
+            .recipients(db, &target_type, &connection.id)?,
+    );
     guard::check_recipients(cfg, &agent, "send", &recipients)?;
+    let outgoing = params.mentions.render(&target_type, params.message)?;
+    mentions::warn(&outgoing.warnings);
 
     if let Some(at_str) = params.at {
         let (id, scheduled_at) = schedule_slack(
@@ -208,45 +264,73 @@ pub async fn send(
             store_path,
             &to,
             None,
-            params.message,
+            &outgoing.text,
             at_str,
         )
         .await?;
-        return Ok(OutboundResult::scheduled(id, scheduled_at));
+        return Ok(OutboundResult::scheduled(id, scheduled_at).with_warnings(outgoing.warnings));
     }
 
-    let content = if let Some(path) = params.file {
-        MessageContent::File {
-            path: path.into(),
-            caption: Some(params.message.to_string()),
-            mime_type: None,
-            subject: params.subject.map(str::to_string),
-            append_signature: params.signature,
-            signature_from: params.signature_from.map(str::to_string),
-            cc: params.cc.map(str::to_string),
-            bcc: params.bcc.map(str::to_string),
-        }
-    } else {
-        MessageContent::Text {
-            body: params.message.to_string(),
-            subject: params.subject.map(str::to_string),
-            append_signature: params.signature,
-            signature_from: params.signature_from.map(str::to_string),
-            cc: params.cc.map(str::to_string),
-            bcc: params.bcc.map(str::to_string),
-        }
-    };
+    let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
+    let content = attachments.attach_to(MessageContent::Text {
+        body: outgoing.text.clone(),
+        subject: params.subject.map(str::to_string),
+        append_signature: params.signature,
+        signature_from: params.signature_from.map(str::to_string),
+        cc: params.cc.map(str::to_string),
+        bcc: params.bcc.map(str::to_string),
+    });
 
-    let msg_id = via_daemon_or_direct(
+    let to = to.as_str();
+    let outgoing = &outgoing;
+    let send_one = |content: MessageContent| async move {
+        let notify = outgoing.notified_in(content.text());
+        if !notify.is_empty() {
+            let target = MentionTarget::New {
+                recipient: to.to_string(),
+            };
+            return send_mentioning(connection, store_path, &target, content, &notify).await;
+        }
+        via_daemon_or_direct(
+            Daemon::for_connection(store_path, connection),
+            || void_whatsapp::rpc::send_message(store_path, &connection.id, to, content.clone()),
+            || async {
+                let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+                conn.send_message(to, content.clone()).await
+            },
+        )
+        .await
+    };
+    let sent = attachments.deliver(content, send_one).await?;
+    Ok(sent.with_warnings(outgoing.warnings.clone()))
+}
+
+/// Send or reply, notifying `notify`: the connector puts them in the message.
+/// A daemon of an earlier version refuses it.
+async fn send_mentioning(
+    connection: &void_core::config::ConnectionConfig,
+    store_path: &Path,
+    target: &MentionTarget,
+    content: MessageContent,
+    notify: &[String],
+) -> anyhow::Result<String> {
+    via_daemon_or_direct(
         Daemon::for_connection(store_path, connection),
-        || void_whatsapp::rpc::send_message(store_path, &connection.id, &to, content.clone()),
+        || {
+            void_whatsapp::rpc::send_mentioning(
+                store_path,
+                &connection.id,
+                target.clone(),
+                void_whatsapp::rpc::message_content_to_rpc(&content),
+                notify.to_vec(),
+            )
+        },
         || async {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
-            conn.send_message(&to, content.clone()).await
+            conn.send_mentioning(target, content.clone(), notify).await
         },
     )
-    .await?;
-    Ok(OutboundResult::immediate(msg_id))
+    .await
 }
 
 /// `send` for ntfy. It has fields no other connector has, a default recipient
@@ -259,11 +343,16 @@ async fn send_ntfy(
 ) -> anyhow::Result<OutboundResult> {
     for (flag, given) in [
         ("--conversation", params.conversation.is_some()),
-        ("--file", params.file.is_some()),
+        ("--file", !params.files.is_empty()),
         ("--cc", params.cc.is_some()),
         ("--bcc", params.bcc.is_some()),
         ("--signature", params.signature),
         ("--signature-from", params.signature_from.is_some()),
+        ("--mention", !params.mentions.mention.is_empty()),
+        (
+            "--mention-everyone",
+            params.mentions.mention_everyone.is_some(),
+        ),
     ] {
         if given {
             anyhow::bail!("{flag} is not supported for ntfy");
@@ -300,8 +389,8 @@ async fn send_ntfy(
     };
     let id = ntfy.publish(topic, &notification).await?;
     Ok(OutboundResult {
-        id,
         scheduled_at: deliver_at,
+        ..OutboundResult::immediate(id)
     })
 }
 
@@ -331,6 +420,11 @@ pub async fn reply(
         ],
         params.signature,
     )?;
+    params.mentions.check(&agent, &msg.connector)?;
+    let mentioned = params
+        .mentions
+        .recipients(db, &msg.connector, &msg.connection_id)?;
+    let outgoing = params.mentions.render(&msg.connector, params.message)?;
 
     let connection = connection_of_message(cfg, &msg)?;
     // A Gmail reply goes to addresses of the original (`Reply-To`, or `To` for
@@ -345,8 +439,11 @@ pub async fn reply(
             None
         };
     let addresses = gmail.as_ref().map(|(_, target)| target.addresses());
-    let recipients = reply_recipients(&conv, addresses.as_deref(), params.cc, params.bcc);
+    let mut recipients = reply_recipients(&conv, addresses.as_deref(), params.cc, params.bcc);
+    recipients.extend(mentioned);
+    journal::same_target();
     guard::check_recipients(cfg, &agent, "reply", &recipients)?;
+    mentions::warn(&outgoing.warnings);
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
@@ -355,18 +452,18 @@ pub async fn reply(
         if !plugin.supports_scheduling {
             anyhow::bail!("Scheduled sending (--at) is only supported for Slack.");
         }
-        reject_unschedulable(params.file, None, params.cc, params.bcc)?;
+        reject_unschedulable(params.files, None, params.cc, params.bcc)?;
         let (id, scheduled_at) = schedule_slack(
             cfg,
             connection,
             store_path,
             &conv.external_id,
             scheduled_thread_ts(&msg, params.in_thread),
-            params.message,
+            &outgoing.text,
             at_str,
         )
         .await?;
-        return Ok(OutboundResult::scheduled(id, scheduled_at));
+        return Ok(OutboundResult::scheduled(id, scheduled_at).with_warnings(outgoing.warnings));
     }
 
     let connector_type = parse_connector_type(&connection.connector_type.to_string())
@@ -378,56 +475,80 @@ pub async fn reply(
         reply_target_external_id(&msg, connector_type, params.in_thread),
     );
 
-    let content = if let Some(path) = params.file {
-        MessageContent::File {
-            path: path.into(),
-            caption: Some(params.message.to_string()),
-            mime_type: None,
-            subject: None,
-            append_signature: params.signature,
-            signature_from: params.signature_from.map(str::to_string),
-            cc: params.cc.map(str::to_string),
-            bcc: params.bcc.map(str::to_string),
-        }
-    } else {
-        MessageContent::Text {
-            body: params.message.to_string(),
-            subject: None,
-            append_signature: params.signature,
-            signature_from: params.signature_from.map(str::to_string),
-            cc: params.cc.map(str::to_string),
-            bcc: params.bcc.map(str::to_string),
-        }
-    };
+    let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
+    let content = attachments.attach_to(MessageContent::Text {
+        body: outgoing.text.clone(),
+        subject: None,
+        append_signature: params.signature,
+        signature_from: params.signature_from.map(str::to_string),
+        cc: params.cc.map(str::to_string),
+        bcc: params.bcc.map(str::to_string),
+    });
 
-    if let Some((connector, target)) = gmail {
-        let sent_id = connector.reply_to(&target, content).await?;
-        return Ok(OutboundResult::immediate(sent_id));
-    }
-
-    let sent_id = via_daemon_or_direct(
-        Daemon::for_connection(store_path, connection),
-        || {
-            void_whatsapp::rpc::reply_message(
-                store_path,
-                &connection.id,
-                &reply_id,
-                content.clone(),
-                params.in_thread,
-            )
-        },
-        || async {
+    let gmail = gmail.as_ref();
+    let reply_id = reply_id.as_str();
+    let quoted = (params.in_thread && plugin.writes_from_store).then_some(&msg);
+    let outgoing = &outgoing;
+    let send_one = |content: MessageContent| async move {
+        if let Some((connector, target)) = gmail {
+            return connector.reply_to(target, content).await;
+        }
+        let notify = outgoing.notified_in(content.text());
+        if !notify.is_empty() {
+            let target = MentionTarget::Reply {
+                message_id: reply_id.to_string(),
+                in_thread: params.in_thread,
+            };
+            return send_mentioning(connection, store_path, &target, content, &notify).await;
+        }
+        if let Some(quoted) = quoted {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
-            conn.reply(&reply_id, content.clone(), params.in_thread)
-                .await
-        },
-    )
-    .await?;
-    Ok(OutboundResult::immediate(sent_id))
+            return conn.reply_quoting(reply_id, quoted, content).await;
+        }
+        via_daemon_or_direct(
+            Daemon::for_connection(store_path, connection),
+            || {
+                void_whatsapp::rpc::reply_message(
+                    store_path,
+                    &connection.id,
+                    reply_id,
+                    content.clone(),
+                    params.in_thread,
+                )
+            },
+            || async {
+                let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+                conn.reply(reply_id, content.clone(), params.in_thread)
+                    .await
+            },
+        )
+        .await
+    };
+    let sent = attachments.deliver(content, send_one).await?;
+    Ok(sent.with_warnings(outgoing.warnings.clone()))
+}
+
+/// Refuse to act on a tombstone.
+fn ensure_not_deleted(msg: &Message) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !msg.is_deleted(),
+        "message {} was deleted by its author or an admin: nothing is left of it",
+        msg.id
+    );
+    Ok(())
+}
+
+/// What became of a reaction the service did not refuse.
+#[derive(Debug)]
+pub struct Reacted {
+    /// The message's void id.
+    pub message_id: String,
+    /// For a service that can take it later.
+    pub(crate) remote: Option<RemoteUpdate>,
 }
 
 /// Add the user's reaction to a message, or remove it, on the service and in
-/// the store. Returns the message's void id.
+/// the store.
 ///
 /// It is not a send for the agent guard: an emoji carries nothing an agent
 /// could write to someone. The hook permissions apply (`guard::check_command`).
@@ -436,13 +557,15 @@ pub async fn react(
     cfg: &VoidConfig,
     store_path: &Path,
     params: ReactParams<'_>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Reacted> {
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
+    ensure_not_deleted(&msg)?;
 
-    let name = match connectors::by_id(&msg.connector) {
-        Some(plugin) if plugin.supports_reactions => plugin.menu_label,
-        _ => anyhow::bail!("{} cannot send reactions", service_name(&msg.connector)),
+    let (name, from_store) = match connectors::by_id(&msg.connector) {
+        Some(plugin) if plugin.supports_reactions => (plugin.menu_label, plugin.writes_from_store),
+        Some(plugin) => anyhow::bail!("{} cannot send reactions", service_name(plugin)),
+        None => anyhow::bail!("{} cannot send reactions", msg.connector),
     };
     if params.emoji.is_none() && !params.remove {
         anyhow::bail!("give the emoji to react with (--emoji), or --remove");
@@ -450,23 +573,23 @@ pub async fn react(
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
-    let connection = match params.connection {
-        Some(id) => cfg
-            .find_connection(id)
-            .filter(|c| c.connector_type.as_str() == msg.connector)
-            .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml"))?,
-        None => connection_of_message(cfg, &msg)?,
-    };
-    let own_message = msg
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("is_from_me"))
-        .and_then(Value::as_bool);
+    let connection = connection_to_change(cfg, &msg, params.connection, name)?;
+    if from_store {
+        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+        let remote = react_or_wait(db, conn.as_ref(), &msg, &conv, &params).await?;
+        if let Some(reason) = remote.waiting_note(store_path) {
+            journal::waiting(reason);
+        }
+        return Ok(Reacted {
+            message_id: msg.id,
+            remote: Some(remote),
+        });
+    }
     let request = ReactionRequest {
         external_id: msg.external_id.clone(),
         conversation_external_id: conv.external_id,
         sender: msg.sender.clone(),
-        is_from_me: own_message.unwrap_or(false),
+        is_from_me: msg.is_from_me.unwrap_or(false),
         emoji: params.emoji.map(str::to_string),
         remove: params.remove,
     };
@@ -481,7 +604,70 @@ pub async fn react(
     )
     .await?;
     store_reaction(db, &msg.id, change.as_ref());
-    Ok(msg.id)
+    Ok(Reacted {
+        message_id: msg.id,
+        remote: None,
+    })
+}
+
+/// React now if the service takes it, or keep the reaction for `void sync`.
+async fn react_or_wait(
+    db: &Database,
+    conn: &dyn Connector,
+    msg: &void_core::models::Message,
+    conv: &Conversation,
+    params: &ReactParams<'_>,
+) -> anyhow::Result<RemoteUpdate> {
+    let service = conn.deferred_reactions(&conv.external_id)?;
+    let Some(emoji) = params.emoji else {
+        anyhow::bail!(
+            "you can have several reactions on one message: say which one to remove (--emoji)"
+        );
+    };
+    let change = NewChange {
+        external_id: msg.external_id.clone(),
+        reaction: Some(OwnReaction {
+            message_id: msg.id.clone(),
+            emoji: void_core::emoji::to_character(emoji)?,
+        }),
+        ..conversation_change(
+            conv,
+            if params.remove {
+                ChangeKind::Unreact
+            } else {
+                ChangeKind::React
+            },
+        )
+    };
+    let mut remote = RemoteUpdate::default();
+    match remote_changes::request(db, service.as_ref(), &change, &unix_now).await? {
+        Applied::Refused(error) => anyhow::bail!(error),
+        applied => remote.add(applied),
+    }
+    Ok(remote)
+}
+
+/// "iMessage" for "iMessage (macOS)".
+fn service_name(plugin: &connectors::ConnectorPlugin) -> &'static str {
+    let label = plugin.menu_label;
+    label.split_once(" (").map_or(label, |(name, _)| name)
+}
+
+/// The connection named `explicit`, of the message's service (`name`), or the
+/// message's own.
+fn connection_to_change<'c>(
+    cfg: &'c VoidConfig,
+    msg: &Message,
+    explicit: Option<&str>,
+    name: &str,
+) -> anyhow::Result<&'c void_core::config::ConnectionConfig> {
+    match explicit {
+        Some(id) => cfg
+            .find_connection(id)
+            .filter(|c| c.connector_type.as_str() == msg.connector)
+            .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml")),
+        None => connection_of_message(cfg, msg),
+    }
 }
 
 /// Apply to the store a reaction the service accepted. A failure is only
@@ -517,8 +703,10 @@ fn store_reaction(db: &Database, message_id: &str, change: Option<&ReactionChang
 /// No answer at all proves nothing: the endpoint is also missing while the
 /// daemon starts, or restarts its connectors after a change of config.toml.
 /// Two processes must not use one session (WhatsApp drops the first), so a
-/// connection with a session waits for the endpoint, up to `daemon.wait`.
-async fn via_daemon_or_direct<T, R, RF, D, DF>(
+/// connection with a session waits for the endpoint, up to `daemon.wait`. The
+/// endpoint comes back before the connection does: a refusal because it is not
+/// connected yet is waited for too, since nothing was sent.
+pub(crate) async fn via_daemon_or_direct<T, R, RF, D, DF>(
     daemon: Daemon<'_>,
     rpc: R,
     direct: D,
@@ -537,12 +725,20 @@ where
                 debug!(error = %e, "daemon does not serve this connection, sending directly");
                 break;
             }
+            Err(e)
+                if daemon.has_session
+                    && is_not_connected(&e)
+                    && tokio::time::Instant::now() < give_up =>
+            {
+                debug!(error = %e, "the daemon is not connected yet");
+                tokio::time::sleep(DAEMON_POLL).await;
+            }
             Err(e) if !is_unreachable(&e) => return Err(e),
             Err(_) if !daemon.has_session => break,
             Err(e) if tokio::time::Instant::now() >= give_up => {
                 return Err(e.context(format!(
                     "the sync daemon is running but did not answer within {}s, so nothing was \
-                     sent. It may be starting: try again, or run `void sync restart`",
+                     done. It may be starting: try again, or run `void sync restart`",
                     daemon.wait.as_secs()
                 )));
             }
@@ -560,7 +756,7 @@ const DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The daemon a write may go through.
-struct Daemon<'a> {
+pub(crate) struct Daemon<'a> {
     store_path: &'a Path,
     /// Whether the connection keeps a session that two processes must not
     /// use at once.
@@ -569,15 +765,23 @@ struct Daemon<'a> {
 }
 
 impl<'a> Daemon<'a> {
-    fn for_connection(
+    pub(crate) fn for_connection(
         store_path: &'a Path,
         connection: &void_core::config::ConnectionConfig,
     ) -> Self {
         let connector = connection.connector_type.as_str();
         Self {
-            store_path,
             has_session: [void_whatsapp::CONNECTOR_ID, void_telegram::CONNECTOR_ID]
                 .contains(&connector),
+            ..Self::with_session(store_path)
+        }
+    }
+
+    /// For a connection known to keep a session.
+    pub(crate) fn with_session(store_path: &'a Path) -> Self {
+        Self {
+            store_path,
+            has_session: true,
             wait: DAEMON_WAIT,
         }
     }
@@ -586,6 +790,14 @@ impl<'a> Daemon<'a> {
 /// No endpoint, or nobody behind it.
 fn is_unreachable(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("failed to connect to WhatsApp RPC")
+}
+
+/// The daemon answered that its WhatsApp connection is not up. It says so
+/// before it writes anything, so asking again cannot send twice.
+fn is_not_connected(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("WhatsApp sync connection not ready")
+        || text.contains("Nothing was written to the socket")
 }
 
 /// The daemon answered that it does not serve the connection.
@@ -649,44 +861,148 @@ fn slack_thread_root_ts(msg: &void_core::models::Message) -> &str {
         .unwrap_or_else(|| void_slack::connector::ids::message_ts(&msg.external_id))
 }
 
-/// Edit a Slack message body via `chat.update`.
-///
-/// Resolves `message_id` the same way as `reply` / `forward` (void internal ID or
-/// Slack permalink). Returns the Slack message `ts` from the update response.
-pub async fn edit(
+/// Whether the user wrote `msg`; `None` when void does not know.
+fn written_by_me(msg: &Message) -> Option<bool> {
+    msg.is_from_me
+        .or_else(|| void_core::hooks::is_own_message(msg).then_some(true))
+}
+
+/// A message `edit` and `delete` may touch: not deleted, on a service that
+/// allows it, and the user's own. Not known to be is a refusal: an admin's
+/// account can delete the messages of others.
+fn message_to_change(
     db: &Database,
-    cfg: &VoidConfig,
-    params: EditParams<'_>,
-) -> anyhow::Result<String> {
-    let agent = AgentContext::detect();
-    guard::ensure_agent_may_send(cfg, &agent, "slack edit")?;
-
-    let msg = resolve_message(db, params.message_id)?;
+    message_id: &str,
+    verb: &str,
+) -> anyhow::Result<(Message, Conversation, &'static str)> {
+    let msg = resolve_message(db, message_id)?;
     journal::message(0, &msg);
-
-    if msg.connector != "slack" {
-        anyhow::bail!(
-            "Message {} is from connector '{}', not slack.",
-            params.message_id,
-            msg.connector
-        );
+    ensure_not_deleted(&msg)?;
+    let plugin = connectors::by_id(&msg.connector)
+        .ok_or_else(|| anyhow::anyhow!("void cannot {verb} messages of {}", msg.connector))?;
+    let name = service_name(plugin);
+    if let Err(why) = plugin.message_changes {
+        anyhow::bail!("void cannot {verb} {name} messages: {why}");
     }
-
+    match written_by_me(&msg) {
+        Some(true) => {}
+        Some(false) => anyhow::bail!(
+            "message {} is not yours: void can only {verb} messages you sent",
+            msg.id
+        ),
+        None => anyhow::bail!(
+            "void does not know message {} as yours: it can only {verb} messages you sent",
+            msg.id
+        ),
+    }
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
+    Ok((msg, conv, name))
+}
 
+/// Give a message the user sent a new text, on the service then in the store.
+/// Returns the message as it was.
+///
+/// Guarded like a send: people read what an agent writes there.
+pub async fn edit(
+    db: &Database,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    params: EditParams<'_>,
+) -> anyhow::Result<Message> {
+    let agent = AgentContext::detect();
+    guard::ensure_agent_may_send(cfg, &agent, params.action)?;
+
+    let (msg, conv, name) = message_to_change(db, params.message_id, "edit")?;
     let recipient = conversation_recipient(&conv);
     journal::recipient(&recipient.display());
-    guard::check_recipients(cfg, &agent, "slack edit", &[recipient])?;
+    guard::check_recipients(cfg, &agent, params.action, &[recipient])?;
+    anyhow::ensure!(
+        !params.message.trim().is_empty(),
+        "the new text is empty: use `void delete` to take the message back"
+    );
 
-    // The message's own workspace unless told otherwise, so multi-workspace
-    // configs edit with the right token.
-    let connection = params.connection.unwrap_or(&msg.connection_id);
-    let connector = connector_factory::build_slack_connector(Some(connection), cfg)?;
-    connector
-        .edit_message(&conv.external_id, &msg.external_id, params.message)
-        .await
+    let connection = connection_to_change(cfg, &msg, params.connection, name)?;
+    let outgoing = mentions::render_edit(&msg, params.message);
+    mentions::warn(&outgoing.warnings);
+    let request = EditRequest {
+        external_id: msg.external_id.clone(),
+        conversation_external_id: conv.external_id,
+        sent_at: msg.timestamp,
+        media_type: msg.media_type.clone(),
+        text: outgoing.text.clone(),
+    };
+    let edited = via_daemon_or_direct(
+        Daemon::for_connection(store_path, connection),
+        || void_whatsapp::rpc::edit(store_path, &connection.id, request.clone()),
+        || async {
+            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+            conn.edit(&request).await
+        },
+    )
+    .await?;
+    let body = edited.body.unwrap_or(outgoing.text);
+    // The service took this edit just now: it is later than the stored one,
+    // whatever the clocks say.
+    let at = edited
+        .at
+        .unwrap_or_else(unix_now)
+        .max(msg.edited_at().unwrap_or(0));
+    let change = MessageChange::Edited {
+        body,
+        at,
+        // The connector of WhatsApp edits without mentions. The others say
+        // them in the text, or send the new version.
+        mentions: (msg.connector == void_whatsapp::CONNECTOR_ID).then(Vec::new),
+    };
+    warn_if_not_stored(&msg.id, db.change_stored_message(&msg.id, &change));
+    Ok(msg)
+}
+
+/// Delete a message the user sent, on the service then in the store, where a
+/// tombstone stays. Returns the message as it was.
+pub async fn delete(
+    db: &Database,
+    cfg: &VoidConfig,
+    store_path: &Path,
+    params: DeleteParams<'_>,
+) -> anyhow::Result<Message> {
+    let agent = AgentContext::detect();
+    guard::ensure_agent_may_delete(cfg, &agent)?;
+
+    let (msg, conv, _) = message_to_change(db, params.message_id, "delete")?;
+    let recipient = conversation_recipient(&conv);
+    journal::recipient(&recipient.display());
+    guard::check_delete(cfg, &agent, recipient)?;
+
+    let connection = connection_of_message(cfg, &msg)?;
+    let request = DeleteRequest {
+        external_id: msg.external_id.clone(),
+        conversation_external_id: conv.external_id,
+        sent_at: msg.timestamp,
+        for_me: params.for_me,
+    };
+    via_daemon_or_direct(
+        Daemon::for_connection(store_path, connection),
+        || void_whatsapp::rpc::delete(store_path, &connection.id, request.clone()),
+        || async {
+            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+            conn.delete(&request).await
+        },
+    )
+    .await?;
+    warn_if_not_stored(&msg.id, db.mark_message_deleted(&msg.id, unix_now()));
+    Ok(msg)
+}
+
+/// The service accepted the change, so a failure to store it is only
+/// reported: failing the command would make its caller do it again.
+fn warn_if_not_stored(message_id: &str, stored: Result<ChangeOutcome, DbError>) {
+    if let Err(e) = stored {
+        warn!(message_id, error = %e, "failed to store a change of a message");
+        eprintln!("Warning: the change was made on the service but not stored: {e}");
+    }
 }
 
 pub async fn forward(
@@ -700,6 +1016,7 @@ pub async fn forward(
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
+    ensure_not_deleted(&msg)?;
     if params.comment.is_some() {
         check_comment_supported(&msg.connector)?;
     }
@@ -719,8 +1036,15 @@ pub async fn forward(
 
     let connection = connection_of_message(cfg, &msg)?;
 
+    let comment = params
+        .comment
+        .map(|c| mentions::plain_comment(&msg.connector, c))
+        .transpose()?;
+    if let Some(comment) = &comment {
+        mentions::warn(&comment.warnings);
+    }
     let options = void_core::connector::ForwardOptions {
-        comment: params.comment,
+        comment: comment.as_ref().map(|c| c.text.as_str()),
         append_signature: params.signature,
         signature_from: params.signature_from,
         cc: params.cc,
@@ -815,11 +1139,13 @@ pub fn mute(
             let changed = if mute {
                 cfg.add_ignore_conversation(&conv.connection_id, conv.external_id.clone())
             } else {
-                cfg.remove_ignore_conversation(
-                    &conv.connection_id,
-                    &conv.external_id,
-                    conv.name.as_deref(),
-                )
+                let name = conv.name.as_deref();
+                let mut removed =
+                    cfg.remove_ignore_conversation(&conv.connection_id, &conv.external_id, name);
+                if let Some(id) = db.merged_external_id(&conv.connection_id, &conv.external_id)? {
+                    removed |= cfg.remove_ignore_conversation(&conv.connection_id, &id, None);
+                }
+                removed
             };
             config_changed |= changed;
             affected_connections.insert(conv.connection_id.clone());
@@ -954,7 +1280,8 @@ fn conversation_for_send(
 
 /// Map `#name` to the external id of the conversation with that exact name,
 /// restricted to `connection_id` when given (two Slack workspaces can both have
-/// `#general`). Anything else, or an unknown name, is passed through.
+/// `#general`). Anything else, or an unknown name, is passed through. A name
+/// that several conversations have is an error: one of them is someone else.
 fn resolve_channel_name(
     db: &Database,
     to: &str,
@@ -964,15 +1291,19 @@ fn resolve_channel_name(
     let Some(name) = to.strip_prefix('#') else {
         return Ok(to.to_string());
     };
-    let found = db
-        .find_conversations_by_name_contains(name, Some(connector_type))?
-        .into_iter()
-        .find(|c| {
-            c.name.as_deref() == Some(name) && connection_id.is_none_or(|id| c.connection_id == id)
-        });
-    Ok(found
-        .map(|c| c.external_id)
-        .unwrap_or_else(|| to.to_string()))
+    let mut found = db.find_conversations_named(name, connector_type)?;
+    found.retain(|c| connection_id.is_none_or(|id| c.connection_id == id));
+    match found.as_slice() {
+        [] => Ok(to.to_string()),
+        [one] => Ok(one.external_id.clone()),
+        several => {
+            let ids: Vec<&str> = several.iter().map(|c| c.id.as_str()).collect();
+            anyhow::bail!(
+                "several conversations are named \"{name}\": use --conversation with one of {}",
+                ids.join(", ")
+            )
+        }
+    }
 }
 
 /// Resolve `#channel-name` to a channel ID using the local database, or map a
@@ -1095,15 +1426,15 @@ async fn archive_by_ids(
 /// Results of a batch write, one row per item in order, noted in the hook
 /// journal as they come.
 #[derive(Default)]
-struct Batch(Vec<Value>);
+pub(super) struct Batch(Vec<Value>);
 
 impl Batch {
-    fn push(&mut self, row: Value) {
+    pub(super) fn push(&mut self, row: Value) {
         journal::batch_row(self.0.len(), &row);
         self.0.push(row);
     }
 
-    fn envelope(self) -> Value {
+    pub(super) fn envelope(self) -> Value {
         batch_envelope(self.0)
     }
 }
@@ -1229,7 +1560,7 @@ fn warn_if_no_daemon(store_path: &Path) {
     if !is_daemon_running(store_path) {
         eprintln!(
             "warning: the sync daemon is not running. Snoozed messages come back only while \
-             `void sync --daemon` runs."
+             `void sync start --daemon` runs."
         );
     }
 }
@@ -1399,12 +1730,12 @@ pub(crate) struct RemoteUpdate {
     error: Option<String>,
     /// Why it waits, and until when at least when that is known.
     waiting: Option<(Option<i64>, String)>,
-    /// A new message came before the archive.
-    overtaken: bool,
+    /// A new message came before the archive, or the read mark.
+    pub(super) overtaken: bool,
 }
 
 impl RemoteUpdate {
-    fn failed(error: String) -> Self {
+    pub(super) fn failed(error: String) -> Self {
         Self {
             error: Some(error),
             ..Self::default()
@@ -1419,6 +1750,11 @@ impl RemoteUpdate {
             }
             None => self.error = Some(error),
         }
+    }
+
+    /// The service has the change, or will.
+    pub(super) fn will_be_made(&self) -> bool {
+        self.error.is_none() && !self.overtaken
     }
 
     fn context(mut self, prefix: &str) -> Self {
@@ -1458,7 +1794,7 @@ impl RemoteUpdate {
         let missing = if is_daemon_running(store_path) {
             ""
         } else {
-            ", but it is not running: start it with `void sync --daemon`"
+            ", but it is not running: start it with `void sync start --daemon`"
         };
         Some(format!(
             "{reason}; `void sync` makes the change later{missing}"
@@ -1496,7 +1832,7 @@ pub(crate) fn local_time(ts: i64) -> Value {
     )
 }
 
-fn conversation_change(conv: &Conversation, kind: ChangeKind) -> NewChange {
+pub(super) fn conversation_change(conv: &Conversation, kind: ChangeKind) -> NewChange {
     NewChange {
         conversation_id: conv.id.clone(),
         connection_id: conv.connection_id.clone(),
@@ -1505,6 +1841,7 @@ fn conversation_change(conv: &Conversation, kind: ChangeKind) -> NewChange {
         data: None,
         archived_up_to: 0,
         from_inbox: false,
+        reaction: None,
     }
 }
 
@@ -1616,14 +1953,14 @@ fn check_gmail_options(
     match given {
         Some(flag) => anyhow::bail!(
             "{flag} is only supported for Gmail, not for {}",
-            service_name(connector)
+            name_of(connector)
         ),
         None => Ok(()),
     }
 }
 
 /// Name of a service in a sentence: "iMessage", not "iMessage (macOS)".
-fn service_name(connector: &str) -> &str {
+fn name_of(connector: &str) -> &str {
     let label = connectors::by_id(connector).map_or(connector, |p| p.menu_label);
     label.split_once(" (").map_or(label, |(name, _)| name)
 }
@@ -1639,13 +1976,13 @@ fn check_signature_from(signature: bool, signature_from: Option<&str>) -> anyhow
 /// `--at` schedules a plain Slack text message: refuse the options it would
 /// otherwise drop silently.
 fn reject_unschedulable(
-    file: Option<&str>,
+    files: &FileArgs,
     subject: Option<&str>,
     cc: Option<&str>,
     bcc: Option<&str>,
 ) -> anyhow::Result<()> {
     for (flag, value) in [
-        ("--file", file),
+        ("--file", files.file.first().map(String::as_str)),
         ("--subject", subject),
         ("--cc", cc),
         ("--bcc", bcc),
@@ -1815,11 +2152,34 @@ mod tests {
             name: None,
             kind: ConversationKind::Channel,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })
         .expect("seed conversation");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_message_is_not_reacted_to() {
+        let db = CoreDatabase::open_in_memory().unwrap();
+        db.upsert_conversation(&void_core::test_fixtures::make_conversation(
+            "c1",
+            "test-slack",
+            "C1",
+        ))
+        .unwrap();
+        db.upsert_message(&stub_message("m1", "c1", "1.1")).unwrap();
+        db.mark_message_deleted("m1", 1).unwrap();
+        let react = ReactParams {
+            message_id: "m1",
+            emoji: Some("eyes"),
+            remove: false,
+            connection: None,
+        };
+        let cfg = VoidConfig::default();
+        let dir = std::env::temp_dir();
+        let error = super::react(&db, &cfg, &dir, react).await.unwrap_err();
+        assert!(error.to_string().contains("was deleted"), "{error}");
     }
 
     fn stub_message(id: &str, conversation_id: &str, external_id: &str) -> Message {
@@ -2028,7 +2388,7 @@ mod tests {
             name: Some("Message yourself".into()),
             kind: ConversationKind::SelfChat,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })
@@ -2088,7 +2448,7 @@ type = "slack"
             name: Some(name.into()),
             kind: ConversationKind::Group,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })
@@ -2164,13 +2524,60 @@ type = "slack"
     }
 
     #[test]
+    fn unmute_forgets_the_conversation_merged_into_the_target() {
+        let db = test_db();
+        let mut cfg = two_account_config();
+        seed_conv(&db, "a-old", "slack-a", "slack", "old");
+        seed_conv(&db, "a-new", "slack-a", "slack", "new");
+        cfg.add_ignore_conversation("slack-a", "ext-a-old".into());
+        db.sync_ignore_conversations("slack-a", &["ext-a-old".into()])
+            .unwrap();
+        db.merge_conversation("a-old", "a-new").unwrap();
+        assert!(db.get_conversation("a-new").unwrap().unwrap().is_muted);
+
+        let dir = tempfile::tempdir().unwrap();
+        let params = MuteParams {
+            targets: &["a-new".into()],
+            unmute: true,
+            connection: None,
+            connector: None,
+        };
+        mute(&db, &mut cfg, &dir.path().join("config.toml"), params).unwrap();
+        assert!(!db.get_conversation("a-new").unwrap().unwrap().is_muted);
+        let slack = cfg.find_connection("slack-a").unwrap();
+        assert!(slack.ignore_conversations.is_empty());
+    }
+
+    /// More than ten names that contain it hid the exact one, and the text was
+    /// sent to "#dev" as it is.
+    #[test]
+    fn a_channel_name_is_found_among_many_that_contain_it() {
+        let db = test_db();
+        let cfg = two_account_config();
+        for n in 0..12 {
+            let id = format!("a-dev-{n}");
+            seed_conv(&db, &id, "slack-a", "slack", &format!("dev-{n}"));
+            db.touch_conversation(&id, 1_000).unwrap();
+        }
+        seed_conv(&db, "a-dev", "slack-a", "slack", "dev");
+        let send_to = |to| resolve_send(&db, &cfg, "slack", None, Some(to), None).map(|t| t.to);
+        assert_eq!(send_to("#dev").unwrap(), "ext-a-dev");
+        assert_eq!(send_to("#Dev").unwrap(), "#Dev");
+
+        seed_conv(&db, "a-dev-bis", "slack-a", "slack", "dev");
+        let err = send_to("#dev").unwrap_err().to_string();
+        assert!(err.contains("a-dev, a-dev-bis"), "{err}");
+    }
+
+    #[test]
     fn scheduled_send_refuses_options_it_would_drop() {
         let db = test_db();
         let cfg = VoidConfig::parse(
             "[[connections]]\nid = \"slack-a\"\ntype = \"slack\"\nuser_token = \"xoxp-1\"\napp_token = \"xapp-1\"\n",
         )
         .unwrap();
-        let params = |file, cc| SendParams {
+        let mentions = MentionArgs::default();
+        let params = |files, cc| SendParams {
             to: Some("C123"),
             conversation: None,
             via: "slack",
@@ -2181,19 +2588,27 @@ type = "slack"
             signature_from: None,
             cc,
             bcc: None,
-            file,
+            files,
             at: Some("2999-01-01 09:00"),
             priority: None,
             click: None,
             tags: &[],
+            mentions: &mentions,
         };
         let store = std::env::temp_dir();
-        let err = run(send(&db, &cfg, &store, params(Some("q3.pdf"), None)))
+        let (none, one) = (
+            FileArgs::default(),
+            FileArgs {
+                file: vec!["q3.pdf".into()],
+                ..Default::default()
+            },
+        );
+        let err = run(send(&db, &cfg, &store, params(&one, None)))
             .err()
             .expect("--file with --at is refused")
             .to_string();
         assert!(err.contains("--file cannot be combined with --at"), "{err}");
-        let err = run(send(&db, &cfg, &store, params(None, Some("x@y.z"))))
+        let err = run(send(&db, &cfg, &store, params(&none, Some("x@y.z"))))
             .err()
             .expect("--cc with --at is refused")
             .to_string();
@@ -2271,6 +2686,48 @@ type = "slack"
         ))
         .unwrap();
         assert_eq!((id.as_str(), calls.get()), ("rpc-id", 2));
+    }
+
+    /// R2-CH-8: the endpoint is back, the WhatsApp connection is not yet.
+    #[test]
+    fn a_daemon_that_is_not_connected_yet_is_waited_for() {
+        let (store, _lock) = locked_store();
+        let wa = std::sync::Arc::new(void_whatsapp::connector::WhatsAppConnector::new(
+            "wa",
+            "/nonexistent/wa.db",
+        ));
+        let calls = std::cell::Cell::new(0);
+        let id = run(via_daemon_or_direct(
+            daemon(store.path(), true),
+            || {
+                calls.set(calls.get() + 1);
+                let ready = calls.get() > 1;
+                let wa = std::sync::Arc::clone(&wa);
+                async move {
+                    if ready {
+                        return Ok("rpc-id".to_string());
+                    }
+                    // What the daemon answers.
+                    wa.send_via_sync("33612345678", MessageContent::from_text("hi"))
+                        .await
+                }
+            },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap();
+        assert_eq!((id.as_str(), calls.get()), ("rpc-id", 2));
+
+        // Still down at the end: its own error.
+        let down = "WhatsApp send aborted on connection 'wa': the connection has no live socket \
+                    (disconnected or reconnecting). Nothing was written to the socket, the \
+                    message was not sent.";
+        let err = run(via_daemon_or_direct::<String, _, _, _, _>(
+            daemon(store.path(), true),
+            || async { anyhow::bail!(down) },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap_err();
+        assert_eq!(err.to_string(), down);
     }
 
     #[test]

@@ -7,19 +7,23 @@
 //! reads rows appended since the previous one (catch-up after downtime is the
 //! first pass).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::mentions::Member;
+use void_core::models::{
+    Conversation, ConversationKind, Delivery, DeliveryStatus, Message, DELETED_AT, DELIVERY,
+    EDITED_AT,
+};
 use void_core::poll;
 use void_core::reactions::ReactionChange;
 
 use super::contacts::{ContactBook, Contacts};
-use super::store::{self, AttachmentKind, ImessageRow, StoreError};
+use super::store::{self, AttachmentKind, ImessageRow, OutgoingState, StoreError};
 use crate::CONNECTOR_ID;
 
 /// Rows per batch. Each batch is read, stored and checkpointed on its own, so
@@ -338,8 +342,31 @@ fn chat_handle(guid: &str) -> &str {
     guid.rsplit(';').next().unwrap_or(guid)
 }
 
+/// Who is in the chat `guid`, the user last.
+pub(super) fn members(
+    db_path: &Path,
+    guid: &str,
+    contacts: &Contacts,
+) -> anyhow::Result<Vec<Member>> {
+    let conn = store::open_read_only(db_path)?;
+    let handles = store::chat_members(&conn, guid)?
+        .ok_or_else(|| anyhow::anyhow!("the Messages store of this Mac has no such chat"))?;
+    let others = handles.into_iter().map(|id| Member {
+        name: contacts.name(&id).map(str::to_string),
+        id,
+        is_me: Some(false),
+        ..Member::default()
+    });
+    let me = Member {
+        id: OWN_SENDER.to_string(),
+        is_me: Some(true),
+        ..Member::default()
+    };
+    Ok(others.chain([me]).collect())
+}
+
 /// Sender of the messages sent from this account.
-const OWN_SENDER: &str = "me";
+pub(super) const OWN_SENDER: &str = "me";
 
 /// One pass: read everything past the cursor and store it, one batch at a
 /// time. Each batch runs on the blocking pool (SQLite calls must not hold an
@@ -382,6 +409,8 @@ async fn poll_once(
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             refresh_changed(&db, &id, &path, &contacts, now)?;
+            follow_reads(&db, &id, &path)?;
+            refresh_deliveries(&db, &id, &path)?;
             // Cosmetic: must not stop messages from being synced.
             if let Err(e) = drop_stored_decorations(&db, &id, &path, &contacts, &cancel) {
                 warn!(connection_id = %id, error = %e, "could not clean the attachments of stored messages");
@@ -601,7 +630,11 @@ fn plan_row(
     let conv_id = format!("im_{connection_id}_{conv_external}");
     let existing = match pending.get(&conv_id) {
         Some(conv) => Some(conv.clone()),
-        None => db.get_conversation(&conv_id)?,
+        // Without its count, to keep the one stored.
+        None => db.get_conversation(&conv_id)?.map(|conv| Conversation {
+            unread_count: None,
+            ..conv
+        }),
     };
     let mut conv = conversation_for(
         existing,
@@ -675,7 +708,7 @@ fn conversation_for(
                 ConversationKind::Dm
             },
             last_message_at: Some(row.date_unix),
-            unread_count: 0,
+            unread_count: row.is_read.map(|_| 0),
             is_muted: false,
             metadata: None,
         },
@@ -740,10 +773,14 @@ fn build_message(
             .collect();
     }
     if row.date_edited_unix > 0 {
-        metadata["edited_at"] = row.date_edited_unix.into();
+        metadata[EDITED_AT] = row.date_edited_unix.into();
     }
     if row.date_retracted_unix > 0 {
         metadata["retracted"] = true.into();
+        metadata[DELETED_AT] = row.date_retracted_unix.into();
+    }
+    if let Some(delivery) = delivery_of(&row.outgoing, row.date_unix).filter(|_| row.is_from_me) {
+        metadata[DELIVERY] = serde_json::json!(delivery);
     }
     if let Some(reactions) = previous.and_then(|m| m.get("reactions")) {
         metadata["reactions"] = reactions.clone();
@@ -775,6 +812,9 @@ fn build_message(
         metadata: Some(metadata),
         context_id: None,
         context: None,
+        is_from_me: Some(row.is_from_me),
+        is_read: row.is_read.filter(|_| !row.is_from_me),
+        mentions: None,
     }
 }
 
@@ -943,6 +983,102 @@ fn refresh_changed(
         db.set_sync_state(connection_id, edit_watermark_key(), &newest.to_string())?;
     }
     Ok(refreshed)
+}
+
+/// Newest unread messages looked at in each pass.
+const NEWEST_UNREAD: usize = 200;
+
+/// Follow what the user reads in Messages, and what they mark as unread: this
+/// changes `is_read` of rows the cursor is past.
+fn follow_reads(
+    db: &Database,
+    connection_id: &str,
+    db_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    /// Messages stored by a version that did not know `is_read`.
+    const LEARNT_KEY: &str = "imessage_read_state_learnt";
+    let learnt = db.get_sync_state(connection_id, LEARNT_KEY)?.is_some();
+    let conn = store::open_read_only(db_path)?;
+    let mut ids = db.unread_message_ids(connection_id, false)?;
+    if !learnt {
+        ids.extend(db.unread_message_ids(connection_id, true)?);
+    }
+    let prefix = external_id(connection_id, "");
+    let by_guid: std::collections::HashMap<&str, &str> = ids
+        .iter()
+        .filter_map(|(id, external)| Some((external.strip_prefix(&prefix)?, id.as_str())))
+        .collect();
+    let guids: Vec<&str> = by_guid.keys().copied().collect();
+    for (guid, is_read) in store::read_states(&conn, &guids)? {
+        db.set_message_read(by_guid[guid.as_str()], is_read)?;
+    }
+    for guid in store::newest_unread(&conn, NEWEST_UNREAD)? {
+        if by_guid.contains_key(guid.as_str()) {
+            continue;
+        }
+        let external = external_id(connection_id, &guid);
+        if let Some(message) = db.find_message_by_external_id(connection_id, &external)? {
+            if message.is_read == Some(true) {
+                db.set_message_read(&message.id, false)?;
+            }
+        }
+    }
+    if !learnt {
+        db.set_sync_state(connection_id, LEARNT_KEY, "1")?;
+    }
+    Ok(())
+}
+
+/// The status of a message the user sent at `sent_at`. `None` while Messages
+/// is still sending it.
+fn delivery_of(state: &OutgoingState, sent_at: i64) -> Option<Delivery> {
+    let time = |at: i64| (at > 0).then_some(at);
+    let (status, at) = if state.date_read_unix > 0 {
+        (DeliveryStatus::Read, time(state.date_read_unix))
+    } else if state.is_delivered || state.date_delivered_unix > 0 {
+        (DeliveryStatus::Delivered, time(state.date_delivered_unix))
+    } else if state.error != 0 {
+        (DeliveryStatus::Failed, None)
+    } else if state.is_sent {
+        (DeliveryStatus::Sent, time(sent_at))
+    } else {
+        return None;
+    };
+    Some(Delivery::new(status, at))
+}
+
+/// Follow the status of the user's latest messages, which changes after they
+/// were stored. Nothing dates every change, and a receipt can arrive late with
+/// an old date: what is compared is a digest of all of them, so a pass where
+/// none changed does not look at the stored messages.
+fn refresh_deliveries(
+    db: &Database,
+    connection_id: &str,
+    db_path: &std::path::Path,
+) -> anyhow::Result<usize> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    const DIGEST_KEY: &str = "imessage_delivery_digest";
+
+    let Some(cursor) = load_cursor(db, connection_id)? else {
+        return Ok(0);
+    };
+    let outgoing = store::fetch_outgoing(&store::open_read_only(db_path)?, cursor)?;
+    let mut hasher = DefaultHasher::new();
+    outgoing.hash(&mut hasher);
+    let digest = hasher.finish().to_string();
+    if db.get_sync_state(connection_id, DIGEST_KEY)?.as_deref() == Some(digest.as_str()) {
+        return Ok(0);
+    }
+    let current: Vec<_> = outgoing
+        .iter()
+        .filter_map(|(guid, sent_at, state)| {
+            let delivery = delivery_of(state, *sent_at)?;
+            Some((external_id(connection_id, guid), delivery))
+        })
+        .collect();
+    let changed = db.update_deliveries(connection_id, &current)?;
+    db.set_sync_state(connection_id, DIGEST_KEY, &digest)?;
+    Ok(changed)
 }
 
 /// Write `row` again over the message already stored for it. Returns `false`

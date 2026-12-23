@@ -231,7 +231,6 @@ fn services_without_reactions_are_errors() {
     for (kind, name) in [
         ("imessage", "iMessage"),
         ("gmail", "Gmail"),
-        ("linkedin", "LinkedIn"),
         ("hackernews", "Hacker News"),
     ] {
         sb.append_config(&format!(

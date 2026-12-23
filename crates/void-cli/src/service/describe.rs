@@ -42,15 +42,22 @@ pub fn path(command: &Command) -> &'static str {
         Command::Conversations(_) => "conversations",
         Command::Messages(_) => "messages",
         Command::Message(_) => "message",
+        Command::Watch(_) => "watch",
         Command::Contacts(_) => "contacts",
+        Command::Me => "me",
         Command::Channels(_) => "channels",
+        Command::Members(_) => "members",
         Command::Search(_) => "search",
         Command::Send(_) => "send",
         Command::Reply(_) => "reply",
         Command::React(_) => "react",
+        Command::Edit(_) => "edit",
+        Command::Delete(_) => "delete",
         Command::Forward(_) => "forward",
         Command::Download(_) => "download",
         Command::Avatar(_) => "avatar",
+        Command::Read(_) => "read",
+        Command::Unread(_) => "unread",
         Command::Archive(_) => "archive",
         Command::Unarchive(_) => "unarchive",
         Command::Snooze(a) if a.is_list() => "snooze list",
@@ -69,6 +76,7 @@ pub fn path(command: &Command) -> &'static str {
             Gmail::Labels(_) => "gmail labels",
             Gmail::Label(_) => "gmail label",
             Gmail::BatchModify(_) => "gmail batch-modify",
+            Gmail::Unsubscribe(_) => "gmail unsubscribe",
             Gmail::Drafts(_) => "gmail draft list",
             Gmail::Draft(d) => match &d.action {
                 DraftAction::List(_) => "gmail draft list",
@@ -162,6 +170,18 @@ pub fn known_command(name: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
+/// When a message is sent and whom it notifies.
+fn sending(
+    at: &Option<String>,
+    mentions: &crate::service::mentions::MentionArgs,
+) -> Option<String> {
+    let parts = [
+        at.as_ref().map(|at| format!("at {at}")),
+        mentions.describe(),
+    ];
+    join(&parts.into_iter().flatten().collect::<Vec<_>>())
+}
+
 fn config_request(command: &Command) -> Option<crate::commands::config::Request> {
     match command {
         Command::Config(a) => Some(a.request()),
@@ -191,6 +211,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             ..rest
         }]
     };
+    // One per message sent, see `service::attach`.
+    let several =
+        |count: usize, action: &str, rest: HookAction| vec![one(action, rest); count].concat();
     let each_message = |action: &str, ids: &[String], detail: Option<String>| {
         ids.iter()
             .map(|id| HookAction {
@@ -227,7 +250,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
     };
 
     match command {
-        Command::Send(a) => one(
+        Command::Send(a) => several(
+            a.files
+                .max_messages(crate::connectors::by_alias_or_id(&a.via).and_then(|p| p.files)),
             "send",
             HookAction {
                 conversation_id: a.recipient.conversation.clone(),
@@ -239,15 +264,16 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                         .collect::<Vec<_>>(),
                 ),
                 subject: a.subject.clone(),
-                detail: a.at.as_ref().map(|at| format!("at {at}")),
+                detail: sending(&a.at, &a.mentions),
                 ..Default::default()
             },
         ),
-        Command::Reply(a) => one(
+        Command::Reply(a) => several(
+            a.files.max_messages(None),
             "reply",
             HookAction {
                 message_id: Some(a.message_id.clone()),
-                detail: a.at.as_ref().map(|at| format!("at {at}")),
+                detail: sending(&a.at, &a.mentions),
                 ..Default::default()
             },
         ),
@@ -263,7 +289,24 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 ..Default::default()
             },
         ),
+        Command::Edit(a) => one(
+            "edit",
+            HookAction {
+                message_id: Some(a.message_id.clone()),
+                ..Default::default()
+            },
+        ),
+        Command::Delete(a) => one(
+            "delete",
+            HookAction {
+                message_id: Some(a.message_id.clone()),
+                detail: a.for_me.then(|| "for me".into()),
+                ..Default::default()
+            },
+        ),
         Command::Forward(a) => forward(a.clone()),
+        Command::Read(a) => each_message("read", &a.ids, None),
+        Command::Unread(a) => each_message("unread", &a.ids, None),
         Command::Archive(a) => match &a.before {
             Some(before) => one(
                 "archive",
@@ -298,6 +341,15 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             Gmail::BatchModify(l) => {
                 each_message("label", &l.message_ids, labels(&l.add, &l.remove))
             }
+            Gmail::Unsubscribe(u) if u.dry_run => Vec::new(),
+            // The messages archived with it are added as they are known.
+            Gmail::Unsubscribe(u) => one(
+                "unsubscribe",
+                HookAction {
+                    message_id: Some(u.message_id.clone()),
+                    ..Default::default()
+                },
+            ),
             Gmail::Draft(d) => match &d.action {
                 DraftAction::List(_) => Vec::new(),
                 DraftAction::Create(c) => one(
@@ -363,7 +415,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 "send",
                 HookAction {
                     recipient: Some(s.channel.clone()),
-                    detail: Some(format!("at {}", s.at)),
+                    detail: sending(&Some(s.at.clone()), &s.mentions),
                     ..Default::default()
                 },
             ),
@@ -482,8 +534,11 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
         | Command::Conversations(_)
         | Command::Messages(_)
         | Command::Message(_)
+        | Command::Watch(_)
         | Command::Contacts(_)
+        | Command::Me
         | Command::Channels(_)
+        | Command::Members(_)
         | Command::Search(_)
         | Command::Download(_)
         | Command::Avatar(_)
@@ -540,13 +595,19 @@ mod tests {
         ("conversations", "conversations", &[]),
         ("messages c1", "messages", &[]),
         ("message m1", "message", &[]),
+        ("watch", "watch", &[]),
         ("contacts", "contacts", &[]),
+        ("me", "me", &[]),
         ("channels", "channels", &[]),
+        ("members c1", "members", &[]),
         ("search x", "search", &[]),
         ("send --via slack --to C1 --message x", "send", &["send"]),
         ("reply m1 --message x", "reply", &["reply"]),
         ("react m1 --emoji eyes", "react", &["react"]),
         ("react m1 --remove", "react", &["react"]),
+        ("edit m1 --message x", "edit", &["edit"]),
+        ("delete m1", "delete", &["delete"]),
+        ("delete m1 --for-me", "delete", &["delete"]),
         ("forward m1 --to a@x.com", "forward", &["forward"]),
         ("gmail forward m1 --to a@x.com", "forward", &["forward"]),
         ("slack forward m1 --to C1", "forward", &["forward"]),
@@ -571,6 +632,8 @@ mod tests {
         ),
         ("gmail attachment m1 a1 --out -", "download", &[]),
         ("avatar void-avatar:x --out -", "avatar", &[]),
+        ("read m1 c1", "read", &["read", "read"]),
+        ("unread m1", "unread", &["unread"]),
         ("archive m1 m2", "archive", &["archive", "archive"]),
         ("archive --before 2024-01-01", "archive", &["archive"]),
         ("unarchive m1 m2", "unarchive", &["unarchive", "unarchive"]),
@@ -592,6 +655,12 @@ mod tests {
             "gmail batch-modify",
             &["label", "label"],
         ),
+        (
+            "gmail unsubscribe m1 --archive-all",
+            "gmail unsubscribe",
+            &["unsubscribe"],
+        ),
+        ("gmail unsubscribe m1 --dry-run", "gmail unsubscribe", &[]),
         ("gmail drafts", "gmail draft list", &[]),
         (
             "gmail draft create --to a@x.com --subject s --body b",
@@ -709,6 +778,7 @@ mod tests {
             "reply m1 --message SECRET",
             "forward m1 --to a@x.com --comment SECRET",
             "slack edit m1 --message SECRET",
+            "edit m1 --message SECRET",
             "gmail draft create --to a@x.com --subject s --body SECRET",
             "calendar create --title t --start 2099-01-01 --description SECRET",
             "calendar respond e1 --status declined --comment SECRET",

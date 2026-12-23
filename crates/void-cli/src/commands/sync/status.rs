@@ -78,8 +78,10 @@ fn build_connection_status(
         .fold(
             std::collections::HashMap::<String, serde_json::Map<String, serde_json::Value>>::new(),
             |mut map, (conn_id, key, value)| {
-                // Thousands of links, listed by `void slack emoji`.
-                if key == void_slack::connector::EMOJI_KEY {
+                // Thousands of links, listed by `void slack emoji`, and as many
+                // names and members.
+                if key == void_slack::connector::EMOJI_KEY || void_core::db::is_directory_key(&key)
+                {
                     return map;
                 }
                 map.entry(conn_id)

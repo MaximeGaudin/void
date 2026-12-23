@@ -5,6 +5,10 @@ use wa_rs::types::message::MessageSource;
 use wa_rs::Jid;
 use wa_rs_binary::jid::JidExt;
 
+use void_core::db::Database;
+use void_core::models::Identity;
+
+use super::jid_alias;
 use super::send::{normalize_phone, parse_jid};
 
 pub const SELF_CHAT_DISPLAY_NAME: &str = "Message yourself";
@@ -64,6 +68,19 @@ impl OwnIdentity {
         self.is_self_chat(target) || self.is_own_address(target)
     }
 
+    /// Remember my ids in the store, and say who sent the messages stored
+    /// before they were known.
+    pub fn save(&self, db: &Database, connection_id: &str) {
+        let ids = [&self.phone_jid, &self.lid_jid].into_iter().flatten();
+        let me = Identity::new(ids.cloned());
+        if me.ids.is_empty() {
+            return;
+        }
+        if let Err(e) = db.learn_identity(connection_id, crate::CONNECTOR_ID, &me) {
+            tracing::warn!(connection_id, error = %e, "cannot record my own WhatsApp ids");
+        }
+    }
+
     /// The `sender` stored for my own messages, whichever path stored them
     /// (history, live from the phone, sent by void): my LID, else my phone
     /// JID, else the connection id.
@@ -72,6 +89,30 @@ impl OwnIdentity {
             .clone()
             .or_else(|| self.phone_jid.clone())
             .unwrap_or_else(|| connection_id.to_string())
+    }
+
+    /// The JID the notes to self are stored under, when `chat_jid` is their
+    /// chat. WhatsApp names it by my LID or by my phone number; void files it
+    /// under the LID, unless it only has a conversation under the number.
+    pub(super) fn stored_self_chat(
+        &self,
+        db: &Database,
+        connection_id: &str,
+        chat_jid: &str,
+    ) -> Option<String> {
+        if self.is_self_chat(chat_jid) {
+            return Some(chat_jid.to_string());
+        }
+        let lid = self
+            .self_chat_jid()
+            .filter(|_| self.is_own_address(chat_jid))?;
+        let exists = |jid| jid_alias::conversation_exists(db, connection_id, jid);
+        let jid = if exists(chat_jid) && !exists(lid) {
+            chat_jid
+        } else {
+            lid
+        };
+        Some(jid.to_string())
     }
 
     pub fn self_chat_jid(&self) -> Option<&str> {

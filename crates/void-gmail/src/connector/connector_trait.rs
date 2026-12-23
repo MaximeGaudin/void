@@ -25,14 +25,15 @@ const FULL_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 use void_core::connector::{Connector, ForwardOptions};
 use void_core::db::Database;
 use void_core::models::*;
+use void_core::read_state::ReadRequest;
 
 use crate::api::GmailApiClient;
 use crate::auth;
 use crate::CONNECTOR_ID;
 
 use super::compose::{
-    apply_signature_to_forward, build_forward_body, compose_rfc2822_ex,
-    compose_rfc2822_with_attachment, ComposeRecipients, ComposeSignature,
+    apply_signature_to_forward, attachments_of, build_forward_body, compose_rfc2822_ex,
+    compose_rfc2822_with_attachments, ComposeRecipients, ComposeSignature,
 };
 use super::sync::Refresh;
 use super::GmailConnector;
@@ -72,7 +73,7 @@ impl Connector for GmailConnector {
 
         let cache = auth::authorize_interactive(&creds, Some(&self.setup_scopes())).await?;
         cache.save(&token_path)?;
-        self.invalidate_token();
+        self.token.forget();
 
         let api = GmailApiClient::new(&cache.access_token)
             .with_store_limiter(&self.store_path, &self.config_id);
@@ -171,7 +172,6 @@ impl Connector for GmailConnector {
             MessageContent::File {
                 path,
                 caption,
-                mime_type,
                 subject,
                 ..
             } => {
@@ -183,7 +183,7 @@ impl Connector for GmailConnector {
                 let body =
                     super::api_methods::maybe_append_signature(self, &body, signature).await?;
                 info!(recipient = %to, subject = %subject, "sending Gmail message with attachment");
-                compose_rfc2822_with_attachment(
+                compose_rfc2822_with_attachments(
                     ComposeRecipients {
                         to,
                         cc: content.cc(),
@@ -191,8 +191,7 @@ impl Connector for GmailConnector {
                     },
                     subject,
                     &body,
-                    path,
-                    mime_type.as_deref(),
+                    &attachments_of(&content)?,
                     None,
                     None,
                 )?
@@ -207,15 +206,22 @@ impl Connector for GmailConnector {
         Ok(message_id)
     }
 
-    async fn mark_read(
+    async fn fetch_thread(
         &self,
-        external_id: &str,
-        _conversation_external_id: &str,
-    ) -> anyhow::Result<()> {
-        info!(message_id = %external_id, "marking Gmail message as read");
-        let api = self.get_client().await?;
-        api.modify_message(external_id, &[], &["UNREAD"]).await?;
-        Ok(())
+        db: &Database,
+        message: &Message,
+    ) -> anyhow::Result<void_core::connector::FetchedThread> {
+        self.read_thread(db, message).await
+    }
+
+    async fn mark_read(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.change_unread(request, false).await?;
+        Ok(None)
+    }
+
+    async fn mark_unread(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
+        self.change_unread(request, true).await?;
+        Ok(None)
     }
 
     async fn archive(
@@ -417,16 +423,11 @@ impl GmailConnector {
                     None,
                 )?
             }
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
+            MessageContent::File { caption, .. } => {
                 let body = caption.clone().unwrap_or_default();
                 let body =
                     super::api_methods::maybe_append_signature(self, &body, signature).await?;
-                compose_rfc2822_with_attachment(
+                compose_rfc2822_with_attachments(
                     ComposeRecipients {
                         to: &target.to,
                         cc: content.cc(),
@@ -434,8 +435,7 @@ impl GmailConnector {
                     },
                     &subject,
                     &body,
-                    path,
-                    mime_type.as_deref(),
+                    &attachments_of(&content)?,
                     in_reply_to.as_deref(),
                     references,
                 )?
@@ -469,6 +469,7 @@ impl GmailConnector {
                 true
             }
             Err(e) => {
+                self.note_refusal(&e);
                 warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
                 false
             }
@@ -503,6 +504,7 @@ impl GmailConnector {
                         refresh.due = due;
                     }
                     Err(e) => {
+                        self.note_refusal(&e);
                         warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
                         last_wake = SystemTime::now();
                         period = poll;

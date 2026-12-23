@@ -20,16 +20,16 @@ mod tests;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus, Message, MessageContent};
+use void_core::mentions::Member;
+use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 use void_core::poll::PollHealth;
 use void_core::remote_changes::ApplyChange;
 
-use self::changes::UnipileAnswers;
+use self::changes::UnipileChanges;
 use crate::api::UnipileClient;
 use crate::error::LinkedInError;
 use crate::CONNECTOR_ID;
@@ -83,12 +83,19 @@ impl LinkedInConnector {
         UnipileClient::new(&self.dsn, &self.api_key)
     }
 
-    /// How to answer an invitation.
+    /// How to answer an invitation, react, or mark as read.
     pub fn changes(&self) -> Box<dyn ApplyChange> {
-        Box::new(UnipileAnswers {
+        Box::new(UnipileChanges {
             client: self.client(),
             account_id: self.account_id.clone(),
         })
+    }
+
+    /// Not the comments of a post, nor an invitation.
+    fn is_chat(&self, conversation: &str) -> bool {
+        conversation.starts_with(&format!("linkedin_{}_", self.config_id))
+            && !send::is_post_conversation(conversation)
+            && !invitations::is_invitation(&self.config_id, conversation)
     }
 
     pub async fn download_media(
@@ -100,16 +107,15 @@ impl LinkedInConnector {
     }
 }
 
-/// Mark a message of the user as such: hooks do not run for it, and
-/// `void search --from-me` finds it.
-fn mark_own(message: &mut Message) {
-    let metadata = message.metadata.get_or_insert_with(|| json!({}));
-    metadata["is_from_me"] = true.into();
-}
+const NOT_A_MESSAGE: &str =
+    "void reacts to the messages of LinkedIn conversations, not to comments or invitations";
 
 fn hours_to_secs(hours: u64) -> i64 {
     i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX)
 }
+
+/// Pages of members read of one chat; a LinkedIn group has 300 people at most.
+const MAX_MEMBER_PAGES: usize = 4;
 
 #[async_trait]
 impl Connector for LinkedInConnector {
@@ -201,7 +207,7 @@ impl Connector for LinkedInConnector {
         let chat_id = send::chat_id_from_conv_external(&self.config_id, to)
             .unwrap_or_else(|_| to.to_string());
         let msg_id = client
-            .send_message_in_chat(&chat_id, text, file)
+            .send_message_in_chat(&chat_id, text, file, None)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(msg_id)
@@ -211,7 +217,7 @@ impl Connector for LinkedInConnector {
         &self,
         message_id: &str,
         content: MessageContent,
-        _in_thread: bool,
+        in_thread: bool,
     ) -> anyhow::Result<String> {
         let (conv_ext_id, msg_ext_id) = void_core::models::parse_reply_id(message_id)?;
         invitations::refuse_message(&self.config_id, &conv_ext_id)?;
@@ -242,11 +248,54 @@ impl Connector for LinkedInConnector {
         }
 
         let chat_id = send::chat_id_from_conv_external(&self.config_id, &conv_ext_id)?;
+        let quoted = in_thread
+            .then(|| send::chat_id_from_conv_external(&self.config_id, &msg_ext_id))
+            .transpose()?;
         let msg_id = self
             .client()
-            .send_message_in_chat(&chat_id, text, file)
+            .send_message_in_chat(&chat_id, text, file, quoted.as_deref())
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(msg_id)
+    }
+
+    fn deferred_read(&self, conversation: &str) -> Option<Box<dyn ApplyChange>> {
+        self.is_chat(conversation).then(|| self.changes())
+    }
+
+    /// Asked to Unipile, which keeps the chats: LinkedIn is not involved.
+    async fn members(&self, conversation: &str) -> anyhow::Result<Vec<Member>> {
+        invitations::refuse_message(&self.config_id, conversation)?;
+        if send::is_post_conversation(conversation) {
+            anyhow::bail!("a LinkedIn post has no members");
+        }
+        let chat_id = send::chat_id_from_conv_external(&self.config_id, conversation)?;
+        let client = self.client();
+        let mut members = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_MEMBER_PAGES {
+            let page = client
+                .list_chat_attendees(&chat_id, cursor.as_deref())
+                .await?;
+            members.extend(page.items.into_iter().map(|a| Member {
+                is_me: a.is_me(),
+                handle: a.profile_url.as_deref().and_then(native::public_id),
+                id: a.provider_id,
+                name: a.name,
+                avatar_url: a.picture_url,
+            }));
+            cursor = page.cursor.filter(|c| !c.is_empty());
+            if cursor.is_none() {
+                return Ok(members);
+            }
+        }
+        anyhow::bail!("this LinkedIn chat has too many members: void does not list them")
+    }
+
+    fn deferred_reactions(&self, conversation: &str) -> anyhow::Result<Box<dyn ApplyChange>> {
+        if !self.is_chat(conversation) {
+            anyhow::bail!("{NOT_A_MESSAGE}");
+        }
+        Ok(self.changes())
     }
 }

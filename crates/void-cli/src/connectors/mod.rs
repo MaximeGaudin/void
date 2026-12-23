@@ -36,6 +36,27 @@ pub struct SetupCtx<'a> {
     pub add_only: bool,
 }
 
+/// See [`ConnectorPlugin::files`].
+#[derive(Debug, Clone, Copy)]
+pub struct FileLimits {
+    /// Most files in one message. More are sent in several messages.
+    pub per_message: usize,
+    /// Largest file, or `None` when the service does not say.
+    pub max_bytes: Option<u64>,
+    /// `max_bytes` is for all the files of a message together.
+    pub total: bool,
+}
+
+impl FileLimits {
+    pub const fn one_per_message(max_bytes: Option<u64>) -> Self {
+        Self {
+            per_message: 1,
+            max_bytes,
+            total: false,
+        }
+    }
+}
+
 /// See [`ConnectorPlugin::reauth_prompt`].
 pub type ReauthPromptFn = fn(&mut ConnectionConfig) -> anyhow::Result<()>;
 
@@ -53,8 +74,22 @@ pub struct ConnectorPlugin {
     pub default_poll_interval_secs: Option<u64>,
     pub reply_id_style: ReplyIdStyle,
     pub supports_scheduling: bool,
-    /// The connector implements `Connector::react`.
+    /// What files `send` and `reply` may attach; `None`: none.
+    pub files: Option<FileLimits>,
+    /// The connector implements `Connector::react`, or `deferred_reactions`.
     pub supports_reactions: bool,
+    /// The connector implements `Connector::mark_read`, or `deferred_read`.
+    pub supports_read: bool,
+    /// The connector implements `Connector::mark_unread`.
+    pub supports_unread: bool,
+    /// Whether the connector implements `Connector::edit` and
+    /// `Connector::delete`; `Err` says in a sentence why it cannot.
+    pub message_changes: Result<(), &'static str>,
+    /// Reactions and read marks go through `Connector::deferred_reactions` and
+    /// `Connector::deferred_read`, and quoted replies
+    /// through `Connector::reply_quoting`. They need the store, so the command
+    /// makes them itself instead of asking the daemon.
+    pub writes_from_store: bool,
     /// Asks the user for new credentials during "Re-authenticate a
     /// connection" and stores them in the connection's settings. `None`:
     /// the generic flow (OAuth, pairing) re-runs authentication.
@@ -72,7 +107,7 @@ pub struct ConnectorPlugin {
 impl ConnectorPlugin {
     /// Defaults for the optional parts of a plugin, for struct-update syntax
     /// in `inventory::submit!` (`..ConnectorPlugin::DEFAULTS`): no session
-    /// files, no settings to validate, nothing extra to show, no scheduling or reactions,
+    /// files, no settings to validate, nothing extra to show, no scheduling, reactions or changes to sent messages,
     /// no daemon RPC, generic re-authentication. `id`, `aliases`,
     /// `menu_label`, `badge`, `build` and `setup` must always be given.
     pub const DEFAULTS: ConnectorPlugin = ConnectorPlugin {
@@ -83,7 +118,12 @@ impl ConnectorPlugin {
         default_poll_interval_secs: None,
         reply_id_style: ReplyIdStyle::MsgOnly,
         supports_scheduling: false,
+        files: None,
         supports_reactions: false,
+        supports_read: false,
+        supports_unread: false,
+        message_changes: Err("void has no way to do it on this service"),
+        writes_from_store: false,
         reauth_prompt: None,
         reauth: None,
         session_files: |_, _| Vec::new(),

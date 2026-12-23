@@ -1,12 +1,17 @@
 //! Shared business logic for CLI commands and the upcoming MCP server.
 
+pub mod attach;
 pub mod container;
 pub mod describe;
 pub mod exec;
 pub mod guard;
 pub mod health;
 pub mod journal;
+pub mod members;
+pub mod mentions;
+pub mod read_state;
 pub mod reads;
+pub mod threads;
 pub mod writes;
 
 use serde_json::Value;

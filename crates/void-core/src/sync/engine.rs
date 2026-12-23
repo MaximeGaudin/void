@@ -63,11 +63,6 @@ impl SyncEngine {
     /// ([`ShutdownHandler`](super::ShutdownHandler)): between two runs, nobody
     /// would listen to them.
     pub async fn run_supervised(&self, cancel: CancellationToken, _lock: &FileLock) {
-        if self.connectors.is_empty() {
-            warn!("no connectors configured, nothing to sync");
-            return;
-        }
-
         info!(
             "starting supervised sync for {} connector(s)",
             self.connectors.len()
@@ -108,6 +103,8 @@ impl SyncEngine {
         for handle in handles {
             handle.await.ok();
         }
+        // Without connectors, snoozes still end.
+        cancel.cancelled().await;
         wake_loop.abort();
 
         info!("all syncs stopped");
@@ -115,7 +112,7 @@ impl SyncEngine {
 }
 
 /// sync_state key holding the supervisor's view of a connector, shown by
-/// `void sync --status`.
+/// `void sync status`.
 pub const SUPERVISOR_STATUS_KEY: &str = "supervisor_status";
 
 fn lock(unhealthy: &Unhealthy) -> MutexGuard<'_, HashSet<String>> {
@@ -142,6 +139,11 @@ async fn supervise_connector(
     let connection_id = conn.connection_id().to_string();
     let connector_type = conn.connector_type();
     let name = format!("{connector_type}:{connection_id}");
+    if let Some(identity) = conn.own_identity() {
+        if let Err(e) = db.learn_identity(&connection_id, &connector_type.to_string(), &identity) {
+            warn!(connection_id = %connection_id, error = %e, "cannot record the account's own ids");
+        }
+    }
     let status_db = Arc::clone(&db);
     let status_id = connection_id.clone();
     let mut failing_since: Option<i64> = None;
@@ -155,7 +157,14 @@ async fn supervise_connector(
             async move {
                 let id = conn.connection_id();
                 if lock(&unhealthy).contains(id) {
-                    check_health(conn.as_ref()).await?;
+                    // Stopping does not wait for the network.
+                    match cancel
+                        .run_until_cancelled(check_health(conn.as_ref()))
+                        .await
+                    {
+                        Some(checked) => checked?,
+                        None => return Ok(()),
+                    }
                     lock(&unhealthy).remove(id);
                     // Its due snoozes were waiting.
                     super::notify_snooze_activity();

@@ -64,12 +64,38 @@ struct Sent {
     id: String,
     at: i64,
     own: bool,
+    /// People who reacted to it.
+    reactions: usize,
     readable: bool,
     /// It left the window before void could read it: only a larger one brings
     /// it, as history.
     too_late: bool,
     /// It came with more messages than there can be hooks waiting.
     crowded: bool,
+}
+
+impl Sent {
+    fn json(&self) -> Value {
+        let sender = if self.own { "ME" } else { "BOB" };
+        // Void does not know it under another name.
+        let time = if self.readable {
+            "deliveredAt"
+        } else {
+            "sentAt"
+        };
+        let reactions: &[usize] = match self.reactions {
+            0 => &[],
+            _ => &[self.reactions],
+        };
+        let reactions: Vec<_> = reactions
+            .iter()
+            .map(|count| json!({"emoji": "👍", "count": count, "viewerReacted": false}))
+            .collect();
+        json!({"entityUrn": format!("urn:li:msg_message:(urn:li:fsd_profile:ME,{})", self.id),
+               "body": {"text": "hello"}, time: self.at, "reactionSummaries": reactions,
+               "sender": {"entityUrn":
+                   format!("urn:li:msg_messagingParticipant:urn:li:fsd_profile:{sender}")}})
+    }
 }
 
 /// A conversation, as LinkedIn has it.
@@ -170,6 +196,7 @@ impl World {
             id: id.clone(),
             at,
             own,
+            reactions: 0,
             readable,
             too_late: false,
             crowded: false,
@@ -259,6 +286,7 @@ impl World {
             external_id: format!("linkedin_li_{id}"),
             kind,
             data: None,
+            reaction: None,
             archived_up_to: last.unwrap_or(0),
             from_inbox: archive,
         };
@@ -337,6 +365,12 @@ impl World {
             }
             70..82 => self.move_in_void(i, true),
             82..92 => self.move_in_void(i, false),
+            92..95 => {
+                let message = self.convs[i].messages.last_mut().unwrap();
+                message.reactions += 1;
+                let id = message.id.clone();
+                self.log(format!("someone reacts to {id}"));
+            }
             _ => {
                 let until = now + self.rng.below(DAY_MS);
                 self.log(format!("{id} fails for {} h", (until - now) / HOUR_MS));
@@ -450,7 +484,8 @@ impl World {
             .map(|c| {
                 json!({"entityUrn": format!("urn:li:msg_conversation:(urn:li:fsd_profile:ME,{})", c.id),
                        "lastActivityAt": c.last(), "read": c.opened,
-                       "unreadCount": i64::from(!c.opened), "groupChat": false})
+                       "unreadCount": i64::from(!c.opened), "groupChat": false,
+                       "messages": {"elements": [c.messages.last().unwrap().json()]}})
             })
             .collect();
         json!({"data": {"messengerConversationsByCategoryQuery": {
@@ -477,17 +512,7 @@ impl World {
             }
         };
         let start = end.saturating_sub(self.setup.page);
-        let elements: Vec<_> = conv.messages[start..end]
-            .iter()
-            .map(|m| {
-                let sender = if m.own { "ME" } else { "BOB" };
-                // Void does not know it under another name.
-                let time = if m.readable { "deliveredAt" } else { "sentAt" };
-                json!({"entityUrn": format!("urn:li:msg_message:(urn:li:fsd_profile:ME,{})", m.id),
-                       "body": {"text": "hello"}, time: m.at, "sender": {"entityUrn":
-                           format!("urn:li:msg_messagingParticipant:urn:li:fsd_profile:{sender}")}})
-            })
-            .collect();
+        let elements: Vec<_> = conv.messages[start..end].iter().map(Sent::json).collect();
         let cursor = (start > 0).then(|| start.to_string());
         Some(json!({"data": {name: {"metadata": {"prevCursor": cursor}, "elements": elements}}}))
     }
@@ -883,6 +908,7 @@ impl Story {
         let ran = self.runs.settled_runs().await;
         let mut world = lock(&self.world);
         world.check_stable();
+        world.check_lists(self.backfill_days);
         world.check_hooks(&ran, self.imported);
         if !world.problems.is_empty() {
             for (_, key, value) in self.db.list_sync_states().unwrap() {
@@ -897,6 +923,40 @@ impl Story {
 }
 
 impl World {
+    /// What comes with the lists: the last message, its reactions, and whether
+    /// it was read.
+    fn check_lists(&mut self, backfill_days: i64) {
+        let oldest = self.now() - backfill_days * DAY_MS + HOUR_MS;
+        let mut problems = Vec::new();
+        for other in [false, true] {
+            let mut listed: Vec<_> = self
+                .convs
+                .iter()
+                .filter(|c| c.other == other && !c.archived && c.last() >= oldest)
+                .collect();
+            listed.sort_by_key(|c| std::cmp::Reverse((c.last(), &c.id)));
+            for conv in listed.into_iter().take(self.setup.list) {
+                let sent = conv.messages.last().unwrap();
+                let stored = self.stored(&conv.id);
+                let last = stored.iter().find(|m| m.id == format!("li-{}", sent.id));
+                let Some(last) = last else { continue };
+                let metadata = last.metadata.as_ref().unwrap();
+                let count = metadata["reactions"][0]["count"].as_u64().unwrap_or(0);
+                if count != sent.reactions as u64 {
+                    problems.push(format!("{} has {count} reactions", sent.id));
+                }
+                let conversation = self.db.get_conversation(&format!("li-{}", conv.id));
+                let unread = conversation.unwrap().unwrap().unread_count;
+                if !sent.own && unread != Some(i64::from(!conv.opened)) {
+                    problems.push(format!("{} has {unread:?} unread", conv.id));
+                }
+            }
+        }
+        for problem in problems {
+            self.problem(problem);
+        }
+    }
+
     fn check_stable(&mut self) {
         let asked = std::mem::take(&mut self.asked);
         for (id, times) in asked {

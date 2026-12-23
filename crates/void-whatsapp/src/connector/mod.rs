@@ -1,6 +1,7 @@
 //! WhatsApp connector: struct, Connector impl, and orchestration.
 
 mod avatars;
+mod changes;
 mod connector_trait;
 mod delivery;
 mod events;
@@ -9,11 +10,14 @@ mod host;
 mod jid_alias;
 mod lifecycle;
 mod media;
+mod mentions;
 mod ops;
+mod own_messages;
 mod presence;
 mod quote;
 mod reaction;
-mod revision;
+mod read_state;
+mod receipts;
 mod self_chat;
 mod send;
 mod standalone;
@@ -23,7 +27,9 @@ mod sync;
 mod tests;
 
 // Re-export public API for external crates
-pub use media::MAX_TRANSFER_TIMEOUT;
+pub(crate) use media::create_part_file;
+pub use media::{MAX_TRANSFER_TIMEOUT, MAX_UPLOAD_BYTES};
+pub use mentions::check_mention;
 pub use self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 pub use send::{normalize_phone, normalize_recipient, parse_jid};
 

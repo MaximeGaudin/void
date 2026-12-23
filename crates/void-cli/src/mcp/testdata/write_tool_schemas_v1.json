@@ -144,6 +144,21 @@
     "type": "boolean",
     "default": false
    },
+   "mention": {
+    "type": [
+     "array",
+     "null"
+    ],
+    "items": {
+     "type": "string"
+    }
+   },
+   "mention_everyone": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "message": {
     "type": "string"
    },
@@ -205,6 +220,21 @@
     ]
    },
    "file": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "mention": {
+    "type": [
+     "array",
+     "null"
+    ],
+    "items": {
+     "type": "string"
+    }
+   },
+   "mention_everyone": {
     "type": [
      "string",
      "null"

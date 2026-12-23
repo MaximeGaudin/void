@@ -107,7 +107,7 @@ fn ensure_subreddit_conversation(
         name: Some(format!("r/{sub}")),
         kind: ConversationKind::Channel,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     };
@@ -420,7 +420,7 @@ pub(crate) fn build_post_thread_conversation(
         name: Some(title.to_string()),
         kind: ConversationKind::Thread,
         last_message_at: post.created_utc.map(|ts| ts as i64),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: Some(serde_json::json!({
             "reddit_id": post_id,
@@ -650,7 +650,7 @@ mod poll_tests {
             name: None,
             kind: ConversationKind::Thread,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         };

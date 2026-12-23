@@ -9,6 +9,11 @@ pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Epoch seconds.
+pub(crate) fn unix_now() -> i64 {
+    now_ms() / 1000
+}
+
 #[cfg(test)]
 pub(crate) mod simulated {
     use std::cell::RefCell;

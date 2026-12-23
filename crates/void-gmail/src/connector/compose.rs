@@ -330,6 +330,20 @@ pub fn compose_rfc2822_with_attachment(
     )
 }
 
+/// Largest total of the attachments of one email: Gmail's limit is 25 MB.
+pub const MAX_ATTACHMENTS_BYTES: u64 = 25_000_000;
+
+/// Read the files of a message to send.
+pub(super) fn attachments_of(
+    content: &void_core::models::MessageContent,
+) -> anyhow::Result<Vec<OutgoingAttachment>> {
+    content
+        .files()
+        .iter()
+        .map(|f| OutgoingAttachment::from_path(&f.path, f.mime_type.as_deref()))
+        .collect()
+}
+
 /// An attachment held in memory, ready to be embedded in an outgoing message.
 #[derive(Debug, Clone)]
 pub struct OutgoingAttachment {
@@ -349,7 +363,12 @@ impl OutgoingAttachment {
             .to_string();
         Ok(Self {
             filename,
-            mime_type: mime_type.unwrap_or("application/octet-stream").to_string(),
+            mime_type: match mime_type {
+                Some(given) => given.to_string(),
+                None => mime_guess::from_path(file_path)
+                    .first_or_octet_stream()
+                    .to_string(),
+            },
             data,
         })
     }

@@ -27,9 +27,9 @@ your machine
 ```
 
 ```bash
-void setup            # connect your accounts
-void sync --daemon    # start the daemon
-void inbox            # instant, offline-capable reads
+void setup                  # connect your accounts
+void sync start --daemon    # start the daemon
+void inbox                  # instant, offline-capable reads
 ```
 
 **Strengths**
@@ -57,7 +57,7 @@ server (always on)                                  laptop(s)
                     └──► WhatsApp, Slack, Gmail, ...
 ```
 
-On the server, configure and run `void` exactly as in local mode (`void setup`, `void sync --daemon`). On each laptop, the entire client config is:
+On the server, configure and run `void` exactly as in local mode (`void setup`, `void sync start --daemon`). On each laptop, the entire client config is:
 
 ```toml
 # ~/.config/void/config.toml
@@ -72,7 +72,7 @@ The CLI then routes every command appropriately, transparently:
 
 - **Reads** (`inbox`, `search`, `messages`, `calendar`, …) hit a local snapshot of the server's database, pulled over SSH and refreshed when stale (30 s by default). They stay instant and keep working offline.
 - **Writes** (`send`, `reply`, `archive`, …) are proxied to the server over SSH and run there, where the credentials live. Your laptop never holds a token.
-- **File transfers** work in both directions: `--file` attachments are staged to the server before sending, and downloads (`gmail attachment`, `whatsapp download`, …) are fetched on the server and pulled back to your local path.
+- **File transfers** work in both directions: `--file` attachments are staged to the server before sending, or streamed to it from your stdin with `--file -`, and downloads (`gmail attachment`, `whatsapp download`, …) are fetched on the server and pulled back to your local path.
 - **Hooks** run on the server, around the clock.
 
 `void remote status` shows SSH connectivity, cache age, and daemon state; `void remote refresh` force-refreshes the snapshot. Setup details, the full `[store.remote]` option reference, and a starter server config: [Remote store](remote-store.md).
@@ -165,7 +165,7 @@ Removing `push_url` / `push_listen` turns push off; at the next start the daemon
 Nothing about the data layout changes between modes — a server is just a machine in local mode that happens to never sleep.
 
 1. Install `void` on the server and run `void setup` there (or copy your existing `~/.config/void/` and `~/.local/share/void/` over).
-2. Start the daemon: `void sync --daemon`.
+2. Start the daemon: `void sync start --daemon`.
 3. On your laptop, replace your config with the remote client profile above. Your local database and credentials are no longer used; remove them when you're confident.
 
 To go back, point your laptop's config at `mode = "local"` again and restart a local daemon.

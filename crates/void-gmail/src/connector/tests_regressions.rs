@@ -86,8 +86,14 @@ async fn profile_401_and_modify_403_are_errors() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/gmail/v1/users/me/messages/m1/modify"))
+        .and(path("/gmail/v1/users/me/messages/batchModify"))
         .respond_with(google_error(403, "forbidden", "Forbidden"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1", "messages": [{"id": "m1", "internalDate": "1000"}]})))
         .mount(&server)
         .await;
 
@@ -104,7 +110,14 @@ async fn profile_401_and_modify_403_are_errors() {
     );
     assert!(health.message.contains("Invalid Credentials"));
 
-    assert!(c.mark_read("m1", "t1").await.is_err());
+    let request = void_core::read_state::ReadRequest {
+        conversation_external_id: "t1".into(),
+        external_id: "m1".into(),
+        timestamp: 1,
+        messages: vec![],
+    };
+    let err = c.mark_read(&request).await.unwrap_err();
+    assert!(err.to_string().contains("Forbidden"), "{err}");
 }
 
 // GML-01: initial sync stops at a failing profile and writes nothing.
@@ -290,6 +303,62 @@ async fn stored_thread_missing_own_reply_is_read_live() {
         .filter_map(|m| m.id)
         .collect();
     assert_eq!(ids, ["m1", "m2", "m3"]);
+}
+
+/// `void messages --thread --live`: the answers of the account, which sync does
+/// not store, are added as history. What is in the inbox is the sync's.
+#[tokio::test]
+async fn a_thread_read_again_stores_what_never_was_in_the_inbox() {
+    use void_core::connector::FetchedThread;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("void.db")).unwrap();
+    let c = connector(&server, dir.path());
+    let client = "Client <client@example.com>";
+    let me = "Me <me@example.com>";
+    let none = || serde_json::json!([]);
+    let m1 = msg_json("m1", &["INBOX"], client, none());
+    c.store_message(&db, &serde_json::from_value(m1.clone()).unwrap())
+        .unwrap();
+    let before = db.get_conversation("gmail-t1").unwrap().unwrap();
+    let mut answer = msg_json("m2", &["SENT"], me, none());
+    answer["internalDate"] = serde_json::json!("1741600000000");
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "id": "t1", "messages": [
+            m1,
+            answer,
+            msg_json("m3", &["DRAFT"], me, none()),
+            msg_json("m4", &["TRASH"], client, none()),
+            msg_json("m5", &["INBOX", "UNREAD"], client, none()),
+        ]})))
+        .mount(&server)
+        .await;
+
+    let stored = db.get_message_exact("gmail-m1").unwrap().unwrap();
+    let done = c.fetch_thread(&db, &stored).await.unwrap();
+    assert_eq!(
+        done,
+        FetchedThread {
+            stored: 1,
+            left_to_sync: 1
+        }
+    );
+    let answer = db.get_message_exact("gmail-m2").unwrap().unwrap();
+    assert!(answer.is_archived);
+    assert_eq!(answer.metadata.unwrap()["is_from_me"], true);
+    for id in ["gmail-m3", "gmail-m4", "gmail-m5"] {
+        assert!(db.get_message_exact(id).unwrap().is_none(), "{id}");
+    }
+    assert!(
+        !db.get_message_exact("gmail-m1")
+            .unwrap()
+            .unwrap()
+            .is_archived
+    );
+    let after = db.get_conversation("gmail-t1").unwrap().unwrap();
+    assert_eq!(after.last_message_at, before.last_message_at);
 }
 
 // GML-03: a complete stored thread is served from the store with Gmail's labels.
@@ -1200,6 +1269,80 @@ fn own_sent_mail_is_flagged_for_the_hook_guard() {
     };
     assert_eq!(flag("own"), Some(serde_json::json!(true)));
     assert_eq!(flag("theirs"), None);
+    let from_me = |id: &str| {
+        let m = db.get_message(&format!("gmail-{id}")).unwrap().unwrap();
+        m.is_from_me
+    };
+    assert_eq!(from_me("own"), Some(true));
+    assert_eq!(from_me("theirs"), Some(false));
+}
+
+/// GH-226: mail stored before `is_from_me` was. Gmail says which of it the
+/// account sent, aliases included; it is asked once.
+#[tokio::test]
+async fn old_mail_is_attributed_with_the_sent_label() {
+    let server = MockServer::start().await;
+    let listing = |labels: &'static str, ids: &[&str]| {
+        let ids: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "threadId": "t1"}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/gmail/v1/users/me/messages"))
+            .and(wiremock::matchers::query_param("labelIds", labels))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "messages": ids })),
+            )
+    };
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "emailAddress": "me@example.com", "historyId": "7"})))
+        .mount(&server)
+        .await;
+    listing("INBOX", &[]).mount(&server).await;
+    // The first answer fails: nothing is guessed, the next start asks again.
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .and(wiremock::matchers::query_param("labelIds", "SENT"))
+        .respond_with(google_error(400, "invalidArgument", "no"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    listing("SENT", &["mine", "alias"])
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    let conv = void_core::test_fixtures::make_conversation("c", "me@example.com", "t1");
+    db.upsert_conversation(&conv).unwrap();
+    for (id, sender) in [
+        ("mine", "me@example.com"),
+        ("alias", "sales@example.com"),
+        ("bob", "bob@x.example"),
+    ] {
+        let mut m = void_core::test_fixtures::make_message(id, "c", "me@example.com", "hi", 1_000);
+        (m.sender, m.external_id) = (sender.into(), id.into());
+        db.upsert_message(&m).unwrap();
+    }
+    let flags =
+        || ["mine", "alias", "bob"].map(|id| db.get_message(id).unwrap().unwrap().is_from_me);
+
+    connector(&server, no_store())
+        .initial_sync(&db)
+        .await
+        .unwrap();
+    assert_eq!(flags(), [None, None, None]);
+    for _ in 0..2 {
+        connector(&server, no_store())
+            .initial_sync(&db)
+            .await
+            .unwrap();
+        assert_eq!(flags(), [Some(true), Some(true), Some(false)]);
+    }
+    let me = db.identity("me@example.com").unwrap().unwrap();
+    assert_eq!(me.ids, ["me@example.com", "sales@example.com"]);
 }
 
 // GML-22 item 3: Gmail's read state is mirrored into the store.
@@ -1222,7 +1365,7 @@ async fn remote_read_state_is_mirrored_locally() {
             .unwrap()
             .unread_count
     };
-    assert_eq!(unread(&db), 1);
+    assert_eq!(unread(&db), Some(1));
 
     // Read on the phone: history reports UNREAD removed.
     db.set_sync_state("gmail", "history_id", "100").unwrap();
@@ -1235,7 +1378,9 @@ async fn remote_read_state_is_mirrored_locally() {
         .mount(&server)
         .await;
     c.incremental_sync(&db).await.unwrap();
-    assert_eq!(unread(&db), 0);
+    assert_eq!(unread(&db), Some(0));
+    let stored = db.get_message("gmail-m1").unwrap().unwrap();
+    assert_eq!(stored.is_read, Some(true));
     let flag = db
         .get_message("gmail-m1")
         .unwrap()
@@ -1386,7 +1531,12 @@ async fn a_failed_body_download_is_retried_only_when_it_may_work() {
 // GP-11: a thread whose labels could not be checked is checked again.
 #[tokio::test]
 async fn a_failed_thread_check_keeps_the_cursor_only_when_it_may_work() {
-    for (status, cursor) in [(503, "100"), (403, "200")] {
+    // R2-GS-5: 403 is also how Gmail says that the quota is spent.
+    for (status, reason, cursor) in [
+        (503, "backendError", "100"),
+        (403, "forbidden", "200"),
+        (403, "rateLimitExceeded", "100"),
+    ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/gmail/v1/users/me/history"))
@@ -1398,14 +1548,14 @@ async fn a_failed_thread_check_keeps_the_cursor_only_when_it_may_work() {
             .await;
         Mock::given(method("GET"))
             .and(path("/gmail/v1/users/me/threads/t1"))
-            .respond_with(google_error(status, "forbidden", "no"))
+            .respond_with(google_error(status, reason, "no"))
             .mount(&server)
             .await;
         let db = Database::open_in_memory().unwrap();
         db.set_sync_state("gmail", "history_id", "100").unwrap();
         let _ = connector(&server, no_store()).incremental_sync(&db).await;
         let stored = db.get_sync_state("gmail", "history_id").unwrap();
-        assert_eq!(stored.as_deref(), Some(cursor), "{status}");
+        assert_eq!(stored.as_deref(), Some(cursor), "{status} {reason}");
     }
 }
 
@@ -1434,4 +1584,105 @@ async fn a_cut_answer_is_transient_and_a_malformed_one_is_not() {
     assert!(super::sync::is_transient(&cut), "{cut:?}");
     let malformed = answer_error("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n<html").await;
     assert!(!super::sync::is_transient(&malformed), "{malformed:?}");
+}
+
+// R3-CO-8: a token that Google refuses before its expiry (revoked, or the clock
+// of the machine is late) is renewed. It was read again from memory, then from
+// the token file, for up to an hour.
+#[tokio::test]
+async fn a_token_refused_before_its_expiry_is_renewed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(google_error(401, "authError", "Invalid Credentials"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ya29.new", "expires_in": 3600})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let store = tempfile::tempdir().unwrap();
+    let creds = store.path().join("creds.json");
+    let app = serde_json::json!({"installed": {
+        "client_id": "c", "client_secret": "s", "auth_uri": "https://a.example",
+        "token_uri": format!("{}/token", server.uri())}});
+    std::fs::write(&creds, app.to_string()).unwrap();
+    let c = connector(&server, store.path());
+    crate::auth::TokenCache {
+        access_token: "ya29.old".into(),
+        refresh_token: Some("1//r".into()),
+        expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+    }
+    .save(&c.token_path())
+    .unwrap();
+    let token = || async {
+        let file = c.token_path();
+        let token = c.token.get(&c.http, &file, "gmail", creds.to_str());
+        token.await.unwrap()
+    };
+    assert_eq!(token().await, "ya29.old");
+
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("gmail", "history_id", "100").unwrap();
+    c.sync_then_refresh(&db, &mut super::sync::Refresh::done())
+        .await;
+    assert_eq!(token().await, "ya29.new");
+    assert_eq!(token().await, "ya29.new");
+}
+
+/// Reading a thread leaves the messages after the one named, and marking it
+/// unread leaves those before it and the user's own.
+#[tokio::test]
+async fn a_thread_is_read_up_to_a_message_and_unread_from_it() {
+    let request = void_core::read_state::ReadRequest {
+        conversation_external_id: "t1".into(),
+        external_id: "b".into(),
+        timestamp: 2,
+        messages: vec![],
+    };
+    for (unread, labels, expected) in [
+        (
+            false,
+            serde_json::json!(["INBOX", "UNREAD"]),
+            serde_json::json!({"ids": ["a", "b"], "addLabelIds": [], "removeLabelIds": ["UNREAD"]}),
+        ),
+        (
+            true,
+            serde_json::json!(["INBOX"]),
+            serde_json::json!({"ids": ["b", "c"], "addLabelIds": ["UNREAD"], "removeLabelIds": []}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/gmail/v1/users/me/threads/t1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "t1",
+            "messages": [
+                {"id": "a", "internalDate": "1000", "labelIds": labels},
+                {"id": "b", "internalDate": "2000", "labelIds": labels},
+                {"id": "c", "internalDate": "3000", "labelIds": labels},
+                {"id": "mine", "internalDate": "4000", "labelIds": ["SENT"]}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/gmail/v1/users/me/messages/batchModify"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = connector(&server, no_store());
+        if unread {
+            c.mark_unread(&request).await.unwrap();
+        } else {
+            c.mark_read(&request).await.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        let lists = |key: &str| body.get(key).cloned().unwrap_or(serde_json::json!([]));
+        for key in ["ids", "addLabelIds", "removeLabelIds"] {
+            assert_eq!(lists(key), expected[key], "{key}");
+        }
+    }
 }

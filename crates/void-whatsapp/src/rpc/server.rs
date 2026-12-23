@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -91,7 +93,7 @@ impl Server {
     }
 
     /// Serve `send` / `reply` / `forward` for any connector through the
-    /// daemon. Media download stays WhatsApp-only.
+    /// daemon, and the media downloads of those that support them.
     pub async fn register_connector(
         &self,
         connection_id: &str,
@@ -349,7 +351,8 @@ async fn dispatch(handlers: &RwLock<HashMap<String, Handler>>, request: RpcReque
     };
 
     let result = match handler {
-        Handler::WhatsApp(connector) => connector.dispatch_rpc(request.method).await,
+        // On the heap: the futures of the WhatsApp library are large.
+        Handler::WhatsApp(connector) => Box::pin(connector.dispatch_rpc(request.method)).await,
         Handler::Generic(connector) => dispatch_generic(connector.as_ref(), request.method).await,
     };
     match result {
@@ -403,13 +406,83 @@ async fn dispatch_generic(
             let change = connector.react(&request).await?;
             return Ok(RpcResult::Reacted { change });
         }
+        RpcMethod::DownloadMessage {
+            external_id,
+            conversation_external_id,
+            path,
+        } => {
+            let data = connector
+                .download_media(&external_id, &conversation_external_id)
+                .await?;
+            return match path {
+                None => Ok(RpcResult::MediaBytes {
+                    data_base64: STANDARD.encode(data),
+                }),
+                Some(path) => {
+                    let bytes = write_media(Path::new(&path), &data)?;
+                    Ok(RpcResult::FileWritten { path, bytes })
+                }
+            };
+        }
+        RpcMethod::MarkRead { request, unread } => {
+            let warning = if unread {
+                connector.mark_unread(&request).await?
+            } else {
+                connector.mark_read(&request).await?
+            };
+            return Ok(RpcResult::Marked { warning });
+        }
+        RpcMethod::SendMentioning {
+            target,
+            content,
+            mentions,
+        } => {
+            check_rpc_content(&content)?;
+            connector
+                .send_mentioning(&target, rpc_to_message_content(content), &mentions)
+                .await?
+        }
+        RpcMethod::Members {
+            conversation_external_id,
+        } => {
+            let members = connector.members(&conversation_external_id).await?;
+            return Ok(RpcResult::Members { members });
+        }
+        RpcMethod::Edit { request } => {
+            let edited = connector.edit(&request).await?;
+            return Ok(RpcResult::Edited { edited });
+        }
+        RpcMethod::Delete { request } => {
+            connector.delete(&request).await?;
+            return Ok(RpcResult::Deleted);
+        }
         RpcMethod::DownloadMedia { .. } | RpcMethod::DownloadMediaToFile { .. } => {
             anyhow::bail!(
-                "media download through the daemon is only available for WhatsApp connections"
+                "this kind of download through the daemon is only available for WhatsApp connections"
             )
         }
     };
     Ok(RpcResult::MessageId { message_id })
+}
+
+/// Write a downloaded file: `out` is there whole, or not at all.
+fn write_media(out: &Path, data: &[u8]) -> anyhow::Result<u64> {
+    use std::io::Write;
+    if !out.is_absolute() {
+        anyhow::bail!(
+            "output path '{}' is relative; the daemon needs an absolute path",
+            out.display()
+        );
+    }
+    let (part, mut file) = crate::connector::create_part_file(out)?;
+    let written = file
+        .write_all(data)
+        .and_then(|()| std::fs::rename(&part, out));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
+    }
+    Ok(data.len() as u64)
 }
 
 #[cfg(test)]
@@ -813,11 +886,36 @@ mod tests {
                 emoji: request.emoji.clone(),
             }))
         }
+        async fn download_media(&self, id: &str, chat: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(format!("{chat}/{id}").into_bytes())
+        }
+        async fn mark_read(
+            &self,
+            request: &void_core::read_state::ReadRequest,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(Some(format!("read {}", request.external_id)))
+        }
+        async fn edit(
+            &self,
+            request: &void_core::own_messages::EditRequest,
+        ) -> anyhow::Result<void_core::own_messages::EditedMessage> {
+            Ok(void_core::own_messages::EditedMessage {
+                body: Some(request.text.clone()),
+                at: Some(request.sent_at + 1),
+            })
+        }
+        async fn delete(
+            &self,
+            request: &void_core::own_messages::DeleteRequest,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(!request.for_me, "for everyone only");
+            Ok(())
+        }
     }
 
     /// Any connector can be served through the daemon endpoint (WA-16).
     #[tokio::test]
-    async fn generic_connector_handles_everything_but_download() {
+    async fn generic_connector_handles_everything_but_whatsapp_downloads() {
         let handlers = RwLock::new(HashMap::new());
         handlers.write().await.insert(
             "echo".to_string(),
@@ -898,6 +996,54 @@ mod tests {
         let line = reacted.encode_line().unwrap();
         assert_eq!(RpcResponse::decode_line(&line).unwrap(), reacted);
         assert!(line.contains("eyes"), "{line}");
+        let mark = |unread| RpcMethod::MarkRead {
+            request: void_core::read_state::ReadRequest {
+                external_id: "m1".into(),
+                ..Default::default()
+            },
+            unread,
+        };
+        let line = call(mark(false)).await.encode_line().unwrap();
+        assert!(line.contains("read m1"), "{line}");
+        // This one has no way to mark as unread.
+        let unread = call(mark(true)).await;
+        assert!(matches!(unread.body, RpcResponseBody::Error { .. }));
+        let edited = call(RpcMethod::Edit {
+            request: void_core::own_messages::EditRequest {
+                external_id: "m1".into(),
+                conversation_external_id: "c1".into(),
+                sent_at: 1,
+                media_type: None,
+                text: "new".into(),
+            },
+        })
+        .await;
+        let line = edited.encode_line().unwrap();
+        assert_eq!(RpcResponse::decode_line(&line).unwrap(), edited);
+        assert!(line.contains("new"), "{line}");
+        for (for_me, done) in [(false, true), (true, false)] {
+            let method = RpcMethod::Delete {
+                request: void_core::own_messages::DeleteRequest {
+                    external_id: "m1".into(),
+                    conversation_external_id: "c1".into(),
+                    sent_at: 1,
+                    for_me,
+                },
+            };
+            // `for_me` reaches the connector: lost, it would be for everyone.
+            let sent = RpcRequest {
+                connection_id: "echo".into(),
+                method: method.clone(),
+            };
+            let received = RpcRequest::decode_line(&sent.encode_line().unwrap()).unwrap();
+            assert_eq!(received, sent);
+            let deleted = call(method).await;
+            assert_eq!(
+                matches!(deleted.body, RpcResponseBody::Ok { .. }),
+                done,
+                "{deleted:?}"
+            );
+        }
         let download = call(RpcMethod::DownloadMedia {
             params: crate::rpc::RpcDownloadParams {
                 direct_path: String::new(),
@@ -910,5 +1056,49 @@ mod tests {
         })
         .await;
         assert!(matches!(download.body, RpcResponseBody::Error { .. }));
+    }
+
+    /// R3-CH-9: a Telegram file comes through the daemon's connection.
+    #[tokio::test]
+    async fn a_generic_connector_downloads_the_media_of_a_message() {
+        let handlers = RwLock::new(HashMap::from([(
+            "echo".to_string(),
+            Handler::Generic(Arc::new(EchoConnector) as Arc<_>),
+        )]));
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("photo.jpg");
+        let download = async |path: Option<&Path>| {
+            let request = RpcRequest {
+                connection_id: "echo".into(),
+                method: RpcMethod::DownloadMessage {
+                    external_id: "42".into(),
+                    conversation_external_id: "-1007".into(),
+                    path: path.map(|p| p.to_string_lossy().into_owned()),
+                },
+            };
+            let line = request.encode_line().unwrap();
+            let request = RpcRequest::decode_line(&line).unwrap();
+            dispatch(&handlers, request).await.body
+        };
+
+        let RpcResponseBody::Ok { result } = download(Some(&out)).await else {
+            panic!("refused");
+        };
+        assert!(matches!(
+            result,
+            crate::rpc::RpcResult::FileWritten { bytes: 8, .. }
+        ));
+        assert_eq!(std::fs::read(&out).unwrap(), b"-1007/42");
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, 1, "no part file is left");
+
+        let RpcResponseBody::Ok { result } = download(None).await else {
+            panic!("refused");
+        };
+        let data_base64 = STANDARD.encode("-1007/42");
+        assert_eq!(result, crate::rpc::RpcResult::MediaBytes { data_base64 });
+
+        let relative = download(Some(Path::new("photo.jpg"))).await;
+        assert!(matches!(relative, RpcResponseBody::Error { .. }));
     }
 }

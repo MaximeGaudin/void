@@ -94,6 +94,10 @@ impl Remote {
     }
 
     fn void(&self, args: &[&str]) -> std::process::Output {
+        self.void_with_stdin(args, Vec::new())
+    }
+
+    fn void_with_stdin(&self, args: &[&str], stdin: Vec<u8>) -> std::process::Output {
         let path = format!(
             "{}:{}",
             self.bin.display(),
@@ -108,6 +112,7 @@ impl Remote {
             .arg("--config")
             .arg(&self.client_config)
             .args(args)
+            .write_stdin(stdin)
             .timeout(std::time::Duration::from_secs(60))
             .output()
             .unwrap()
@@ -276,6 +281,30 @@ fn gmail_thread_html_is_read_by_the_server() {
     assert!(log.contains("--html") && log.contains("thread"), "{log}");
 }
 
+/// The server holds the sessions: a sent message is changed, and stored, there.
+#[test]
+fn edit_and_delete_are_proxied_to_the_server() {
+    let r = Remote::new(None);
+    let mut message = r.server_db().get_message("m1").unwrap().unwrap();
+    message.id = "im1".into();
+    message.external_id = "im1".into();
+    message.connector = "imessage".into();
+    r.server_db().upsert_message(&message).unwrap();
+    for (args, error) in [
+        (
+            &["edit", "im1", "--message", "new"][..],
+            "cannot edit iMessage",
+        ),
+        (&["delete", "im1", "--for-me"], "cannot delete iMessage"),
+    ] {
+        let out = r.void(args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains(error), "{}", stderr(&out));
+    }
+    let log = r.ssh_log();
+    assert!(log.contains("edit") && log.contains("--for-me"), "{log}");
+}
+
 /// The server holds the sessions: a reaction is sent, and stored, there.
 #[test]
 fn react_is_proxied_to_the_server() {
@@ -295,4 +324,200 @@ fn react_is_proxied_to_the_server() {
     );
     let log = r.ssh_log();
     assert!(log.contains("react") && log.contains("👍"), "{log}");
+}
+
+/// A read mark is made by the server too, and the local snapshot is not
+/// changed.
+#[test]
+fn read_is_proxied_to_the_server() {
+    let r = Remote::new(None);
+    let mut message = r.server_db().get_message("m1").unwrap().unwrap();
+    message.id = "im1".into();
+    message.external_id = "im1".into();
+    message.connector = "imessage".into();
+    r.server_db().upsert_message(&message).unwrap();
+    for (command, expected) in [("read", "as read"), ("unread", "as unread")] {
+        let out = r.void(&[command, "im1"]);
+        assert_eq!(out.status.code(), Some(1));
+        let answer = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            answer.contains("iMessage messages") && answer.contains(expected),
+            "{answer}"
+        );
+    }
+}
+
+/// The server's store is followed live, over one connection that `ssh` holds
+/// alone. Nothing is written, so `proxy_writes = false` does not matter.
+#[test]
+fn watch_follows_the_server_store() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let r = Remote::new(None);
+    let config = std::fs::read_to_string(&r.client_config).unwrap();
+    std::fs::write(
+        &r.client_config,
+        config.replace("[store.remote]\n", "[store.remote]\nproxy_writes = false\n"),
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        r.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("void"))
+        .env("PATH", path)
+        .env("HOME", r.dir.path())
+        .env_remove("VOID_HOOK")
+        .arg("--config")
+        .arg(&r.client_config)
+        .args(["watch", "--full", "--type", "message.archived"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next =
+        || -> serde_json::Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    assert_eq!(next()["type"], "ping");
+    r.server_db().mark_message_archived("m1").unwrap();
+    let line = next();
+    assert_eq!(line["message_id"], "m1");
+    assert_eq!(line["message"]["body"], "PANGOLIN on the server");
+    let log = r.ssh_log();
+    assert!(log.contains("exec void") && log.contains("watch"), "{log}");
+
+    // The client leaves: the server's process ends by itself.
+    drop(lines);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "still running");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// `--file -`: the file goes through SSH to the server, which sends it and
+/// keeps no copy. A file that is cut on the way is not sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_on_stdin_is_sent_by_the_server_without_a_copy_left() {
+    use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+    let api = MockServer::start().await;
+    Mock::given(matchers::path("/api/v1/chats/chat-1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "sent-1" })),
+        )
+        .expect(1)
+        .mount(&api)
+        .await;
+    let r = Remote::new(None);
+    let config = r.dir.path().join("server-config.toml");
+    let linkedin = format!(
+        "\n[[connections]]\nid = \"li\"\ntype = \"linkedin\"\napi_key = \"k\"\ndsn = \"{}\"\n\
+         account_id = \"a\"\n",
+        api.uri()
+    );
+    let toml = std::fs::read_to_string(&config).unwrap() + &linkedin;
+    std::fs::write(&config, toml).unwrap();
+    let left = || {
+        let entries = ["outgoing", "staging"].map(|d| std::fs::read_dir(r.server_store.join(d)));
+        let entries = entries.into_iter().flatten().flatten();
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n != ".lock").collect::<Vec<_>>()
+    };
+
+    let send = "send --via linkedin --to linkedin_li_chat-1 --message hi --file - --file-name";
+    let args: Vec<&str> = send.split(' ').chain(["it's a photo.bin"]).collect();
+    let file: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+    let out = r.void_with_stdin(&args, file.clone());
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("sent-1"), "{}", stdout(&out));
+    let body = api.received_requests().await.unwrap().remove(0).body;
+    assert!(body.windows(file.len()).any(|w| w == file));
+    assert!(String::from_utf8_lossy(&body).contains("it's a photo.bin"));
+    assert!(r.server_store.join("outgoing").is_dir());
+    assert_eq!(left(), [""; 0]);
+
+    // Over the limit: the server stops reading, and says why.
+    let out = r.void_with_stdin(&args, vec![0; 30_000_000]);
+    assert!(stderr(&out).contains("20 MB"), "{}", stderr(&out));
+    assert_eq!(left(), [""; 0]);
+
+    // What the server gets when the client is stopped: 5 bytes out of 9.
+    let out = Command::cargo_bin("void")
+        .unwrap()
+        .env("HOME", r.dir.path())
+        .env_remove("VOID_HOOK")
+        .env_remove("VOID_MCP")
+        .arg("--config")
+        .arg(&config)
+        .args(&args)
+        .arg("--stdin-framed")
+        .write_stdin(b"\0\0\0\x09hello".to_vec())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("ended before the end"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(left(), [""; 0]);
+}
+
+/// An archive made through the `run` tool shows in the `inbox` tool at once,
+/// although `void mcp` keeps its context between two calls.
+#[test]
+fn mcp_reads_see_what_its_run_tool_wrote() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let r = Remote::new(None);
+    let path = format!(
+        "{}:{}",
+        r.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut mcp = std::process::Command::new(assert_cmd::cargo::cargo_bin("void"))
+        .env("PATH", path)
+        .env("HOME", r.dir.path())
+        .env_remove("VOID_HOOK")
+        .env_remove("VOID_MCP")
+        .arg("--config")
+        .arg(&r.client_config)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut lines = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let mut request = |id: u64, method: &str, params: serde_json::Value| -> String {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{request}").unwrap();
+        let answer = format!("\"id\":{id}");
+        lines
+            .by_ref()
+            .map(|line| line.expect("void mcp answers"))
+            .find(|line| line.contains(&answer))
+            .expect("void mcp answers")
+    };
+    request(
+        1,
+        "initialize",
+        serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    let inbox = serde_json::json!({"name": "inbox", "arguments": {}});
+    let before = request(2, "tools/call", inbox.clone());
+    assert!(before.contains("PANGOLIN"), "{before}");
+    let archive = serde_json::json!({"name": "run", "arguments": {"args": ["archive", "m1"]}});
+    let archived = request(3, "tools/call", archive);
+    assert!(archived.contains("archived_count"), "{archived}");
+    let after = request(4, "tools/call", inbox);
+    assert!(!after.contains("PANGOLIN"), "{after}");
+    drop(stdin);
+    mcp.wait().unwrap();
 }

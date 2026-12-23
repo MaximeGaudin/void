@@ -17,10 +17,12 @@ inventory::submit! {
         aliases: &["imessage", "imsg"],
         menu_label: "iMessage (macOS)",
         badge: "iM",
+        files: Some(super::FileLimits::one_per_message(None)),
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
         build,
         setup,
         show_config,
+        message_changes: Err("Messages gives other apps no way to do it"),
         ..ConnectorPlugin::DEFAULTS
     }
 }

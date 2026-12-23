@@ -34,10 +34,23 @@ const OPTIONAL_USER_EVENTS: &[(&str, &[&str])] = &[
 // Low-level Slack API calls
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ConfigTokenRotation {
     pub token: String,
     pub refresh_token: String,
+}
+
+// Manual `Debug` so the tokens are never dumped by `{:?}`.
+impl std::fmt::Debug for ConfigTokenRotation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigTokenRotation")
+            .field("token", &void_core::config::redact_token(&self.token))
+            .field(
+                "refresh_token",
+                &void_core::config::redact_token(&self.refresh_token),
+            )
+            .finish()
+    }
 }
 
 pub(crate) async fn rotate_config_token_with_url(

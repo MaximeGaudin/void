@@ -392,7 +392,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
     } = p;
     let filter = connector_filter.as_deref();
 
-    // First start: any problem is fatal, so `void sync --daemon` reports it.
+    // First start: any problem is fatal, so `void sync start --daemon` reports it.
     let first = build_generation(&initial, filter, factory.as_ref(), &store_path, &db).await;
     if !first.problems.is_empty() {
         for msg in &first.problems {
@@ -409,7 +409,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
             first.problems.len()
         );
     }
-    if first.connectors.len() == first.unhealthy.len() {
+    if first.connectors.is_empty() {
         anyhow::bail!("No connectors to sync (check your config and --connectors filter).");
     }
 
@@ -476,14 +476,12 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         if gen.connectors.is_empty() {
             // Nothing usable in this configuration: wait for the next edit.
             warn!("no usable connector in config.toml, waiting for a change");
-            gen_cancel.cancelled().await;
-        } else {
-            let ids = running_cfg.connections.iter().map(|c| c.id.clone());
-            let engine = SyncEngine::new(gen.connectors, Arc::clone(&db))
-                .with_configured(ids.collect())
-                .with_unhealthy(gen.unhealthy);
-            engine.run_supervised(gen_cancel.clone(), &lock).await;
         }
+        let ids = running_cfg.connections.iter().map(|c| c.id.clone());
+        let engine = SyncEngine::new(gen.connectors, Arc::clone(&db))
+            .with_configured(ids.collect())
+            .with_unhealthy(gen.unhealthy);
+        engine.run_supervised(gen_cancel.clone(), &lock).await;
         gen_cancel.cancel();
         if let Some(task) = rpc_task {
             let _ = task.await;
@@ -624,6 +622,9 @@ fn apply_retention(db: &Database, store_path: &Path, cfg: &VoidConfig, vacuum: b
     let events_cutoff = chrono::Utc::now().timestamp() - EVENT_RETENTION_DAYS * 86_400;
     if let Err(e) = db.prune_events_before(events_cutoff) {
         warn!(error = %e, "could not delete old calendar events");
+    }
+    if let Err(e) = db.prune_changes(chrono::Utc::now().timestamp()) {
+        warn!(error = %e, "could not delete old changes");
     }
     if let Err(e) = db.prune_avatars() {
         warn!(error = %e, "could not delete unused avatars");

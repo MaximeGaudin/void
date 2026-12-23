@@ -41,6 +41,10 @@ pub struct ProfileCache {
 }
 
 impl ProfileCache {
+    pub fn knows_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+
     /// The connected account's own profile (`users/me`), fetched once per
     /// daemon run instead of on every poll.
     pub async fn owner(
@@ -208,6 +212,10 @@ pub(crate) fn build_message_metadata(
             "sender_attendee_id".to_string(),
             serde_json::Value::String(aid.clone()),
         );
+    }
+
+    if let Some(reactions) = super::extract::reactions(msg) {
+        obj.insert("reactions".to_string(), reactions.into());
     }
 
     if obj.is_empty() {

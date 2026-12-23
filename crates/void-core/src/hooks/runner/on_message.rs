@@ -38,6 +38,8 @@ pub(super) struct Queue {
 pub(crate) enum Skip {
     /// Stored inside `without_hooks` (backfill, own send).
     Suppressed,
+    /// Deleted on its service before it was stored.
+    Deleted,
     /// Sent by the account itself.
     OwnMessage,
     /// The conversation is muted.
@@ -65,6 +67,9 @@ fn skip_reason(msg: &Message, conversation: Option<&Conversation>) -> Option<Ski
     if hooks_suppressed() {
         return Some(Skip::Suppressed);
     }
+    if msg.is_deleted() {
+        return Some(Skip::Deleted);
+    }
     if is_own_message(msg) {
         return Some(Skip::OwnMessage);
     }
@@ -91,6 +96,7 @@ impl HookRunner {
             return;
         }
         self.refresh();
+        let msg = &self.with_mentions(msg, false);
         let now = self.clock.now();
         let names: Vec<String> = self
             .hooks()
@@ -105,6 +111,24 @@ impl HookRunner {
                 _guard: InFlight::enter(&self.in_flight),
             });
         }
+    }
+
+    fn current(&self, msg: &Message) -> Option<Message> {
+        self.db.as_ref()?.get_message_exact(&msg.id).ok().flatten()
+    }
+
+    /// `msg` with who it mentions; with `resolve`, their names in the body.
+    fn with_mentions(&self, msg: &Message, resolve: bool) -> Message {
+        let mut msg = [msg.clone()];
+        if let Some(Err(e)) = self
+            .db
+            .as_ref()
+            .map(|db| db.fill_mentions(&mut msg, resolve))
+        {
+            warn!(message_id = %msg[0].id, error = %e, "cannot read who a message mentions");
+        }
+        let [msg] = msg;
+        msg
     }
 
     fn conversation_of(&self, msg: &Message) -> Option<Conversation> {
@@ -169,24 +193,31 @@ impl HookRunner {
         // Re-check at run time: the hook may have changed, and a run queued
         // just before the window closed must not run after it.
         let now = self.clock.now();
-        let conversation = self.conversation_of(&item.msg);
+        // The message may have been edited or deleted while it waited: the
+        // agent must not answer a text that is no longer there.
+        let msg = self.current(&item.msg).unwrap_or(item.msg);
+        let msg = self.with_mentions(&msg, false);
+        if msg.is_deleted() {
+            debug!(hook = %item.hook_name, message_id = %msg.id, "message deleted before its hook ran");
+            return;
+        }
+        let conversation = self.conversation_of(&msg);
         let Some(hook) = self
             .hooks()
             .iter()
-            .find(|h| {
-                h.name == item.hook_name && hook_wants(h, &item.msg, conversation.as_ref(), now)
-            })
+            .find(|h| h.name == item.hook_name && hook_wants(h, &msg, conversation.as_ref(), now))
             .cloned()
         else {
-            debug!(hook = %item.hook_name, message_id = %item.msg.id, "queued hook no longer applies");
+            debug!(hook = %item.hook_name, message_id = %msg.id, "queued hook no longer applies");
             return;
         };
-        let prompt = expand_placeholders(&hook.prompt.text, Some(&item.msg));
+        let shown = self.with_mentions(&msg, true);
+        let prompt = expand_placeholders(&hook.prompt.text, Some(&shown));
         run_and_log(
             &hook,
             prompt,
             TriggerKind::NewMessage,
-            Some(&item.msg.id),
+            Some(&msg.id),
             self.db.as_deref(),
             self.executor.as_ref(),
             &self.cancel,

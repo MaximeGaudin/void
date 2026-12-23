@@ -194,7 +194,7 @@ fn every_outbound_tool_is_guarded_under_a_hook() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    for expected in ["send", "reply", "forward", "edit"] {
+    for expected in ["send", "reply", "forward", "edit", "delete"] {
         assert!(
             names.contains(&expected),
             "{expected} missing from {names:?}"
@@ -202,9 +202,10 @@ fn every_outbound_tool_is_guarded_under_a_hook() {
     }
     for tool in &outbound {
         let name = tool["name"].as_str().unwrap();
-        if ["archive", "unarchive", "react"].contains(&name) {
+        if ["archive", "unarchive", "react", "read", "unread"].contains(&name) {
             // Archiving changes the user's own mailbox, not a recipient's; a
-            // reaction carries no content (the hook's permissions apply).
+            // reaction or a read mark carries no content (the hook's permissions
+            // apply).
             continue;
         }
         let envelope = mcp.call(name, dummy_args(tool));
@@ -393,6 +394,7 @@ fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
     let read = json!({});
     for (tool, args) in [
         ("contacts", read.clone()),
+        ("me", read.clone()),
         ("conversations", read.clone()),
         ("channels", read.clone()),
         ("calendar", read.clone()),
@@ -402,6 +404,8 @@ fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
         ("search", json!({ "query": "x" })),
         ("archive", json!({ "message_ids": ["m1"] })),
         ("unarchive", json!({ "message_ids": ["m1"] })),
+        ("read", json!({ "ids": ["m1"] })),
+        ("unread", json!({ "ids": ["m1"] })),
         ("mute", json!({ "targets": ["c1"] })),
         ("run", json!({ "args": ["message", "m1"] })),
     ] {
@@ -418,7 +422,7 @@ fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
 }
 
 #[test]
-fn react_is_a_tool_with_the_errors_of_the_command() {
+fn react_edit_and_delete_have_the_errors_of_the_command() {
     use void_core::test_fixtures::{make_conversation, make_message};
     let mut mcp = Mcp::start("[[connections]]\nid = \"im\"\ntype = \"imessage\"\n", None);
     let db = void_core::db::Database::open(&mcp.dir.path().join("store").join("void.db")).unwrap();
@@ -436,6 +440,14 @@ fn react_is_a_tool_with_the_errors_of_the_command() {
     );
     let run = mcp.call("run", json!({ "args": ["react", "m1", "--remove"] }));
     assert!(error_of(&run).contains("cannot send reactions"), "{run}");
+
+    let edit = mcp.call("edit", json!({ "message_id": "m1", "message": "x" }));
+    assert!(error_of(&edit).contains("cannot edit iMessage"), "{edit}");
+    let delete = mcp.call("delete", json!({ "message_id": "m1" }));
+    assert!(
+        error_of(&delete).contains("cannot delete iMessage"),
+        "{delete}"
+    );
 }
 
 /// What clap refuses on the command line, the named tools refuse too: they
@@ -571,5 +583,36 @@ fn health_reports_every_connection_in_the_order_of_the_config() {
         assert_eq!(row["ok"], false);
         let message = row["message"].as_str().unwrap();
         assert!(message.starts_with("ERROR BUILDING: "), "{message}");
+    }
+}
+
+#[test]
+fn messages_takes_the_options_of_the_command() {
+    use void_core::test_fixtures::{make_conversation, make_message};
+    let mut mcp = Mcp::start("", None);
+    let db = void_core::db::Database::open(&mcp.dir.path().join("store").join("void.db")).unwrap();
+    db.upsert_conversation(&make_conversation("c1", "work", "C1"))
+        .unwrap();
+    for i in 1..=5 {
+        let id = format!("m{i}");
+        db.upsert_message(&make_message(&id, "c1", "work", "hi", 1_700_000_000 + i))
+            .unwrap();
+    }
+    let newest = mcp.call(
+        "messages",
+        json!({ "target": "c1", "order": "desc", "size": 1 }),
+    );
+    assert_eq!(newest["data"][0]["id"], "m5", "{newest}");
+    let around = mcp.call("messages", json!({ "around": "m3", "size": 2 }));
+    assert_eq!(around["data"].as_array().unwrap().len(), 3, "{around}");
+    // What the parser of the command line refuses.
+    for bad in [
+        json!({}),
+        json!({ "before": "m1", "after": "m2" }),
+        json!({ "before": "m1", "page": 2 }),
+        json!({ "target": "c1", "live": true }),
+        json!({ "target": "c1", "thread": "m1" }),
+    ] {
+        assert_ne!(error_of(&mcp.call("messages", bad.clone())), "", "{bad}");
     }
 }

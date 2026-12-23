@@ -165,7 +165,7 @@ async fn sync_post(
         name: Some(label(post)),
         kind: ConversationKind::Thread,
         last_message_at: Some(post.posted_at() / 1000),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: Some(serde_json::json!({
             "source": "linkedin_post",
@@ -312,7 +312,7 @@ fn store(
             .last_message_in_conversation(&conv.id)?
             .is_some_and(|m| m.is_archived);
     let name = Some(who.title.text.trim()).filter(|n| !n.is_empty());
-    let mut message = Message {
+    let message = Message {
         is_archived: archived,
         sender: who.id().to_string(),
         sender_name: name.map(str::to_string),
@@ -329,6 +329,7 @@ fn store(
             "reply_counter": comment.reply_count(),
         })),
         context_id: Some(conv.external_id.clone()),
+        is_from_me: ctx.is_me(who.id()),
         ..Message::new(
             CONNECTOR_ID,
             ctx.connection_id,
@@ -337,9 +338,6 @@ fn store(
             external_id,
         )
     };
-    if own {
-        super::mark_own(&mut message);
-    }
     if ctx.db.upsert_message(&message)? {
         let direction = if own { "sent" } else { "new" };
         let preview: String = message
@@ -471,7 +469,9 @@ mod tests {
         first.push(comment(7, "A question", 1));
         mount_comments(&server, "p12", 0, first, 1).await;
         mount_comments(&server, "p12", 10, vec![comment(8, "Late", 0)], 1).await;
-        mount_comments(&server, "c7", 0, vec![comment(9, "An answer", 0)], 1).await;
+        let mut own = comment(9, "An answer", 0);
+        own["commenter"]["actor"]["profileUrn"]["entityUrn"] = json!("urn:li:fsd_profile:ME");
+        mount_comments(&server, "c7", 0, vec![own], 1).await;
 
         let db = Database::open_in_memory().unwrap();
         let (client, me) = (client(&server), me());
@@ -498,8 +498,8 @@ mod tests {
         assert!(get("8").is_some());
         let answer = get("7.9").unwrap();
         assert_eq!(answer.reply_to_id.as_deref(), Some("linkedin_li_comment_7"));
-        assert_eq!(answer.metadata.unwrap()["is_from_me"], true);
-        assert!(question.metadata.unwrap().get("is_from_me").is_none());
+        assert_eq!(answer.is_from_me, Some(true));
+        assert_eq!(question.is_from_me, Some(false));
         let conv = db.get_conversation("li-post-ugcPost-12").unwrap().unwrap();
         assert_eq!(conv.name.as_deref(), Some("Big news"));
         for other in ["ugcPost-13", "ugcPost-14", "ugcPost-15"] {

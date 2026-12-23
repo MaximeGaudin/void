@@ -43,7 +43,27 @@ pub const CONNECTOR_ID: &str = "acme";
 
 Return `ConnectorType::from_static(CONNECTOR_ID)` from `connector_type()`.
 
-A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), and `react` ("acme cannot send reactions").
+A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), `react` ("acme cannot send reactions"), `edit` and `delete`.
+
+Say who sent each message, so that `is_from_me` is right and `new_message` hooks skip the user's own:
+
+- a feed returns `Some(Identity::default())` from `own_identity`: none of its messages is the user's;
+- a connector that knows the user's id without asking the service returns it from `own_identity`; the others call `Database::learn_identity` once the service told it. Messages stored before are then attributed by their `sender`;
+- set `Message.is_from_me` when the service says it. Leave it `None` otherwise: the store compares `sender` with the user's ids. Never set a value that is a guess.
+
+When the service has mentions, give them with the message: call `set_mentions` (see `mentions.rs`) on its metadata, with an empty list when there are none, and in `MessageChange::Edited`. `raw` must be the exact text in the body. Names go to `Database::remember_name`, never in the metadata. To let people mention someone, implement `send_mentioning`, and make sure that the text of `send_message` and `reply` notifies nobody (see `service/mentions.rs` in `void-cli`). `members` lists who is in a conversation.
+
+When the service says that a message was edited or deleted, keep the row (see `db/message_changes.rs`):
+
+- **Edited** — upsert the new version with `metadata.edited_at` (epoch seconds) from the service, or call `db.mark_message_edited` when you only have the text.
+- **Deleted** — call `db.mark_message_deleted`. Do not delete the row.
+- **Maybe not stored yet, or the service does not check who sent the change** — call `db.apply_message_change`, with the author it must match. It waits for the message if needed.
+
+When the service says whether the user's messages arrived or were read, store it as a `Delivery` in `metadata.delivery`, only on messages the user sent (see `db/delivery.rs`). Leave it out when the service does not say.
+
+- **With the message** — set it on the message you upsert. The store keeps the furthest status.
+- **A receipt of its own** — call `db.apply_receipt`. It waits for the message if needed. Leave out the receipts of the user's own devices.
+- **The current status of messages already stored** — call `db.update_deliveries`; for "read up to here", `db.advance_own_messages`.
 
 Add the crate to the workspace `Cargo.toml` and `void-cli` dependencies.
 
@@ -63,7 +83,13 @@ inventory::submit! {
         default_poll_interval_secs: Some(3600),  // or None
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
-        supports_reactions: false, // true when `Connector::react` is implemented
+        files: None, // or Some(FileLimits { .. }) when messages can carry files
+        supports_read: false,      // true when `Connector::mark_read` or `deferred_read` is implemented
+        supports_unread: false,    // true when `Connector::mark_unread` is implemented
+        supports_reactions: false, // true when `Connector::react` or `deferred_reactions` is implemented
+        writes_from_store: false, // true for `deferred_reactions` and `reply_quoting` (LinkedIn)
+        // Ok(()) when `Connector::edit` and `delete` are implemented, else why not.
+        message_changes: Err("Acme has no way to do it"),
         session_files,
         build,
         setup,
@@ -78,7 +104,7 @@ Wire `build` to your connector's `::new()`, `setup` to `commands::setup::acme::s
 
 - `parse_settings` — validate required keys at config load
 - `show_config` — redacted display for `void setup` (use `redact_token` for secrets)
-- `session_files` — paths to rename/delete on connection rename or `--clear-connector`, always in the same order
+- `session_files` — paths to rename/delete on connection rename or `void sync clear --connector`, always in the same order
 
 "Re-authenticate a connection" runs `authenticate()` again by default. Set `reauth_prompt` to ask for a new token kept in the settings (GitHub, Slack), or `reauth` to run the whole flow when credentials live in a session file (LinkedIn's browser mode).
 

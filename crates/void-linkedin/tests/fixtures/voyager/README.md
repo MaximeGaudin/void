@@ -2,7 +2,7 @@
 
 One file per response, named after it (`conversations`, `messages`, `previous_messages`, `me`, `posts`, `comments`, `invitations`), with an optional suffix: `messages.2027-01.json` is tested like `messages.json`.
 
-The files with a date were **captured from LinkedIn** (with a few elements out of each page). The others were written by hand from the types of mautrix-linkedin, to cover kinds of messages not captured yet; `previous_messages` and `invitations` have no captured version: the latter follows open-linkedin-api and LinkedinMechaWarrior, and was never compared with LinkedIn. Captured shapes hold no names, texts, ids or links:
+The files with a date were **captured from LinkedIn** (with a few elements out of each page). The others were written by hand from the types of mautrix-linkedin, to cover kinds of messages not captured yet, reactions and quotes among them; `previous_messages` and `invitations` have no captured version: the latter follows open-linkedin-api and LinkedinMechaWarrior, and was never compared with LinkedIn. Captured shapes hold no names, texts, ids or links:
 
 ```bash
 cargo run -p void-linkedin --example linkedin_probe -- <cookies file> /tmp/shapes

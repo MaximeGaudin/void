@@ -2,7 +2,7 @@
 
 mod api;
 mod args;
-mod list;
+pub(crate) mod list;
 pub(crate) mod parsing;
 
 pub use args::{CalendarArgs, CalendarCommand, ListArgs};

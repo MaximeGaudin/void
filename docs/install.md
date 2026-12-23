@@ -107,7 +107,7 @@ Run the interactive setup wizard, then start the sync daemon:
 
 ```bash
 void setup
-void sync --daemon
+void sync start --daemon
 ```
 
 See [Connector setup](connectors.md) for per-service credentials and [Configuration](configuration.md) for the full `config.toml` reference.

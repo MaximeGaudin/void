@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 20;
+pub const SCHEMA_VERSION: i32 = 24;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -37,6 +37,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v18,
     migrate_v19,
     migrate_v20,
+    migrate_v21,
+    migrate_v22,
+    migrate_v23,
+    migrate_v24,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -520,5 +524,120 @@ fn migrate_v20(conn: &Connection) -> Result<(), DbError> {
         INSERT INTO schema_version (version) VALUES (20);
     ",
     )?;
+    Ok(())
+}
+
+/// `is_from_me` of every message. What a row says itself is copied here; the
+/// rest stays NULL until its connector knows the user's own ids and calls
+/// `Database::fill_is_from_me`, which the partial index makes cheap.
+fn migrate_v21(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v21: who sent each message");
+    conn.execute_batch(
+        "
+        ALTER TABLE messages ADD COLUMN is_from_me INTEGER;
+
+        UPDATE messages SET is_from_me = CASE
+                WHEN json_valid(metadata) AND json_type(metadata, '$.is_from_me') = 'true' THEN 1
+                WHEN json_valid(metadata) AND json_type(metadata, '$.is_from_me') = 'false' THEN 0
+                WHEN connector = 'imessage' THEN sender = 'me'
+                ELSE 0
+            END
+         WHERE connector IN ('imessage', 'circleback', 'github', 'googlenews', 'hackernews',
+                             'reddit', 'withings')
+            OR (json_valid(metadata)
+                AND (json_type(metadata, '$.is_from_me') IN ('true', 'false')
+                     -- Invitations received: the user wrote none of them.
+                     OR json_extract(metadata, '$.source') = 'linkedin_invitation'));
+
+        CREATE INDEX idx_messages_from_me_unknown
+            ON messages(connection_id) WHERE is_from_me IS NULL;
+
+        INSERT INTO schema_version (version) VALUES (21);
+    ",
+    )?;
+    Ok(())
+}
+
+/// One waiting change per reaction besides the one of its conversation: the
+/// primary key grows, so the table, which holds a few rows, is written again.
+fn migrate_v22(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v22: reactions waiting for their service");
+    conn.execute_batch(
+        "
+        ALTER TABLE remote_changes RENAME TO remote_changes_old;
+        DROP INDEX idx_remote_changes_connection;
+        CREATE TABLE remote_changes (
+            conversation_id TEXT NOT NULL,
+            message_id      TEXT NOT NULL DEFAULT '',
+            emoji           TEXT NOT NULL DEFAULT '',
+            connection_id   TEXT NOT NULL,
+            external_id     TEXT NOT NULL,
+            kind            TEXT NOT NULL,
+            data            TEXT,
+            queued_at       INTEGER NOT NULL,
+            retry_at        INTEGER,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            error           TEXT,
+            given_up_at     INTEGER,
+            rev             TEXT NOT NULL,
+            undoable        INTEGER NOT NULL DEFAULT 0,
+            claim           TEXT,
+            claimed_until   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (conversation_id, message_id, emoji)
+        );
+        INSERT INTO remote_changes (conversation_id, connection_id, external_id, kind, data,
+                queued_at, retry_at, attempts, error, given_up_at, rev, undoable, claim,
+                claimed_until)
+            SELECT conversation_id, connection_id, external_id, kind, data, queued_at, retry_at,
+                attempts, error, given_up_at, rev, undoable, claim, claimed_until
+            FROM remote_changes_old ORDER BY rowid;
+        DROP TABLE remote_changes_old;
+        CREATE INDEX idx_remote_changes_connection
+            ON remote_changes(connection_id, queued_at);
+
+        INSERT INTO schema_version (version) VALUES (22);
+    ",
+    )?;
+    Ok(())
+}
+
+/// The log read by `void watch`. It starts empty, so this is immediate however
+/// large the store is.
+fn migrate_v23(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v23: log of changes");
+    super::changes::create(conn)?;
+    conn.execute_batch("INSERT INTO schema_version (version) VALUES (23);")?;
+    Ok(())
+}
+
+/// What is read. `NULL` where void does not know, in `messages.is_read` and
+/// now in `conversations.unread_count`: only Gmail and LinkedIn kept a true
+/// count. For the others it was a constant 0, or a number that no reading
+/// elsewhere ever lowered; the next sync fills it.
+fn migrate_v24(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v24: read state");
+    super::changes::with_read_state(conn, || {
+        conn.execute_batch(
+            "
+        ALTER TABLE messages ADD COLUMN is_read INTEGER;
+
+        UPDATE messages SET is_read =
+                json_type(metadata, '$.unread') = 'false'
+         WHERE connector = 'gmail' AND json_valid(metadata)
+           AND json_type(metadata, '$.unread') IN ('true', 'false');
+
+        CREATE INDEX idx_messages_unread ON messages(conversation_id) WHERE is_read = 0;
+
+        ALTER TABLE conversations ADD COLUMN known_unread INTEGER;
+        UPDATE conversations SET known_unread = unread_count
+         WHERE connector IN ('gmail', 'linkedin');
+        ALTER TABLE conversations DROP COLUMN unread_count;
+        ALTER TABLE conversations RENAME COLUMN known_unread TO unread_count;
+        ALTER TABLE conversations ADD COLUMN read_up_to TEXT;
+        ",
+        )?;
+        Ok(())
+    })?;
+    conn.execute_batch("INSERT INTO schema_version (version) VALUES (24);")?;
     Ok(())
 }

@@ -68,7 +68,7 @@ assert_cmd = { workspace = true }
 predicates = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 insta = { workspace = true }
 rusqlite = { workspace = true }
 wiremock = { workspace = true }

@@ -230,6 +230,22 @@ impl GmailApiClient {
         .await
     }
 
+    /// A message with only its header `name`.
+    pub async fn get_message_header(
+        &self,
+        message_id: &str,
+        name: &str,
+    ) -> Result<GmailMessage, GmailError> {
+        debug!(message_id, name, "gmail: get_message_header");
+        self.send_json(
+            quota::MESSAGES_GET_METADATA,
+            self.http
+                .get(self.url(&format!("messages/{}", seg(message_id))))
+                .query(&[("format", "metadata"), ("metadataHeaders", name)]),
+        )
+        .await
+    }
+
     pub async fn list_history(
         &self,
         start_history_id: &str,
@@ -297,34 +313,6 @@ impl GmailApiClient {
             history_id: latest_history_id,
             next_page_token: None,
         })
-    }
-
-    pub async fn modify_message(
-        &self,
-        message_id: &str,
-        add_labels: &[&str],
-        remove_labels: &[&str],
-    ) -> Result<GmailMessage, GmailError> {
-        debug!(
-            message_id,
-            ?add_labels,
-            ?remove_labels,
-            "gmail: modify_message"
-        );
-        let body = serde_json::json!({
-            "addLabelIds": add_labels,
-            "removeLabelIds": remove_labels,
-        });
-        let resp: GmailMessage = self
-            .send_json(
-                quota::MESSAGES_MODIFY,
-                self.http
-                    .post(self.url(&format!("messages/{}/modify", seg(message_id))))
-                    .json(&body),
-            )
-            .await?;
-        debug!(message_id, "gmail: message modified");
-        Ok(resp)
     }
 
     pub async fn send_message(&self, raw: &str) -> Result<GmailMessage, GmailError> {
@@ -751,7 +739,7 @@ pub(crate) async fn ensure_success(
     let message = if crate::error::is_insufficient_scope_body(&body) {
         body
     } else {
-        crate::error::google_error_message(&body)
+        crate::error::google_status_message(status, &body)
     };
     Err(GmailError::Status { status, message })
 }

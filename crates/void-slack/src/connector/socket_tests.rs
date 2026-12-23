@@ -447,6 +447,7 @@ async fn live_messages_date_their_conversation() {
         super::mapping::CachedUser {
             name: "Bob".into(),
             avatar_url: None,
+            handle: None,
         },
     );
     let db = Database::open_in_memory().unwrap();
@@ -484,8 +485,74 @@ async fn a_tombstone_deletes_the_message() {
         "channel": "C1", "message": {"type": "message", "subtype": "tombstone",
             "ts": "1741700000.000100", "user": "USLACKBOT", "text": "This message was deleted."}}});
     connector.handle_socket_event(&deleted, &db).await;
-    assert!(db
-        .get_message("test-slack-C1-1741700000.000100")
-        .unwrap()
-        .is_none());
+    let stored = db.get_message("test-slack-C1-1741700000.000100").unwrap();
+    assert!(stored.unwrap().is_deleted());
+}
+
+/// R3-CH-5: a conversation that cannot be read is tried again by itself: a pass
+/// over the whole workspace each time is hundreds of requests.
+#[tokio::test]
+async fn only_what_was_not_read_is_tried_again() {
+    let server = MockServer::start().await;
+    let channels = ["C1", "C2"].map(|id| channel_json(id, id));
+    mount_users_and_channels(&server, channels.to_vec()).await;
+    let answer = |channel: &'static str, body: serde_json::Value| {
+        Mock::given(path("/conversations.history"))
+            .and(wiremock::matchers::query_param("channel", channel))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+    };
+    answer("C1", serde_json::json!({"ok": true, "messages": []}))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let refused = serde_json::json!({"ok": false, "error": "not_in_channel"});
+    answer("C2", refused).expect(4).mount(&server).await;
+    let ws = start_ws_server(|_| vec![r#"{"type":"hello"}"#.to_string()]).await;
+    mount_connections_open(&server, &ws.url).await;
+    let db = Database::open_in_memory().unwrap();
+    let mut connector = test_connector(&server.uri());
+    connector.socket_timing = super::socket_mode::SocketTiming {
+        history_retry: Duration::from_millis(20),
+        history_retry_max: Duration::from_millis(20),
+        ..quick()
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let check = async {
+        // Four passes, each with its saved items.
+        for _ in 0..200 {
+            if calls(&server, "/search.messages").await == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
+    result.unwrap();
+}
+
+/// R3-CH-6: a socket that is accepted and dropped at once is not reopened twice
+/// a second for ever.
+#[tokio::test]
+async fn a_socket_dropped_at_once_is_reopened_more_and_more_slowly() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![]).await;
+    let mut ws = start_ws_server(|_| {
+        vec![r#"{"type":"disconnect","reason":"too_many_websockets"}"#.to_string()]
+    })
+    .await;
+    mount_connections_open(&server, &ws.url).await;
+    let db = Database::open_in_memory().unwrap();
+    let mut connector = test_connector(&server.uri());
+    connector.socket_timing.backoff_base = Duration::from_secs(60);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let check = async {
+        assert_eq!(ws.accepted.recv().await, Some(0));
+        assert_eq!(ws.accepted.recv().await, Some(1), "the first time at once");
+        let third = tokio::time::timeout(Duration::from_secs(2), ws.accepted.recv()).await;
+        cancel.cancel();
+        assert!(third.is_err(), "reopened again without a pause");
+    };
+    let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
+    result.unwrap();
 }

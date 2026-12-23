@@ -68,6 +68,7 @@ async fn socket_and_history_paths_store_identical_rows() {
             crate::connector::mapping::CachedUser {
                 name: "Alice".into(),
                 avatar_url: None,
+                handle: None,
             },
         );
         let mut batch = vec![
@@ -139,7 +140,7 @@ async fn live_messages_join_the_previous_group() {
 }
 
 /// SLK-05: an edit updates the stored text (and is not a new message); a
-/// deletion removes the row.
+/// deletion leaves a tombstone.
 #[tokio::test]
 async fn edits_and_deletions_are_applied() {
     let connector = test_connector("http://127.0.0.1:9");
@@ -158,11 +159,17 @@ async fn edits_and_deletions_are_applied() {
 
     let edit = serde_json::json!({"event": {"type": "message", "subtype": "message_changed",
         "channel": "G1", "ts": "1741700100.000200",
-        "message": {"type": "message", "ts": "1741700000.000100", "user": "", "text": "deploy cancelled"},
+        "message": {"type": "message", "ts": "1741700000.000100", "user": "", "text": "deploy cancelled",
+            "edited": {"user": "U1", "ts": "1741700099.000000"}},
         "previous_message": {"ts": "1741700000.000100", "text": "deploy at 5pm"}}});
     connector.handle_socket_event(&edit, &db).await;
     let edited = db.get_message(id).unwrap().unwrap();
     assert_eq!(edited.body.as_deref(), Some("deploy cancelled"));
+    assert_eq!(edited.edited_at(), Some(1741700099));
+    // A history page read before the edit does not bring the old text back.
+    connector.handle_socket_event(&original, &db).await;
+    let kept = db.get_message(id).unwrap().unwrap();
+    assert_eq!(kept.body.as_deref(), Some("deploy cancelled"));
     // The edit event's own ts is not stored as a message.
     assert!(db
         .get_message("test-slack-G1-1741700100.000200")
@@ -180,7 +187,59 @@ async fn edits_and_deletions_are_applied() {
     let delete = serde_json::json!({"event": {"type": "message", "subtype": "message_deleted",
         "channel": "G1", "deleted_ts": "1741700000.000100", "ts": "1741700200.000300"}});
     connector.handle_socket_event(&delete, &db).await;
-    assert!(db.get_message(id).unwrap().is_none());
+    let tombstone = db.get_message(id).unwrap().unwrap();
+    assert_eq!(tombstone.deleted_at(), Some(1741700200));
+    assert_eq!(tombstone.body, None);
+    assert_eq!(tombstone.metadata.unwrap()["channel_id"], "G1");
+    connector.handle_socket_event(&original, &db).await;
+    assert_eq!(db.get_message(id).unwrap().unwrap().body, None);
+}
+
+/// A deletion received while the history page holding the message is on its
+/// way, and the head of a thread, which Slack replaces with a placeholder.
+#[tokio::test]
+async fn early_and_thread_head_deletions_leave_a_tombstone() {
+    let connector = test_connector("http://127.0.0.1:9");
+    let db = Database::open_in_memory().unwrap();
+    db.upsert_conversation(&map_conversation(
+        &private_channel(),
+        "test-slack",
+        &Default::default(),
+    ))
+    .unwrap();
+    let message = |ts: &str| {
+        serde_json::json!({"event": {"type": "message", "channel": "G1",
+            "ts": ts, "user": "", "text": "secret"}})
+    };
+    let early = serde_json::json!({"event": {"type": "message", "subtype": "message_deleted",
+        "channel": "G1", "deleted_ts": "1741700000.000100", "ts": "1741700001.000300"}});
+    connector.handle_socket_event(&early, &db).await;
+    connector
+        .handle_socket_event(&message("1741700000.000100"), &db)
+        .await;
+
+    connector
+        .handle_socket_event(&message("1741700050.000100"), &db)
+        .await;
+    let head = serde_json::json!({"event": {"type": "message", "subtype": "message_changed",
+        "channel": "G1", "ts": "1741700060.000200", "message": {"type": "message",
+        "subtype": "tombstone", "hidden": true, "ts": "1741700050.000100",
+        "text": "This message was deleted."}}});
+    connector.handle_socket_event(&head, &db).await;
+
+    for (ts, at) in [
+        ("1741700000.000100", 1741700001),
+        ("1741700050.000100", 1741700060),
+    ] {
+        let stored = db
+            .get_message(&format!("test-slack-G1-{ts}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stored.body.as_ref(), stored.deleted_at()),
+            (None, Some(at))
+        );
+    }
 }
 
 /// SLK-14: a `ts` is unique per channel only; the same `ts` in two
@@ -233,9 +292,35 @@ async fn own_messages_are_flagged() {
         .unwrap()
         .unwrap();
     assert_eq!(mine.metadata.unwrap()["is_from_me"], true);
+    assert_eq!(mine.is_from_me, Some(true));
     let other = db
         .get_message("test-slack-G1-1741700001.000100")
         .unwrap()
         .unwrap();
     assert!(other.metadata.unwrap().get("is_from_me").is_none());
+    assert_eq!(other.is_from_me, Some(false));
+}
+
+/// GH-226: messages stored before `is_from_me` was, once the user is known.
+#[test]
+fn old_messages_are_attributed_to_their_sender() {
+    let connector = test_connector("http://127.0.0.1:9");
+    let db = Database::open_in_memory().unwrap();
+    let conv = void_core::test_fixtures::make_conversation("c", "test-slack", "C1");
+    db.upsert_conversation(&conv).unwrap();
+    for (id, sender) in [("mine", "UME"), ("bob", "U2"), ("app", "")] {
+        let mut m = void_core::test_fixtures::make_message(id, "c", "test-slack", "hi", 1);
+        m.sender = sender.into();
+        db.upsert_message(&m).unwrap();
+    }
+    let flag = |id: &str| db.get_message(id).unwrap().unwrap().is_from_me;
+    connector.store_own_id(&db).unwrap();
+    assert_eq!(flag("mine"), None, "auth.test did not answer yet");
+
+    connector.self_user_id.set("UME".into()).unwrap();
+    connector.store_own_id(&db).unwrap();
+    assert_eq!(flag("mine"), Some(true));
+    assert_eq!(flag("bob"), Some(false));
+    assert_eq!(flag("app"), Some(false));
+    assert_eq!(db.identity("test-slack").unwrap().unwrap().ids, ["UME"]);
 }

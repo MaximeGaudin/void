@@ -1,6 +1,7 @@
 mod proxy_files;
 mod remote;
 mod remote_hooks;
+mod stdin_frames;
 
 use std::path::{Path, PathBuf};
 
@@ -10,13 +11,15 @@ use crate::config::{default_config, expand_tilde, resolve_config_path, StoreMode
 use crate::db::Database;
 use crate::error::ConfigError;
 
-pub use proxy_files::{is_stdout_path, plan_proxy_file_transfer};
+pub use proxy_files::{is_staged_download, is_stdout_path, plan_proxy_file_transfer};
 pub use remote::{
     cache_is_fresh, default_cache_dir, expand_remote_home, failed_recently,
     invalidate_cached_copies, now_secs, refresh_database_snapshot, CacheMeta, CachedTargets,
     RemoteProxyTargets, SshTarget, COMMAND_NOT_FOUND, FAILED_REFRESH_RETRY_SECS,
     REMOTE_PATH_PREFIX, SSH_CONNECT_TIMEOUT_SECS, TARGETS_TTL_SECS,
 };
+
+pub use stdin_frames::{FrameReader, STDIN_FRAMED_FLAG};
 
 use remote::{shell_quote, void_not_found};
 
@@ -270,6 +273,19 @@ impl ResolvedContext {
         self.mode == StoreMode::Remote
     }
 
+    /// Whether a proxied command made the cached copies stale since this
+    /// context was loaded: it may have written to the store or the config.
+    pub fn copies_invalidated(&self) -> bool {
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        CacheMeta::load(&remote.cache_dir).is_some_and(|now| {
+            now.invalidated_at != remote.meta.invalidated_at
+                || now.config_fetched_at == 0
+                || now.database_fetched_at == 0
+        })
+    }
+
     pub fn config(&self) -> &VoidConfig {
         &self.config
     }
@@ -316,6 +332,12 @@ impl ResolvedContext {
         } else {
             self.scoped(Database::open(&self.db_path())?)
         }
+    }
+
+    /// The local database, for a process that only reads and lasts. It must
+    /// exist with the current schema, and is never created nor migrated.
+    pub fn open_database_readonly(&self) -> Result<Database, crate::error::DbError> {
+        self.scoped(Database::open_readonly(&self.db_path())?)
     }
 
     pub fn remote_status(&self) -> Result<serde_json::Value, ConfigError> {
@@ -387,13 +409,18 @@ impl ResolvedContext {
     /// [`plan_proxy_file_transfer`]). The command's stdin, stdout and stderr
     /// are the caller's own, streamed live and binary-safe, so `--out -`
     /// downloads and `--prompt-file -` work and long commands show progress.
+    /// With [`STDIN_FRAMED_FLAG`] among `args`, stdin is sent in frames.
     ///
     /// SSH sessions: one for the command (staging setup and cleanup run in
     /// the same shell line), plus one per uploaded file and one to pull a
     /// download back. The remote `$HOME` and `void` version are resolved once
     /// and cached in the cache directory.
     pub fn proxy_command(&self, args: &[String]) -> Result<i32, ConfigError> {
-        self.proxy_command_with(args, ProxyStdio::inherit())
+        let mut io = ProxyStdio::inherit();
+        if args.iter().any(|a| a == STDIN_FRAMED_FLAG) {
+            io.framed_stdin = Some(Box::new(std::io::stdin()));
+        }
+        self.proxy_command_with(args, io)
     }
 
     fn proxy_command_with(&self, args: &[String], io: ProxyStdio) -> Result<i32, ConfigError> {
@@ -419,9 +446,14 @@ impl ResolvedContext {
 
         let script =
             proxy_files::proxied_command_script(&targets.config_path, &store_path, &transfer);
-        let status = remote
-            .ssh
-            .run_remote_with_stdio(&script, io.stdin, io.stdout, io.stderr)?;
+        let status = match io.framed_stdin {
+            Some(input) => remote
+                .ssh
+                .run_remote_with_frames(&script, input, io.stdout, io.stderr)?,
+            None => remote
+                .ssh
+                .run_remote_with_stdio(&script, io.stdin, io.stdout, io.stderr)?,
+        };
         // The remote run may have written to the store, even on a non-zero
         // exit (partial batch), or to the config. Drop the freshness of both
         // copies so the next local read (`inbox`, `config get`…) sees it.
@@ -457,11 +489,35 @@ impl ResolvedContext {
         }
     }
 
+    /// Run `void <args>`, a command that only reads and lasts (`void watch`),
+    /// on the remote host, with its output on the caller's own stdout.
+    ///
+    /// On Unix `ssh` takes the place of this process, so that whatever stops
+    /// it, a signal included, closes the connection. Returns the exit code
+    /// elsewhere. `proxy_writes` does not matter: nothing is written.
+    pub fn stream_command(&self, args: &[String]) -> Result<i32, ConfigError> {
+        let remote = self.remote.as_ref().ok_or_else(|| {
+            ConfigError::Remote("cannot proxy commands in local store mode".into())
+        })?;
+        let targets = remote.cached_proxy_targets()?;
+        if let Some(warning) =
+            version_skew_message(targets.void_version.as_deref(), env!("CARGO_PKG_VERSION"))
+        {
+            eprintln!("{warning}");
+        }
+        let store_path = expand_remote_home(&remote.remote_store_path, &targets.home);
+        remote.ssh.stream(&proxy_files::streamed_command_script(
+            &targets.config_path,
+            &store_path,
+            args,
+        ))
+    }
+
     pub fn ensure_local_sync_allowed(&self) -> Result<(), ConfigError> {
         if self.is_remote() {
             Err(ConfigError::Remote(
                 "sync runs on the remote host when store.mode = \"remote\". \
-                 Use `ssh <host> void sync --daemon` on the server, or `void remote status`."
+                 Use `ssh <host> void sync start --daemon` on the server, or `void remote status`."
                     .into(),
             ))
         } else {
@@ -561,7 +617,7 @@ fn refresh_remote_database(
 /// say so instead of letting the next command report "no connections".
 fn created_config_notice(path: &Path, explicit: bool) -> String {
     let created = format!(
-        "Created default config at {}\nEdit it to add your connections, then run `void sync --daemon`.",
+        "Created default config at {}\nEdit it to add your connections, then run `void sync start --daemon`.",
         path.display()
     );
     if explicit {
@@ -629,6 +685,8 @@ struct ProxyStdio {
     stdin: std::process::Stdio,
     stdout: std::process::Stdio,
     stderr: std::process::Stdio,
+    /// Sent in frames instead of `stdin` (see [`stdin_frames`]).
+    framed_stdin: Option<Box<dyn std::io::Read + Send>>,
 }
 
 impl ProxyStdio {
@@ -637,6 +695,7 @@ impl ProxyStdio {
             stdin: std::process::Stdio::inherit(),
             stdout: std::process::Stdio::inherit(),
             stderr: std::process::Stdio::inherit(),
+            framed_stdin: None,
         }
     }
 }

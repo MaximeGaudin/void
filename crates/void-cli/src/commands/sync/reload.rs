@@ -2,7 +2,7 @@
 //!
 //! The daemon remembers the file's size and modification time and re-reads
 //! it when they change, so `void mute`, a connection added by `void setup` or
-//! a hand edit apply without `void sync --restart`. A `stat` every
+//! a hand edit apply without `void sync restart`. A `stat` every
 //! [`CONFIG_CHECK_INTERVAL`] costs nothing next to a file-watcher dependency,
 //! and also sees edits made by `scp`, editors that replace the file, and
 //! other machines in remote-store setups.
@@ -137,7 +137,7 @@ mod tests {
             name: Some(name.into()),
             kind: ConversationKind::Channel,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         }

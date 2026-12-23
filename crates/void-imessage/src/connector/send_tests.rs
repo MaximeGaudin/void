@@ -88,6 +88,7 @@ fn build_applescript_text_message() {
 #[test]
 fn build_applescript_file_message_without_caption() {
     let content = MessageContent::File {
+        more_files: Vec::new(),
         path: PathBuf::from("/tmp/photo.jpg"),
         caption: None,
         mime_type: None,
@@ -105,6 +106,7 @@ fn build_applescript_file_message_without_caption() {
 #[test]
 fn build_applescript_file_message_with_caption() {
     let content = MessageContent::File {
+        more_files: Vec::new(),
         path: PathBuf::from("/tmp/photo.jpg"),
         caption: Some("Look at this!".to_string()),
         mime_type: None,
@@ -366,6 +368,7 @@ fn build_applescript_addresses_a_group_by_chat_id() {
 #[test]
 fn build_applescript_sends_file_and_caption_to_a_group() {
     let content = MessageContent::File {
+        more_files: Vec::new(),
         path: PathBuf::from("/tmp/photo.jpg"),
         caption: Some("Look".to_string()),
         mime_type: None,
@@ -501,6 +504,7 @@ fn build_applescript_escapes_recipient_and_body_end_to_end() {
 #[test]
 fn an_attachment_path_is_absolute_and_names_an_existing_file() {
     let file = |path: &std::path::Path| MessageContent::File {
+        more_files: Vec::new(),
         path: path.to_path_buf(),
         caption: None,
         mime_type: None,

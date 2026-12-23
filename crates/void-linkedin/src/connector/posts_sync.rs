@@ -469,14 +469,13 @@ async fn ingest_comment(
 
     // A comment of the user does not bring the post back in the inbox.
     let own = void_msg.sender == ctx.owner.provider_id;
-    if own {
-        super::mark_own(&mut void_msg);
-    }
     void_msg.is_archived = own
         && ctx
             .db
             .last_message_in_conversation(conv_id)?
             .is_some_and(|m| m.is_archived);
+    let me = ctx.owner.identity();
+    void_msg.is_from_me = me.and_then(|me| me.is_sender(&void_msg.sender));
     ctx.db.upsert_message(&void_msg)?;
 
     let preview: String = void_msg
@@ -536,7 +535,7 @@ fn post_to_conversation(
         name: Some(post.display_label()),
         kind: ConversationKind::Thread,
         last_message_at: Some(post_timestamp(post)),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: Some(serde_json::json!({
             "source": "linkedin_post",
@@ -840,7 +839,7 @@ mod poll_tests {
             let comment = db.find_message_by_external_id("li", &id).unwrap();
             let comment = comment.unwrap();
             assert_eq!(comment.is_archived, archived, "{author}");
-            let own = comment.metadata.unwrap()["is_from_me"] == true;
+            let own = comment.is_from_me == Some(true);
             assert_eq!(own, author == "me1");
         }
     }

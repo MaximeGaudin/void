@@ -202,6 +202,34 @@ pub struct Attachment {
     pub total_bytes: i64,
 }
 
+/// What the store says of a message the user sent. A column this macOS does
+/// not have counts as 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct OutgoingState {
+    pub error: i64,
+    pub is_sent: bool,
+    pub is_delivered: bool,
+    /// Unix times, 0 when it did not happen or is unknown.
+    pub date_delivered_unix: i64,
+    pub date_read_unix: i64,
+}
+
+impl OutgoingState {
+    /// From the columns of [`OUTGOING_COLUMNS`], the first one at `first`.
+    fn from_row(row: &rusqlite::Row, first: usize) -> rusqlite::Result<Self> {
+        let value = |i: usize| -> rusqlite::Result<i64> {
+            Ok(row.get::<_, Option<i64>>(first + i)?.unwrap_or(0))
+        };
+        Ok(Self {
+            error: value(0)?,
+            is_sent: value(1)? != 0,
+            is_delivered: value(2)? != 0,
+            date_delivered_unix: apple_time_to_unix(value(3)?),
+            date_read_unix: apple_time_to_unix(value(4)?),
+        })
+    }
+}
+
 /// One message as Void sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImessageRow {
@@ -233,8 +261,11 @@ pub struct ImessageRow {
     /// The later of the edit and the unsend, as stored by Messages
     /// (nanoseconds since 2001), 0 for neither.
     pub changed_apple_ns: i64,
+    pub outgoing: OutgoingState,
     /// `cache_has_attachments`.
     pub has_attachments: bool,
+    /// Whether the user read it. `None` on a store without the column.
+    pub is_read: Option<bool>,
     /// Files attached by the sender, without stickers and link previews.
     pub attachments: Vec<Attachment>,
     /// The first sticker, link preview or app data left out of `attachments`.
@@ -259,6 +290,7 @@ const OPTIONAL_MESSAGE_COLUMNS: &[&str] = &[
     "date_retracted",
     "cache_has_attachments",
     "associated_message_emoji",
+    "is_read",
 ];
 
 /// Column names of `table`, empty when it does not exist.
@@ -268,9 +300,65 @@ fn columns(conn: &rusqlite::Connection, table: &str) -> Result<std::collections:
     Ok(names.collect::<Result<_, _>>()?)
 }
 
+/// Recent messages read by [`own_handles`].
+const OWN_HANDLE_ROWS: i64 = 20_000;
+
+/// Phone numbers and addresses the user's recent messages were sent from.
+/// Empty on a store that does not say.
+pub fn own_handles(conn: &rusqlite::Connection) -> Result<Vec<String>> {
+    if !columns(conn, "message")?.contains("destination_caller_id") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT destination_caller_id FROM message
+         WHERE ROWID > (SELECT COALESCE(MAX(ROWID), 0) FROM message) - ?1
+           AND is_from_me = 1 AND destination_caller_id != ''
+         ORDER BY 1",
+    )?;
+    let handles = stmt.query_map([OWN_HANDLE_ROWS], |row| row.get(0))?;
+    Ok(handles.collect::<Result<_, _>>()?)
+}
+
+/// Columns of `message` read by [`OutgoingState::from_row`].
+const OUTGOING_COLUMNS: &[&str] = &[
+    "error",
+    "is_sent",
+    "is_delivered",
+    "date_delivered",
+    "date_read",
+];
+
+/// Latest rows of the store whose status is followed.
+const OUTGOING_ROWS: i64 = 5_000;
+
+/// A message the user sent: its GUID, date (Unix time) and state.
+pub type Outgoing = (String, i64, OutgoingState);
+
+/// The user's messages among the latest rows up to `max_rowid`. Reads that
+/// range of the primary key only.
+pub fn fetch_outgoing(conn: &rusqlite::Connection, max_rowid: i64) -> Result<Vec<Outgoing>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.guid, m.date, {} FROM message m
+         WHERE m.ROWID > ?1 AND m.ROWID <= ?2 AND m.is_from_me = 1
+         ORDER BY m.ROWID",
+        select_list(conn, OUTGOING_COLUMNS)?
+    ))?;
+    let rows = stmt.query_map([max_rowid - OUTGOING_ROWS, max_rowid], |row| {
+        let date = row.get::<_, Option<i64>>(1)?.unwrap_or(0);
+        let state = OutgoingState::from_row(row, 2)?;
+        Ok((row.get(0)?, apple_time_to_unix(date), state))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 fn message_select_list(conn: &rusqlite::Connection) -> Result<String> {
+    select_list(conn, OPTIONAL_MESSAGE_COLUMNS)
+}
+
+/// `m.<column>` for each of `names`, or NULL when `message` lacks it.
+fn select_list(conn: &rusqlite::Connection, names: &[&str]) -> Result<String> {
     let present = columns(conn, "message")?;
-    Ok(OPTIONAL_MESSAGE_COLUMNS
+    Ok(names
         .iter()
         .map(|col| {
             if present.contains(*col) {
@@ -384,6 +472,26 @@ pub fn is_group_chat(style: Option<i64>, chat_guid: &str) -> bool {
     }
 }
 
+/// Handles of the people in a chat, without the user. `None` when the store
+/// has no such chat.
+pub fn chat_members(conn: &rusqlite::Connection, chat_guid: &str) -> Result<Option<Vec<String>>> {
+    use rusqlite::OptionalExtension;
+    let chat: Option<i64> = conn
+        .query_row("SELECT ROWID FROM chat WHERE guid = ?1", [chat_guid], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(chat) = chat else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT h.id FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id
+         WHERE chj.chat_id = ?1 ORDER BY h.ROWID",
+    )?;
+    let handles = stmt.query_map([chat], |row| row.get(0))?;
+    Ok(Some(handles.collect::<Result<_, _>>()?))
+}
+
 /// Cursor for a first sync: just before the first message of the last
 /// `backfill_days`, or the end of the store when nothing is that recent.
 ///
@@ -451,18 +559,50 @@ pub fn fetch_changed_since(
     )
 }
 
+/// Whether each of these messages is read. Those the store no longer has are
+/// left out, and so are all when it does not say.
+pub fn read_states(conn: &rusqlite::Connection, guids: &[&str]) -> Result<Vec<(String, bool)>> {
+    if !columns(conn, "message")?.contains("is_read") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT is_read FROM message WHERE guid = ?1")?;
+    let mut states = Vec::new();
+    for guid in guids {
+        let mut rows = stmt.query([guid])?;
+        if let Some(is_read) = rows.next()?.map(|row| row.get::<_, Option<i64>>(0)) {
+            states.extend(is_read?.map(|v| (guid.to_string(), v != 0)));
+        }
+    }
+    Ok(states)
+}
+
+/// The newest messages received that are not read.
+pub fn newest_unread(conn: &rusqlite::Connection, limit: usize) -> Result<Vec<String>> {
+    if !columns(conn, "message")?.contains("is_read") {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT guid FROM message WHERE is_read = 0 AND is_from_me = 0
+         ORDER BY ROWID DESC LIMIT ?1",
+    )?;
+    let guids = stmt.query_map([limit as i64], |row| row.get(0))?;
+    Ok(guids.collect::<Result<_, _>>()?)
+}
+
 fn fetch_where(
     conn: &rusqlite::Connection,
     condition: &str,
     params: impl rusqlite::Params,
 ) -> Result<Vec<ImessageRow>> {
     let optional = message_select_list(conn)?;
+    let outgoing = select_list(conn, OUTGOING_COLUMNS)?;
     let sql = format!(
         "SELECT m.ROWID, m.guid, m.text, m.attributedBody, h.id, c.guid,
                 m.service, m.is_from_me, m.date, c.style, c.display_name, {optional},
                 (SELECT group_concat(ph.id, ', ')
                    FROM chat_handle_join chj JOIN handle ph ON ph.ROWID = chj.handle_id
-                  WHERE chj.chat_id = c.ROWID)
+                  WHERE chj.chat_id = c.ROWID),
+                {outgoing}
          FROM message m
          LEFT JOIN handle h ON m.handle_id = h.ROWID
          LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
@@ -497,7 +637,9 @@ fn fetch_where(
                 changed_apple_ns: edited.max(retracted),
                 has_attachments: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
                 associated_emoji: row.get(17)?,
-                chat_participants: row.get(18)?,
+                is_read: row.get::<_, Option<i64>>(18)?.map(|v| v != 0),
+                chat_participants: row.get(19)?,
+                outgoing: OutgoingState::from_row(row, 20)?,
                 // Filled below for the rows that have attachments.
                 attachments: Vec::new(),
                 decoration: None,

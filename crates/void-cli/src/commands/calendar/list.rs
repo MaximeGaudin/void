@@ -34,3 +34,32 @@ pub(super) async fn run_list(args: &ListArgs) -> anyhow::Result<()> {
     let value = reads::calendar_list(&db, &args.query())?;
     crate::output::emit_envelope(&value)
 }
+
+/// `args`, a `calendar list --refresh` for the server of a remote store, with
+/// the days asked for as two instants. A day, "today" by default, is one of
+/// this machine, whose time zone the server may not share.
+pub(crate) fn with_client_window(
+    args: Vec<String>,
+    list: &ListArgs,
+) -> anyhow::Result<Vec<String>> {
+    let (start, end) = reads::calendar_window(&list.query())?;
+    let mut out = Vec::with_capacity(args.len() + 4);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        match flag {
+            "--week" => {}
+            "--day" | "--from" | "--to" | "-d" => {
+                if flag == arg {
+                    args.next();
+                }
+            }
+            // `-dtoday`
+            _ if arg.starts_with("-d") => {}
+            _ => out.push(arg),
+        }
+    }
+    out.extend(["--from".into(), start.to_string()]);
+    out.extend(["--to".into(), end.to_string()]);
+    Ok(out)
+}

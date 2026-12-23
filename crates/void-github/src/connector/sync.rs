@@ -253,6 +253,8 @@ async fn sync_review_requests(
                 "pr_updated_at": pr.updated_at,
             })),
             context_id: Some(conv_external_id),
+            // A notice from GitHub, whoever opened the pull request.
+            is_from_me: Some(false),
             ..Message::new(
                 "github",
                 connection_id,
@@ -380,6 +382,8 @@ async fn sync_notifications(
                 "subject_url": notification.subject.url,
             })),
             context_id: Some(conv_external_id),
+            // A notice from GitHub, whoever opened the pull request.
+            is_from_me: Some(false),
             ..Message::new(
                 "github",
                 connection_id,
@@ -458,7 +462,7 @@ fn upsert_repo_conversation(
         name: Some(repo_full_name.to_string()),
         kind: ConversationKind::Channel,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: owner_avatar_url(repo_full_name)
             .map(|url| serde_json::json!({ "avatar_url": url })),
@@ -1028,7 +1032,7 @@ mod tests {
             name: Some("octo/r".into()),
             kind: ConversationKind::Channel,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })

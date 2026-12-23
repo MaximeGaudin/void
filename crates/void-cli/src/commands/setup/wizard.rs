@@ -80,7 +80,7 @@ pub(crate) async fn exit_setup(cfg: &VoidConfig) -> anyhow::Result<()> {
         say!("Configured connections:");
         super::list_connections(cfg);
         say!();
-        let start = confirm_default_yes("Start syncing now? (`void sync --daemon`)");
+        let start = confirm_default_yes("Start syncing now? (`void sync start --daemon`)");
         if back_is_no(start)? {
             say!();
             let args = sync::SyncArgs {
@@ -97,7 +97,7 @@ pub(crate) async fn exit_setup(cfg: &VoidConfig) -> anyhow::Result<()> {
             sync::daemonize(&args, false)?;
         } else {
             say!();
-            say!("You can start syncing later with: void sync --daemon");
+            say!("You can start syncing later with: void sync start --daemon");
         }
     }
 
@@ -150,7 +150,12 @@ mod tests {
             default_poll_interval_secs: base.default_poll_interval_secs,
             reply_id_style: base.reply_id_style,
             supports_scheduling: base.supports_scheduling,
+            files: base.files,
             supports_reactions: base.supports_reactions,
+            supports_read: base.supports_read,
+            supports_unread: base.supports_unread,
+            message_changes: ConnectorPlugin::DEFAULTS.message_changes,
+            writes_from_store: base.writes_from_store,
             reauth_prompt: base.reauth_prompt,
             reauth: base.reauth,
             session_files: base.session_files,

@@ -13,12 +13,17 @@ use crate::api::SlackApiClient;
 use crate::error::SlackError;
 
 mod connector_trait;
+mod deletions;
 mod emoji;
 mod files;
 pub mod ids;
 mod mapping;
+mod mentions;
+mod own_messages;
+mod read_state;
 mod socket_mode;
 mod sync;
+pub mod threads;
 mod users;
 
 #[cfg(test)]
@@ -30,6 +35,12 @@ mod emoji_tests;
 #[cfg(test)]
 mod mapping_tests;
 #[cfg(test)]
+mod mentions_tests;
+#[cfg(test)]
+mod model_tests;
+#[cfg(test)]
+mod own_message_tests;
+#[cfg(test)]
 mod reaction_tests;
 #[cfg(test)]
 mod saved_tests;
@@ -40,6 +51,8 @@ mod sync_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod thread_tests;
+#[cfg(test)]
 mod users_tests;
 
 pub use emoji::{
@@ -47,6 +60,10 @@ pub use emoji::{
     EMOJI_STATUS_KEY,
 };
 pub use files::safe_file_name;
+pub use mentions::{
+    groups_status, parse_mention_id, render_mentions, without_mentions, RenderedText,
+    GROUPS_STATUS_KEY,
+};
 
 #[allow(unused_imports)] // used by tests
 pub(crate) use mapping::{build_metadata, map_conversation, parse_ts};
@@ -59,6 +76,8 @@ pub struct SlackConnector {
     pub(crate) config_refresh_token: Mutex<Option<String>>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) store_path: PathBuf,
+    /// Days that messages are kept (`retention_days`); `0` = for ever.
+    history_days: u64,
     /// Base URL of the App Manifest / tooling API (overridden in tests).
     pub(crate) manifest_base_url: String,
     /// A rotated config refresh token that could not be written to
@@ -75,6 +94,9 @@ pub struct SlackConnector {
     pub(crate) socket_timing: socket_mode::SocketTiming,
     /// Wakes the emoji worker: the workspace's emoji changed.
     pub(crate) emoji_changed: tokio::sync::Notify,
+    /// Wakes the mentions worker: a message names a user group void does not
+    /// know.
+    pub(crate) groups_wanted: tokio::sync::Notify,
     /// Wakes the background file downloader.
     pub(crate) downloads_wanted: tokio::sync::Notify,
     /// One download pass at a time (catch-up and the live downloader).
@@ -83,6 +105,11 @@ pub struct SlackConnector {
     pub(crate) no_file_access_reported: AtomicBool,
     /// Replaces `https://files.slack.com` in tests.
     pub(crate) files_host_override: Option<String>,
+    /// Which conversations a pass over the history reads.
+    pub(crate) pass_scope: Mutex<sync::PassScope>,
+    /// Replaces the clock of the passes over the history in tests.
+    #[cfg(test)]
+    pub(crate) simulated_now: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
 }
 
 fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
@@ -100,7 +127,14 @@ pub(crate) const MAX_DOWNLOAD_ATTEMPTS: u64 = 5;
 
 /// Slack's documented per-file upload cap is 1 GB.
 /// <https://slack.com/help/articles/201330736-Add-files-to-Slack>
-pub(crate) const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Most files Slack takes in one message.
+pub const MAX_FILES_PER_MESSAGE: usize = 10;
+
+fn name_of(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+}
 
 /// Reject a file locally when Slack is guaranteed to refuse it, so no bytes
 /// leave the machine and no upload ticket is left dangling server-side.
@@ -134,18 +168,47 @@ impl SlackConnector {
             config_refresh_token: Mutex::new(config_refresh_token.map(|token| token.to_string())),
             config_path: config_path.map(Path::to_path_buf),
             store_path: store_path.to_path_buf(),
+            history_days: 0,
             manifest_base_url: crate::manifest::SLACK_API_BASE.to_string(),
             config_token_unsaved: AtomicBool::new(false),
             config_token_error: Mutex::new(None),
             users: users::UserDirectory::default(),
             socket_timing: socket_mode::SocketTiming::default(),
             emoji_changed: tokio::sync::Notify::new(),
+            groups_wanted: tokio::sync::Notify::new(),
             self_user_id: std::sync::OnceLock::new(),
             downloads_wanted: tokio::sync::Notify::new(),
             download_lock: tokio::sync::Mutex::new(()),
             no_file_access_reported: AtomicBool::new(false),
             files_host_override: None,
+            pass_scope: Mutex::default(),
+            #[cfg(test)]
+            simulated_now: None,
         })
+    }
+
+    /// Do not bring back messages older than `days` days (the store's
+    /// `retention_days`; `0` = no bound).
+    pub fn with_history_days(mut self, days: u64) -> Self {
+        self.history_days = days;
+        self
+    }
+
+    /// Oldest timestamp a pass over the history adds.
+    pub(crate) fn history_cutoff(&self) -> Option<i64> {
+        (self.history_days > 0).then(|| {
+            let secs = i64::try_from(self.history_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+            self.now().saturating_sub(secs)
+        })
+    }
+
+    /// Unix time for the passes over the history.
+    pub(crate) fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = &self.simulated_now {
+            return now.load(Ordering::SeqCst);
+        }
+        chrono::Utc::now().timestamp()
     }
 
     /// Point the Web API client at a mock server.
@@ -295,19 +358,6 @@ impl SlackConnector {
             .lock()
             .map(|token| token.is_some())
             .unwrap_or(false)
-    }
-
-    pub async fn edit_message(
-        &self,
-        channel: &str,
-        ts: &str,
-        text: &str,
-    ) -> anyhow::Result<String> {
-        let resp = self
-            .api
-            .chat_update(channel, ids::message_ts(ts), text)
-            .await?;
-        Ok(resp.ts.unwrap_or_default())
     }
 
     pub async fn schedule_message(
@@ -481,12 +531,7 @@ impl SlackConnector {
             .await
     }
 
-    /// Upload a file and share it in `channel`.
-    ///
-    /// Returns the file id **Slack confirms it shared**. An `ok: true` with an
-    /// empty `files` array means nothing was acknowledged, so it fails rather
-    /// than reporting a false success. If Slack includes the message `ts` in
-    /// `shares` on the immediate reply, it is logged at debug level.
+    /// Upload one file and share it in `channel`; see [`Self::upload_files`].
     pub async fn upload_file(
         &self,
         channel: &str,
@@ -494,28 +539,79 @@ impl SlackConnector {
         caption: Option<&str>,
         thread_ts: Option<&str>,
     ) -> anyhow::Result<String> {
-        let filename = Path::new(file_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file");
-
-        // Check the size from metadata first: an oversized file is rejected
-        // without reading a gigabyte into memory, and without calling Slack.
-        let len = tokio::fs::metadata(file_path)
+        self.upload_files(channel, &[Path::new(file_path)], caption, thread_ts)
             .await
-            .with_context(|| format!("failed to stat file {file_path}"))?
-            .len();
-        check_upload_size(filename, len)?;
+    }
 
+    /// Upload files and share them in `channel`, all in one message. Nothing
+    /// is shared before every one of them is uploaded.
+    ///
+    /// Returns the id of the first file **Slack confirms it shared**. An
+    /// `ok: true` with files missing from the `files` array means they were not
+    /// acknowledged, so it fails rather than reporting a false success. If
+    /// Slack includes the message `ts` in `shares` on the immediate reply, it
+    /// is logged at debug level.
+    pub async fn upload_files(
+        &self,
+        channel: &str,
+        paths: &[&Path],
+        caption: Option<&str>,
+        thread_ts: Option<&str>,
+    ) -> anyhow::Result<String> {
+        // Check the sizes from metadata first: an oversized file is rejected
+        // without reading a gigabyte into memory, and without calling Slack.
+        for path in paths {
+            let len = tokio::fs::metadata(path)
+                .await
+                .with_context(|| format!("failed to stat file {}", path.display()))?
+                .len();
+            check_upload_size(name_of(path), len)?;
+        }
+        let mut uploaded = Vec::with_capacity(paths.len());
+        for path in paths {
+            uploaded.push((self.upload_unshared(path).await?, name_of(path)));
+        }
+        let files: Vec<(&str, &str)> = uploaded.iter().map(|(id, n)| (id.as_str(), *n)).collect();
+        let completed = self
+            .api
+            .files_complete_upload_external(&files, Some(channel), caption, thread_ts)
+            .await
+            .context("files.completeUploadExternal failed")?;
+
+        // Slack must acknowledge the files. An `ok: true` with an empty `files`
+        // array means it acknowledged nothing, so it is not a send.
+        //
+        // Deliberately NOT checked here: whether `files[0].shares` names
+        // `channel`. Slack applies the share asynchronously, so the immediate
+        // reply carries `shares: {}` even for a send that lands correctly
+        // (measured on a live workspace); requiring it would fail every send.
+        let (count, asked) = (completed.files.len(), files.len());
+        let Some(shared) = completed.files.first().filter(|_| count >= asked) else {
+            let names: Vec<&str> = files.iter().map(|(_, name)| *name).collect();
+            anyhow::bail!(
+                "Slack did not confirm sharing {} in {channel}: \
+                 files.completeUploadExternal returned {count} file(s) out of {asked}",
+                names.join(", ")
+            );
+        };
+        if let Some(ts) = shared.share_ts_in(channel) {
+            debug!(file_id = %shared.id, ts, channel, "slack: file share confirmed");
+        }
+        Ok(shared.id.clone())
+    }
+
+    /// Upload a file that nobody sees yet, and return its id.
+    async fn upload_unshared(&self, path: &Path) -> anyhow::Result<String> {
+        let filename = name_of(path);
         // Open once and size the upload from the open handle; the body is
         // streamed from it, so a 1 GB file is never read into memory.
-        let file = tokio::fs::File::open(file_path)
+        let file = tokio::fs::File::open(path)
             .await
-            .with_context(|| format!("failed to open file {file_path}"))?;
+            .with_context(|| format!("failed to open file {}", path.display()))?;
         let len = file
             .metadata()
             .await
-            .with_context(|| format!("failed to stat file {file_path}"))?
+            .with_context(|| format!("failed to stat file {}", path.display()))?
             .len();
         // Re-check: the file may have changed since the first stat, and
         // `length` must match the bytes actually posted.
@@ -530,34 +626,6 @@ impl SlackConnector {
             .post_file_to_url(&upload_info.upload_url, file, len, filename)
             .await
             .context("file upload to URL failed")?;
-        let completed = self
-            .api
-            .files_complete_upload_external(
-                &upload_info.file_id,
-                filename,
-                Some(channel),
-                caption,
-                thread_ts,
-            )
-            .await
-            .context("files.completeUploadExternal failed")?;
-
-        // Slack must acknowledge the file. An `ok: true` with an empty `files`
-        // array means it acknowledged nothing, so it is not a send.
-        //
-        // Deliberately NOT checked here: whether `files[0].shares` names
-        // `channel`. Slack applies the share asynchronously, so the immediate
-        // reply carries `shares: {}` even for a send that lands correctly
-        // (measured on a live workspace); requiring it would fail every send.
-        let shared = completed.files.first().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Slack did not confirm sharing {filename} in {channel}: \
-                 files.completeUploadExternal returned no file"
-            )
-        })?;
-        if let Some(ts) = shared.share_ts_in(channel) {
-            debug!(file_id = %shared.id, ts, channel, "slack: file share confirmed");
-        }
-        Ok(shared.id.clone())
+        Ok(upload_info.file_id)
     }
 }

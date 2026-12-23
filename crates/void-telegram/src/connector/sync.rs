@@ -12,12 +12,17 @@ use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::db::{
+    ChangeAuthor, ChangeOutcome, ChangeTarget, Database, KnownName, MessageChange,
+};
+use void_core::mentions::{set_mentions, MentionKind};
+use void_core::models::{Conversation, ConversationKind, Identity, Message, EDITED_AT};
 
 use super::extract;
 use super::ids;
 use super::people::{self, People};
+use super::read_status;
+use crate::mentions;
 
 pub(super) async fn run_sync(
     client: &Client,
@@ -36,6 +41,12 @@ pub(super) async fn run_sync(
     let mut stream = stream.map_err(|e| anyhow::anyhow!("{e}"))?;
 
     info!(connection_id, "telegram live update stream started");
+
+    // Not worth stopping the sync for.
+    let learnt = cancel.run_until_cancelled(learn_own_id(client, db, connection_id));
+    if let Some(Err(e)) = learnt.await {
+        warn!(connection_id, error = %e, "cannot tell which old telegram messages are the user's");
+    }
 
     let backfill_task = async {
         let mut source = super::backfill::ClientHistory { client };
@@ -123,16 +134,19 @@ async fn handle_update(
             if let tl::enums::Update::MessageReactions(reactions) = &raw.raw {
                 super::reactions::apply_update(db, connection_id, reactions)?;
             }
+            super::read_state::apply_update(db, connection_id, &raw.raw)?;
+            read_status::apply_update(db, connection_id, &raw.raw)?;
         }
         _ => {}
     }
     Ok(())
 }
 
-/// Remove deleted messages. A channel/supergroup deletion names its chat; a
+/// Leave a tombstone where messages were deleted. A channel/supergroup deletion names its chat; a
 /// deletion elsewhere carries only ids from the account-wide counter shared
 /// by private chats and basic groups, so it is looked up in those chats.
-/// Returns the number of rows removed.
+/// A message of a channel that is not stored yet becomes one on arrival; the
+/// chat of the others is not known. Returns the number of messages deleted.
 pub(crate) fn apply_deletion(
     db: &Database,
     connection_id: &str,
@@ -150,12 +164,27 @@ pub(crate) fn apply_deletion(
                 .collect()
         }
     };
+    // Telegram does not say when.
+    let at = chrono::Utc::now().timestamp();
     let mut removed = 0;
     for msg_id in msg_ids {
         for chat in &chats {
             let external_id = ids::message_external_id(connection_id, chat, *msg_id);
-            if db.delete_message_by_external_id(connection_id, &external_id)? {
-                removed += 1;
+            let stored = db.find_message_by_external_id(connection_id, &external_id)?;
+            if stored.is_none() && channel_id.is_none() {
+                continue;
+            }
+            let outcome = db.apply_message_change(
+                ChangeTarget {
+                    connection_id,
+                    external_id: &external_id,
+                    conversation_id: &ids::conversation_row_id(connection_id, chat),
+                },
+                &ChangeAuthor::Trusted,
+                &MessageChange::Deleted { at },
+            )?;
+            removed += usize::from(outcome == ChangeOutcome::Applied);
+            if stored.is_some() {
                 break;
             }
         }
@@ -174,9 +203,9 @@ fn is_channel_chat_id(chat_id: &str) -> bool {
 }
 
 /// The conversation row for a live message. Only a new message moves
-/// `last_message_at` and the unread count (an edit of an old message does
-/// not); an unknown name keeps the stored one.
-#[allow(clippy::too_many_arguments)]
+/// `last_message_at` (an edit of an old message does not); an unknown name
+/// keeps the stored one. A chat that starts has nothing unread before its
+/// first message, which the store counts.
 pub(crate) fn live_conversation(
     existing: Option<&Conversation>,
     connection_id: &str,
@@ -184,16 +213,8 @@ pub(crate) fn live_conversation(
     name: Option<&str>,
     kind: ConversationKind,
     date: i64,
-    outgoing: bool,
     edited: bool,
 ) -> Conversation {
-    let stored_unread = existing.map(|c| c.unread_count).unwrap_or(0);
-    let unread_count = match (edited, outgoing) {
-        (true, _) => stored_unread,
-        // Replying means the chat was read.
-        (false, true) => 0,
-        (false, false) => stored_unread + 1,
-    };
     let stored_last = existing.and_then(|c| c.last_message_at);
     let last_message_at = if edited {
         stored_last
@@ -210,7 +231,7 @@ pub(crate) fn live_conversation(
             .or_else(|| existing.and_then(|c| c.name.clone())),
         kind,
         last_message_at,
-        unread_count,
+        unread_count: (existing.is_none() && !edited).then_some(0),
         is_muted: existing.is_some_and(|c| c.is_muted),
         metadata: existing.and_then(|c| c.metadata.clone()),
     }
@@ -239,28 +260,27 @@ pub(crate) fn store_live(
         return Ok(None);
     }
     let conv_id = ids::conversation_row_id(connection_id, &chat.id);
-    let write_conversation = |counted: bool| -> anyhow::Result<()> {
-        let existing = db.get_conversation(&conv_id)?;
-        let conv = live_conversation(
-            existing.as_ref(),
-            connection_id,
-            &chat.id,
-            chat.name,
-            chat.kind,
-            fields.date,
-            fields.outgoing,
-            !counted,
-        );
-        Ok(db.upsert_conversation(&conv)?)
-    };
-    write_conversation(false)?;
+    let existing = db.get_conversation(&conv_id)?;
+    db.upsert_conversation(&live_conversation(
+        existing.as_ref(),
+        connection_id,
+        &chat.id,
+        chat.name,
+        chat.kind,
+        fields.date,
+        edited,
+    ))?;
+    remember_sender(db, connection_id, fields);
     let mut message = build_void_message(fields, connection_id, &chat.id, &conv_id);
     message.sender_avatar_url = super::avatars::cached_url(db, connection_id, &message.sender);
-    // Telegram repeats the last updates after a restart, and a failed one is
-    // tried again: count a message once.
-    if db.upsert_message(&message)? {
-        write_conversation(true)?;
+    if edited {
+        let stored = db.get_message_exact(&message.id)?;
+        keep_edit_date(&mut message, stored.as_ref());
+    } else {
+        let read_up_to = read_status::position(db, connection_id, &chat.id)?;
+        read_status::set(&mut message, fields.id, chat.kind, read_up_to);
     }
+    db.upsert_message(&message)?;
     Ok(Some(message))
 }
 
@@ -283,7 +303,8 @@ async fn handle_new_message(
     // Short updates do not describe the chat nor the sender.
     let peer = match msg.peer() {
         Some(peer) => Some(peer.clone()),
-        None if existing.is_some() => None,
+        // Without a name, Telegram did not answer the last time.
+        None if existing.as_ref().is_some_and(|c| c.name.is_some()) => None,
         None => people.find(client, chat_id, msg.peer_ref()).await,
     };
     let mut fields = TgMessageFields::from_message(msg);
@@ -346,6 +367,75 @@ async fn handle_new_message(
     Ok(())
 }
 
+const OWN_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn learn_own_id(client: &Client, db: &Database, connection_id: &str) -> anyhow::Result<()> {
+    let me = tokio::time::timeout(OWN_ID_TIMEOUT, client.get_me()).await??;
+    let name = Some(me.full_name());
+    let id = me.id().to_string();
+    remember_person(db, connection_id, &id, name.as_deref(), me.username());
+    store_own_id(db, connection_id, &id, name)
+}
+
+/// Keep the name of a person and which one has a username, to name those the
+/// messages mention. A username is not looked up: Telegram limits it hard.
+pub(super) fn remember_person(
+    db: &Database,
+    connection_id: &str,
+    id: &str,
+    name: Option<&str>,
+    handle: Option<&str>,
+) {
+    let person = KnownName {
+        name: name.filter(|n| !n.is_empty()).map(str::to_string),
+        handle: handle.map(str::to_string),
+        ..KnownName::default()
+    };
+    let by_handle = handle.map(|handle| {
+        let person = KnownName {
+            id: Some(id.to_string()),
+            ..person.clone()
+        };
+        (format!("@{}", handle.to_lowercase()), person)
+    });
+    for (key, person) in [(id.to_string(), person)].into_iter().chain(by_handle) {
+        if let Err(e) = db.remember_name(connection_id, MentionKind::User, &key, &person) {
+            debug!(connection_id, error = %e, "cannot keep the name of a telegram user");
+        }
+    }
+}
+
+pub(super) fn remember_sender(db: &Database, connection_id: &str, fields: &TgMessageFields) {
+    if let Some(id) = fields
+        .sender_id
+        .as_deref()
+        .filter(|id| !id.starts_with('-'))
+    {
+        let (name, handle) = (&fields.sender_name, &fields.sender_handle);
+        if name.is_some() || handle.is_some() {
+            remember_person(db, connection_id, id, name.as_deref(), handle.as_deref());
+        }
+    }
+}
+
+/// Remember the user's id, and say who sent the messages stored before
+/// `is_from_me` was. Those of a channel are signed by the channel, whoever
+/// posted them, and some have no sender: they stay unknown.
+fn store_own_id(
+    db: &Database,
+    connection_id: &str,
+    id: &str,
+    name: Option<String>,
+) -> anyhow::Result<()> {
+    let me = Identity::new([id.to_string()]).with_name(name);
+    let me = db.record_identity(connection_id, crate::CONNECTOR_ID, &me)?;
+    db.fill_is_from_me(connection_id, |m| {
+        let is_user = !m.sender.starts_with('-');
+        me.is_sender(m.sender).filter(|_| is_user)
+    })?;
+    Ok(())
+}
+
 /// Telegram communities group several chats under one umbrella; they hold
 /// conversations like a group does, so they are stored as groups.
 pub(crate) fn conversation_kind(peer: &Peer) -> ConversationKind {
@@ -366,6 +456,7 @@ pub(crate) struct TgMessageFields {
     pub outgoing: bool,
     pub sender_id: Option<String>,
     pub sender_name: Option<String>,
+    pub sender_handle: Option<String>,
     pub reply_to: Option<i32>,
     pub text: Option<String>,
     pub media_type: Option<String>,
@@ -374,6 +465,11 @@ pub(crate) struct TgMessageFields {
 
 impl TgMessageFields {
     pub(crate) fn from_message(msg: &TgMessage) -> Self {
+        let text = extract::extract_text(msg);
+        let metadata = with_edit_date(
+            with_reactions(extract::extract_media_metadata(msg), &msg.raw),
+            &msg.raw,
+        );
         Self {
             id: msg.id(),
             date: msg.date().as_second(),
@@ -381,11 +477,28 @@ impl TgMessageFields {
             sender_id: msg.sender().map(|s| s.id().to_string()),
             sender_name: msg.sender().and_then(|s| s.name().map(|n| n.to_string())),
             reply_to: msg.reply_to_message_id(),
-            text: extract::extract_text(msg),
+            sender_handle: msg.sender().and_then(|s| s.username().map(str::to_string)),
             media_type: extract::extract_media_type(msg),
-            metadata: with_reactions(extract::extract_media_metadata(msg), &msg.raw),
+            metadata: with_mentions(metadata, text.as_deref(), msg.fmt_entities()),
+            text,
         }
     }
+}
+
+/// Add who the message mentions to its metadata. Without a mention it is only
+/// said for a text where one could be expected.
+fn with_mentions(
+    metadata: Option<serde_json::Value>,
+    text: Option<&str>,
+    entities: Option<&Vec<tl::enums::MessageEntity>>,
+) -> Option<serde_json::Value> {
+    let text = text.unwrap_or_default();
+    let found = mentions::read(text, entities.map_or(&[], Vec::as_slice));
+    let mut metadata = metadata;
+    if !found.is_empty() || text.contains('@') {
+        set_mentions(&mut metadata, &found);
+    }
+    metadata
 }
 
 /// Add the message's reactions to its metadata. A message without any is left
@@ -404,6 +517,34 @@ fn with_reactions(
     let mut meta = metadata.unwrap_or_else(|| serde_json::json!({}));
     meta["reactions"] = reactions.into();
     Some(meta)
+}
+
+/// Add when the message was last edited to its metadata. Telegram also moves
+/// that date for changes it asks clients not to show as an edit.
+fn with_edit_date(
+    metadata: Option<serde_json::Value>,
+    raw: &tl::enums::Message,
+) -> Option<serde_json::Value> {
+    let tl::enums::Message::Message(m) = raw else {
+        return metadata;
+    };
+    let Some(at) = m.edit_date.filter(|_| !m.edit_hide) else {
+        return metadata;
+    };
+    let mut meta = metadata.unwrap_or_else(|| serde_json::json!({}));
+    meta[EDITED_AT] = i64::from(at).into();
+    Some(meta)
+}
+
+/// A live update holds the current version: when Telegram hides the edit, keep
+/// the date of the last visible one, or the store takes it for an older version.
+fn keep_edit_date(msg: &mut Message, stored: Option<&Message>) {
+    if msg.edited_at().is_some() {
+        return;
+    }
+    if let Some(at) = stored.and_then(Message::edited_at) {
+        msg.metadata.get_or_insert_with(|| serde_json::json!({}))[EDITED_AT] = at.into();
+    }
 }
 
 /// Add `is_from_me: true` to an outgoing message's metadata, so
@@ -448,12 +589,61 @@ pub(crate) fn build_void_message(
         metadata: own_flag(f.metadata.clone(), f.outgoing),
         context_id: Some(ids::conversation_external_id(connection_id, chat_id)),
         context: None,
+        is_from_me: Some(f.outgoing),
+        is_read: None,
+        mentions: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message whose sender is not known (a short update) keeps its mentions,
+    /// named when the person was seen before.
+    #[test]
+    fn mentions_are_stored_and_named() {
+        let db = Database::open_in_memory().unwrap();
+        let conv = group(&db, "42");
+        remember_person(&db, "tg", "777", Some("Max"), Some("MaxG"));
+        store_own_id(&db, "tg", "777", Some("Max".into())).unwrap();
+        let seen = TgMessageFields {
+            sender_id: Some("888".into()),
+            sender_name: Some("Bob B.".into()),
+            sender_handle: Some("Bobby".into()),
+            ..Default::default()
+        };
+        remember_sender(&db, "tg", &seen);
+
+        let read = |id: i32, text: &str, entities: Vec<tl::enums::MessageEntity>| {
+            let fields = TgMessageFields {
+                id,
+                text: Some(text.into()),
+                metadata: with_mentions(None, Some(text), Some(&entities)),
+                ..Default::default()
+            };
+            let msg = build_void_message(&fields, "tg", "42", &conv);
+            db.upsert_message(&msg).unwrap();
+            let mut msgs = [db.get_message(&msg.id).unwrap().unwrap()];
+            db.fill_mentions(&mut msgs, true).unwrap();
+            let [msg] = msgs;
+            msg
+        };
+        let at = |offset, length| tl::types::MessageEntityMention { offset, length }.into();
+        let text = "@bobby @maxg @nobody";
+        let msg = read(1, text, vec![at(0, 6), at(7, 5), at(13, 7)]);
+        assert_eq!(msg.body.as_deref(), Some("@Bob B. @Max @nobody"));
+        assert_eq!(msg.mentions_me(), Some(true));
+        let mentions = msg.mentions.unwrap();
+        assert_eq!(mentions[0].raw.as_deref(), Some("@bobby"));
+        assert_eq!(mentions[0].is_me, Some(false));
+        assert_eq!(mentions[2].name, None);
+
+        // Edited: the new text says who is mentioned.
+        let msg = read(1, "@bobby", vec![at(0, 6)]);
+        assert_eq!(msg.mentions.unwrap().len(), 1);
+        assert_eq!(read(1, "nobody", vec![]).mentions.unwrap(), []);
+    }
 
     fn group(db: &Database, chat: &str) -> String {
         let c = Conversation {
@@ -464,7 +654,7 @@ mod tests {
             name: Some(format!("chat {chat}")),
             kind: ConversationKind::Group,
             last_message_at: Some(100),
-            unread_count: 2,
+            unread_count: Some(2),
             is_muted: false,
             metadata: None,
         };
@@ -502,6 +692,7 @@ mod tests {
             "tg-42",
         );
         assert_eq!(own.metadata.unwrap()["is_from_me"], true);
+        assert_eq!(own.is_from_me, Some(true));
         let other = build_void_message(
             &TgMessageFields {
                 id: 2,
@@ -512,6 +703,41 @@ mod tests {
             "tg-42",
         );
         assert!(other.metadata.is_none());
+        assert_eq!(other.is_from_me, Some(false));
+    }
+
+    /// GH-226: messages stored before `is_from_me` was. A channel signs for
+    /// whoever posted, and a message without sender says nothing.
+    #[test]
+    fn old_messages_are_attributed_by_sender_when_it_tells() {
+        let db = Database::open_in_memory().unwrap();
+        group(&db, "42");
+        let senders = [
+            (1, Some("777"), Some(true)),
+            (2, Some("888"), Some(false)),
+            (3, Some("-1001234567890"), None),
+            (4, None, None),
+        ];
+        let row = |id: i32| ids::message_row_id("tg", "42", id);
+        for (id, sender, _) in senders {
+            let fields = TgMessageFields {
+                id,
+                sender_id: sender.map(str::to_string),
+                ..Default::default()
+            };
+            let conv = ids::conversation_row_id("tg", "42");
+            let mut m = build_void_message(&fields, "tg", "42", &conv);
+            m.is_from_me = None;
+            db.upsert_message(&m).unwrap();
+        }
+        store_own_id(&db, "tg", "777", Some("Max".into())).unwrap();
+        for (id, _, expected) in senders {
+            let m = db.get_message(&row(id)).unwrap().unwrap();
+            assert_eq!(m.is_from_me, expected, "{id}");
+        }
+        let me = db.identity("tg").unwrap().unwrap();
+        assert_eq!(me.ids, ["777"]);
+        assert_eq!(me.name.as_deref(), Some("Max"));
     }
 
     /// TG-08: a channel deletion removes the message of that channel only.
@@ -526,8 +752,8 @@ mod tests {
             apply_deletion(&db, "tg", Some(1234567890), &[5]).unwrap(),
             1
         );
-        assert!(db.get_message(&a).unwrap().is_none());
-        assert!(db.get_message(&b).unwrap().is_some());
+        assert!(db.get_message(&a).unwrap().unwrap().is_deleted());
+        assert!(!db.get_message(&b).unwrap().unwrap().is_deleted());
     }
 
     /// TG-08: a non-channel deletion is found among private chats and basic
@@ -540,8 +766,33 @@ mod tests {
         let private = store(&db, "42", 7);
         let channel = store(&db, "-1001234567890", 7);
         assert_eq!(apply_deletion(&db, "tg", None, &[7]).unwrap(), 1);
-        assert!(db.get_message(&private).unwrap().is_none());
-        assert!(db.get_message(&channel).unwrap().is_some());
+        assert!(db.get_message(&private).unwrap().unwrap().is_deleted());
+        assert!(!db.get_message(&channel).unwrap().unwrap().is_deleted());
+    }
+
+    /// A deletion in a channel can come before the history page holding the
+    /// message; a hidden edit keeps the date of the visible one.
+    #[test]
+    fn early_channel_deletion_and_hidden_edit() {
+        let db = Database::open_in_memory().unwrap();
+        group(&db, "-1001234567890");
+        apply_deletion(&db, "tg", Some(1234567890), &[5]).unwrap();
+        let id = store(&db, "-1001234567890", 5);
+        assert!(db.get_message(&id).unwrap().unwrap().is_deleted());
+
+        let id = store(&db, "-1001234567890", 6);
+        db.mark_message_edited(&id, "v2", 50).unwrap();
+        let stored = db.get_message(&id).unwrap().unwrap();
+        let mut hidden = Message {
+            body: Some("v2 with a preview".into()),
+            metadata: None,
+            ..stored.clone()
+        };
+        keep_edit_date(&mut hidden, Some(&stored));
+        db.upsert_message(&hidden).unwrap();
+        let now = db.get_message(&id).unwrap().unwrap();
+        assert_eq!(now.body.as_deref(), Some("v2 with a preview"));
+        assert_eq!(now.edited_at(), Some(50));
     }
 
     /// CH-20: the id of a basic group can look like that of a channel.
@@ -551,11 +802,11 @@ mod tests {
         group(&db, "-1001234567");
         let message = store(&db, "-1001234567", 7);
         assert_eq!(apply_deletion(&db, "tg", None, &[7]).unwrap(), 1);
-        assert!(db.get_message(&message).unwrap().is_none());
+        assert!(db.get_message(&message).unwrap().unwrap().is_deleted());
     }
 
-    /// TG-08: an edit keeps the conversation's last activity and unread
-    /// count; an unknown name keeps the stored name.
+    /// TG-08: an edit keeps the conversation's last activity; an unknown name
+    /// keeps the stored name. The unread count is the store's.
     #[test]
     fn edit_does_not_move_conversation_and_keeps_name() {
         let db = Database::open_in_memory().unwrap();
@@ -568,11 +819,10 @@ mod tests {
             None,
             ConversationKind::Group,
             50,
-            false,
             true,
         );
         assert_eq!(c.last_message_at, Some(100));
-        assert_eq!(c.unread_count, 2);
+        assert_eq!(c.unread_count, None);
         assert_eq!(c.name.as_deref(), Some("chat 42"));
 
         let c = live_conversation(
@@ -583,10 +833,9 @@ mod tests {
             ConversationKind::Group,
             150,
             false,
-            false,
         );
         assert_eq!(c.last_message_at, Some(150));
-        assert_eq!(c.unread_count, 3, "unread is counted, not reset to 1");
+        assert_eq!(c.unread_count, None);
 
         let c = live_conversation(
             Some(&existing),
@@ -595,10 +844,8 @@ mod tests {
             Some("renamed"),
             ConversationKind::Group,
             150,
-            true,
             false,
         );
-        assert_eq!(c.unread_count, 0);
         assert_eq!(c.name.as_deref(), Some("renamed"));
     }
 
@@ -625,7 +872,7 @@ mod tests {
             live(&db, id, "x", false);
         }
         let conv = db.get_conversation("tg-42").unwrap().unwrap();
-        assert_eq!(conv.unread_count, 2);
+        assert_eq!(conv.unread_count, Some(2));
         assert_eq!(conv.last_message_at, Some(102));
         assert_eq!(conv.name.as_deref(), Some("Alice"));
     }
@@ -641,7 +888,7 @@ mod tests {
         let body = db.get_message(&id).unwrap().unwrap().body;
         assert_eq!(body.as_deref(), Some("second"));
         let conv = db.get_conversation("tg-42").unwrap().unwrap();
-        assert_eq!(conv.unread_count, 1);
+        assert_eq!(conv.unread_count, Some(1));
     }
 
     /// CH-1: a short update has no description of the chat; the message was
@@ -691,7 +938,73 @@ mod tests {
         assert_eq!(stored.sender, "42");
         assert_eq!(stored.sender_name.as_deref(), Some("Alice"));
         let conv = db.get_conversation("tg-42").unwrap().unwrap();
-        assert_eq!((conv.kind, conv.unread_count), (ConversationKind::Dm, 2));
+        assert_eq!(
+            (conv.kind, conv.unread_count),
+            (ConversationKind::Dm, Some(2))
+        );
+        assert_eq!(conv.name.as_deref(), Some("Alice"));
+    }
+
+    /// R2-CH-10: Telegram did not describe the chat when it was created; it is
+    /// asked again.
+    #[tokio::test]
+    async fn a_chat_without_a_name_gets_one_later() {
+        use grammers_tl_types::{Deserializable, Serializable};
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("tg.json").to_string_lossy().into_owned();
+        let connector = super::super::TelegramConnector::new("tg", &session, None, None);
+        let conn = connector.open().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let chat = LiveChat {
+            id: "42".into(),
+            name: None,
+            kind: ConversationKind::Dm,
+        };
+        let first = TgMessageFields {
+            id: 1,
+            ..Default::default()
+        };
+        store_live(&db, "tg", &chat, &first, false).unwrap();
+
+        // Flags (`first_name` is bit 1), more flags, id, name.
+        let bytes = [
+            2u32.to_bytes(),
+            0u32.to_bytes(),
+            42i64.to_bytes(),
+            "Alice".to_string().to_bytes(),
+        ]
+        .concat();
+        let raw = tl::types::User::from_bytes(&bytes).unwrap();
+        let alice = Peer::User(grammers_client::peer::User::from_raw(
+            &conn.client,
+            raw.into(),
+        ));
+        let people = People::default();
+        people.remember(alice);
+        let msg = TgMessage::from_raw_short_updates(
+            &conn.client,
+            tl::types::UpdateShortSentMessage {
+                out: false,
+                id: 2,
+                pts: 1,
+                pts_count: 1,
+                date: 1_700_000_000,
+                media: None,
+                entities: None,
+                ttl_period: None,
+            },
+            grammers_client::message::InputMessage::new().text("hello"),
+            grammers_session::types::PeerRef {
+                id: PeerId::user_unchecked(42),
+                auth: Default::default(),
+            },
+        );
+        let avatars = Default::default();
+        handle_new_message(&conn.client, &db, "tg", &avatars, &people, &msg, false)
+            .await
+            .unwrap();
+        let conv = db.get_conversation("tg-42").unwrap().unwrap();
         assert_eq!(conv.name.as_deref(), Some("Alice"));
     }
 
@@ -709,7 +1022,7 @@ mod tests {
                 name: None,
                 kind: ConversationKind::Group,
                 last_message_at: None,
-                unread_count: 0,
+                unread_count: None,
                 is_muted: false,
                 metadata: None,
             })

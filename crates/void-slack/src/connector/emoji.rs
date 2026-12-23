@@ -43,7 +43,7 @@ impl EmojiStatus {
         self.error.as_deref() == Some(MISSING_SCOPE)
     }
 
-    fn is_due(&self, now: i64) -> bool {
+    pub(super) fn is_due(&self, now: i64) -> bool {
         let period = if self.error.is_some() {
             RETRY_SECS
         } else {

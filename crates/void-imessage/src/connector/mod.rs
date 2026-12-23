@@ -28,6 +28,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::Member;
 use void_core::models::{ConnectorType, HealthStatus, Message, MessageContent};
 
 use crate::CONNECTOR_ID;
@@ -101,6 +102,23 @@ impl Connector for ImessageConnector {
 
     fn connection_id(&self) -> &str {
         &self.config_id
+    }
+
+    /// `me`, the sender of the user's messages, and the numbers and addresses
+    /// they were sent from, as the Messages store has them.
+    #[cfg(target_os = "macos")]
+    fn own_identity(&self) -> Option<void_core::models::Identity> {
+        let mut me = void_core::models::Identity::new([sync::OWN_SENDER.to_string()]);
+        match store::open_read_only(&self.db_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|conn| store::own_handles(&conn))
+        {
+            Ok(handles) => me.add_ids(handles),
+            Err(e) => {
+                tracing::warn!(connection_id = %self.config_id, error = %e, "cannot read my own iMessage addresses")
+            }
+        }
+        Some(me)
     }
 
     /// Nothing to authenticate: access is granted by macOS, not by a token.
@@ -221,6 +239,21 @@ impl Connector for ImessageConnector {
         {
             let _ = (message_id, content, _in_thread);
             anyhow::bail!("iMessage sending is only available on macOS")
+        }
+    }
+
+    /// Read from the Messages store of this Mac, with the names of Contacts.
+    async fn members(&self, conversation: &str) -> anyhow::Result<Vec<Member>> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut book = contacts::ContactBook::new(contacts::default_dir());
+            book.refresh();
+            sync::members(&self.db_path, conversation, &book.contacts)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = conversation;
+            anyhow::bail!("iMessage is only available on macOS")
         }
     }
 }

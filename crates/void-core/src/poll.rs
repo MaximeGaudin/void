@@ -15,7 +15,7 @@
 //! - [`PollHealth`] records the last success, the last error and the failure
 //!   count, for `health_check` and `void doctor`; with [`PollSpec::persist_in`]
 //!   the same record is written to `sync_state` under [`POLL_STATUS_KEY`] so
-//!   other processes (`void sync --status`) can read it ([`load_poll_status`]);
+//!   other processes (`void sync status`) can read it ([`load_poll_status`]);
 //! - a poll may ask for a different delay before the next one
 //!   ([`PollOutcome::NextIn`], e.g. GitHub's `X-Poll-Interval`);
 //! - waits are measured on both the monotonic and the wall clock, so a poll

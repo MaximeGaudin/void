@@ -284,6 +284,10 @@ mod tests {
         assert!(matches!(failure, SendFailure::NotLive { .. }));
         assert!(failure.to_string().contains("no live socket"));
         assert!(failure.to_string().contains("was not sent"));
+        // `void send` waits on this text while the daemon restarts.
+        assert!(failure
+            .to_string()
+            .contains("Nothing was written to the socket"));
         assert_never_claims_success(&failure);
     }
 

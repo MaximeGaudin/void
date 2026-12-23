@@ -7,22 +7,22 @@
 //! therefore makes those messages disappear for good. Every connection gets
 //! this handler, so whatever WhatsApp delivers to it is stored.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 use wa_rs::client::Client;
-use wa_rs::features::GroupParticipant;
 use wa_rs::types::events::Event;
-use wa_rs::types::message::{MessageInfo, MessageSource};
-use wa_rs_binary::jid::JidExt;
+use wa_rs::types::message::MessageInfo;
 
 use void_core::db::Database;
 
+use super::changes::{self, GroupAdmins};
 use super::lifecycle::TerminalReason;
 use super::presence::schedule_unavailable;
-use super::revision::{self, Change, Outcome};
+use super::read_state;
+use super::receipts;
 use super::self_chat::OwnIdentity;
 use super::sync::{handle_message, render_qr, store_conversation};
 
@@ -47,6 +47,9 @@ pub(crate) struct EventSink {
     /// would otherwise race on the context window (read the last message,
     /// then insert) and fire their hooks in arbitrary order.
     live_gate: tokio::sync::Mutex<()>,
+    group_admins: GroupAdmins,
+    /// What waited for void to connect has all come: events are of now.
+    live: AtomicBool,
 }
 
 impl EventSink {
@@ -66,6 +69,8 @@ impl EventSink {
             history_count: AtomicU64::new(0),
             history_gate: tokio::sync::Mutex::new(()),
             live_gate: tokio::sync::Mutex::new(()),
+            group_admins: GroupAdmins::default(),
+            live: AtomicBool::new(false),
         }
     }
 
@@ -82,10 +87,14 @@ impl EventSink {
                 info!(connection_id = %self.config_id, "WhatsApp connected");
                 let pn = client.get_pn().await;
                 let lid = client.get_lid().await;
-                self.own_identity
-                    .lock()
-                    .expect("mutex")
-                    .update_from_connected(pn, lid);
+                let me = {
+                    let mut me = self.own_identity.lock().expect("mutex");
+                    me.update_from_connected(pn, lid);
+                    me.clone()
+                };
+                if let Some(db) = self.db.as_deref() {
+                    me.save(db, &self.config_id);
+                }
                 // wa-rs marks available just before Connected; override it.
                 schedule_unavailable(Arc::clone(&client));
             }
@@ -100,9 +109,13 @@ impl EventSink {
             _ => {}
         }
 
-        if !self.delete_revoked(&event, &client).await {
-            self.store(&event).await;
-        }
+        let sender_is_admin = match &event {
+            Event::Message(msg, info) if self.needs_admin(msg, info) => {
+                self.group_admins.is_sender_admin(&client, info).await
+            }
+            _ => false,
+        };
+        self.store(&event, sender_is_admin).await;
 
         if let Some(tx) = &self.waiter {
             if is_connection_state(&event) {
@@ -111,73 +124,52 @@ impl EventSink {
         }
     }
 
-    /// Delete the message that `event` deletes for everyone, asking WhatsApp
-    /// for the group's admins when its author is someone else. Returns `false`
-    /// for any other event.
-    ///
-    /// Admin rights that cannot be confirmed count as none: a message kept by
-    /// mistake can still be archived, one deleted by mistake is lost.
-    async fn delete_revoked(&self, event: &Event, client: &Client) -> bool {
-        let (Event::Message(msg, info), Some(db)) = (event, self.db.as_deref()) else {
+    /// Whether `msg` deletes a message its sender did not write: allowed to
+    /// the admins of the group only.
+    fn needs_admin(&self, msg: &wa_rs_proto::whatsapp::Message, info: &MessageInfo) -> bool {
+        let Some(db) = self.db.as_deref() else {
             return false;
         };
-        if !matches!(revision::change_of(msg), Some((_, Change::Revoke))) {
-            return false;
-        }
-        let mut outcome = self.revoke(db, msg, info, false).await;
-        if matches!(outcome, Ok(Outcome::NeedsAdmin)) {
-            let lookup = is_group_admin(client, &info.source);
-            let is_admin = match tokio::time::timeout(ADMIN_LOOKUP_TIMEOUT, lookup).await {
-                Ok(Ok(is_admin)) => is_admin,
-                Ok(Err(e)) => {
-                    warn!(connection_id = %self.config_id, error = %e, "cannot tell who the admins of a WhatsApp group are");
-                    false
-                }
-                Err(_) => {
-                    warn!(connection_id = %self.config_id, "WhatsApp did not name the admins of a group in time");
-                    false
-                }
-            };
-            if is_admin {
-                outcome = self.revoke(db, msg, info, true).await;
-            } else {
-                debug!(msg_id = %info.id, "keeping a message deleted by someone not known to be an admin");
-            }
-        }
-        if let Err(e) = outcome {
-            warn!(connection_id = %self.config_id, error = %e, "failed to delete a WhatsApp message");
-        }
-        true
-    }
-
-    async fn revoke(
-        &self,
-        db: &Database,
-        msg: &wa_rs_proto::whatsapp::Message,
-        info: &MessageInfo,
-        by_admin: bool,
-    ) -> anyhow::Result<Outcome> {
-        let _guard = self.live_gate.lock().await;
         let own_identity = self.own_identity.lock().expect("mutex").clone();
-        revision::apply(db, &self.config_id, msg, info, &own_identity, by_admin)
+        changes::parse(msg, info.timestamp.timestamp()).is_some_and(|received| {
+            changes::needs_admin(db, &self.config_id, &received, info, &own_identity)
+        })
     }
 
-    /// Store what `event` carries. Needs no client, so it is testable on its own.
-    pub(crate) async fn store(&self, event: &Event) {
+    /// Store what `event` carries. Needs no client, so it is testable on its
+    /// own. `sender_is_admin`: of the group the message was sent to, as far as
+    /// [`Self::needs_admin`] asked.
+    pub(crate) async fn store(&self, event: &Event, sender_is_admin: bool) {
         match event {
             Event::Message(msg, info) => {
                 let _guard = self.live_gate.lock().await;
-                if info.source.is_from_me {
-                    self.own_identity
-                        .lock()
-                        .expect("mutex")
-                        .update_from_message(&info.source);
-                }
+                let learnt = info.source.is_from_me.then(|| {
+                    let mut me = self.own_identity.lock().expect("mutex");
+                    let before = me.clone();
+                    me.update_from_message(&info.source);
+                    (*me != before).then(|| me.clone())
+                });
                 let Some(db) = self.db.as_deref() else {
                     warn!(connection_id = %self.config_id, msg_id = %info.id, "no store attached, WhatsApp message not stored");
                     return;
                 };
+                if let Some(me) = learnt.flatten() {
+                    me.save(db, &self.config_id);
+                }
                 let own_identity = self.own_identity.lock().expect("mutex").clone();
+                if let Some(received) = changes::parse(msg, info.timestamp.timestamp()) {
+                    if let Err(e) = changes::apply_live(
+                        db,
+                        &self.config_id,
+                        &received,
+                        info,
+                        &own_identity,
+                        sender_is_admin,
+                    ) {
+                        warn!(connection_id = %self.config_id, error = %e, "failed to store the edit or deletion of a WhatsApp message");
+                    }
+                    return;
+                }
                 match handle_message(db, &self.config_id, msg, info, &own_identity) {
                     Ok(Some(stored)) => {
                         // Message text stays out of the daemon log (a plain
@@ -233,6 +225,30 @@ impl EventSink {
                     Err(e) => warn!("Failed to store history conversation: {e}"),
                 }
             }
+            Event::Receipt(receipt) => {
+                let Some(db) = self.db.as_deref() else {
+                    return;
+                };
+                // In order with the messages: a read receipt says something
+                // about those delivered before it.
+                let _guard = self.live_gate.lock().await;
+                let own_identity = self.own_identity.lock().expect("mutex").clone();
+                if let Err(e) = receipts::apply(db, &self.config_id, receipt, &own_identity) {
+                    warn!(connection_id = %self.config_id, error = %e, "failed to store the status of a sent WhatsApp message");
+                }
+                let live = self.live.load(Ordering::Relaxed);
+                let now = chrono::Utc::now().timestamp();
+                if let Err(e) = read_state::apply_receipt(
+                    db,
+                    &self.config_id,
+                    receipt,
+                    &own_identity,
+                    live,
+                    now,
+                ) {
+                    warn!(connection_id = %self.config_id, error = %e, "failed to store what was read on another WhatsApp device");
+                }
+            }
             Event::MuteUpdate(mute) => {
                 debug!(
                     jid = %mute.jid,
@@ -241,7 +257,16 @@ impl EventSink {
                     "WhatsApp mute update ignored (mute list is managed in config.toml)"
                 );
             }
+            Event::OfflineSyncCompleted(_) => self.live.store(true, Ordering::Relaxed),
+            Event::MarkChatAsReadUpdate(update) => {
+                let _guard = self.live_gate.lock().await;
+                let Some(db) = self.db.as_deref() else { return };
+                if let Err(e) = read_state::apply_mark(db, &self.config_id, update) {
+                    warn!(connection_id = %self.config_id, error = %e, "failed to store a WhatsApp chat marked as read or unread");
+                }
+            }
             Event::Disconnected(_) => {
+                self.live.store(false, Ordering::Relaxed);
                 warn!(connection_id = %self.config_id, "WhatsApp disconnected, waiting for reconnect");
             }
             _ => {
@@ -249,26 +274,6 @@ impl EventSink {
             }
         }
     }
-}
-
-/// Longest wait for the participants of a group.
-const ADMIN_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Ask WhatsApp whether the sender of a group message is one of its admins.
-async fn is_group_admin(client: &Client, source: &MessageSource) -> anyhow::Result<bool> {
-    let group = client.groups().get_metadata(&source.chat).await?;
-    Ok(admins_include(&group.participants, source))
-}
-
-/// The group and the message may each name a person by phone number or LID.
-fn admins_include(participants: &[GroupParticipant], source: &MessageSource) -> bool {
-    let sender = [Some(&source.sender), source.sender_alt.as_ref()];
-    participants.iter().filter(|p| p.is_admin).any(|admin| {
-        [Some(&admin.jid), admin.phone_number.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|jid| sender.into_iter().flatten().any(|s| s.is_same_user_as(jid)))
-    })
 }
 
 /// Events a caller waiting for the connection to come up cares about.
@@ -285,41 +290,4 @@ fn is_connection_state(event: &Event) -> bool {
             | Event::TemporaryBan(_)
             | Event::ConnectFailure(_)
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_group_admin_is_known_by_either_address() {
-        let jid = |jid: &str| jid.parse::<wa_rs::Jid>().unwrap();
-        let member = |lid: &str, phone: &str, is_admin| GroupParticipant {
-            jid: jid(lid),
-            phone_number: Some(jid(phone)),
-            is_admin,
-        };
-        let group = [
-            member("111@lid", "33611111111@s.whatsapp.net", true),
-            member("222@lid", "33622222222@s.whatsapp.net", false),
-        ];
-        let from = |sender: &str, alt: Option<&str>| MessageSource {
-            sender: jid(sender),
-            sender_alt: alt.map(jid),
-            ..Default::default()
-        };
-        for (sender, alt, expected) in [
-            ("111:3@lid", None, true),
-            ("33611111111@s.whatsapp.net", None, true),
-            ("999@lid", Some("33611111111@s.whatsapp.net"), true),
-            ("222@lid", None, false),
-            ("333@lid", None, false),
-        ] {
-            assert_eq!(
-                admins_include(&group, &from(sender, alt)),
-                expected,
-                "{sender}"
-            );
-        }
-    }
 }

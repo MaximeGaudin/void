@@ -24,6 +24,10 @@ const PENDING_KEY: &str = "gap_pending";
 
 /// A silence shorter than this is not checked: Telegram sends what was missed.
 const MIN_SILENCE_SECS: i64 = 60 * 60;
+/// The period to check ends this long before the update that ended the silence.
+/// That one is often a live message: counted in, it would make its chat look
+/// like one whose missed messages arrived.
+const LIVE_MARGIN_SECS: i64 = 5 * 60;
 /// [`LAST_UPDATE_KEY`] is written at most this often.
 const SAVE_EVERY_SECS: i64 = 30;
 /// Time left to the updates that were missed to arrive.
@@ -85,7 +89,8 @@ impl<'a> GapWatch<'a> {
         if now - last >= MIN_SILENCE_SECS {
             // A period that was not checked yet is extended.
             let from = self.pending().map_or(last, |(from, _)| from.min(last));
-            self.save(PENDING_KEY, &format!("{from} {now}"));
+            let to = now - LIVE_MARGIN_SECS;
+            self.save(PENDING_KEY, &format!("{from} {to}"));
             self.found.notify_one();
         }
         if now - self.saved.load(Ordering::SeqCst) >= SAVE_EVERY_SECS {
@@ -224,10 +229,7 @@ pub(crate) async fn fill_gap<S: HistorySource>(
                 .or_else(|| existing.as_ref().and_then(|c| c.name.clone())),
             kind: dialog.kind,
             last_message_at: None,
-            unread_count: dialog
-                .unread_count
-                .or_else(|| existing.as_ref().map(|c| c.unread_count))
-                .unwrap_or(0),
+            unread_count: existing.is_none().then_some(0),
             is_muted: false,
             metadata: existing.and_then(|c| c.metadata),
         })?;
@@ -261,7 +263,8 @@ mod tests {
                     chat_id: chat.to_string(),
                     name: Some(format!("chat {chat}")),
                     kind: ConversationKind::Group,
-                    unread_count: None,
+                    read: None,
+                    read_outbox_max_id: None,
                     top: ids.first().map(|id| (*id, i64::from(*id))),
                     handle: i,
                 })
@@ -374,9 +377,38 @@ mod tests {
         // Stopped for a day, then asleep for another.
         let last = 1_000 + MIN_SILENCE_SECS - 1;
         let watch = GapWatch::start(&db, "tg", last + 86_400);
-        assert_eq!(watch.pending(), Some((last, last + 86_400)));
+        assert_eq!(
+            watch.pending(),
+            Some((last, last + 86_400 - LIVE_MARGIN_SECS))
+        );
         watch.seen(last + 2 * 86_400);
-        assert_eq!(watch.pending(), Some((last, last + 2 * 86_400)));
+        assert_eq!(
+            watch.pending(),
+            Some((last, last + 2 * 86_400 - LIVE_MARGIN_SECS))
+        );
+    }
+
+    /// R2-CH-7: the silence ended with a message, in a chat where others were
+    /// missed.
+    #[tokio::test]
+    async fn the_message_that_ends_a_silence_does_not_hide_the_missed_ones() {
+        let (slept, woke): (i32, i32) = (1_000, 100_000);
+        let db = store(&[("1", 900)]);
+        let watch = GapWatch::start(&db, "tg", i64::from(slept));
+        let live = super::super::sync::LiveChat {
+            id: "1".into(),
+            name: None,
+            kind: ConversationKind::Group,
+        };
+        // Stored, then reported, as the update loop does.
+        super::super::sync::store_live(&db, "tg", &live, &fields(woke - 2), false).unwrap();
+        watch.seen(woke.into());
+
+        let mut chats = Chats(vec![("1", vec![woke - 2, 50_000, 900])], vec![]);
+        let gap = watch.pending().unwrap();
+        let stored = fill_gap(&mut chats, &db, "tg", gap, None, limits(10, 100)).await;
+        assert_eq!(stored.unwrap(), 1);
+        assert!(has(&db, "1", 50_000));
     }
 
     #[tokio::test(start_paused = true)]

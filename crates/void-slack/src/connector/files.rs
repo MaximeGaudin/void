@@ -22,23 +22,29 @@ pub(crate) fn file_metadata_entry(f: &SlackFile) -> serde_json::Value {
     })
 }
 
-/// Whether the file is a web page, by what Slack says of it.
+/// Whether the file is a web page, by what Slack says of it. The source of a
+/// page shared as a snippet has the type `text/plain`.
 pub(crate) fn is_html(file: &serde_json::Value) -> bool {
-    file["mimetype"]
-        .as_str()
-        .is_some_and(|m| m.starts_with("text/html") || m.starts_with("application/xhtml"))
+    let text = |key: &str| file[key].as_str().unwrap_or("").to_ascii_lowercase();
+    let mime = text("mimetype");
+    mime.starts_with("text/html")
+        || mime.starts_with("application/xhtml")
+        || text("filetype") == "html"
+        || has_html_name(std::path::Path::new(&text("name")))
+}
+
+fn has_html_name(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
 }
 
 /// Whether a cached file is a web page although its name says otherwise.
 fn is_misnamed_page(path: &std::path::Path) -> bool {
     use std::io::Read;
-    let named_html = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"));
     let mut start = Vec::new();
     let read = std::fs::File::open(path).and_then(|f| f.take(256).read_to_end(&mut start));
-    if named_html || read.is_err() {
+    if has_html_name(path) || read.is_err() {
         return false;
     }
     let start = String::from_utf8_lossy(&start).to_ascii_lowercase();
@@ -58,7 +64,7 @@ impl SlackConnector {
         if db.get_sync_state(id, PAGES_DROPPED_KEY)?.is_some() {
             return Ok(0);
         }
-        let pages: std::collections::HashSet<std::path::PathBuf> =
+        let mut pages: std::collections::HashSet<std::path::PathBuf> =
             std::fs::read_dir(self.files_dir())
                 .into_iter()
                 .flatten()
@@ -67,24 +73,42 @@ impl SlackConnector {
                 .filter(|path| is_misnamed_page(path))
                 .collect();
         if !pages.is_empty() {
-            let is_page = |file: &serde_json::Value| {
-                let path = file["local_path"].as_str().map(std::path::Path::new);
-                !is_html(file) && path.is_some_and(|p| pages.contains(p))
+            // A page someone shared has the size Slack gives.
+            let is_shared = |file: &serde_json::Value, path: &std::path::Path| {
+                let len = std::fs::metadata(path).ok().map(|m| m.len());
+                is_html(file) || (len.is_some() && file["size"].as_u64() == len)
             };
+            let mut shared = Vec::new();
             for conv in db.list_conversations(Some(id), Some("slack"), i64::MAX, true)? {
                 for msg in db.list_messages(&conv.id, i64::MAX, None, None)? {
                     let files = msg.metadata.as_ref().and_then(|m| m["files"].as_array());
-                    if !files.into_iter().flatten().any(is_page) {
+                    let mut any_page = false;
+                    for file in files.into_iter().flatten() {
+                        let path = file["local_path"].as_str().map(std::path::Path::new);
+                        let Some(path) = path.filter(|p| pages.contains(*p)) else {
+                            continue;
+                        };
+                        if is_shared(file, path) {
+                            shared.push(path.to_path_buf());
+                        } else {
+                            any_page = true;
+                        }
+                    }
+                    if !any_page {
                         continue;
                     }
                     db.edit_message_metadata(&msg.id, |meta| {
                         for file in meta["files"].as_array_mut().into_iter().flatten() {
-                            if is_page(file) {
+                            let path = file["local_path"].as_str().map(std::path::Path::new);
+                            if path.is_some_and(|p| pages.contains(p) && !is_shared(file, p)) {
                                 file.as_object_mut().map(|f| f.remove("local_path"));
                             }
                         }
                     })?;
                 }
+            }
+            for path in &shared {
+                pages.remove(path);
             }
             for page in &pages {
                 let _ = std::fs::remove_file(page);

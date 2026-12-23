@@ -37,6 +37,7 @@ pub(super) async fn dispatch(args: &GmailArgs) -> anyhow::Result<()> {
         GmailCommand::Labels(a) => run_labels(a).await,
         GmailCommand::Label(a) => run_label_modify(a).await,
         GmailCommand::BatchModify(a) => run_batch_modify(a).await,
+        GmailCommand::Unsubscribe(a) => super::unsubscribe::run(a).await,
         GmailCommand::Drafts(a) => run_drafts(a).await,
         GmailCommand::Draft(a) => run_draft(a).await,
         GmailCommand::Attachment(a) => run_attachment(a).await,

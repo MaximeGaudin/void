@@ -7,6 +7,8 @@ use tracing::info;
 use void_core::config::VoidConfig;
 use void_core::db::Database;
 
+use crate::service::attach::FileArgs;
+use crate::service::mentions::MentionArgs;
 use crate::service::writes::{self, OutboundResult, ReplyParams};
 
 /// `void reply` parameters, also the MCP `reply` tool's.
@@ -17,10 +19,13 @@ pub struct ReplyArgs {
     /// Message text
     #[arg(long)]
     pub message: String,
-    /// File to attach
-    #[arg(long)]
-    pub file: Option<String>,
-    /// Reply in thread (Slack) or as quote (WhatsApp)
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub files: FileArgs,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub mentions: MentionArgs,
+    /// Reply in thread (Slack) or as a quote (WhatsApp, LinkedIn)
     #[arg(long)]
     #[serde(default)]
     pub in_thread: bool,
@@ -61,7 +66,8 @@ impl ReplyArgs {
         let params = ReplyParams {
             message_id: &self.message_id,
             message: &self.message,
-            file: self.file.as_deref(),
+            files: &self.files,
+            mentions: &self.mentions,
             in_thread: self.in_thread,
             signature: self.signature,
             signature_from: self.signature_from.as_deref(),
@@ -85,13 +91,10 @@ pub async fn run(args: &ReplyArgs) -> anyhow::Result<()> {
     if let Some(post_at) = result.scheduled_at {
         let dt = writes::format_scheduled_at(post_at);
         eprintln!("Reply scheduled for {dt} (id: {})", result.id);
-    } else {
+    } else if result.failure.is_none() {
         eprintln!("Reply sent (id: {})", result.id);
     }
-    crate::output::emit(crate::output::outbound_data(
-        &result.id,
-        result.scheduled_at,
-    ))
+    crate::output::emit_envelope(&result.cli_envelope())
 }
 
 #[cfg(test)]

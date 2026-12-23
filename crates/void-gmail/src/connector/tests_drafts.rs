@@ -425,3 +425,35 @@ async fn reply_is_sent_in_the_original_thread() {
     assert!(raw.contains("In-Reply-To: <orig@mail.example.com>\r\n"));
     assert!(raw.contains("References: <root@mail.example.com> <orig@mail.example.com>\r\n"));
 }
+
+#[test]
+fn every_file_of_a_message_is_attached_with_its_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        std::fs::write(dir.path().join(name), name).unwrap();
+        dir.path().join(name)
+    };
+    let content = void_core::models::MessageContent::File {
+        path: file("a.jpg"),
+        caption: None,
+        mime_type: None,
+        subject: None,
+        append_signature: false,
+        signature_from: None,
+        cc: None,
+        bcc: None,
+        more_files: vec![void_core::models::AttachedFile {
+            path: file("b.bin"),
+            mime_type: Some("text/x-log".into()),
+        }],
+    };
+    let files = super::compose::attachments_of(&content).unwrap();
+    let files: Vec<_> = files
+        .iter()
+        .map(|f| (f.filename.as_str(), f.mime_type.as_str(), f.data.len()))
+        .collect();
+    assert_eq!(
+        files,
+        [("a.jpg", "image/jpeg", 5), ("b.bin", "text/x-log", 5)]
+    );
+}

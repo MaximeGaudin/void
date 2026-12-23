@@ -89,7 +89,9 @@ pub fn invalid_hook_files(dir: &Path) -> Vec<(PathBuf, String)> {
 /// The content of a hook file and the hook it defines.
 fn read_hook(path: &Path) -> Result<(String, Hook), String> {
     let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut hook: Hook = toml::from_str(&content).map_err(|e| e.to_string())?;
+    // Not the faulty line: it can hold an ntfy topic or a key in `extra_args`.
+    let mut hook: Hook = toml::from_str(&content)
+        .map_err(|e| crate::error::describe_toml_error(&e.to_string(), e.message()))?;
     // Agents are given the name in a variable, and runs are logged and found
     // by it: one spelling everywhere.
     hook.name = hook.name.trim().to_string();
@@ -435,6 +437,21 @@ mod tests {
         std::fs::write(&path, file.replace("enabled = true # for now\n", "")).unwrap();
         update_hook_enabled(dir, "h", false).unwrap();
         assert!(!find_hook(dir, "h").unwrap().enabled, "{}", read());
+    }
+
+    #[test]
+    fn the_error_of_a_hook_file_does_not_quote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for list in ["[\"secret-topic", "\"secret-topic\""] {
+            let file = format!(
+                "name = \"h\"\n[trigger]\ntype = \"new_message\"\n[prompt]\ntext = \"p\"\n\
+                 [permissions]\nallowed_recipients = {list}\n"
+            );
+            std::fs::write(dir.path().join("h.toml"), file).unwrap();
+            let (_, error) = invalid_hook_files(dir.path()).pop().unwrap();
+            assert!(!error.contains("secret-topic"), "{error}");
+            assert!(error.contains("at line 7, column "), "{error}");
+        }
     }
 
     #[test]

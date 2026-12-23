@@ -51,24 +51,44 @@ pub(crate) enum Command {
     Messages(commands::messages::MessagesArgs),
     /// Show messages by ID (--no-context: without related messages)
     Message(commands::messages::MessageArgs),
+    /// Print the changes of the store as they happen, one JSON object per line
+    Watch(commands::watch::WatchArgs),
     /// List contacts across all connectors
     Contacts(commands::contacts::ContactsArgs),
+    /// Show who you are on each connection: your ids, name and picture
+    Me,
     /// List channels and groups (excluding DMs)
     Channels(commands::channels::ChannelsArgs),
+    /// List who is in a conversation: Slack, WhatsApp, Telegram, LinkedIn, iMessage
+    Members(commands::members::MembersArgs),
     /// Full-text search across messages (--no-context: without related messages)
     Search(commands::search::SearchArgs),
     /// Send a new message
     Send(commands::send::SendArgs),
     /// Reply to a message
     Reply(commands::reply::ReplyArgs),
-    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram)
+    /// Add an emoji reaction to a message, or remove yours (Slack, WhatsApp, Telegram, LinkedIn)
     React(commands::react::ReactArgs),
+    /// Edit a message you sent (Slack, WhatsApp, Telegram)
+    Edit(commands::edit::EditArgs),
+    /// Delete a message you sent, for everyone (Slack, WhatsApp, Telegram)
+    Delete(commands::delete::DeleteArgs),
     /// Forward a message to another recipient
     Forward(commands::forward::ForwardArgs),
     /// Save a message's media or attachments to a file
     Download(commands::download::DownloadArgs),
     /// Save a profile picture kept in the store (`void-avatar:...`) to a file
     Avatar(commands::avatar::AvatarArgs),
+    /// Mark conversations as read up to a message, here and on the service.
+    ///
+    /// Slack, Gmail, Telegram, WhatsApp and LinkedIn. Nothing else in void does
+    /// it: listing, replying or archiving marks nothing as read. On WhatsApp the
+    /// sender sees a blue tick, unless read receipts are off in your WhatsApp
+    /// privacy settings; if void cannot read that setting it sends none and says
+    /// so. LinkedIn marks the whole conversation.
+    Read(commands::read::ReadArgs),
+    /// Mark conversations as unread from a message on (Slack, Gmail, Telegram)
+    Unread(commands::read::UnreadArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
     /// Put archived messages back in the inbox (undoes `archive`)
@@ -129,7 +149,22 @@ fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
     }
 }
 
-/// Name of the outbound (message-sending) action `cmd` performs, if any.
+/// Who `cmd` asks to notify.
+fn mentions_of(cmd: &Command) -> Option<&crate::service::mentions::MentionArgs> {
+    use commands::slack::SlackCommand;
+    match cmd {
+        Command::Send(a) => Some(&a.mentions),
+        Command::Reply(a) => Some(&a.mentions),
+        Command::Slack(a) => match &a.command {
+            SlackCommand::Schedule(s) => Some(&s.mentions),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Name of the outbound action `cmd` performs, if any: it sends a message, or
+/// changes one that people have received.
 /// Writing a draft (`gmail draft create`) is not outbound, sending one is.
 fn outbound_action(cmd: &Command) -> Option<&'static str> {
     use commands::calendar::CalendarCommand;
@@ -140,6 +175,8 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
     match cmd {
         Command::Send(_) => Some("send"),
         Command::Reply(_) => Some("reply"),
+        Command::Edit(_) => Some("edit"),
+        Command::Delete(_) => Some(crate::service::guard::DELETE_ACTION),
         Command::Forward(_) => Some("forward"),
         Command::Slack(a) => match &a.command {
             SlackCommand::Forward(_) => Some("slack forward"),
@@ -152,6 +189,8 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
             GmailCommand::Draft(DraftCommand {
                 action: DraftAction::Send(_),
             }) => Some("gmail draft send"),
+            // By email for some lists, which only the server finds out.
+            GmailCommand::Unsubscribe(a) if !a.dry_run => Some("gmail unsubscribe"),
             _ => None,
         },
         Command::Telegram(t) => match &t.command {
@@ -252,6 +291,20 @@ fn client_resolved_times(cmd: &Command) -> anyhow::Result<Vec<(&'static str, Str
     Ok(out)
 }
 
+/// `args`, those of `cmd`, for the server of a remote store. Local times are
+/// resolved here: the server may not share the time zone of this machine.
+fn args_for_server(cmd: &Command, args: &[String]) -> anyhow::Result<Vec<String>> {
+    use commands::calendar::{self, CalendarCommand};
+    let times = client_resolved_times(cmd)?;
+    let mut args = commands::time_args::rewrite_flag_values(args, &times);
+    if let Command::Calendar(calendar) = cmd {
+        if let Some(CalendarCommand::List(list)) = &calendar.command {
+            args = calendar::list::with_client_window(args, list)?;
+        }
+    }
+    Ok(crate::service::attach::proxied_args(cmd, args))
+}
+
 /// The error clap gave when it required a recipient for every connector;
 /// `--via ntfy` can do without one, which clap cannot express.
 fn missing_send_recipient() -> clap::Error {
@@ -263,6 +316,31 @@ fn missing_send_recipient() -> clap::Error {
         "the following required arguments were not provided:\n  \
          <--to <TO>|--conversation <CONVERSATION>>",
     )
+}
+
+/// The `--config` and `--store` to use; an error when a hook's agent gives
+/// others than the daemon's.
+fn config_and_store(cli: &Cli) -> anyhow::Result<(Option<String>, Option<String>)> {
+    use crate::service::guard;
+    Ok((
+        guard::hook_config(cli.config.as_deref())?,
+        guard::hook_store(cli.store.as_deref(), cli.local_store)?,
+    ))
+}
+
+/// Add a command refused by [`config_and_store`] to the journal of its run,
+/// which is in the daemon's store and not in the one the agent named.
+fn record_refused_paths(command: Option<&Command>, refusal: &anyhow::Error) -> anyhow::Result<()> {
+    use crate::service::{guard, journal};
+    let Some(run_id) = journal::run_id() else {
+        return Ok(());
+    };
+    let config = guard::hook_config(None)?;
+    let store = guard::hook_store(None, false)?;
+    let refresh = void_core::store::RefreshPolicy::UseCache;
+    context::init(config.as_deref(), store.as_deref(), refresh, false)?;
+    journal::refused(Some(&run_id), command, context::open_db_writable, refusal);
+    Ok(())
 }
 
 pub fn run() -> anyhow::Result<()> {
@@ -278,8 +356,15 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let refresh = refresh_policy_for_cli(&cli);
-    let config = crate::service::guard::hook_config(cli.config.as_deref())?;
-    let store = crate::service::guard::hook_store(cli.store.as_deref(), cli.local_store)?;
+    let (config, store) = match config_and_store(&cli) {
+        Ok(paths) => paths,
+        Err(refusal) => {
+            if let Err(e) = record_refused_paths(cli.command.as_ref(), &refusal) {
+                eprintln!("[warn] this command is missing from the hook's journal: {e}");
+            }
+            return Err(refusal);
+        }
+    };
     context::init(
         config.as_deref(),
         store.as_deref(),
@@ -287,11 +372,16 @@ pub fn run() -> anyhow::Result<()> {
         cli.local_store,
     )?;
 
+    if !context::is_remote() {
+        crate::service::attach::sweep(&context::store_path());
+    }
+
     // What a hook's agent does is checked against the hook's permissions and
     // recorded in the journal of its run.
     let recorder =
         crate::service::journal::Recorder::begin(cli.command.as_ref(), context::open_db_writable)?;
     let result = crate::service::container::check_command(cli.command.as_ref(), &matches)
+        .and_then(|()| crate::service::attach::check_command(cli.command.as_ref()))
         .and_then(|()| dispatch(cli, &recorder));
     recorder.finish(&result);
     result
@@ -330,22 +420,21 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
                 if matches!(cmd, Command::Hook(_)) {
                     commands::hook::warn_local_hooks_ignored(&context::hooks_dir());
                 }
+                if matches!(cmd, Command::Watch(_)) {
+                    // Reads only, and no hook's agent may run it.
+                    context::stream_current_command()?;
+                }
                 // The agent marker does not travel over SSH: apply the
                 // guardrails here, before proxying.
                 let agent = crate::service::guard::AgentContext::detect();
                 if let Some(action) = outbound_action(cmd) {
                     crate::service::guard::check_before_proxy(context::config(), &agent, action)?;
                 }
-                crate::service::guard::check_hook_before_proxy(&agent, cmd)?;
-                // Local times are resolved on the client, whose time zone
-                // the remote host may not share.
-                let times = client_resolved_times(cmd)?;
-                if !times.is_empty() {
-                    context::proxy_current_command_with(|args| {
-                        commands::time_args::rewrite_flag_values(args, &times)
-                    })?;
+                if mentions_of(cmd).is_some_and(|m| m.mention_everyone.is_some()) {
+                    crate::service::guard::ensure_agent_may_mention_everyone(&agent)?;
                 }
-                context::proxy_current_command()?;
+                crate::service::guard::check_hook_before_proxy(&agent, cmd)?;
+                context::proxy_current_command(|args| args_for_server(cmd, args))?;
             }
         }
     }
@@ -419,17 +508,24 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Doctor(args)) => commands::doctor::run(args).await,
         Some(Command::Inbox(args)) => commands::inbox::run(args, !cli.no_context),
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
-        Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context),
+        Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context).await,
         Some(Command::Message(args)) => commands::messages::run_by_id(args, !cli.no_context),
+        Some(Command::Watch(args)) => commands::watch::run(args),
         Some(Command::Contacts(args)) => commands::contacts::run(args),
+        Some(Command::Me) => commands::me::run(),
         Some(Command::Channels(args)) => commands::channels::run(args),
+        Some(Command::Members(args)) => commands::members::run(args).await,
         Some(Command::Search(args)) => commands::search::run(args, !cli.no_context),
         Some(Command::Send(args)) => commands::send::run(args).await,
         Some(Command::Reply(args)) => commands::reply::run(args).await,
         Some(Command::React(args)) => commands::react::run(args).await,
+        Some(Command::Edit(args)) => commands::edit::run(args).await,
+        Some(Command::Delete(args)) => commands::delete::run(args).await,
         Some(Command::Forward(args)) => commands::forward::run(args).await,
         Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Avatar(args)) => commands::avatar::run(args),
+        Some(Command::Read(args)) => commands::read::run(args).await,
+        Some(Command::Unread(args)) => commands::read::run_unread(args).await,
         Some(Command::Archive(args)) => commands::archive::run(args).await,
         Some(Command::Unarchive(args)) => commands::archive::run_unarchive(args).await,
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
@@ -563,6 +659,8 @@ mod tests {
             &["void", "snooze", "--list"][..],
             &["void", "unsnooze", "m1"][..],
             &["void", "unarchive", "m1", "m2"][..],
+            &["void", "read", "m1", "c2"][..],
+            &["void", "unread", "m1"][..],
         ] {
             let cli = parse(args);
             let cmd = cli.command.as_ref().expect("command");
@@ -752,6 +850,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn messages_takes_a_conversation_or_one_message_id() {
+        for ok in [
+            &["c", "--order", "desc", "--page", "2"][..],
+            &["c", "--before", "m", "-n", "5", "--since", "today"],
+            &["--after", "m"],
+            &["--around", "m", "--order", "desc"],
+            &["--thread", "m", "--live"],
+        ] {
+            let argv = ["void", "messages"].iter().chain(ok);
+            assert!(Cli::try_parse_from(argv).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            &[][..],
+            &["c", "--order", "newest"],
+            &["c", "--before", "m", "--after", "n"],
+            &["c", "--before", "m", "--page", "2"],
+            &["c", "--around", "m", "--since", "today"],
+            &["c", "--thread", "m"],
+            &["--thread", "m", "-n", "5"],
+            &["c", "--live"],
+        ] {
+            let argv = ["void", "messages"].iter().chain(bad);
+            let err = Cli::try_parse_from(argv).expect_err(&format!("{bad:?}"));
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+        }
+        // `--live` stores what it reads, so a remote store runs it.
+        let local = |args: &[&str]| context::runs_with_local_cache(&parse(args).command.unwrap());
+        assert!(local(&["void", "messages", "--thread", "m"]));
+        assert!(!local(&["void", "messages", "--thread", "m", "--live"]));
+    }
+
     /// SURF-13: `hook create --trigger` is checked by the parser (exit 2,
     /// values listed in `--help`) and keeps its former spellings.
     #[test]
@@ -855,6 +985,18 @@ mod tests {
         assert_eq!(outbound_action(&send), Some("gmail draft send"));
         assert!(!context::runs_with_local_cache(&send));
         assert_eq!(outbound_action(&command("delete").unwrap()), None);
+    }
+
+    #[test]
+    fn unsubscribing_is_outbound_and_runs_on_the_server() {
+        let command = |args: &[&str]| {
+            let line = [&["void", "gmail", "unsubscribe", "m1"], args].concat();
+            parse(&line).command.unwrap()
+        };
+        let real = command(&["--archive-all"]);
+        assert_eq!(outbound_action(&real), Some("gmail unsubscribe"));
+        assert!(!context::runs_with_local_cache(&real));
+        assert_eq!(outbound_action(&command(&["--dry-run"])), None);
     }
 
     #[test]
@@ -1760,9 +1902,8 @@ mod tests {
     fn rewritten(args: &[&str]) -> Vec<String> {
         let cli = parse(args);
         let cmd = cli.command.as_ref().expect("command");
-        let times = client_resolved_times(cmd).expect("times resolve");
         let argv: Vec<String> = args[1..].iter().map(|s| s.to_string()).collect();
-        commands::time_args::rewrite_flag_values(&argv, &times)
+        args_for_server(cmd, &argv).expect("times resolve")
     }
 
     fn value_after<'a>(argv: &'a [String], flag: &str) -> &'a str {
@@ -1948,6 +2089,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(remote.timestamp(), expected);
+    }
+
+    /// Also the day that is not given: today is that of the client.
+    #[test]
+    fn calendar_list_refresh_forwards_its_days_as_instants() {
+        let bounds = |date| commands::time_args::day_bounds(&chrono::Local, date).unwrap();
+        let today = chrono::Local::now().date_naive();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
+        let next = day.succ_opt().unwrap();
+        for (given, (from, to)) in [
+            (&[][..], bounds(today)),
+            (&["-d", "2026-03-31"], bounds(day)),
+            (&["-d2026-03-31"], bounds(day)),
+            (&["--day=2026-03-31"], bounds(day)),
+            (
+                &["--from", "2026-03-31", "--to=2026-04-01"],
+                (bounds(day).0, bounds(next).1),
+            ),
+        ] {
+            let list = ["void", "calendar", "list", "--refresh"];
+            let argv = rewritten(&[&list[..], given, &["--connection", "work"]].concat());
+            let window = ["--from", &from.to_string(), "--to", &to.to_string()];
+            let kept = ["calendar", "list", "--refresh", "--connection", "work"];
+            assert_eq!(argv, [&kept[..], &window].concat(), "{given:?}");
+        }
+        let week = rewritten(&["void", "calendar", "list", "--week", "--refresh"]);
+        assert!(!week.contains(&"--week".to_string()), "{week:?}");
+        let at = |flag| value_after(&week, flag).parse::<i64>().unwrap();
+        assert!((6..=8).contains(&((at("--to") - at("--from")) / 86_400)));
     }
 
     #[test]

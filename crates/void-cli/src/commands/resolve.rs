@@ -154,7 +154,7 @@ mod tests {
             name: Some("channel".into()),
             kind: ConversationKind::Channel,
             last_message_at: Some(1),
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         };
@@ -178,6 +178,9 @@ mod tests {
             metadata: None,
             context_id: None,
             context: None,
+            is_from_me: None,
+            is_read: None,
+            mentions: None,
         };
         db.upsert_message(&msg).unwrap();
         (conv_id, msg_id)

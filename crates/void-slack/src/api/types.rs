@@ -69,6 +69,27 @@ pub struct EmojiListResponse {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UserGroupsListResponse {
+    #[serde(default)]
+    pub usergroups: Vec<SlackUserGroup>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackUserGroup {
+    pub id: String,
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    /// Ids of its members.
+    pub users: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationsMembersResponse {
+    pub members: Vec<String>,
+    pub response_metadata: Option<ResponseMetadata>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ConversationsListResponse {
     pub channels: Vec<SlackConversation>,
     pub response_metadata: Option<ResponseMetadata>,
@@ -94,6 +115,19 @@ pub struct SlackConversation {
     /// DMs; `Some(false)` for public channels the user never joined.
     #[serde(default)]
     pub is_member: Option<bool>,
+}
+
+/// `conversations.info`, for what is read.
+#[derive(Debug, Deserialize)]
+pub struct LastReadResponse {
+    pub channel: LastRead,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LastRead {
+    /// `ts` of the last message the user has read. Absent for a channel the
+    /// user is not in.
+    pub last_read: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +169,16 @@ pub struct SlackMessage {
     pub files: Vec<SlackFile>,
     #[serde(default)]
     pub attachments: Vec<SlackAttachment>,
+    /// Set once the author changed the text.
+    #[serde(default)]
+    pub edited: Option<SlackEdited>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SlackEdited {
+    /// When it was last edited.
+    #[serde(default)]
+    pub ts: Option<String>,
 }
 
 impl SlackMessage {
@@ -224,6 +268,9 @@ pub struct ChatUpdateResponse {
     pub channel: Option<String>,
     pub ts: Option<String>,
     pub text: Option<String>,
+    /// The new version. Left as it is: the edit is done, whatever its shape.
+    #[serde(default)]
+    pub message: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]

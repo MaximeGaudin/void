@@ -365,6 +365,39 @@ fn a_run_journals_what_it_changes_and_what_is_refused() {
     assert_eq!(sb.db().hook_actions("r1").unwrap().len(), rows.len());
 }
 
+/// The journal is that of the daemon, not of the store or config the agent
+/// asked for.
+#[test]
+fn a_refused_store_or_config_is_in_the_journal() {
+    let daemon = SeededStore::new();
+    daemon.cmd().args(CREATE).assert().success();
+    let given = SeededStore::new();
+    let config = |sb: &SeededStore| sb.dir().join("config.toml");
+    for (run, daemon_config, args) in [
+        ("config", config(&daemon), &["archive", "m1"][..]),
+        ("store", config(&given), &["archive", "m1"]),
+        ("read", config(&daemon), &["inbox"]),
+    ] {
+        let out = given
+            .cmd()
+            .env("VOID_HOOK", "alerts")
+            .env("VOID_HOOK_RUN", run)
+            .env("VOID_HOOK_CONFIG", daemon_config)
+            .env("VOID_HOOK_STORE", daemon.dir().join("store"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{run}");
+        let rows = daemon.db().hook_actions(run).unwrap();
+        assert_eq!(rows.len(), 1, "{run}: {out:?}");
+        assert_eq!(rows[0].action, args[0]);
+        assert_eq!(rows[0].outcome, void_core::hooks::ActionOutcome::Refused);
+        let error = rows[0].error.as_deref().unwrap();
+        assert!(error.contains("may not use another"), "{error}");
+        assert!(given.db().hook_actions(run).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn a_bulk_archive_journals_every_message() {
     let sb = SeededStore::new();
@@ -495,6 +528,7 @@ fn permissions_are_created_edited_and_shown() {
         ])
         .args(["--allow-connection", "me@example.com"])
         .args(["--allow-send", "--allow-recipient", "receipts@example.com"])
+        .args(["--allow-delete", "--allow-mention-everyone"])
         .args(["--allow-invitation-answer", "accept"])
         .args(["--max-actions", "50"])
         .assert()
@@ -507,6 +541,8 @@ fn permissions_are_created_edited_and_shown() {
             "connections": ["me@example.com"],
             "allow_send": true,
             "allowed_recipients": ["receipts@example.com"],
+            "allow_mention_everyone": true,
+            "allow_delete": true,
             "answer_invitations": ["accept"],
             "max_actions": 50,
         })
@@ -528,6 +564,11 @@ fn permissions_are_created_edited_and_shown() {
     let hook = show(&sb, "alerts");
     assert_eq!(hook["permissions"], serde_json::json!({ "max_actions": 0 }));
     assert_eq!(hook["effective_permissions"]["allow_send"], false);
+    assert_eq!(hook["effective_permissions"]["allow_delete"], false);
+    assert_eq!(
+        hook["effective_permissions"]["allow_mention_everyone"],
+        false
+    );
 
     for (args, error) in [
         (&["--allow-command", "archve"][..], "unknown command"),
@@ -663,7 +704,9 @@ fn a_hook_only_sees_and_changes_its_connections() {
         &["search", "ZEBRAFISH"],
         &["search", "general-announcements"],
         &["contacts"],
+        &["me"],
         &["channels"],
+        &["members", "c-dm"],
         &["snooze", "list"],
         &["mute", "list"],
         &["mute", "general"],

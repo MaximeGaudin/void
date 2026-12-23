@@ -33,8 +33,8 @@ pub struct EditArgs {
     pub clear_connector: bool,
     #[command(flatten)]
     pub filter: FilterArgs,
-    /// Remove --connection, --from, --conversation, --kind and --match; those
-    /// also given are then set
+    /// Remove --connection, --from, --conversation, --kind, --match and
+    /// --mentions-me; those also given are then set
     #[arg(long)]
     pub clear_filters: bool,
     /// Cron expression (only for schedule triggers)
@@ -174,6 +174,7 @@ fn apply_trigger(hook: &mut Hook, args: &EditArgs) -> anyhow::Result<()> {
                 conversation: given.conversation.or(filter.conversation),
                 kind: given.kind.or(filter.kind),
                 pattern: given.pattern.or(filter.pattern),
+                mentions_me: given.mentions_me.or(filter.mentions_me),
             };
             hook.trigger = Trigger::NewMessage { connector, filter };
             if let Some(secs) = args.max_message_age_secs {
