@@ -5,6 +5,34 @@
 
 use serde::{Deserialize, Serialize};
 
+/// An answer to a LinkedIn invitation to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InvitationAnswer {
+    Accept,
+    Ignore,
+}
+
+impl InvitationAnswer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
+impl std::str::FromStr for InvitationAnswer {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        [Self::Accept, Self::Ignore]
+            .into_iter()
+            .find(|answer| answer.as_str() == s)
+            .ok_or_else(|| format!("unknown invitation answer '{s}': use accept or ignore"))
+    }
+}
+
 /// Unknown keys are an error: a misspelled one would silently lift a limit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +51,11 @@ pub struct HookPermissions {
     /// Recipients it may send to, on top of the `[hooks]` list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_recipients: Option<Vec<String>>,
+    /// Answers it may give to LinkedIn invitations, whatever it may send: to
+    /// the one that started the run, or to any, up to `max_actions`, for a
+    /// schedule. Absent: an answer is guarded like sending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_invitations: Option<Vec<InvitationAnswer>>,
     /// Changes one run may make; `0` for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_actions: Option<u32>,
@@ -48,6 +81,13 @@ impl HookPermissions {
                      or remove the key to allow everything"
                 ));
             }
+        }
+        if self.answer_invitations.as_ref().is_some_and(Vec::is_empty) {
+            return Err(
+                "[permissions] answer_invitations is empty: list \"accept\", \"ignore\" \
+                        or both, or remove the key"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -97,11 +137,29 @@ mod tests {
             "commands = []",
             "connections = [\"\"]",
             "allowed_recipients = []",
+            "answer_invitations = []",
         ] {
             let p: HookPermissions = toml::from_str(bad).unwrap();
             assert!(p.validate().is_err(), "{bad}");
         }
         let p: HookPermissions = toml::from_str("max_actions = 0\nallow_send = false").unwrap();
         assert!(p.validate().is_ok() && !p.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_invitation_answer_is_an_error() {
+        let p: HookPermissions =
+            toml::from_str("answer_invitations = [\"accept\", \"ignore\"]").unwrap();
+        assert!(p.validate().is_ok());
+        assert_eq!(
+            p.answer_invitations.unwrap(),
+            [InvitationAnswer::Accept, InvitationAnswer::Ignore]
+        );
+        let error = toml::from_str::<HookPermissions>("answer_invitations = [\"decline\"]")
+            .unwrap_err()
+            .to_string();
+        for part in ["decline", "accept", "ignore"] {
+            assert!(error.contains(part), "{error}");
+        }
     }
 }

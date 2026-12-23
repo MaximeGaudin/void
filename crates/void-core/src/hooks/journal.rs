@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use rusqlite::{params, params_from_iter};
+use rusqlite::{params, params_from_iter, OptionalExtension};
 use serde::Serialize;
 
 use crate::db::Database;
@@ -72,6 +72,14 @@ pub struct HookAction {
     /// Labels, emoji, snooze date, setting name…
     pub detail: Option<String>,
     pub error: Option<String>,
+}
+
+/// What started a run, as the void that runs the hook recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunTrigger {
+    /// See [`super::TriggerKind`].
+    pub trigger_type: String,
+    pub message_id: Option<String>,
 }
 
 /// Number of actions of one run, those that come with another left out.
@@ -171,6 +179,27 @@ impl Database {
                 .collect::<Result<_, _>>()
                 .map(Some)
         })
+    }
+
+    /// What started the run `run_id` of `hook`; `None` unless it is in
+    /// progress.
+    pub fn hook_run_trigger(
+        &self,
+        run_id: &str,
+        hook: &str,
+    ) -> Result<Option<RunTrigger>, DbError> {
+        let trigger = self.conn()?.query_row(
+            "SELECT trigger_type, message_id FROM hook_logs
+             WHERE run_id = ?1 AND hook_name = ?2 AND status = 'running'",
+            [run_id, hook],
+            |r| {
+                Ok(RunTrigger {
+                    trigger_type: r.get(0)?,
+                    message_id: r.get(1)?,
+                })
+            },
+        );
+        Ok(trigger.optional()?)
     }
 
     /// Complete the rows `ids` with `actions` (same order), and add `more`:

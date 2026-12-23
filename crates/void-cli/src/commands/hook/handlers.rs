@@ -139,6 +139,9 @@ pub(super) fn permissions(
     if !args.allow_recipient.is_empty() {
         p.allowed_recipients = Some(args.allow_recipient.clone());
     }
+    if !args.allow_invitation_answer.is_empty() {
+        p.answer_invitations = Some(args.allow_invitation_answer.clone());
+    }
     p.allow_send = args.allow_send.or(p.allow_send);
     p.max_actions = args.max_actions.or(p.max_actions);
     if p.allow_send == Some(true) && p.allowed_recipients.is_none() {

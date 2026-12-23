@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 use void_core::db::Database;
+pub use void_core::hooks::InvitationAnswer as Answer;
 use void_core::models::{Conversation, ConversationKind, Message};
 
 use crate::voyager::MutualConnections;
@@ -38,21 +39,6 @@ pub(super) struct Invitation {
     pub sent_at: Option<i64>,
     /// Only known without Unipile.
     pub mutual: Option<MutualConnections>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Answer {
-    Accept,
-    Ignore,
-}
-
-impl Answer {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Answer::Accept => "accept",
-            Answer::Ignore => "ignore",
-        }
-    }
 }
 
 /// Whether the external id of a conversation is one of an invitation.

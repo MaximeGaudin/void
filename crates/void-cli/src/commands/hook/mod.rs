@@ -5,7 +5,7 @@ pub use edit::EditArgs;
 pub(crate) use handlers::warn_local_hooks_ignored;
 
 use clap::{Args, Subcommand, ValueEnum};
-use void_core::hooks::{ContainerRunner, Runner};
+use void_core::hooks::{ContainerRunner, InvitationAnswer, Runner};
 use void_core::models::ConversationKind;
 
 /// `hook create --trigger` values (case-insensitive; the former spellings
@@ -69,6 +69,11 @@ pub struct PermissionArgs {
     /// Only let the agent send to this recipient or conversation. Repeatable
     #[arg(long, value_name = "RECIPIENT")]
     pub allow_recipient: Vec<String>,
+    /// Let the agent give this answer to LinkedIn invitations: accept or
+    /// ignore. Only to the one that started the run; a schedule hook needs
+    /// --max-actions instead. Repeatable
+    #[arg(long, value_name = "ANSWER")]
+    pub allow_invitation_answer: Vec<InvitationAnswer>,
     /// Changes the agent may make in one run (0 = none)
     #[arg(long, value_name = "N")]
     pub max_actions: Option<u32>,

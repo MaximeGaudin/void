@@ -450,6 +450,7 @@ fn permissions_are_created_edited_and_shown() {
         ])
         .args(["--allow-connection", "me@example.com"])
         .args(["--allow-send", "--allow-recipient", "receipts@example.com"])
+        .args(["--allow-invitation-answer", "accept"])
         .args(["--max-actions", "50"])
         .assert()
         .success();
@@ -461,6 +462,7 @@ fn permissions_are_created_edited_and_shown() {
             "connections": ["me@example.com"],
             "allow_send": true,
             "allowed_recipients": ["receipts@example.com"],
+            "answer_invitations": ["accept"],
             "max_actions": 50,
         })
     );

@@ -28,14 +28,14 @@ pub use hook_fs::{
     create_hook, delete_hook, find_hook, find_hook_file, hook_files, hooks_dir, hooks_dir_for,
     load_hook_files, load_hooks, replace_hook, save_hook, slugify, update_hook_enabled,
 };
-pub use journal::{ActionCounts, ActionOutcome, HookAction};
+pub use journal::{ActionCounts, ActionOutcome, HookAction, RunTrigger};
 pub use log_queries::HookLogQuery;
 pub use model::{
     validate_agent, ActiveWindow, Hook, HookLog, HookLogInsert, HookRunStart, HookRunSummary,
     PromptConfig, RunStatus, Trigger, Weekday, DEFAULT_MAX_MESSAGE_AGE_SECS, DEFAULT_TIMEOUT_SECS,
     SUPPORTED_AGENTS,
 };
-pub use permissions::HookPermissions;
+pub use permissions::{HookPermissions, InvitationAnswer};
 pub use placeholders::expand_placeholders;
 pub use runner::{
     run_recorded, AgentExecutor, Clock, HookExecutor, HookRunner, SystemClock, TriggerKind,

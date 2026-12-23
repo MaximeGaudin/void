@@ -424,11 +424,27 @@ impl Hook {
     /// or cron expression.
     pub fn validate(&self) -> Result<(), String> {
         self.runner.validate(&self.agent)?;
-        self.permissions.validate()?;
+        self.validate_permissions()?;
         if let Some(window) = &self.active_window {
             window.validate()?;
         }
         self.trigger.validate()
+    }
+
+    /// The part of [`Self::validate`] about `[permissions]`.
+    pub fn validate_permissions(&self) -> Result<(), String> {
+        self.permissions.validate()?;
+        if matches!(self.trigger, Trigger::Schedule { .. })
+            && self.permissions.answer_invitations.is_some()
+            && self.permissions.max_actions.is_none()
+        {
+            return Err(
+                "[permissions] answer_invitations of a schedule hook needs max_actions next to \
+                 it: no invitation starts the run, so nothing else limits the answers"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Whether `msg`, already in the store, was an event for this hook when
