@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Doctor** — `void doctor` shows the last successful poll of each polled connection, and the error while polls fail, as the documentation said; the MCP tool `health` has them in `last_poll`.
+
 ### Changed
 
 - **Sync** — checking the pictures of WhatsApp, Reddit and iMessage contacts takes one read of the messages, not one per contact.

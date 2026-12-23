@@ -150,7 +150,7 @@ An interval below 10 seconds (including `0`) is raised to 10 seconds, with a war
 The poll-based connectors (LinkedIn, Reddit, GitHub, Circleback, Hacker News, Google News,
 Withings) have no push channel a local daemon can use without a public endpoint, so they poll.
 A failed poll is retried with a growing delay (up to 30 minutes, never shorter than the interval),
-and `void doctor` shows each connection's last successful poll and last error.
+and `void doctor` shows each connection's last successful poll, and the last error while polls fail.
 
 ## `[hooks]`
 

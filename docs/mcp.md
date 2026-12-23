@@ -124,7 +124,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `channels` | `void channels` | List channels/groups |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
 | `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |
-| `health` | `void doctor` (connectivity subset) | Per-connection health checks (**live network I/O**, unlike the DB-only read tools) |
+| `health` | `void doctor` (connectivity subset) | Per-connection health checks, with how the last polls of the daemon went in `last_poll` (**live network I/O**, unlike the DB-only read tools) |
 
 ### Write tools
 

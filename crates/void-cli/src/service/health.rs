@@ -3,6 +3,7 @@ use std::path::Path;
 use chrono::{Local, TimeZone};
 use void_core::config::{settings_str, ConnectionConfig, VoidConfig};
 use void_core::db::Database;
+use void_core::poll::PollStatus;
 
 use serde::Serialize;
 
@@ -23,6 +24,33 @@ pub struct ConnectionHealth {
     /// See [`waiting_changes`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_changes: Option<WaitingChanges>,
+    /// See [`last_poll`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_poll: Option<PollStatus>,
+}
+
+/// How the polls of a connection go, as the daemon saved it. `None` for a
+/// service that is not polled, or was not yet.
+pub fn last_poll(db: &Database, connection_id: &str) -> Option<PollStatus> {
+    void_core::poll::load_poll_status(db, connection_id)
+}
+
+/// `status` in one line, for `void doctor`.
+pub fn poll_line(status: &PollStatus) -> String {
+    use crate::service::writes::local_time;
+    let time = |at: Option<chrono::DateTime<chrono::Utc>>| {
+        at.and_then(|at| local_time(at.timestamp()).as_str().map(str::to_string))
+            .unwrap_or_else(|| "never".into())
+    };
+    let success = time(status.last_success);
+    match &status.last_error {
+        Some(error) if status.consecutive_failures > 0 => format!(
+            "last successful poll: {success}; {} failed since, the last one at {}: {error}",
+            status.consecutive_failures,
+            time(status.last_error_at)
+        ),
+        _ => format!("last successful poll: {success}"),
+    }
 }
 
 /// Changes of a connection that its service has not made: archives, answers to
@@ -136,6 +164,7 @@ pub async fn check_connections(
             )
             .map(|p| p.text),
             remote_changes: db.and_then(|db| waiting_changes(db, &conn_config.id)),
+            last_poll: db.and_then(|db| last_poll(db, &conn_config.id)),
         });
     }
     results
@@ -282,6 +311,22 @@ mod tests {
 
     fn connection(toml_text: &str) -> ConnectionConfig {
         toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn poll_line_tells_the_error_while_polls_fail_only() {
+        let mut status = PollStatus {
+            last_success: chrono::DateTime::from_timestamp(1_800_000_000, 0),
+            last_error: Some("HTTP 503".into()),
+            ..Default::default()
+        };
+        assert!(!poll_line(&status).contains("503"), "since then it worked");
+        status.consecutive_failures = 2;
+        let line = poll_line(&status);
+        assert!(line.contains("2 failed since"), "{line}");
+        assert!(line.ends_with("HTTP 503"), "{line}");
+        status.last_success = None;
+        assert!(poll_line(&status).starts_with("last successful poll: never"));
     }
 
     #[test]
