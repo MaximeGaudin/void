@@ -5,6 +5,7 @@ mod connector_trait;
 mod delivery;
 mod events;
 mod extract;
+mod host;
 mod jid_alias;
 mod lifecycle;
 mod media;
@@ -24,14 +25,11 @@ pub use send::{normalize_phone, normalize_recipient, parse_jid};
 
 use std::sync::Arc;
 
-use crate::transport::WebSocketTransportFactory;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
-use wa_rs::bot::Bot;
 use wa_rs::client::Client;
 use wa_rs::types::events::Event;
 use wa_rs_sqlite_storage::SqliteStore;
-use wa_rs_ureq_http::UreqHttpClient;
 
 /// How long a CLI-side connection may take to come up.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -186,28 +184,18 @@ impl WhatsAppConnector {
         )
     }
 
-    /// Build a bot whose events go through the shared [`events::EventSink`],
-    /// and publish its client. Every connection this crate opens goes
-    /// through here, so none of them can drop incoming messages.
-    async fn build_bot(
+    /// The client of this connection's session, with its events going through
+    /// the shared [`events::EventSink`], published for sends. Every connection
+    /// this crate opens goes through here, so none of them can drop incoming
+    /// messages.
+    async fn host(
         &self,
         db: Option<Arc<void_core::db::Database>>,
         waiter: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
-    ) -> anyhow::Result<Bot> {
-        let backend = open_session_store(&self.session_db_path).await?;
-        let sink = Arc::new(self.event_sink(db, waiter));
-        let bot = Bot::builder()
-            .with_backend(backend)
-            .with_transport_factory(WebSocketTransportFactory::new())
-            .with_http_client(UreqHttpClient::new())
-            .on_event(move |event, client| {
-                let sink = Arc::clone(&sink);
-                async move { sink.handle(event, client).await }
-            })
-            .build()
-            .await?;
-        *self.client.lock().await = Some(bot.client());
-        Ok(bot)
+    ) -> anyhow::Result<Arc<host::Host>> {
+        let host = host::acquire(&self.session_db_path, self.event_sink(db, waiter)).await?;
+        *self.client.lock().await = Some(host.client());
+        Ok(host)
     }
 
     /// Wait until a connection opened with a waiter channel is usable.
@@ -288,8 +276,7 @@ impl WhatsAppConnector {
 
         info!(connection_id = %self.config_id, "starting WhatsApp connection for send");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-        let mut bot = self.build_bot(Some(db), Some(tx)).await?;
-        let bot_future = bot.run().await?;
+        let bot_future = self.host(Some(db), Some(tx)).await?.run().await?;
         // wa-rs retries a failed connect forever: offline, this would never
         // return.
         match tokio::time::timeout(

@@ -105,11 +105,12 @@ pub(crate) fn classify_bot_exit(
 const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Disconnect a client and wait for its connection task to end. The task is
-/// detached: dropping its handle would leave it connected.
+/// detached: dropping its handle would leave it connected. Returns `false`
+/// when it had to be aborted.
 pub(crate) async fn close(
     disconnect: impl std::future::Future<Output = ()>,
     task: &mut tokio::task::JoinHandle<()>,
-) {
+) -> bool {
     if tokio::time::timeout(CLOSE_TIMEOUT, disconnect)
         .await
         .is_err()
@@ -117,7 +118,7 @@ pub(crate) async fn close(
         tracing::warn!("WhatsApp did not disconnect in time");
     }
     if task.is_finished() {
-        return;
+        return true;
     }
     if tokio::time::timeout(CLOSE_TIMEOUT, &mut *task)
         .await
@@ -125,7 +126,9 @@ pub(crate) async fn close(
     {
         tracing::warn!("WhatsApp connection still running after disconnect, aborting it");
         task.abort();
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -145,12 +148,12 @@ mod tests {
                 ended.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        close(async { stop.notify_one() }, &mut task).await;
+        assert!(close(async { stop.notify_one() }, &mut task).await);
         assert!(ended.load(std::sync::atomic::Ordering::SeqCst));
 
         // A connection that does not end is aborted.
         let mut stuck = tokio::spawn(std::future::pending::<()>());
-        close(async {}, &mut stuck).await;
+        assert!(!close(async {}, &mut stuck).await);
         assert!(stuck.await.unwrap_err().is_cancelled());
     }
     use wa_rs::types::events::{
