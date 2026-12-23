@@ -1186,3 +1186,75 @@ async fn initial_sync_needs_the_account_address() {
     assert!(err.to_string().contains("no email address"), "{err}");
     assert_eq!(db.get_sync_state("gmail", "history_id").unwrap(), None);
 }
+
+/// Gmail with `m1` both listed in INBOX and in the history since the cursor.
+async fn m1_arrived(server: &MockServer) {
+    history_with_m1(server).await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "emailAddress": "gmail", "historyId": "200"})))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "messages": [{"id": "m1", "threadId": "t1"}]})))
+        .mount(server)
+        .await;
+    let m1 = msg_json(
+        "m1",
+        &["INBOX"],
+        "Ann <ann@x.example>",
+        serde_json::json!([]),
+    );
+    mount_message(server, "m1", m1).await;
+}
+
+// GP-2: mail that arrived while the daemon was down, or since the last poll
+// when a full refresh is due, fires its hook. The refresh used to store it
+// first, without hooks. A first sync still fires none.
+#[tokio::test]
+async fn new_mail_fires_its_hook_when_a_refresh_is_due() {
+    let server = MockServer::start().await;
+    m1_arrived(&server).await;
+    for (cursor, expected) in [(Some("100"), vec!["gmail-m1"]), (None, vec![])] {
+        let db = std::sync::Arc::new(Database::open_in_memory().unwrap());
+        if let Some(cursor) = cursor {
+            db.set_sync_state("gmail", "history_id", cursor).unwrap();
+        }
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let c = connector(&server, no_store());
+        let mut refresh = super::sync::Refresh::done();
+        refresh.due = c.initial_sync(&db).await.unwrap();
+        assert_eq!(refresh.due, cursor.is_some());
+        c.sync_then_refresh(&db, &mut refresh).await;
+        assert!(!refresh.due);
+        assert!(db.get_message("gmail-m1").unwrap().is_some());
+        assert_eq!(runs.settled_runs().await, expected);
+    }
+}
+
+// GP-2: a refresh waits for a history that cannot be read, then runs anyway.
+#[tokio::test]
+async fn a_due_refresh_waits_for_the_history_but_not_for_ever() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(google_error(400, "invalid", "no"))
+        .mount(&server)
+        .await;
+    m1_arrived(&server).await;
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("gmail", "history_id", "100").unwrap();
+    let c = connector(&server, no_store());
+    let mut refresh = super::sync::Refresh::done();
+    refresh.due = true;
+    for _ in 0..4 {
+        c.sync_then_refresh(&db, &mut refresh).await;
+        assert!(refresh.due && db.get_message("gmail-m1").unwrap().is_none());
+    }
+    c.sync_then_refresh(&db, &mut refresh).await;
+    assert!(!refresh.due && db.get_message("gmail-m1").unwrap().is_some());
+}

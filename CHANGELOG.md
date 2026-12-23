@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Gmail** — mail that arrives while the computer sleeps, while `void sync` restarts, or just before the hourly inbox refresh now fires `new_message` hooks (still subject to `max_message_age_secs`).
+
 ## [1.6.0] - 2026-12-23
 
 ### Changed

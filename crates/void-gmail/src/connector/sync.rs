@@ -1,8 +1,9 @@
 use std::collections::HashSet;
+use std::time::SystemTime;
 
 use futures_util::StreamExt;
 
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
@@ -20,8 +21,33 @@ const INBOX_MAX_PAGES: u32 = 20;
 /// `messages.get` requests in flight while fetching unknown INBOX messages.
 const FETCH_CONCURRENCY: usize = 8;
 
+/// Ticks a due refresh waits for a history that cannot be read.
+const MAX_REFRESH_DELAY: u32 = 5;
+
+/// When the poll loop must run a full INBOX refresh.
+pub(crate) struct Refresh {
+    pub(crate) due: bool,
+    /// Time of the last refresh (wall clock: survives a machine sleep).
+    pub(crate) last: SystemTime,
+    /// Failed history syncs in a row.
+    pub(crate) history_failures: u32,
+}
+
+impl Refresh {
+    pub(crate) fn done() -> Self {
+        Self {
+            due: false,
+            last: SystemTime::now(),
+            history_failures: 0,
+        }
+    }
+}
+
 impl GmailConnector {
-    pub(crate) async fn initial_sync(&self, db: &Database) -> anyhow::Result<()> {
+    /// First sync of the account. With a history cursor from an earlier run,
+    /// nothing is listed here and the answer is `true`: a full refresh is due,
+    /// after the history (see [`Self::sync_then_refresh`]).
+    pub(crate) async fn initial_sync(&self, db: &Database) -> anyhow::Result<bool> {
         let api = self.get_client().await?;
 
         let profile = api.get_profile().await?;
@@ -40,9 +66,8 @@ impl GmailConnector {
         let had_history = db.get_sync_state(&self.config_id, "history_id")?.is_some();
 
         if had_history {
-            debug!(config_id = %self.config_id, "history_id exists, refreshing inbox state");
-            self.refresh_inbox(db).await?;
-            return Ok(());
+            debug!(config_id = %self.config_id, "history_id exists, resuming from it");
+            return Ok(true);
         }
 
         if let Some(history_id) = &profile.history_id {
@@ -54,7 +79,37 @@ impl GmailConnector {
         self.refresh_inbox(db).await?;
 
         info!(config_id = %self.config_id, "Gmail initial sync complete");
-        Ok(())
+        Ok(false)
+    }
+
+    /// One tick of the poll loop: the history, then the full refresh when
+    /// `refresh` says one is due. Returns the number of messages that arrived.
+    ///
+    /// The order matters: the refresh stores what it finds without hooks, so
+    /// mail it saw first would never fire one. For the same reason it waits
+    /// while the history cannot be read, but not for ever
+    /// ([`MAX_REFRESH_DELAY`] ticks in a row).
+    pub(crate) async fn sync_then_refresh(&self, db: &Database, refresh: &mut Refresh) -> usize {
+        let arrived = match self.incremental_sync(db).await {
+            Ok(arrived) => {
+                refresh.history_failures = 0;
+                arrived
+            }
+            Err(e) => {
+                error!(connection_id = %self.config_id, "incremental sync error: {e}");
+                refresh.history_failures += 1;
+                0
+            }
+        };
+        if refresh.due
+            && (refresh.history_failures == 0 || refresh.history_failures >= MAX_REFRESH_DELAY)
+        {
+            match self.refresh_inbox(db).await {
+                Ok(()) => *refresh = Refresh::done(),
+                Err(e) => error!(connection_id = %self.config_id, "inbox refresh failed: {e}"),
+            }
+        }
+        arrived
     }
 
     /// Refresh inbox state: fetch the *complete* INBOX message ID list from
@@ -68,9 +123,9 @@ impl GmailConnector {
     /// stored message of that thread is then unarchived.
     ///
     /// A full listing stores history (the first backfill, the hourly
-    /// reconciliation, the catch-up after sleep or an expired cursor), so
-    /// `new_message` hooks are suppressed for it: only mail delivered through
-    /// the history feed is "just arrived" (CORE-04).
+    /// reconciliation, an expired cursor), so `new_message` hooks are
+    /// suppressed for it: only mail delivered through the history feed is
+    /// "just arrived" (CORE-04). Read the history first when there is one.
     pub(crate) async fn refresh_inbox(&self, db: &Database) -> anyhow::Result<()> {
         let api = self.get_client().await?;
         void_core::hooks::without_hooks(self.refresh_inbox_listing(db, &api)).await

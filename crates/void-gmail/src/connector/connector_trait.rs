@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Minimum wall-clock gap treated as a hibernation (same rationale as Slack:
 /// `SystemTime` survives macOS sleep where the monotonic clock pauses).
@@ -34,6 +34,7 @@ use super::compose::{
     apply_signature_to_forward, build_forward_body, compose_rfc2822_ex,
     compose_rfc2822_with_attachment, ComposeRecipients, ComposeSignature,
 };
+use super::sync::Refresh;
 use super::GmailConnector;
 
 #[async_trait]
@@ -418,8 +419,12 @@ impl GmailConnector {
         // The first sync needs the network (token, profile, INBOX listing).
         // A daemon started offline (train, captive portal) must not fail the
         // connector: the bootstrap is retried on every tick until it works.
+        let mut refresh = Refresh::done();
         let mut bootstrapped = match self.initial_sync(db).await {
-            Ok(()) => true,
+            Ok(due) => {
+                refresh.due = due;
+                true
+            }
             Err(e) => {
                 warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
                 false
@@ -436,7 +441,6 @@ impl GmailConnector {
         // End of the previous wake-up (wall clock: survives a machine sleep).
         let mut last_wake = SystemTime::now();
         let mut last_sync = tokio::time::Instant::now();
-        let mut last_refresh = SystemTime::now();
         loop {
             let pushed = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -449,10 +453,11 @@ impl GmailConnector {
             let elapsed = last_wake.elapsed().unwrap_or_default();
             if !bootstrapped {
                 match self.initial_sync(db).await {
-                    Ok(()) => {
+                    Ok(due) => {
                         info!(connection_id = %self.config_id, "Gmail initial sync succeeded after retry");
                         bootstrapped = true;
-                        last_refresh = SystemTime::now();
+                        refresh = Refresh::done();
+                        refresh.due = due;
                     }
                     Err(e) => {
                         warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
@@ -473,11 +478,9 @@ impl GmailConnector {
                     self.config_id,
                     elapsed.as_secs(),
                 );
-                if let Err(e) = self.refresh_inbox(db).await {
-                    error!(connection_id = %self.config_id, "inbox refresh after idle failed: {e}");
-                }
-                last_refresh = SystemTime::now();
+                refresh.due = true;
             } else if !pushed
+                && !refresh.due
                 && self.push_state.is_healthy()
                 && push_poll.is_some_and(|p| last_sync.elapsed() < p)
             {
@@ -487,23 +490,14 @@ impl GmailConnector {
                 period = poll;
                 next = tokio::time::Instant::now() + poll;
                 continue;
-            } else if last_refresh.elapsed().unwrap_or_default() > FULL_REFRESH_INTERVAL {
+            } else if refresh.last.elapsed().unwrap_or_default() > FULL_REFRESH_INTERVAL {
                 debug!(connection_id = %self.config_id, "periodic inbox refresh");
-                if let Err(e) = self.refresh_inbox(db).await {
-                    error!(connection_id = %self.config_id, "periodic inbox refresh failed: {e}");
-                }
-                last_refresh = SystemTime::now();
+                refresh.due = true;
             }
             if pushed {
                 debug!(connection_id = %self.config_id, "Gmail push notification, syncing");
             }
-            let arrived = match self.incremental_sync(db).await {
-                Ok(arrived) => arrived,
-                Err(e) => {
-                    error!(connection_id = %self.config_id, "incremental sync error: {e}");
-                    0
-                }
-            };
+            let arrived = self.sync_then_refresh(db, &mut refresh).await;
             last_wake = SystemTime::now();
             // Measured from the end of the tick: after a long refresh
             // the next poll waits a full period instead of firing at
