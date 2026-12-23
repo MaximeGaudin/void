@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
-use crate::models::{ConnectorType, HealthStatus, Message, MessageContent};
+use crate::models::{ConnectorType, HealthStatus, Identity, Message, MessageContent};
 use crate::reactions::{ReactionChange, ReactionRequest};
 use crate::remote_changes::ApplyChange;
 
@@ -36,6 +36,15 @@ impl<'a> ForwardOptions<'a> {
 pub trait Connector: Send + Sync {
     fn connector_type(&self) -> ConnectorType;
     fn connection_id(&self) -> &str;
+
+    /// The user's own ids, when they are known without asking the service.
+    /// Recorded by the engine when the sync starts. An identity without ids is
+    /// for a connector nobody writes through (feeds): none of its messages is
+    /// the user's. Default: `None`; the connector calls
+    /// [`Database::learn_identity`] once the service told it.
+    fn own_identity(&self) -> Option<Identity> {
+        None
+    }
 
     /// Run the interactive authentication flow. Default: nothing to do
     /// (public feeds, or credentials taken from the config as they are).

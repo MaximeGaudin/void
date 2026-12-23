@@ -95,6 +95,7 @@ pub(crate) fn seed_message(db: &Database, channel: &str, ts: &str) {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     })
     .unwrap();
 }

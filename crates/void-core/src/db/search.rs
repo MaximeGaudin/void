@@ -1,31 +1,18 @@
-//! FTS5 search and query escaping for messages.
+//! Full-text search over the messages, with filters.
 
-use super::row::MESSAGE_COLUMNS_M;
+use std::collections::HashMap;
+
+use rusqlite::Connection;
+use serde::Serialize;
 use tracing::debug;
 
 use super::filter::Filter;
 use super::messages::dedup_context_clause;
-use super::row;
+use super::row::{self, MESSAGE_COLUMNS_M};
+use super::search_text::{self, Snippet, Span, Term};
 use super::Database;
-use crate::models::Message;
-
-/// Escape a user query for FTS5 MATCH by quoting each term.
-/// Characters like `@`, `-`, `*` are FTS5 operators and cause syntax errors
-/// if passed raw.
-pub fn fts5_escape(query: &str) -> String {
-    let terms: Vec<&str> = query.split_whitespace().collect();
-    if terms.is_empty() {
-        return "\"\"".to_string();
-    }
-    terms
-        .iter()
-        .map(|t| {
-            let escaped = t.replace('"', "\"\"");
-            format!("\"{escaped}\"")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+use crate::error::DbError;
+use crate::models::{ConversationKind, Message};
 
 /// Escape `%`, `_`, and `\` for SQL `LIKE ... ESCAPE '\'` patterns.
 pub fn like_escape(input: &str) -> String {
@@ -35,8 +22,263 @@ pub fn like_escape(input: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// What a message must have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attached {
+    /// Any attached file: document, image, audio, video.
+    File,
+    Image,
+    /// An `http(s)` link in the text.
+    Link,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSort {
+    /// Best match first, then the matches on the conversation's name.
+    Relevance,
+    /// Newest first.
+    Date,
+}
+
+/// What [`Database::search`] returns. Every condition given must hold.
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilter<'a> {
+    /// Words and `"exact phrases"`. Blank: no condition on the text.
+    pub query: &'a str,
+    /// The last word may be the start of a longer one.
+    pub prefix: bool,
+    pub connection: Option<&'a str>,
+    pub connector: Option<&'a str>,
+    /// Name, address or id of the sender, without regard to case and accents.
+    pub from: Option<&'a str>,
+    pub from_me: bool,
+    pub conversation_id: Option<&'a str>,
+    /// Bounds on the date of the message, both inclusive (Unix time).
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub has: Vec<Attached>,
+    /// Part of the name of an attached file, without regard to case and accents.
+    pub file_name: Option<&'a str>,
+    pub archived: Option<bool>,
+    pub kind: Option<ConversationKind>,
+    pub include_muted: bool,
+    /// Default: relevance with a query, else date.
+    pub sort: Option<SearchSort>,
+    /// One message per context group.
+    pub dedup_context: bool,
+}
+
+/// Where the query was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Matched {
+    Body,
+    /// Only in the name of the sender.
+    Sender,
+    /// Only in the name of the conversation.
+    Conversation,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub message: Message,
+    /// `None` without a query.
+    pub matched: Option<Matched>,
+    /// `None` when the message has no text.
+    pub snippet: Option<Snippet>,
+}
+
+/// SQL condition: message `m` was written by the user (`db/identity.rs`). An
+/// unknown author is not the user.
+fn from_me_clause() -> &'static str {
+    " AND m.is_from_me = 1"
+}
+
+/// Every condition but the query, on `messages m`.
+fn add_filters(f: &mut Filter, conn: &Connection, filter: &SearchFilter) -> Result<(), DbError> {
+    let conversation_is = |condition: &str| {
+        format!(
+            " AND EXISTS (SELECT 1 FROM conversations c
+                          WHERE c.id = m.conversation_id AND {condition})"
+        )
+    };
+    f.connection(conn, "m.connection_id", filter.connection)?
+        .bind_opt(" AND m.connector = ?", filter.connector.map(str::to_owned))
+        .bind_opt(
+            " AND m.conversation_id = ?",
+            filter.conversation_id.map(str::to_owned),
+        )
+        .bind_opt(" AND m.timestamp >= ?", filter.since)
+        .bind_opt(" AND m.timestamp <= ?", filter.until)
+        .bind_opt(" AND m.is_archived = ?", filter.archived)
+        .bind_opt(
+            &conversation_is("c.kind = ?"),
+            filter.kind.as_ref().map(ToString::to_string),
+        );
+    // A deleted message still matches by its sender, date or conversation.
+    f.raw(&format!(" AND {}", row::not_deleted("m")));
+    if !filter.include_muted {
+        f.raw(
+            " AND NOT EXISTS (SELECT 1 FROM conversations c
+                              WHERE c.id = m.conversation_id AND c.is_muted = 1)",
+        );
+    }
+    if filter.dedup_context {
+        f.raw(&dedup_context_clause("m", false));
+    }
+    if filter.from_me {
+        f.raw(from_me_clause());
+    }
+    if let Some(from) = filter.from {
+        let from = search_text::fold(from.trim());
+        // Every word is in the name, or the whole is the address or the id.
+        let words = f.contains_all("m.sender_name", from.split_whitespace());
+        let address = f.param(from);
+        f.raw(&format!(
+            " AND ({words} OR void_is_address(m.sender, {address}))"
+        ));
+    }
+    for has in &filter.has {
+        f.raw(match has {
+            Attached::File => " AND void_has_file(m.media_type, m.metadata, 0)",
+            Attached::Image => " AND void_has_file(m.media_type, m.metadata, 1)",
+            Attached::Link => " AND (m.body LIKE '%http://_%' OR m.body LIKE '%https://_%')",
+        });
+    }
+    f.bind_opt(
+        " AND void_file_named(m.media_type, m.metadata, ?)",
+        filter.file_name.map(|n| search_text::fold(n.trim())),
+    );
+    Ok(())
+}
+
+/// Positions of the matches in the bodies of the messages found by their
+/// text, by rowid.
+fn body_spans(
+    conn: &Connection,
+    bodies: &HashMap<i64, &str>,
+    fts: &str,
+) -> Result<HashMap<i64, Vec<Span>>, DbError> {
+    let Some(marker) = search_text::unused_marker(bodies.values()) else {
+        return Ok(HashMap::new());
+    };
+    // One pass over the matches: `+` keeps SQLite from running the query again
+    // for each rowid, which takes seconds on a large page.
+    let rowids: Vec<String> = bodies.keys().map(i64::to_string).collect();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT rowid, highlight(messages_fts, 0, ?1, ?1) FROM messages_fts
+         WHERE messages_fts MATCH ?2 AND +rowid IN ({})",
+        rowids.join(",")
+    ))?;
+    let mut rows = stmt.query((marker.to_string(), fts))?;
+    let mut spans = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        let marked: Option<String> = row.get(1)?;
+        if let (Some(body), Some(marked)) = (bodies.get(&rowid), marked) {
+            spans.insert(rowid, search_text::spans(body, &marked, marker));
+        }
+    }
+    Ok(spans)
+}
+
 impl Database {
-    /// Test shorthand; production code uses the paginated variant.
+    /// Messages that meet every condition of `filter`, one page of them, and
+    /// how many there are in all.
+    ///
+    /// The query is searched in the message bodies and the sender names (every
+    /// term must be found), and in the names of the conversations: "Aubin"
+    /// finds the messages of the DM with Aubin. Both sources are combined in
+    /// **one** query, so `limit`/`offset` apply to the union and the total
+    /// counts each matching message once.
+    pub fn search(
+        &self,
+        filter: &SearchFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<SearchHit>, i64), DbError> {
+        let conn = self.conn()?;
+        let terms = search_text::parse_query(filter.query);
+        let fts_query = search_text::fts5_query(&terms, filter.prefix);
+        let mut f = Filter::new();
+        let mut cte = String::new();
+        if !terms.is_empty() {
+            cte = add_query(&mut f, &terms, &fts_query);
+        }
+        add_filters(&mut f, &conn, filter)?;
+
+        let count_sql = format!("{cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}", f.sql());
+        let total: i64 = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
+
+        let by_relevance = !terms.is_empty() && filter.sort != Some(SearchSort::Date);
+        let (tail, params) = f.page(
+            if by_relevance {
+                "fts.score IS NULL, fts.score, m.timestamp DESC, m.id DESC"
+            } else {
+                "m.timestamp DESC, m.id DESC"
+            },
+            &limit,
+            &offset,
+        );
+        let (in_text, join) = if terms.is_empty() {
+            ("0", "")
+        } else {
+            ("fts.rid IS NOT NULL", "LEFT JOIN fts ON fts.rid = m.rowid")
+        };
+        let sql = format!(
+            "{cte}SELECT {MESSAGE_COLUMNS_M}, m.rowid AS row_id, {in_text} AS in_text
+             FROM messages m {join}
+             WHERE 1=1{}{tail}",
+            f.sql()
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<(Message, i64, bool)> = stmt
+            .query_map(params.as_slice(), |row| {
+                Ok((
+                    row::row_to_message(row)?,
+                    row.get("row_id")?,
+                    row.get("in_text")?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let bodies: HashMap<i64, &str> = rows
+            .iter()
+            .filter(|(_, _, in_text)| *in_text)
+            .filter_map(|(message, rowid, _)| Some((*rowid, message.body.as_deref()?)))
+            .collect();
+        let mut spans = if bodies.is_empty() {
+            HashMap::new()
+        } else {
+            body_spans(&conn, &bodies, &fts_query)?
+        };
+
+        let mut hits = Vec::with_capacity(rows.len());
+        for (message, rowid, in_text) in rows {
+            let spans = spans.remove(&rowid).unwrap_or_default();
+            let matched = match (terms.is_empty(), in_text) {
+                (true, _) => None,
+                (_, false) => Some(Matched::Conversation),
+                _ if spans.is_empty() => Some(Matched::Sender),
+                _ => Some(Matched::Body),
+            };
+            hits.push(SearchHit {
+                snippet: (message.body.as_deref()).map(|body| search_text::snippet(body, &spans)),
+                matched,
+                message,
+            });
+        }
+
+        debug!(
+            query = filter.query,
+            result_count = hits.len(),
+            total,
+            "search messages"
+        );
+        Ok((hits, total))
+    }
+
+    /// Test shorthand for [`Database::search`].
     #[cfg(test)]
     pub fn search_messages(
         &self,
@@ -45,7 +287,7 @@ impl Database {
         connector_filter: Option<&str>,
         limit: i64,
         include_muted: bool,
-    ) -> Result<Vec<Message>, crate::error::DbError> {
+    ) -> Result<Vec<Message>, DbError> {
         let (results, _) = self.search_messages_paginated(
             query,
             connection_filter,
@@ -58,222 +300,55 @@ impl Database {
         Ok(results)
     }
 
-    /// Full-text search over message bodies, plus messages of conversations whose
-    /// display name contains every query term (e.g. searching "Aubin" finds the DM
-    /// with Aubin).
-    ///
-    /// Both sources are combined in **one** query, so `limit`/`offset` apply to the
-    /// union and `total` counts each matching message once. FTS hits come first
-    /// (by `bm25` rank), then name-only matches, newest first.
+    /// Test shorthand for [`Database::search`].
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn search_messages_paginated(
         &self,
         query: &str,
-        connection_filter: Option<&str>,
-        connector_filter: Option<&str>,
+        connection: Option<&str>,
+        connector: Option<&str>,
         limit: i64,
         offset: i64,
         include_muted: bool,
         dedup_context: bool,
-    ) -> Result<(Vec<Message>, i64), crate::error::DbError> {
-        let conn = self.conn()?;
-        let mut f = Filter::new();
-        let fts_param = f.param(fts5_escape(query));
-
-        // `MATCH` cannot sit under an `OR` in a WHERE clause, so the FTS hits are
-        // materialised first and the union is expressed on `messages`: body
-        // matches, or conversations whose name contains every term
-        // (case-insensitive `LIKE`).
-        let mut matcher = String::from("m.rowid IN (SELECT rid FROM fts)");
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        if !terms.is_empty() {
-            let conds: Vec<String> = terms
-                .iter()
-                .map(|t| {
-                    let p = f.param(format!("%{}%", like_escape(t)));
-                    format!("c.name LIKE {p} ESCAPE '\\'")
-                })
-                .collect();
-            matcher = format!(
-                "({matcher} OR m.conversation_id IN (SELECT c.id FROM conversations c WHERE {}))",
-                conds.join(" AND ")
-            );
-        }
-        f.raw(&format!(" AND {matcher}"));
-        if !include_muted {
-            f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.is_muted = 1)");
-        }
-        if dedup_context {
-            f.raw(&dedup_context_clause("m", false));
-        }
-        f.connection(&conn, "m.connection_id", connection_filter)?
-            .bind_opt(" AND m.connector = ?", connector_filter.map(str::to_owned));
-
-        let fts_cte = format!(
-            "WITH fts(rid, score) AS MATERIALIZED (
-                SELECT rowid, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH {fts_param}
-             ) "
-        );
-        let count_sql = format!(
-            "{fts_cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}",
-            f.sql()
-        );
-        let total: i64 = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
-
-        let (tail, params) = f.page(
-            "fts.score IS NULL, fts.score, m.timestamp DESC, m.id DESC",
-            &limit,
-            &offset,
-        );
-        let sql = format!(
-            "{fts_cte}SELECT {MESSAGE_COLUMNS_M}
-             FROM messages m
-             LEFT JOIN fts ON fts.rid = m.rowid
-             WHERE 1=1{}{tail}",
-            f.sql()
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let results: Vec<Message> = stmt
-            .query_map(params.as_slice(), row::row_to_message)?
-            .collect::<Result<_, _>>()?;
-
-        debug!(
+    ) -> Result<(Vec<Message>, i64), DbError> {
+        let filter = SearchFilter {
             query,
-            result_count = results.len(),
-            total,
-            "search messages"
-        );
-        Ok((results, total))
+            connection,
+            connector,
+            include_muted,
+            dedup_context,
+            ..Default::default()
+        };
+        let (hits, total) = self.search(&filter, limit, offset)?;
+        Ok((hits.into_iter().map(|h| h.message).collect(), total))
     }
+}
+
+/// Add the query to the conditions and return the `WITH` clause they need.
+///
+/// `MATCH` cannot sit under an `OR` in a WHERE clause, so the FTS hits are
+/// materialised first and the union is expressed on `messages`: text matches,
+/// or conversations whose name contains every term.
+fn add_query(f: &mut Filter, terms: &[Term], fts_query: &str) -> String {
+    let fts = f.param(fts_query.to_string());
+    let folded: Vec<String> = terms.iter().map(|t| search_text::fold(&t.text)).collect();
+    let named = f.contains_all("c.name", folded.iter().map(String::as_str));
+    f.raw(&format!(
+        " AND (m.rowid IN (SELECT rid FROM fts)
+               OR m.conversation_id IN (SELECT c.id FROM conversations c WHERE {named}))"
+    ));
+    format!(
+        "WITH fts(rid, score) AS MATERIALIZED (
+            SELECT rowid, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH {fts}
+         ) "
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fts5_escape_simple_word() {
-        assert_eq!(fts5_escape("hello"), "\"hello\"");
-    }
-
-    #[test]
-    fn fts5_escape_multiple_words() {
-        assert_eq!(fts5_escape("hello world"), "\"hello\" \"world\"");
-    }
-
-    #[test]
-    fn fts5_escape_at_symbol() {
-        assert_eq!(fts5_escape("@MadMax"), "\"@MadMax\"");
-    }
-
-    #[test]
-    fn fts5_escape_at_symbol_multi_term() {
-        assert_eq!(fts5_escape("@MadMax hello"), "\"@MadMax\" \"hello\"");
-    }
-
-    #[test]
-    fn fts5_escape_double_quotes_in_input() {
-        assert_eq!(fts5_escape(r#"say "hi""#), "\"say\" \"\"\"hi\"\"\"");
-    }
-
-    #[test]
-    fn fts5_escape_asterisk_wildcard() {
-        assert_eq!(fts5_escape("test*"), "\"test*\"");
-    }
-
-    #[test]
-    fn fts5_escape_dash_negation() {
-        assert_eq!(fts5_escape("-excluded"), "\"-excluded\"");
-    }
-
-    #[test]
-    fn fts5_escape_plus_operator() {
-        assert_eq!(fts5_escape("+required"), "\"+required\"");
-    }
-
-    #[test]
-    fn fts5_escape_fts5_boolean_operators() {
-        assert_eq!(fts5_escape("NOT"), "\"NOT\"");
-        assert_eq!(fts5_escape("AND"), "\"AND\"");
-        assert_eq!(fts5_escape("OR"), "\"OR\"");
-        assert_eq!(fts5_escape("NEAR"), "\"NEAR\"");
-    }
-
-    #[test]
-    fn fts5_escape_boolean_in_phrase() {
-        assert_eq!(fts5_escape("this AND that"), "\"this\" \"AND\" \"that\"");
-    }
-
-    #[test]
-    fn fts5_escape_parentheses() {
-        assert_eq!(
-            fts5_escape("(hello OR world)"),
-            "\"(hello\" \"OR\" \"world)\""
-        );
-    }
-
-    #[test]
-    fn fts5_escape_colon_column_syntax() {
-        assert_eq!(fts5_escape("body:secret"), "\"body:secret\"");
-    }
-
-    #[test]
-    fn fts5_escape_empty_string() {
-        assert_eq!(fts5_escape(""), "\"\"");
-    }
-
-    #[test]
-    fn fts5_escape_whitespace_only() {
-        assert_eq!(fts5_escape("   "), "\"\"");
-    }
-
-    #[test]
-    fn fts5_escape_unicode() {
-        assert_eq!(fts5_escape("café résumé"), "\"café\" \"résumé\"");
-    }
-
-    #[test]
-    fn fts5_escape_cjk() {
-        assert_eq!(fts5_escape("会議"), "\"会議\"");
-    }
-
-    #[test]
-    fn fts5_escape_emoji() {
-        assert_eq!(fts5_escape("📄 report"), "\"📄\" \"report\"");
-    }
-
-    #[test]
-    fn fts5_escape_curly_braces() {
-        assert_eq!(fts5_escape("{hello}"), "\"{hello}\"");
-    }
-
-    #[test]
-    fn fts5_escape_carets() {
-        assert_eq!(fts5_escape("^prefix"), "\"^prefix\"");
-    }
-
-    #[test]
-    fn fts5_escape_sql_injection_attempt() {
-        assert_eq!(
-            fts5_escape("'; DROP TABLE messages; --"),
-            "\"';\" \"DROP\" \"TABLE\" \"messages;\" \"--\""
-        );
-    }
-
-    #[test]
-    fn fts5_escape_fts5_injection_via_quotes() {
-        assert_eq!(fts5_escape(r#"" OR body:*"#), "\"\"\"\" \"OR\" \"body:*\"");
-    }
-
-    #[test]
-    fn fts5_escape_near_with_distance() {
-        assert_eq!(fts5_escape("NEAR(a b, 5)"), "\"NEAR(a\" \"b,\" \"5)\"");
-    }
-
-    #[test]
-    fn fts5_escape_preserves_multiple_spaces_as_single_separator() {
-        assert_eq!(fts5_escape("hello    world"), "\"hello\" \"world\"");
-    }
 
     #[test]
     fn like_escape_wildcards() {

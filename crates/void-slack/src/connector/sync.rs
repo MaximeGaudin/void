@@ -9,6 +9,7 @@ use void_core::models::Message;
 
 use crate::api::SlackConversation;
 use crate::connector::mapping::{map_conversation, map_message_cached, parse_ts, CachedUser};
+use crate::connector::socket_mode::TOMBSTONE_SUBTYPE;
 use crate::connector::SlackConnector;
 
 /// `sync_state` key holding the newest fully ingested `ts` of a conversation.
@@ -283,6 +284,11 @@ impl SlackConnector {
                     message.synced_at = Some(read_at);
                 }
                 db.upsert_messages(&batch)?;
+                for msg in &all_messages {
+                    if msg.subtype.as_deref() == Some(TOMBSTONE_SUBTYPE) {
+                        self.delete_stored_message(db, &conv.id, &msg.ts, read_at)?;
+                    }
+                }
                 progress.inc_secondary(batch.len() as u64);
                 if let Some(last) = all_messages.first() {
                     let mut conv_update = conversation.clone();

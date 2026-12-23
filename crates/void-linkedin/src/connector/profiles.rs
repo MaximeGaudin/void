@@ -41,6 +41,10 @@ pub struct ProfileCache {
 }
 
 impl ProfileCache {
+    pub fn knows_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+
     /// The connected account's own profile (`users/me`), fetched once per
     /// daemon run instead of on every poll.
     pub async fn owner(

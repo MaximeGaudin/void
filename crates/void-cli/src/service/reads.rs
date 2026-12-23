@@ -2,13 +2,14 @@
 
 use chrono::{Datelike, Local};
 use serde_json::{json, Value};
-use void_core::db::Database;
-use void_core::models::{Message, Snooze};
+use void_core::db::{Attached, Database, SearchFilter, SearchSort};
+use void_core::models::{ConversationKind, Message, Snooze};
 
 use crate::commands::pagination::{build_meta, parse_page};
 use crate::commands::resolve::{resolve_message, resolve_messages_target, MessagesTarget};
 use crate::commands::time_args;
 use crate::output::{json_wrap, json_wrap_paginated, resolve_connector_filter};
+use crate::service::guard::not_found;
 use crate::service::writes::batch_envelope;
 
 pub struct InboxQuery<'a> {
@@ -29,9 +30,21 @@ pub struct ConversationsQuery<'a> {
 }
 
 pub struct SearchQuery<'a> {
-    pub query: &'a str,
+    pub query: Option<&'a str>,
+    pub prefix: bool,
     pub connection: Option<&'a str>,
     pub connector: Option<&'a str>,
+    pub from: Option<&'a str>,
+    pub from_me: bool,
+    pub conversation: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    pub has: Vec<Attached>,
+    pub file_name: Option<&'a str>,
+    pub archived: bool,
+    pub inbox: bool,
+    pub kind: Option<ConversationKind>,
+    pub sort: Option<SearchSort>,
     pub size: i64,
     pub page: i64,
     pub include_muted: bool,
@@ -256,6 +269,24 @@ pub fn messages_by_id(
     Ok(batch_envelope(rows))
 }
 
+impl SearchQuery<'_> {
+    /// Whether something narrows the search besides the text.
+    fn has_filter(&self) -> bool {
+        self.connection.is_some()
+            || self.connector.is_some()
+            || self.from.is_some()
+            || self.from_me
+            || self.conversation.is_some()
+            || self.since.is_some()
+            || self.until.is_some()
+            || !self.has.is_empty()
+            || self.file_name.is_some()
+            || self.archived
+            || self.inbox
+            || self.kind.is_some()
+    }
+}
+
 pub fn search(
     db: &Database,
     query: &SearchQuery<'_>,
@@ -263,21 +294,105 @@ pub fn search(
 ) -> anyhow::Result<Value> {
     let connector = resolve_connector_filter(query.connector)?;
     let offset = parse_page(query.size, query.page)?;
+    if query.archived && query.inbox {
+        anyhow::bail!("--archived and --inbox cannot be used together");
+    }
+    for (flag, value) in [("--from", query.from), ("--file-name", query.file_name)] {
+        if value.is_some_and(|v| v.trim().is_empty()) {
+            anyhow::bail!("{flag} is empty");
+        }
+    }
+    let text = query.query.unwrap_or_default();
+    if !query.has_filter() {
+        match query.query {
+            None => anyhow::bail!(
+                "nothing to search for: give a query, or a filter such as --from or --since"
+            ),
+            // An empty query finds nothing, it does not list everything.
+            Some(q) if q.trim().is_empty() => {
+                let meta = build_meta(query.page, query.size, 0);
+                return Ok(json_wrap_paginated(Vec::<Value>::new(), meta));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(id) = query.conversation {
+        if db.get_conversation(id)?.is_none() {
+            return Err(not_found(format!("Conversation not found: {id}")));
+        }
+    }
+    let filter = SearchFilter {
+        query: text,
+        prefix: query.prefix,
+        connection: query.connection,
+        connector: connector.as_deref(),
+        from: query.from,
+        from_me: query.from_me,
+        conversation_id: query.conversation,
+        since: query
+            .since
+            .map(|s| time_args::range_start(s, "--since"))
+            .transpose()?,
+        // A day is inclusive; the store compares `timestamp <= until`.
+        until: query
+            .until
+            .map(|s| time_args::range_end(s, "--until").map(|end| end - 1))
+            .transpose()?,
+        has: query.has.clone(),
+        file_name: query.file_name,
+        archived: (query.archived || query.inbox).then_some(query.archived),
+        kind: query.kind,
+        // A conversation asked for by its ID is searched even when muted.
+        include_muted: query.include_muted || query.conversation.is_some(),
+        sort: query.sort,
+        dedup_context: false,
+    };
 
-    let (mut messages, total_elements) = db.search_messages_paginated(
-        query.query,
-        query.connection,
-        connector.as_deref(),
-        query.size,
-        offset,
-        query.include_muted,
-        false,
-    )?;
+    let (hits, total_elements) = db.search(&filter, query.size, offset)?;
+    let mut messages = Vec::with_capacity(hits.len());
+    let mut found = Vec::with_capacity(hits.len());
+    for hit in hits {
+        messages.push(hit.message);
+        found.push((hit.matched, hit.snippet));
+    }
     if enrich_context {
         db.enrich_with_context(&mut messages)?;
     }
+    let rows = messages
+        .iter()
+        .zip(found)
+        .map(|(message, (matched, snippet))| {
+            let mut row = serde_json::to_value(message)?;
+            row["matched"] = json!(matched);
+            row["snippet"] = json!(snippet);
+            Ok(row)
+        })
+        .collect::<anyhow::Result<Vec<Value>>>()?;
     let meta = build_meta(query.page, query.size, total_elements);
-    Ok(json_wrap_paginated(&messages, meta))
+    Ok(json_wrap_paginated(&rows, meta))
+}
+
+/// Who the user is on each connection of the store. `ids` is `null` until the
+/// connector knows them, and empty when the connection has no account.
+pub fn me(db: &Database) -> anyhow::Result<Value> {
+    let connections: Vec<Value> = db
+        .list_identities()?
+        .into_iter()
+        .map(|c| {
+            let (ids, name, avatar_url) = match c.identity {
+                Some(me) => (Some(me.ids), me.name, me.avatar_url),
+                None => (None, None, None),
+            };
+            serde_json::json!({
+                "connection_id": c.connection_id,
+                "connector": c.connector,
+                "ids": ids,
+                "name": name,
+                "avatar_url": avatar_url,
+            })
+        })
+        .collect();
+    Ok(json_wrap(connections))
 }
 
 pub fn contacts(db: &Database, query: &ContactsQuery<'_>) -> anyhow::Result<Value> {

@@ -412,6 +412,7 @@ fn slack_message_detects_thread_parent() {
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(parent.is_thread_parent_with_replies());
 
@@ -426,6 +427,7 @@ fn slack_message_detects_thread_parent() {
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(
         !reply.is_thread_parent_with_replies(),
@@ -443,6 +445,7 @@ fn slack_message_detects_thread_parent() {
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(!flat.is_thread_parent_with_replies());
 
@@ -457,6 +460,7 @@ fn slack_message_detects_thread_parent() {
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(!zero_replies.is_thread_parent_with_replies());
 }
@@ -872,6 +876,7 @@ async fn catch_up_fetches_messages_since_latest() {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     };
     db.upsert_message(&existing_msg).unwrap();
 
@@ -1202,6 +1207,7 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     };
     db.upsert_message(&existing_msg).unwrap();
 

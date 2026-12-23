@@ -177,3 +177,150 @@ fn message_reads_by_id_whatever_the_state() {
     assert_eq!(v["data"][2]["message_id"], "nada");
     assert_eq!(v["data"][3]["id"], "m2");
 }
+
+/// GH-226: every command that prints a message says who sent it, and `void me`
+/// says who the user is, `null` when void does not know.
+#[test]
+fn messages_say_who_sent_them_and_me_says_who_i_am() {
+    use void_core::models::Identity;
+    let store = SeededStore::new();
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = store.cmd().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let flag = |args: &[&str], id: &str| {
+        let found = json(args)["data"].as_array().unwrap().iter().find_map(|m| {
+            (m["id"] == id).then(|| m.get("is_from_me").expect("always there").clone())
+        });
+        found.unwrap_or_else(|| panic!("{id} not in {args:?}"))
+    };
+    let shows = [
+        (&["inbox"][..], "m1"),
+        (&["messages", "c-dm"], "m1"),
+        (&["message", "m1"], "m1"),
+        (&["search", "ZEBRAFISH"], "m1"),
+        (&["search", "--inbox"], "m1"),
+    ];
+    for (args, id) in shows {
+        assert_eq!(flag(args, id), serde_json::Value::Null, "{args:?}");
+    }
+    let connection = store.db().get_message("m1").unwrap().unwrap().connection_id;
+    let me = json(&["me"]);
+    assert_eq!(me["error"], serde_json::Value::Null);
+    let mine = |me: &serde_json::Value| {
+        let all = me["data"].as_array().unwrap();
+        let one = all
+            .iter()
+            .find(|c| c["connection_id"] == connection.as_str());
+        one.unwrap().clone()
+    };
+    assert_eq!(mine(&me)["ids"], serde_json::Value::Null);
+
+    let connector = store.db().get_message("m1").unwrap().unwrap().connector;
+    let identity = Identity::new(["alice@example.com".to_string(), "UALICE".to_string()])
+        .with_name(Some("Alice".into()));
+    store
+        .db()
+        .learn_identity(&connection, &connector, &identity)
+        .unwrap();
+    for (args, id) in shows {
+        assert_eq!(flag(args, id), true, "{args:?}");
+    }
+    assert_eq!(flag(&["message", "m2"], "m2"), false);
+    let found = json(&["search", "--from-me"]);
+    assert_eq!(found["pagination"]["total_elements"], 1);
+    assert_eq!(found["data"][0]["id"], "m1");
+    let me = mine(&json(&["me"]));
+    assert_eq!(me["connector"], connector.as_str());
+    assert_eq!(
+        me["ids"],
+        serde_json::json!(["alice@example.com", "UALICE"])
+    );
+    assert_eq!(me["name"], "Alice");
+    assert_eq!(me["avatar_url"], serde_json::Value::Null);
+}
+
+fn search_json(sb: &SeededStore, args: &[&str]) -> serde_json::Value {
+    let out = sb.cmd().arg("search").args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn search_filters_work_without_a_query() {
+    let sb = SeededStore::new();
+    for (args, expected) in [
+        (&["--from", "ALICE@example.com"][..], &["m1"][..]),
+        (&["--conversation", "c-chan"], &["m2"]),
+        (&["--kind", "dm"], &["m1"]),
+        (&["--since", "1700000200"], &["m2"]),
+        (&["--until", "1700000200"], &["m1"]),
+        (&["--inbox"], &["m2", "m1"]),
+        (&["--archived"], &[]),
+        (&["--has", "file,link"], &[]),
+        (&["--from-me"], &[]),
+        (&["--file-name", "x.pdf"], &[]),
+        (&["zebra", "--prefix", "--sort", "date"], &["m1"]),
+        // A blank query alone finds nothing, as before.
+        (&[""], &[]),
+    ] {
+        let json = search_json(&sb, args);
+        let rows = json["data"].as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, expected, "{args:?}");
+        assert_eq!(json["pagination"]["total_elements"], expected.len());
+    }
+}
+
+#[test]
+fn search_results_have_a_snippet_and_say_what_matched() {
+    let sb = SeededStore::new();
+    let json = search_json(&sb, &["lunch"]);
+    let row = &json["data"][0];
+    assert_eq!(row["matched"], "body");
+    assert_eq!(
+        row["snippet"],
+        serde_json::json!({
+            "text": "ZEBRAFISH lunch plans",
+            "offset": 0,
+            "matches": [{"start": 10, "end": 15}],
+        })
+    );
+    let row = &search_json(&sb, &["announcements"])["data"][0];
+    assert_eq!(row["matched"], "conversation");
+    assert_eq!(row["snippet"]["matches"], serde_json::json!([]));
+    let row = &search_json(&sb, &["--inbox"])["data"][0];
+    assert!(row["matched"].is_null());
+}
+
+#[test]
+fn search_refuses_what_it_cannot_apply() {
+    let sb = SeededStore::new();
+    for (args, message) in [
+        (&[][..], "give a query, or a filter"),
+        (&["--prefix"], "give a query, or a filter"),
+        (&["--from", " "], "--from is empty"),
+        (&["--file-name", ""], "--file-name is empty"),
+        (&["x", "--conversation", "nope"], "Conversation not found"),
+        (&["--archived", "--inbox"], "cannot be used with"),
+        (&["--since", "garbage"], "--since"),
+        (&["--kind", "nope"], "--kind"),
+    ] {
+        sb.cmd()
+            .arg("search")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(message));
+    }
+}
+
+#[test]
+fn search_in_a_muted_conversation_by_its_id() {
+    let sb = SeededStore::new();
+    sb.db().update_conversation_mute("c-dm", true).unwrap();
+    let total = |args: &[&str]| search_json(&sb, args)["pagination"]["total_elements"].clone();
+    assert_eq!(total(&["ZEBRAFISH"]), 0);
+    assert_eq!(total(&["ZEBRAFISH", "--conversation", "c-dm"]), 1);
+}

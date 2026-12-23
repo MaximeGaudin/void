@@ -25,7 +25,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 ```
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
-void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | channels
+void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | me | channels
 void send | reply <id> | react <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
@@ -78,7 +78,7 @@ Paginated commands (`inbox`, `conversations`, `messages`, …) return a `paginat
 
 ## Dates and times
 
-Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `slack schedule --at`, `calendar --start` / `--end` / `--day` / `--from` / `--to`, `messages --since` / `--until`, `archive --before`) uses one parser, in your local time zone:
+Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `slack schedule --at`, `calendar --start` / `--end` / `--day` / `--from` / `--to`, `messages` / `search --since` / `--until`, `archive --before`) uses one parser, in your local time zone:
 
 | Input | Meaning |
 |-------|---------|
@@ -106,12 +106,81 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | Command | Description |
 |---------|-------------|
 | `void inbox` | Unarchived messages across all connectors. `--all` includes archived items |
-| `void search <query>` | Full-text search (SQLite FTS5) across all messages |
+| `void search [query]` | Search all messages by text, sender, conversation, date, attachment... See [Search](#search) |
 | `void conversations` | List conversations |
 | `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` (local days) |
 | `void message <ids...>` | Messages by ID, archived, snoozed and muted ones included. Accepts the same IDs as `void download` (void ID, external ID, Slack link). Same objects as `void inbox` plus `conversation_name`, in the order of the arguments. An ID that is not found gives a `{"message_id", "error"}` entry at its place and a non-zero exit code; the others are still returned |
 | `void contacts [search]` | List or search contacts |
+| `void me` | Who you are on each connection. See [Your own messages](#your-own-messages) |
 | `void channels [search]` | List channels and groups (excluding DMs) |
+
+### Your own messages
+
+Every message has `is_from_me`: `true` when you sent it, whatever the device, `false` when someone else did, and `null` when void does not know. Clients should show `null` as unknown, not as `false`. `metadata.is_from_me` is older and only there on some messages: read the top-level field. Calendar events are not messages and do not have it.
+
+It is `null` on messages stored by a version of void without this field, until `void sync` has started once and learnt who you are, and for good on a few old Telegram messages (posts signed by a channel, messages without sender). See [Who you are](connectors.md#who-you-are) for each service.
+
+`void me` lists your ids on each connection of the store. It makes no network call.
+
+```json
+{
+  "data": [
+    {
+      "connection_id": "whatsapp",
+      "connector": "whatsapp",
+      "ids": ["33600000000@s.whatsapp.net", "94004066660357@lid"],
+      "name": "Max",
+      "avatar_url": null
+    }
+  ],
+  "error": null
+}
+```
+
+- `connection_id` — the one of the messages: for Gmail, the address of the account.
+- `ids` — every id a message of yours may have as `sender`. `null` when void does not know them yet (start `void sync`), `[]` when the connection has no author on your side (feeds).
+- `name`, `avatar_url` — as the service gives them, else those of your latest message, else `null`.
+
+### Search
+
+`void search <query>` looks for messages that contain every word of the query, in the text or the name of the sender, and for the messages of conversations whose name contains every word. Case and accents do not matter. Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator.
+
+Filters combine: a message must meet all of them. The query is optional when there is at least one.
+
+| Flag | Keeps the messages |
+|------|--------------------|
+| `--from <name, address or ID>` | sent by this person: every word is in the name (`--from "alice mar"`), or the value is the address or ID (`alice@example.com`, `U0123ABC`), or a whole part of it (`33612345678`, `@example.com`). Case and accents do not matter |
+| `--from-me` | sent by you, on any connector ([`is_from_me`](#your-own-messages) is `true`). Messages whose author void does not know are not found |
+| `--conversation <id>` | of this conversation, even if it is muted |
+| `--since <date>`, `--until <date>` | of this period, both days included. See [Dates and times](#dates-and-times) |
+| `--has file\|image\|link` | with an attached file (images, audio and video too, not stickers), an attached image, or an `http(s)` link in the text. Several (`--has file,link`): all of them |
+| `--file-name <text>` | with an attached file whose name contains this text. The query itself does not search file names |
+| `--archived`, `--inbox` | archived, or not archived |
+| `--kind dm\|group\|channel\|thread\|self` | of this kind of conversation |
+| `--connector`, `--connection`, `--include-muted` | see [Common read flags](#common-read-flags) |
+
+`--sort relevance` (default with a query) puts the best matches first, then the matches on the name of the conversation. `--sort date` (default without a query) puts the newest first. With `--prefix`, the last word of the query may be the start of a longer one, to search while the user types: `void search "invo" --prefix` finds `invoice`. A phrase between quotes stays exact.
+
+```bash
+void search --from alice --has file --file-name pdf --since 2026-03-01 --until 2026-03-31
+void search invoice --conversation work-C0123ABC --sort date
+```
+
+Each result is a message as in `void inbox`, plus:
+
+- `matched`: where the query was found. `"body"`, else `"sender"` (only in the sender's name), else `"conversation"` (only in the conversation's name). `null` without a query.
+- `snippet`: the text around the first match, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
+
+```json
+"matched": "body",
+"snippet": {
+  "text": "Été : la crème brûlée",
+  "offset": 0,
+  "matches": [{ "start": 9, "end": 14 }]
+}
+```
+
+`text` is copied from `body` unchanged, starting at `offset`. `matches` are positions in `text`; `end` is the position after the last character. A match covers whole words, also with `--prefix`. All positions count characters (Unicode code points), not bytes: an accented letter is usually 1, a simple emoji 1, an emoji made of several (👩‍👧) more. In JavaScript, use `Array.from(text).slice(start, end)`, since string indexes there count UTF-16 units; Python string indexes work as they are.
 
 ## Acting
 
@@ -252,6 +321,25 @@ Your reaction shows in `void messages` right away. `metadata.reactions` of a mes
 | WhatsApp, iMessage | `{"emoji": "👍", "sender": "…", "is_from_me": false}`, one per person (`sender_name` on WhatsApp) |
 
 An entry without `is_from_me` is one void does not know about: stored by an earlier version, or a reaction with too many people for the service to name them all.
+
+## Edited and deleted messages
+
+When a message changes on its service, void changes its copy. Every message has two fields for it, RFC 3339 times or `null`:
+
+- `edited_at` — the author changed the text. `body` is the new one; the former one is not kept.
+- `deleted_at` — the message was deleted. The message stays, so that a conversation keeps its shape, but nothing is left of what it said: `body` and `media_type` are `null`, and the file details, the downloaded files, the reactions and the saved mark are gone. When the service does not say when it was deleted, it is the time void learned of it.
+
+A deleted message is archived, and is neither in `void inbox` nor in `void search`. If it was the last one of its thread, the inbox shows the one before it, or nothing when there is nothing else to handle. It can still be in the `context` of another message and in `void messages`. It cannot be reacted to nor forwarded, and `retention_days` deletes it like any other.
+
+An edit does not bring an archived message back to the inbox, and neither an edit nor a deletion runs a hook. If one arrives before its message, void keeps it for up to 14 days and applies it when the message arrives.
+
+| Service | |
+|---------|---|
+| WhatsApp | Edits and "delete for everyone", by the author; deletions by the admins of a group too. "Delete for me" is not followed |
+| Slack | Live. A deletion made while void is stopped is only seen for the head of a thread |
+| Telegram | Live |
+| iMessage | Edits and unsent messages |
+| LinkedIn | With Unipile, deleted messages, when the chat is read again |
 
 ## Slack
 

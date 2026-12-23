@@ -97,6 +97,11 @@ impl Connector for GitHubConnector {
         &self.config_id
     }
 
+    fn own_identity(&self) -> Option<void_core::models::Identity> {
+        let login = self.username.trim().trim_start_matches('@');
+        (!login.is_empty()).then(|| void_core::models::Identity::new([login.to_string()]))
+    }
+
     async fn authenticate(&mut self) -> anyhow::Result<()> {
         let client = crate::api::GitHubClient::new(&self.token);
         let user = client.current_user().await?;

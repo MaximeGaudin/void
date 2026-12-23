@@ -1074,6 +1074,7 @@ mod tests {
             ("messages", No),
             ("message", No),
             ("contacts", No),
+            ("me", No),
             ("channels", No),
             ("search", No),
             ("send", Guarded),

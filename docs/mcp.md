@@ -120,8 +120,9 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `conversations` | `void conversations` | List conversations |
 | `messages` | `void messages` | Messages in a conversation or connector |
 | — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
-| `search` | `void search` | FTS5 search across messages |
+| `search` | `void search` | Search messages by text, or with the same filters as the command: `from`, `from_me`, `conversation`, `since`, `until`, `has` (list), `file_name`, `archived`, `inbox`, `kind`, `sort`, `prefix`. `query` is optional with a filter. See [Search](commands.md#search) |
 | `contacts` | `void contacts` | List contacts |
+| `me` | `void me` | Who the user is on each connection: ids, name, picture |
 | `channels` | `void channels` | List channels/groups |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
 | `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |

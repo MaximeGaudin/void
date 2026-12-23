@@ -1120,6 +1120,80 @@ fn own_sent_mail_is_flagged_for_the_hook_guard() {
     };
     assert_eq!(flag("own"), Some(serde_json::json!(true)));
     assert_eq!(flag("theirs"), None);
+    let from_me = |id: &str| {
+        let m = db.get_message(&format!("gmail-{id}")).unwrap().unwrap();
+        m.is_from_me
+    };
+    assert_eq!(from_me("own"), Some(true));
+    assert_eq!(from_me("theirs"), Some(false));
+}
+
+/// GH-226: mail stored before `is_from_me` was. Gmail says which of it the
+/// account sent, aliases included; it is asked once.
+#[tokio::test]
+async fn old_mail_is_attributed_with_the_sent_label() {
+    let server = MockServer::start().await;
+    let listing = |labels: &'static str, ids: &[&str]| {
+        let ids: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "threadId": "t1"}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/gmail/v1/users/me/messages"))
+            .and(wiremock::matchers::query_param("labelIds", labels))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "messages": ids })),
+            )
+    };
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "emailAddress": "me@example.com", "historyId": "7"})))
+        .mount(&server)
+        .await;
+    listing("INBOX", &[]).mount(&server).await;
+    // The first answer fails: nothing is guessed, the next start asks again.
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .and(wiremock::matchers::query_param("labelIds", "SENT"))
+        .respond_with(google_error(400, "invalidArgument", "no"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    listing("SENT", &["mine", "alias"])
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    let conv = void_core::test_fixtures::make_conversation("c", "me@example.com", "t1");
+    db.upsert_conversation(&conv).unwrap();
+    for (id, sender) in [
+        ("mine", "me@example.com"),
+        ("alias", "sales@example.com"),
+        ("bob", "bob@x.example"),
+    ] {
+        let mut m = void_core::test_fixtures::make_message(id, "c", "me@example.com", "hi", 1_000);
+        (m.sender, m.external_id) = (sender.into(), id.into());
+        db.upsert_message(&m).unwrap();
+    }
+    let flags =
+        || ["mine", "alias", "bob"].map(|id| db.get_message(id).unwrap().unwrap().is_from_me);
+
+    connector(&server, no_store())
+        .initial_sync(&db)
+        .await
+        .unwrap();
+    assert_eq!(flags(), [None, None, None]);
+    for _ in 0..2 {
+        connector(&server, no_store())
+            .initial_sync(&db)
+            .await
+            .unwrap();
+        assert_eq!(flags(), [Some(true), Some(true), Some(false)]);
+    }
+    let me = db.identity("me@example.com").unwrap().unwrap();
+    assert_eq!(me.ids, ["me@example.com", "sales@example.com"]);
 }
 
 // GML-22 item 3: Gmail's read state is mirrored into the store.

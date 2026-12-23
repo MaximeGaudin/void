@@ -139,6 +139,7 @@ pub(super) fn message(id: &str, connector: &str, timestamp: i64) -> Message {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     }
 }
 
@@ -279,8 +280,117 @@ async fn own_messages_do_not_fire() {
     let mut flagged = message("m2", "imessage", NOW);
     flagged.metadata = Some(serde_json::json!({ "is_from_me": true }));
     r.on_new_message(&flagged);
+    let mut said = message("m3", "linkedin", NOW);
+    said.is_from_me = Some(true);
+    r.on_new_message(&said);
     settle(&r).await;
     assert!(exec.names().is_empty());
+}
+
+/// GH-226: the connector does not say who wrote the message, the store knows
+/// the user's id. Nor does attributing old messages fire anything.
+#[tokio::test(start_paused = true)]
+async fn messages_the_store_knows_are_mine_do_not_fire() {
+    use crate::models::Identity;
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let mut hook = message_hook("any", None);
+    hook.prompt.text = "{message}".into();
+    let r = runner(vec![hook], &exec, &clock);
+    let db = crate::db::Database::open_in_memory().unwrap();
+    db.upsert_conversation(&crate::test_fixtures::make_conversation(
+        "c1",
+        "linkedin-1",
+        "C1",
+    ))
+    .unwrap();
+    let from = |id: &str, sender: &str| Message {
+        sender: sender.into(),
+        ..message(id, "linkedin", NOW)
+    };
+    db.upsert_message(&from("old", "ME")).unwrap();
+    db.set_hook_runner(Arc::clone(&r));
+    let me = Identity::new(["ME".to_string()]);
+    db.learn_identity("linkedin-1", "linkedin", &me).unwrap();
+    assert_eq!(
+        db.get_message("old").unwrap().unwrap().is_from_me,
+        Some(true)
+    );
+
+    db.upsert_message(&from("mine", "ME")).unwrap();
+    db.upsert_message(&from("theirs", "ALICE")).unwrap();
+    settle(&r).await;
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].1.contains("\"is_from_me\": false"), "{calls:?}");
+}
+
+/// An agent must not answer what its author took back, and an edit is not a
+/// second message.
+#[tokio::test(start_paused = true)]
+async fn hooks_run_once_with_what_the_message_says_now() {
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+    db.upsert_conversation(&crate::test_fixtures::make_conversation(
+        "c1", "gmail-1", "C1",
+    ))
+    .unwrap();
+    let mut hook = message_hook("any", None);
+    hook.prompt.text = "{message}".into();
+    let r = Arc::new(
+        HookRunner::new(vec![hook])
+            .with_db(Arc::clone(&db))
+            .with_executor(Arc::clone(&exec) as Arc<dyn HookExecutor>)
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+    );
+    db.set_hook_runner(Arc::clone(&r));
+    let store = |id: &str| {
+        let mut msg = message(id, "gmail", NOW);
+        msg.body = Some("first version".into());
+        db.upsert_message(&msg).unwrap()
+    };
+    let early = |id: &str, change: crate::db::MessageChange| {
+        let target = crate::db::ChangeTarget {
+            connection_id: "gmail-1",
+            external_id: &format!("ext-{id}"),
+            conversation_id: "c1",
+        };
+        db.apply_message_change(target, &crate::db::ChangeAuthor::Trusted, &change)
+            .unwrap();
+    };
+    let edited = || crate::db::MessageChange::Edited {
+        body: "second version".into(),
+        at: NOW,
+    };
+
+    // Changed before the queued run starts, then before the message came.
+    assert!(store("edited"));
+    db.mark_message_edited("edited", "second version", NOW)
+        .unwrap();
+    assert!(store("deleted"));
+    db.mark_message_deleted("deleted", NOW).unwrap();
+    early("early-edit", edited());
+    assert!(store("early-edit"));
+    early(
+        "early-deletion",
+        crate::db::MessageChange::Deleted { at: NOW },
+    );
+    assert!(store("early-deletion"));
+    settle(&r).await;
+    // Changed after.
+    db.mark_message_edited("edited", "third version", NOW + 1)
+        .unwrap();
+    assert!(!store("edited"));
+    settle(&r).await;
+
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for ((_, prompt), id) in calls.iter().zip(["edited", "early-edit"]) {
+        assert!(prompt.contains(&format!("\"id\": \"{id}\"")), "{prompt}");
+        assert!(prompt.contains("second version"), "{prompt}");
+        assert!(!prompt.contains("first version"), "{prompt}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

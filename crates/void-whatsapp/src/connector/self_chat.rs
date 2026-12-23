@@ -5,6 +5,9 @@ use wa_rs::types::message::MessageSource;
 use wa_rs::Jid;
 use wa_rs_binary::jid::JidExt;
 
+use void_core::db::Database;
+use void_core::models::Identity;
+
 use super::send::{normalize_phone, parse_jid};
 
 pub const SELF_CHAT_DISPLAY_NAME: &str = "Message yourself";
@@ -62,6 +65,19 @@ impl OwnIdentity {
 
     pub fn should_route_as_self_chat(&self, target: &str) -> bool {
         self.is_self_chat(target) || self.is_own_address(target)
+    }
+
+    /// Remember my ids in the store, and say who sent the messages stored
+    /// before they were known.
+    pub fn save(&self, db: &Database, connection_id: &str) {
+        let ids = [&self.phone_jid, &self.lid_jid].into_iter().flatten();
+        let me = Identity::new(ids.cloned());
+        if me.ids.is_empty() {
+            return;
+        }
+        if let Err(e) = db.learn_identity(connection_id, crate::CONNECTOR_ID, &me) {
+            tracing::warn!(connection_id, error = %e, "cannot record my own WhatsApp ids");
+        }
     }
 
     /// The `sender` stored for my own messages, whichever path stored them

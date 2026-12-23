@@ -55,6 +55,7 @@ pub fn make_message(id: &str, conv_id: &str, connection_id: &str, body: &str, ts
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     }
 }
 
@@ -84,6 +85,7 @@ pub fn make_message_with_sender(
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     }
 }
 

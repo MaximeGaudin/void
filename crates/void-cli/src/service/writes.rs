@@ -396,6 +396,16 @@ pub async fn reply(
     attachments.deliver(content, send_one).await
 }
 
+/// Refuse to act on a tombstone.
+fn ensure_not_deleted(msg: &void_core::models::Message) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !msg.is_deleted(),
+        "message {} was deleted by its author or an admin: nothing is left of it",
+        msg.id
+    );
+    Ok(())
+}
+
 /// Add the user's reaction to a message, or remove it, on the service and in
 /// the store. Returns the message's void id.
 ///
@@ -409,6 +419,7 @@ pub async fn react(
 ) -> anyhow::Result<String> {
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
+    ensure_not_deleted(&msg)?;
 
     let name = match connectors::by_id(&msg.connector) {
         Some(plugin) if plugin.supports_reactions => plugin.menu_label,
@@ -435,16 +446,11 @@ pub async fn react(
             .ok_or_else(|| anyhow::anyhow!("No {name} connection '{id}' in config.toml"))?,
         None => connection_of_message(cfg, &msg)?,
     };
-    let own_message = msg
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("is_from_me"))
-        .and_then(Value::as_bool);
     let request = ReactionRequest {
         external_id: msg.external_id.clone(),
         conversation_external_id: conv.external_id,
         sender: msg.sender.clone(),
-        is_from_me: own_message.unwrap_or(false),
+        is_from_me: msg.is_from_me.unwrap_or(false),
         emoji: params.emoji.map(str::to_string),
         remove: params.remove,
     };
@@ -623,6 +629,7 @@ pub async fn forward(
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
+    ensure_not_deleted(&msg)?;
 
     let conv = db
         .get_conversation(&msg.conversation_id)?
@@ -1684,6 +1691,29 @@ mod tests {
             metadata: None,
         })
         .expect("seed conversation");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_message_is_not_reacted_to() {
+        let db = CoreDatabase::open_in_memory().unwrap();
+        db.upsert_conversation(&void_core::test_fixtures::make_conversation(
+            "c1",
+            "test-slack",
+            "C1",
+        ))
+        .unwrap();
+        db.upsert_message(&stub_message("m1", "c1", "1.1")).unwrap();
+        db.mark_message_deleted("m1", 1).unwrap();
+        let react = ReactParams {
+            message_id: "m1",
+            emoji: Some("eyes"),
+            remove: false,
+            connection: None,
+        };
+        let cfg = VoidConfig::default();
+        let dir = std::env::temp_dir();
+        let error = super::react(&db, &cfg, &dir, react).await.unwrap_err();
+        assert!(error.to_string().contains("was deleted"), "{error}");
     }
 
     fn stub_message(id: &str, conversation_id: &str, external_id: &str) -> Message {
