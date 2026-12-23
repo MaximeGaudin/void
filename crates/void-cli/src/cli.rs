@@ -154,6 +154,8 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
             GmailCommand::Draft(DraftCommand {
                 action: DraftAction::Send(_),
             }) => Some("gmail draft send"),
+            // By email for some lists, which only the server finds out.
+            GmailCommand::Unsubscribe(a) if !a.dry_run => Some("gmail unsubscribe"),
             _ => None,
         },
         Command::Telegram(t) => match &t.command {
@@ -886,6 +888,18 @@ mod tests {
         assert_eq!(outbound_action(&send), Some("gmail draft send"));
         assert!(!context::runs_with_local_cache(&send));
         assert_eq!(outbound_action(&command("delete").unwrap()), None);
+    }
+
+    #[test]
+    fn unsubscribing_is_outbound_and_runs_on_the_server() {
+        let command = |args: &[&str]| {
+            let line = [&["void", "gmail", "unsubscribe", "m1"], args].concat();
+            parse(&line).command.unwrap()
+        };
+        let real = command(&["--archive-all"]);
+        assert_eq!(outbound_action(&real), Some("gmail unsubscribe"));
+        assert!(!context::runs_with_local_cache(&real));
+        assert_eq!(outbound_action(&command(&["--dry-run"])), None);
     }
 
     #[test]
