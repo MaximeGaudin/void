@@ -389,11 +389,7 @@ pub async fn reply(
     Ok(OutboundResult::immediate(sent_id))
 }
 
-/// Add the user's reaction to a message, or remove it, on the service and in
-/// the store. Returns the message's void id.
-///
-/// It is not a send for the agent guard: an emoji carries nothing an agent
-/// could write to someone. The hook permissions apply (`guard::check_command`).
+/// Refuse to act on a tombstone.
 fn ensure_not_deleted(msg: &void_core::models::Message) -> anyhow::Result<()> {
     anyhow::ensure!(
         !msg.is_deleted(),
@@ -403,6 +399,11 @@ fn ensure_not_deleted(msg: &void_core::models::Message) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Add the user's reaction to a message, or remove it, on the service and in
+/// the store. Returns the message's void id.
+///
+/// It is not a send for the agent guard: an emoji carries nothing an agent
+/// could write to someone. The hook permissions apply (`guard::check_command`).
 pub async fn react(
     db: &Database,
     cfg: &VoidConfig,
