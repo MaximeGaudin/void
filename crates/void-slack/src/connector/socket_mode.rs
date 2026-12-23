@@ -517,7 +517,7 @@ impl SlackConnector {
                     db.message_exists(&self.connection_id, &external_id),
                     Ok(false)
                 ) {
-                    debug!(external_id, "edit of a message that is not stored");
+                    self.keep_edit(db, inner, channel_id, &external_id);
                 } else {
                     self.store_live_message(inner, channel_id, db).await;
                 }
@@ -531,6 +531,39 @@ impl SlackConnector {
                 self.store_live_message(event, channel_id, db).await;
             }
             st => debug!(subtype = ?st, "ignoring message subtype"),
+        }
+    }
+
+    /// The edit of a message that is not stored: its history page may have been
+    /// read before the edit, and be stored after it. The new text waits.
+    fn keep_edit(
+        &self,
+        db: &Database,
+        edited: &serde_json::Value,
+        channel_id: &str,
+        external_id: &str,
+    ) {
+        debug!(external_id, "edit of a message that is not stored");
+        let conversation_id = format!("{}-{}", self.connection_id, channel_id);
+        let edited = serde_json::from_value::<SlackMessage>(edited.clone()).ok();
+        let Some((body, at)) = edited.and_then(|msg| {
+            let conv = SlackConversation::default();
+            let nobody = HashMap::new();
+            let msg =
+                map_message_cached(&msg, &conv, &conversation_id, &self.connection_id, &nobody)?;
+            // Without a date it is not an edit: a link preview, for example.
+            Some((msg.body.clone().unwrap_or_default(), msg.edited_at()?))
+        }) else {
+            return;
+        };
+        let target = ChangeTarget {
+            connection_id: &self.connection_id,
+            external_id,
+            conversation_id: &conversation_id,
+        };
+        let change = MessageChange::Edited { body, at };
+        if let Err(e) = db.apply_message_change(target, &ChangeAuthor::Trusted, &change) {
+            warn!(connection_id = %self.connection_id, external_id, error = %e, "failed to record a Slack edit");
         }
     }
 

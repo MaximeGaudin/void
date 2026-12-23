@@ -713,3 +713,44 @@ async fn a_message_deleted_offline_without_a_trace_is_deleted() {
         assert_eq!(stored.unwrap().is_deleted(), deleted, "{ts}");
     }
 }
+
+/// R3-CH-2: an edit arrives between the reading of a new message and its
+/// storing, which waits for the threads of the conversation.
+#[tokio::test]
+async fn an_edit_during_the_catch_up_is_kept() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let ts = "1741700005.000100";
+    Mock::given(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true, "messages": [{"ts": ts, "thread_ts": ts, "reply_count": 1,
+                "latest_reply": "1741700006.000100", "user": "U1", "text": "before"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/conversations.replies"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(history(vec![]))
+                .set_delay(std::time::Duration::from_millis(500)),
+        )
+        .mount(&server)
+        .await;
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    let connector = test_connector(&server.uri());
+    let edit = serde_json::json!({"event": {"type": "message", "subtype": "message_changed",
+        "channel": "C1", "message": {"type": "message", "ts": ts, "user": "U1",
+            "text": "after", "edited": {"user": "U1", "ts": "1741700007.000000"}}}});
+    let live = async {
+        let asked = |r: &wiremock::Request| r.url.path() == "/conversations.replies";
+        while !server.received_requests().await.unwrap().iter().any(asked) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        connector.handle_socket_event(&edit, &db).await;
+    };
+    let (failed, ()) = tokio::join!(connector.catch_up(&db), live);
+    assert_eq!(failed.unwrap(), 0);
+    let stored = db.get_message(&format!("test-slack-C1-{ts}")).unwrap();
+    assert_eq!(stored.unwrap().body.as_deref(), Some("after"));
+}
