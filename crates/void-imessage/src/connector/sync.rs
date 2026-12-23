@@ -911,10 +911,18 @@ fn refresh_changed(
     let watermark = db
         .get_sync_state(connection_id, edit_watermark_key())?
         .and_then(|v| v.parse::<i64>().ok());
-    let Some(watermark) = watermark else {
-        // First run: only changes from now on matter.
-        db.set_sync_state(connection_id, edit_watermark_key(), &now_unix.to_string())?;
-        return Ok(0);
+    let watermark = match watermark {
+        // Nanoseconds, like the dates it is compared with: cut to seconds, it
+        // stays below the last change, which is then read on every pass.
+        Some(apple_ns) if apple_ns > store::NANOSECOND_THRESHOLD => apple_ns,
+        // Unix seconds, written by void 1.6 and older.
+        Some(unix) => store::unix_to_apple_ns(unix),
+        None => {
+            // First run: only changes from now on matter.
+            let now = store::unix_to_apple_ns(now_unix);
+            db.set_sync_state(connection_id, edit_watermark_key(), &now.to_string())?;
+            return Ok(0);
+        }
     };
 
     let conn = store::open_read_only(db_path)?;
@@ -922,9 +930,7 @@ fn refresh_changed(
     let mut refreshed = 0;
     let mut newest = watermark;
     for row in &rows {
-        newest = newest
-            .max(row.date_edited_unix)
-            .max(row.date_retracted_unix);
+        newest = newest.max(row.changed_apple_ns);
         refreshed += usize::from(rewrite_stored(db, connection_id, row, contacts)?);
     }
     if newest > watermark {

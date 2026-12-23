@@ -499,13 +499,8 @@ async fn edited_and_unsent_messages_are_refreshed() {
     f.add_message(2, now - 110, "oops");
     let db = Arc::new(Database::open_in_memory().unwrap());
     poll(&db, &f.path, 15).await;
-    // The first pass only sets the edit watermark.
-    let watermark: i64 = db
-        .get_sync_state(CONN, "imessage_edit_watermark")
-        .unwrap()
-        .unwrap()
-        .parse()
-        .unwrap();
+    // The first pass only sets the edit watermark, to the current time.
+    let watermark = chrono::Utc::now().timestamp();
 
     f.conn
         .execute(
@@ -525,6 +520,36 @@ async fn edited_and_unsent_messages_are_refreshed() {
     let unsent = message(&db, 2);
     assert_eq!(unsent.body, None);
     assert_eq!(unsent.metadata.unwrap()["retracted"], true);
+}
+
+/// An edit has a sub-second date: it is refreshed once, not on every pass.
+#[tokio::test]
+async fn an_edit_is_refreshed_once() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 120, "original");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    // As void 1.6 and older wrote it.
+    db.set_sync_state(CONN, "imessage_edit_watermark", &now.to_string())
+        .unwrap();
+    let edit = |text: &str, date: i64| {
+        f.conn
+            .execute(
+                "UPDATE message SET text = ?1, date_edited = ?2 WHERE ROWID = 1",
+                rusqlite::params![text, date],
+            )
+            .unwrap();
+    };
+    let refresh = || refresh_changed(&db, CONN, &f.path, &Contacts::default(), now).unwrap();
+
+    edit("edited", apple_ns(now + 5) + 123_456_789);
+    assert_eq!(refresh(), 1);
+    assert_eq!(refresh(), 0, "nothing changed since");
+    // A second edit within the same second is still seen.
+    edit("edited again", apple_ns(now + 5) + 987_654_321);
+    assert_eq!(refresh(), 1);
+    assert_eq!(message(&db, 1).body.as_deref(), Some("edited again"));
 }
 
 /// Stores from older macOS versions lack the newer columns: sync still works.
