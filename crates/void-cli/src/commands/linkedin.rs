@@ -45,6 +45,7 @@ impl DownloadArgs {
             out: self.out.clone(),
             index: None,
             connection: self.connection.clone(),
+            convert: None,
         }
     }
 }

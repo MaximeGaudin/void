@@ -107,6 +107,18 @@ pub fn build_telegram_connector(
     build_telegram(connection, &store_path)
 }
 
+pub fn build_imessage_connector(
+    connection_id: &str,
+) -> anyhow::Result<void_imessage::connector::ImessageConnector> {
+    let connection = find_connection(
+        crate::context::config(),
+        ConnectorType::from_static(void_imessage::CONNECTOR_ID),
+        Some(connection_id),
+        "No such iMessage connection in config. Run `void setup` to add one.",
+    )?;
+    crate::connectors::imessage::build_imessage(connection, &sync_config())
+}
+
 pub fn build_connector(
     connection: &ConnectionConfig,
     store_path: &Path,

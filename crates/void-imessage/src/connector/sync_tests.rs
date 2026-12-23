@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use void_core::db::Database;
 
 use super::super::store::APPLE_EPOCH_OFFSET;
-use super::super::test_fixtures::{add_chat, add_handle, join_chat, make_chat_db};
+use super::super::test_fixtures::{add_attachment, add_chat, add_handle, join_chat, make_chat_db};
 use super::*;
 
 const CONN: &str = "im";
@@ -353,6 +353,66 @@ async fn attachment_row_gets_a_media_type_and_a_readable_body() {
         msg.metadata.unwrap()["attachments"][0]["mime_type"],
         "image/heic"
     );
+}
+
+/// Stickers and link previews are not files the sender attached.
+#[tokio::test]
+async fn stickers_and_link_previews_are_not_attachments() {
+    let f = fixture();
+    let preview = "x.pluginPayloadAttachment";
+    insert_row(&f, 1, "text", "'https://example.com'");
+    add_attachment(&f.conn, 1, Some(preview), preview, false);
+    insert_row(&f, 2, "text", "'\u{FFFC}'");
+    add_attachment(&f.conn, 2, Some("s.png"), "s.png", true);
+    insert_row(&f, 3, "text", "'\u{FFFC}'");
+    add_attachment(&f.conn, 3, Some("s.png"), "s.png", true);
+    add_attachment(&f.conn, 3, Some("doc.pdf"), "doc.pdf", false);
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    let link = message(&db, 1);
+    assert_eq!(link.media_type, None);
+    assert_eq!(link.body.as_deref(), Some("https://example.com"));
+    assert!(link.metadata.unwrap().get("attachments").is_none());
+    let sticker = message(&db, 2);
+    assert_eq!(sticker.media_type, None);
+    assert_eq!(sticker.body.as_deref(), Some("🖼️ Sticker"));
+    let doc = message(&db, 3).metadata.unwrap();
+    assert_eq!(doc["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["attachments"][0]["guid"], "doc.pdf");
+}
+
+/// Messages stored before that rule are corrected once, and keep their state.
+#[tokio::test]
+async fn stored_link_previews_are_removed_once() {
+    let f = fixture();
+    let preview = "x.pluginPayloadAttachment";
+    insert_row(&f, 1, "text", "'https://example.com'");
+    add_attachment(&f.conn, 1, Some(preview), preview, false);
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    // As an earlier version stored it.
+    let mut old = message(&db, 1);
+    old.media_type = Some("document".into());
+    old.metadata = Some(serde_json::json!({
+        "attachments": [{ "transfer_name": preview }],
+        "reactions": [{ "emoji": "👍", "sender": "me" }],
+    }));
+    db.upsert_message(&old).unwrap();
+    db.mark_message_archived_with_context(&old.id).unwrap();
+    poll(&db, &f.path, 15).await;
+    assert!(message(&db, 1).media_type.is_some(), "runs only once");
+
+    db.set_sync_state(CONN, "imessage_decorations_dropped", "")
+        .unwrap();
+    poll(&db, &f.path, 15).await;
+    let fixed = message(&db, 1);
+    assert_eq!(fixed.media_type, None);
+    assert!(fixed.is_archived);
+    let metadata = fixed.metadata.unwrap();
+    assert!(metadata.get("attachments").is_none());
+    assert_eq!(metadata["reactions"][0]["emoji"], "👍");
 }
 
 #[tokio::test]

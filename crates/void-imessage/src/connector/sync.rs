@@ -18,7 +18,7 @@ use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::poll;
 
 use super::contacts::{ContactBook, Contacts};
-use super::store::{self, ImessageRow, StoreError};
+use super::store::{self, AttachmentKind, ImessageRow, StoreError};
 use crate::CONNECTOR_ID;
 
 /// Rows per batch. Each batch is read, stored and checkpointed on its own, so
@@ -372,8 +372,16 @@ async fn poll_once(
             Arc::clone(contacts),
         );
         let now = chrono::Utc::now().timestamp();
-        tokio::task::spawn_blocking(move || refresh_changed(&db, &id, &path, &contacts, now))
-            .await??;
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            refresh_changed(&db, &id, &path, &contacts, now)?;
+            // Cosmetic: must not stop messages from being synced.
+            if let Err(e) = drop_stored_decorations(&db, &id, &path, &contacts, &cancel) {
+                warn!(connection_id = %id, error = %e, "could not clean the attachments of stored messages");
+            }
+            anyhow::Ok(())
+        })
+        .await??;
     }
     Ok(total)
 }
@@ -715,6 +723,7 @@ fn build_message(
             .iter()
             .map(|a| {
                 serde_json::json!({
+                    "guid": a.guid,
                     "filename": a.filename,
                     "transfer_name": a.transfer_name,
                     "mime_type": a.mime_type,
@@ -763,7 +772,8 @@ fn build_message(
 }
 
 /// Text of a message. Messages puts U+FFFC (object replacement) where an
-/// attachment sits; a photo-only message is nothing but that character.
+/// attachment sits; a photo-only message is nothing but that character. A
+/// message that is only a sticker or app data has no attachment to name.
 fn message_body(row: &ImessageRow) -> Option<String> {
     if row.date_retracted_unix > 0 {
         return None;
@@ -781,6 +791,12 @@ fn message_body(row: &ImessageRow) -> Option<String> {
                 .or(a.filename.as_deref())
                 .unwrap_or("attachment");
             format!("📎 {name}")
+        })
+    })
+    .or_else(|| {
+        row.decoration.map(|kind| match kind {
+            AttachmentKind::Sticker => "🖼️ Sticker".to_string(),
+            _ => "🧩 iMessage app".to_string(),
         })
     })
 }
@@ -891,33 +907,77 @@ fn refresh_changed(
         newest = newest
             .max(row.date_edited_unix)
             .max(row.date_retracted_unix);
-        if row.is_tapback() {
-            continue;
-        }
-        let Some(existing) =
-            db.find_message_by_external_id(connection_id, &external_id(connection_id, &row.guid))?
-        else {
-            continue;
-        };
-        let conv_external = conversation_key(row).unwrap_or_default();
-        let message = build_message(
-            connection_id,
-            &existing.conversation_id,
-            &conv_external,
-            row,
-            existing.metadata.as_ref(),
-            contacts,
-        );
-        db.upsert_message(&Message {
-            id: existing.id,
-            ..message
-        })?;
-        refreshed += 1;
+        refreshed += usize::from(rewrite_stored(db, connection_id, row, contacts)?);
     }
     if newest > watermark {
         db.set_sync_state(connection_id, edit_watermark_key(), &newest.to_string())?;
     }
     Ok(refreshed)
+}
+
+/// Write `row` again over the message already stored for it. Returns `false`
+/// when there is none.
+fn rewrite_stored(
+    db: &Database,
+    connection_id: &str,
+    row: &ImessageRow,
+    contacts: &Contacts,
+) -> anyhow::Result<bool> {
+    if row.is_tapback() {
+        return Ok(false);
+    }
+    let Some(existing) =
+        db.find_message_by_external_id(connection_id, &external_id(connection_id, &row.guid))?
+    else {
+        return Ok(false);
+    };
+    let conv_external = conversation_key(row).unwrap_or_default();
+    let message = build_message(
+        connection_id,
+        &existing.conversation_id,
+        &conv_external,
+        row,
+        existing.metadata.as_ref(),
+        contacts,
+    );
+    db.upsert_message(&Message {
+        id: existing.id,
+        ..message
+    })?;
+    Ok(true)
+}
+
+/// Once per connection: messages stored before stickers and link previews
+/// were left out of `metadata.attachments` still list them. Write them again.
+fn drop_stored_decorations(
+    db: &Database,
+    connection_id: &str,
+    db_path: &std::path::Path,
+    contacts: &Contacts,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    const DONE_KEY: &str = "imessage_decorations_dropped";
+    if db.get_sync_state(connection_id, DONE_KEY)?.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let Some(max_rowid) = load_cursor(db, connection_id)? else {
+        return Ok(());
+    };
+    let conn = store::open_read_only(db_path)?;
+    let mut after = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let rows = store::fetch_decorated(&conn, after, max_rowid, BATCH_SIZE)?;
+        let Some(last) = rows.last() else { break };
+        after = last.rowid;
+        for row in &rows {
+            rewrite_stored(db, connection_id, row, contacts)?;
+        }
+    }
+    db.set_sync_state(connection_id, DONE_KEY, "1")?;
+    Ok(())
 }
 
 /// Highest ROWID of the store when the first sync started: rows up to it

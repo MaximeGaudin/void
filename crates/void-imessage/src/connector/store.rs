@@ -169,9 +169,26 @@ fn is_access_denied(err: &rusqlite::Error) -> bool {
     }
 }
 
-/// A file attached to a message.
+/// What a row of the `attachment` table is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    /// A file the sender attached.
+    File,
+    Sticker,
+    /// Data Messages keeps for a link preview or an iMessage app.
+    AppData,
+}
+
+/// Extension of the files behind link previews and iMessage apps.
+const APP_DATA_EXTENSION: &str = ".pluginPayloadAttachment";
+
+/// A file Messages stores with a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
+    pub guid: Option<String>,
+    pub kind: AttachmentKind,
+    /// Path on this Mac (`~/Library/Messages/Attachments/...`); NULL while
+    /// the file has not been downloaded.
     pub filename: Option<String>,
     pub mime_type: Option<String>,
     pub transfer_name: Option<String>,
@@ -206,7 +223,10 @@ pub struct ImessageRow {
     pub date_retracted_unix: i64,
     /// `cache_has_attachments`.
     pub has_attachments: bool,
+    /// Files attached by the sender, without stickers and link previews.
     pub attachments: Vec<Attachment>,
+    /// The first sticker, link preview or app data left out of `attachments`.
+    pub decoration: Option<AttachmentKind>,
 }
 
 impl ImessageRow {
@@ -228,11 +248,15 @@ const OPTIONAL_MESSAGE_COLUMNS: &[&str] = &[
     "cache_has_attachments",
 ];
 
+/// Column names of `table`, empty when it does not exist.
+fn columns(conn: &rusqlite::Connection, table: &str) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let names = stmt.query_map([table], |row| row.get::<_, String>(0))?;
+    Ok(names.collect::<Result<_, _>>()?)
+}
+
 fn message_select_list(conn: &rusqlite::Connection) -> Result<String> {
-    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('message')")?;
-    let present: std::collections::HashSet<String> = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<_, _>>()?;
+    let present = columns(conn, "message")?;
     Ok(OPTIONAL_MESSAGE_COLUMNS
         .iter()
         .map(|col| {
@@ -246,24 +270,90 @@ fn message_select_list(conn: &rusqlite::Connection) -> Result<String> {
         .join(", "))
 }
 
-/// Attachments of message `rowid`.
+/// `a.<column>`, or NULL on macOS versions whose `attachment` lacks it.
+fn attachment_column(present: &std::collections::HashSet<String>, column: &str) -> String {
+    if present.contains(column) {
+        format!("a.{column}")
+    } else {
+        "NULL".to_string()
+    }
+}
+
+/// Everything Messages stores with message `rowid`, stickers and link
+/// previews included.
 pub fn fetch_attachments(conn: &rusqlite::Connection, rowid: i64) -> Result<Vec<Attachment>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.filename, a.mime_type, a.transfer_name, COALESCE(a.total_bytes, 0)
+    let present = columns(conn, "attachment")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT a.filename, a.mime_type, a.transfer_name, COALESCE(a.total_bytes, 0),
+                {}, COALESCE({}, 0)
          FROM message_attachment_join maj
          JOIN attachment a ON a.ROWID = maj.attachment_id
          WHERE maj.message_id = ?1
          ORDER BY a.ROWID",
-    )?;
+        attachment_column(&present, "guid"),
+        attachment_column(&present, "is_sticker"),
+    ))?;
     let rows = stmt.query_map([rowid], |row| {
+        let filename: Option<String> = row.get(0)?;
+        let transfer_name: Option<String> = row.get(2)?;
+        let app_data = [&filename, &transfer_name]
+            .into_iter()
+            .flatten()
+            .any(|name| name.ends_with(APP_DATA_EXTENSION));
         Ok(Attachment {
-            filename: row.get(0)?,
+            guid: row.get(4)?,
+            kind: if row.get::<_, i64>(5)? != 0 {
+                AttachmentKind::Sticker
+            } else if app_data {
+                AttachmentKind::AppData
+            } else {
+                AttachmentKind::File
+            },
+            filename,
             mime_type: row.get(1)?,
-            transfer_name: row.get(2)?,
+            transfer_name,
             total_bytes: row.get(3)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// ROWID of the message with this GUID.
+pub fn find_rowid(conn: &rusqlite::Connection, guid: &str) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row("SELECT ROWID FROM message WHERE guid = ?1", [guid], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+/// Messages with `after_rowid < ROWID <= max_rowid` that carry a sticker or
+/// a link preview, oldest first.
+pub fn fetch_decorated(
+    conn: &rusqlite::Connection,
+    after_rowid: i64,
+    max_rowid: i64,
+    limit: usize,
+) -> Result<Vec<ImessageRow>> {
+    let present = columns(conn, "attachment")?;
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+    fetch_where(
+        conn,
+        &format!(
+            "m.ROWID > ?1 AND m.ROWID <= ?2 AND m.ROWID IN (
+                 SELECT maj.message_id FROM message_attachment_join maj
+                 JOIN attachment a ON a.ROWID = maj.attachment_id
+                 WHERE COALESCE({}, 0) != 0
+                    OR a.filename LIKE '%{APP_DATA_EXTENSION}'
+                    OR a.transfer_name LIKE '%{APP_DATA_EXTENSION}')
+             ORDER BY m.ROWID ASC LIMIT ?3",
+            attachment_column(&present, "is_sticker")
+        ),
+        rusqlite::params![after_rowid, max_rowid, limit as i64],
+    )
 }
 
 /// `chat.style` of a group chat.
@@ -404,6 +494,7 @@ fn fetch_where(
                 chat_participants: row.get(17)?,
                 // Filled below for the rows that have attachments.
                 attachments: Vec::new(),
+                decoration: None,
             })
         })
         .context("running the message query")?;
@@ -413,7 +504,11 @@ fn fetch_where(
         .map_err(|err| anyhow!("reading message rows: {err}"))?;
     for row in &mut rows {
         if row.has_attachments {
-            row.attachments = fetch_attachments(conn, row.rowid)?;
+            let (files, others): (Vec<_>, Vec<_>) = fetch_attachments(conn, row.rowid)?
+                .into_iter()
+                .partition(|a| a.kind == AttachmentKind::File);
+            row.attachments = files;
+            row.decoration = others.first().map(|a| a.kind);
         }
     }
     Ok(rows)
