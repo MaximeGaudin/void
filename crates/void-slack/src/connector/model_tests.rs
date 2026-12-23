@@ -825,19 +825,20 @@ impl Model {
                 slack.drops = [0, 0, 5][slack.rng.below(3)];
             }
             let clean = self.pass(starting).await;
-            let mut slack = self.slack();
-            slack.busy = 0;
-            // Without the socket there is one more pass, as after a failure.
-            let connected = slack.connected;
-            self.connector.scope_next_pass(connected);
-            if clean && connected {
-                return;
+            {
+                let mut slack = self.slack();
+                slack.busy = 0;
+                // Without the socket there is one more pass, as after a failure.
+                let connected = slack.connected;
+                self.connector.scope_next_pass(connected);
+                if clean && connected {
+                    return;
+                }
+                if slack.rng.chance(50) {
+                    slack.refused.clear();
+                    slack.rate_limited = 0;
+                }
             }
-            if slack.rng.chance(50) {
-                slack.refused.clear();
-                slack.rate_limited = 0;
-            }
-            drop(slack);
             self.wait(10).await;
         }
     }
