@@ -48,13 +48,7 @@ impl Connector for WhatsAppConnector {
         };
         let host = host?;
 
-        super::presence::spawn_unavailable_refresher(Arc::clone(&self.client), cancel.clone());
-        super::avatars::spawn_refresher(
-            Arc::clone(&self.client),
-            db,
-            self.config_id.clone(),
-            cancel.clone(),
-        );
+        let _refreshers = self.spawn_refreshers(db, &cancel);
 
         // Starting asks WhatsApp for its current version: a stop must not
         // wait for that. An interrupted start leaves an unusable client.

@@ -29,6 +29,7 @@ pub use send::{normalize_phone, normalize_recipient, parse_jid};
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{error, info, warn};
 use wa_rs::client::Client;
 use wa_rs::types::events::Event;
@@ -199,6 +200,24 @@ impl WhatsAppConnector {
         let host = host::acquire(&self.session_db_path, self.event_sink(db, waiter)).await?;
         *self.client.lock().await = Some(host.client());
         Ok(host)
+    }
+
+    /// Start the periodic tasks of one sync run. They stop with the returned
+    /// guard: `cancel` belongs to the supervisor and outlives a failed run.
+    fn spawn_refreshers(
+        &self,
+        db: Arc<void_core::db::Database>,
+        cancel: &CancellationToken,
+    ) -> DropGuard {
+        let run = cancel.child_token();
+        presence::spawn_unavailable_refresher(Arc::clone(&self.client), run.clone());
+        avatars::spawn_refresher(
+            Arc::clone(&self.client),
+            db,
+            self.config_id.clone(),
+            run.clone(),
+        );
+        run.drop_guard()
     }
 
     /// Wait until a connection opened with a waiter channel is usable.

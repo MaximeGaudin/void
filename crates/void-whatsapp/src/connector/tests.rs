@@ -2820,3 +2820,26 @@ fn a_quote_names_the_author_and_the_text() {
     assert_eq!(quote("UNKNOWN", BOB), (None, None));
     assert_eq!(quote("G", BOB), (None, None));
 }
+
+/// A run that ends on its own must stop its periodic tasks: the supervisor's
+/// token is not cancelled, and the next run starts new ones.
+#[tokio::test]
+async fn the_refreshers_of_a_run_stop_with_it() {
+    let db = Arc::new(void_core::db::Database::open_in_memory().unwrap());
+    let connector = WhatsAppConnector::new("c", "/nonexistent/whatsapp-c.db");
+    let supervisor = tokio_util::sync::CancellationToken::new();
+    // Each task holds the connector's client slot.
+    let holders = || Arc::strong_count(&connector.client);
+
+    let run = connector.spawn_refreshers(db, &supervisor);
+    assert_eq!(holders(), 3);
+    drop(run);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while holders() > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both tasks stop");
+    assert!(!supervisor.is_cancelled());
+}
