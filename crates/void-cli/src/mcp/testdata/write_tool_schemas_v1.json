@@ -186,6 +186,12 @@
      "null"
     ]
    },
+   "click": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "connection": {
     "type": [
      "string",
@@ -207,6 +213,12 @@
    "message": {
     "type": "string"
    },
+   "priority": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
    "signature": {
     "type": "boolean",
     "default": false
@@ -218,6 +230,12 @@
     ]
    },
    "subject": {
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "tags": {
     "type": [
      "string",
      "null"

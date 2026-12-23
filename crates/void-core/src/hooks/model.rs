@@ -299,11 +299,13 @@ impl Trigger {
         Ok(filter.compile()?.rejection(msg, conversation))
     }
 
-    /// Check the trigger's filters.
+    /// Check the trigger's filters or its cron expression.
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::NewMessage { filter, .. } => filter.validate(),
-            Self::Schedule { .. } => Ok(()),
+            Self::Schedule { cron } => <croner::Cron as std::str::FromStr>::from_str(cron)
+                .map(|_| ())
+                .map_err(|e| format!("Invalid cron expression '{cron}': {e}")),
         }
     }
 }
@@ -355,7 +357,7 @@ impl Hook {
     }
 
     /// Problems that stop this hook from running as written: an agent that
-    /// cannot be spawned, an invalid active window or an invalid filter.
+    /// cannot be spawned, an invalid active window, filter or cron expression.
     pub fn validate(&self) -> Result<(), String> {
         validate_agent(&self.agent)?;
         if let Some(window) = &self.active_window {

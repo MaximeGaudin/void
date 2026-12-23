@@ -406,3 +406,15 @@ fn orphan_slack_files_are_deleted() {
     assert!(exists("slack-sl/used.png") && exists("slack-sl/recent.png"));
     assert!(exists("other/file.png") && !exists("slack-sl/orphan.png"));
 }
+
+#[tokio::test]
+async fn unreachable_ntfy_server_does_not_stop_the_daemon() {
+    let cfg = VoidConfig::parse(
+        "[[connections]]\nid = \"alerts\"\ntype = \"ntfy\"\nserver = \"http://127.0.0.1:1\"\ntopic = \"t\"\n",
+    )
+    .unwrap();
+    let built = RealFactory
+        .build(&cfg.connections[0], &cfg, Path::new("/nonexistent"))
+        .await;
+    assert!(matches!(built, Built::Ready(_)));
+}

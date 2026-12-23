@@ -1,5 +1,7 @@
+mod edit;
 mod handlers;
 
+pub use edit::EditArgs;
 pub(crate) use handlers::warn_local_hooks_ignored;
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -18,7 +20,7 @@ pub enum TriggerKind {
 }
 
 /// Filters of a `new_message` trigger, besides `--connector`.
-#[derive(Debug, Clone, Default, Args)]
+#[derive(Debug, Clone, Default, PartialEq, Args)]
 pub struct FilterArgs {
     /// Only messages received by this connection (account), by its id
     #[arg(long)]
@@ -80,10 +82,18 @@ pub enum HookCommand {
         /// (0 = no limit)
         #[arg(long, default_value_t = void_core::hooks::DEFAULT_TIMEOUT_SECS)]
         timeout_secs: u64,
+        /// Ignore messages older than this many seconds (0 = any age; only
+        /// for new_message triggers)
+        #[arg(long, default_value_t = void_core::hooks::DEFAULT_MAX_MESSAGE_AGE_SECS)]
+        max_message_age_secs: u64,
         /// Agent to run: claude, or an absolute path to an executable that
         /// accepts the same command line (see docs/hooks.md)
         #[arg(long, default_value = "claude")]
         agent: String,
+        /// Argument passed as is to the agent, e.g. --extra-arg --model
+        /// --extra-arg haiku. Repeatable, one per argument
+        #[arg(long, value_name = "ARG", allow_hyphen_values = true)]
+        extra_arg: Vec<String>,
         /// Active window: days of the week (comma-separated, e.g. "mon,tue,wed,thu,fri")
         #[arg(long)]
         active_days: Option<String>,
@@ -95,12 +105,14 @@ pub enum HookCommand {
         #[arg(long, requires = "active_days")]
         active_end: Option<String>,
         /// Active window: UTC offset in hours (e.g. 2 for UTC+2, -5 for UTC-5). Defaults to local time.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         active_utc_offset: Option<i32>,
         /// Replace an existing hook with the same name
         #[arg(long)]
         force: bool,
     },
+    /// Change some fields of a hook; the others are kept
+    Edit(Box<EditArgs>),
     /// Show a hook's full configuration
     Show {
         /// Hook name (or slug)
@@ -170,7 +182,9 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             prompt_file,
             max_turns,
             timeout_secs,
+            max_message_age_secs,
             agent,
+            extra_arg,
             active_days,
             active_start,
             active_end,
@@ -187,13 +201,16 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             prompt_file.as_deref(),
             *max_turns,
             *timeout_secs,
+            *max_message_age_secs,
             agent,
+            extra_arg,
             active_days.as_deref(),
             active_start.as_deref(),
             active_end.as_deref(),
             *active_utc_offset,
             *force,
         ),
+        HookCommand::Edit(args) => edit::cmd_edit(&dir, args),
         HookCommand::Show { name } => cmd_show(&dir, name),
         HookCommand::Delete { name } => cmd_delete(&dir, name),
         HookCommand::Enable { name } => cmd_toggle(&dir, name, true),

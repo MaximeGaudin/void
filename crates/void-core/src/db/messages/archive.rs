@@ -6,7 +6,13 @@ use super::super::filter::Filter;
 use super::super::row;
 use crate::db::Database;
 use crate::error::DbError;
-use crate::models::Message;
+use crate::models::{Message, Snooze};
+
+/// Value of `messages.archive_batch` for the rows one call archives, so that
+/// unarchiving one of them restores the same ones.
+fn new_batch_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
 
 fn bulk_archive_before_in_tx(
     conn: &Connection,
@@ -19,18 +25,18 @@ fn bulk_archive_before_in_tx(
         before_ts,
     )
     .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
-    let params = f.params();
-
     let messages: Vec<Message> = conn
         .prepare(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages WHERE 1=1{}",
             f.sql()
         ))?
-        .query_map(params.as_slice(), row::row_to_message)?
+        .query_map(f.params().as_slice(), row::row_to_message)?
         .collect::<Result<_, _>>()?;
+    let filter = f.sql().to_owned();
+    let batch = f.param(new_batch_id());
     conn.execute(
-        &format!("UPDATE messages SET is_archived = 1 WHERE 1=1{}", f.sql()),
-        params.as_slice(),
+        &format!("UPDATE messages SET is_archived = 1, archive_batch = {batch} WHERE 1=1{filter}"),
+        f.params().as_slice(),
     )?;
 
     debug!(
@@ -65,9 +71,14 @@ fn archive_with_context_in_tx(conn: &Connection, id: &str) -> Result<Vec<Message
         return Ok(Vec::new());
     }
 
+    // The named message joins the batch even when it was already archived:
+    // unarchiving it then restores what this call archived.
     conn.execute(
-        &format!("UPDATE messages SET is_archived = 1 WHERE {where_clause} AND is_archived = 0"),
-        params![param],
+        &format!(
+            "UPDATE messages SET is_archived = 1, archive_batch = ?2
+             WHERE ({where_clause} AND is_archived = 0) OR id = ?3"
+        ),
+        params![param, new_batch_id(), msg.id],
     )?;
 
     match msg.context_id.as_deref() {
@@ -81,6 +92,40 @@ fn archive_with_context_in_tx(conn: &Connection, id: &str) -> Result<Vec<Message
     }
 
     Ok(to_archive)
+}
+
+/// Rows to restore with `id`, see [`Database::unarchive_message_with_context`].
+fn unarchive_with_context_in_tx(conn: &Connection, id: &str) -> Result<Vec<Message>, DbError> {
+    let Some(msg) = super::read::get_exact(conn, id)?.filter(|m| m.is_archived) else {
+        return Ok(Vec::new());
+    };
+    let batch: Option<String> = conn.query_row(
+        "SELECT archive_batch FROM messages WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )?;
+    // ?1 context (may be NULL), ?2 message id, ?3 batch (NULL when unknown),
+    // ?4 whether the whole context comes back.
+    let restored = "is_archived = 1
+        AND (id = ?2 OR (context_id = ?1 AND (?4 OR archive_batch IS ?3)))";
+    let args = params![msg.context_id, msg.id, batch, msg.connector == "gmail"];
+    let messages: Vec<Message> = conn
+        .prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE {restored}"
+        ))?
+        .query_map(args, row::row_to_message)?
+        .collect::<Result<_, _>>()?;
+    conn.execute(
+        &format!("UPDATE messages SET is_archived = 0 WHERE {restored}"),
+        args,
+    )?;
+    // Back in the inbox: the snooze that hid the group is over.
+    conn.execute(
+        "DELETE FROM snoozes WHERE group_key = ?1 AND resurfaced_at IS NULL",
+        params![Snooze::group_key_for(&msg.id, msg.context_id.as_deref())],
+    )?;
+    debug!(message_id = %id, count = messages.len(), "unarchived message");
+    Ok(messages)
 }
 
 impl Database {
@@ -114,6 +159,22 @@ impl Database {
         let guard = self.conn()?;
         let conn: &Connection = &guard;
         super::super::in_immediate_tx(conn, |conn| archive_with_context_in_tx(conn, id))
+    }
+
+    /// Undo [`Self::mark_message_archived_with_context`]: put the message back
+    /// in the inbox with the siblings archived by the same call, and end the
+    /// active snooze of the group. Siblings archived by an earlier call stay
+    /// archived. Rows whose batch is unknown (archived before schema v18, or
+    /// first stored as archived) count as one batch.
+    ///
+    /// Gmail keeps a whole thread in the inbox once one of its messages is
+    /// there, and the sync mirrors that: all of the thread comes back at once.
+    ///
+    /// Returns the restored rows, none when the message is not archived.
+    pub fn unarchive_message_with_context(&self, id: &str) -> Result<Vec<Message>, DbError> {
+        let guard = self.conn()?;
+        let conn: &Connection = &guard;
+        super::super::in_immediate_tx(conn, |conn| unarchive_with_context_in_tx(conn, id))
     }
 
     pub fn update_message_metadata(

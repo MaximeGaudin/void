@@ -193,6 +193,9 @@ impl ConnectorFactory for RealFactory {
                 ));
             };
             match (plugin.build)(connection, store, &cfg.sync) {
+                // Send only: it syncs nothing, so an unreachable
+                // notification server must not keep the inbox from syncing.
+                Ok(conn) if plugin.id == void_ntfy::CONNECTOR_ID => Built::Ready(conn),
                 Ok(conn) => match conn.health_check().await {
                     Ok(status) if status.ok => Built::Ready(conn),
                     Ok(status) => broken(status.message),
