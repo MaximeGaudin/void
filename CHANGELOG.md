@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-23
+
 ### Changed
 
 - **LinkedIn** — an archive, unarchive, snooze or answer to an invitation that LinkedIn cannot take now (limits, pause, session, network or server error) is kept, and `void sync` makes it later (#223). There is no command to run again: the result has `remote_pending: true` and `remote_retry_at` instead of `remote_error`, and the exit code is 0. A new message cancels an archive that waits. `void sync status` and `void doctor` show what waits and what LinkedIn refused. With and without Unipile. See docs/connectors.md.
