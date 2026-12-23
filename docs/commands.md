@@ -29,7 +29,7 @@ void inbox | conversations | messages <conv> | message <ids…> | search <q> | c
 void send | reply <id> | react <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
-void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
+void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete|send)
 void slack react|edit|schedule|open|saved
 void calendar list|create|update|respond|delete|search|availability|calendars
 void hook list|show|create|edit|delete|enable|disable|test|push|log
@@ -168,9 +168,10 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
 | `void gmail batch-modify <ids...> --add <labels> --remove <labels>` | Batch-modify labels on multiple messages |
 | `void gmail draft list` | List drafts (`void gmail drafts` still works). `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
-| `void gmail draft create --subject <s> --message <text>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
+| `void gmail draft create --subject <s> --message <text>` | Create a draft (does not send it). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
 | `void gmail draft update <id> --to <t> --subject <s> --message <text>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
 | `void gmail draft delete <id>` | Delete a draft |
+| `void gmail draft send <id>` | Send a draft as it is in Gmail: thread, headers, attachments, formatting. Returns `{id, thread_id, status: "sent"}`; the draft is no longer in the drafts. `--if-unchanged <message-id>` refuses when the draft no longer has this `messageId` (from `gmail draft list`, `create` or `update`; Gmail gives a new one at each change). A draft without recipient is refused. It is not sent again when Gmail's answer is lost: the error then says to check the Sent folder |
 | `void send --via gmail --to <email> --message <text>` | Send a new email. `--subject`, `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void forward <id> --to <email>` | Forward a Gmail message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |

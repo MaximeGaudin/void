@@ -538,7 +538,7 @@ fn has_prefix_ci(subject: &str, prefixes: &[&str]) -> bool {
 
 /// The id Gmail gave a sent message. A 2xx answer without one is not a
 /// confirmed send: report it instead of printing an empty id.
-fn sent_message_id(resp: crate::api::GmailMessage) -> anyhow::Result<String> {
+pub(super) fn sent_message_id(resp: crate::api::GmailMessage) -> anyhow::Result<String> {
     resp.id.filter(|id| !id.is_empty()).ok_or_else(|| {
         anyhow::anyhow!(
             "Gmail answered the send request without a message id; \
