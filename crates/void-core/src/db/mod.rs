@@ -4,7 +4,6 @@
 //! `Database` construction and the public type.
 
 mod conversations;
-mod database_access;
 mod directory;
 mod events;
 mod filter;

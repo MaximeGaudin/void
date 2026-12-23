@@ -1,23 +1,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
+use crate::db::Database;
 use crate::error::DbError;
 use crate::models::Message;
-
-pub fn message_exists(
-    conn: &Connection,
-    connection_id: &str,
-    external_id: &str,
-) -> Result<bool, DbError> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM messages WHERE connection_id = ?1 AND external_id = ?2",
-            params![connection_id, external_id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
-}
 
 /// Insert or update a message. Returns `true` if the row was newly inserted.
 ///
@@ -25,7 +11,7 @@ pub fn message_exists(
 /// row only when no message with this `(connection_id, external_id)` exists, so
 /// a failed read can no longer pass an old message off as new (which fired
 /// hooks twice), and two processes storing the same message see `true` once.
-pub fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
+fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
     debug!(message_id = %msg.id, "upserting message");
     let now = chrono::Utc::now().timestamp();
     let inserted = conn.execute(
@@ -164,5 +150,59 @@ fn carry_local_keys(fresh: &mut serde_json::Value, stored: &serde_json::Value) {
             }
         }
         _ => {}
+    }
+}
+
+impl Database {
+    /// Insert or update a message. Returns `true` if the message was newly
+    /// inserted, in which case the attached hook runner fires.
+    pub fn upsert_message(&self, msg: &Message) -> Result<bool, DbError> {
+        let is_new = upsert_row(&*self.conn()?, msg)?;
+        if is_new {
+            self.fire_new_message_hooks([msg]);
+        }
+        Ok(is_new)
+    }
+
+    /// Insert or update many messages in one `BEGIN IMMEDIATE` transaction (one
+    /// commit instead of one per message). Returns, per message, whether it was
+    /// newly inserted. Hooks fire for new messages after the commit.
+    pub fn upsert_messages(&self, msgs: &[Message]) -> Result<Vec<bool>, DbError> {
+        let flags = super::super::in_immediate_tx(&*self.conn()?, |conn| {
+            msgs.iter()
+                .map(|m| upsert_row(conn, m))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        self.fire_new_message_hooks(
+            msgs.iter()
+                .zip(&flags)
+                .filter(|(_, new)| **new)
+                .map(|(m, _)| m),
+        );
+        Ok(flags)
+    }
+
+    fn fire_new_message_hooks<'a>(&self, msgs: impl IntoIterator<Item = &'a Message>) {
+        if let Ok(guard) = self.hook_runner.read() {
+            if let Some(ref runner) = *guard {
+                for msg in msgs {
+                    runner.on_new_message(msg);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if a message with this (connection_id, external_id) already exists.
+    pub fn message_exists(&self, connection_id: &str, external_id: &str) -> Result<bool, DbError> {
+        let guard = self.conn()?;
+        let conn: &Connection = &guard;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE connection_id = ?1 AND external_id = ?2",
+                params![connection_id, external_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 }

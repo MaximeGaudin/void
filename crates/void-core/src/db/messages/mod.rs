@@ -92,23 +92,37 @@ pub(super) fn reconcile_flag(
     Ok((set_in, set_out))
 }
 
-pub use archive::{bulk_archive_before, mark_archived_with_context, update_metadata};
-pub use inbox::{
-    backfill_avatar_urls, enrich_with_context, messages_pending_file_download,
-    reconcile_inbox_conversations, senders_missing_avatar, set_conversation_archived,
-};
-pub use lookup::{
-    find_by_connector_external_id, find_by_external_id, find_by_slack_link, last_in_conversation,
-};
+pub use prune::PruneResult;
 #[cfg(test)]
 pub(crate) use prune::CONVERSATION_DELETE_SQL;
-pub use prune::{prune_before, PruneResult};
-pub use read::{
-    count_for_conversation, count_recent, get, get_exact, latest_timestamp, list_for_conversation,
-    list_recent,
-};
-pub use saved::{count_saved, list_saved, reconcile_saved};
-pub use upsert::{message_exists, upsert_row};
+
+/// One page of the messages matching `f`, ordered by `order_by`.
+fn select_page(
+    conn: &rusqlite::Connection,
+    f: &super::filter::Filter,
+    order_by: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<crate::models::Message>, crate::error::DbError> {
+    let (tail, params) = f.page(order_by, &limit, &offset);
+    let sql = format!(
+        "SELECT {} FROM messages WHERE 1=1{}{tail}",
+        super::row::MESSAGE_COLUMNS,
+        f.sql()
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params.as_slice(), super::row::row_to_message)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Number of messages matching `f`.
+fn count(
+    conn: &rusqlite::Connection,
+    f: &super::filter::Filter,
+) -> Result<i64, crate::error::DbError> {
+    let sql = format!("SELECT COUNT(*) FROM messages WHERE 1=1{}", f.sql());
+    Ok(conn.query_row(&sql, f.params().as_slice(), |row| row.get(0))?)
+}
 
 #[cfg(test)]
 mod dedup_clause_tests {

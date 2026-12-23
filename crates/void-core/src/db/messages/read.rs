@@ -3,8 +3,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::super::filter::Filter;
 use super::super::row;
-use super::dedup_context_clause;
+use super::{count, dedup_context_clause, select_page};
 use crate::db::search::like_escape;
+use crate::db::Database;
 use crate::error::DbError;
 use crate::models::Message;
 
@@ -28,40 +29,8 @@ fn conversation_filter(
     Ok(f)
 }
 
-pub fn list_for_conversation(
-    conn: &Connection,
-    conversation_id: &str,
-    limit: i64,
-    offset: i64,
-    since: Option<i64>,
-    until: Option<i64>,
-    dedup_context: bool,
-) -> Result<Vec<Message>, DbError> {
-    let f = conversation_filter(conn, conversation_id, since, until, dedup_context)?;
-    let (tail, params) = f.page("timestamp ASC", &limit, &offset);
-    let sql = format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE 1=1{}{tail}",
-        f.sql()
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params.as_slice(), row::row_to_message)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-}
-
-pub fn count_for_conversation(
-    conn: &Connection,
-    conversation_id: &str,
-    since: Option<i64>,
-    until: Option<i64>,
-    dedup_context: bool,
-) -> Result<i64, DbError> {
-    let f = conversation_filter(conn, conversation_id, since, until, dedup_context)?;
-    let sql = format!("SELECT COUNT(*) FROM messages WHERE 1=1{}", f.sql());
-    Ok(conn.query_row(&sql, f.params().as_slice(), |row| row.get(0))?)
-}
-
 /// Look a message up by its exact id (primary-key lookup).
-pub fn get_exact(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
+pub(super) fn get_exact(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
     conn.query_row(
         &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"),
         params![id],
@@ -71,33 +40,8 @@ pub fn get_exact(conn: &Connection, id: &str) -> Result<Option<Message>, DbError
     .map_err(Into::into)
 }
 
-/// Look a message up by the id a user typed.
-///
-/// The exact id wins. Otherwise the input is matched as a `-`-separated suffix
-/// of a stored id (`100` finds `tg-100`), with `%`/`_` taken literally. A suffix
-/// that matches more than one message is an error rather than an arbitrary pick.
-pub fn get(conn: &Connection, id: &str) -> Result<Option<Message>, DbError> {
-    if let Some(msg) = get_exact(conn, id)? {
-        return Ok(Some(msg));
-    }
-    let pattern = format!("%-{}", like_escape(id));
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2"
-    ))?;
-    let mut found: Vec<Message> = stmt
-        .query_map(params![pattern], row::row_to_message)?
-        .collect::<Result<_, _>>()?;
-    match found.len() {
-        0 => Ok(None),
-        1 => Ok(found.pop()),
-        _ => Err(DbError::Other(format!(
-            "message id '{id}' is ambiguous: it matches '{}' and '{}'; use the full id",
-            found[0].id, found[1].id
-        ))),
-    }
-}
-
-/// Resolve the conversation id a user typed, with the same rules as [`get`]:
+/// Resolve the conversation id a user typed, with the same rules as
+/// [`Database::get_message`]:
 /// exact id first, then a unique `-`-separated suffix. An unknown id is returned
 /// unchanged (the caller's query then matches nothing).
 fn resolve_conversation_id(conn: &Connection, input: &str) -> Result<String, DbError> {
@@ -126,19 +70,6 @@ fn resolve_conversation_id(conn: &Connection, input: &str) -> Result<String, DbE
     }
 }
 
-pub fn latest_timestamp(
-    conn: &Connection,
-    connection_id: &str,
-    connector: &str,
-) -> Result<Option<i64>, DbError> {
-    conn.query_row(
-        "SELECT MAX(timestamp) FROM messages WHERE connection_id = ?1 AND connector = ?2",
-        params![connection_id, connector],
-        |row| row.get::<_, Option<i64>>(0),
-    )
-    .map_err(Into::into)
-}
-
 fn recent_filter(
     conn: &Connection,
     connection_filter: Option<&str>,
@@ -162,51 +93,128 @@ fn recent_filter(
     Ok(f)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn list_recent(
-    conn: &Connection,
-    connection_filter: Option<&str>,
-    connector_filter: Option<&str>,
-    limit: i64,
-    offset: i64,
-    include_archived: bool,
-    include_muted: bool,
-    dedup_context: bool,
-) -> Result<Vec<Message>, DbError> {
-    let f = recent_filter(
-        conn,
-        connection_filter,
-        connector_filter,
-        include_archived,
-        include_muted,
-        dedup_context,
-    )?;
-    let (tail, params) = f.page("timestamp DESC", &limit, &offset);
-    let sql = format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE 1=1{}{tail}",
-        f.sql()
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params.as_slice(), row::row_to_message)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-}
+impl Database {
+    pub fn list_messages(
+        &self,
+        conversation_id: &str,
+        limit: i64,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<Vec<Message>, DbError> {
+        let conn = self.conn()?;
+        let f = conversation_filter(&conn, conversation_id, since, until, false)?;
+        select_page(&conn, &f, "timestamp ASC", limit, 0)
+    }
 
-pub fn count_recent(
-    conn: &Connection,
-    connection_filter: Option<&str>,
-    connector_filter: Option<&str>,
-    include_archived: bool,
-    include_muted: bool,
-    dedup_context: bool,
-) -> Result<i64, DbError> {
-    let f = recent_filter(
-        conn,
-        connection_filter,
-        connector_filter,
-        include_archived,
-        include_muted,
-        dedup_context,
-    )?;
-    let sql = format!("SELECT COUNT(*) FROM messages WHERE 1=1{}", f.sql());
-    Ok(conn.query_row(&sql, f.params().as_slice(), |row| row.get(0))?)
+    pub fn list_messages_paginated(
+        &self,
+        conversation_id: &str,
+        limit: i64,
+        offset: i64,
+        since: Option<i64>,
+        until: Option<i64>,
+        dedup_context: bool,
+    ) -> Result<(Vec<Message>, i64), DbError> {
+        let conn = self.conn()?;
+        let f = conversation_filter(&conn, conversation_id, since, until, dedup_context)?;
+        Ok((
+            select_page(&conn, &f, "timestamp ASC", limit, offset)?,
+            count(&conn, &f)?,
+        ))
+    }
+
+    /// Look a message up by its exact id, with no suffix matching. Use this for
+    /// ids read back from the database (snoozes, hook logs, ...).
+    pub fn get_message_exact(&self, id: &str) -> Result<Option<Message>, DbError> {
+        get_exact(&*self.conn()?, id)
+    }
+
+    pub fn recent_messages(
+        &self,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        limit: i64,
+        include_archived: bool,
+        include_muted: bool,
+    ) -> Result<Vec<Message>, DbError> {
+        let conn = self.conn()?;
+        let f = recent_filter(
+            &conn,
+            connection_filter,
+            connector_filter,
+            include_archived,
+            include_muted,
+            false,
+        )?;
+        select_page(&conn, &f, "timestamp DESC", limit, 0)
+    }
+
+    /// Paginated inbox-style listing with optional filters (shared by CLI inbox/search).
+    #[allow(clippy::too_many_arguments)]
+    pub fn recent_messages_paginated(
+        &self,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        limit: i64,
+        offset: i64,
+        include_archived: bool,
+        include_muted: bool,
+        dedup_context: bool,
+    ) -> Result<(Vec<Message>, i64), DbError> {
+        let conn = self.conn()?;
+        let f = recent_filter(
+            &conn,
+            connection_filter,
+            connector_filter,
+            include_archived,
+            include_muted,
+            dedup_context,
+        )?;
+        Ok((
+            select_page(&conn, &f, "timestamp DESC", limit, offset)?,
+            count(&conn, &f)?,
+        ))
+    }
+    /// Look a message up by the id a user typed.
+    ///
+    /// The exact id wins. Otherwise the input is matched as a `-`-separated suffix
+    /// of a stored id (`100` finds `tg-100`), with `%`/`_` taken literally. A suffix
+    /// that matches more than one message is an error rather than an arbitrary pick.
+    pub fn get_message(&self, id: &str) -> Result<Option<Message>, DbError> {
+        let guard = self.conn()?;
+        let conn: &Connection = &guard;
+        if let Some(msg) = get_exact(conn, id)? {
+            return Ok(Some(msg));
+        }
+        let pattern = format!("%-{}", like_escape(id));
+        let mut stmt = conn.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 2"
+    ))?;
+        let mut found: Vec<Message> = stmt
+            .query_map(params![pattern], row::row_to_message)?
+            .collect::<Result<_, _>>()?;
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop()),
+            _ => Err(DbError::Other(format!(
+                "message id '{id}' is ambiguous: it matches '{}' and '{}'; use the full id",
+                found[0].id, found[1].id
+            ))),
+        }
+    }
+
+    pub fn latest_message_timestamp(
+        &self,
+        connection_id: &str,
+        connector: &str,
+    ) -> Result<Option<i64>, DbError> {
+        let guard = self.conn()?;
+        let conn: &Connection = &guard;
+        conn.query_row(
+            "SELECT MAX(timestamp) FROM messages WHERE connection_id = ?1 AND connector = ?2",
+            params![connection_id, connector],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .map_err(Into::into)
+    }
 }
