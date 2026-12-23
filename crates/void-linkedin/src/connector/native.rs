@@ -691,9 +691,15 @@ impl Walk<'_> {
         let started = chrono::Utc::now().timestamp_millis();
         let watermark_key = format!("{key}_after_ms");
         let (recent_key, unreadable_key) = (format!("{key}_recent_ms"), unreadable_key(key));
-        let since = self
-            .number(&watermark_key)?
-            .map_or(oldest, |mark| mark.max(oldest));
+        let mark = self.number(&watermark_key)?;
+        // The first time, the rest of a larger window is left to
+        // `native_history`, which goes on page by page: each poll of this walk
+        // starts with the first one, and would have too many to get through.
+        let oldest = match mark {
+            Some(_) => oldest,
+            None => oldest.max(days_ago(DEFAULT_BACKFILL_DAYS)),
+        };
+        let since = mark.map_or(oldest, |mark| mark.max(oldest));
         let recent = match self.number(&unreadable_key)? {
             Some(until) if until > started => self.number(&recent_key)?,
             _ => None,
@@ -1960,6 +1966,57 @@ pub(super) mod tests {
         let stored = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
         assert_eq!(stored.len(), 3);
         assert_eq!(runs.settled_runs().await, ["li-new"]);
+    }
+
+    /// A window with more pages of conversations than the requests of an hour.
+    #[tokio::test]
+    async fn a_first_sync_of_a_large_window_ends() {
+        let server = MockServer::start().await;
+        let last = days_ago(0) - HOUR_MS;
+        // One conversation a day.
+        Mock::given(query_param_contains("queryId", "messengerConversations"))
+            .respond_with(move |r: &wiremock::Request| {
+                let query = r.url.query_pairs().find(|(k, _)| k == "variables");
+                let variables = query.unwrap().1.into_owned();
+                let cursor = variables.split("nextCursor:c").nth(1);
+                let page = cursor.map_or(0, |c| c.trim_end_matches(')').parse::<i64>().unwrap());
+                let elements: Vec<_> = (page * 5..page * 5 + 5)
+                    .map(|i| {
+                        json!({"entityUrn":
+                                   format!("urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-{i})"),
+                               "lastActivityAt": last - i * DAY_MS})
+                    })
+                    .collect();
+                let next = (page < 11).then(|| format!("c{}", page + 1));
+                ResponseTemplate::new(200).set_body_json(json!({"data": {
+                    "messengerConversationsByCategoryQuery": {
+                        "metadata": {"nextCursor": next}, "elements": elements}}}))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(query_param_contains("queryId", "messengerMessages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "messengerMessagesByAnchorTimestamp": {"elements": []}}})))
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        for schedule in &SCHEDULE[1..] {
+            let key = format!("{}_backfill_done", schedule.key);
+            db.set_sync_state("li", &key, "1").unwrap();
+        }
+        let number = |key: &str| db.get_sync_state("li", key).unwrap();
+        let mut hours = 0;
+        while number("linkedin_native_history_from_ms").is_none() {
+            hours += 1;
+            assert!(hours < 60, "the first sync does not end");
+            let polled = walk(&client(&server, 10), &db).poll(60).await;
+            if hours == 3 {
+                assert!(polled.is_ok(), "new messages are waited for");
+            }
+        }
+        let all = db.list_conversations(Some("li"), None, i64::MAX, true);
+        assert_eq!(all.unwrap().len(), 60);
     }
 
     /// A message void does not understand must not have hundreds of others read
