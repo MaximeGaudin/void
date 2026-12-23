@@ -11,7 +11,7 @@ use crate::config::{default_config, expand_tilde, resolve_config_path, StoreMode
 use crate::db::Database;
 use crate::error::ConfigError;
 
-pub use proxy_files::{is_stdout_path, plan_proxy_file_transfer};
+pub use proxy_files::{is_staged_download, is_stdout_path, plan_proxy_file_transfer};
 pub use remote::{
     cache_is_fresh, default_cache_dir, expand_remote_home, failed_recently,
     invalidate_cached_copies, now_secs, refresh_database_snapshot, CacheMeta, CachedTargets,
