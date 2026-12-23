@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup** — "Edit config file" accepts an editor with arguments (`EDITOR="code --wait"`), and an editor that fails goes back to the menu instead of ending setup.
 - **Hacker News** — `void config get` and `clear` show the real default of `min_score`, 0 (every story). They said 100, which is only what `void setup` suggests.
 - **Setup** — a minimum score or a number of days that is not a number is asked again; the suggested value was used without a word.
+- **Setup** — on Windows, characters typed with AltGr (`@`, `#`, `\` and others on many keyboards) are no longer dropped.
 
 ## [1.6.0] - 2026-12-23
 
