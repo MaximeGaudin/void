@@ -177,6 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Calendar** — in remote store mode, `void calendar list --refresh` lists the days of your time zone, not of the server's.
 - **Download** — in remote store mode, `void download` of a message with several files says at once to pass `--index`. It first listed files as saved, in a folder of the server.
 - **Doctor** — `void doctor` also shows the last successful poll of each connection in remote store mode.
+- **Snooze** — the snoozes of a connection removed from `config.toml` also end when no other connection works.
 
 ## [1.6.0] - 2026-12-23
 

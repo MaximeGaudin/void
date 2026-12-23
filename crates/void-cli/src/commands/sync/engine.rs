@@ -476,14 +476,12 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
         if gen.connectors.is_empty() {
             // Nothing usable in this configuration: wait for the next edit.
             warn!("no usable connector in config.toml, waiting for a change");
-            gen_cancel.cancelled().await;
-        } else {
-            let ids = running_cfg.connections.iter().map(|c| c.id.clone());
-            let engine = SyncEngine::new(gen.connectors, Arc::clone(&db))
-                .with_configured(ids.collect())
-                .with_unhealthy(gen.unhealthy);
-            engine.run_supervised(gen_cancel.clone(), &lock).await;
         }
+        let ids = running_cfg.connections.iter().map(|c| c.id.clone());
+        let engine = SyncEngine::new(gen.connectors, Arc::clone(&db))
+            .with_configured(ids.collect())
+            .with_unhealthy(gen.unhealthy);
+        engine.run_supervised(gen_cancel.clone(), &lock).await;
         gen_cancel.cancel();
         if let Some(task) = rpc_task {
             let _ = task.await;

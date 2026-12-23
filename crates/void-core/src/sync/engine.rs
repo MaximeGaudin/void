@@ -63,11 +63,6 @@ impl SyncEngine {
     /// ([`ShutdownHandler`](super::ShutdownHandler)): between two runs, nobody
     /// would listen to them.
     pub async fn run_supervised(&self, cancel: CancellationToken, _lock: &FileLock) {
-        if self.connectors.is_empty() {
-            warn!("no connectors configured, nothing to sync");
-            return;
-        }
-
         info!(
             "starting supervised sync for {} connector(s)",
             self.connectors.len()
@@ -108,6 +103,8 @@ impl SyncEngine {
         for handle in handles {
             handle.await.ok();
         }
+        // Without connectors, snoozes still end.
+        cancel.cancelled().await;
         wake_loop.abort();
 
         info!("all syncs stopped");
