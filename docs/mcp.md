@@ -141,6 +141,8 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
 
+`send`, `reply` and `forward` answer with the fields of the command (`id`, `status`, `scheduled_at`) and `message_id`, which equals `id`. `edit` answers with `id`, the ID it was given, and Slack's `ts`; its `message_id` is the `ts` too.
+
 ### Tool annotations and send guardrails
 
 Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `react`, `forward`, `edit`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` changes the inbox but destroys nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.

@@ -96,7 +96,7 @@ pub struct OutboundResult {
 }
 
 impl OutboundResult {
-    fn immediate(id: String) -> Self {
+    pub fn immediate(id: String) -> Self {
         Self {
             id,
             scheduled_at: None,
@@ -110,7 +110,7 @@ impl OutboundResult {
         }
     }
 
-    /// The JSON envelope of a send or reply for the MCP tools: the CLI's
+    /// The JSON envelope of a send, reply or forward for the MCP tools: the CLI's
     /// `output::outbound_data` (`id`, `status`, RFC 3339 `scheduled_at`), plus
     /// `message_id`, the key the MCP tools have always returned.
     pub fn envelope(&self) -> Value {

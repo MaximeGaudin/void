@@ -24,7 +24,7 @@ use crate::commands::slack::{EditArgs, SlackArgs, SlackCommand};
 use crate::service::exec::{self, ExecParams};
 use crate::service::health;
 use crate::service::reads::{self, SlackSavedQuery};
-use crate::service::writes::{self, MuteParams};
+use crate::service::writes::{self, MuteParams, OutboundResult};
 use crate::Command;
 
 #[derive(Clone)]
@@ -534,7 +534,10 @@ impl VoidMcpServer {
             command: SlackCommand::Edit(params.0.clone()),
         });
         match recorded(&command, params.0.execute(&db, ctx.config())).await {
-            Ok(ts) => Ok(tool_ok(serde_json::json!({ "message_id": ts }))),
+            // `message_id` has always been Slack's `ts` here, unlike the CLI's.
+            Ok(ts) => Ok(tool_ok(serde_json::json!({
+                "message_id": ts, "ts": ts, "id": params.0.message_id
+            }))),
             Err(e) => Ok(tool_err(e)),
         }
     }
@@ -560,7 +563,7 @@ impl VoidMcpServer {
         )
         .await
         {
-            Ok(message_id) => Ok(tool_ok(serde_json::json!({ "message_id": message_id }))),
+            Ok(id) => Ok(json_result(OutboundResult::immediate(id).envelope())),
             Err(e) => Ok(tool_err(e)),
         }
     }
