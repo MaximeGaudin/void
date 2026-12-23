@@ -18,6 +18,10 @@ use crate::error::LinkedInError;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
+/// Reason of a pause LinkedIn caused. The others are void's own limits, which
+/// a long sync reaches when all is well.
+pub const LIMITED: &str = "after LinkedIn limited a request";
+
 /// Suffix of the file locked while the state changes.
 const LOCK_FILE: &str = "limits.lock";
 
@@ -120,10 +124,7 @@ impl Limiter {
             }
         }
         if self.state.paused_until > now {
-            return Err(wait_error(
-                "after LinkedIn limited a request",
-                self.state.paused_until - now,
-            ));
+            return Err(wait_error(LIMITED, self.state.paused_until - now));
         }
         let (made, caps) = match usage {
             Use::FollowUp => return Ok(()),
@@ -279,9 +280,17 @@ impl Limiter {
     }
 
     /// Other cookies are about to be tried: an earlier refusal says nothing
-    /// about them. The budget and a pause still hold.
-    pub(super) fn new_session(&mut self) {
-        self.update(|state| state.refused_at = None);
+    /// about them. The budget and a pause still hold. Returns when the session
+    /// in use was refused, for [`Self::restore_refusal`].
+    pub(super) fn new_session(&mut self) -> Option<i64> {
+        let mut refused_at = None;
+        self.update(|state| refused_at = state.refused_at.take());
+        refused_at
+    }
+
+    /// The other cookies were not kept.
+    pub(super) fn restore_refusal(&mut self, refused_at: Option<i64>) {
+        self.update(|state| state.refused_at = refused_at);
     }
 
     pub(super) fn refused(&mut self) {

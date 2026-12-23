@@ -193,10 +193,22 @@ pub(super) fn sidecar(cookies_file: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Write a file that other processes may be reading: they see it as it was, or
+/// as it becomes, never a part of it.
+pub(super) fn replace_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 fn write_json(path: &Path, value: &impl Serialize) {
     let written = serde_json::to_vec_pretty(value)
         .map_err(std::io::Error::from)
-        .and_then(|json| std::fs::write(path, json));
+        .and_then(|json| replace_file(path, &json));
     if let Err(e) = written {
         warn!(path = %path.display(), error = %e, "cannot save the LinkedIn API check");
     }
@@ -223,6 +235,22 @@ mod tests {
         assert!(r.warning().unwrap().contains("messages: entityUrn missing"));
         r.update("messages", &[], true, 4);
         assert!(r.warning().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_reader_never_sees_a_part_of_a_file() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.json");
+        replace_file(&path, b"before").unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        replace_file(&path, b"after").unwrap();
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "before");
+        assert_eq!(std::fs::read(&path).unwrap(), b"after");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

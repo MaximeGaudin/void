@@ -204,7 +204,7 @@ impl UnipileClient {
         }
 
         let resp = self
-            .send(
+            .deliver(
                 self.http
                     .post(self.url(&path))
                     .header("X-API-KEY", &self.api_key)
@@ -214,7 +214,7 @@ impl UnipileClient {
             )
             .await?;
 
-        super::UnipileClient::parse_send_response(resp, "send post comment").await
+        Ok(Self::sent_id(resp).await)
     }
 }
 

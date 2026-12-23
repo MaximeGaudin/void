@@ -35,7 +35,7 @@ mod types;
 pub use client::{Category, Recipient, VoyagerClient, BASE_URL};
 pub(crate) use client::{COMMENTS_PER_PAGE, INVITATIONS_PER_PAGE, POSTS_PER_PAGE};
 pub(crate) use limiter::random_up_to;
-pub use limiter::Limits;
+pub use limiter::{Limits, LIMITED};
 pub(crate) use media::mime_type_of;
 pub use media::{OutgoingFile, MAX_UPLOAD_BYTES};
 pub use report::{sidecar_files, ApiReport};

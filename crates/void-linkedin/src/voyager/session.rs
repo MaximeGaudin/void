@@ -237,6 +237,27 @@ fn renewed_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// When the files of a session were last written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp {
+    source: Option<std::time::SystemTime>,
+    renewed: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    pub(super) fn of(path: &Path) -> Self {
+        Self {
+            source: modified(path).ok(),
+            renewed: modified(&renewed_path(path)).ok(),
+        }
+    }
+
+    /// Whether only renewed cookies changed, if anything did.
+    pub(super) fn is_same_login(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
 fn modified(path: &Path) -> std::io::Result<std::time::SystemTime> {
     std::fs::metadata(path)?.modified()
 }

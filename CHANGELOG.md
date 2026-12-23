@@ -100,6 +100,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sync daemon** — lines logged while the log is copied to `<log>.1` are no longer lost.
 - **Remote store** — `void config get` and the like show a change made just before with `void config add`, `set`... They showed the former value for up to 5 minutes.
 - **Remote store** — `void --store <other> inbox` no longer makes the next commands read the other store, and an archive made while another command refreshes the snapshot shows at once.
+### Fixed
+
+- **LinkedIn** — with Unipile, a message or comment that was sent is no longer reported as failed when the answer cannot be read; a timeout or a server error now says that it may have been sent, so that it is not sent twice.
+- **LinkedIn** — without Unipile, downloading many old pictures stays within the limits of downloads.
+- **LinkedIn** — `void doctor` no longer reports a failure when a long first sync without Unipile reaches void's own hourly or daily limit.
+- **LinkedIn** — without Unipile, re-authenticating while the sync runs no longer has the new session refused or replaced by the former cookies, and the sync uses it without a restart.
+- **LinkedIn** — without Unipile, pasting cookies that LinkedIn refuses in `void setup` no longer stops a session that still works.
+- **LinkedIn** — without Unipile, pending invitations no longer leave the inbox when LinkedIn returns only a part of them once.
+- **LinkedIn** — without Unipile, `void inbox` no longer says that LinkedIn changed its API when only the reading of older conversations has to start over.
+- **LinkedIn** — without Unipile, a reply to a message request no longer fails to accept it when the sync is updating its files at that moment.
+- **LinkedIn** — your own reply or comment, read by the sync after you archived or snoozed the conversation, no longer brings it back in the inbox nor cancels an archive that waits. With and without Unipile.
+- **LinkedIn** — the sync no longer archives a conversation on LinkedIn when it could not first check that no new message came.
+- **LinkedIn** — without Unipile, one conversation or list that LinkedIn fails to give no longer stops the reading of the others, and a message void does not understand no longer makes it read the whole period again at every poll.
+- **LinkedIn** — without Unipile, a conversation with hundreds of messages to read is now read over several hours instead of starting over each hour, and the reading of the history really keeps to half of the requests.
+- **LinkedIn** — without Unipile, a post with many answered comments is now read over several hours. It started over each time, used all the requests, delayed new messages and kept invitations and archived conversations from being read.
+- **LinkedIn** — without Unipile, a conversation you archive on LinkedIn after void read it now leaves `void inbox` too, within a day, unless it has a message you did not open there. See docs/connectors.md.
+- **LinkedIn** — without Unipile, a message that came just before you archived its conversation is no longer lost among the archived ones: it shows in `void inbox`.
 
 ## [1.6.0] - 2026-12-23
 

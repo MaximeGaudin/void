@@ -103,7 +103,7 @@ fn a_change_that_waits_is_not_an_error() {
     sb.db()
         .change_done(
             &sb.db()
-                .claim_next_change("li", i64::MAX / 2)
+                .claim_next_change("li", true, i64::MAX / 2)
                 .unwrap()
                 .unwrap(),
         )
@@ -175,7 +175,7 @@ fn status_and_doctor_count_what_waits_and_name_what_was_given_up() {
     data(&sb, &["archive", "li-m1", "li-m2", "li-m3"]);
     let db = sb.db();
     let later = chrono::Utc::now().timestamp() + 4_000;
-    let first = db.claim_next_change("li", later).unwrap().unwrap();
+    let first = db.claim_next_change("li", true, later).unwrap().unwrap();
     db.change_given_up(&first, "HTTP 404", later).unwrap();
 
     let status = data(&sb, &["sync", "status"]);

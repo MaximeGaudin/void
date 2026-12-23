@@ -208,12 +208,6 @@ pub struct AccountResponse {
     pub r#type: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub(super) struct SendMessageResponse {
-    #[serde(default, alias = "message_id")]
-    pub(super) id: Option<String>,
-}
-
 /// An invitation to connect received by the member.
 /// https://developer.unipile.com/reference/userscontroller_listalluserinvitationsreceived
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use void_core::models::Conversation;
 
-use super::native::{days_ago, is_request, Synced, Walk, DAY_MS};
+use super::native::{days_ago, is_request, Failures, Synced, Walk, DAY_MS, HOUR_MS};
 use crate::error::LinkedInError;
 use crate::voyager::Category;
 use crate::CONNECTOR_ID;
@@ -26,6 +26,10 @@ const FROM_KEY: &str = "linkedin_native_history_from_ms";
 const CHECK_KEY: &str = "linkedin_native_history_check_ms";
 /// No pass before this, after one that failed.
 const RETRY_KEY: &str = "linkedin_native_history_retry_ms";
+
+/// Whether the last pass was lost because LinkedIn refused the cursor kept
+/// since the poll before.
+const LOST_KEY: &str = "linkedin_native_history_lost";
 
 const CHECK_EVERY_MS: i64 = 7 * DAY_MS;
 
@@ -88,9 +92,14 @@ pub(super) async fn run(ctx: &Walk<'_>, backfill_days: u64) -> anyhow::Result<()
         }
     };
 
+    // Cursors do not last. But if that is what stopped two passes in a row,
+    // say so.
+    let was_lost = ctx.number(LOST_KEY)? == Some(1);
+    let mut old_cursor = pass.cursor.is_some();
     while let Some((category, _)) = LISTS.get(pass.list) {
-        match read_page(ctx, &mut pass, *category).await {
+        match read_page(ctx, &mut pass, *category, old_cursor && !was_lost).await {
             Ok(true) => {
+                old_cursor = false;
                 let json = serde_json::to_string(&pass)?;
                 ctx.db.set_sync_state(ctx.connection_id, PASS_KEY, &json)?;
             }
@@ -98,10 +107,20 @@ pub(super) async fn run(ctx: &Walk<'_>, backfill_days: u64) -> anyhow::Result<()
             Ok(false) => return Ok(()),
             // Maybe because of a cursor kept too long: start over, later.
             Err(e) => match e.downcast_ref() {
-                Some(LinkedInError::ApiChanged(_)) => return forget(ctx, Some(now + DAY_MS)),
+                Some(LinkedInError::ApiChanged(_)) => {
+                    if old_cursor {
+                        ctx.set_number(LOST_KEY, 1)?;
+                    }
+                    return forget(ctx, Some(now + DAY_MS));
+                }
                 Some(LinkedInError::Throttled) => {
                     forget(ctx, Some(now + DAY_MS))?;
                     return Err(e);
+                }
+                Some(LinkedInError::Connection(_)) => {
+                    tracing::warn!(error = %e, "cannot read older LinkedIn conversations");
+                    ctx.set_number(RETRY_KEY, now + 2 * HOUR_MS)?;
+                    return Ok(());
                 }
                 _ => return Err(e),
             },
@@ -130,6 +149,9 @@ pub(super) async fn run(ctx: &Walk<'_>, backfill_days: u64) -> anyhow::Result<()
             })?;
         }
     }
+    if was_lost {
+        ctx.set_number(LOST_KEY, 0)?;
+    }
     ctx.set_number(FROM_KEY, pass.oldest)?;
     ctx.set_number(CHECK_KEY, now + CHECK_EVERY_MS)?;
     forget(ctx, None)
@@ -137,17 +159,23 @@ pub(super) async fn run(ctx: &Walk<'_>, backfill_days: u64) -> anyhow::Result<()
 
 /// Read one page of the list, and move to the next one. Returns `false`, with
 /// `pass` still at the same page, when no request can be spared.
-async fn read_page(ctx: &Walk<'_>, pass: &mut Pass, category: Category) -> anyhow::Result<bool> {
+async fn read_page(
+    ctx: &Walk<'_>,
+    pass: &mut Pass,
+    category: Category,
+    old_cursor: bool,
+) -> anyhow::Result<bool> {
     if !ctx.client.has_spare_reads().await {
         return Ok(false);
     }
     let page = ctx
         .client
-        .older_conversations(ctx.me.id(), category, pass.cursor.as_deref())
+        .older_conversations(ctx.me.id(), category, pass.cursor.as_deref(), old_cursor)
         .await?;
     // Archived requests are out of the inbox: they are not looked for.
     let inbox = category != Category::Archived;
     let mut left_out = 0;
+    let mut failures = Failures::default();
     for conversation in page.elements.iter().filter(|c| !c.id().is_empty()) {
         let request = inbox && conversation.is_request();
         if inbox {
@@ -163,9 +191,19 @@ async fn read_page(ctx: &Walk<'_>, pass: &mut Pass, category: Category) -> anyho
         if !ctx.client.has_spare_reads().await {
             return Ok(false);
         }
-        let synced = ctx.sync_conversation(conversation, category, pass.oldest, true);
-        pass.complete &= !matches!(synced.await?, Synced::Partly);
+        let synced = ctx
+            .try_conversation(conversation, category, pass.oldest, true, &mut failures)
+            .await?;
+        match synced {
+            Synced::Cut => return Ok(false),
+            Synced::Partly => pass.complete = false,
+            Synced::Unchanged | Synced::Read | Synced::Failed => {}
+        }
     }
+    if ctx.memory.count(&failures) {
+        return Ok(false);
+    }
+    pass.complete &= failures.ids.is_empty();
     pass.complete &= page.skipped == 0;
     if inbox {
         pass.left_out += left_out;
@@ -422,5 +460,42 @@ mod tests {
         }
         assert!(c.api_report().await.is_breaking());
         assert!(c.check_limits().await.is_ok());
+    }
+
+    /// A cursor kept since the last poll may have expired: that is no change
+    /// of the API, unless it happens again.
+    #[tokio::test]
+    async fn an_expired_cursor_is_not_reported_the_first_time() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param_contains("variables", "nextCursor"))
+            .respond_with(ResponseTemplate::new(400))
+            .with_priority(1)
+            .expect(2)
+            .mount(&server)
+            .await;
+        for list in ["PRIMARY_INBOX", "SECONDARY_INBOX", "ARCHIVE"] {
+            mount_list(&server, list, &[vec![]]).await;
+        }
+        mount_the_rest(&server).await;
+        let db = Database::open_in_memory().unwrap();
+        let c = client(&server, 100);
+        for reported in [false, true] {
+            db.set_sync_state("li", RETRY_KEY, "0").unwrap();
+            let pass = Pass {
+                started: days_ago(0),
+                oldest: days_ago(20),
+                list: 0,
+                cursor: Some("c1".into()),
+                left_out: 0,
+                requests: BTreeSet::new(),
+                complete: true,
+            };
+            let pass = serde_json::to_string(&pass).unwrap();
+            db.set_sync_state("li", PASS_KEY, &pass).unwrap();
+            walk(&c, &db).poll(15).await.unwrap();
+            assert_eq!(c.api_report().await.is_breaking(), reported);
+            assert!(db.get_sync_state("li", PASS_KEY).unwrap().is_none());
+        }
     }
 }

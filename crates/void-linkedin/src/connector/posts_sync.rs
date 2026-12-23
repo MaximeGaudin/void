@@ -456,7 +456,7 @@ async fn ingest_comment(
         profile.display_name
     };
 
-    let void_msg = comment_to_void(CommentVoidInput {
+    let mut void_msg = comment_to_void(CommentVoidInput {
         connection_id: ctx.connection_id,
         conv_id,
         conv_external_id,
@@ -467,6 +467,12 @@ async fn ingest_comment(
         avatar_url: &profile.avatar_url,
     });
 
+    // A comment of the user does not bring the post back in the inbox.
+    void_msg.is_archived = void_msg.sender == ctx.owner.provider_id
+        && ctx
+            .db
+            .last_message_in_conversation(conv_id)?
+            .is_some_and(|m| m.is_archived);
     ctx.db.upsert_message(&void_msg)?;
 
     let preview: String = void_msg
@@ -795,6 +801,45 @@ mod poll_tests {
         let db = Arc::new(Database::open_in_memory().unwrap());
         poll(&counted_server(&date, 1, 1).await, &db).await;
         poll(&counted_server(&date, 2, 1).await, &db).await;
+    }
+
+    /// The user answers a comment, then archives the post.
+    #[tokio::test]
+    async fn a_comment_of_the_user_does_not_bring_the_post_back() {
+        let date = recent_date();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        poll(&counted_server(&date, 1, 1).await, &db).await;
+        db.set_conversation_archived("li-post-p1", true).unwrap();
+        for (count, author, archived) in [(2, "me1", true), (3, "ACo2", false)] {
+            let server = MockServer::start().await;
+            let id = format!("c{count}");
+            for (p, body) in [
+                (
+                    "/api/v1/users/me",
+                    serde_json::json!({"provider_id": "me1"}),
+                ),
+                (
+                    "/api/v1/users/me1/posts",
+                    serde_json::json!({"items": [{"id": "p1", "social_id": "s1",
+                        "comment_counter": count, "parsed_datetime": date}]}),
+                ),
+                (
+                    "/api/v1/posts/s1/comments",
+                    serde_json::json!({"items": [{"id": id, "text": "Thanks", "date": date,
+                        "author": "X", "author_details": {"id": author}}]}),
+                ),
+            ] {
+                Mock::given(method("GET"))
+                    .and(path(p))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&server)
+                    .await;
+            }
+            poll(&server, &db).await;
+            let id = format!("linkedin_li_comment_{id}");
+            let comment = db.find_message_by_external_id("li", &id).unwrap();
+            assert_eq!(comment.unwrap().is_archived, archived, "{author}");
+        }
     }
 
     /// POLL-17: state written before the counter was kept (ids only) walks.

@@ -118,10 +118,14 @@ pub async fn request(
 /// Make the waiting changes of a connection that are due, oldest first, with
 /// `spacing` between two requests. Stops at the first sign that the service
 /// takes no more for now.
+///
+/// `archives`: whether the inbox was just read. Otherwise a new message may be
+/// there, which an archive would hide before the user sees it: archives wait.
 pub async fn drain(
     db: &Database,
     connection_id: &str,
     service: &dyn ApplyChange,
+    archives: bool,
     spacing: Duration,
     now: &(dyn Fn() -> i64 + Sync),
 ) -> anyhow::Result<()> {
@@ -130,7 +134,7 @@ pub async fn drain(
     if pause_of(db, connection_id)?.until > now() {
         return Ok(());
     }
-    while let Some(change) = db.claim_next_change(connection_id, now())? {
+    while let Some(change) = db.claim_next_change(connection_id, archives, now())? {
         if std::mem::replace(&mut started, true) {
             tokio::time::sleep(spacing).await;
         }
@@ -299,7 +303,9 @@ mod tests {
 
     async fn sync(db: &Database, s: &Service, clock: &Clock) {
         let now = || clock.now();
-        drain(db, "li", s, Duration::ZERO, &now).await.unwrap();
+        drain(db, "li", s, true, Duration::ZERO, &now)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -379,6 +385,29 @@ mod tests {
         clock.pass(GIVEN_UP_DAYS * 86_400 + 1);
         sync(&db, &s, &clock).await;
         assert!(db.remote_changes("li").unwrap().is_empty());
+    }
+
+    /// Without the inbox just read, an archive could hide a new message.
+    #[tokio::test]
+    async fn archives_wait_for_the_inbox() {
+        let (db, clock) = (Database::open_in_memory().unwrap(), Clock::new());
+        let s = Service::answering((0..3).map(|_| limited(1)));
+        for (id, kind) in [
+            ("a", ChangeKind::Archive),
+            ("b", ChangeKind::Unarchive),
+            ("c", ChangeKind::Ignore),
+        ] {
+            ask(&db, &s, &clock, id, kind).await;
+        }
+        s.made();
+        clock.pass(2);
+        let now = || clock.now();
+        drain(&db, "li", &s, false, Duration::ZERO, &now)
+            .await
+            .unwrap();
+        assert_eq!(s.made(), ["unarchive b", "ignore c"]);
+        sync(&db, &s, &clock).await;
+        assert_eq!(s.made(), ["archive a"]);
     }
 
     #[tokio::test]

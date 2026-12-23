@@ -256,7 +256,7 @@ mod tests {
             let client = process(&server, &cookies);
             let before = moved(&server).await.len();
             let now = start + poll * 1800;
-            drain(&db, "li", &client, Duration::ZERO, &|| now)
+            drain(&db, "li", &client, true, Duration::ZERO, &|| now)
                 .await
                 .unwrap();
             hour.push(moved(&server).await.len() - before);
@@ -295,7 +295,7 @@ mod tests {
             }
             // Not in a loop.
             for _ in 0..3 {
-                drain(&db, "li", &client, Duration::ZERO, &unix)
+                drain(&db, "li", &client, true, Duration::ZERO, &unix)
                     .await
                     .unwrap();
             }
@@ -322,6 +322,7 @@ mod tests {
             &db,
             "li",
             &process(&server, &cookies),
+            true,
             Duration::ZERO,
             &unix,
         )
@@ -338,6 +339,7 @@ mod tests {
             &db,
             "li",
             &process(&server, &cookies),
+            true,
             Duration::ZERO,
             &unix,
         )
