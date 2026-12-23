@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::models::{Conversation, ConversationKind, Message, EDITED_AT};
 
 use crate::api::{SlackConversation, SlackMessage, SlackReaction};
 
@@ -74,6 +74,10 @@ pub(crate) fn map_message_cached(
     let mut metadata = build_metadata(conv, &msg.reactions, user_cache);
     if let (Some(meta), Some(tts)) = (metadata.as_mut(), msg.thread_ts.as_deref()) {
         meta["thread_ts"] = serde_json::Value::String(tts.to_string());
+    }
+    let edited_at = msg.edited.as_ref().and_then(|e| parse_ts(e.ts.as_deref()?));
+    if let (Some(meta), Some(at)) = (metadata.as_mut(), edited_at) {
+        meta[EDITED_AT] = at.into();
     }
     // History lists every reaction: none means that they were all removed.
     if let (Some(meta), true) = (metadata.as_mut(), msg.reactions.is_empty()) {

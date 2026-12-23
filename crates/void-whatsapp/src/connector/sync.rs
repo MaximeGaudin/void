@@ -1,6 +1,6 @@
 //! History sync, message handling, and QR rendering.
 
-use tracing::debug;
+use tracing::{debug, warn};
 
 use wa_rs::proto_helpers::MessageExt;
 use wa_rs::types::message::MessageInfo;
@@ -11,6 +11,7 @@ use void_core::models::*;
 use void_core::reactions::ReactionChange;
 
 use super::avatars;
+use super::changes;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
 use super::jid_alias;
 use super::reaction::own_reaction;
@@ -118,7 +119,7 @@ fn store_conversation_quiet(
     let mut prev_ts: Option<i64> = None;
 
     for (wmi, wa_msg, msg_ts, msg_id) in &sorted_msgs {
-        if is_system_message(wa_msg) {
+        if is_system_message(wa_msg) || changes::is_revoked_stub(wmi) {
             continue;
         }
 
@@ -169,12 +170,52 @@ fn store_conversation_quiet(
             is_saved: false,
             reply_to_id,
             media_type,
-            metadata: with_from_me(media_metadata, from_me),
+            metadata: with_edited_at(
+                with_from_me(media_metadata, from_me),
+                changes::is_new_version(wa_msg).then_some(*msg_ts),
+            ),
             context_id: Some(context_id),
             context: None,
         };
         db.upsert_message(&message)?;
         total_stored += 1;
+    }
+
+    // Once every message is stored: a page can list a change before its message.
+    for (wmi, wa_msg, msg_ts, _) in &sorted_msgs {
+        let Some(received) = changes::parse(wa_msg, *msg_ts) else {
+            continue;
+        };
+        let author = if wmi.key.from_me.unwrap_or(false) {
+            changes::own_author(own_identity, connection_id)
+        } else if is_group {
+            let sender = wmi.key.participant.clone();
+            changes::other_author(
+                db,
+                connection_id,
+                sender.or_else(|| wmi.participant.clone()),
+            )
+        } else {
+            changes::other_author(db, connection_id, [conv.id.clone(), chat_jid.clone()])
+        };
+        changes::apply(db, connection_id, chat_jid, &received, &author)?;
+    }
+    // The phone keeps an empty message where one was deleted, by its author or
+    // by an admin. It does not say when.
+    for wmi in conv.messages.iter().filter_map(|m| m.message.as_ref()) {
+        let Some(id) = wmi
+            .key
+            .id
+            .as_deref()
+            .filter(|_| changes::is_revoked_stub(wmi))
+        else {
+            continue;
+        };
+        if let Some(stored) = db.find_message_by_external_id(connection_id, id)? {
+            if stored.conversation_id == conv_id {
+                db.mark_message_deleted(&stored.id, chrono::Utc::now().timestamp())?;
+            }
+        }
     }
 
     Ok(total_stored)
@@ -193,10 +234,44 @@ fn with_from_me(metadata: Option<serde_json::Value>, from_me: bool) -> Option<se
     Some(meta)
 }
 
+fn with_edited_at(
+    metadata: Option<serde_json::Value>,
+    edited_at: Option<i64>,
+) -> Option<serde_json::Value> {
+    let Some(at) = edited_at else {
+        return metadata;
+    };
+    let mut meta = metadata.unwrap_or_else(|| serde_json::json!({}));
+    meta[EDITED_AT] = at.into();
+    Some(meta)
+}
+
 pub(super) struct StoredMessageInfo {
     pub conv_name: String,
     pub body_preview: String,
     pub timestamp: i64,
+}
+
+/// The JID the chat of a live message is stored under.
+pub(super) fn live_chat_jid(
+    db: &Database,
+    connection_id: &str,
+    info: &MessageInfo,
+    own_identity: &OwnIdentity,
+) -> String {
+    let raw_chat_jid = info.source.chat.to_string();
+    if info.source.is_group || own_identity.is_self_chat(&raw_chat_jid) {
+        return raw_chat_jid;
+    }
+    // The other identity of the chat: the sender's for an inbound DM,
+    // the recipient's for my own.
+    let alt = if info.source.is_from_me {
+        info.source.recipient_alt.as_ref()
+    } else {
+        info.source.sender_alt.as_ref()
+    }
+    .map(|j| j.to_non_ad().to_string());
+    jid_alias::canonical_chat_jid(db, connection_id, &raw_chat_jid, alt.as_deref())
 }
 
 pub(super) fn handle_message(
@@ -218,7 +293,6 @@ pub(super) fn handle_message(
         return Ok(None);
     }
 
-    let raw_chat_jid = info.source.chat.to_string();
     // `sender` carries the device suffix of the stanza's `from`; store the
     // bare user JID, and the same value for my own messages on every path.
     let sender_jid = if info.source.is_from_me {
@@ -227,23 +301,26 @@ pub(super) fn handle_message(
         info.source.sender.to_non_ad().to_string()
     };
     let is_group = info.source.is_group;
-    let is_self = own_identity.is_self_chat(&raw_chat_jid);
-    let chat_jid = if is_group || is_self {
-        raw_chat_jid
-    } else {
-        // The other identity of the chat: the sender's for an inbound DM,
-        // the recipient's for my own.
-        let alt = if info.source.is_from_me {
-            info.source.recipient_alt.as_ref()
-        } else {
-            info.source.sender_alt.as_ref()
-        }
-        .map(|j| j.to_non_ad().to_string());
-        jid_alias::canonical_chat_jid(db, connection_id, &raw_chat_jid, alt.as_deref())
-    };
+    let chat_jid = live_chat_jid(db, connection_id, info, own_identity);
+    let is_self = own_identity.is_self_chat(&chat_jid);
 
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
     let msg_ts = info.timestamp.timestamp();
+    let edited = changes::is_new_version(msg);
+    if let Some(stored) = db.find_message_by_external_id(connection_id, &info.id)? {
+        // The sender picks the id: another member of the group could send a
+        // message with this one's to replace it.
+        if !changes::live_author(db, connection_id, info, own_identity).may_change(&stored) {
+            warn!(msg_id = %info.id, "ignored a WhatsApp message with the id of someone else's");
+            return Ok(None);
+        }
+        if let (true, true, Some(body)) =
+            (edited, stored.conversation_id == conv_id, extract_text(msg))
+        {
+            db.mark_message_edited(&stored.id, &body, msg_ts)?;
+            return Ok(None);
+        }
+    }
     let conversation = live_conversation(
         db.get_conversation(&conv_id)?,
         LiveConversationInput {
@@ -292,7 +369,10 @@ pub(super) fn handle_message(
         is_saved: false,
         reply_to_id: extract_quoted_id(msg),
         media_type,
-        metadata: with_from_me(media_metadata, info.source.is_from_me),
+        metadata: with_edited_at(
+            with_from_me(media_metadata, info.source.is_from_me),
+            edited.then_some(msg_ts),
+        ),
         context_id: Some(context_id),
         context: None,
     };

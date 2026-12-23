@@ -268,6 +268,25 @@ Your reaction shows in `void messages` right away. `metadata.reactions` of a mes
 
 An entry without `is_from_me` is one void does not know about: stored by an earlier version, or a reaction with too many people for the service to name them all.
 
+## Edited and deleted messages
+
+When a message changes on its service, void changes its copy. Every message has two fields for it, RFC 3339 times or `null`:
+
+- `edited_at` — the author changed the text. `body` is the new one; the former one is not kept.
+- `deleted_at` — the message was deleted. The message stays, so that a conversation keeps its shape, but nothing is left of what it said: `body` and `media_type` are `null`, and the file details, the downloaded files, the reactions and the saved mark are gone. When the service does not say when it was deleted, it is the time void learned of it.
+
+A deleted message is archived, and is neither in `void inbox` nor in `void search`. If it was the last one of its thread, the inbox shows the one before it, or nothing when there is nothing else to handle. It can still be in the `context` of another message and in `void messages`. It cannot be reacted to nor forwarded, and `retention_days` deletes it like any other.
+
+An edit does not bring an archived message back to the inbox, and neither an edit nor a deletion runs a hook. If one arrives before its message, void keeps it for up to 14 days and applies it when the message arrives.
+
+| Service | |
+|---------|---|
+| WhatsApp | Edits and "delete for everyone", by the author; deletions by the admins of a group too. "Delete for me" is not followed |
+| Slack | Live. A deletion made while void is stopped is only seen for the head of a thread |
+| Telegram | Live |
+| iMessage | Edits and unsent messages |
+| LinkedIn | With Unipile, deleted messages, when the chat is read again |
+
 ## Slack
 
 All Slack subcommands accept `--connection <id>`.

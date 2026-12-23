@@ -45,6 +45,12 @@ Return `ConnectorType::from_static(CONNECTOR_ID)` from `connector_type()`.
 
 A read-only (feed) connector implements only `connector_type`, `connection_id`, `start_sync` and `health_check`: the `Connector` trait's defaults make `authenticate` a no-op and refuse `send_message`, `reply` and `forward` ("acme is a read-only connector"), and `react` ("acme cannot send reactions").
 
+When the service says that a message was edited or deleted, keep the row (see `db/message_changes.rs`):
+
+- **Edited** — upsert the new version with `metadata.edited_at` (epoch seconds) from the service, or call `db.mark_message_edited` when you only have the text.
+- **Deleted** — call `db.mark_message_deleted`. Do not delete the row.
+- **Maybe not stored yet, or the service does not check who sent the change** — call `db.apply_message_change`, with the author it must match. It waits for the message if needed.
+
 Add the crate to the workspace `Cargo.toml` and `void-cli` dependencies.
 
 ---

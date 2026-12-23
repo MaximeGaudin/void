@@ -412,6 +412,7 @@ fn slack_message_detects_thread_parent() {
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(parent.is_thread_parent_with_replies());
 
@@ -426,6 +427,7 @@ fn slack_message_detects_thread_parent() {
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(
         !reply.is_thread_parent_with_replies(),
@@ -443,6 +445,7 @@ fn slack_message_detects_thread_parent() {
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(!flat.is_thread_parent_with_replies());
 
@@ -457,6 +460,7 @@ fn slack_message_detects_thread_parent() {
         reactions: vec![],
         files: vec![],
         attachments: vec![],
+        edited: None,
     };
     assert!(!zero_replies.is_thread_parent_with_replies());
 }
