@@ -274,6 +274,61 @@ fn read_tools_answer_with_an_envelope() {
 }
 
 /// Named tools, `run` and what `run` itself refuses all end in the journal.
+/// The search tool takes the filters of `void search`.
+#[test]
+fn search_tool_filters_like_the_command() {
+    use void_core::models::ConversationKind;
+    use void_core::test_fixtures::{make_conversation_named, make_message_with_sender};
+
+    let mut mcp = Mcp::start("", None);
+    let db = void_core::db::Database::open(&mcp.dir.path().join("store/void.db")).unwrap();
+    db.upsert_conversation(&make_conversation_named(
+        "c1",
+        "C1",
+        "general",
+        ConversationKind::Channel,
+    ))
+    .unwrap();
+    for (id, sender, archived, ts) in [("m1", "a@x.com", false, 1), ("m2", "b@x.com", true, 2)] {
+        let mut m = make_message_with_sender(id, "c1", sender, "see https://x.com now", ts);
+        m.is_archived = archived;
+        db.upsert_message(&m).unwrap();
+    }
+    for (args, expected) in [
+        (json!({ "from": "a@x.com" }), &["m1"][..]),
+        (
+            json!({ "query": "se", "prefix": true, "archived": true }),
+            &["m2"],
+        ),
+        (
+            json!({ "has": ["link"], "kind": "channel", "sort": "date" }),
+            &["m2", "m1"],
+        ),
+        (
+            json!({ "inbox": true, "conversation": "c1", "until": "10" }),
+            &["m1"],
+        ),
+    ] {
+        let found = mcp.call("search", args.clone());
+        let ids: Vec<&str> = found["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{args}: {found}"))
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected, "{args}");
+        assert_eq!(found["pagination"]["total_elements"], expected.len());
+    }
+    for (args, message) in [
+        (json!({}), "nothing to search for"),
+        (json!({ "archived": true, "inbox": true }), "together"),
+        (json!({ "query": "x", "since": "garbage" }), "--since"),
+    ] {
+        let error = error_of(&mcp.call("search", args));
+        assert!(error.contains(message), "{error}");
+    }
+}
+
 #[test]
 fn a_hook_run_journals_what_it_does_through_mcp() {
     use void_core::hooks::ActionOutcome as Outcome;

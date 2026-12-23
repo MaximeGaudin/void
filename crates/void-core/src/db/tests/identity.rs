@@ -58,6 +58,11 @@ fn old_messages_are_attributed_once_the_ids_are_known() {
     for id in ["bob", "bob-lid"] {
         assert_eq!(stored(&db, id), Some(false), "{id}");
     }
+    let mine = SearchFilter {
+        from_me: true,
+        ..Default::default()
+    };
+    assert_eq!(db.search(&mine, 10, 0).unwrap().1, 4, "--from-me");
 }
 
 #[test]

@@ -163,6 +163,9 @@ mod tests {
                     "file_index",
                     "reference",
                     "convert",
+                    // `search`: text compared with stored names.
+                    "has",
+                    "file_name",
                 ];
                 if about_files && !FILE_OPTIONS.contains(&id) && !known.contains(&id) {
                     unknown.push(format!("{} {id}: {help}", cmd.get_name()));
