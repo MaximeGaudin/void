@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Calendar** — a change made during the first sync of a calendar, or while it is rebuilt after a long stop, is no longer missed.
 - **Calendar** — a meeting present in two of your calendars and removed from one of them no longer disappears when void shows it for the other.
 - **Withings** — the history of body measurements no longer fires `new_message` hooks when the first sync failed, for example offline.
+- **Circleback** — a meeting older than two weeks whose import failed during the first sync is tried again for two days, instead of staying without its transcript.
 
 ## [1.6.0] - 2026-12-23
 
