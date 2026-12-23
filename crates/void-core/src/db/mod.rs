@@ -59,12 +59,14 @@ impl Database {
     }
 
     /// Open an existing database read-only (used for remote store snapshots).
+    /// It cannot be migrated, so one with an older schema is refused.
     pub fn open_readonly(path: &Path) -> Result<Self, DbError> {
         info!(path = %path.display(), "opening database read-only");
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        schema::check_not_older(&conn)?;
         let db = Self {
             conn: Mutex::new(conn),
             hook_runner: std::sync::RwLock::new(None),

@@ -35,8 +35,27 @@ pub struct SshTarget {
 pub const SSH_CONNECT_TIMEOUT_SECS: u32 = 10;
 /// How long an idle shared connection stays open after the last command.
 const CONTROL_PERSIST_SECS: u32 = 60;
-/// Unix socket paths are limited to ~104 bytes; `/cm-%C` adds 44.
-const MAX_CONTROL_DIR_LEN: usize = 60;
+/// Longest Unix socket path that works everywhere (macOS: 104 bytes with the
+/// final NUL).
+const MAX_SOCKET_PATH_LEN: usize = 103;
+/// `/cm-` plus the 40 hex digits of `%C`.
+const CONTROL_NAME_LEN: usize = 44;
+/// ssh first binds `<ControlPath>.<16 random characters>`, then renames it.
+const CONTROL_TEMP_SUFFIX_LEN: usize = 17;
+const MAX_CONTROL_DIR_LEN: usize = MAX_SOCKET_PATH_LEN - CONTROL_NAME_LEN - CONTROL_TEMP_SUFFIX_LEN;
+/// Used when the cache directory is too long to hold a socket. `%C` hashes the
+/// host, port and user, so several remotes can share it.
+const SHORT_CONTROL_DIR: &str = "~/.cache/void/ssh";
+
+/// Directory for the shared-connection socket: the cache directory, or a
+/// shorter one when the socket path would not fit.
+pub(crate) fn control_dir_for(cache_dir: &Path) -> PathBuf {
+    if cache_dir.as_os_str().len() <= MAX_CONTROL_DIR_LEN {
+        cache_dir.to_path_buf()
+    } else {
+        crate::config::expand_tilde(SHORT_CONTROL_DIR)
+    }
+}
 
 /// Exit code of a shell that could not find the command (`void` missing).
 pub const COMMAND_NOT_FOUND: i32 = 127;

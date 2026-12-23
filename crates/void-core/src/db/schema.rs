@@ -79,6 +79,20 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+/// A read-only database cannot be migrated: refuse one that lacks tables or
+/// columns this binary queries, instead of failing with "no such table".
+pub(super) fn check_not_older(conn: &Connection) -> Result<(), DbError> {
+    let version = read_version(conn)?;
+    if version < SCHEMA_VERSION {
+        return Err(DbError::Other(format!(
+            "the cached copy of the remote database uses schema v{version}, this void expects \
+             v{SCHEMA_VERSION}: update void on the server (`void remote update`), restart its \
+             daemon, then run `void remote refresh`"
+        )));
+    }
+    Ok(())
+}
+
 fn check_not_newer(version: i32) -> Result<(), DbError> {
     if version > SCHEMA_VERSION {
         return Err(DbError::Other(format!(

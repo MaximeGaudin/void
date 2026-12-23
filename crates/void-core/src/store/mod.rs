@@ -505,7 +505,7 @@ fn build_ssh_target(remote: &crate::config::RemoteStoreConfig, cache_dir: &Path)
         user: remote.user.clone(),
         port: remote.ssh.port,
         identity_file: remote.ssh.identity_file.as_ref().map(|p| expand_tilde(p)),
-        control_dir: Some(cache_dir.to_path_buf()),
+        control_dir: Some(remote::control_dir_for(cache_dir)),
     }
 }
 

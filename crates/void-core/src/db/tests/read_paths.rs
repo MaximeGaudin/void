@@ -82,6 +82,22 @@ fn messages_pending_file_download_selects_only_undownloaded_files() {
 }
 
 #[test]
+fn open_readonly_refuses_an_older_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    drop(Database::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM schema_version WHERE version > 14", [])
+        .unwrap();
+    drop(conn);
+    let err = Database::open_readonly(&path).err().unwrap().to_string();
+    assert!(
+        err.contains("v14") && err.contains("void remote update"),
+        "{err}"
+    );
+}
+
+#[test]
 fn open_readonly_reads_but_does_not_write() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("void.db");

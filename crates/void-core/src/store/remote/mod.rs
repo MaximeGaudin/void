@@ -16,7 +16,7 @@ pub use ssh::{
 
 #[cfg(test)]
 use ssh::shell_quote_remote_path;
-pub(crate) use ssh::{shell_quote, void_not_found};
+pub(crate) use ssh::{control_dir_for, shell_quote, void_not_found};
 
 /// Prepended to remote SSH commands so `void` and user tools are discoverable.
 pub const REMOTE_PATH_PREFIX: &str = "PATH=\"$HOME/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"";

@@ -205,6 +205,34 @@ mod fake_ssh_tests {
         let _ = std::fs::remove_dir_all(control);
     }
 
+    /// ssh binds `<ControlPath>.<16 random characters>` before renaming it, so
+    /// that longer path is the one that must fit in a Unix socket address.
+    #[test]
+    fn control_socket_path_fits_with_the_ssh_temporary_suffix() {
+        let shared = |len: usize| {
+            let dir = tempfile::Builder::new()
+                .prefix("v")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let base = dir.path().as_os_str().len() + 1;
+            let mut t = target(22);
+            t.control_dir = Some(dir.path().join("x".repeat(len - base)));
+            t.ssh_args().iter().any(|a| a.starts_with("ControlPath"))
+        };
+        // 42 + "/cm-" + 40 hex digits + "." + 16 characters = 103 bytes.
+        assert_eq!(shared(42), cfg!(unix));
+        assert!(!shared(43));
+    }
+
+    #[test]
+    fn long_cache_dir_moves_the_control_socket_to_a_short_directory() {
+        let short = std::path::Path::new("/tmp/cache");
+        assert_eq!(super::super::control_dir_for(short), short);
+        let long = std::path::Path::new("/Users/somebody/.cache/void/remote/store.example.com");
+        let dir = super::super::control_dir_for(long);
+        assert!(dir.ends_with(".cache/void/ssh"), "{}", dir.display());
+    }
+
     #[test]
     fn long_control_dir_disables_connection_sharing() {
         let mut t = target(22);
