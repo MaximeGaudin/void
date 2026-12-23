@@ -33,6 +33,9 @@ const SESSION_COOKIES: &[&str] = &["li_at", "JSESSIONID"];
 pub struct Session {
     cookies: BTreeMap<String, String>,
     headers: BTreeMap<String, String>,
+    /// Own member id, needed to send; known once LinkedIn accepted the session.
+    #[serde(default)]
+    pub(super) member_id: Option<String>,
 }
 
 impl Session {
@@ -114,7 +117,12 @@ impl Session {
             .filter_map(|pair| pair.trim().split_once('='))
             .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
             .collect();
-        Self { cookies, headers }.checked()
+        Self {
+            cookies,
+            headers,
+            member_id: None,
+        }
+        .checked()
     }
 
     fn checked(self) -> Result<Self, LinkedInError> {

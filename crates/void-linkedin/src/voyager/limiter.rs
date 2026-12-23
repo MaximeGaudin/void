@@ -25,6 +25,10 @@ pub struct Limits {
     pub jitter: Duration,
     pub per_hour: usize,
     pub per_day: usize,
+    /// Messages the user sends are few and wanted now: counted apart, so
+    /// that reading a long history does not hold them back.
+    pub sends_per_hour: usize,
+    pub sends_per_day: usize,
     /// Pause after LinkedIn limits a request; doubles each time in a row.
     pub pause: Duration,
     pub max_pause: Duration,
@@ -37,6 +41,8 @@ impl Default for Limits {
             jitter: Duration::from_secs(7),
             per_hour: 40,
             per_day: 250,
+            sends_per_hour: 20,
+            sends_per_day: 80,
             pause: Duration::from_secs(2 * 3600),
             max_pause: Duration::from_secs(48 * 3600),
         }
@@ -49,12 +55,20 @@ impl Default for Limits {
 struct State {
     /// Requests of the last 24 hours, oldest first.
     requests: VecDeque<i64>,
+    /// Same for sent messages.
+    sends: VecDeque<i64>,
     paused_until: i64,
     /// Limited requests since the last one that worked.
     strikes: u32,
     /// When LinkedIn refused the session; no request until the cookies file
     /// is edited after that.
     refused_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Use {
+    Read,
+    Send,
 }
 
 pub(super) struct Limiter {
@@ -75,12 +89,13 @@ impl Limiter {
     }
 
     /// Why no request may be made now, if so.
-    pub(super) fn check(&mut self, now: i64) -> Result<(), LinkedInError> {
+    pub(super) fn check(&mut self, now: i64, usage: Use) -> Result<(), LinkedInError> {
         self.reload();
         if let Some(refused_at) = self.state.refused_at {
             if self.cookies_modified().is_some_and(|m| m > refused_at) {
                 self.state = State {
                     requests: std::mem::take(&mut self.state.requests),
+                    sends: std::mem::take(&mut self.state.sends),
                     ..State::default()
                 };
             } else {
@@ -97,25 +112,41 @@ impl Limiter {
                 self.state.paused_until - now,
             ));
         }
-        while self
-            .state
-            .requests
-            .front()
-            .is_some_and(|t| *t <= now - DAY_MS)
-        {
-            self.state.requests.pop_front();
-        }
-        for (cap, window, label) in [
-            (
-                self.limits.per_hour,
-                HOUR_MS,
-                "hourly request limit reached",
+        let (made, caps) = match usage {
+            Use::Read => (
+                &mut self.state.requests,
+                [
+                    (
+                        self.limits.per_hour,
+                        HOUR_MS,
+                        "hourly request limit reached",
+                    ),
+                    (self.limits.per_day, DAY_MS, "daily request limit reached"),
+                ],
             ),
-            (self.limits.per_day, DAY_MS, "daily request limit reached"),
-        ] {
+            Use::Send => (
+                &mut self.state.sends,
+                [
+                    (
+                        self.limits.sends_per_hour,
+                        HOUR_MS,
+                        "hourly sending limit reached",
+                    ),
+                    (
+                        self.limits.sends_per_day,
+                        DAY_MS,
+                        "daily sending limit reached",
+                    ),
+                ],
+            ),
+        };
+        while made.front().is_some_and(|t| *t <= now - DAY_MS) {
+            made.pop_front();
+        }
+        for (cap, window, label) in caps {
             // The request that has to leave the window before a new one fits.
-            let blocking = self.state.requests.len().checked_sub(cap);
-            if let Some(oldest) = blocking.and_then(|i| self.state.requests.get(i)) {
+            let blocking = made.len().checked_sub(cap);
+            if let Some(oldest) = blocking.and_then(|i| made.get(i)) {
                 if oldest + window > now {
                     return Err(wait_error(label, oldest + window - now));
                 }
@@ -126,19 +157,30 @@ impl Limiter {
 
     /// Wait for the next request's turn and count it, or say why it must not
     /// be made.
-    pub(super) async fn acquire(&mut self) -> Result<(), LinkedInError> {
-        self.check(now_ms())?;
-        if let Some(last) = self.state.requests.back() {
-            let gap = self.limits.min_gap + random_up_to(self.limits.jitter);
-            let wait = last + millis(gap) - now_ms();
-            if wait > 0 {
-                // Never more than one gap, even if the clock went back.
-                let wait = Duration::from_millis(wait.unsigned_abs()).min(gap);
-                tokio::time::sleep(wait).await;
+    pub(super) async fn acquire(&mut self, usage: Use) -> Result<(), LinkedInError> {
+        let gap = self.limits.min_gap + random_up_to(self.limits.jitter);
+        loop {
+            // Reads the file again: the sync and a command share the limits,
+            // and the other may have made a request while this one waited.
+            self.check(now_ms(), usage)?;
+            let last = self.state.requests.back().max(self.state.sends.back());
+            let wait = last.map_or(0, |last| last + millis(gap) - now_ms());
+            if wait <= 0 {
+                break;
+            }
+            // Never more than one gap, even if the clock went back.
+            let clock_went_back = wait > millis(gap);
+            let wait = Duration::from_millis(wait.unsigned_abs()).min(gap);
+            tokio::time::sleep(wait).await;
+            if clock_went_back {
+                break;
             }
         }
         // Counted before it is sent: a request that fails was still made.
-        self.state.requests.push_back(now_ms());
+        match usage {
+            Use::Read => self.state.requests.push_back(now_ms()),
+            Use::Send => self.state.sends.push_back(now_ms()),
+        }
         self.save()
     }
 
@@ -254,6 +296,8 @@ mod tests {
             jitter: Duration::ZERO,
             per_hour: 2,
             per_day: 3,
+            sends_per_hour: 1,
+            sends_per_day: 2,
             pause: Duration::from_secs(3600),
             max_pause: Duration::from_secs(3 * 3600),
         }
@@ -277,11 +321,11 @@ mod tests {
         let mut l = Limiter::new(limits(), None);
         let now = 10 * DAY_MS;
         l.state.requests = [now - 30 * 60_000, now - 10 * 60_000].into();
-        assert_eq!(wait_of(l.check(now)), 30 * 60_000);
-        assert!(l.check(now + 31 * 60_000).is_ok());
+        assert_eq!(wait_of(l.check(now, Use::Read)), 30 * 60_000);
+        assert!(l.check(now + 31 * 60_000, Use::Read).is_ok());
         l.state.requests = [now - 20 * HOUR_MS, now - 5 * HOUR_MS, now - 4 * HOUR_MS].into();
-        assert_eq!(wait_of(l.check(now)), 4 * HOUR_MS);
-        assert!(l.check(now + 4 * HOUR_MS).is_ok());
+        assert_eq!(wait_of(l.check(now, Use::Read)), 4 * HOUR_MS);
+        assert!(l.check(now + 4 * HOUR_MS, Use::Read).is_ok());
     }
 
     #[tokio::test]
@@ -289,9 +333,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = cookies(&dir);
         for _ in 0..2 {
-            Limiter::new(limits(), Some(&file)).acquire().await.unwrap();
+            Limiter::new(limits(), Some(&file))
+                .acquire(Use::Read)
+                .await
+                .unwrap();
         }
-        wait_of(Limiter::new(limits(), Some(&file)).acquire().await);
+        wait_of(Limiter::new(limits(), Some(&file)).acquire(Use::Read).await);
     }
 
     #[test]
@@ -299,7 +346,7 @@ mod tests {
         let mut l = Limiter::new(limits(), None);
         for hours in [1, 2, 3, 3] {
             l.limited();
-            let wait = wait_of(l.check(now_ms()));
+            let wait = wait_of(l.check(now_ms(), Use::Read));
             assert!((wait - hours * HOUR_MS).abs() < 5_000, "{wait}");
         }
         l.succeeded();
@@ -312,7 +359,10 @@ mod tests {
         let file = cookies(&dir);
         Limiter::new(limits(), Some(&file)).refused();
         let mut l = Limiter::new(limits(), Some(&file));
-        assert!(matches!(l.check(now_ms()), Err(LinkedInError::Auth(_))));
+        assert!(matches!(
+            l.check(now_ms(), Use::Read),
+            Err(LinkedInError::Auth(_))
+        ));
 
         let later = std::time::SystemTime::now() + Duration::from_secs(60);
         std::fs::File::options()
@@ -321,7 +371,7 @@ mod tests {
             .unwrap()
             .set_modified(later)
             .unwrap();
-        assert!(l.check(now_ms()).is_ok());
+        assert!(l.check(now_ms(), Use::Read).is_ok());
     }
 
     #[tokio::test]
@@ -333,9 +383,48 @@ mod tests {
             },
             None,
         );
-        l.acquire().await.unwrap();
+        l.acquire(Use::Read).await.unwrap();
         let start = std::time::Instant::now();
-        l.acquire().await.unwrap();
+        l.acquire(Use::Read).await.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(70));
+    }
+
+    #[tokio::test]
+    async fn sending_has_its_own_budget_but_shares_pauses() {
+        let mut l = Limiter::new(limits(), None);
+        for _ in 0..2 {
+            l.acquire(Use::Read).await.unwrap();
+        }
+        wait_of(l.acquire(Use::Read).await);
+        l.acquire(Use::Send).await.unwrap();
+        wait_of(l.acquire(Use::Send).await);
+
+        let mut l = Limiter::new(limits(), None);
+        l.limited();
+        wait_of(l.acquire(Use::Send).await);
+    }
+
+    /// `void send` and the sync daemon are two processes on the same limits.
+    #[tokio::test]
+    async fn two_processes_do_not_forget_each_other_s_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = cookies(&dir);
+        let spaced = Limits {
+            min_gap: Duration::from_millis(60),
+            per_hour: 100,
+            per_day: 100,
+            ..limits()
+        };
+        let mut sync = Limiter::new(spaced, Some(&file));
+        let mut command = Limiter::new(spaced, Some(&file));
+        sync.acquire(Use::Read).await.unwrap();
+        let (a, b) = tokio::join!(sync.acquire(Use::Read), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            command.acquire(Use::Send).await
+        });
+        a.unwrap();
+        b.unwrap();
+        let state = Limiter::new(spaced, Some(&file)).state;
+        assert_eq!((state.requests.len(), state.sends.len()), (2, 1));
     }
 }

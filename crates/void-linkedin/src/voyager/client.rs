@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,14 +9,16 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use super::contract::{self, Issue, Page, PageSpec, Severity};
-use super::limiter::{Limiter, Limits};
-use super::report::{ApiReport, Recorder};
+use super::limiter::{Limiter, Limits, Use};
+use super::report::{sidecar, ApiReport, Recorder};
 use super::session::Session;
-use super::types::{Collection, Conversation, Me, Message};
+use super::types::{Collection, Conversation, Me, Message, Sent};
 use crate::error::LinkedInError;
 
 pub const BASE_URL: &str = "https://www.linkedin.com";
 
+const SEND_MESSAGE: &str =
+    "/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage";
 const MESSAGING_GRAPHQL: &str = "/voyager/api/voyagerMessagingGraphQL/graphql";
 
 // Ids of the queries built into LinkedIn's own web client; they change when
@@ -30,7 +33,16 @@ const NO_DATA_STRIKES: u32 = 3;
 const CONVERSATIONS_PER_PAGE: u32 = 20;
 const MESSAGES_PER_PAGE: u32 = 20;
 
-/// Read-only client for LinkedIn messaging.
+/// Whom a message is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recipient<'a> {
+    /// An existing conversation, by [`Conversation::id`].
+    Conversation(&'a str),
+    /// A member, by [`super::Participant::id`].
+    Member(&'a str),
+}
+
+/// Client for LinkedIn messaging.
 pub struct VoyagerClient {
     http: reqwest::Client,
     base_url: String,
@@ -69,6 +81,7 @@ impl VoyagerClient {
         client.state.get_mut().limiter.new_session();
         let me = client.me().await?;
         let state = client.state.into_inner();
+        // With the member id `me` just set.
         state.session.save(cookies_file).map_err(|e| {
             LinkedInError::Connection(format!("cannot write {}: {e}", cookies_file.display()))
         })?;
@@ -103,7 +116,7 @@ impl VoyagerClient {
     /// Whether a request could be made now. Makes none itself.
     pub async fn check_limits(&self) -> Result<(), LinkedInError> {
         let now = chrono::Utc::now().timestamp_millis();
-        self.state.lock().await.limiter.check(now)
+        self.state.lock().await.limiter.check(now, Use::Read)
     }
 
     /// What the checks of LinkedIn's responses found so far.
@@ -119,11 +132,140 @@ impl VoyagerClient {
 
     /// The logged-in member.
     pub async fn me(&self) -> Result<Me, LinkedInError> {
-        let mut state = self.state.lock().await;
-        let root = self.get(&mut state, "me", "/voyager/api/me", None).await?;
+        self.me_locked(&mut *self.state.lock().await).await
+    }
+
+    async fn me_locked(&self, state: &mut State) -> Result<Me, LinkedInError> {
+        let root = self.get(state, "me", "/voyager/api/me", None).await?;
         let (me, issues) = contract::read_object::<Me>(root.clone(), contract::ME);
         state.recorder.record("me", &issues, true, Some(&root));
-        me.ok_or_else(|| state.changed(&issues))
+        let me = me.ok_or_else(|| state.changed(&issues))?;
+        if state.session.member_id.as_deref() != Some(me.id()) {
+            state.session.member_id = Some(me.id().to_string());
+            self.save_session(&state.session);
+        }
+        Ok(me)
+    }
+
+    /// Send a text the user wrote. Returns the id of the message.
+    ///
+    /// Never retried: a message whose sending is uncertain
+    /// ([`LinkedInError::Unconfirmed`]) must not reach its recipient twice.
+    pub async fn send_text(
+        &self,
+        recipient: Recipient<'_>,
+        text: &str,
+    ) -> Result<String, LinkedInError> {
+        let mut state = self.state.lock().await;
+        let own_id = match state.session.member_id.clone() {
+            Some(id) => id,
+            None => self.me_locked(&mut state).await?.id().to_string(),
+        };
+        let mailbox = format!("urn:li:fsd_profile:{own_id}");
+        let token = uuid::Uuid::new_v4().to_string();
+        let mut payload = serde_json::json!({
+            "message": {"body": {"text": text}, "originToken": token},
+            "mailboxUrn": mailbox,
+            "trackingId": uuid::Uuid::new_v4().simple().to_string()[..16],
+            "dedupeByClientGeneratedToken": false,
+        });
+        match recipient {
+            Recipient::Conversation(id) => {
+                payload["message"]["conversationUrn"] =
+                    format!("urn:li:msg_conversation:({mailbox},{id})").into();
+                if self.pending().contains(id) {
+                    payload["conversationState"] = "ACCEPTED".into();
+                }
+            }
+            Recipient::Member(id) => {
+                payload["hostRecipientUrns"] =
+                    serde_json::json!([format!("urn:li:fsd_profile:{id}")]);
+            }
+        }
+        let request = self
+            .http
+            .post(format!("{}{SEND_MESSAGE}", self.base_url))
+            .header("content-type", "text/plain;charset=UTF-8")
+            .body(payload.to_string());
+        let response = self
+            .exchange(&mut state, Use::Send, request)
+            .await
+            .map_err(|e| match e {
+                Failure::Before(e) => e,
+                Failure::During(e) => LinkedInError::Unconfirmed(e),
+            })?;
+        let status = response.status().as_u16();
+        match status {
+            200..=299 => {}
+            500.. if status != 999 => {
+                return Err(LinkedInError::Unconfirmed(format!("HTTP {status}")))
+            }
+            // Unlike for a read, 403 is about this recipient.
+            400 | 402..=428 | 430..=499 => {
+                let code = response.bytes().await.ok().and_then(|b| error_code(&b));
+                let code = code.map(|c| format!(", {c}")).unwrap_or_default();
+                return Err(LinkedInError::Rejected(format!("HTTP {status}{code}")));
+            }
+            _ => return Err(state.refusal(status)),
+        }
+        // From here on the message is sent, whatever the response holds.
+        let root = response
+            .bytes()
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+            .unwrap_or_default();
+        state.recorder.capture("sent", &root);
+        let (sent, mut issues) = contract::read_object::<Sent>(root, contract::SENT);
+        for issue in &mut issues {
+            issue.severity = Severity::Notice;
+        }
+        state.recorder.record("sent", &issues, true, None);
+        Ok(sent.map_or(token, |sent| sent.value.id().to_string()))
+    }
+
+    /// Conversations that are message requests, as last seen by a read.
+    fn pending(&self) -> BTreeSet<String> {
+        self.pending_file()
+            .and_then(|file| std::fs::read(file).ok())
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn pending_file(&self) -> Option<PathBuf> {
+        Some(sidecar(self.cookies_file.as_ref()?, "pending.json"))
+    }
+
+    fn remember_pending(&self, conversations: &[Conversation]) {
+        let Some(file) = self.pending_file() else {
+            return;
+        };
+        let before = self.pending();
+        let mut pending = before.clone();
+        for conversation in conversations {
+            if conversation.state.as_deref() == Some("PENDING") {
+                pending.insert(conversation.id().to_string());
+            } else {
+                pending.remove(conversation.id());
+            }
+        }
+        if pending == before {
+            return;
+        }
+        let written = serde_json::to_vec(&pending)
+            .map_err(std::io::Error::from)
+            .and_then(|json| std::fs::write(file, json));
+        if let Err(e) = written {
+            warn!(error = %e, "cannot save the LinkedIn message requests");
+        }
+    }
+
+    fn save_session(&self, session: &Session) {
+        if let Some(file) = &self.cookies_file {
+            if let Err(e) = session.save_renewed(file) {
+                warn!(error = %e, "cannot save the cookies LinkedIn renewed");
+            }
+        }
     }
 
     /// One page of the primary inbox, most recently active first.
@@ -140,8 +282,11 @@ impl VoyagerClient {
         if let Some(cursor) = cursor {
             variables.push_str(&format!(",nextCursor:{}", encode(cursor)));
         }
-        self.page(QUERY_CONVERSATIONS, &variables, &contract::CONVERSATIONS)
-            .await
+        let page = self
+            .page(QUERY_CONVERSATIONS, &variables, &contract::CONVERSATIONS)
+            .await?;
+        self.remember_pending(&page.elements);
+        Ok(page)
     }
 
     /// The last messages delivered before `before_ms`.
@@ -231,64 +376,27 @@ impl VoyagerClient {
         path: &str,
         accept: Option<&str>,
     ) -> Result<Value, LinkedInError> {
-        let State {
-            session,
-            limiter,
-            recorder,
-        } = state;
-        limiter.acquire().await?;
-        let mut request = self
-            .http
-            .get(format!("{}{path}", self.base_url))
-            .header("cookie", session.cookie_header())
-            .header("csrf-token", session.csrf_token())
-            .header("referer", format!("{BASE_URL}/messaging/"))
-            .header("x-restli-protocol-version", "2.0.0");
-        for (name, value) in session.headers() {
-            request = request.header(name, value);
-        }
+        let mut request = self.http.get(format!("{}{path}", self.base_url));
         if let Some(accept) = accept {
             request = request.header("accept", accept);
         }
-        let response = request
-            .send()
+        let response = self
+            .exchange(state, Use::Read, request)
             .await
-            .map_err(|e| LinkedInError::Connection(e.without_url().to_string()))?;
+            .map_err(|e| match e {
+                Failure::Before(e) => e,
+                Failure::During(e) => LinkedInError::Connection(e),
+            })?;
         let status = response.status().as_u16();
         let endpoint = path.split('?').next().unwrap_or(path);
-        debug!(endpoint, status, "LinkedIn request");
-
-        let set_cookies = response.headers().get_all(SET_COOKIE).iter();
-        let changed = session
-            .apply_set_cookies(set_cookies.filter_map(|v| v.to_str().ok()))
-            .inspect_err(|_| limiter.refused())?;
-        if changed {
-            if let Some(file) = &self.cookies_file {
-                if let Err(e) = session.save_renewed(file) {
-                    warn!(error = %e, "cannot save the cookies LinkedIn renewed");
-                }
-            }
-        }
-
         match status {
             200..=299 => {}
-            300..=399 | 401 | 403 => {
-                limiter.refused();
-                return Err(LinkedInError::Auth(format!(
-                    "LinkedIn refused the session (HTTP {status}): log in to linkedin.com, \
-                     check for a security notice, then run `void setup` > Re-authenticate \
-                     a connection"
-                )));
-            }
-            429 | 999 => {
-                limiter.limited();
-                return Err(LinkedInError::Throttled);
-            }
+            300..=399 | 401 | 403 | 429 | 999 => return Err(state.refusal(status)),
             // How a query id or an address that no longer exists is answered.
             400 | 404 | 405 | 410 => {
                 let problem = format!("HTTP {status}: retired query or address");
                 let issues = [Issue::new(Severity::Breaking, "request", problem)];
-                recorder.record(name, &issues, true, None);
+                state.recorder.record(name, &issues, true, None);
                 return Err(state.changed(&issues));
             }
             _ => {
@@ -303,15 +411,92 @@ impl VoyagerClient {
             .map_err(|e| LinkedInError::Connection(e.without_url().to_string()))?;
         let Ok(root) = serde_json::from_slice(&body) else {
             let issues = [Issue::new(Severity::Breaking, "response", "is not JSON")];
-            recorder.record(name, &issues, true, None);
+            state.recorder.record(name, &issues, true, None);
             return Err(state.changed(&issues));
         };
-        recorder.capture(name, &root);
+        state.recorder.capture(name, &root);
         Ok(root)
     }
 }
 
+impl VoyagerClient {
+    /// Make a request with the session, within the limits, and keep the
+    /// cookies of its response.
+    async fn exchange(
+        &self,
+        state: &mut State,
+        usage: Use,
+        mut request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, Failure> {
+        let State {
+            session, limiter, ..
+        } = state;
+        limiter.acquire(usage).await.map_err(Failure::Before)?;
+        request = request
+            .header("cookie", session.cookie_header())
+            .header("csrf-token", session.csrf_token())
+            .header("referer", format!("{BASE_URL}/messaging/"))
+            .header("x-restli-protocol-version", "2.0.0");
+        for (name, value) in session.headers() {
+            request = request.header(name, value);
+        }
+        let response = request.send().await.map_err(|e| {
+            let never_sent = e.is_connect() || e.is_builder();
+            let e = e.without_url().to_string();
+            if never_sent {
+                Failure::Before(LinkedInError::Connection(e))
+            } else {
+                Failure::During(e)
+            }
+        })?;
+        let status = response.status().as_u16();
+        debug!(endpoint = response.url().path(), status, "LinkedIn request");
+        let set_cookies = response.headers().get_all(SET_COOKIE).iter();
+        match session.apply_set_cookies(set_cookies.filter_map(|v| v.to_str().ok())) {
+            Ok(true) => self.save_session(session),
+            Ok(false) => {}
+            Err(e) => {
+                limiter.refused();
+                return Err(Failure::Before(e));
+            }
+        }
+        Ok(response)
+    }
+}
+
+/// The error constant of a refusal, never its free text.
+fn error_code(body: &[u8]) -> Option<String> {
+    let root: Value = serde_json::from_slice(body).ok()?;
+    let code = [&root["code"], &root["data"]["code"]]
+        .into_iter()
+        .find_map(Value::as_str)?;
+    let constant = code.len() <= 80 && code.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
+    constant.then(|| code.to_string())
+}
+
+/// Why a request got no response.
+enum Failure {
+    /// It never reached LinkedIn, or LinkedIn ended the session.
+    Before(LinkedInError),
+    /// LinkedIn may have received it.
+    During(String),
+}
+
 impl State {
+    /// LinkedIn refused the session or limits requests.
+    fn refusal(&mut self, status: u16) -> LinkedInError {
+        if matches!(status, 429 | 999) {
+            self.limiter.limited();
+            return LinkedInError::Throttled;
+        }
+        self.limiter.refused();
+        LinkedInError::Auth(format!(
+            "LinkedIn refused the session (HTTP {status}): log in to linkedin.com, \
+             check for a security notice, then run `void setup` > Re-authenticate \
+             a connection"
+        ))
+    }
+
     /// Asking again would not help and would be noticed: pause.
     fn changed(&mut self, issues: &[Issue]) -> LinkedInError {
         self.limiter.limited();
@@ -428,6 +613,11 @@ mod tests {
                 .ok()
                 .unwrap()
         };
+        let signed_in = |li_at: &str| {
+            let mut s = session(li_at);
+            s.member_id = Some("ME".into());
+            s
+        };
         let me = serde_json::json!({"miniProfile": {
             "entityUrn": "urn:li:fs_miniProfile:ME", "firstName": "Ada", "lastName": "L"}});
 
@@ -438,13 +628,13 @@ mod tests {
         let refused = respond(401, serde_json::json!({})).await;
         let bad = VoyagerClient::sign_in_at(&refused.uri(), session("bad"), limits, &file).await;
         assert!(matches!(bad, Err(LinkedInError::Auth(_))));
-        assert!(Session::load(&file).ok().unwrap() == session("first"));
+        assert!(Session::load(&file).ok().unwrap() == signed_in("first"));
 
         // The refusal of those cookies does not stop others from being tried.
         let ok = respond(200, me).await;
         let name = VoyagerClient::sign_in_at(&ok.uri(), session("second"), limits, &file).await;
         assert!(name.is_ok());
-        assert!(Session::load(&file).ok().unwrap() == session("second"));
+        assert!(Session::load(&file).ok().unwrap() == signed_in("second"));
         let client = VoyagerClient::from_file(&file).unwrap();
         assert!(client.check_limits().await.is_ok());
     }
@@ -541,5 +731,203 @@ mod tests {
             }
         }
         assert_eq!(c.api_report().await.warning(), None);
+    }
+
+    /// A client with a cookies file and a known member id.
+    fn sender(server: &MockServer, dir: &tempfile::TempDir) -> VoyagerClient {
+        let mut session = Session::parse("li_at=a; JSESSIONID=b").ok().unwrap();
+        session.member_id = Some("ME".into());
+        let limits = Limits {
+            min_gap: Duration::ZERO,
+            jitter: Duration::ZERO,
+            ..Limits::default()
+        };
+        let file = dir.path().join("cookies");
+        VoyagerClient::new(&server.uri(), session, limits, Some(&file)).unwrap()
+    }
+
+    async fn sent_payloads(server: &MockServer) -> Vec<Value> {
+        let requests = server.received_requests().await.unwrap();
+        let posts = requests.iter().filter(|r| r.method.as_str() == "POST");
+        posts.map(|r| r.body_json().unwrap()).collect()
+    }
+
+    fn accepted() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"value": {
+            "entityUrn": "urn:li:msg_message:(urn:li:fsd_profile:ME,2-new)"}}))
+    }
+
+    #[tokio::test]
+    async fn sending_to_a_conversation_and_to_a_member() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/voyager/api/voyagerMessagingDashMessengerMessages"))
+            .and(query_param("action", "createMessage"))
+            .and(header("csrf-token", "b"))
+            .and(header("content-type", "text/plain;charset=UTF-8"))
+            .respond_with(accepted())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let c = sender(&server, &dir);
+        let text = "Salut « Bob » 👋\n\"ok\"";
+        let id = c.send_text(Recipient::Conversation("2-c=="), text).await;
+        assert_eq!(id.unwrap(), "2-new");
+        c.send_text(Recipient::Member("ACoBOB"), "hi")
+            .await
+            .unwrap();
+
+        let sent = sent_payloads(&server).await;
+        assert_eq!(sent[0]["message"]["body"]["text"], text);
+        assert_eq!(sent[0]["mailboxUrn"], "urn:li:fsd_profile:ME");
+        assert_eq!(
+            sent[0]["message"]["conversationUrn"],
+            "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c==)"
+        );
+        assert!(sent[0].get("hostRecipientUrns").is_none());
+        assert!(sent[0].get("conversationState").is_none());
+        assert_eq!(sent[1]["hostRecipientUrns"][0], "urn:li:fsd_profile:ACoBOB");
+        assert!(sent[1]["message"].get("conversationUrn").is_none());
+        assert_ne!(
+            sent[0]["message"]["originToken"],
+            sent[1]["message"]["originToken"]
+        );
+    }
+
+    /// Replying to a message request accepts it, until it is one no more.
+    #[tokio::test]
+    async fn a_reply_accepts_a_message_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(accepted())
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let c = sender(&server, &dir);
+        let conversation = |state: Option<&str>| Conversation {
+            entity_urn: "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-c)".into(),
+            state: state.map(str::to_string),
+            ..Default::default()
+        };
+        for state in [Some("PENDING"), None] {
+            c.remember_pending(&[conversation(state)]);
+            // Another process sends.
+            let c = sender(&server, &dir);
+            c.send_text(Recipient::Conversation("2-c"), "x")
+                .await
+                .unwrap();
+        }
+        let sent = sent_payloads(&server).await;
+        assert_eq!(sent[0]["conversationState"], "ACCEPTED");
+        assert!(sent[1].get("conversationState").is_none());
+    }
+
+    /// The user must know whether the message left, and it is never sent
+    /// twice by itself.
+    #[tokio::test]
+    async fn every_answer_to_a_message_is_classified() {
+        for status in [302, 400, 401, 403, 404, 422, 429, 500, 503, 999] {
+            let server = MockServer::start().await;
+            let body = serde_json::json!({"code": "NOT_ALLOWED", "message": "Jane Doe"});
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let c = sender(&server, &dir);
+            let to = Recipient::Conversation("2-c");
+            let err = c.send_text(to, "x").await.unwrap_err();
+            let expected = match status {
+                302 | 401 => matches!(err, LinkedInError::Auth(_)),
+                429 | 999 => matches!(err, LinkedInError::Throttled),
+                500 | 503 => matches!(err, LinkedInError::Unconfirmed(_)),
+                _ => matches!(&err, LinkedInError::Rejected(e) if e.contains("NOT_ALLOWED")),
+            };
+            assert!(expected, "{status}: {err:?}");
+            assert!(!err.to_string().contains("Jane"));
+            // Only these say something about the session or the limits.
+            let blocked = c.check_limits().await.is_err();
+            assert_eq!(blocked, matches!(status, 302 | 401 | 429 | 999), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_unconfirmed_and_no_connection_is_not_sent() {
+        // Accepts the request, then hangs up without an answer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let hang_up = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 1024]).await;
+        });
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = sender(&server, &dir);
+        c.base_url = address;
+        let to = Recipient::Conversation("2-c");
+        let lost = c.send_text(to, "x").await;
+        assert!(
+            matches!(lost, Err(LinkedInError::Unconfirmed(_))),
+            "{lost:?}"
+        );
+        hang_up.await.unwrap();
+        // Nobody listens any more.
+        let refused = c.send_text(to, "x").await;
+        assert!(
+            matches!(refused, Err(LinkedInError::Connection(_))),
+            "{refused:?}"
+        );
+    }
+
+    /// Once LinkedIn accepted it, a message is reported as sent even when
+    /// the answer is not understood; otherwise the user would send it again.
+    #[tokio::test]
+    async fn an_unknown_answer_still_means_sent() {
+        for body in ["{}", "not json", "{\"value\": {\"id\": 1}}"] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(201).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let c = sender(&server, &dir);
+            let id = c.send_text(Recipient::Conversation("2-c"), "x").await;
+            assert!(!id.unwrap().is_empty());
+            let report = c.api_report().await;
+            assert!(report.warning().is_some() && !report.is_breaking());
+        }
+    }
+
+    /// A session set up before void could send has no member id yet.
+    #[tokio::test]
+    async fn the_member_id_is_asked_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/voyager/api/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"miniProfile": {"entityUrn": "urn:li:fs_miniProfile:ME"}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(accepted())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let c = sender(&server, &dir);
+        c.state.lock().await.session.member_id = None;
+        for _ in 0..2 {
+            c.send_text(Recipient::Conversation("2-c"), "x")
+                .await
+                .unwrap();
+        }
+        let sent = sent_payloads(&server).await;
+        assert_eq!(sent[1]["mailboxUrn"], "urn:li:fsd_profile:ME");
     }
 }

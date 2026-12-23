@@ -10,7 +10,7 @@ use void_core::connector::Connector;
 
 use super::{ConnectorPlugin, ReauthFuture, ReplyIdStyle, SetupCtx};
 
-/// `mode = "browser"`: the read-only connector without Unipile.
+/// `mode = "browser"`: the connector without Unipile.
 const MODE: &str = "mode";
 const BROWSER_MODE: &str = "browser";
 
@@ -108,7 +108,7 @@ pub(crate) fn build_linkedin(
 ) -> anyhow::Result<void_linkedin::connector::LinkedInConnector> {
     if is_browser_mode(&connection.settings) {
         anyhow::bail!(
-            "LinkedIn connection '{}' is read-only (beta) and cannot download attachments yet",
+            "LinkedIn connection '{}' uses a browser session (beta) and cannot download attachments yet",
             connection.id
         );
     }
@@ -166,7 +166,7 @@ fn parse_settings(table: &toml::Table) -> anyhow::Result<()> {
 
 fn show_config(table: &toml::Table, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
     if is_browser_mode(table) {
-        writeln!(out, "    mode:       browser session (beta, read-only)")?;
+        writeln!(out, "    mode:       browser session (beta)")?;
     }
     if let Some(key) = settings_str(table, "api_key") {
         writeln!(out, "    api_key:    {}", redact_token(key))?;

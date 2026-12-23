@@ -91,6 +91,7 @@ pub(super) const CONVERSATION: &[Field] = &[
     field("entityUrn", Urn("urn:li:msg_conversation:("), Required),
     field("lastActivityAt", Millis, Required),
     field("title", Str, Optional),
+    field("state", Str, Optional),
     field("groupChat", Bool, Common),
     field("read", Bool, Common),
     field("unreadCount", Number, Common),
@@ -181,6 +182,11 @@ pub(super) const ME: &[Field] = &[
     ),
     field("miniProfile.firstName", Str, Common),
     field("miniProfile.lastName", Str, Common),
+];
+
+pub(super) const SENT: &[Field] = &[
+    field("value", Object, Required),
+    field("value.entityUrn", Urn("urn:li:msg_message:("), Required),
 ];
 
 /// Values void gives a meaning to; another one may need handling.

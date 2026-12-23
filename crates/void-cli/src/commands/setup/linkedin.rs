@@ -21,10 +21,10 @@ pub(crate) async fn setup_linkedin(
 ) -> anyhow::Result<()> {
     ui::service(void_linkedin::CONNECTOR_ID, "💼  LINKEDIN")?;
     let choice = select(
-        "How should void read LinkedIn?",
+        "How should void use LinkedIn?",
         &[
-            "With your browser session (beta): free, read-only, against LinkedIn's rules",
-            "Through Unipile: paid, also sends, files and post comments",
+            "With your browser session (beta): free, text messages only, against LinkedIn's rules",
+            "Through Unipile: paid, also files and post comments",
         ],
     )?;
     if choice == 0 {
@@ -40,7 +40,7 @@ async fn setup_browser(
     add_only: bool,
 ) -> anyhow::Result<()> {
     say!();
-    say!("void will read your messages as your browser does. LinkedIn does not allow it");
+    say!("void will read and send messages as your browser does. LinkedIn does not allow it");
     say!("and may restrict your account. void makes few, spaced requests to lower the");
     say!("risk, but cannot remove it.");
     if !confirm("Continue?")? {

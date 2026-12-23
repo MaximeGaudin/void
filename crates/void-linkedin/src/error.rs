@@ -16,6 +16,12 @@ pub enum LinkedInError {
     /// A response is not what void knows; see `voyager::ApiReport`.
     #[error("LinkedIn changed its API ({0}): update void")]
     ApiChanged(String),
+    /// LinkedIn answered that it did not send the message.
+    #[error("LinkedIn did not send the message ({0})")]
+    Rejected(String),
+    /// The connection failed once the message was on its way.
+    #[error("no confirmation from LinkedIn ({0}): the message may have been sent, check on linkedin.com before sending it again")]
+    Unconfirmed(String),
     /// void's own limits: the request was not made.
     #[error("no LinkedIn request for {} min: {reason}", wait.as_secs() / 60 + 1)]
     Paused {

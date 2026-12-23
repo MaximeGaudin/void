@@ -1,4 +1,4 @@
-//! Beta: read-only LinkedIn connector on LinkedIn's own web API, without Unipile.
+//! Beta: LinkedIn connector on LinkedIn's own web API, without Unipile.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use void_core::models::{
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
 
 use crate::error::LinkedInError;
-use crate::voyager::{self, random_up_to, ApiReport, VoyagerClient};
+use crate::voyager::{self, random_up_to, ApiReport, Recipient, VoyagerClient};
 use crate::CONNECTOR_ID;
 
 /// The inbox is never polled more often than this, whatever the config says.
@@ -28,8 +28,6 @@ const WATERMARK_KEY: &str = "linkedin_native_after_ms";
 const BACKFILL_KEY: &str = "linkedin_native_backfill_done";
 const OVERLAP_MS: i64 = 5 * 60 * 1000;
 const DAY_MS: i64 = 24 * 3600 * 1000;
-
-const READ_ONLY: &str = "this LinkedIn connection is read-only (beta): reply on linkedin.com";
 
 pub struct NativeLinkedInConnector {
     connection_id: String,
@@ -68,7 +66,7 @@ impl Connector for NativeLinkedInConnector {
 
     async fn authenticate(&mut self) -> anyhow::Result<()> {
         let me = VoyagerClient::from_file(&self.cookies_file)?.me().await?;
-        eprintln!("  ✓ LinkedIn session of {} (beta, read-only)", me.name());
+        eprintln!("  ✓ LinkedIn session of {} (beta)", me.name());
         Ok(())
     }
 
@@ -128,7 +126,7 @@ impl Connector for NativeLinkedInConnector {
             &self.connection_id,
             ConnectorType::from_static(CONNECTOR_ID),
             &self.health,
-            "beta, read-only; LinkedIn cookies found",
+            "beta; LinkedIn cookies found",
         );
         if let Err(e) = checked {
             status.ok = false;
@@ -142,17 +140,48 @@ impl Connector for NativeLinkedInConnector {
         Ok(status)
     }
 
-    async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
-        anyhow::bail!(READ_ONLY)
+    async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
+        let prefix = format!("linkedin_{}_", self.connection_id);
+        let recipient = match to.strip_prefix(&prefix) {
+            Some(id) => Recipient::Conversation(id),
+            None if to.starts_with("2-") => Recipient::Conversation(to),
+            None if to.starts_with("ACo") => Recipient::Member(to),
+            None => anyhow::bail!(
+                "unknown LinkedIn recipient: use a conversation, or a member id (ACo...)"
+            ),
+        };
+        self.send(recipient, &content).await
     }
 
+    /// LinkedIn's own replies to one message are not supported: the text is
+    /// sent in its conversation.
     async fn reply(
         &self,
-        _message_id: &str,
-        _content: MessageContent,
+        message_id: &str,
+        content: MessageContent,
         _in_thread: bool,
     ) -> anyhow::Result<String> {
-        anyhow::bail!(READ_ONLY)
+        let (conversation, _) = void_core::models::parse_reply_id(message_id)?;
+        let id = super::send::chat_id_from_conv_external(&self.connection_id, &conversation)?;
+        self.send(Recipient::Conversation(&id), &content).await
+    }
+}
+
+impl NativeLinkedInConnector {
+    async fn send(
+        &self,
+        recipient: Recipient<'_>,
+        content: &MessageContent,
+    ) -> anyhow::Result<String> {
+        if super::send::file_path_for_message_content(content).is_some() {
+            anyhow::bail!("LinkedIn through a browser session (beta) cannot send files yet");
+        }
+        let text = content.text();
+        if text.trim().is_empty() {
+            anyhow::bail!("the message is empty");
+        }
+        let client = VoyagerClient::from_file(&self.cookies_file)?;
+        Ok(client.send_text(recipient, text).await?)
     }
 }
 
@@ -562,13 +591,38 @@ mod tests {
         assert!(client.api_report().await.is_breaking());
     }
 
+    /// Refused before any request: there are no cookies to make one with.
     #[tokio::test]
-    async fn it_does_not_send() {
+    async fn what_cannot_be_sent_is_refused_first() {
         let c = NativeLinkedInConnector::new("li", Path::new("/nonexistent"), 60, 15);
         assert_eq!(c.poll_interval.as_secs(), MIN_POLL_INTERVAL_SECS);
-        let content = MessageContent::from_text("hi");
-        assert!(c.send_message("ACo1", content.clone()).await.is_err());
-        assert!(c.reply("a:b", content, false).await.is_err());
         assert!(!c.health_check().await.unwrap().ok);
+        let file = MessageContent::File {
+            path: "/tmp/cv.pdf".into(),
+            caption: None,
+            mime_type: None,
+            subject: None,
+            append_signature: false,
+            signature_from: None,
+            cc: None,
+            bcc: None,
+        };
+        let text = MessageContent::from_text;
+        for (to, content, expected) in [
+            ("2-c", file, "cannot send files"),
+            ("2-c", text("  "), "empty"),
+            ("Bob", text("hi"), "unknown LinkedIn recipient"),
+            // Valid ones get as far as the cookies.
+            ("2-c", text("hi"), "cookies file"),
+            ("ACoBOB", text("hi"), "cookies file"),
+            ("linkedin_li_2-c", text("hi"), "cookies file"),
+        ] {
+            let err = c.send_message(to, content).await.unwrap_err().to_string();
+            assert!(err.contains(expected), "{to}: {err}");
+        }
+        let reply = |id| c.reply(id, text("hi"), false);
+        let err = reply("linkedin_li_2-c:linkedin_li_2-m").await.unwrap_err();
+        assert!(err.to_string().contains("cookies file"));
+        assert!(reply("linkedin_other_2-c:m").await.is_err());
     }
 }
