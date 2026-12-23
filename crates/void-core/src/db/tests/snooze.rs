@@ -202,6 +202,25 @@ fn a_snooze_follows_a_message_that_changes_group() {
     }
 }
 
+/// A snooze that a deleted message alone would keep is over.
+#[test]
+fn a_group_left_with_deleted_messages_only_loses_its_snooze() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c1", "test-slack", "C1"))
+        .unwrap();
+    let message = |id: &str, ctx| in_context(make_message(id, "c1", "test-slack", id, 1_000), ctx);
+    for id in ["m1", "m2"] {
+        db.upsert_message(&message(id, "hour")).unwrap();
+    }
+    db.archive_until(&message("m2", "hour"), 2_000, 5_000)
+        .unwrap();
+    db.mark_message_deleted("m1", 3_000).unwrap();
+    db.upsert_message(&message("m2", "thread")).unwrap();
+    let left = db.list_active_snoozes().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].group_key, "ctx:thread");
+}
+
 /// A reply in the thread the snoozed message started wakes it.
 #[test]
 fn a_reply_in_the_new_thread_interrupts_the_snooze() {

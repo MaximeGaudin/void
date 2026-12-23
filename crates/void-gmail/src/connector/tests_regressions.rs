@@ -1570,3 +1570,48 @@ async fn a_cut_answer_is_transient_and_a_malformed_one_is_not() {
     let malformed = answer_error("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n<html").await;
     assert!(!super::sync::is_transient(&malformed), "{malformed:?}");
 }
+
+// R3-CO-8: a token that Google refuses before its expiry (revoked, or the clock
+// of the machine is late) is renewed. It was read again from memory, then from
+// the token file, for up to an hour.
+#[tokio::test]
+async fn a_token_refused_before_its_expiry_is_renewed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(google_error(401, "authError", "Invalid Credentials"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ya29.new", "expires_in": 3600})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let store = tempfile::tempdir().unwrap();
+    let creds = store.path().join("creds.json");
+    let app = serde_json::json!({"installed": {
+        "client_id": "c", "client_secret": "s", "auth_uri": "https://a.example",
+        "token_uri": format!("{}/token", server.uri())}});
+    std::fs::write(&creds, app.to_string()).unwrap();
+    let c = connector(&server, store.path());
+    crate::auth::TokenCache {
+        access_token: "ya29.old".into(),
+        refresh_token: Some("1//r".into()),
+        expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+    }
+    .save(&c.token_path())
+    .unwrap();
+    let token = || async {
+        let file = c.token_path();
+        let token = c.token.get(&c.http, &file, "gmail", creds.to_str());
+        token.await.unwrap()
+    };
+    assert_eq!(token().await, "ya29.old");
+
+    let db = Database::open_in_memory().unwrap();
+    db.set_sync_state("gmail", "history_id", "100").unwrap();
+    c.sync_then_refresh(&db, &mut super::sync::Refresh::done())
+        .await;
+    assert_eq!(token().await, "ya29.new");
+    assert_eq!(token().await, "ya29.new");
+}

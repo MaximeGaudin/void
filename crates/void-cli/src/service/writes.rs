@@ -1275,7 +1275,7 @@ fn warn_if_no_daemon(store_path: &Path) {
     if !is_daemon_running(store_path) {
         eprintln!(
             "warning: the sync daemon is not running. Snoozed messages come back only while \
-             `void sync --daemon` runs."
+             `void sync start --daemon` runs."
         );
     }
 }
@@ -1504,7 +1504,7 @@ impl RemoteUpdate {
         let missing = if is_daemon_running(store_path) {
             ""
         } else {
-            ", but it is not running: start it with `void sync --daemon`"
+            ", but it is not running: start it with `void sync start --daemon`"
         };
         Some(format!(
             "{reason}; `void sync` makes the change later{missing}"

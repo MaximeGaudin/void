@@ -19,9 +19,9 @@ const SUPERVISOR_RESTART: Duration = Duration::from_secs(15);
 const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// Environment variable naming the file the daemon child writes once it is
-/// up (lock taken, connections checked). Internal to `sync --daemon`.
+/// up (lock taken, connections checked). Internal to `sync start --daemon`.
 const READY_FILE_ENV: &str = "VOID_DAEMON_READY_FILE";
-/// How long `sync --daemon` waits for the child to come up: health checks
+/// How long `sync start --daemon` waits for the child to come up: health checks
 /// can involve several network round trips.
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 const READY_POLL: Duration = Duration::from_millis(100);
@@ -179,7 +179,7 @@ const SYSTEMD: &str = "systemd";
 const UNKNOWN_SUPERVISOR: &str = "its supervisor";
 
 /// What may start the daemon `pid` again when it exits. `None` for the
-/// detached child of `void sync --daemon`, which nothing restarts.
+/// detached child of `void sync start --daemon`, which nothing restarts.
 fn supervisor_of(pid: u32) -> Option<&'static str> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let Ok(mut system) = System::new() else {
@@ -281,7 +281,7 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
             .map(|pid| format!("pid {pid}"))
             .unwrap_or_else(|| "unknown pid".into());
         anyhow::bail!(
-            "Sync daemon already running ({pid}).\nUse --restart to stop it and start a new one, or `void sync --stop` to stop it."
+            "Sync daemon already running ({pid}).\nUse `void sync restart --daemon` to stop it and start a new one, or `void sync stop` to stop it."
         );
     }
 
@@ -399,7 +399,7 @@ fn log_tail(log_path: &Path, from: u64, lines: usize) -> String {
 }
 
 /// Called by the daemon child once it is running: lets the parent `void
-/// sync --daemon` report success (CLI-08). No-op for a foreground sync.
+/// sync start --daemon` report success (CLI-08). No-op for a foreground sync.
 pub(super) fn signal_ready() {
     if let Some(path) = std::env::var_os(READY_FILE_ENV) {
         if let Err(e) = std::fs::write(&path, std::process::id().to_string()) {

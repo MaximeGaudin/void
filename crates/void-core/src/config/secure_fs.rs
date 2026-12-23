@@ -14,7 +14,7 @@ use std::path::Path;
 /// permissions *before* any secret touches a visible path, then atomically
 /// renamed into place. The parent directory is created if needed and, on Unix,
 /// restricted to `0700` (best effort). When `path` is a symbolic link, the file
-/// it points to is replaced and the link stays.
+/// it points to is replaced and the link stays; a link to nothing is an error.
 pub fn write_secure(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -25,10 +25,24 @@ pub fn write_secure(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
 
     // Renaming over a link would replace it: a config kept in a dotfiles
     // repository would silently leave it.
-    let linked = std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_symlink())
-        .then(|| std::fs::canonicalize(path).ok())
-        .flatten();
+    let linked = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        // Nor when the repository is on a volume that is not mounted now.
+        let target = std::fs::canonicalize(path).map_err(|e| {
+            let to = std::fs::read_link(path).unwrap_or_default();
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{} is a link to {}, which cannot be opened: {e}. Make that file available, \
+                     or remove the link",
+                    path.display(),
+                    to.display()
+                ),
+            )
+        })?;
+        Some(target)
+    } else {
+        None
+    };
     let path = linked.as_deref().unwrap_or(path);
 
     let file_name = path
@@ -128,6 +142,16 @@ mod tests {
         let mode = |p| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&target), 0o600);
         assert_eq!(mode(&target_dir), 0o755, "not void's directory");
+    }
+
+    #[test]
+    fn write_secure_keeps_a_link_to_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("volume/void.toml", &link).unwrap();
+        let error = write_secure(&link, "new").unwrap_err().to_string();
+        assert!(error.contains("is a link to volume/void.toml"), "{error}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
     }
 
     #[test]

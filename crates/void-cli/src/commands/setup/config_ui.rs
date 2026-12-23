@@ -54,14 +54,14 @@ pub(crate) fn edit_config_file(
     previous: &VoidConfig,
 ) -> anyhow::Result<VoidConfig> {
     let edit_path = edit_copy_path(config_path);
-    let original = std::fs::read(config_path).unwrap_or_default();
+    let original = std::fs::read_to_string(config_path).unwrap_or_default();
     void_core::config::write_secure(&edit_path, &original)?;
 
     let result = loop {
         if let Err(e) = run_editor(&edit_path) {
             break Err(e);
         }
-        match apply_edited_config(config_path, &edit_path) {
+        match apply_edited_config(config_path, &original, &edit_path) {
             Ok(cfg) => break Ok(cfg),
             Err(e) => {
                 say!();
@@ -132,12 +132,18 @@ fn editor_command(editor: &str) -> std::process::Command {
     }
 }
 
-/// Parse the edited copy; only if it is a valid config, move it over
-/// `config_path`. On error `config_path` is left byte-for-byte unchanged.
-pub(crate) fn apply_edited_config(config_path: &Path, edited: &Path) -> anyhow::Result<VoidConfig> {
-    let cfg = VoidConfig::load(edited)?;
+/// Parse the edited copy of `original`; only if it is a valid config, move it
+/// over `config_path`. On error `config_path` is left byte-for-byte unchanged.
+pub(crate) fn apply_edited_config(
+    config_path: &Path,
+    original: &str,
+    edited: &Path,
+) -> anyhow::Result<VoidConfig> {
+    // For its migrations of former settings.
+    VoidConfig::load(edited)?;
     // Not a rename: it would replace a `config_path` that is a link.
-    void_core::config::write_secure(config_path, std::fs::read(edited)?)?;
+    let text = std::fs::read_to_string(edited)?;
+    let cfg = VoidConfig::replace_edited(config_path, original, &text)?;
     let _ = std::fs::remove_file(edited);
     Ok(cfg)
 }
@@ -173,7 +179,7 @@ mod tests {
         let edited = edit_copy_path(&link);
         std::fs::write(&edited, "[sync]\nretention_days = 3\n").unwrap();
 
-        let cfg = apply_edited_config(&link, &edited).unwrap();
+        let cfg = apply_edited_config(&link, "", &edited).unwrap();
         assert_eq!(cfg.sync.retention_days(), 3);
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert!(std::fs::read_to_string(&target).unwrap().contains("= 3"));
@@ -189,8 +195,36 @@ mod tests {
         let edited = dir.path().join("edit.toml");
         std::fs::write(&edited, "[[connections]\nid = \"slack\"\n").unwrap();
 
-        assert!(apply_edited_config(&config, &edited).is_err());
+        assert!(apply_edited_config(&config, "", &edited).is_err());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), good);
+    }
+
+    /// The daemon stores the new token of Slack, whose former one is void.
+    #[test]
+    fn an_edit_keeps_what_the_daemon_wrote_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let slack = |token: &str, more: &str| {
+            format!(
+                "# mine\n[[connections]]\nid = \"s\"\ntype = \"slack\"\napp_token = \"xapp\"\n\
+                 user_token = \"xoxp\"\nconfig_refresh_token = \"{token}\"\n{more}"
+            )
+        };
+        std::fs::write(&config, slack("xoxe-2", "")).unwrap();
+        let edited = dir.path().join("edit.toml");
+        let more = "exclude_channels = [\"noise\"] # loud\n";
+        std::fs::write(&edited, slack("xoxe-1", more)).unwrap();
+
+        let cfg = apply_edited_config(&config, &slack("xoxe-1", ""), &edited).unwrap();
+        let written = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(written, slack("xoxe-2", more));
+        let token = cfg.connections[0].settings["config_refresh_token"].as_str();
+        assert_eq!(token, Some("xoxe-2"));
+
+        // Nor does it bring back a connection that was removed.
+        std::fs::write(&edited, "# none\n").unwrap();
+        apply_edited_config(&config, &slack("xoxe-1", ""), &edited).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "# none\n");
     }
 
     #[test]
@@ -205,7 +239,7 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = apply_edited_config(&config, &edited).unwrap();
+        let cfg = apply_edited_config(&config, "", &edited).unwrap();
         assert_eq!(cfg.connections.len(), 1);
         assert!(std::fs::read_to_string(&config)
             .unwrap()

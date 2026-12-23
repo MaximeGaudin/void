@@ -101,6 +101,7 @@ impl GmailConnector {
                 arrived
             }
             Err(e) => {
+                self.note_refusal(&e);
                 error!(connection_id = %self.config_id, "incremental sync error: {e}");
                 refresh.history_failures += 1;
                 0
@@ -111,7 +112,10 @@ impl GmailConnector {
         {
             match self.refresh_inbox(db).await {
                 Ok(()) => *refresh = Refresh::done(),
-                Err(e) => error!(connection_id = %self.config_id, "inbox refresh failed: {e}"),
+                Err(e) => {
+                    self.note_refusal(&e);
+                    error!(connection_id = %self.config_id, "inbox refresh failed: {e}");
+                }
             }
         }
         arrived
@@ -232,7 +236,7 @@ impl GmailConnector {
         while let Some((msg_id, mut result)) = fetched.next().await {
             if result.as_ref().is_err_and(is_unauthorized) {
                 if renewed.is_none() {
-                    self.invalidate_token();
+                    self.token.refused();
                     match self.get_client().await {
                         Ok(fresh) => {
                             info!(config_id = %self.config_id, "access token expired mid-refresh, renewed");

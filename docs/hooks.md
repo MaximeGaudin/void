@@ -100,7 +100,7 @@ The result is checked as a whole, with the rules of `create`, before the file is
 
 A newly stored message does **not** fire `new_message` hooks when:
 
-- it is older than the hook's `max_message_age_secs` (default 3600 s = 1 hour; `0` accepts any age). This keeps history backfills (first sync, `void sync --clear`, a new account) and long catch-ups from starting one agent per old message. Raise it for feeds whose items are already old when they are first seen (Hacker News, GitHub, Circleback notes);
+- it is older than the hook's `max_message_age_secs` (default 3600 s = 1 hour; `0` accepts any age). This keeps history backfills (first sync, `void sync clear`, a new account) and long catch-ups from starting one agent per old message. Raise it for feeds whose items are already old when they are first seen (Hacker News, GitHub, Circleback notes);
 - the account sent it (`is_from_me` is `true`: your own messages from any device, including a hook agent's own replies). On LinkedIn, earlier versions could not tell: a hook that reacted to your own messages or comments no longer does. A message whose `is_from_me` is `null` does run hooks;
 - its conversation is muted (`void mute`, `ignore_conversations`);
 - it is already [deleted](commands.md#edited-and-deleted-messages) on its service;

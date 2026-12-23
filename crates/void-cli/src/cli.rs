@@ -256,6 +256,20 @@ fn client_resolved_times(cmd: &Command) -> anyhow::Result<Vec<(&'static str, Str
     Ok(out)
 }
 
+/// `args`, those of `cmd`, for the server of a remote store. Local times are
+/// resolved here: the server may not share the time zone of this machine.
+fn args_for_server(cmd: &Command, args: &[String]) -> anyhow::Result<Vec<String>> {
+    use commands::calendar::{self, CalendarCommand};
+    let times = client_resolved_times(cmd)?;
+    let mut args = commands::time_args::rewrite_flag_values(args, &times);
+    if let Command::Calendar(calendar) = cmd {
+        if let Some(CalendarCommand::List(list)) = &calendar.command {
+            args = calendar::list::with_client_window(args, list)?;
+        }
+    }
+    Ok(crate::service::attach::proxied_args(cmd, args))
+}
+
 /// The error clap gave when it required a recipient for every connector;
 /// `--via ntfy` can do without one, which clap cannot express.
 fn missing_send_recipient() -> clap::Error {
@@ -378,13 +392,7 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
                     crate::service::guard::check_before_proxy(context::config(), &agent, action)?;
                 }
                 crate::service::guard::check_hook_before_proxy(&agent, cmd)?;
-                // Local times are resolved on the client, whose time zone
-                // the remote host may not share.
-                let times = client_resolved_times(cmd)?;
-                context::proxy_current_command(|args| {
-                    let args = commands::time_args::rewrite_flag_values(args, &times);
-                    crate::service::attach::proxied_args(cmd, args)
-                })?;
+                context::proxy_current_command(|args| args_for_server(cmd, args))?;
             }
         }
     }
@@ -1844,9 +1852,8 @@ mod tests {
     fn rewritten(args: &[&str]) -> Vec<String> {
         let cli = parse(args);
         let cmd = cli.command.as_ref().expect("command");
-        let times = client_resolved_times(cmd).expect("times resolve");
         let argv: Vec<String> = args[1..].iter().map(|s| s.to_string()).collect();
-        commands::time_args::rewrite_flag_values(&argv, &times)
+        args_for_server(cmd, &argv).expect("times resolve")
     }
 
     fn value_after<'a>(argv: &'a [String], flag: &str) -> &'a str {
@@ -2032,6 +2039,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(remote.timestamp(), expected);
+    }
+
+    /// Also the day that is not given: today is that of the client.
+    #[test]
+    fn calendar_list_refresh_forwards_its_days_as_instants() {
+        let bounds = |date| commands::time_args::day_bounds(&chrono::Local, date).unwrap();
+        let today = chrono::Local::now().date_naive();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
+        let next = day.succ_opt().unwrap();
+        for (given, (from, to)) in [
+            (&[][..], bounds(today)),
+            (&["-d", "2026-03-31"], bounds(day)),
+            (&["-d2026-03-31"], bounds(day)),
+            (&["--day=2026-03-31"], bounds(day)),
+            (
+                &["--from", "2026-03-31", "--to=2026-04-01"],
+                (bounds(day).0, bounds(next).1),
+            ),
+        ] {
+            let list = ["void", "calendar", "list", "--refresh"];
+            let argv = rewritten(&[&list[..], given, &["--connection", "work"]].concat());
+            let window = ["--from", &from.to_string(), "--to", &to.to_string()];
+            let kept = ["calendar", "list", "--refresh", "--connection", "work"];
+            assert_eq!(argv, [&kept[..], &window].concat(), "{given:?}");
+        }
+        let week = rewritten(&["void", "calendar", "list", "--week", "--refresh"]);
+        assert!(!week.contains(&"--week".to_string()), "{week:?}");
+        let at = |flag| value_after(&week, flag).parse::<i64>().unwrap();
+        assert!((6..=8).contains(&((at("--to") - at("--from")) / 86_400)));
     }
 
     #[test]

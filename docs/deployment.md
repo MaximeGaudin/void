@@ -27,9 +27,9 @@ your machine
 ```
 
 ```bash
-void setup            # connect your accounts
-void sync --daemon    # start the daemon
-void inbox            # instant, offline-capable reads
+void setup                  # connect your accounts
+void sync start --daemon    # start the daemon
+void inbox                  # instant, offline-capable reads
 ```
 
 **Strengths**
@@ -57,7 +57,7 @@ server (always on)                                  laptop(s)
                     └──► WhatsApp, Slack, Gmail, ...
 ```
 
-On the server, configure and run `void` exactly as in local mode (`void setup`, `void sync --daemon`). On each laptop, the entire client config is:
+On the server, configure and run `void` exactly as in local mode (`void setup`, `void sync start --daemon`). On each laptop, the entire client config is:
 
 ```toml
 # ~/.config/void/config.toml
@@ -165,7 +165,7 @@ Removing `push_url` / `push_listen` turns push off; at the next start the daemon
 Nothing about the data layout changes between modes — a server is just a machine in local mode that happens to never sleep.
 
 1. Install `void` on the server and run `void setup` there (or copy your existing `~/.config/void/` and `~/.local/share/void/` over).
-2. Start the daemon: `void sync --daemon`.
+2. Start the daemon: `void sync start --daemon`.
 3. On your laptop, replace your config with the remote client profile above. Your local database and credentials are no longer used; remove them when you're confident.
 
 To go back, point your laptop's config at `mode = "local"` again and restart a local daemon.

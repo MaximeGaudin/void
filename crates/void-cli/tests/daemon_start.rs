@@ -1,4 +1,4 @@
-//! `void sync --daemon` reports a child that fails to start (CLI-08).
+//! `void sync start --daemon` reports a child that fails to start (CLI-08).
 //!
 //! The configs used here make the child stop before it builds any
 //! connector, so nothing touches the network and no daemon is left running.
