@@ -59,6 +59,8 @@ Built-in OAuth2 credentials are included — **no Google Cloud setup required**:
 
 Gmail and Calendar share the same OAuth credentials, so adding the second one after the first is instant. By default Calendar syncs your primary calendar; list more with `calendar_ids`. The daemon polls Calendar every `calendar_poll_interval_secs` (default 60 s); `void calendar list --refresh` asks for changes right before reading.
 
+A daemon reachable from the internet (a [remote-store server](deployment.md#calendar-push-notifications-optional) behind a reverse proxy) can instead be notified by Google within seconds of a change: set `push_url` and `push_listen` on the Calendar connection. Off by default; see [Calendar push notifications](deployment.md#calendar-push-notifications-optional) for the HTTPS, domain and proxy requirements.
+
 Calendar keeps a window of events from 30 days ago to 90 days ahead, with recurring meetings expanded into one event per occurrence. Changes are picked up with `syncToken` polling, and the window rolls forward automatically when less than 60 days are left, so unchanged recurring meetings keep appearing.
 
 Gmail is polled every `gmail_poll_interval_secs` (default 30 s). For five minutes after new mail arrives the daemon polls every 15 s (never slower than the configured period), so a back-and-forth conversation shows up quickly. Gmail offers no push channel a local daemon can use without a public endpoint or a Google Cloud Pub/Sub project.

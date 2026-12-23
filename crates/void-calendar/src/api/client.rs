@@ -1,6 +1,6 @@
 use crate::api::types::{
     CalendarListResponse, EventListResponse, FreeBusyResponse, GoogleCalendarEvent,
-    InsertEventRequest, UpdateEventRequest,
+    InsertEventRequest, UpdateEventRequest, WatchChannel, WatchRequest,
 };
 use crate::error::CalendarError;
 use tracing::debug;
@@ -354,6 +354,58 @@ impl CalendarApiClient {
         self.send_ok(req).await?;
         debug!(event_id, "calendar: delete_event ok");
         Ok(())
+    }
+}
+
+impl CalendarApiClient {
+    /// `events.watch`: ask Google to POST to `address` whenever an event of
+    /// `calendar_id` changes. `channel_id` and `token` are ours (random); Google
+    /// echoes them in the `X-Goog-Channel-ID` / `X-Goog-Channel-Token` headers
+    /// of every notification.
+    ///
+    /// Sent at most once (a repeat would open a second channel, or be
+    /// refused as a duplicate id): retried only when Google did not process it.
+    pub async fn watch_events(
+        &self,
+        calendar_id: &str,
+        channel_id: &str,
+        token: &str,
+        address: &str,
+    ) -> Result<WatchChannel, CalendarError> {
+        debug!(calendar_id, channel_id, "calendar: watch_events");
+        let body = WatchRequest {
+            id: channel_id,
+            kind: "web_hook",
+            address,
+            token,
+        };
+        let url = format!("{}/watch", self.events_url(calendar_id));
+        let resp: WatchChannel = self
+            .send_ok_once(self.http.post(url).json(&body))
+            .await?
+            .json()
+            .await?;
+        debug!(calendar_id, expiration = ?resp.expiration, "calendar: watch_events ok");
+        Ok(resp)
+    }
+
+    /// `channels.stop`: end a notification channel. Google answers 404 for
+    /// a channel that already expired; that counts as stopped.
+    pub async fn stop_channel(
+        &self,
+        channel_id: &str,
+        resource_id: &str,
+    ) -> Result<(), CalendarError> {
+        debug!(channel_id, "calendar: stop_channel");
+        let body = serde_json::json!({ "id": channel_id, "resourceId": resource_id });
+        match self
+            .send_ok(self.http.post(self.url("channels/stop")).json(&body))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 

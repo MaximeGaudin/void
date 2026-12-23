@@ -41,6 +41,10 @@ pub struct CalendarConnector {
     pub(crate) http: reqwest::Client,
     /// The current access token, reused until a minute before it expires.
     pub(crate) token: std::sync::Mutex<Option<void_gmail::auth::TokenCache>>,
+    /// Push notifications (`events.watch`); `None` (the default) polls only.
+    pub(crate) push: Option<super::push::PushConfig>,
+    /// Push channels the notification listener accepts.
+    pub(crate) push_channels: super::push::Registry,
     /// Test-only: point API calls at a mock server instead of Google,
     /// skipping the token cache.
     #[cfg(test)]
@@ -67,9 +71,17 @@ impl CalendarConnector {
             poll_interval_secs,
             http: void_gmail::api::build_http_client(),
             token: std::sync::Mutex::new(None),
+            push: None,
+            push_channels: Default::default(),
             #[cfg(test)]
             api_base_url: None,
         }
+    }
+
+    /// Turn on push notifications (see [`super::PushConfig`]).
+    pub fn with_push(mut self, push: Option<super::PushConfig>) -> Self {
+        self.push = push;
+        self
     }
 
     /// Test-only: send every API call to `base_url` with a dummy token.

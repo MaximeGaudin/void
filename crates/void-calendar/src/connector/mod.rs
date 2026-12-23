@@ -4,6 +4,7 @@ mod attendees;
 mod connector_trait;
 mod events;
 mod mapping;
+mod push;
 mod sync_ops;
 mod types;
 
@@ -14,6 +15,7 @@ mod tests;
 pub const SCOPES: &str = "https://www.googleapis.com/auth/calendar.readonly \
                           https://www.googleapis.com/auth/calendar.events";
 
+pub use push::PushConfig;
 pub use types::{CalendarConnector, CreateEventParams, UpdateEventParams};
 
 /// The OAuth token file of a Calendar connection. It used to be
@@ -46,5 +48,7 @@ pub fn migrate_legacy_token(store_path: &std::path::Path, connection_id: &str) {
         }
     }
 }
+#[cfg(test)]
+mod tests_push;
 #[cfg(test)]
 mod tests_regressions;

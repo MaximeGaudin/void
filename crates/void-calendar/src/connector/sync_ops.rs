@@ -445,9 +445,24 @@ impl CalendarConnector {
     }
 
     pub(crate) async fn incremental_sync(&self, db: &Database) -> anyhow::Result<()> {
+        let all: Vec<&str> = self.calendar_ids.iter().map(String::as_str).collect();
+        self.sync_calendars(db, &all).await
+    }
+
+    /// [`Self::incremental_sync`] restricted to `cal_ids` (a push
+    /// notification names one calendar). Ids not configured are skipped.
+    pub(crate) async fn sync_calendars(
+        &self,
+        db: &Database,
+        cal_ids: &[&str],
+    ) -> anyhow::Result<()> {
         let api = self.get_client().await?;
 
-        for cal_id in &self.calendar_ids {
+        for cal_id in self
+            .calendar_ids
+            .iter()
+            .filter(|c| cal_ids.contains(&c.as_str()))
+        {
             if self.sync_token(db, cal_id)?.is_none() {
                 debug!(calendar = %cal_id, "no sync_token, bootstrapping");
                 self.bootstrap_calendar(&api, db, cal_id).await?;

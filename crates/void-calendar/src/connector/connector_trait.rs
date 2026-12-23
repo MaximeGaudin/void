@@ -13,6 +13,30 @@ use crate::CONNECTOR_ID;
 use super::types::CalendarConnector;
 use crate::api::CalendarApiClient;
 
+impl CalendarConnector {
+    /// Poll every `poll_interval_secs` until cancelled.
+    pub(crate) async fn run_polling(&self, db: &Database, cancel: CancellationToken) {
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(self.poll_interval_secs));
+        // After a slow poll (re-sync, window extension), wait a full period
+        // instead of firing the missed ticks back to back.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    info!(connection_id = %self.connection_id, "Calendar sync cancelled");
+                    break;
+                }
+                _ = interval.tick() => {
+                    if let Err(e) = self.incremental_sync(db).await {
+                        error!(connection_id = %self.connection_id, "incremental sync error: {e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Connector for CalendarConnector {
     fn connector_type(&self) -> ConnectorType {
@@ -51,22 +75,11 @@ impl Connector for CalendarConnector {
             warn!(connection_id = %self.connection_id, "Calendar initial sync failed, will retry: {e}");
         }
 
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_secs(self.poll_interval_secs));
-        // After a slow poll (re-sync, window extension), wait a full period
-        // instead of firing the missed ticks back to back.
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    info!(connection_id = %self.connection_id, "Calendar sync cancelled");
-                    break;
-                }
-                _ = interval.tick() => {
-                    if let Err(e) = self.incremental_sync(&db).await {
-                        error!(connection_id = %self.connection_id, "incremental sync error: {e}");
-                    }
-                }
+        match self.push.clone() {
+            Some(push) => self.run_with_push(&db, cancel, &push).await,
+            None => {
+                self.stop_stored_channels(&db).await;
+                self.run_polling(&db, cancel).await;
             }
         }
         Ok(())

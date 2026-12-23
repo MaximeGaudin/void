@@ -203,3 +203,38 @@ pub struct ConferenceSolutionKey {
     #[serde(rename = "type")]
     pub key_type: String,
 }
+
+// -- Push notification channels (`events.watch`) --
+
+/// Body of an `events.watch` request.
+#[derive(Debug, Serialize)]
+pub struct WatchRequest<'a> {
+    pub id: &'a str,
+    #[serde(rename = "type")]
+    pub kind: &'a str,
+    pub address: &'a str,
+    pub token: &'a str,
+}
+
+/// A notification channel as returned by `events.watch`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchChannel {
+    pub id: Option<String>,
+    pub resource_id: Option<String>,
+    /// Expiry in Unix milliseconds. Google documents it as a string holding
+    /// a number (`"1426325213000"`); a JSON number is accepted too.
+    #[serde(default, deserialize_with = "millis_string_or_number")]
+    pub expiration: Option<i64>,
+}
+
+fn millis_string_or_number<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<serde_json::Value>::deserialize(d)? {
+        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        _ => None,
+    })
+}
