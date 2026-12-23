@@ -1119,7 +1119,7 @@ mod tests {
             ("calendar calendars", No),
             ("calendar update", Guarded),
             ("calendar respond", GuardedWithOption),
-            ("calendar delete", RemoteNoPayload),
+            ("calendar delete", Guarded),
             ("calendar availability", No),
             ("hook list", No),
             ("hook create", No),
@@ -1161,7 +1161,7 @@ mod tests {
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
         assert_eq!(
-            guarded, 10,
+            guarded, 11,
             "update tests/agent_guardrails.rs for a new guarded command"
         );
     }

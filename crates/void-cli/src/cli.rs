@@ -163,10 +163,12 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
             },
             LinkedInCommand::Download(_) => None,
         },
-        // Google e-mails attendees on create (with --attendees) and update.
+        // Google e-mails attendees on create (with --attendees), update and
+        // delete.
         Command::Calendar(c) => match &c.command {
             Some(CalendarCommand::Create(a)) if !a.attendees.is_empty() => Some("calendar create"),
             Some(CalendarCommand::Update(_)) => Some("calendar update"),
+            Some(CalendarCommand::Delete(_)) => Some("calendar delete"),
             Some(CalendarCommand::Respond(a)) if a.comment.is_some() => Some("calendar respond"),
             _ => None,
         },
@@ -526,6 +528,10 @@ mod tests {
         assert_eq!(
             action(&["void", "calendar", "update", "ev1", "--title", "T"]),
             Some("calendar update")
+        );
+        assert_eq!(
+            action(&["void", "calendar", "delete", "ev1"]),
+            Some("calendar delete")
         );
         assert_eq!(action(&["void", "calendar", "week"]), None);
         assert_eq!(

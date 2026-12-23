@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Agent guardrails** — `void calendar delete` needs the permission to send, like `calendar update`: Google e-mails a cancellation to every guest. A hook agent without it is refused, and so is any agent an `allowed_recipients` list applies to.
+
 ### Fixed
 
 - **Gmail** — a display name that looks like an address, or that holds an escaped quote and a comma, can no longer change who a message goes to: `"É <victim@z.com>" <x@y.com>` is written with its last address only.

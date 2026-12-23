@@ -201,6 +201,7 @@ fn hook_marker_blocks_calendar_invitations() {
     for args in [
         &create[..],
         &["calendar", "update", "ev1", "--title", "T"][..],
+        &["calendar", "delete", "ev1"][..],
         &[
             "calendar",
             "respond",
