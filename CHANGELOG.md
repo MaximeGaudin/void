@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — your own direct messages and comments, sent from void, linkedin.com or your phone, no longer run `new_message` hooks (#226). They did, as void could not tell them from those of others.
 - **Search** — double quotes in a query make an exact phrase (`'"weekly report"'`); they were ignored (#231).
 - **Search** — accents no longer matter when the query is searched in the names of conversations (#231).
+- **Messages** — `unread_count` is `null` when void does not know, where it was 0 or a number that no reading elsewhere lowered (#227). Slack, WhatsApp, Telegram and iMessage conversations start at `null` after the update and get a count as they are synced. It is always `null` for GitHub and the feeds.
+- **Slack, Telegram** — a mention typed in the text of a message no longer notifies anyone: `<@U…>`, `<!channel>` and `<!subteam^…>` on Slack, `@username` on Telegram, are sent as plain text, with a warning (#236). The text can come from an agent, or be copied from someone else. If you write such markup on purpose, use `--mention` and `--mention-everyone`.
+- **Slack** — `void slack edit` is the former spelling of `void edit`. It updates the stored message, and refuses a message that void does not know as yours, such as one stored by an old version (#232).
 
 ### Fixed
 
@@ -178,17 +181,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Messages** — `void edit <id> --message <text>` changes a message you sent, and `void delete <id>` takes it back for everyone, on Slack, WhatsApp and Telegram (#232). `--for-me` deletes it only for you, in Telegram private chats and small groups. When it is too late, or the service does not allow it, the error says so and the stored message does not change. Only for messages void knows as yours. Not tried on real accounts yet. See [Editing and deleting](docs/commands.md#editing-and-deleting-your-messages).
 - **Hooks** — `allow_delete` in `[permissions]` (`--allow-delete`) lets a hook delete messages you sent (#232). It is off by default, whatever else the hook may do. `void edit` is guarded like a send.
 - **MCP** — a `delete` tool, and `edit` also takes WhatsApp and Telegram messages (#232).
-
-### Changed
-
-- **Messages** — `unread_count` is `null` when void does not know, where it was 0 or a number that no reading elsewhere lowered (#227). Slack, WhatsApp, Telegram and iMessage conversations start at `null` after the update and get a count as they are synced. It is always `null` for GitHub and the feeds.
-- **Slack, Telegram** — a mention typed in the text of a message no longer notifies anyone: `<@U…>`, `<!channel>` and `<!subteam^…>` on Slack, `@username` on Telegram, are sent as plain text, with a warning (#236). The text can come from an agent, or be copied from someone else. If you write such markup on purpose, use `--mention` and `--mention-everyone`.
-- **Slack** — `void slack edit` is the former spelling of `void edit`. It updates the stored message, and refuses a message that void does not know as yours, such as one stored by an old version (#232).
-- **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
-- **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).
-
-### Fixed
-
 - **WhatsApp** — a message edited or deleted by its author is updated in void, in direct chats and groups, yours included (#233). A change is only accepted from the author, or from an admin of the group for a deletion. Not tried on a real account yet.
 - **WhatsApp** — a member of a group can no longer replace the stored text of someone else's message by sending one with the same id (#233).
 - **Slack, Telegram** — a deletion that arrives before its message is applied when the message arrives, and history read before an edit or a deletion does not bring the old text back (#233). Deleting the first message of a Slack thread is taken into account too.
