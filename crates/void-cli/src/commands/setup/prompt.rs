@@ -97,14 +97,41 @@ pub(crate) fn prompt_secret(label: &str) -> anyhow::Result<String> {
     let line = if scripted {
         read_line()
     } else {
-        let _echo_off = EchoOff::new();
-        let line = read_line();
+        let echo_off = EchoOff::new();
+        let line = if echo_off.is_on() {
+            read_hidden_line(&mut io::stdin().lock())
+        } else {
+            read_line()
+        };
         if std::io::IsTerminal::is_terminal(&io::stdin()) {
             eprintln!();
         }
         line
     };
     Ok(line?.trim().to_string())
+}
+
+/// What Ctrl-C types while [`EchoOff`] is on.
+const CTRL_C: u8 = 3;
+
+/// A line, or [`StdinClosed`] at Ctrl-C.
+fn read_hidden_line(input: &mut impl BufRead) -> anyhow::Result<String> {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        if input.read(&mut byte)? == 0 {
+            if line.is_empty() {
+                return Err(StdinClosed.into());
+            }
+            break;
+        }
+        match byte[0] {
+            CTRL_C => return Err(StdinClosed.into()),
+            b'\n' => break,
+            b => line.push(b),
+        }
+    }
+    Ok(String::from_utf8(line)?)
 }
 
 /// Like [`prompt_secret`], for re-entering a secret that already has a
@@ -292,6 +319,8 @@ impl Drop for PasteMode {
 }
 
 /// Turns terminal echo off for its lifetime (Unix, terminal stdin only).
+/// Signals are off too, so that Ctrl-C cannot leave the terminal without
+/// echo: it ends the line instead (see [`read_hidden_line`]).
 struct EchoOff {
     #[cfg(unix)]
     saved: Option<libc::termios>,
@@ -309,7 +338,8 @@ impl EchoOff {
                     let mut term: libc::termios = std::mem::zeroed();
                     if libc::tcgetattr(libc::STDIN_FILENO, &mut term) == 0 {
                         let mut quiet = term;
-                        quiet.c_lflag &= !libc::ECHO;
+                        quiet.c_lflag &= !(libc::ECHO | libc::ISIG);
+                        quiet.c_cc[libc::VEOL] = CTRL_C;
                         if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) == 0 {
                             saved = Some(term);
                         }
@@ -322,6 +352,15 @@ impl EchoOff {
         {
             Self {}
         }
+    }
+}
+
+impl EchoOff {
+    fn is_on(&self) -> bool {
+        #[cfg(unix)]
+        return self.saved.is_some();
+        #[cfg(not(unix))]
+        false
     }
 }
 
@@ -497,6 +536,16 @@ mod tests {
         );
         script_input(&[]);
         assert!(prompt_secret("Token: ").is_err());
+    }
+
+    #[test]
+    fn ctrl_c_ends_a_hidden_line() {
+        let read = |mut input: &[u8]| read_hidden_line(&mut input);
+        assert_eq!(read(b"tok\xc3\xa9n\nnext").unwrap(), "tok\u{e9}n");
+        assert_eq!(read(b"tok").unwrap(), "tok");
+        for closed in [&b""[..], b"\x03", b"tok\x03"] {
+            assert!(read(closed).unwrap_err().is::<StdinClosed>());
+        }
     }
 
     #[test]

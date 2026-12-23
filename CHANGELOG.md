@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Logs** — `NO_COLOR` and `--no-tui` also remove the colours of log lines on a terminal.
 - **Doctor** — a connection repaired by signing in again during `void doctor` is no longer counted as a problem at the end.
 - **Setup** — an error while signing in again goes back to the menu instead of ending setup.
+- **Setup** — Ctrl+C at a hidden question of `void setup --no-tui` no longer leaves the terminal without echo.
 
 ## [1.6.0] - 2026-12-23
 
