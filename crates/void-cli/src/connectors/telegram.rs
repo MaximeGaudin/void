@@ -31,9 +31,11 @@ fn session_files(store: &Path, connection_id: &str) -> Vec<PathBuf> {
 fn build(
     connection: &ConnectionConfig,
     store_path: &Path,
-    _sync: &SyncConfig,
+    sync: &SyncConfig,
 ) -> anyhow::Result<Arc<dyn Connector>> {
-    Ok(Arc::new(build_telegram(connection, store_path)?))
+    Ok(Arc::new(
+        build_telegram(connection, store_path)?.with_history_days(sync.retention_days()),
+    ))
 }
 
 pub(crate) fn build_telegram(

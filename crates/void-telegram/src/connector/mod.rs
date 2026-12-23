@@ -36,6 +36,9 @@ pub struct TelegramConnector {
     /// reply, forward, mark read, download) use it instead of opening a
     /// second connection on the same session file (TG-09).
     live: std::sync::Mutex<Option<Client>>,
+    /// Days of history the one re-walk after the message id migration
+    /// re-reads (`retention_days`); `0` = no limit beyond the per-dialog cap.
+    history_days: u64,
 }
 
 impl TelegramConnector {
@@ -51,7 +54,23 @@ impl TelegramConnector {
             api_id: api_id.unwrap_or(DEFAULT_API_ID),
             api_hash: api_hash.unwrap_or(DEFAULT_API_HASH).to_string(),
             live: std::sync::Mutex::new(None),
+            history_days: 0,
         }
+    }
+
+    /// Bound the one history re-walk that follows the message id migration
+    /// to the last `days` days (the store's `retention_days`; `0` = no bound).
+    pub fn with_history_days(mut self, days: u64) -> Self {
+        self.history_days = days;
+        self
+    }
+
+    /// Oldest timestamp the post-migration re-walk stores.
+    pub(crate) fn history_cutoff(&self) -> Option<i64> {
+        (self.history_days > 0).then(|| {
+            let secs = i64::try_from(self.history_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+            chrono::Utc::now().timestamp().saturating_sub(secs)
+        })
     }
 
     /// Whether the built-in (not void-registered) API credentials are used.

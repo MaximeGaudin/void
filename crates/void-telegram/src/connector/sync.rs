@@ -21,6 +21,7 @@ pub(super) async fn run_sync(
     updates: Receiver<UpdatesLike>,
     db: &Arc<Database>,
     connection_id: &str,
+    history_cutoff: Option<i64>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
     // Start the live update stream BEFORE backfill so that real-time messages
@@ -39,6 +40,7 @@ pub(super) async fn run_sync(
             &mut source,
             db,
             connection_id,
+            history_cutoff,
         ))
         .await
         {

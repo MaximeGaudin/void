@@ -11,6 +11,18 @@ use void_core::db::Database;
 /// `sync_state` key recording that legacy message ids were migrated.
 const IDENTITY_MIGRATED_KEY: &str = "message_identity_v2";
 
+/// `sync_state` key of the one dialog re-walk that follows the migration:
+/// [`REWALK_PENDING`] until a re-walk completed, then [`REWALK_DONE`].
+///
+/// Messages of different chats that shared a numeric id overwrote each other
+/// before the migration; the local rows cannot tell which content belongs
+/// where, but Telegram still has every message. One re-walk of the recent
+/// history fetches them again under their new ids and rewrites the rows that
+/// hold another chat's content.
+pub(crate) const IDENTITY_REWALK_KEY: &str = "message_identity_v2_rewalk";
+pub(crate) const REWALK_PENDING: &str = "pending";
+pub(crate) const REWALK_DONE: &str = "done";
+
 pub(crate) fn conversation_external_id(connection_id: &str, chat_id: &str) -> String {
     format!("telegram_{connection_id}_{chat_id}")
 }
@@ -73,6 +85,7 @@ pub(crate) fn migrate_message_identity(
     }
     let conv_prefix = format!("telegram_{connection_id}_");
     let mut rewritten = 0usize;
+    let mut dropped = 0usize;
     for conv in db.list_conversations(Some(connection_id), Some("telegram"), i64::MAX, true)? {
         let Some(chat_id) = conv.external_id.strip_prefix(&conv_prefix) else {
             continue;
@@ -110,8 +123,14 @@ pub(crate) fn migrate_message_identity(
                     "telegram message already stored under its new id, dropping legacy row"
                 );
                 db.delete_message_by_external_id(connection_id, &msg.external_id)?;
+                dropped += 1;
             }
         }
+    }
+    if rewritten + dropped > 0 {
+        // Legacy rows existed, so some may have overwritten each other:
+        // re-fetch the recent history once (see IDENTITY_REWALK_KEY).
+        db.set_sync_state(connection_id, IDENTITY_REWALK_KEY, REWALK_PENDING)?;
     }
     db.set_sync_state(connection_id, IDENTITY_MIGRATED_KEY, "1")?;
     if rewritten > 0 {
@@ -218,5 +237,23 @@ mod tests {
 
         // Second run is a no-op.
         assert_eq!(migrate_message_identity(&db, "tg").unwrap(), 0);
+        assert_eq!(
+            db.get_sync_state("tg", IDENTITY_REWALK_KEY)
+                .unwrap()
+                .as_deref(),
+            Some(REWALK_PENDING),
+            "legacy rows schedule one history re-walk"
+        );
+    }
+
+    #[test]
+    fn migration_without_legacy_rows_schedules_no_rewalk() {
+        let db = Database::open_in_memory().unwrap();
+        conv(&db, "-100111");
+        assert_eq!(migrate_message_identity(&db, "tg").unwrap(), 0);
+        assert!(db
+            .get_sync_state("tg", IDENTITY_REWALK_KEY)
+            .unwrap()
+            .is_none());
     }
 }

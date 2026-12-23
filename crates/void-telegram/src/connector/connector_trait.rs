@@ -89,7 +89,14 @@ impl Connector for TelegramConnector {
         // connection tasks), no update will ever arrive again: end the sync
         // with an error so the engine restarts it.
         tokio::select! {
-            result = sync::run_sync(&client, updates, &db, &self.config_id, &cancel) => result,
+            result = sync::run_sync(
+                &client,
+                updates,
+                &db,
+                &self.config_id,
+                self.history_cutoff(),
+                &cancel,
+            ) => result,
             ended = &mut conn.runner => Err(anyhow::anyhow!(
                 "telegram connection runner stopped: {}",
                 match ended {
