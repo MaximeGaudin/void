@@ -380,20 +380,11 @@ impl CalendarConnector {
         cal_id: &str,
         event_id: &str,
     ) -> anyhow::Result<()> {
-        use reqwest::StatusCode;
         for other in self.calendar_ids.iter().filter(|c| *c != cal_id) {
             let event = match api.get_event(other, event_id).await {
                 Ok(event) => event,
                 // Not there, or a calendar that cannot be read any more.
-                Err(e)
-                    if e.status().is_some_and(|s| {
-                        s.is_client_error()
-                            && s != StatusCode::UNAUTHORIZED
-                            && s != StatusCode::TOO_MANY_REQUESTS
-                    }) =>
-                {
-                    continue
-                }
+                Err(e) if e.is_final() => continue,
                 Err(e) => return Err(e.into()),
             };
             if event.status.as_deref() == Some("cancelled") {

@@ -918,6 +918,9 @@ async fn a_meeting_removed_from_the_calendar_of_its_row_goes_to_the_other() {
     let mut series = timed_event("ev1", "Stand-up", &today);
     series["recurrence"] = serde_json::json!(["RRULE:FREQ=DAILY"]);
     let series = ResponseTemplate::new(200).set_body_json(series);
+    let quota = ResponseTemplate::new(403).set_body_json(serde_json::json!({
+        "error": {"message": "Slow down", "errors": [{"reason": "rateLimitExceeded"}]}
+    }));
     // The answer of the other calendar, the stored id, and the calendar of the
     // row afterwards, or an error.
     for (answer, id, expected) in [
@@ -925,7 +928,9 @@ async fn a_meeting_removed_from_the_calendar_of_its_row_goes_to_the_other() {
         (series, "ev1_1", Ok(Some("primary"))),
         (copy("cancelled"), "ev1", Ok(None)),
         (google_error(404, "Not Found"), "ev1", Ok(None)),
+        (google_error(403, "Forbidden"), "ev1", Ok(None)),
         (google_error(401, "expired"), "ev1", Err(Some("team"))),
+        (quota, "ev1", Err(Some("team"))),
     ] {
         let server = MockServer::start().await;
         Mock::given(path("/calendar/v3/calendars/team/events"))
