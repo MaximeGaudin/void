@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.
+- **Slack** — when the daemon started without network, your own messages were taken for those of others until it was restarted, and hooks ran on them.
 
 ## [1.6.0] - 2026-12-23
 

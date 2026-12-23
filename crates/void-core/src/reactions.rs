@@ -56,7 +56,8 @@ pub enum ReactionChange {
     Named {
         name: String,
         user: String,
-        is_from_me: bool,
+        /// `None` when the connector does not know who the user is.
+        is_from_me: Option<bool>,
         added: bool,
         /// `false` when the service answered that it was already so.
         changed: bool,
@@ -127,7 +128,7 @@ fn apply_named(
     mut list: Vec<Value>,
     name: &str,
     user: &str,
-    mine: bool,
+    mine: Option<bool>,
     added: bool,
     changed: bool,
 ) -> Vec<Value> {
@@ -136,12 +137,16 @@ fn apply_named(
         .position(|e| e.get("name").and_then(Value::as_str) == Some(name));
     let Some(index) = position else {
         if added {
-            list.push(json!({
-                "name": name, "count": 1, "users": [user], "is_from_me": mine,
-            }));
+            let mut entry = json!({"name": name, "count": 1, "users": [user]});
+            if let Some(mine) = mine {
+                entry["is_from_me"] = json!(mine);
+            }
+            list.push(entry);
         }
         return list;
     };
+    let unsure = mine.is_none();
+    let mine = mine == Some(true);
     let entry = &mut list[index];
     let mut users: Vec<String> = entry
         .get("users")
@@ -180,6 +185,9 @@ fn apply_named(
     entry["users"] = json!(users);
     if mine {
         entry["is_from_me"] = json!(added);
+    } else if unsure && is_mine(entry) == Some(false) && added {
+        // This one may be the user's.
+        entry.as_object_mut().map(|e| e.remove("is_from_me"));
     }
     list
 }
@@ -256,10 +264,27 @@ mod tests {
         ReactionChange::Named {
             name: "eyes".into(),
             user: user.into(),
-            is_from_me: mine,
+            is_from_me: Some(mine),
             added,
             changed,
         }
+    }
+
+    #[test]
+    fn a_reaction_of_an_unknown_person_is_not_said_to_be_of_someone_else() {
+        let unsure = ReactionChange::Named {
+            name: "eyes".into(),
+            user: "U1".into(),
+            is_from_me: None,
+            added: true,
+            changed: true,
+        };
+        let once = json!([{"name": "eyes", "count": 1, "users": ["U1"]}]);
+        assert_eq!(after(json!([]), &unsure), once);
+        let theirs = json!([{"name": "eyes", "count": 1, "users": ["U2"], "is_from_me": false}]);
+        assert!(after(theirs, &unsure)[0].get("is_from_me").is_none());
+        let mine = json!([{"name": "eyes", "count": 1, "users": ["U2"], "is_from_me": true}]);
+        assert_eq!(after(mine, &unsure)[0]["is_from_me"], true);
     }
 
     fn after(reactions: Value, change: &ReactionChange) -> Value {

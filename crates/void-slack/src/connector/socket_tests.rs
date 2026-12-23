@@ -390,3 +390,49 @@ async fn a_flapping_socket_does_not_repeat_the_catch_up() {
     result.unwrap();
     assert_eq!(calls(&server, "/conversations.list").await, 1);
 }
+
+/// CH-10: `auth.test` failed at start; the user's own messages are still
+/// recognised once the socket is up.
+#[tokio::test]
+async fn own_messages_are_flagged_although_the_start_was_offline() {
+    let server = MockServer::start().await;
+    Mock::given(path("/auth.test"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "org_login_required"})),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/auth.test"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "user_id": "UME"})),
+        )
+        .mount(&server)
+        .await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let event = serde_json::json!({"type": "events_api", "envelope_id": "e1", "payload": {
+        "event": {"type": "message", "channel": "C1", "ts": "1741700005.000100",
+                  "user": "UME", "text": "mine"}}});
+    let ws = start_ws_server(move |_| vec![event.to_string()]).await;
+    mount_connections_open(&server, &ws.url).await;
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    seed_message(&db, "C1", "1741700000.000100");
+    let connector = test_connector(&server.uri());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    use void_core::connector::Connector;
+    let check = async {
+        let stored = || db.get_message("test-slack-C1-1741700005.000100").unwrap();
+        for _ in 0..100 {
+            if stored().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+        assert_eq!(stored().unwrap().metadata.unwrap()["is_from_me"], true);
+    };
+    let (result, ()) = tokio::join!(connector.start_sync(db.clone(), cancel.clone()), check);
+    result.unwrap();
+}

@@ -201,7 +201,7 @@ impl Connector for SlackConnector {
         Ok(self.self_user_id.get().map(|user| ReactionChange::Named {
             name,
             user: user.clone(),
-            is_from_me: true,
+            is_from_me: Some(true),
             added: !request.remove,
             changed,
         }))

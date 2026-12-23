@@ -163,7 +163,7 @@ fn concurrent_reactions_are_all_stored() {
                 let change = ReactionChange::Named {
                     name: "eyes".into(),
                     user: format!("U{i}"),
-                    is_from_me: i == 0,
+                    is_from_me: Some(i == 0),
                     added: true,
                     changed: true,
                 };

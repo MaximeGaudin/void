@@ -275,6 +275,14 @@ impl SlackConnector {
                 }
             };
 
+            // Unless it is known already: Slack answers now, while it may not
+            // have at start. Without it the user's own messages look like
+            // those of others.
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = self.load_self_user_id() => {}
+            }
+
             info!(connection_id = %self.connection_id, "connecting to Slack Socket Mode");
 
             let connect = tokio::time::timeout(
@@ -522,7 +530,7 @@ impl SlackConnector {
         let change = ReactionChange::Named {
             name: name.to_string(),
             user: user.to_string(),
-            is_from_me: self.self_user_id.get().is_some_and(|me| me == user),
+            is_from_me: self.self_user_id.get().map(|me| me == user),
             added,
             changed: true,
         };
