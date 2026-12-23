@@ -56,8 +56,8 @@ impl CalendarConnector {
         format!("sync_token:{cal_id}")
     }
 
-    /// The stored sync token of `cal_id`. An empty value is a cleared token
-    /// (the store has no delete for sync state).
+    /// The stored sync token of `cal_id`. An empty value is a token cleared by
+    /// an earlier version.
     fn sync_token(&self, db: &Database, cal_id: &str) -> anyhow::Result<Option<String>> {
         Ok(db
             .get_sync_state(&self.connection_id, &Self::sync_token_key(cal_id))?
@@ -109,8 +109,9 @@ impl CalendarConnector {
         Ok(())
     }
 
-    fn clear_sync_token(&self, db: &Database, cal_id: &str) -> anyhow::Result<()> {
-        db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), "")?;
+    fn set_sync_token(&self, db: &Database, cal_id: &str, token: &str) -> anyhow::Result<()> {
+        db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), token)?;
+        debug!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar sync token stored");
         Ok(())
     }
 
@@ -155,17 +156,23 @@ impl CalendarConnector {
         Ok(())
     }
 
-    /// First sync of one calendar: store its window, then get a sync token.
+    /// First sync of one calendar: get a sync token, then store its window.
+    ///
+    /// In this order, a change made meanwhile is in the window, in the changes
+    /// since the token, or in both (applying it twice is harmless); the other
+    /// way round it could be in neither. The token is stored last: until then
+    /// the calendar still needs its first sync.
     async fn bootstrap_calendar(
         &self,
         api: &CalendarApiClient,
         db: &Database,
         cal_id: &str,
     ) -> anyhow::Result<u64> {
-        let stored = self.backfill_calendar(api, db, cal_id).await?;
         // timeMin/timeMax/singleEvents backfill does not yield a sync token; paginate
         // without filters to obtain one for incremental sync (Google Calendar API guide).
-        self.acquire_sync_token(api, db, cal_id).await?;
+        let token = self.fetch_sync_token(api, cal_id).await?;
+        let stored = self.backfill_calendar(api, db, cal_id).await?;
+        self.set_sync_token(db, cal_id, &token)?;
         Ok(stored)
     }
 
@@ -235,6 +242,8 @@ impl CalendarConnector {
     ///
     /// A full listing cannot tell which events were deleted remotely while the
     /// token was dead, so the local copy of that calendar is dropped first.
+    /// The dead token stays until the end: should this fail, the next poll
+    /// starts again from here.
     async fn resync_calendar(
         &self,
         api: &CalendarApiClient,
@@ -242,37 +251,30 @@ impl CalendarConnector {
         cal_id: &str,
     ) -> anyhow::Result<()> {
         warn!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar sync token expired, re-syncing calendar");
-        self.clear_sync_token(db, cal_id)?;
+        // First, as in `bootstrap_calendar`.
+        let token = self.fetch_sync_token(api, cal_id).await?;
         let dropped = self.delete_calendar_events(db, cal_id)?;
         let stored = self.backfill_calendar(api, db, cal_id).await?;
-        self.acquire_sync_token(api, db, cal_id).await?;
+        self.set_sync_token(db, cal_id, &token)?;
         info!(connection_id = %self.connection_id, calendar = %cal_id, dropped, stored, "Calendar re-sync complete");
         Ok(())
     }
 
     /// Paginate an unfiltered events.list until Google returns nextSyncToken.
-    async fn acquire_sync_token(
+    async fn fetch_sync_token(
         &self,
         api: &CalendarApiClient,
-        db: &Database,
         cal_id: &str,
-    ) -> anyhow::Result<()> {
-        if self.sync_token(db, cal_id)?.is_some() {
-            return Ok(());
-        }
-
+    ) -> anyhow::Result<String> {
         info!(connection_id = %self.connection_id, calendar = %cal_id, "acquiring Calendar sync token");
-        let key = Self::sync_token_key(cal_id);
         let mut page_token: Option<String> = None;
         loop {
             let resp = api
                 .list_events_sync_bootstrap(cal_id, page_token.as_deref())
                 .await?;
 
-            if let Some(token) = &resp.next_sync_token {
-                db.set_sync_state(&self.connection_id, &key, token)?;
-                debug!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar sync token stored");
-                return Ok(());
+            if let Some(token) = resp.next_sync_token {
+                return Ok(token);
             }
 
             page_token = resp.next_page_token;

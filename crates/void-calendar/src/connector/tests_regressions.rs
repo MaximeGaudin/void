@@ -813,3 +813,64 @@ async fn a_failing_calendar_does_not_stop_the_others() {
     let c = conn(&server, &["gone"]);
     assert!(c.search_events("stand", None, None, &db).await.is_err());
 }
+
+// GP-10: the token is taken before the window is listed, so a change made in
+// between is not lost, and it is kept only once the window is stored.
+#[tokio::test]
+async fn the_sync_token_is_taken_before_the_window_and_stored_after() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    for stored in [None, Some("stale")] {
+        let server = MockServer::start().await;
+        Mock::given(query_param("syncToken", "stale"))
+            .respond_with(google_error(410, "gone"))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("syncToken", "fresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [], "nextSyncToken": "fresh"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("singleEvents", "true"))
+            .respond_with(google_error(403, "not now"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(query_param("singleEvents", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [timed_event("ev1", "Stand-up", &today)]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(query_param_is_missing("singleEvents"))
+            .and(query_param_is_missing("syncToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [], "nextSyncToken": "fresh"
+            })))
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        if let Some(token) = stored {
+            db.set_sync_state("cal", "sync_token:primary", token)
+                .unwrap();
+        }
+        let token = || db.get_sync_state("cal", "sync_token:primary").unwrap();
+
+        let c = conn(&server, &["primary"]);
+        c.incremental_sync(&db).await.unwrap_err();
+        assert_eq!(token().as_deref(), stored);
+        let requests = server.received_requests().await.unwrap();
+        let listing = |windowed: bool| {
+            requests.iter().position(|r| {
+                let query = r.url.query().unwrap_or_default();
+                !query.contains("syncToken") && query.contains("singleEvents") == windowed
+            })
+        };
+        assert!(listing(false) < listing(true), "{stored:?}");
+
+        c.incremental_sync(&db).await.unwrap();
+        assert_eq!(token().as_deref(), Some("fresh"));
+        assert_eq!(stored_titles(&db), ["Stand-up"]);
+    }
+}

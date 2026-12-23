@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **GitHub** — a review request no longer appears twice after GitHub returned only part of the list.
 - **GitHub** — archived notifications are marked as done on GitHub even when others cannot be (repository deleted, or an organization the token lost access to).
 - **Calendar** — a calendar that was deleted or is no longer shared with you no longer stops the sync and the search of the calendars listed after it in `calendar_ids`.
+- **Calendar** — a change made during the first sync of a calendar, or while it is rebuilt after a long stop, is no longer missed.
 
 ## [1.6.0] - 2026-12-23
 
