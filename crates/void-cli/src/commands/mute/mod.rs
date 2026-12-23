@@ -13,9 +13,6 @@ pub(crate) mod resolve;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub use migrate::MigratedMute;
-
 pub(crate) use migrate::run_one_time_legacy_mute_migration;
 
 /// `void mute <targets...>` / `void mute list`.
