@@ -197,9 +197,18 @@ async fn sync_review_requests(
     db: &Arc<Database>,
     connection_id: &str,
 ) -> anyhow::Result<()> {
-    let prs = client.review_requested_prs().await?;
+    let (prs, complete) = client.review_requested_prs().await?;
     let previous = load_seen(db, connection_id, REVIEW_SEEN_KEY)?;
     let mut seen = HashSet::new();
+    if !complete {
+        // A request missing from a partial answer is not gone: without this
+        // it would count as asked again once the search is complete.
+        warn!(
+            connection_id,
+            "GitHub returned a partial list of review requests"
+        );
+        seen.extend(previous.iter().flatten().cloned());
+    }
     for pr in prs {
         let repo_full_name = repo_full_name_from_url(&pr.repository_url)
             .unwrap_or_else(|| "unknown/unknown".to_string());
@@ -849,6 +858,27 @@ mod review_tests {
         .unwrap();
         assert!(db.message_exists("gh", "github_gh_review_o/r_42").unwrap());
         assert!(runs.settled_runs().await.is_empty());
+    }
+
+    /// GP-5: a request left out of a partial search answer is not a new one
+    /// when it is listed again.
+    #[tokio::test]
+    async fn a_partial_search_does_not_repeat_review_requests() {
+        let server = MockServer::start().await;
+        let partial = serde_json::json!({"incomplete_results": true, "items": []});
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let full = review_server("2024-01-01T00:00:00Z").await;
+        let full = GitHubClient::with_base_url(full.uri(), "t");
+        sync_review_requests(&full, &db, "gh").await.unwrap();
+
+        Mock::given(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(partial))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        sync_review_requests(&client, &db, "gh").await.unwrap();
+        sync_review_requests(&full, &db, "gh").await.unwrap();
+        assert_eq!(db.list_messages("gh-o/r", 10, None, None).unwrap().len(), 1);
     }
 
     /// GP-4: the first sync found an empty inbox. The next notification is
