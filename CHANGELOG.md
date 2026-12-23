@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-24
+
 ### Added
 
 - **Messages** — `--at` on `void send` and `void reply` works on Gmail, WhatsApp, Telegram, LinkedIn and iMessage, and with files on Slack too (#234). Slack and Telegram keep the plain texts; void keeps the others and `void sync` sends them, never twice, at most one hour late (`[sync] scheduled_max_late_minutes`). A message that did not leave is in `void scheduled list`, `void sync status` and `void doctor`, and `void inbox` warns. Not tried on real accounts yet. See [Scheduled messages](docs/commands.md#scheduled-messages).
@@ -37,22 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Messages** — `void edit <id> --message <text>` changes a message you sent, and `void delete <id>` takes it back for everyone, on Slack, WhatsApp and Telegram (#232). `--for-me` deletes it only for you, in Telegram private chats and small groups. When it is too late, or the service does not allow it, the error says so and the stored message does not change. Only for messages void knows as yours. Not tried on real accounts yet. See [Editing and deleting](docs/commands.md#editing-and-deleting-your-messages).
 - **Hooks** — `allow_delete` in `[permissions]` (`--allow-delete`) lets a hook delete messages you sent (#232). It is off by default, whatever else the hook may do. `void edit` is guarded like a send.
 - **MCP** — a `delete` tool, and `edit` also takes WhatsApp and Telegram messages (#232).
-
-### Changed
-
-- **Messages** — `unread_count` is `null` when void does not know, where it was 0 or a number that no reading elsewhere lowered (#227). Slack, WhatsApp, Telegram and iMessage conversations start at `null` after the update and get a count as they are synced. It is always `null` for GitHub and the feeds.
-- **Slack, Telegram** — a mention typed in the text of a message no longer notifies anyone: `<@U…>`, `<!channel>` and `<!subteam^…>` on Slack, `@username` on Telegram, are sent as plain text, with a warning (#236). The text can come from an agent, or be copied from someone else. If you write such markup on purpose, use `--mention` and `--mention-everyone`.
-- **Slack** — `void slack edit` is the former spelling of `void edit`. It updates the stored message, and refuses a message that void does not know as yours, such as one stored by an old version (#232).
-- **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
-- **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).
-
-### Fixed
-
-- **WhatsApp** — a message edited or deleted by its author is updated in void, in direct chats and groups, yours included (#233). A change is only accepted from the author, or from an admin of the group for a deletion. Not tried on a real account yet.
-- **WhatsApp** — a member of a group can no longer replace the stored text of someone else's message by sending one with the same id (#233).
-- **Slack, Telegram** — a deletion that arrives before its message is applied when the message arrives, and history read before an edit or a deletion does not bring the old text back (#233). Deleting the first message of a Slack thread is taken into account too.
-- **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages of the connectors that mark yours. See docs/commands.md.
-- **Search** — each result says where the query was found (`matched`: `body`, `sender` or `conversation`) and has a `snippet` with the positions of the matches, in characters (#231).
 - **Slack** — `void slack emoji` lists the workspace's own emoji with the link to their image, aliases resolved, so that a client can show them in reactions and offer them (#237). `--search` and `--connection` filter, `--standard` lists the standard emoji under every name Slack gives them. The list is read from the store; `void sync` reads it from Slack once a day and when it changes. This needs the user scope `emoji:read`: without it, `void doctor` says how to add it and the rest works as before. See [Custom emoji](docs/connectors.md#custom-emoji).
 - **Gmail** — `void gmail draft send <draft-id>` sends a draft as it is in Gmail, with its thread, attachments and formatting, and Gmail removes it from the drafts (#235). `--if-unchanged <message-id>` refuses when the draft was changed since you read it. No new login is needed. For a hook it is a send: it needs `allow_send`, its recipients (To, Cc and Bcc) must be allowed, and a hook that lists `gmail draft` in `commands` does not get it; list `gmail draft send`. See docs/hooks.md.
 - **Messages** — `void messages <conversation> --order desc` starts with the last messages, and `--before`, `--after` and `--around <message-id>` page from a message, without duplicate or gap while messages arrive (#230). `pagination` has `has_more_before` and `has_more_after`. The default output keeps its order. Also in the MCP `messages` tool, where `target` is now optional.
@@ -62,20 +48,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Messages** — `unread_count` is `null` when void does not know, where it was 0 or a number that no reading elsewhere lowered (#227). Slack, WhatsApp, Telegram and iMessage conversations start at `null` after the update and get a count as they are synced. It is always `null` for GitHub and the feeds.
+- **Slack, Telegram** — a mention typed in the text of a message no longer notifies anyone: `<@U…>`, `<!channel>` and `<!subteam^…>` on Slack, `@username` on Telegram, are sent as plain text, with a warning (#236). The text can come from an agent, or be copied from someone else. If you write such markup on purpose, use `--mention` and `--mention-everyone`.
+- **Slack** — `void slack edit` is the former spelling of `void edit`. It updates the stored message, and refuses a message that void does not know as yours, such as one stored by an old version (#232).
+- **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
+- **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).
 - **Messages** — the size of files is checked against the limit of the service before anything is sent, and the error gives the limit (#229).
 - **Gmail** — an attachment has the MIME type of its file name, not `application/octet-stream` (#229).
 - **Telegram** — an image over 10 MB is sent as a document, because Telegram refuses it as a photo (#229).
 - **Hooks** — a command that sends several messages counts for as many changes in `max_actions` (#229).
-
-### Fixed
-
-- **Messages** — `--file` on a service that cannot carry files, such as Reddit, is an error; the file was dropped without a word (#229).
-
-### Changed
-
 - **LinkedIn** — your own direct messages and comments, sent from void, linkedin.com or your phone, no longer run `new_message` hooks (#226). They did, as void could not tell them from those of others.
 - **Search** — double quotes in a query make an exact phrase (`'"weekly report"'`); they were ignored (#231).
 - **Search** — accents no longer matter when the query is searched in the names of conversations (#231).
+
+### Fixed
+
+- **WhatsApp** — a message edited or deleted by its author is updated in void, in direct chats and groups, yours included (#233). A change is only accepted from the author, or from an admin of the group for a deletion. Not tried on a real account yet.
+- **WhatsApp** — a member of a group can no longer replace the stored text of someone else's message by sending one with the same id (#233).
+- **Slack, Telegram** — a deletion that arrives before its message is applied when the message arrives, and history read before an edit or a deletion does not bring the old text back (#233). Deleting the first message of a Slack thread is taken into account too.
+- **Messages** — `--file` on a service that cannot carry files, such as Reddit, is an error; the file was dropped without a word (#229).
 
 ## [1.6.0] - 2026-12-23
 
