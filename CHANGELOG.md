@@ -120,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, a message that comes in an archived conversation while the sync reads it is no longer archived with it: it shows in `void inbox`.
 - **LinkedIn** — without Unipile, `new_message` hooks also run for the new messages of a conversation that void has to read in several goes, for lack of requests.
 - **LinkedIn** — without Unipile, one message that void does not understand, in a conversation with hundreds of messages to read, no longer makes the sync read it again each hour without ever ending.
+- **LinkedIn** — without Unipile, after `linkedin_backfill_days` was raised, a new message in an old conversation no longer runs `new_message` hooks for the older messages read with it.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
 
 ### Changed

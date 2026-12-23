@@ -536,6 +536,8 @@ struct Reading<'a> {
     history: bool,
     /// Whether nothing of it was read before.
     first: bool,
+    /// Messages before that time are history, whenever they are read.
+    news_from: i64,
 }
 
 /// What a reading leaves.
@@ -959,6 +961,7 @@ impl Walk<'_> {
             category,
             history,
             first,
+            news_from: if first { self.last_walk(category)? } else { 0 },
         };
         let newer = !(history && !first) && seen < conversation.last_activity_at;
         if !newer && !rewind && !has_rest {
@@ -1031,6 +1034,18 @@ impl Walk<'_> {
             }
         }
         Ok(Synced::Read)
+    }
+
+    /// When the list was last read to its end. A conversation of the period
+    /// before, that void does not know, is one the history has yet to read.
+    fn last_walk(&self, category: Category) -> anyhow::Result<i64> {
+        let mut parts = SCHEDULE.iter();
+        let list = parts.find(|s| s.part == Part::Conversations(category));
+        let mark = match list {
+            Some(list) => self.number(&format!("{}_after_ms", list.key))?,
+            None => None,
+        };
+        Ok(mark.unwrap_or_else(|| days_ago(1)))
     }
 
     fn rests(&self, id: &str) -> anyhow::Result<Vec<Rest>> {
@@ -1160,9 +1175,13 @@ impl Walk<'_> {
             } else {
                 hidden && !since_list
             };
-            if self.store(message, reading.conv, conversation, archived, &participants)?
-                && !archived
-            {
+            let store = || self.store(message, reading.conv, conversation, archived, &participants);
+            let new = if message.delivered_at < reading.news_from {
+                void_core::hooks::without_hooks_sync(store)?
+            } else {
+                store()?
+            };
+            if new && !archived {
                 out_of_inbox = false;
                 shown = archived_there;
             }
@@ -1912,6 +1931,35 @@ pub(super) mod tests {
         walk(&client(&server, 4), &db).poll(15).await.unwrap();
         let after = server.received_requests().await.unwrap().len();
         assert_eq!(after - before, 1);
+    }
+
+    /// The window was made larger, and Bob writes in an old conversation before
+    /// the history was read up to there.
+    #[tokio::test]
+    async fn the_history_of_a_new_conversation_runs_no_hook() {
+        let server = MockServer::start().await;
+        let last = chrono::Utc::now().timestamp_millis() - 1_000;
+        mount_conversation(
+            &server,
+            &[
+                ("old-1", "BOB", days_ago(40)),
+                ("old-2", "BOB", days_ago(39)),
+                ("new", "BOB", last),
+            ],
+        )
+        .await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        for (key, value) in [("backfill_done", 1), ("after_ms", last - HOUR_MS)] {
+            let key = format!("linkedin_native_{key}");
+            db.set_sync_state("li", &key, &value.to_string()).unwrap();
+        }
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        walk(&client(&server, 100), &db).poll(90).await.unwrap();
+        let stored = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(runs.settled_runs().await, ["li-new"]);
     }
 
     /// A message void does not understand must not have hundreds of others read
