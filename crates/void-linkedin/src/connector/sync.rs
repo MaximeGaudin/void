@@ -140,6 +140,7 @@ async fn poll_once(
 ) -> anyhow::Result<()> {
     let backfill_days = window.backfill_days;
     let cancel = &ctx.cancel;
+    learn_own_id(client, account_id, db, connection_id, profile_cache).await;
     // The messages go on without the invitations.
     let invitations = unipile_invitations::sync(client, account_id, db, connection_id).await;
     report_invitations(db, connection_id, invitations)?;
@@ -224,6 +225,30 @@ async fn poll_once(
         }
     }
     Ok(())
+}
+
+/// Remember who the member is, asked once per run: the messages go on without
+/// it, and the next poll asks again.
+async fn learn_own_id(
+    client: &UnipileClient,
+    account_id: &str,
+    db: &Database,
+    connection_id: &str,
+    profile_cache: &mut ProfileCache,
+) {
+    if profile_cache.knows_owner() {
+        return;
+    }
+    let learnt = async {
+        let owner = profile_cache.owner(client, account_id).await?;
+        if let Some(me) = owner.identity() {
+            db.learn_identity(connection_id, crate::CONNECTOR_ID, &me)?;
+        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = learnt.await {
+        warn!(connection_id, error = %e, "cannot read who the LinkedIn member is");
+    }
 }
 
 /// Log why the invitations could not be read. When it is because of the shape
@@ -684,6 +709,8 @@ pub(super) fn message_to_void(
         media_type: extract::extract_media_type(msg),
         metadata: build_message_metadata(msg, profile),
         context_id: Some(conv_external_id.to_string()),
+        // When absent, the store compares the sender with the member's id.
+        is_from_me: msg.is_sender,
         ..Message::new(
             "linkedin",
             connection_id,
@@ -829,6 +856,81 @@ pub(crate) mod poll_tests {
         .await
         .unwrap();
         assert_eq!(runs.settled_runs().await, vec!["li-a2".to_string()]);
+    }
+
+    /// GH-226: a message the member sent from another device is theirs, and
+    /// fires no hook; those stored before void knew who the member is follow.
+    #[tokio::test]
+    async fn own_messages_are_told_apart() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        let message = |id: &str, sender: &str, is_sender: Option<i32>| {
+            serde_json::json!({"id": id, "chat_id": "A", "text": "hello", "timestamp": iso_ago(5),
+                               "sender_id": sender, "is_sender": is_sender})
+        };
+        // The first poll is a backfill, whose messages fire no hook anyway.
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": [
+                    message("phone", "ME", Some(1)),
+                    message("untold", "ME", None),
+                    message("bob", "BOB", Some(0)),
+                ]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/users/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "provider_id": "ME", "first_name": "Max", "last_name": "G"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let conv = void_core::test_fixtures::make_conversation("li-old", "li", "old");
+        db.upsert_conversation(&conv).unwrap();
+        for (id, sender) in [("old-mine", "ME"), ("old-bob", "BOB")] {
+            let mut m = void_core::test_fixtures::make_message(id, "li-old", "li", "hi", 1);
+            m.sender = sender.into();
+            db.upsert_message(&m).unwrap();
+        }
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let mut cache = ProfileCache::default();
+        let ctx = PollContext {
+            catching_up: false,
+            last_success: Some(chrono::Utc::now() - chrono::Duration::seconds(60)),
+            cancel: CancellationToken::new(),
+        };
+        let c = client(&server);
+        for _ in 0..2 {
+            let window = PostsWindow::days(15);
+            poll_once(&c, "acc", &db, "li", window, &mut cache, &ctx)
+                .await
+                .unwrap();
+        }
+
+        for (id, mine) in [
+            ("li-phone", true),
+            ("li-untold", true),
+            ("li-bob", false),
+            ("old-mine", true),
+            ("old-bob", false),
+        ] {
+            let stored = db.get_message(id).unwrap().unwrap();
+            assert_eq!(stored.is_from_me, Some(mine), "{id}");
+        }
+        assert_eq!(runs.settled_runs().await, vec!["li-bob".to_string()]);
+        let me = db.identity("li").unwrap().unwrap();
+        assert_eq!(me.ids, ["ME"]);
+        assert_eq!(me.name.as_deref(), Some("Max G"));
     }
 
     /// A larger `linkedin_backfill_days` reads the missing period, silently.

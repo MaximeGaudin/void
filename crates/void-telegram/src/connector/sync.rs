@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::models::{Conversation, ConversationKind, Identity, Message};
 
 use super::extract;
 use super::ids;
@@ -34,6 +34,12 @@ pub(super) async fn run_sync(
     let mut stream = stream.map_err(|e| anyhow::anyhow!("{e}"))?;
 
     info!(connection_id, "telegram live update stream started");
+
+    // Not worth stopping the sync for.
+    let learnt = cancel.run_until_cancelled(learn_own_id(client, db, connection_id));
+    if let Some(Err(e)) = learnt.await {
+        warn!(connection_id, error = %e, "cannot tell which old telegram messages are the user's");
+    }
 
     let backfill_task = async {
         let mut source = super::backfill::ClientHistory { client };
@@ -262,6 +268,32 @@ async fn handle_new_message(
     Ok(())
 }
 
+const OWN_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn learn_own_id(client: &Client, db: &Database, connection_id: &str) -> anyhow::Result<()> {
+    let me = tokio::time::timeout(OWN_ID_TIMEOUT, client.get_me()).await??;
+    let name = Some(me.full_name());
+    store_own_id(db, connection_id, &me.id().to_string(), name)
+}
+
+/// Remember the user's id, and say who sent the messages stored before
+/// `is_from_me` was. Those of a channel are signed by the channel, whoever
+/// posted them, and some have no sender: they stay unknown.
+fn store_own_id(
+    db: &Database,
+    connection_id: &str,
+    id: &str,
+    name: Option<String>,
+) -> anyhow::Result<()> {
+    let me = Identity::new([id.to_string()]).with_name(name);
+    let me = db.record_identity(connection_id, crate::CONNECTOR_ID, &me)?;
+    db.fill_is_from_me(connection_id, |m| {
+        let is_user = !m.sender.starts_with('-');
+        me.is_sender(m.sender).filter(|_| is_user)
+    })?;
+    Ok(())
+}
+
 /// Telegram communities group several chats under one umbrella; they hold
 /// conversations like a group does, so they are stored as groups.
 pub(crate) fn conversation_kind(peer: &Peer) -> ConversationKind {
@@ -378,6 +410,7 @@ pub(crate) fn build_void_message(
         metadata: own_flag(f.metadata.clone(), f.outgoing),
         context_id: Some(ids::conversation_external_id(connection_id, chat_id)),
         context: None,
+        is_from_me: Some(f.outgoing),
     }
 }
 
@@ -432,6 +465,7 @@ mod tests {
             "tg-42",
         );
         assert_eq!(own.metadata.unwrap()["is_from_me"], true);
+        assert_eq!(own.is_from_me, Some(true));
         let other = build_void_message(
             &TgMessageFields {
                 id: 2,
@@ -442,6 +476,41 @@ mod tests {
             "tg-42",
         );
         assert!(other.metadata.is_none());
+        assert_eq!(other.is_from_me, Some(false));
+    }
+
+    /// GH-226: messages stored before `is_from_me` was. A channel signs for
+    /// whoever posted, and a message without sender says nothing.
+    #[test]
+    fn old_messages_are_attributed_by_sender_when_it_tells() {
+        let db = Database::open_in_memory().unwrap();
+        group(&db, "42");
+        let senders = [
+            (1, Some("777"), Some(true)),
+            (2, Some("888"), Some(false)),
+            (3, Some("-1001234567890"), None),
+            (4, None, None),
+        ];
+        let row = |id: i32| ids::message_row_id("tg", "42", id);
+        for (id, sender, _) in senders {
+            let fields = TgMessageFields {
+                id,
+                sender_id: sender.map(str::to_string),
+                ..Default::default()
+            };
+            let conv = ids::conversation_row_id("tg", "42");
+            let mut m = build_void_message(&fields, "tg", "42", &conv);
+            m.is_from_me = None;
+            db.upsert_message(&m).unwrap();
+        }
+        store_own_id(&db, "tg", "777", Some("Max".into())).unwrap();
+        for (id, _, expected) in senders {
+            let m = db.get_message(&row(id)).unwrap().unwrap();
+            assert_eq!(m.is_from_me, expected, "{id}");
+        }
+        let me = db.identity("tg").unwrap().unwrap();
+        assert_eq!(me.ids, ["777"]);
+        assert_eq!(me.name.as_deref(), Some("Max"));
     }
 
     /// TG-08: a channel deletion removes the message of that channel only.

@@ -164,6 +164,7 @@ pub(crate) fn map_message_cached(
         metadata,
         context_id,
         context: None,
+        is_from_me: None,
     })
 }
 

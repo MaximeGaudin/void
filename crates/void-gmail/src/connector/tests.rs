@@ -305,6 +305,7 @@ fn seed_gmail_message_in(db: &Database, ext_id: &str, thread_id: &str, is_archiv
         metadata: None,
         context_id: Some(format!("{connection_id}-thread-{thread_id}")),
         context: None,
+        is_from_me: None,
     };
     db.upsert_message(&msg).unwrap();
 }
@@ -1561,6 +1562,7 @@ fn seed_gmail_store(db: &Database, body: &str) {
         metadata: Some(serde_json::Value::Object(metadata)),
         context_id: None,
         context: None,
+        is_from_me: None,
     })
     .unwrap();
 }

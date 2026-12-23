@@ -30,6 +30,10 @@ pub struct GmailMessage {
     pub internal_date: Option<String>,
     pub label_ids: Option<Vec<String>>,
     pub payload: Option<MessagePayload>,
+    /// What the store says of a message read from there: whether the account
+    /// sent it, `Some(None)` when void does not know.
+    #[serde(skip)]
+    pub stored_from_me: Option<Option<bool>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +198,7 @@ impl GmailDraft {
                 internal_date: None,
                 label_ids: None,
                 payload: None,
+                stored_from_me: None,
             }),
         }
     }

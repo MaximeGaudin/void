@@ -139,6 +139,7 @@ pub(super) fn message(id: &str, connector: &str, timestamp: i64) -> Message {
         metadata: None,
         context_id: None,
         context: None,
+        is_from_me: None,
     }
 }
 
@@ -279,8 +280,49 @@ async fn own_messages_do_not_fire() {
     let mut flagged = message("m2", "imessage", NOW);
     flagged.metadata = Some(serde_json::json!({ "is_from_me": true }));
     r.on_new_message(&flagged);
+    let mut said = message("m3", "linkedin", NOW);
+    said.is_from_me = Some(true);
+    r.on_new_message(&said);
     settle(&r).await;
     assert!(exec.names().is_empty());
+}
+
+/// GH-226: the connector does not say who wrote the message, the store knows
+/// the user's id. Nor does attributing old messages fire anything.
+#[tokio::test(start_paused = true)]
+async fn messages_the_store_knows_are_mine_do_not_fire() {
+    use crate::models::Identity;
+    let clock = TestClock::at(Utc.timestamp_opt(NOW, 0).unwrap());
+    let exec = RecordingExecutor::with_delay(Duration::ZERO);
+    let mut hook = message_hook("any", None);
+    hook.prompt.text = "{message}".into();
+    let r = runner(vec![hook], &exec, &clock);
+    let db = crate::db::Database::open_in_memory().unwrap();
+    db.upsert_conversation(&crate::test_fixtures::make_conversation(
+        "c1",
+        "linkedin-1",
+        "C1",
+    ))
+    .unwrap();
+    let from = |id: &str, sender: &str| Message {
+        sender: sender.into(),
+        ..message(id, "linkedin", NOW)
+    };
+    db.upsert_message(&from("old", "ME")).unwrap();
+    db.set_hook_runner(Arc::clone(&r));
+    let me = Identity::new(["ME".to_string()]);
+    db.learn_identity("linkedin-1", "linkedin", &me).unwrap();
+    assert_eq!(
+        db.get_message("old").unwrap().unwrap().is_from_me,
+        Some(true)
+    );
+
+    db.upsert_message(&from("mine", "ME")).unwrap();
+    db.upsert_message(&from("theirs", "ALICE")).unwrap();
+    settle(&r).await;
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].1.contains("\"is_from_me\": false"), "{calls:?}");
 }
 
 #[tokio::test(start_paused = true)]

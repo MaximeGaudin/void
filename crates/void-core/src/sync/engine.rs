@@ -161,6 +161,11 @@ async fn supervise_connector(
     let connection_id = conn.connection_id().to_string();
     let connector_type = conn.connector_type();
     let name = format!("{connector_type}:{connection_id}");
+    if let Some(identity) = conn.own_identity() {
+        if let Err(e) = db.learn_identity(&connection_id, &connector_type.to_string(), &identity) {
+            warn!(connection_id = %connection_id, error = %e, "cannot record the account's own ids");
+        }
+    }
     let status_db = Arc::clone(&db);
     let status_id = connection_id.clone();
     let mut failing_since: Option<i64> = None;

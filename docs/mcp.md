@@ -121,6 +121,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | — (use `run`: `["message", "<id>"]`) | `void message` | Messages by ID, whatever their state |
 | `search` | `void search` | FTS5 search across messages |
 | `contacts` | `void contacts` | List contacts |
+| `me` | `void me` | Who the user is on each connection: ids, name, picture |
 | `channels` | `void channels` | List channels/groups |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
 | `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |

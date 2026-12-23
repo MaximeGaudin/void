@@ -8,6 +8,7 @@ mod crud;
 mod dedup;
 pub(super) mod fixtures;
 mod hook_logs;
+mod identity;
 mod lookup;
 mod migrations;
 mod mute;

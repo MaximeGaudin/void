@@ -315,6 +315,15 @@ impl VoidMcpServer {
     }
 
     #[tool(
+        description = "Who the user is on each connection: their own ids, name and picture. Messages say it too, in is_from_me.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn me(&self) -> Result<CallToolResult, McpError> {
+        let db = tool_try!(open_db());
+        Ok(read_as(&["me"], async { reads::me(&db) }).await)
+    }
+
+    #[tool(
         description = "List channels and groups (excluding DMs)",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -689,6 +698,7 @@ mod tests {
             "messages",
             "search",
             "contacts",
+            "me",
             "channels",
             "calendar",
             "health",
@@ -1043,6 +1053,7 @@ mod tests {
             "messages",
             "search",
             "contacts",
+            "me",
             "channels",
             "calendar",
             "health",

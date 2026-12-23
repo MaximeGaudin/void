@@ -253,6 +253,11 @@ impl Connector for NtfyConnector {
         &self.connection_id
     }
 
+    /// ntfy knows no person, and no notification is stored.
+    fn own_identity(&self) -> Option<void_core::models::Identity> {
+        Some(void_core::models::Identity::default())
+    }
+
     /// Nothing to log in to: check the settings, so that a new token is
     /// refused before it is saved.
     async fn authenticate(&mut self) -> anyhow::Result<()> {

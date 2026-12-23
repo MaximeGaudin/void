@@ -73,6 +73,11 @@ impl Connector for WithingsConnector {
         &self.config_id
     }
 
+    /// Nobody writes through this connection: no message is the user's.
+    fn own_identity(&self) -> Option<void_core::models::Identity> {
+        Some(void_core::models::Identity::default())
+    }
+
     /// Re-run the browser flow. Withings rotates the refresh token on every
     /// refresh, so a dead grant can only be replaced by a fresh authorization.
     async fn authenticate(&mut self) -> anyhow::Result<()> {

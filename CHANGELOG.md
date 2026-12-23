@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Messages** — every message has `is_from_me` at its top level: `true` when you sent it, from any device, `false` when someone else did, `null` when void does not know (#226). It is in `inbox`, `messages`, `message`, `search`, `gmail search`, `gmail thread`, the MCP tools and the `{message}` of hooks. `metadata.is_from_me` stays as it was. Messages already stored get it too, the next time `void sync` starts. See docs/commands.md.
+- **`void me`** — who you are on each connection: `ids` (Slack user id, WhatsApp phone and LID, mail addresses...), `name` and `avatar_url`, read from the store without any network call (#226). Also an MCP tool, `me`, and a hook permission (`--allow-command me`).
+
+### Changed
+
+- **LinkedIn** — your own direct messages and comments, sent from void, linkedin.com or your phone, no longer run `new_message` hooks (#226). They did, as void could not tell them from those of others.
+
 ## [1.6.0] - 2026-12-23
 
 ### Changed

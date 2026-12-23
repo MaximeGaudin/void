@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
-use crate::db::Database;
+use crate::db::{identity, Database};
 use crate::error::DbError;
 use crate::models::Message;
 use crate::reactions;
@@ -22,11 +22,13 @@ fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
 fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
     debug!(message_id = %msg.id, "upserting message");
     let now = chrono::Utc::now().timestamp();
+    let said = identity::said_from_me(msg);
+    let is_from_me = identity::resolve(conn, msg)?;
     let mut metadata = msg.metadata.clone();
     reactions::drop_empty(&mut metadata);
     let inserted = conn.execute(
-        "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id, is_from_me)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(connection_id, external_id) DO NOTHING",
         params![
             msg.id,
@@ -46,6 +48,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             msg.media_type,
             metadata.map(|v| v.to_string()),
             msg.context_id,
+            is_from_me,
         ],
     )?;
     if inserted > 0 {
@@ -74,7 +77,8 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             sender_avatar_url = COALESCE(?6, sender_avatar_url),
             media_type = ?7,
             metadata = ?8,
-            context_id = COALESCE(?9, context_id)
+            context_id = COALESCE(?9, context_id),
+            is_from_me = COALESCE(?11, is_from_me, ?12)
          WHERE connection_id = ?1 AND external_id = ?2 AND conversation_id = ?10",
         params![
             msg.connection_id,
@@ -87,6 +91,8 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             metadata,
             msg.context_id,
             msg.conversation_id,
+            said,
+            is_from_me,
         ],
     )?;
     if updated == 0 {
@@ -195,7 +201,7 @@ impl Database {
         if let Ok(guard) = self.hook_runner.read() {
             if let Some(ref runner) = *guard {
                 for msg in msgs {
-                    runner.on_new_message(msg);
+                    runner.on_new_message(&self.with_is_from_me(msg));
                 }
             }
         }

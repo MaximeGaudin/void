@@ -9,6 +9,7 @@ mod directory;
 mod events;
 mod filter;
 mod hook_logs;
+mod identity;
 mod message_identity;
 mod messages;
 mod mute_sync;
@@ -29,6 +30,7 @@ use tracing::{debug, info};
 use crate::error::DbError;
 
 pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
+pub use identity::{ConnectionIdentity, Unattributed, IDENTITY_KEY};
 pub use messages::PruneResult;
 pub use remote_changes::{ChangeKind, NewChange, RemoteChange, Requested};
 pub use schema::SCHEMA_VERSION;

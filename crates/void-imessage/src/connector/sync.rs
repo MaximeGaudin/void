@@ -333,7 +333,7 @@ fn chat_handle(guid: &str) -> &str {
 }
 
 /// Sender of the messages sent from this account.
-const OWN_SENDER: &str = "me";
+pub(super) const OWN_SENDER: &str = "me";
 
 /// One pass: read everything past the cursor and store it, one batch at a
 /// time. Each batch runs on the blocking pool (SQLite calls must not hold an
@@ -769,6 +769,7 @@ fn build_message(
         metadata: Some(metadata),
         context_id: None,
         context: None,
+        is_from_me: Some(row.is_from_me),
     }
 }
 
