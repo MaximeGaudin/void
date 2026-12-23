@@ -128,9 +128,11 @@ impl VoyagerClient {
         // Renewed cookies must not be saved over a session still in use.
         client.cookies_file = None;
         client.state.get_mut().source = None;
-        client.state.get_mut().limiter.new_session();
-        let me = client.me().await?;
-        let state = client.state.into_inner();
+        let refused_at = client.state.get_mut().limiter.new_session();
+        let me = client.me().await;
+        let mut state = client.state.into_inner();
+        // Cookies that do not work say nothing about the session in use.
+        let me = me.inspect_err(|_| state.limiter.restore_refusal(refused_at))?;
         // With the member id `me` just set.
         state.session.save(cookies_file).map_err(|e| {
             LinkedInError::Connection(format!("cannot write {}: {e}", cookies_file.display()))
@@ -1051,6 +1053,17 @@ mod tests {
         let bad = VoyagerClient::sign_in_at(&refused.uri(), session("bad"), limits, &file).await;
         assert!(matches!(bad, Err(LinkedInError::Auth(_))));
         assert!(Session::load(&file).ok().unwrap() == signed_in("first"));
+        // Nor does it stop the session in use.
+        let in_use = VoyagerClient::from_file(&file).unwrap();
+        assert!(in_use.check_limits().await.is_ok());
+        in_use.state.lock().await.limiter.refused();
+        let refused = respond(401, serde_json::json!({})).await;
+        let bad = VoyagerClient::sign_in_at(&refused.uri(), session("bad"), limits, &file).await;
+        assert!(bad.is_err());
+        assert!(matches!(
+            in_use.check_limits().await,
+            Err(LinkedInError::Auth(_))
+        ));
 
         // The refusal of those cookies does not stop others from being tried.
         let ok = respond(200, me).await;

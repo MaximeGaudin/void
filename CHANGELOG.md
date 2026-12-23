@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, downloading many old pictures stays within the limits of downloads.
 - **LinkedIn** — `void doctor` no longer reports a failure when a long first sync without Unipile reaches void's own hourly or daily limit.
 - **LinkedIn** — without Unipile, re-authenticating while the sync runs no longer has the new session refused or replaced by the former cookies, and the sync uses it without a restart.
+- **LinkedIn** — without Unipile, pasting cookies that LinkedIn refuses in `void setup` no longer stops a session that still works.
 
 ## [1.6.0] - 2026-12-23
 

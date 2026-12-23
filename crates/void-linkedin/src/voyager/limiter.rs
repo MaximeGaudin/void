@@ -280,9 +280,17 @@ impl Limiter {
     }
 
     /// Other cookies are about to be tried: an earlier refusal says nothing
-    /// about them. The budget and a pause still hold.
-    pub(super) fn new_session(&mut self) {
-        self.update(|state| state.refused_at = None);
+    /// about them. The budget and a pause still hold. Returns when the session
+    /// in use was refused, for [`Self::restore_refusal`].
+    pub(super) fn new_session(&mut self) -> Option<i64> {
+        let mut refused_at = None;
+        self.update(|state| refused_at = state.refused_at.take());
+        refused_at
+    }
+
+    /// The other cookies were not kept.
+    pub(super) fn restore_refusal(&mut self, refused_at: Option<i64>) {
+        self.update(|state| state.refused_at = refused_at);
     }
 
     pub(super) fn refused(&mut self) {
