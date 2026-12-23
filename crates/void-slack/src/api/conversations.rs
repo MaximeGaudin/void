@@ -168,6 +168,12 @@ impl SlackApiClient {
         .await
     }
 
+    /// The workspace's own emoji: name to image URL, or to `alias:<name>`.
+    pub async fn emoji_list(&self) -> Result<EmojiListResponse, SlackError> {
+        self.get_with_retry(&format!("{}/emoji.list", self.base_url), &[], "emoji.list")
+            .await
+    }
+
     /// Resolve a channel name (without `#`) to its ID via `conversations.list` pagination.
     pub async fn resolve_channel_id_by_name(&self, name: &str) -> anyhow::Result<String> {
         let mut cursor: Option<String> = None;

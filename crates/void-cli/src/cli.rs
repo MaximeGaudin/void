@@ -933,6 +933,14 @@ mod tests {
     }
 
     #[test]
+    fn slack_emoji_uses_local_cache() {
+        let cli = parse(&["void", "slack", "emoji", "--search", "blob"]);
+        assert!(context::runs_with_local_cache(
+            cli.command.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
     fn config_get_reads_local_cache_and_edits_are_proxied() {
         for args in [
             &["void", "config", "get", "hn"][..],

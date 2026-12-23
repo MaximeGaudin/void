@@ -18,6 +18,7 @@ mod row;
 mod schema;
 mod scope;
 mod search;
+mod search_text;
 mod snooze;
 
 use std::path::Path;
@@ -32,7 +33,8 @@ pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
 pub use messages::PruneResult;
 pub use remote_changes::{ChangeKind, NewChange, RemoteChange, Requested};
 pub use schema::SCHEMA_VERSION;
-pub use search::fts5_escape;
+pub use search::{Attached, Matched, SearchFilter, SearchHit, SearchSort};
+pub use search_text::{Snippet, Span};
 pub use snooze::WakeReason;
 
 pub struct Database {
@@ -55,6 +57,7 @@ impl Database {
         prepare_private_file(path)?;
         let conn = Connection::open(path)?;
         Self::configure_connection(&conn)?;
+        search_text::register_functions(&conn)?;
         restrict_database_files(path);
         let db = Self {
             conn: Mutex::new(conn),
@@ -75,6 +78,7 @@ impl Database {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         schema::check_not_older(&conn)?;
+        search_text::register_functions(&conn)?;
         let db = Self {
             conn: Mutex::new(conn),
             hook_runner: std::sync::RwLock::new(None),
@@ -126,6 +130,7 @@ impl Database {
     pub fn open_in_memory() -> Result<Self, DbError> {
         debug!("opening in-memory database");
         let conn = Connection::open_in_memory()?;
+        search_text::register_functions(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let db = Self {
             conn: Mutex::new(conn),

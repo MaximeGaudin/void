@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Gmail** — `void gmail unsubscribe <id>` leaves the mailing list that sent a message, with its `List-Unsubscribe` header: a one-click web request (RFC 8058), else an email, else the link to open yourself (#238). It acts only when Gmail verified a signature that covers the header, and only on a public HTTPS server. `--archive-all` archives the list's messages in the inbox, `--dry-run` shows the method. No new login is needed. A hook must list `gmail unsubscribe` in `commands` to use it, even if it has no `commands` today. See docs/commands.md.
 - **Gmail** — messages of a mailing list have `metadata.unsubscribe` (`{one_click, url, mailto}`) and `metadata.list_id`, for messages synced from now on (#238).
+- **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages of the connectors that mark yours. See docs/commands.md.
+- **Search** — each result says where the query was found (`matched`: `body`, `sender` or `conversation`) and has a `snippet` with the positions of the matches, in characters (#231).
+
+### Changed
+
+- **Search** — double quotes in a query make an exact phrase (`'"weekly report"'`); they were ignored (#231).
+- **Search** — accents no longer matter when the query is searched in the names of conversations (#231).
+- **Slack** — `void slack emoji` lists the workspace's own emoji with the link to their image, aliases resolved, so that a client can show them in reactions and offer them (#237). `--search` and `--connection` filter, `--standard` lists the standard emoji under every name Slack gives them. The list is read from the store; `void sync` reads it from Slack once a day and when it changes. This needs the user scope `emoji:read`: without it, `void doctor` says how to add it and the rest works as before. See [Custom emoji](docs/connectors.md#custom-emoji).
 - **Gmail** — `void gmail draft send <draft-id>` sends a draft as it is in Gmail, with its thread, attachments and formatting, and Gmail removes it from the drafts (#235). `--if-unchanged <message-id>` refuses when the draft was changed since you read it. No new login is needed. For a hook it is a send: it needs `allow_send`, its recipients (To, Cc and Bcc) must be allowed, and a hook that lists `gmail draft` in `commands` does not get it; list `gmail draft send`. See docs/hooks.md.
 
 ## [1.6.0] - 2026-12-23
