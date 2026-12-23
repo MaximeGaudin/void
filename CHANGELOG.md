@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **iMessage** — a reaction with an emoji of your choice is stored with that emoji instead of the word `emoji`.
+- **iMessage** — changing a tapback no longer loses the new one when Messages writes the removal of the old one last.
 
 ## [1.6.0] - 2026-12-23
 

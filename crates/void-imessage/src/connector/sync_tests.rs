@@ -326,6 +326,37 @@ async fn tapback_is_folded_into_its_target_not_stored_as_a_message() {
     assert_eq!(target.metadata.unwrap()["reactions"], serde_json::json!([]));
 }
 
+/// Changing a tapback adds the new one and removes the old one; the removal
+/// can come last.
+#[tokio::test]
+async fn removing_a_tapback_leaves_one_of_another_kind() {
+    let f = fixture();
+    f.add_message(1, chrono::Utc::now().timestamp() - 120, "see you at 8");
+    let columns = "associated_message_type, associated_message_guid, associated_message_emoji";
+    let emojis = |db: &Database| -> Vec<String> {
+        message(db, 1).metadata.unwrap()["reactions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| r["emoji"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    for (rowid, values, expected) in [
+        (2, "2000, 'p:0/g1', NULL", vec!["❤️"]),
+        (3, "2001, 'p:0/g1', NULL", vec!["👍"]),
+        (4, "3000, 'p:0/g1', NULL", vec!["👍"]),
+        (5, "2006, 'p:0/g1', '🎉'", vec!["🎉"]),
+        (6, "3001, 'p:0/g1', NULL", vec!["🎉"]),
+        (7, "3006, 'p:0/g1', '🔥'", vec!["🎉"]),
+        (8, "3006, 'p:0/g1', '🎉'", vec![]),
+    ] {
+        insert_row(&f, rowid, columns, values);
+        poll(&db, &f.path, 15).await;
+        assert_eq!(emojis(&db), expected, "after row {rowid}");
+    }
+}
+
 /// A reaction with any emoji (type 2006) names it in its own column, which
 /// older macOS versions do not have.
 #[tokio::test]

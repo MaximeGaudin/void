@@ -854,17 +854,41 @@ fn apply_tapback(db: &Database, connection_id: &str, row: &ImessageRow) -> anyho
     } else {
         row.handle.clone().unwrap_or_default()
     };
+    let adds = (2000..=2007).contains(&row.associated_type);
+    if !adds && !is_stored_tapback(original.metadata.as_ref(), &sender, row) {
+        tracing::debug!(target, "removed tapback is not the stored one, skipping");
+        return Ok(());
+    }
     let change = ReactionChange::Single {
         sender,
         aliases: Vec::new(),
         sender_name: None,
         is_from_me: row.is_from_me,
-        emoji: (2000..=2007)
-            .contains(&row.associated_type)
-            .then(|| tapback_emoji(row).to_string()),
+        emoji: adds.then(|| tapback_emoji(row).to_string()),
     };
     db.apply_reaction_change(&original.id, &change)?;
     Ok(())
+}
+
+/// Whether the tapback that `row` removes is the one stored for `sender`.
+/// Someone who changes their tapback adds the new one and removes the old
+/// one, in either order: the removal must not take the new one away.
+fn is_stored_tapback(
+    metadata: Option<&serde_json::Value>,
+    sender: &str,
+    row: &ImessageRow,
+) -> bool {
+    let removed = tapback_emoji(row);
+    metadata
+        .and_then(|m| m["reactions"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|r| r["sender"] == sender)
+        .any(|r| {
+            // "emoji" stands for a custom one whose character is not known.
+            r["emoji"] == removed
+                || row.associated_type == 3006 && (removed == "emoji" || r["emoji"] == "emoji")
+        })
 }
 
 fn edit_watermark_key() -> &'static str {
