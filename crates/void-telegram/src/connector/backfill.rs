@@ -17,6 +17,7 @@ use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::progress::BackfillProgress;
 
 use super::ids;
+use super::read_state::{apply_dialog, DialogRead};
 use super::read_status;
 use super::sync::{build_void_message, conversation_kind, TgMessageFields};
 
@@ -34,8 +35,8 @@ pub(crate) struct DialogInfo<H> {
     pub chat_id: String,
     pub name: Option<String>,
     pub kind: ConversationKind,
-    /// Server-side unread count, when the dialog carries one.
-    pub unread_count: Option<i64>,
+    /// What is read of it, when the dialog says so.
+    pub read: Option<DialogRead>,
     /// The last of the user's messages the others read, when it says.
     pub read_outbox_max_id: Option<i32>,
     pub handle: H,
@@ -70,18 +71,16 @@ impl HistorySource for ClientHistory<'_> {
         let mut out = Vec::new();
         let mut dialogs = self.client.iter_dialogs();
         while let Some(dialog) = dialogs.next().await? {
-            let (unread_count, read_outbox_max_id) = match &dialog.raw {
-                grammers_tl_types::enums::Dialog::Dialog(d) => {
-                    (Some(d.unread_count as i64), Some(d.read_outbox_max_id))
-                }
-                _ => (None, None),
+            let read_outbox_max_id = match &dialog.raw {
+                grammers_tl_types::enums::Dialog::Dialog(d) => Some(d.read_outbox_max_id),
+                _ => None,
             };
             let peer = dialog.peer().clone();
             out.push(DialogInfo {
                 chat_id: peer.id().to_string(),
                 name: peer.name().map(str::to_string),
                 kind: conversation_kind(&peer),
-                unread_count,
+                read: DialogRead::of(&dialog.raw),
                 read_outbox_max_id,
                 handle: peer,
             });
@@ -148,6 +147,13 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
             connection_id,
             "telegram backfill already done, relying on update catch-up"
         );
+        // Except for what was read before void followed it, or while it was
+        // away for longer than Telegram keeps updates.
+        for dialog in source.dialogs().await? {
+            if let Some(read) = dialog.read {
+                apply_dialog(db, connection_id, &dialog.chat_id, read)?;
+            }
+        }
         return Ok(0);
     }
     // Only the re-walk is bounded: a first backfill keeps its behaviour.
@@ -182,10 +188,7 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
                 .or_else(|| existing.as_ref().and_then(|c| c.name.clone())),
             kind: dialog.kind,
             last_message_at: None,
-            unread_count: dialog
-                .unread_count
-                .or_else(|| existing.as_ref().map(|c| c.unread_count))
-                .unwrap_or(0),
+            unread_count: None,
             is_muted: false,
             metadata: None,
         };
@@ -241,6 +244,9 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
             update.last_message_at = newest;
             db.upsert_conversation(&update)?;
         }
+        if let Some(read) = dialog.read {
+            apply_dialog(db, connection_id, &dialog.chat_id, read)?;
+        }
     }
 
     progress.finish();
@@ -293,7 +299,11 @@ mod tests {
                     chat_id: chat.clone(),
                     name: Some(format!("chat {chat}")),
                     kind: ConversationKind::Group,
-                    unread_count: Some(3),
+                    read: Some(DialogRead {
+                        up_to: 9,
+                        unread: 3,
+                        marked: false,
+                    }),
                     read_outbox_max_id: Some(2),
                     handle: i,
                 })
@@ -393,7 +403,7 @@ mod tests {
             name: None,
             kind: ConversationKind::Group,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })
@@ -410,7 +420,7 @@ mod tests {
         assert!(stored(&db, "1", 11));
         assert!(stored(&db, "1", 10));
         let c = db.get_conversation(&conv).unwrap().unwrap();
-        assert_eq!(c.unread_count, 3, "server-side unread count is used");
+        assert_eq!(c.unread_count, Some(3), "server-side unread count is used");
     }
 
     /// TG-01: after the identity migration, one more walk re-fetches the
@@ -431,7 +441,7 @@ mod tests {
             name: None,
             kind: ConversationKind::Group,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })

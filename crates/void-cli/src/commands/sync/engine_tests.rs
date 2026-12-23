@@ -236,7 +236,7 @@ async fn config_edits_apply_while_running() {
         name: Some("noise".into()),
         kind: void_core::models::ConversationKind::Channel,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     })
@@ -392,7 +392,7 @@ fn orphan_slack_files_are_deleted() {
         name: None,
         kind: void_core::models::ConversationKind::Channel,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     })

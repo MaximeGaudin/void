@@ -9,7 +9,7 @@ pub fn make_conversation(id: &str, connection_id: &str, ext_id: &str) -> Convers
         name: Some(format!("Conv {id}")),
         kind: ConversationKind::Dm,
         last_message_at: Some(1_700_000_000),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     }
@@ -29,7 +29,7 @@ pub fn make_conversation_named(
         name: Some(name.into()),
         kind,
         last_message_at: Some(1_700_000_000),
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     }
@@ -56,6 +56,7 @@ pub fn make_message(id: &str, conv_id: &str, connection_id: &str, body: &str, ts
         context_id: None,
         context: None,
         is_from_me: None,
+        is_read: None,
     }
 }
 
@@ -86,6 +87,7 @@ pub fn make_message_with_sender(
         context_id: None,
         context: None,
         is_from_me: None,
+        is_read: None,
     }
 }
 

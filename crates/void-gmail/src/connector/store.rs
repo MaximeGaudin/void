@@ -272,6 +272,7 @@ mod tests {
             context_id: None,
             context: None,
             is_from_me: None,
+            is_read: None,
         }
     }
 
@@ -307,7 +308,7 @@ mod tests {
             name: Some("Hello".into()),
             kind: ConversationKind::Thread,
             last_message_at: None,
-            unread_count: 0,
+            unread_count: None,
             is_muted: false,
             metadata: None,
         })

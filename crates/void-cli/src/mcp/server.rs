@@ -18,6 +18,7 @@ use crate::commands::inbox::{ConversationsArgs, InboxArgs};
 use crate::commands::messages::MessagesArgs;
 use crate::commands::mute::MuteArgs;
 use crate::commands::react::ReactArgs;
+use crate::commands::read::{ReadArgs, UnreadArgs};
 use crate::commands::reply::ReplyArgs;
 use crate::commands::search::SearchArgs;
 use crate::commands::send::SendArgs;
@@ -645,6 +646,46 @@ impl VoidMcpServer {
     }
 
     #[tool(
+        description = "Mark conversations as read up to a message, here and on the service (Slack, Gmail, Telegram, WhatsApp, LinkedIn). Only when the user asks for it: on WhatsApp the sender sees a blue tick, unless read receipts are off in the account. On LinkedIn the whole conversation is marked, and remote_pending means that void sync does it later: do not call again.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn read(&self, params: Parameters<ReadArgs>) -> Result<CallToolResult, McpError> {
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        let command = Command::Read(params.0.clone());
+        let store = ctx.store_path();
+        let read = params.0.execute(&db, ctx.config(), &store);
+        Ok(service_result(recorded(&command, read).await))
+    }
+
+    #[tool(
+        description = "Mark conversations as unread from a message on, here and on the service (Slack, Gmail, Telegram)",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn unread(&self, params: Parameters<UnreadArgs>) -> Result<CallToolResult, McpError> {
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        let command = Command::Unread(params.0.clone());
+        let store = ctx.store_path();
+        let unread = params.0.execute(&db, ctx.config(), &store);
+        Ok(service_result(recorded(&command, unread).await))
+    }
+
+    #[tool(
         description = "Archive one or more messages, or bulk-archive before a date",
         annotations(
             read_only_hint = false,
@@ -781,6 +822,8 @@ mod tests {
             "edit",
             "delete",
             "forward",
+            "read",
+            "unread",
             "archive",
             "unarchive",
             "mute",
@@ -812,13 +855,21 @@ mod tests {
                     "page",
                     "all",
                     "include_muted",
+                    "unread",
                     "enrich_context",
                 ][..],
                 &[] as &[&str],
             ),
             (
                 "conversations",
-                &["connection", "connector", "size", "page", "include_muted"][..],
+                &[
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "include_muted",
+                    "unread",
+                ][..],
                 &[][..],
             ),
             (
@@ -1170,13 +1221,15 @@ mod tests {
             assert_ne!(a.destructive_hint, Some(true), "{name} destructive_hint");
         }
         for name in [
-            "send", "reply", "react", "forward", "edit", "delete", "archive", "mute", "run",
+            "send", "reply", "react", "forward", "edit", "delete", "read", "archive", "mute", "run",
         ] {
             let a = annotations(name);
             assert_eq!(a.read_only_hint, Some(false), "{name} read_only_hint");
             assert_eq!(a.destructive_hint, Some(true), "{name} destructive_hint");
         }
-        for name in ["send", "reply", "react", "edit", "delete", "forward", "run"] {
+        for name in [
+            "send", "reply", "react", "edit", "delete", "forward", "read", "unread", "run",
+        ] {
             assert_eq!(
                 annotations(name).open_world_hint,
                 Some(true),

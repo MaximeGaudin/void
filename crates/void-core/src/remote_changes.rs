@@ -1,11 +1,11 @@
 //! Changes a service cannot take now, kept to be made later.
 //!
-//! Archiving, answering an invitation, or a reaction can wait and does no harm when it is
-//! done twice, unlike sending a message. So when the service's limits, or a
+//! Archiving, marking as read, answering an invitation, or a reaction can wait and does no harm
+//! when it is done twice, unlike sending a message. So when the service's limits, or a
 //! network error, refuse such a change, it stays in the database and the sync
-//! daemon makes it later. There is one per conversation, and one per emoji of a
-//! message for reactions: the last thing the user asked for. They do not replace
-//! each other. See [`crate::connector::Connector::deferrable`].
+//! daemon makes it later. A conversation has one for its place in the inbox, one for its
+//! read state, and one per emoji of a message for reactions: the last thing the user asked
+//! for. They do not replace each other. See [`crate::connector::Connector::deferrable`].
 //!
 //! [`request`] is for the command, [`drain`] for the daemon.
 

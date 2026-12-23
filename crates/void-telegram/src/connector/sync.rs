@@ -118,6 +118,7 @@ async fn handle_update(
             if let tl::enums::Update::MessageReactions(reactions) = &raw.raw {
                 super::reactions::apply_update(db, connection_id, reactions)?;
             }
+            super::read_state::apply_update(db, connection_id, &raw.raw)?;
             read_status::apply_update(db, connection_id, &raw.raw)?;
         }
         _ => {}
@@ -181,9 +182,9 @@ fn is_channel_chat_id(chat_id: &str) -> bool {
 }
 
 /// The conversation row for a live message. Only a new message moves
-/// `last_message_at` and the unread count (an edit of an old message does
-/// not); an unknown name keeps the stored one.
-#[allow(clippy::too_many_arguments)]
+/// `last_message_at` (an edit of an old message does not); an unknown name
+/// keeps the stored one. A chat that starts has nothing unread before its
+/// first message, which the store counts.
 pub(crate) fn live_conversation(
     existing: Option<&Conversation>,
     connection_id: &str,
@@ -191,16 +192,8 @@ pub(crate) fn live_conversation(
     name: Option<&str>,
     kind: ConversationKind,
     date: i64,
-    outgoing: bool,
     edited: bool,
 ) -> Conversation {
-    let stored_unread = existing.map(|c| c.unread_count).unwrap_or(0);
-    let unread_count = match (edited, outgoing) {
-        (true, _) => stored_unread,
-        // Replying means the chat was read.
-        (false, true) => 0,
-        (false, false) => stored_unread + 1,
-    };
     let stored_last = existing.and_then(|c| c.last_message_at);
     let last_message_at = if edited {
         stored_last
@@ -217,7 +210,7 @@ pub(crate) fn live_conversation(
             .or_else(|| existing.and_then(|c| c.name.clone())),
         kind,
         last_message_at,
-        unread_count,
+        unread_count: (existing.is_none() && !edited).then_some(0),
         is_muted: existing.is_some_and(|c| c.is_muted),
         metadata: existing.and_then(|c| c.metadata.clone()),
     }
@@ -246,7 +239,6 @@ async fn handle_new_message(
         peer.name(),
         conversation_kind(peer),
         msg.date().as_second(),
-        msg.outgoing(),
         edited,
     );
     db.upsert_conversation(&conv)?;
@@ -467,6 +459,7 @@ pub(crate) fn build_void_message(
         context_id: Some(ids::conversation_external_id(connection_id, chat_id)),
         context: None,
         is_from_me: Some(f.outgoing),
+        is_read: None,
     }
 }
 
@@ -483,7 +476,7 @@ mod tests {
             name: Some(format!("chat {chat}")),
             kind: ConversationKind::Group,
             last_message_at: Some(100),
-            unread_count: 2,
+            unread_count: Some(2),
             is_muted: false,
             metadata: None,
         };
@@ -624,8 +617,8 @@ mod tests {
         assert_eq!(now.edited_at(), Some(50));
     }
 
-    /// TG-08: an edit keeps the conversation's last activity and unread
-    /// count; an unknown name keeps the stored name.
+    /// TG-08: an edit keeps the conversation's last activity; an unknown name
+    /// keeps the stored name. The unread count is the store's.
     #[test]
     fn edit_does_not_move_conversation_and_keeps_name() {
         let db = Database::open_in_memory().unwrap();
@@ -638,11 +631,10 @@ mod tests {
             None,
             ConversationKind::Group,
             50,
-            false,
             true,
         );
         assert_eq!(c.last_message_at, Some(100));
-        assert_eq!(c.unread_count, 2);
+        assert_eq!(c.unread_count, None);
         assert_eq!(c.name.as_deref(), Some("chat 42"));
 
         let c = live_conversation(
@@ -653,10 +645,9 @@ mod tests {
             ConversationKind::Group,
             150,
             false,
-            false,
         );
         assert_eq!(c.last_message_at, Some(150));
-        assert_eq!(c.unread_count, 3, "unread is counted, not reset to 1");
+        assert_eq!(c.unread_count, None);
 
         let c = live_conversation(
             Some(&existing),
@@ -665,10 +656,8 @@ mod tests {
             Some("renamed"),
             ConversationKind::Group,
             150,
-            true,
             false,
         );
-        assert_eq!(c.unread_count, 0);
         assert_eq!(c.name.as_deref(), Some("renamed"));
     }
 
@@ -686,7 +675,7 @@ mod tests {
                 name: None,
                 kind: ConversationKind::Group,
                 last_message_at: None,
-                unread_count: 0,
+                unread_count: None,
                 is_muted: false,
                 metadata: None,
             })

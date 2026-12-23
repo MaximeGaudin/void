@@ -133,3 +133,47 @@ fn v19_gives_former_hook_runs_a_status() {
         .unwrap();
     assert_eq!(statuses, ["success", "timeout", "failed"]);
 }
+
+/// v24 keeps the counts that were true, and says NULL for the others.
+#[test]
+fn v24_keeps_what_is_known_of_the_read_state() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+        .unwrap();
+    for migration in &super::schema::MIGRATIONS[..23] {
+        migration(&conn).unwrap();
+    }
+    conn.execute_batch(
+        r#"INSERT INTO conversations (id, connection_id, connector, external_id, kind, unread_count)
+           VALUES ('g', 'g', 'gmail', 'g', 'thread', 1), ('s', 's', 'slack', 's', 'dm', 0),
+                  ('l', 'l', 'linkedin', 'l', 'dm', 4);
+           INSERT INTO messages (id, conversation_id, connection_id, connector, external_id,
+                sender, timestamp, metadata)
+           VALUES ('g1', 'g', 'g', 'gmail', 'g1', 'x', 1, '{"unread":true}'),
+                  ('g2', 'g', 'g', 'gmail', 'g2', 'x', 2, '{"unread":false}'),
+                  ('g3', 'g', 'g', 'gmail', 'g3', 'x', 3, NULL),
+                  ('s1', 's', 's', 'slack', 's1', 'x', 1, '{"unread":true}');
+           INSERT INTO remote_changes (conversation_id, connection_id, external_id, kind,
+                queued_at, rev)
+           VALUES ('l', 'l', 'l', 'archive', 1, 'r');"#,
+    )
+    .unwrap();
+    super::schema::MIGRATIONS[23](&conn).unwrap();
+    let column = |sql: &str| -> Vec<Option<i64>> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    assert_eq!(
+        column("SELECT unread_count FROM conversations ORDER BY id"),
+        [Some(1), Some(4), None]
+    );
+    assert_eq!(
+        column("SELECT is_read FROM messages ORDER BY id"),
+        [Some(0), Some(1), None, None]
+    );
+    assert_eq!(
+        column("SELECT message_id = '' AND rev = 'r' FROM remote_changes"),
+        [Some(1)]
+    );
+}

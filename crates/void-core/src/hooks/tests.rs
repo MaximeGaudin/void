@@ -215,6 +215,7 @@ fn placeholder_test_message(body: &str) -> Message {
         context_id: None,
         context: None,
         is_from_me: None,
+        is_read: None,
     }
 }
 

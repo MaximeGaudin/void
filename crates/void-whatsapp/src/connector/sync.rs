@@ -78,6 +78,18 @@ fn store_conversation_quiet(
         .max()
         .map(|t| t as i64);
 
+    let stored = db.get_conversation(&conv_id)?;
+    // The count is of the pairing: once something was read since, the place of
+    // each message says more.
+    let unread = if db.known_read_up_to(&conv_id)?.is_none() {
+        let marked = conv.marked_as_unread.unwrap_or(false);
+        let counted = conv.unread_count.map(i64::from);
+        let counted = counted.max(marked.then_some(1));
+        counted.max(stored.as_ref().and_then(|c| c.unread_count))
+    } else {
+        None
+    };
+
     let conv_name = conv.name.clone().unwrap_or_else(|| chat_jid.clone());
     let is_self = own_identity.is_self_chat(chat_jid);
     let conversation = Conversation {
@@ -92,10 +104,10 @@ fn store_conversation_quiet(
         }),
         kind: conversation_kind(is_group, is_self),
         last_message_at: last_ts,
-        unread_count: conv.unread_count.unwrap_or(0) as i64,
+        unread_count: None,
         is_muted: false,
         // Keeps the picture set by `avatars`.
-        metadata: db.get_conversation(&conv_id)?.and_then(|c| c.metadata),
+        metadata: stored.and_then(|c| c.metadata),
     };
     db.upsert_conversation(&conversation)?;
 
@@ -181,9 +193,15 @@ fn store_conversation_quiet(
             context_id: Some(context_id),
             context: None,
             is_from_me: Some(from_me),
+            // Until the count is applied, below.
+            is_read: unread.map(|_| true),
         };
         db.upsert_message(&message)?;
         total_stored += 1;
+    }
+
+    if let Some(unread) = unread {
+        db.set_unread_count(&conv_id, unread)?;
     }
 
     // Once every message is stored: a page can list a change before its message.
@@ -384,6 +402,7 @@ pub(super) fn handle_message(
         context_id: Some(context_id),
         context: None,
         is_from_me: Some(info.source.is_from_me),
+        is_read: (!info.source.is_from_me).then_some(false),
     };
     db.upsert_message(&message)?;
 
@@ -436,6 +455,8 @@ pub(super) fn live_conversation(
     match existing {
         Some(mut conv) => {
             conv.last_message_at = conv.last_message_at.max(Some(input.timestamp));
+            // Keeps the one stored.
+            conv.unread_count = None;
             if input.is_self {
                 conv.name = Some(SELF_CHAT_DISPLAY_NAME.to_string());
                 conv.kind = ConversationKind::SelfChat;
@@ -461,7 +482,7 @@ pub(super) fn live_conversation(
             }),
             kind,
             last_message_at: Some(input.timestamp),
-            unread_count: 0,
+            unread_count: Some(0),
             is_muted: false,
             metadata: None,
         },
@@ -588,7 +609,7 @@ fn store_sent_message_quiet(
                 }),
                 kind: conversation_kind(chat_jid.ends_with("@g.us"), is_self),
                 last_message_at: Some(timestamp),
-                unread_count: 0,
+                unread_count: None,
                 is_muted: false,
                 metadata: None,
             }
@@ -622,6 +643,7 @@ fn store_sent_message_quiet(
         context_id: Some(context_id),
         context: None,
         is_from_me: Some(true),
+        is_read: None,
     };
     db.upsert_message(&message)?;
     debug!(msg_id = %msg_id, chat = %chat_jid, "stored sent WA message");

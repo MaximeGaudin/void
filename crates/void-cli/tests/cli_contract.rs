@@ -68,6 +68,8 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "edit",
     "delete",
     "forward",
+    "read",
+    "unread",
     "archive",
     "unarchive",
     "mute",
@@ -234,7 +236,7 @@ fn unarchive_says_when_only_void_restored_the_message() {
         name: Some("o/r".into()),
         kind: ConversationKind::Channel,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         metadata: None,
     })

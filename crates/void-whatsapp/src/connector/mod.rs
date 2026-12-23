@@ -14,6 +14,7 @@ mod ops;
 mod own_messages;
 mod presence;
 mod reaction;
+mod read_state;
 mod receipts;
 mod self_chat;
 mod send;

@@ -14,7 +14,7 @@ expression: json
       "last_message_at": "2023-11-14T22:13:20Z",
       "metadata": null,
       "name": "Direct With Alice",
-      "unread_count": 0
+      "unread_count": null
     },
     {
       "connection_id": "test-slack",
@@ -26,7 +26,7 @@ expression: json
       "last_message_at": "2023-11-14T22:13:20Z",
       "metadata": null,
       "name": "general-announcements",
-      "unread_count": 0
+      "unread_count": null
     }
   ],
   "error": null,

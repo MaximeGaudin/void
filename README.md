@@ -80,6 +80,7 @@ void send --via ntfy --message "Build done" --priority high    # push notificati
 
 # Threads, reactions, edits, scheduled messages
 void reply <id> --message "Agreed" --in-thread
+void read <id>                       # clears the badge in the official app; a blue tick on WhatsApp
 void react <id> --emoji 🚀             # --remove takes it back; Slack, WhatsApp, Telegram, LinkedIn
 void edit <id> --message "Fixed typo"  # your own messages; Slack, WhatsApp, Telegram
 void delete <id>                      # for everyone

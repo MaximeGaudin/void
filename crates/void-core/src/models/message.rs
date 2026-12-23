@@ -134,6 +134,11 @@ pub struct Message {
     /// from [`Identity`](super::Identity).
     #[serde(default)]
     pub is_from_me: Option<bool>,
+    /// Whether the user has read it, here or in another app of the service.
+    /// `None`: void does not know. A connector sets it only where the service
+    /// says it of each message: see `db::read_state`.
+    #[serde(default)]
+    pub is_read: Option<bool>,
 }
 
 impl Message {
@@ -198,6 +203,7 @@ impl Message {
             context_id: None,
             context: None,
             is_from_me: None,
+            is_read: None,
         }
     }
 }

@@ -114,6 +114,72 @@ fn a_change_that_waits_is_not_an_error() {
     assert_eq!(kinds(&sb), [("li-2-2".into(), ChangeKind::Unarchive)]);
 }
 
+/// A read mark waits next to the archive of the same conversation.
+#[test]
+fn a_read_mark_waits_like_an_archive() {
+    let sb = store();
+    pause(&sb);
+    sb.db().set_unread_count("li-2-1", 1).unwrap();
+    data(&sb, &["archive", "li-m1"]);
+    // Archiving marked nothing as read.
+    let stored = || sb.db().get_conversation("li-2-1").unwrap().unwrap();
+    assert_eq!(stored().unread_count, Some(1));
+
+    let row = data(&sb, &["read", "li-2-1"])[0].take();
+    assert_eq!(row["remote_pending"], true, "{row}");
+    assert_eq!(row["remote_synced"], false);
+    assert_eq!(
+        (&row["is_read"], &row["unread_count"]),
+        (&json!(true), &json!(0))
+    );
+    let mark = |kind| ("li-2-1".to_string(), kind);
+    assert_eq!(
+        kinds(&sb),
+        [mark(ChangeKind::Archive), mark(ChangeKind::Read)]
+    );
+    // What LinkedIn still says does not bring it back meanwhile.
+    sb.db().set_unread_count("li-2-1", 1).unwrap();
+    assert_eq!(stored().unread_count, Some(0));
+
+    let out = command(&sb).args(["unread", "li-2-1"]).output().unwrap();
+    assert!(!out.status.success());
+    let answer = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        answer.contains("cannot mark LinkedIn messages as unread"),
+        "{answer}"
+    );
+}
+
+/// LinkedIn only knows whole conversations: one message must not mark the
+/// newer ones.
+#[test]
+fn a_read_mark_does_not_cover_newer_messages() {
+    let sb = store();
+    pause(&sb);
+    let db = sb.db();
+    let mut newer = db.get_message("li-m1").unwrap().unwrap();
+    newer.id = "li-m1b".into();
+    newer.external_id = "linkedin_li_2-m1b".into();
+    newer.timestamp += 60;
+    db.upsert_message(&newer).unwrap();
+    db.set_unread_count("li-2-1", 2).unwrap();
+    let row = data(&sb, &["read", "li-m1"])[0].take();
+    assert_eq!(
+        (&row["is_read"], &row["unread_count"]),
+        (&json!(false), &json!(2))
+    );
+    assert!(
+        row["note"]
+            .as_str()
+            .unwrap()
+            .contains("whole conversations"),
+        "{row}"
+    );
+    assert!(kinds(&sb).is_empty());
+    let row = data(&sb, &["read", "li-m1b"])[0].take();
+    assert_eq!(row["unread_count"], 0, "{row}");
+}
+
 #[test]
 fn mcp_and_the_journal_say_that_it_waits() {
     let sb = store();

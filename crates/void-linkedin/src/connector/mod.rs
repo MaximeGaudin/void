@@ -80,12 +80,19 @@ impl LinkedInConnector {
         UnipileClient::new(&self.dsn, &self.api_key)
     }
 
-    /// How to answer an invitation, or react.
+    /// How to answer an invitation, react, or mark as read.
     pub fn changes(&self) -> Box<dyn ApplyChange> {
         Box::new(UnipileChanges {
             client: self.client(),
             account_id: self.account_id.clone(),
         })
+    }
+
+    /// Not the comments of a post, nor an invitation.
+    fn is_chat(&self, conversation: &str) -> bool {
+        conversation.starts_with(&format!("linkedin_{}_", self.config_id))
+            && !send::is_post_conversation(conversation)
+            && !invitations::is_invitation(&self.config_id, conversation)
     }
 
     pub async fn download_media(
@@ -246,12 +253,12 @@ impl Connector for LinkedInConnector {
         Ok(msg_id)
     }
 
+    fn deferred_read(&self, conversation: &str) -> Option<Box<dyn ApplyChange>> {
+        self.is_chat(conversation).then(|| self.changes())
+    }
+
     fn deferred_reactions(&self, conversation: &str) -> anyhow::Result<Box<dyn ApplyChange>> {
-        let prefix = format!("linkedin_{}_", self.config_id);
-        if !conversation.starts_with(&prefix)
-            || send::is_post_conversation(conversation)
-            || invitations::is_invitation(&self.config_id, conversation)
-        {
+        if !self.is_chat(conversation) {
             anyhow::bail!("{NOT_A_MESSAGE}");
         }
         Ok(self.changes())

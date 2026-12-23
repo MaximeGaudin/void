@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use void_core::models::MessageContent;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 
 use super::path::endpoint_path;
 use super::protocol::{
@@ -121,6 +122,24 @@ pub async fn react(
     match call_recent(store_path, request, "send reactions").await? {
         RpcResult::Reacted { change } => Ok(change),
         other => anyhow::bail!("unexpected RPC result for react: {other:?}"),
+    }
+}
+
+/// Mark as read, or as unread, through the daemon's connection. Returns a
+/// warning to show.
+pub async fn mark_read(
+    store_path: &Path,
+    connection_id: &str,
+    request: ReadRequest,
+    unread: bool,
+) -> anyhow::Result<Option<String>> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::MarkRead { request, unread },
+    };
+    match call_recent(store_path, request, "mark messages as read").await? {
+        RpcResult::Marked { warning } => Ok(warning),
+        other => anyhow::bail!("unexpected RPC result for a read mark: {other:?}"),
     }
 }
 

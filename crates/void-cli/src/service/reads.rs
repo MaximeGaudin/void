@@ -21,6 +21,7 @@ pub struct InboxQuery<'a> {
     pub page: i64,
     pub all: bool,
     pub include_muted: bool,
+    pub unread: bool,
 }
 
 pub struct ConversationsQuery<'a> {
@@ -29,6 +30,7 @@ pub struct ConversationsQuery<'a> {
     pub size: i64,
     pub page: i64,
     pub include_muted: bool,
+    pub unread: bool,
 }
 
 pub struct SearchQuery<'a> {
@@ -118,7 +120,7 @@ pub fn inbox(db: &Database, query: &InboxQuery<'_>, enrich_context: bool) -> any
     let offset = parse_page(query.size, query.page)?;
 
     let include_muted = query.include_muted || query.all;
-    let (mut messages, total_elements) = db.recent_messages_paginated(
+    let (mut messages, total_elements) = db.inbox_page(
         query.connection,
         connector.as_deref(),
         query.size,
@@ -126,6 +128,7 @@ pub fn inbox(db: &Database, query: &InboxQuery<'_>, enrich_context: bool) -> any
         query.all,
         include_muted,
         enrich_context,
+        query.unread,
     )?;
     messages.reverse();
     if enrich_context {
@@ -171,6 +174,7 @@ pub fn conversations(db: &Database, query: &ConversationsQuery<'_>) -> anyhow::R
         query.size,
         offset,
         query.include_muted,
+        query.unread,
     )?;
     let meta = build_meta(query.page, query.size, total_elements);
     Ok(json_wrap_paginated(&conversations, meta))
@@ -891,6 +895,7 @@ mod tests {
         let db = test_db();
         seed_basic(&db);
         let query = InboxQuery {
+            unread: false,
             connection: None,
             connector: None,
             size: 50,
@@ -909,6 +914,7 @@ mod tests {
         let db = test_db();
         seed_basic(&db);
         let query = InboxQuery {
+            unread: false,
             connection: None,
             connector: None,
             size: 50,

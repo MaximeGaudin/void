@@ -188,9 +188,10 @@ fn every_outbound_tool_is_guarded_under_a_hook() {
     }
     for tool in &outbound {
         let name = tool["name"].as_str().unwrap();
-        if ["archive", "unarchive", "react"].contains(&name) {
+        if ["archive", "unarchive", "react", "read", "unread"].contains(&name) {
             // Archiving changes the user's own mailbox, not a recipient's; a
-            // reaction carries no content (the hook's permissions apply).
+            // reaction or a read mark carries no content (the hook's permissions
+            // apply).
             continue;
         }
         let envelope = mcp.call(name, dummy_args(tool));
@@ -389,6 +390,8 @@ fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
         ("search", json!({ "query": "x" })),
         ("archive", json!({ "message_ids": ["m1"] })),
         ("unarchive", json!({ "message_ids": ["m1"] })),
+        ("read", json!({ "ids": ["m1"] })),
+        ("unread", json!({ "ids": ["m1"] })),
         ("mute", json!({ "targets": ["c1"] })),
         ("run", json!({ "args": ["message", "m1"] })),
     ] {

@@ -43,7 +43,7 @@ pub(crate) fn map_conversation(
         name: Some(name),
         kind,
         last_message_at: None,
-        unread_count: 0,
+        unread_count: None,
         is_muted: false,
         // The raw Slack flags, so live messages are mapped exactly like
         // history ones (`channel_kind`, `is_private`, DM names).
@@ -174,6 +174,7 @@ pub(crate) fn map_message_cached(
         context_id,
         context: None,
         is_from_me: None,
+        is_read: None,
     })
 }
 

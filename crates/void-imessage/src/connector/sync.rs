@@ -379,6 +379,7 @@ async fn poll_once(
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             refresh_changed(&db, &id, &path, &contacts, now)?;
+            follow_reads(&db, &id, &path)?;
             refresh_deliveries(&db, &id, &path)?;
             // Cosmetic: must not stop messages from being synced.
             if let Err(e) = drop_stored_decorations(&db, &id, &path, &contacts, &cancel) {
@@ -599,7 +600,11 @@ fn plan_row(
     let conv_id = format!("im_{connection_id}_{conv_external}");
     let existing = match pending.get(&conv_id) {
         Some(conv) => Some(conv.clone()),
-        None => db.get_conversation(&conv_id)?,
+        // Without its count, to keep the one stored.
+        None => db.get_conversation(&conv_id)?.map(|conv| Conversation {
+            unread_count: None,
+            ..conv
+        }),
     };
     let mut conv = conversation_for(
         existing,
@@ -673,7 +678,7 @@ fn conversation_for(
                 ConversationKind::Dm
             },
             last_message_at: Some(row.date_unix),
-            unread_count: 0,
+            unread_count: row.is_read.map(|_| 0),
             is_muted: false,
             metadata: None,
         },
@@ -778,6 +783,7 @@ fn build_message(
         context_id: None,
         context: None,
         is_from_me: Some(row.is_from_me),
+        is_read: row.is_read.filter(|_| !row.is_from_me),
     }
 }
 
@@ -911,6 +917,50 @@ fn refresh_changed(
         db.set_sync_state(connection_id, edit_watermark_key(), &newest.to_string())?;
     }
     Ok(refreshed)
+}
+
+/// Newest unread messages looked at in each pass.
+const NEWEST_UNREAD: usize = 200;
+
+/// Follow what the user reads in Messages, and what they mark as unread: this
+/// changes `is_read` of rows the cursor is past.
+fn follow_reads(
+    db: &Database,
+    connection_id: &str,
+    db_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    /// Messages stored by a version that did not know `is_read`.
+    const LEARNT_KEY: &str = "imessage_read_state_learnt";
+    let learnt = db.get_sync_state(connection_id, LEARNT_KEY)?.is_some();
+    let conn = store::open_read_only(db_path)?;
+    let mut ids = db.unread_message_ids(connection_id, false)?;
+    if !learnt {
+        ids.extend(db.unread_message_ids(connection_id, true)?);
+    }
+    let prefix = external_id(connection_id, "");
+    let by_guid: std::collections::HashMap<&str, &str> = ids
+        .iter()
+        .filter_map(|(id, external)| Some((external.strip_prefix(&prefix)?, id.as_str())))
+        .collect();
+    let guids: Vec<&str> = by_guid.keys().copied().collect();
+    for (guid, is_read) in store::read_states(&conn, &guids)? {
+        db.set_message_read(by_guid[guid.as_str()], is_read)?;
+    }
+    for guid in store::newest_unread(&conn, NEWEST_UNREAD)? {
+        if by_guid.contains_key(guid.as_str()) {
+            continue;
+        }
+        let external = external_id(connection_id, &guid);
+        if let Some(message) = db.find_message_by_external_id(connection_id, &external)? {
+            if message.is_read == Some(true) {
+                db.set_message_read(&message.id, false)?;
+            }
+        }
+    }
+    if !learnt {
+        db.set_sync_state(connection_id, LEARNT_KEY, "1")?;
+    }
+    Ok(())
 }
 
 /// The status of a message the user sent at `sent_at`. `None` while Messages

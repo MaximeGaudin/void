@@ -25,8 +25,8 @@ pub struct ConnectionHealth {
     pub remote_changes: Option<WaitingChanges>,
 }
 
-/// Changes of a connection that its service has not made: archives, answers to
-/// invitations.
+/// Changes of a connection that its service has not made: archives, read marks,
+/// answers to invitations.
 #[derive(Debug, Default, Serialize)]
 pub struct WaitingChanges {
     /// `void sync` will make them.
@@ -43,7 +43,7 @@ pub struct WaitingChanges {
 pub struct GivenUpChange {
     pub conversation_id: String,
     pub conversation: Option<String>,
-    /// `archive`, `unarchive`, `accept`, `ignore`, `react` or `unreact`.
+    /// `archive`, `unarchive`, `accept`, `ignore`, `react`, `unreact` or `read`.
     pub change: &'static str,
     pub error: Option<String>,
     pub given_up_at: serde_json::Value,

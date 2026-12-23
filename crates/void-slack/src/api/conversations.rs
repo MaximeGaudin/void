@@ -212,6 +212,19 @@ impl SlackApiClient {
         Ok(resp.channel)
     }
 
+    /// How far the user has read a conversation.
+    pub async fn last_read(&self, channel: &str) -> Result<Option<String>, SlackError> {
+        debug!(channel, "slack: conversations.info (last_read)");
+        let resp: LastReadResponse = self
+            .get_with_retry(
+                &format!("{}/conversations.info", self.base_url),
+                &[("channel", channel.to_string())],
+                "conversations.info",
+            )
+            .await?;
+        Ok(resp.channel.last_read)
+    }
+
     pub async fn conversations_mark(&self, channel: &str, ts: &str) -> Result<(), SlackError> {
         debug!(channel, ts, "slack: conversations.mark");
         let body = serde_json::json!({

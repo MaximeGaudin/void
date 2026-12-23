@@ -111,7 +111,8 @@ impl SlackConnector {
         let worker = self.reconnect_worker(db, &stop, &work);
         let downloader = self.download_worker(db, &stop);
         let emoji = self.emoji_worker(db, &stop);
-        let (result, (), (), ()) = tokio::join!(socket, worker, downloader, emoji);
+        let reads = self.read_state_worker(db, &stop);
+        let (result, (), (), (), ()) = tokio::join!(socket, worker, downloader, emoji, reads);
         result
     }
 

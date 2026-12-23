@@ -235,6 +235,8 @@ pub(crate) fn check_run_command(command: &crate::Command) -> anyhow::Result<()> 
         | Command::Edit(_)
         | Command::Delete(_)
         | Command::Forward(_)
+        | Command::Read(_)
+        | Command::Unread(_)
         | Command::Archive(_)
         | Command::Unarchive(_)
         | Command::Snooze(_)

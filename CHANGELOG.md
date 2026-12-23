@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Messages** — `void read <ids...>` marks a conversation as read up to a message, in void and in the official app, on Slack, Gmail, Telegram, WhatsApp and LinkedIn; `void unread` marks it as unread again on Slack, Gmail and Telegram (#227). They take ids of messages or conversations. **On WhatsApp the sender sees a blue tick**, unless read receipts are off in your WhatsApp settings. Nothing else in void marks as read. Slack needs more scopes: see docs/connectors.md. Not tried on real accounts yet. See docs/commands.md.
+- **Messages** — messages have `is_read`, `void inbox` and `void conversations` have `--unread`, and what you read on another device is read in void too, on Slack, WhatsApp, Telegram, Gmail, LinkedIn and iMessage (#227).
+- **Hooks** — `read` and `unread` are refused to a hook that does not list them in `commands`, even one without `[permissions]`; `archive` does not include them (#227).
 - **`void watch`** — prints what changes in the store as it happens, one JSON object per line: new, edited, deleted, archived and snoozed messages, reactions, conversations, sync status (#228). `--since <seq>` takes up where a client left, without loss or repeat, `--full` adds the message, and `--type`, `--connector`, `--connection` and `--conversation` filter. It works with a remote store. Not available to hooks nor MCP. See [Watching for changes](docs/commands.md#watching-for-changes).
 - **LinkedIn** — `void react <id> --emoji 👍` reacts to a message, and `--remove --emoji 👍` takes the reaction back (#239). It counts in the limits of archives. When LinkedIn cannot take it now, it shows in void at once and `void sync` makes it later, with `remote_pending` and `remote_retry_at` in the result. A reaction taken back before it was sent makes no request. With and without Unipile. Not tried on a real account yet. See docs/connectors.md.
 - **LinkedIn** — received reactions are in `metadata.reactions`, with `is_from_me`, and `reply_to_id` names the message that a reply quotes (#239). They come with what void already reads: no more requests.
@@ -28,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Messages** — `unread_count` is `null` when void does not know, where it was 0 or a number that no reading elsewhere lowered (#227). Slack, WhatsApp, Telegram and iMessage conversations start at `null` after the update and get a count as they are synced. It is always `null` for GitHub and the feeds.
 - **Slack** — `void slack edit` is the former spelling of `void edit`. It updates the stored message, and refuses a message that void does not know as yours, such as one stored by an old version (#232).
 - **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
 - **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).

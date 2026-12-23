@@ -122,7 +122,7 @@ fn each_kind_of_write_is_logged_once() {
     db.update_conversation_mute("c", true).unwrap();
     assert_eq!(s.news(), ["conversation.updated c"]);
     db.upsert_conversation(&Conversation {
-        unread_count: 3,
+        unread_count: Some(3),
         ..conversation()
     })
     .unwrap();
@@ -217,6 +217,58 @@ fn storing_the_same_again_logs_nothing() {
     msg.metadata = Some(json!({"files": []}));
     s.db.upsert_message(&msg).unwrap();
     assert_eq!(s.news(), ["message.updated m1"]);
+}
+
+/// #227: reading, or marking as unread, is news. The first look at a
+/// conversation is one change, not one for each of its messages.
+#[test]
+fn what_is_read_is_news() {
+    let s = store();
+    s.db.upsert_conversation(&Conversation {
+        connector: "slack".into(),
+        unread_count: None,
+        ..make_conversation("s", "acme", "S1")
+    })
+    .unwrap();
+    let message = |n: i64| Message {
+        connector: "slack".into(),
+        conversation_id: "s".into(),
+        external_id: format!("S1:{n}"),
+        ..message(n)
+    };
+    let place = |external_id| crate::db::ReadPlace {
+        external_id,
+        timestamp: 0,
+    };
+    for n in 1..=3 {
+        s.db.upsert_message(&message(n)).unwrap();
+    }
+    s.news();
+    let follow = |up_to, unread| {
+        let before = s.db.known_read_up_to("s").unwrap();
+        s.db.follow_read_up_to("s", place(up_to), before.as_deref(), unread)
+            .unwrap();
+        let mut news = s.news();
+        news.sort();
+        news
+    };
+    // The service counts more than void has: the same answer is no news.
+    assert_eq!(follow("S1:1", 5), ["conversation.updated s"]);
+    assert!(follow("S1:1", 5).is_empty());
+    assert_eq!(
+        follow("S1:2", 1),
+        ["conversation.updated s", "message.updated m2"]
+    );
+    assert_eq!(
+        follow("S1:1", 2),
+        ["conversation.updated s", "message.updated m2"]
+    );
+    s.db.mark_read_up_to("s", place("S1:3")).unwrap();
+    assert_eq!(s.news().len(), 3);
+    for n in [3, 2, 1] {
+        s.db.upsert_message(&message(n)).unwrap();
+    }
+    assert!(s.news().is_empty());
 }
 
 /// Broken metadata must not make the write fail.

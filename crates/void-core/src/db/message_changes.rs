@@ -154,6 +154,7 @@ pub(super) fn tombstone_of(msg: &Message, at: i64) -> Message {
         metadata: Some(tombstone_metadata(msg.metadata.as_ref(), at)),
         is_archived: true,
         is_saved: false,
+        is_read: None,
         ..msg.clone()
     }
 }
@@ -209,6 +210,7 @@ pub(super) fn apply(
                 super::messages::collect_local_paths(metadata, files);
             }
             let deleted = tombstone_of(msg, *at);
+            super::read_state::forget(conn, &msg.id)?;
             conn.execute(
                 "UPDATE main.messages SET body = NULL, media_type = NULL, metadata = ?2,
                      is_archived = 1, is_saved = 0

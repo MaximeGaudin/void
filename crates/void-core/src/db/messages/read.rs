@@ -164,8 +164,34 @@ impl Database {
         include_muted: bool,
         dedup_context: bool,
     ) -> Result<(Vec<Message>, i64), DbError> {
+        self.inbox_page(
+            connection_filter,
+            connector_filter,
+            limit,
+            offset,
+            include_archived,
+            include_muted,
+            dedup_context,
+            false,
+        )
+    }
+
+    /// [`Self::recent_messages_paginated`]; `unread`: only what is known to be
+    /// unread, or belongs to a context with something unread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inbox_page(
+        &self,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        limit: i64,
+        offset: i64,
+        include_archived: bool,
+        include_muted: bool,
+        dedup_context: bool,
+        unread: bool,
+    ) -> Result<(Vec<Message>, i64), DbError> {
         let conn = self.conn()?;
-        let f = recent_filter(
+        let mut f = recent_filter(
             &conn,
             connection_filter,
             connector_filter,
@@ -173,6 +199,16 @@ impl Database {
             include_muted,
             dedup_context,
         )?;
+        if unread && dedup_context {
+            f.raw(
+                " AND (is_read = 0 OR (context_id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM messages u
+                    WHERE u.conversation_id = messages.conversation_id
+                      AND u.context_id = messages.context_id AND u.is_read = 0)))",
+            );
+        } else if unread {
+            f.raw(" AND is_read = 0");
+        }
         Ok((
             select_page(&conn, &f, "timestamp DESC", limit, offset)?,
             count(&conn, &f)?,

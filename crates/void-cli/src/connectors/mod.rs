@@ -78,11 +78,16 @@ pub struct ConnectorPlugin {
     pub files: Option<FileLimits>,
     /// The connector implements `Connector::react`, or `deferred_reactions`.
     pub supports_reactions: bool,
+    /// The connector implements `Connector::mark_read`, or `deferred_read`.
+    pub supports_read: bool,
+    /// The connector implements `Connector::mark_unread`.
+    pub supports_unread: bool,
     /// Whether the connector implements `Connector::edit` and
     /// `Connector::delete`; `Err` says in a sentence why it cannot.
     pub message_changes: Result<(), &'static str>,
-    /// Reactions go through `Connector::deferred_reactions` and quoted replies
-    /// through `Connector::reply_quoting`. Both need the store, so the command
+    /// Reactions and read marks go through `Connector::deferred_reactions` and
+    /// `Connector::deferred_read`, and quoted replies
+    /// through `Connector::reply_quoting`. They need the store, so the command
     /// makes them itself instead of asking the daemon.
     pub writes_from_store: bool,
     /// Asks the user for new credentials during "Re-authenticate a
@@ -115,6 +120,8 @@ impl ConnectorPlugin {
         supports_scheduling: false,
         files: None,
         supports_reactions: false,
+        supports_read: false,
+        supports_unread: false,
         message_changes: Err("void has no way to do it on this service"),
         writes_from_store: false,
         reauth_prompt: None,

@@ -140,6 +140,7 @@ pub(super) fn message(id: &str, connector: &str, timestamp: i64) -> Message {
         context_id: None,
         context: None,
         is_from_me: None,
+        is_read: None,
     }
 }
 

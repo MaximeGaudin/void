@@ -403,6 +403,14 @@ async fn dispatch_generic(
             let change = connector.react(&request).await?;
             return Ok(RpcResult::Reacted { change });
         }
+        RpcMethod::MarkRead { request, unread } => {
+            let warning = if unread {
+                connector.mark_unread(&request).await?
+            } else {
+                connector.mark_read(&request).await?
+            };
+            return Ok(RpcResult::Marked { warning });
+        }
         RpcMethod::Edit { request } => {
             let edited = connector.edit(&request).await?;
             return Ok(RpcResult::Edited { edited });
@@ -818,6 +826,12 @@ mod tests {
                 emoji: request.emoji.clone(),
             }))
         }
+        async fn mark_read(
+            &self,
+            request: &void_core::read_state::ReadRequest,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(Some(format!("read {}", request.external_id)))
+        }
         async fn edit(
             &self,
             request: &void_core::own_messages::EditRequest,
@@ -907,6 +921,18 @@ mod tests {
         let line = reacted.encode_line().unwrap();
         assert_eq!(RpcResponse::decode_line(&line).unwrap(), reacted);
         assert!(line.contains("eyes"), "{line}");
+        let mark = |unread| RpcMethod::MarkRead {
+            request: void_core::read_state::ReadRequest {
+                external_id: "m1".into(),
+                ..Default::default()
+            },
+            unread,
+        };
+        let line = call(mark(false)).await.encode_line().unwrap();
+        assert!(line.contains("read m1"), "{line}");
+        // This one has no way to mark as unread.
+        let unread = call(mark(true)).await;
+        assert!(matches!(unread.body, RpcResponseBody::Error { .. }));
         let edited = call(RpcMethod::Edit {
             request: void_core::own_messages::EditRequest {
                 external_id: "m1".into(),

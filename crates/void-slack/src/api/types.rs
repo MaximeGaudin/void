@@ -96,6 +96,19 @@ pub struct SlackConversation {
     pub is_member: Option<bool>,
 }
 
+/// `conversations.info`, for what is read.
+#[derive(Debug, Deserialize)]
+pub struct LastReadResponse {
+    pub channel: LastRead,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LastRead {
+    /// `ts` of the last message the user has read. Absent for a channel the
+    /// user is not in.
+    pub last_read: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ConversationInfoResponse {
     pub channel: SlackConversation,

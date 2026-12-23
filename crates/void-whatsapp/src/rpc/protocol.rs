@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use void_core::models::{AttachedFile, MessageContent};
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::read_state::ReadRequest;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest {
@@ -37,6 +38,12 @@ pub enum RpcMethod {
     React {
         #[serde(flatten)]
         request: ReactionRequest,
+    },
+    /// Mark a conversation as read up to a message, or as unread from it.
+    MarkRead {
+        #[serde(flatten)]
+        request: ReadRequest,
+        unread: bool,
     },
     /// Give a message the user sent a new text.
     Edit {
@@ -181,6 +188,7 @@ pub enum RpcResponseBody {
 pub enum RpcResult {
     MessageId { message_id: String },
     Reacted { change: Option<ReactionChange> },
+    Marked { warning: Option<String> },
     Edited { edited: EditedMessage },
     Deleted,
     MediaBytes { data_base64: String },
