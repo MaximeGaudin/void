@@ -52,7 +52,10 @@ pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
     for path in hook_files(dir) {
         match std::fs::read_to_string(&path) {
             Ok(content) => match toml::from_str::<Hook>(&content) {
-                Ok(hook) => {
+                Ok(mut hook) => {
+                    // Agents are given the name in a variable, and runs are
+                    // logged and found by it: one spelling everywhere.
+                    hook.name = hook.name.trim().to_string();
                     if let Err(e) = hook.validate() {
                         warn!(path = %path.display(), "hook will not run: {e}");
                     }
@@ -304,6 +307,16 @@ mod tests {
         assert!(replace_hook(dir, "five", &hook("Three")).is_err());
         assert!(replace_hook(dir, "five", &hook("!!")).is_err());
         assert!(find_hook(dir, "five").is_ok());
+    }
+
+    /// `max_actions` and `answer_invitations` compare the name of the run
+    /// with the one its agent was given, which has no outer space.
+    #[test]
+    fn a_name_is_loaded_without_outer_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = Hook::new(" pad ", super::super::Trigger::new_message(None), "p");
+        create_hook(dir.path(), &hook, false).unwrap();
+        assert_eq!(load_hooks(dir.path())[0].name, "pad");
     }
 
     #[test]

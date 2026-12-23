@@ -253,7 +253,7 @@ pub(crate) fn cmd_create(
     };
 
     let hook = Hook {
-        name: name.to_string(),
+        name: name.trim().to_string(),
         enabled: true,
         max_turns,
         timeout_secs,
@@ -270,7 +270,7 @@ pub(crate) fn cmd_create(
     hook.validate().map_err(|e| anyhow::anyhow!(e))?;
 
     let path = hooks::create_hook(dir, &hook, force)?;
-    eprintln!("Hook '{}' created: {}", name, path.display());
+    eprintln!("Hook '{}' created: {}", hook.name, path.display());
     print_next_run(&hook);
     Ok(())
 }

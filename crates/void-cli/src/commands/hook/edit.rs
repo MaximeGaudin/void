@@ -115,7 +115,7 @@ pub(super) fn cmd_edit(dir: &Path, args: &EditArgs) -> anyhow::Result<()> {
 /// `hook` with the changes of `args`, checked as a whole.
 fn apply(mut hook: Hook, args: &EditArgs) -> anyhow::Result<Hook> {
     if let Some(name) = &args.name {
-        hook.name = name.clone();
+        hook.name = name.trim().to_string();
     }
     if let Some(prompt) = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())? {
         hook.prompt.text = prompt;
