@@ -160,6 +160,18 @@ impl Limiter {
         Ok(())
     }
 
+    /// Whether less than half of the hourly and daily requests are used: what
+    /// can wait only takes from that half, and never delays new messages.
+    pub(super) fn has_spare_reads(&mut self, now: i64) -> bool {
+        self.reload();
+        let made = |window: i64| {
+            let requests = self.state.requests.iter();
+            requests.filter(|t| **t > now - window).count()
+        };
+        made(HOUR_MS) < self.limits.per_hour.div_ceil(2)
+            && made(DAY_MS) < self.limits.per_day.div_ceil(2)
+    }
+
     /// Wait for the next request's turn and count it, or say why it must not
     /// be made.
     pub(super) async fn acquire(&mut self, usage: Use) -> Result<(), LinkedInError> {
@@ -334,6 +346,19 @@ mod tests {
         l.state.requests = [now - 20 * HOUR_MS, now - 5 * HOUR_MS, now - 4 * HOUR_MS].into();
         assert_eq!(wait_of(l.check(now, Use::Read)), 4 * HOUR_MS);
         assert!(l.check(now + 4 * HOUR_MS, Use::Read).is_ok());
+    }
+
+    #[test]
+    fn half_of_the_budget_is_for_what_can_wait() {
+        let mut l = Limiter::new(limits(), None);
+        let now = 10 * DAY_MS;
+        assert!(l.has_spare_reads(now));
+        l.state.requests = [now - 60_000].into();
+        assert!(!l.has_spare_reads(now));
+        l.state.requests = [now - 5 * HOUR_MS].into();
+        assert!(l.has_spare_reads(now));
+        l.state.requests = [now - 6 * HOUR_MS, now - 5 * HOUR_MS].into();
+        assert!(!l.has_spare_reads(now));
     }
 
     #[tokio::test]

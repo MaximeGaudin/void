@@ -100,8 +100,7 @@ pub(crate) enum Command {
     /// Telegram download/forward (hidden aliases of `void download` / `void forward`)
     #[command(hide = true)]
     Telegram(commands::telegram::TelegramArgs),
-    /// LinkedIn media download (hidden alias of `void download`)
-    #[command(hide = true)]
+    /// LinkedIn-specific operations (list, accept or ignore invitations)
     Linkedin(commands::linkedin::LinkedInArgs),
     /// Calendar events
     Calendar(commands::calendar::CalendarArgs),
@@ -133,6 +132,7 @@ fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
 fn outbound_action(cmd: &Command) -> Option<&'static str> {
     use commands::calendar::CalendarCommand;
     use commands::gmail::GmailCommand;
+    use commands::linkedin::{InvitationsCommand, LinkedInCommand};
     use commands::slack::SlackCommand;
     use commands::telegram::TelegramCommand;
     match cmd {
@@ -152,6 +152,14 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
         Command::Telegram(t) => match &t.command {
             TelegramCommand::Forward(_) => Some("telegram forward"),
             _ => None,
+        },
+        Command::Linkedin(l) => match &l.command {
+            LinkedInCommand::Invitations(i) => match &i.command {
+                InvitationsCommand::Accept(_) => Some("linkedin invitations accept"),
+                InvitationsCommand::Ignore(_) => Some("linkedin invitations ignore"),
+                InvitationsCommand::List(_) => None,
+            },
+            LinkedInCommand::Download(_) => None,
         },
         // Google e-mails attendees on create (with --attendees) and update.
         Command::Calendar(c) => match &c.command {
@@ -1452,6 +1460,7 @@ mod tests {
             },
             Command::Linkedin(l) => match l.command {
                 Li::Download(d) => format!("download {:?}", d.generic()),
+                other => format!("linkedin {other:?}"),
             },
             Command::Gmail(g) => match g.command {
                 Gm::Forward(f) => format!("forward {:?}", f.generic()),
@@ -1960,7 +1969,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(top.contains("download"), "{top}");
-        for alias in ["whatsapp", "telegram", "linkedin"] {
+        for alias in ["whatsapp", "telegram"] {
             assert!(!top.contains(&format!("  {alias} ")), "{alias}: {top}");
         }
         for args in [

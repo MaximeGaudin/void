@@ -10,7 +10,7 @@ use void_core::http::{self, HttpError, RetryPolicy};
 
 use super::types::{
     AccountResponse, ListResponse, SendMessageResponse, UnipileChat, UnipileChatAttendee,
-    UnipileMessage, UnipileUserProfile,
+    UnipileInvitation, UnipileMessage, UnipileUserProfile,
 };
 use crate::error::LinkedInError;
 
@@ -202,6 +202,65 @@ impl UnipileClient {
             .get_json(&format!("chats/{chat_id}/messages"), &query)
             .await?;
         serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
+    }
+
+    /// One page of the invitations to connect that were received and wait for
+    /// an answer.
+    pub async fn list_received_invitations(
+        &self,
+        account_id: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<ListResponse<UnipileInvitation>, LinkedInError> {
+        let mut query = vec![
+            ("account_id", account_id.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        if let Some(c) = cursor {
+            query.push(("cursor", c.to_string()));
+        }
+        let value = self.get_json("users/invite/received", &query).await?;
+        // Taken for an empty list, it would end every invitation.
+        if !value["items"].is_array() {
+            return Err(LinkedInError::Decode("no `items` in the list".into()));
+        }
+        serde_json::from_value(value).map_err(|e| LinkedInError::Decode(e.to_string()))
+    }
+
+    /// Accept or decline a received invitation. Never retried.
+    pub async fn answer_invitation(
+        &self,
+        account_id: &str,
+        id: &str,
+        secret: &str,
+        accept: bool,
+    ) -> Result<(), LinkedInError> {
+        let path = format!("users/invite/received/{}", urlencoding::encode(id));
+        let request = self
+            .http
+            .post(self.url(&path))
+            .header("X-API-KEY", &self.api_key)
+            .header("accept", "application/json")
+            .json(&serde_json::json!({
+                "provider": "LINKEDIN",
+                "account_id": account_id,
+                "shared_secret": secret,
+                "action": if accept { "accept" } else { "decline" },
+            }));
+        let resp = self
+            .send(request)
+            .await
+            .map_err(|e| LinkedInError::Unconfirmed(e.to_string()))?;
+        let uncertain = resp.status().is_server_error();
+        Self::checked(resp, |detail| {
+            if uncertain {
+                LinkedInError::Unconfirmed(detail)
+            } else {
+                LinkedInError::Rejected(detail)
+            }
+        })
+        .await?;
+        Ok(())
     }
 
     pub async fn send_message_in_chat(

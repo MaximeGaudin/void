@@ -13,6 +13,9 @@ pub fn path(command: &Command) -> &'static str {
     use crate::commands::calendar::CalendarCommand as Cal;
     use crate::commands::gmail::{DraftAction, GmailCommand as Gmail};
     use crate::commands::hook::HookCommand as Hook;
+    use crate::commands::linkedin::{
+        InvitationsCommand as Invitations, LinkedInCommand as Linkedin,
+    };
     use crate::commands::mute::MuteAction;
     use crate::commands::remote::RemoteCommand as Remote;
     use crate::commands::slack::SlackCommand as Slack;
@@ -94,7 +97,15 @@ pub fn path(command: &Command) -> &'static str {
             Slack::Saved(_) => "slack saved",
             Slack::Download(_) => "download",
         },
-        Command::Whatsapp(_) | Command::Linkedin(_) => "download",
+        Command::Whatsapp(_) => "download",
+        Command::Linkedin(a) => match &a.command {
+            Linkedin::Invitations(i) => match &i.command {
+                Invitations::List(_) => "linkedin invitations list",
+                Invitations::Accept(_) => "linkedin invitations accept",
+                Invitations::Ignore(_) => "linkedin invitations ignore",
+            },
+            Linkedin::Download(_) => "download",
+        },
         Command::Telegram(a) => match &a.command {
             Telegram::Download(_) => "download",
             Telegram::Forward(_) => "forward",
@@ -164,6 +175,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
     use crate::commands::calendar::CalendarCommand as Cal;
     use crate::commands::gmail::{DraftAction, GmailCommand as Gmail};
     use crate::commands::hook::HookCommand as Hook;
+    use crate::commands::linkedin::{
+        InvitationsCommand as Invitations, LinkedInCommand as Linkedin,
+    };
     use crate::commands::mute::MuteAction;
     use crate::commands::slack::SlackCommand as Slack;
     use crate::commands::telegram::TelegramCommand as Telegram;
@@ -344,6 +358,23 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             Telegram::Forward(f) => forward(f.generic()),
             Telegram::Download(_) => Vec::new(),
         },
+        Command::Linkedin(a) => {
+            let (action, id) = match &a.command {
+                Linkedin::Invitations(i) => match &i.command {
+                    Invitations::List(_) => return Vec::new(),
+                    Invitations::Accept(a) => ("invitation_accept", &a.id),
+                    Invitations::Ignore(a) => ("invitation_ignore", &a.id),
+                },
+                Linkedin::Download(_) => return Vec::new(),
+            };
+            one(
+                action,
+                HookAction {
+                    conversation_id: Some(id.clone()),
+                    ..Default::default()
+                },
+            )
+        }
         Command::Calendar(a) => match &a.command {
             Some(Cal::Create(c)) => one(
                 "calendar_create",
@@ -434,7 +465,6 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
         | Command::Download(_)
         | Command::Avatar(_)
         | Command::Whatsapp(_)
-        | Command::Linkedin(_)
         | Command::Mcp(_) => Vec::new(),
     }
 }
@@ -498,6 +528,22 @@ mod tests {
         ("telegram forward m1 --to 1", "forward", &["forward"]),
         ("download m1 --out -", "download", &[]),
         ("whatsapp download m1 --out -", "download", &[]),
+        ("linkedin download m1 --out -", "download", &[]),
+        (
+            "linkedin invitations list",
+            "linkedin invitations list",
+            &[],
+        ),
+        (
+            "linkedin invitations accept 1",
+            "linkedin invitations accept",
+            &["invitation_accept"],
+        ),
+        (
+            "linkedin invitations ignore 1",
+            "linkedin invitations ignore",
+            &["invitation_ignore"],
+        ),
         ("gmail attachment m1 a1 --out -", "download", &[]),
         ("avatar void-avatar:x --out -", "avatar", &[]),
         ("archive m1 m2", "archive", &["archive", "archive"]),

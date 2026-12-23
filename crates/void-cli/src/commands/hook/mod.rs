@@ -30,7 +30,8 @@ pub struct FilterArgs {
     /// matches any text (e.g. "*@example.org"). Repeatable
     #[arg(long, value_name = "SENDER")]
     pub from: Vec<String>,
-    /// Only messages of this conversation, by its id. Repeatable
+    /// Only messages of this conversation, by its id; `*` matches any text.
+    /// Repeatable
     #[arg(long, value_name = "ID")]
     pub conversation: Vec<String>,
     /// Only this kind of conversation: dm, group, channel, thread or self.

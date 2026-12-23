@@ -7,9 +7,12 @@ use crate::error::DbError;
 const DELETE_BATCH: usize = 1000;
 
 /// Messages past retention (`?1`). Mail still in the Gmail inbox is kept: the
-/// hourly inbox refresh would download it again, every day.
+/// hourly inbox refresh would download it again, every day. So are the
+/// conversations a connector marks `pending`: they wait for an answer.
 const EXPIRED: &str =
-    "timestamp < ?1 AND is_saved = 0 AND NOT (connector = 'gmail' AND is_archived = 0)";
+    "timestamp < ?1 AND is_saved = 0 AND NOT (connector = 'gmail' AND is_archived = 0)
+     AND conversation_id NOT IN (
+         SELECT id FROM conversations WHERE json_extract(metadata, '$.pending') = 1)";
 
 /// Delete the conversations emptied by this prune. Uses
 /// `idx_messages_conv_ts` for the `NOT EXISTS` probe.
