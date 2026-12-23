@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`void watch`** — prints what changes in the store as it happens, one JSON object per line: new, edited, deleted, archived and snoozed messages, reactions, conversations, sync status (#228). `--since <seq>` takes up where a client left, without loss or repeat, `--full` adds the message, and `--type`, `--connector`, `--connection` and `--conversation` filter. It works with a remote store. Not available to hooks nor MCP. See [Watching for changes](docs/commands.md#watching-for-changes).
 - **LinkedIn** — `void react <id> --emoji 👍` reacts to a message, and `--remove --emoji 👍` takes the reaction back (#239). It counts in the limits of archives. When LinkedIn cannot take it now, it shows in void at once and `void sync` makes it later, with `remote_pending` and `remote_retry_at` in the result. A reaction taken back before it was sent makes no request. With and without Unipile. Not tried on a real account yet. See docs/connectors.md.
 - **LinkedIn** — received reactions are in `metadata.reactions`, with `is_from_me`, and `reply_to_id` names the message that a reply quotes (#239). They come with what void already reads: no more requests.
 - **LinkedIn** — `void reply <id> --in-thread` quotes the message (#239).

@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 22;
+pub const SCHEMA_VERSION: i32 = 23;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -39,6 +39,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v20,
     migrate_v21,
     migrate_v22,
+    migrate_v23,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -596,5 +597,14 @@ fn migrate_v22(conn: &Connection) -> Result<(), DbError> {
         INSERT INTO schema_version (version) VALUES (22);
     ",
     )?;
+    Ok(())
+}
+
+/// The log read by `void watch`. It starts empty, so this is immediate however
+/// large the store is.
+fn migrate_v23(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v23: log of changes");
+    super::changes::create(conn)?;
+    conn.execute_batch("INSERT INTO schema_version (version) VALUES (23);")?;
     Ok(())
 }

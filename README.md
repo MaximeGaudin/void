@@ -46,6 +46,7 @@ void sync start --daemon    # start the background sync daemon
 void inbox                                            # everything unprocessed, all services
 void search "quarterly report"                        # full-text search across all of it
 void search --from alice --has file                   # or by sender, date, attachment...
+void watch                                            # changes as they happen, as JSON lines
 void reply <id> --message "On it — sending today."    # reply from where you are
 void archive <id>                                     # done; on to the next one
 void snooze <id> --until tomorrow                     # not now; back at 08:00

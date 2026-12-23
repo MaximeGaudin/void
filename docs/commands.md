@@ -26,7 +26,7 @@ Complete reference for every `void` command. For per-service credential setup, s
 ```
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
-void inbox | conversations | messages <conv> | message <ids…> | search <q> | contacts | me | channels
+void inbox | conversations | messages <conv> | message <ids…> | search <q> | watch | contacts | me | channels
 void send | reply <id> | react <id> | edit <id> | delete <id> | forward <id> | download <id>
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
@@ -111,6 +111,7 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void conversations` | List conversations |
 | `void messages <id>` | Messages in a conversation, oldest first. `--since <date>`, `--until <date>` (local days), `--order desc`, `--before` / `--after` / `--around <message-id>`, `--thread <message-id>`. See [Reading a conversation](#reading-a-conversation) |
 | `void message <ids...>` | Messages by ID, archived, snoozed and muted ones included. Accepts the same IDs as `void download` (void ID, external ID, Slack link). Same objects as `void inbox` plus `conversation_name`, in the order of the arguments. An ID that is not found gives a `{"message_id", "error"}` entry at its place and a non-zero exit code; the others are still returned |
+| `void watch` | Print what changes in the store as it happens, one JSON object per line. See [Watching for changes](#watching-for-changes) |
 | `void contacts [search]` | List or search contacts |
 | `void me` | Who you are on each connection. See [Your own messages](#your-own-messages) |
 | `void channels [search]` | List channels and groups (excluding DMs) |
@@ -209,6 +210,45 @@ Each result is a message as in `void inbox`, plus:
 ```
 
 `text` is copied from `body` unchanged, starting at `offset`. `matches` are positions in `text`; `end` is the position after the last character. A match covers whole words, also with `--prefix`. All positions count characters (Unicode code points), not bytes: an accented letter is usually 1, a simple emoji 1, an emoji made of several (👩‍👧) more. In JavaScript, use `Array.from(text).slice(start, end)`, since string indexes there count UTF-16 units; Python string indexes work as they are.
+
+### Watching for changes
+
+`void watch` runs until you stop it, and prints one JSON object per line for each change, usually within a quarter of a second. It is made for a client that wants to feel live without listing the inbox again and again. It shows what `void sync` receives and what other void commands do.
+
+```
+{"seq":1798040000123000,"type":"ping"}
+{"connection_id":"work","connector":"slack","conversation_id":"work-C1","message_id":"work-C1-17.1","seq":1798040003456000,"type":"message.new"}
+```
+
+A line says what to read again, not how it changed. Ids that do not apply are left out.
+
+| Type | What happened |
+|------|---------------|
+| `message.new` | A message was stored. During a first sync or a backfill, old messages too: look at their `timestamp` before you notify anyone |
+| `message.edited` | The text changed |
+| `message.deleted` | The message was [deleted on its service](#edited-and-deleted-messages) |
+| `message.reactions` | Reactions were added or removed |
+| `message.archived`, `message.unarchived` | It left the inbox, or came back |
+| `message.snoozed` | It was snoozed, or snoozed again. `message.archived` comes first, for each message of its thread |
+| `message.resurfaced` | Its snooze ended, by time or by a new message. `message.unarchived` comes first. Only a running `void sync` ends snoozes. `void unsnooze` gives `message.unarchived` alone |
+| `message.updated` | Anything else in the message: saved, moved to another conversation, files, details in `metadata`, or the [delivery status](#delivery-and-read-status) of one you sent |
+| `conversation.updated` | A conversation is new, or its name, mute, unread count, kind or details changed. A new message does not count as one |
+| `sync.status` | `void sync` started, lost or stopped a connection. A daemon that is killed says nothing |
+| `reset` | Load everything again: what you know may be wrong |
+| `ping` | Nothing. One comes first, when the watch is on, then after every 30 seconds without a line (`--ping <seconds>`). Without any line for a minute, the connection is dead |
+
+Not told: the name and picture of a sender, `is_from_me` when void works it out later, and a new address of the same file, since these change on many messages at once. Messages deleted by `retention_days` are not told either: nobody deleted them, void no longer has them, and `void message` says "not found". Calendar events are not part of the watch.
+
+**Reconnecting.** Keep the `seq` of the last line you handled, pings included, and give it to `--since`: everything after it comes first, once and in order, then the rest live. `seq` always grows, but numbers do not follow each other; take it as it is. void keeps the changes of the last 7 days, at most 200,000. When yours is not kept, or when the database was cleared or replaced by a backup, a `reset` comes instead, and the watch goes on from there. To start without a gap, start the watch first, then load the inbox.
+
+| Option | |
+|--------|---|
+| `--since <seq>` | Start after this change instead of now |
+| `--type <types>` | Only these types (repeat or comma-separate). `reset` and `ping` always come |
+| `--connector`, `--connection`, `--conversation <id>` | Only these |
+| `--full` | Add `message` (as in `void message`), `conversation` or `status`. It is the state *now*, not at the time of the change; `null` when it is gone |
+
+The watch only reads, and holds no lock. It ends when its reader closes the pipe. On Windows, stop it before `void sync clear`, which cannot delete a database that is open. With a [remote store](remote-store.md) it follows the store of the server. It is not available to [hooks](hooks.md#permissions) nor through [MCP](mcp.md).
 
 ## Acting
 

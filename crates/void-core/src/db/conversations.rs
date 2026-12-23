@@ -154,9 +154,12 @@ impl Database {
     /// (a no-op when either conversation does not exist).
     pub fn merge_conversation(&self, from: &str, into: &str) -> Result<bool, DbError> {
         let conn = self.conn()?;
-        if from == into || get(&conn, from)?.is_none() || get(&conn, into)?.is_none() {
+        if from == into || get(&conn, from)?.is_none() {
             return Ok(false);
         }
+        let Some(target) = get(&conn, into)? else {
+            return Ok(false);
+        };
         super::in_immediate_tx(&conn, |conn| {
             conn.execute(
                 "UPDATE messages SET conversation_id = ?2 WHERE conversation_id = ?1",
@@ -175,6 +178,7 @@ impl Database {
                 params![from, into],
             )?;
             conn.execute("DELETE FROM conversations WHERE id = ?1", params![from])?;
+            super::changes::log_reset(conn, Some(&target.connection_id))?;
             Ok(true)
         })
     }
@@ -229,11 +233,21 @@ impl Database {
     /// Delete a conversation that holds no message. Returns whether it was
     /// deleted.
     pub fn delete_empty_conversation(&self, id: &str) -> Result<bool, DbError> {
-        Ok(self.conn()?.execute(
-            "DELETE FROM conversations WHERE id = ?1
-             AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ?1)",
-            params![id],
-        )? > 0)
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let connection: Option<String> = conn
+                .query_row(
+                    "DELETE FROM conversations WHERE id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ?1)
+                     RETURNING connection_id",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(connection) = &connection {
+                super::changes::log_reset(conn, Some(connection))?;
+            }
+            Ok(connection.is_some())
+        })
     }
 
     /// Number of conversations (muted included), without loading them.

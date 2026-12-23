@@ -215,6 +215,14 @@ pub fn proxy_current_command(rewrite: impl FnOnce(&[String]) -> Vec<String>) -> 
     std::process::exit(code);
 }
 
+/// Run the current command, one that only reads and lasts, on the remote host.
+pub fn stream_current_command() -> anyhow::Result<()> {
+    let code = get()
+        .stream_command(&collect_proxy_args())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    std::process::exit(code);
+}
+
 /// Collect CLI args to forward to the remote host, excluding client-only globals.
 fn collect_proxy_args() -> Vec<String> {
     filter_proxy_args(&std::env::args().skip(1).collect::<Vec<_>>())
@@ -292,6 +300,8 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Mute(_)
         | Command::Unmute(_)
         | Command::Download(_)
+        // The snapshot does not move: the server's store is followed.
+        | Command::Watch(_)
         | Command::Gmail(_)
         | Command::Whatsapp(_)
         | Command::Telegram(_) => false,

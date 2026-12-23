@@ -51,6 +51,8 @@ pub(crate) enum Command {
     Messages(commands::messages::MessagesArgs),
     /// Show messages by ID (--no-context: without related messages)
     Message(commands::messages::MessageArgs),
+    /// Print the changes of the store as they happen, one JSON object per line
+    Watch(commands::watch::WatchArgs),
     /// List contacts across all connectors
     Contacts(commands::contacts::ContactsArgs),
     /// Show who you are on each connection: your ids, name and picture
@@ -343,6 +345,10 @@ fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::R
                 if matches!(cmd, Command::Hook(_)) {
                     commands::hook::warn_local_hooks_ignored(&context::hooks_dir());
                 }
+                if matches!(cmd, Command::Watch(_)) {
+                    // Reads only, and no hook's agent may run it.
+                    context::stream_current_command()?;
+                }
                 // The agent marker does not travel over SSH: apply the
                 // guardrails here, before proxying.
                 let agent = crate::service::guard::AgentContext::detect();
@@ -432,6 +438,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
         Some(Command::Messages(args)) => commands::messages::run(args, !cli.no_context).await,
         Some(Command::Message(args)) => commands::messages::run_by_id(args, !cli.no_context),
+        Some(Command::Watch(args)) => commands::watch::run(args),
         Some(Command::Contacts(args)) => commands::contacts::run(args),
         Some(Command::Me) => commands::me::run(),
         Some(Command::Channels(args)) => commands::channels::run(args),

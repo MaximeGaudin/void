@@ -37,6 +37,7 @@ pub mod sync;
 pub mod telegram;
 pub mod time_args;
 pub mod update;
+pub mod watch;
 pub mod whatsapp;
 
 /// Write downloaded bytes to `path`, creating parent directories as needed.

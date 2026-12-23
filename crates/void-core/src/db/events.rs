@@ -117,6 +117,7 @@ impl Database {
                                              ?1 || '/pending-receipt', ?1 || '/read-outbox')",
                     params![aid],
                 )?;
+                super::changes::log_reset(conn, Some(aid))?;
             }
 
             Ok((msgs, convs, evts, sync_deleted))
@@ -204,6 +205,7 @@ impl Database {
                  WHERE substr(connection_id, 1, length(?1) + 1) = ?1 || '/'",
                 params![connection_id],
             )?;
+            super::changes::log_reset(conn, Some(connection_id))?;
             Ok(deleted)
         })
     }

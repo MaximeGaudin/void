@@ -118,8 +118,7 @@ pub(super) fn permissions(
                 )
             })?;
             if guard::never_for_hooks(&path) && path.contains(' ')
-                || path == "setup"
-                || path == "update"
+                || matches!(path.as_str(), "setup" | "update" | "watch")
             {
                 anyhow::bail!("`void {path}` is never allowed to a hook's agent");
             }

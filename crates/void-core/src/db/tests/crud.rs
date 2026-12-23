@@ -424,6 +424,17 @@ fn migrate_whatsapp_jid_connections_merges_jid_rows_into_config_name() {
         .unwrap()
         .execute_batch(
             "
+            DROP TRIGGER changes_conversation_identity;
+            DROP TRIGGER changes_conversation_insert;
+            DROP TRIGGER changes_conversation_update;
+            DROP TRIGGER changes_message_identity;
+            DROP TRIGGER changes_message_insert;
+            DROP TRIGGER changes_message_update;
+            DROP TRIGGER changes_snooze_insert;
+            DROP TRIGGER changes_snooze_update;
+            DROP TRIGGER changes_status_insert;
+            DROP TRIGGER changes_status_update;
+            DROP TABLE changes;
             DROP INDEX IF EXISTS idx_messages_is_saved;
             DROP INDEX idx_messages_from_me_unknown;
             ALTER TABLE messages DROP COLUMN is_from_me;
@@ -518,10 +529,21 @@ fn schema_snapshot_matches_expected() {
 
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
 
-    // Expected object names at SCHEMA_VERSION = 22. Includes FTS5 shadow tables
+    // Expected object names at SCHEMA_VERSION = 23. Includes FTS5 shadow tables
     // (messages_fts_*) created automatically by the virtual table.
     let expected = [
         "avatars",
+        "changes",
+        "changes_conversation_identity",
+        "changes_conversation_insert",
+        "changes_conversation_update",
+        "changes_message_identity",
+        "changes_message_insert",
+        "changes_message_update",
+        "changes_snooze_insert",
+        "changes_snooze_update",
+        "changes_status_insert",
+        "changes_status_update",
         "conversations",
         "events",
         "hook_actions",

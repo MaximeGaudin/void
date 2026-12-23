@@ -13,6 +13,7 @@ const SCOPED_TABLES: &[&str] = &[
     "snoozes",
     "remote_changes",
     "sync_state",
+    "changes",
 ];
 
 impl Database {

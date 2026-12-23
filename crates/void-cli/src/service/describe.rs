@@ -42,6 +42,7 @@ pub fn path(command: &Command) -> &'static str {
         Command::Conversations(_) => "conversations",
         Command::Messages(_) => "messages",
         Command::Message(_) => "message",
+        Command::Watch(_) => "watch",
         Command::Contacts(_) => "contacts",
         Command::Me => "me",
         Command::Channels(_) => "channels",
@@ -516,6 +517,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
         | Command::Conversations(_)
         | Command::Messages(_)
         | Command::Message(_)
+        | Command::Watch(_)
         | Command::Contacts(_)
         | Command::Me
         | Command::Channels(_)
@@ -575,6 +577,7 @@ mod tests {
         ("conversations", "conversations", &[]),
         ("messages c1", "messages", &[]),
         ("message m1", "message", &[]),
+        ("watch", "watch", &[]),
         ("contacts", "contacts", &[]),
         ("me", "me", &[]),
         ("channels", "channels", &[]),

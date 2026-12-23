@@ -5,6 +5,7 @@ use rusqlite::types::ToSql;
 use rusqlite::{params, Connection};
 
 use super::search::like_escape;
+use super::Database;
 use crate::error::DbError;
 
 /// Accumulates ` AND ...` clauses and their parameters. Placeholders are
@@ -138,6 +139,13 @@ impl Filter {
         params.push(limit);
         params.push(offset);
         (tail, params)
+    }
+}
+
+impl Database {
+    /// Whether the store holds anything of the connection `id`.
+    pub fn is_known_connection(&self, id: &str) -> Result<bool, DbError> {
+        is_known_connection(&*self.conn()?, id)
     }
 }
 
