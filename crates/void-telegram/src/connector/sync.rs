@@ -17,6 +17,7 @@ use void_core::models::{Conversation, ConversationKind, Message};
 
 use super::extract;
 use super::ids;
+use super::people::{self, People};
 
 pub(super) async fn run_sync(
     client: &Client,
@@ -62,10 +63,11 @@ pub(super) async fn run_sync(
 
     let avatars = super::avatars::Refresher::default();
     let avatars = &avatars;
+    let people = &People::default();
     let updates_task = super::update_loop::run_update_loop(
         &mut stream,
         |update: Arc<Update>| async move {
-            handle_update(client, db, connection_id, avatars, &update).await
+            handle_update(client, db, connection_id, avatars, people, &update).await
         },
         cancel,
         super::update_loop::Backoff::default(),
@@ -90,14 +92,15 @@ async fn handle_update(
     db: &Arc<Database>,
     connection_id: &str,
     avatars: &super::avatars::Refresher,
+    people: &People,
     update: &Update,
 ) -> anyhow::Result<()> {
     match update {
         Update::NewMessage(msg) => {
-            handle_new_message(client, db, connection_id, avatars, msg, false).await?;
+            handle_new_message(client, db, connection_id, avatars, people, msg, false).await?;
         }
         Update::MessageEdited(msg) => {
-            handle_new_message(client, db, connection_id, avatars, msg, true).await?;
+            handle_new_message(client, db, connection_id, avatars, people, msg, true).await?;
         }
         Update::MessageDeleted(deletion) => {
             let removed = apply_deletion(
@@ -253,31 +256,64 @@ pub(crate) fn store_live(
     Ok(Some(message))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_new_message(
     client: &Client,
     db: &Arc<Database>,
     connection_id: &str,
     avatars: &super::avatars::Refresher,
+    people: &People,
     msg: &TgMessage,
     edited: bool,
 ) -> anyhow::Result<()> {
-    let peer = match msg.peer() {
-        Some(p) => p,
-        None => return Ok(()),
+    let msg = &people.with_chat(client, msg).await?;
+    let Some(chat_id) = people::chat_of(&msg.raw) else {
+        return Ok(());
     };
-
-    let fields = TgMessageFields::from_message(msg);
+    let conv_id = ids::conversation_row_id(connection_id, &chat_id.to_string());
+    let existing = db.get_conversation(&conv_id)?;
+    // Short updates do not describe the chat nor the sender.
+    let peer = match msg.peer() {
+        Some(peer) => Some(peer.clone()),
+        None if existing.is_some() => None,
+        None => people.find(client, chat_id, msg.peer_ref()).await,
+    };
+    let mut fields = TgMessageFields::from_message(msg);
+    let mut sender = msg.sender().cloned();
+    if let (None, Some(id)) = (&sender, people::sender_of(&msg.raw)) {
+        if id == PeerId::self_user() {
+            sender = people.me(client).await.ok().cloned();
+        } else if id == chat_id {
+            sender = peer.clone();
+            fields.sender_name = existing.as_ref().and_then(|c| c.name.clone());
+        } else {
+            sender = people.find(client, id, msg.sender_ref()).await;
+        }
+        fields.sender_id = match &sender {
+            Some(sender) => Some(sender.id().to_string()),
+            None => (id != PeerId::self_user()).then(|| id.to_string()),
+        };
+        if let Some(name) = sender.as_ref().and_then(|s| s.name()) {
+            fields.sender_name = Some(name.to_string());
+        }
+    }
     let chat = LiveChat {
-        id: peer.id().to_string(),
-        name: peer.name(),
-        kind: conversation_kind(peer),
+        id: chat_id.to_string(),
+        name: peer.as_ref().and_then(|p| p.name()),
+        kind: match (&peer, &existing) {
+            (Some(peer), _) => conversation_kind(peer),
+            (None, Some(existing)) => existing.kind,
+            (None, None) => people::kind_of(chat_id, &msg.raw),
+        },
     };
     let Some(void_msg) = store_live(db, connection_id, &chat, &fields, edited)? else {
         return Ok(());
     };
-    avatars.spawn(client, db, connection_id, peer);
-    if let Some(sender) = msg.sender().filter(|s| s.id() != peer.id()) {
-        avatars.spawn(client, db, connection_id, sender);
+    for peer in peer
+        .iter()
+        .chain(sender.iter().filter(|s| s.id() != chat_id))
+    {
+        avatars.spawn(client, db, connection_id, peer);
     }
 
     // Message text stays out of the daemon log (a plain file in the store)
@@ -598,6 +634,57 @@ mod tests {
         assert_eq!(body.as_deref(), Some("second"));
         let conv = db.get_conversation("tg-42").unwrap().unwrap();
         assert_eq!(conv.unread_count, 1);
+    }
+
+    /// CH-1: a short update has no description of the chat; the message was
+    /// dropped.
+    #[tokio::test]
+    async fn a_message_without_a_described_chat_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("tg.json").to_string_lossy().into_owned();
+        let connector = super::super::TelegramConnector::new("tg", &session, None, None);
+        let conn = connector.open().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        live(&db, 1, "first", false);
+
+        let short = tl::types::UpdateShortSentMessage {
+            out: false,
+            id: 2,
+            pts: 1,
+            pts_count: 1,
+            date: 1_700_000_000,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        };
+        let msg = TgMessage::from_raw_short_updates(
+            &conn.client,
+            short,
+            grammers_client::message::InputMessage::new().text("hello"),
+            grammers_session::types::PeerRef {
+                id: PeerId::user_unchecked(42),
+                auth: Default::default(),
+            },
+        );
+        assert!(msg.peer().is_none(), "not described");
+        handle_new_message(
+            &conn.client,
+            &db,
+            "tg",
+            &Default::default(),
+            &Default::default(),
+            &msg,
+            false,
+        )
+        .await
+        .unwrap();
+        let stored = db.get_message("tg-42-2").unwrap().unwrap();
+        assert_eq!(stored.body.as_deref(), Some("hello"));
+        assert_eq!(stored.sender, "42");
+        assert_eq!(stored.sender_name.as_deref(), Some("Alice"));
+        let conv = db.get_conversation("tg-42").unwrap().unwrap();
+        assert_eq!((conv.kind, conv.unread_count), (ConversationKind::Dm, 2));
+        assert_eq!(conv.name.as_deref(), Some("Alice"));
     }
 
     /// TG-01 / DB-03: two chats with the same message id are two rows, and

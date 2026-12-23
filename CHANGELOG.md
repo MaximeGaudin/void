@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Telegram** — a picture named `IMG_1234.JPG`, in capitals, is sent as a picture and no longer as a document.
 - **Telegram** — the profile picture of someone who removed it goes away.
 - **Telegram** — a message that Telegram sends again after a restart no longer counts twice as unread.
+- **Telegram** — text messages that Telegram announces in its short form (private chats and small groups), and those sent with `void send` while the daemon runs, are stored. They were dropped, without a trace in the log.
 
 ## [1.6.0] - 2026-12-23
 
