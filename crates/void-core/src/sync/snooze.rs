@@ -4,18 +4,44 @@
 //! the daemon puts items back in the inbox itself. In remote store mode this
 //! runs on the remote host, next to the connectors.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::connector::Connector;
 use crate::db::{Database, WakeReason};
 use crate::models::Snooze;
 
-/// How often the daemon looks for snoozes to end.
-pub const WAKE_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest the daemon sleeps between two passes. Snoozes created or
+/// cancelled by another process (the CLI) are seen at the latest after this.
+pub const WAKE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// After an in-process wake-up, wait this long so a burst of new messages
+/// costs one pass.
+const COALESCE: Duration = Duration::from_secs(1);
+
+/// A due snooze whose remote unarchive keeps failing is retried with
+/// exponential back-off from this delay...
+const RETRY_INITIAL_SECS: i64 = 30;
+/// ...up to this delay...
+const RETRY_MAX_SECS: i64 = 3600;
+/// ...and after this many failures it is brought back locally only.
+const MAX_REMOTE_FAILURES: u32 = 8;
+
+/// Woken by [`notify_snooze_activity`]: the daemon's wake loop re-checks
+/// snoozes now instead of at its next deadline.
+static ACTIVITY: Notify = Notify::const_new();
+
+/// Tell the snooze wake loop that something may have ended a snooze: a
+/// message was stored (it may interrupt a snoozed thread) or a snooze was
+/// created or cancelled in this process.
+pub fn notify_snooze_activity() {
+    ACTIVITY.notify_one();
+}
 
 /// A snooze that ended during [`wake_snoozes`].
 #[derive(Debug, Clone)]
@@ -24,6 +50,37 @@ pub struct WokenSnooze {
     pub reason: WakeReason,
     /// Messages put back in the inbox locally.
     pub unarchived: usize,
+}
+
+/// Remote unarchive failures per snooze, for back-off between retries.
+#[derive(Debug, Default)]
+pub struct RetryState {
+    failures: HashMap<String, (u32, i64)>,
+}
+
+impl RetryState {
+    /// When the snooze `group_key` may be retried, if it failed before.
+    fn not_before(&self, group_key: &str) -> Option<i64> {
+        self.failures.get(group_key).map(|(_, at)| *at)
+    }
+
+    /// Record a failure at `now`; returns the failure count.
+    fn failed(&mut self, group_key: &str, now: i64) -> u32 {
+        let entry = self
+            .failures
+            .entry(group_key.to_string())
+            .or_insert((0, now));
+        entry.0 += 1;
+        let delay = RETRY_INITIAL_SECS
+            .saturating_mul(1i64 << (entry.0 - 1).min(16))
+            .min(RETRY_MAX_SECS);
+        entry.1 = now + delay;
+        entry.0
+    }
+
+    fn clear(&mut self, group_key: &str) {
+        self.failures.remove(group_key);
+    }
 }
 
 /// End every snooze that is due or that new activity interrupted.
@@ -38,24 +95,51 @@ pub async fn wake_snoozes(
     connectors: &[Arc<dyn Connector>],
     now: i64,
 ) -> anyhow::Result<Vec<WokenSnooze>> {
+    wake_snoozes_with_retry(db, connectors, now, &mut RetryState::default()).await
+}
+
+/// [`wake_snoozes`] with back-off for snoozes whose remote unarchive fails:
+/// a failing snooze is skipped until its retry time, and after
+/// `MAX_REMOTE_FAILURES` failures it is brought back locally anyway.
+pub async fn wake_snoozes_with_retry(
+    db: &Database,
+    connectors: &[Arc<dyn Connector>],
+    now: i64,
+    retry: &mut RetryState,
+) -> anyhow::Result<Vec<WokenSnooze>> {
     let mut woken = Vec::new();
     for (snooze, reason) in db.snoozes_to_wake(now)? {
         if reason == WakeReason::Due {
+            if retry.not_before(&snooze.group_key).is_some_and(|t| t > now) {
+                continue;
+            }
             if let Some(conn) = connectors
                 .iter()
                 .find(|c| c.connection_id() == snooze.connection_id)
             {
                 if let Err(e) = unarchive_remote(db, conn.as_ref(), &snooze).await {
-                    warn!(
+                    let failures = retry.failed(&snooze.group_key, now);
+                    if failures < MAX_REMOTE_FAILURES {
+                        warn!(
+                            group_key = %snooze.group_key,
+                            connection_id = %snooze.connection_id,
+                            error = %e,
+                            failures,
+                            "snooze wake-up: cannot move item back to the inbox, will retry"
+                        );
+                        continue;
+                    }
+                    error!(
                         group_key = %snooze.group_key,
                         connection_id = %snooze.connection_id,
                         error = %e,
-                        "snooze wake-up: cannot move item back to the inbox, will retry"
+                        "snooze wake-up: giving up on the service after {failures} failures, \
+                         bringing the item back locally only"
                     );
-                    continue;
                 }
             }
         }
+        retry.clear(&snooze.group_key);
         let unarchived = db.resurface_snooze(&snooze, now)?;
         info!(
             group_key = %snooze.group_key,
@@ -82,26 +166,60 @@ async fn unarchive_remote(
         return Ok(());
     };
     let msg_external_id = db
-        .get_message(&snooze.message_id)?
+        .get_message_exact(&snooze.message_id)?
         .map(|m| m.external_id)
         .unwrap_or_default();
     conn.unarchive(&msg_external_id, &conv.external_id).await
 }
 
-/// Run [`wake_snoozes`] every [`WAKE_INTERVAL`] until `cancel` fires.
+/// When the next pass is needed: the earliest due time (or retry time) of
+/// an active snooze, at most [`WAKE_INTERVAL`] from `now`.
+fn next_deadline(db: &Database, now: i64, retry: &RetryState) -> i64 {
+    let fallback = now + WAKE_INTERVAL.as_secs() as i64;
+    let earliest = db
+        .list_active_snoozes()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| {
+            retry
+                .not_before(&s.group_key)
+                .map_or(s.snoozed_until, |t| t.max(s.snoozed_until))
+        })
+        .min();
+    earliest.map_or(fallback, |t| t.clamp(now, fallback))
+}
+
+/// Wake snoozes when they are due, until `cancel` fires.
+///
+/// Sleeps until the earliest `snoozed_until` (bounded by [`WAKE_INTERVAL`])
+/// instead of polling, and wakes early on [`notify_snooze_activity`]. `now`
+/// is the wall clock in Unix seconds (injected for tests).
 pub(crate) async fn run_wake_loop(
     db: Arc<Database>,
     connectors: Vec<Arc<dyn Connector>>,
     cancel: CancellationToken,
+    now: impl Fn() -> i64,
 ) {
+    let mut retry = RetryState::default();
     loop {
-        let now = chrono::Utc::now().timestamp();
-        if let Err(e) = wake_snoozes(&db, &connectors, now).await {
+        let t = now();
+        if let Err(e) = wake_snoozes_with_retry(&db, &connectors, t, &mut retry).await {
             warn!(error = %e, "snooze wake-up pass failed");
         }
+        let t = now();
+        let deadline = next_deadline(&db, t, &retry);
+        // At least one second, so a due time in the past cannot spin.
+        let sleep = Duration::from_secs((deadline - t).max(1) as u64);
+        debug!(seconds = sleep.as_secs(), "next snooze check");
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(WAKE_INTERVAL) => {}
+            _ = tokio::time::sleep(sleep) => {}
+            _ = ACTIVITY.notified() => {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(COALESCE) => {}
+                }
+            }
         }
     }
 }
@@ -255,5 +373,155 @@ mod tests {
         let woken = wake_snoozes(&db, &[], 5_000).await.unwrap();
         assert_eq!(woken.len(), 1);
         assert!(!db.get_message("m1").unwrap().unwrap().is_archived);
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::test_fixtures::{make_conversation, make_message};
+
+    const T0: i64 = 1_000_000;
+
+    /// Wall clock that follows tokio's paused clock from `T0`.
+    fn clock() -> impl Fn() -> i64 + Send + 'static {
+        let start = tokio::time::Instant::now();
+        move || T0 + start.elapsed().as_secs() as i64
+    }
+
+    fn snooze(db: &Database, id: &str, ctx: &str, until: i64) {
+        let mut msg = make_message(id, "c1", "test-slack", "hi", T0 - 100);
+        msg.context_id = Some(ctx.into());
+        db.upsert_message(&msg).unwrap();
+        db.mark_message_archived_with_context(id).unwrap();
+        db.snooze_message(&msg, T0 - 50, until).unwrap();
+    }
+
+    fn archived(db: &Database, id: &str) -> bool {
+        db.get_message(id).unwrap().unwrap().is_archived
+    }
+
+    fn setup() -> Arc<Database> {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.upsert_conversation(&make_conversation("c1", "test-slack", "C1"))
+            .unwrap();
+        db
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wakes_at_the_due_time_not_at_a_poll_multiple() {
+        let db = setup();
+        snooze(&db, "m1", "t1", T0 + 601); // due in 10 min 1 s
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_wake_loop(
+            Arc::clone(&db),
+            Vec::new(),
+            cancel.clone(),
+            clock(),
+        ));
+
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(archived(&db, "m1"), "not due yet");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!archived(&db, "m1"), "woken at 10 min, not at 10.5 min");
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_notification_rechecks_immediately() {
+        let db = setup();
+        snooze(&db, "m1", "t1", T0 + 3 * 3600);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_wake_loop(
+            Arc::clone(&db),
+            Vec::new(),
+            cancel.clone(),
+            clock(),
+        ));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        // A reply lands in the snoozed thread, then the loop is poked.
+        let mut reply = make_message("m2", "c1", "test-slack", "reply", T0 + 5);
+        reply.context_id = Some("t1".into());
+        db.upsert_message(&reply).unwrap();
+        notify_snooze_activity();
+        tokio::time::sleep(COALESCE + Duration::from_millis(10)).await;
+        assert!(!archived(&db, "m1"), "interrupted snooze resurfaced");
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    /// Fails every `unarchive` and counts the calls.
+    struct AlwaysFails(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Connector for AlwaysFails {
+        fn connector_type(&self) -> crate::models::ConnectorType {
+            crate::models::ConnectorType::from_static("slack")
+        }
+        fn connection_id(&self) -> &str {
+            "test-slack"
+        }
+        async fn authenticate(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn start_sync(&self, _: Arc<Database>, _: CancellationToken) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn health_check(&self) -> anyhow::Result<crate::models::HealthStatus> {
+            anyhow::bail!("not used")
+        }
+        async fn send_message(
+            &self,
+            _: &str,
+            _: crate::models::MessageContent,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+        async fn reply(
+            &self,
+            _: &str,
+            _: crate::models::MessageContent,
+            _: bool,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+        async fn unarchive(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("thread deleted")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_unarchive_backs_off_then_resurfaces_locally() {
+        let db = setup();
+        snooze(&db, "m1", "t1", T0 + 10);
+        let conn = Arc::new(AlwaysFails(AtomicUsize::new(0)));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_wake_loop(
+            Arc::clone(&db),
+            vec![Arc::clone(&conn) as Arc<dyn Connector>],
+            cancel.clone(),
+            clock(),
+        ));
+
+        // 30 s polling would make ~120 calls in an hour; back-off makes 6.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let calls = conn.0.load(Ordering::SeqCst);
+        assert!(
+            (5..=7).contains(&calls),
+            "{calls} attempts in the first hour"
+        );
+        assert!(archived(&db, "m1"));
+
+        // After MAX_REMOTE_FAILURES the item comes back locally.
+        tokio::time::sleep(Duration::from_secs(4 * 3600)).await;
+        assert_eq!(conn.0.load(Ordering::SeqCst), MAX_REMOTE_FAILURES as usize);
+        assert!(!archived(&db, "m1"));
+        cancel.cancel();
+        task.await.unwrap();
     }
 }

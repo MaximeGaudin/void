@@ -30,12 +30,12 @@ The sync daemon keeps the linked session in `unavailable` presence so contacts d
 
 ## Telegram
 
-No external credentials needed.
+No external credentials are required to start.
 
 1. Run `void setup` and select Telegram
 2. Scan the QR code with your phone: **Telegram → Settings → Devices → Link Desktop Device**
 
-Optionally, set your own `api_id` / `api_hash` in the connection config — see [Configuration](configuration.md#connections).
+By default void identifies itself to Telegram with a built-in `api_id` / `api_hash` pair that was not registered for void. Telegram's API terms ask every client to use its own credentials and may limit accounts whose client behaves unlike the application those credentials belong to. To avoid that risk, register an application at <https://my.telegram.org/apps> and set its `api_id` / `api_hash` in the connection config (see [Configuration](configuration.md#connections)); they replace the built-in pair. The daemon logs a warning at start while the built-in pair is in use.
 
 ## Slack
 
@@ -57,9 +57,27 @@ Built-in OAuth2 credentials are included — **no Google Cloud setup required**:
 2. Accept the default built-in credentials (or provide your own Google Cloud credentials file via `credentials_file`)
 3. Complete the OAuth flow in your browser
 
-Gmail and Calendar share the same OAuth credentials, so adding the second one after the first is instant. By default Calendar syncs your primary calendar; list more with `calendar_ids`.
+Gmail and Calendar share the same OAuth credentials, so adding the second one after the first is instant. By default Calendar syncs your primary calendar; list more with `calendar_ids`. The daemon polls Calendar every `calendar_poll_interval_secs` (default 60 s); `void calendar list --refresh` asks for changes right before reading.
 
-Gmail API calls from the CLI and the sync daemon share a per-account token bucket in the local store (~90 requests / minute) so they do not stampede after a quota error.
+A daemon reachable from the internet (a [remote-store server](deployment.md#calendar-push-notifications-optional) behind a reverse proxy) can instead be notified by Google within seconds of a change: set `push_url` and `push_listen` on the Calendar connection. Off by default; see [Calendar push notifications](deployment.md#calendar-push-notifications-optional) for the HTTPS, domain and proxy requirements.
+
+Calendar keeps a window of events from 30 days ago to 90 days ahead, with recurring meetings expanded into one event per occurrence. Changes are picked up with `syncToken` polling, and the window rolls forward automatically when less than 60 days are left, so unchanged recurring meetings keep appearing.
+
+Gmail is polled every `gmail_poll_interval_secs` (default 30 s). For five minutes after new mail arrives the daemon polls every 15 s (never slower than the configured period), so a back-and-forth conversation shows up quickly.
+
+### Instant new mail (IMAP IDLE push, opt-in)
+
+With `push = "imap_idle"` on a Gmail connection, `void sync` keeps an IMAP connection to `imap.gmail.com:993` open (TLS, XOAUTH2 with the connection's OAuth token) and IDLEs on INBOX. When Gmail reports a change (new, removed or re-flagged message), the daemon runs its usual Gmail API sync at once, so new mail shows up within a second or two instead of up to 30 s later. IMAP is only the trigger: messages are still read through the Gmail API.
+
+- **Permission.** Gmail's IMAP server accepts only the full-access scope `https://mail.google.com/` ("Read, compose, send and permanently delete all your email from Gmail"). `void setup` asks for it only when you answer yes to "Enable instant push?". Adding `push = "imap_idle"` to an existing connection by hand is not enough: re-run `void setup` for it (Replace) and accept push. Until then the daemon logs `re-run void setup to enable push` and keeps polling; it checks the token again every 30 minutes and on daemon start.
+- **Polling stays as a safety net.** While the IDLE connection is up, the API poll slows down to `push_poll_interval_secs` (default 300 s, never faster than `gmail_poll_interval_secs`). When the connection drops (network change, sleep, Gmail closing it), the normal poll period applies again, the daemon reconnects with backoff (2 s doubling up to 5 min) and runs one catch-up sync once IDLE is back.
+- IDLE is re-issued every 25 minutes, as the IMAP standard asks. A machine sleep is noticed on wake-up and the connection rebuilt.
+
+`void doctor` (and the MCP `health` tool) shows the push state the daemon saved: IMAP IDLE connected since when, disconnected and reconnecting (with the last error; flagged after 15 minutes), missing scope (flagged: re-run `void setup`), or off.
+
+To turn push off, remove the `push` line (or set `push = "off"`); the extra permission can be revoked at <https://myaccount.google.com/permissions>, after which you re-run `void setup` without push.
+
+Gmail API calls from the CLI and the sync daemon share a per-account token bucket in the local store, counted in Gmail quota units (4,800 per minute, 80 % of Google's 6,000 per user; a full message read costs 60, a history poll 2) so they do not stampede after a quota error.
 
 ## LinkedIn (Unipile)
 
@@ -81,7 +99,7 @@ account_id = "your-unipile-account-id"
 
 Send messages with `void send --via linkedin --to <chat-id-or-linkedin-member-id> --message "..."`. For new conversations with a connection, use the recipient's LinkedIn provider ID (often starts with `ACo`). For existing chats, use the Unipile chat ID or the void conversation external ID.
 
-In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs.
+In addition to DMs, sync pulls **comments on your own posts** (Unipile Posts & Comments API). Each post appears as a thread conversation (`kind: thread`); comments are messages with `metadata.source = linkedin_post_comment`. Reply to a comment with `void reply`, same as DMs. A poll skips a post whose comment count is unchanged since its last full read; each post is read in full again at least every `linkedin_full_comment_walk_hours` (default 6), since the count may not include replies.
 
 ## Hacker News
 
@@ -219,14 +237,18 @@ include_transcript = true
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `api_key` | — | required; the key from Circleback → Settings → API |
-| `backfill_days` | 365 | how far back the first sync reaches |
-| `include_transcript` | `true` | import each speaker turn as a message; set to `false` to keep only notes and action items |
+| `backfill_days` | 365 | how far back the first sync reaches, capped at `[sync] retention_days` (default 15) unless retention is off (`0`): older items would be deleted within a day |
+| `include_transcript` | `true` | import the transcript (in five-minute chunks); set to `false` to keep only notes and action items |
 
 Each meeting yields one conversation named after the meeting, with:
 
 - a **notes** message: title, duration, attendees, meeting URL, then Circleback's summary
 - an **action items** message: a checklist with the assignee of each item
-- one message per **transcript** turn, attributed to the speaker, ordered by timestamp
+- the **transcript**, in messages of about five minutes of recording each: one
+  `[mm:ss] Speaker: text` line per turn, dated when the chunk starts, with its speakers as sender
+
+Only the notes message fires `new_message` hooks: the action items and the transcript are part of
+the same meeting event.
 
 Meetings still being processed by Circleback are skipped and picked up on a later poll. A meeting
 already imported is re-imported only when Circleback changes it, and its transcript is fetched once.
@@ -323,7 +345,7 @@ backfill_days = 365
 | `client_id` | — | required; from the Withings developer dashboard |
 | `client_secret` | — | required; from the same place |
 | `streams` | all six | any of `measures`, `activity`, `sleep`, `workouts`, `heart`, `devices` — omit the key for all of them |
-| `backfill_days` | 365 | how far back the first sync reaches |
+| `backfill_days` | 365 | how far back the first sync reaches, capped at `[sync] retention_days` (default 15) unless retention is off (`0`): older items would be deleted within a day |
 
 ### What lands in the inbox
 

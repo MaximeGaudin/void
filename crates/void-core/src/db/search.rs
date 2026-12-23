@@ -1,8 +1,10 @@
 //! FTS5 search and query escaping for messages.
 
+use super::row::MESSAGE_COLUMNS_M;
 use tracing::debug;
 
-use super::messages::DEDUP_CONTEXT_CLAUSE_ALIASED;
+use super::filter::Filter;
+use super::messages::dedup_context_clause;
 use super::row;
 use super::Database;
 use crate::models::Message;
@@ -33,30 +35,9 @@ pub fn like_escape(input: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// Build `OR (conversation name contains every term)` for supplemental search.
-fn conversation_name_match_sql(terms: &[&str], next_param: usize) -> (String, Vec<String>) {
-    if terms.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    let mut clause = String::from(" AND (");
-    for (i, _term) in terms.iter().enumerate() {
-        if i > 0 {
-            clause.push_str(" AND ");
-        }
-        clause.push_str(&format!(
-            "EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.name LIKE ?{} ESCAPE '\\')",
-            next_param + i
-        ));
-    }
-    clause.push(')');
-    let patterns = terms
-        .iter()
-        .map(|t| format!("%{}%", like_escape(t)))
-        .collect();
-    (clause, patterns)
-}
-
 impl Database {
+    /// Test shorthand; production code uses the paginated variant.
+    #[cfg(test)]
     pub fn search_messages(
         &self,
         query: &str,
@@ -77,6 +58,13 @@ impl Database {
         Ok(results)
     }
 
+    /// Full-text search over message bodies, plus messages of conversations whose
+    /// display name contains every query term (e.g. searching "Aubin" finds the DM
+    /// with Aubin).
+    ///
+    /// Both sources are combined in **one** query, so `limit`/`offset` apply to the
+    /// union and `total` counts each matching message once. FTS hits come first
+    /// (by `bm25` rank), then name-only matches, newest first.
     #[allow(clippy::too_many_arguments)]
     pub fn search_messages_paginated(
         &self,
@@ -88,157 +76,73 @@ impl Database {
         include_muted: bool,
         dedup_context: bool,
     ) -> Result<(Vec<Message>, i64), crate::error::DbError> {
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        let escaped = fts5_escape(query);
-        let mut sql = String::from(
-            "SELECT m.id, m.conversation_id, m.connection_id, m.connector, m.external_id, m.sender, m.sender_name, m.sender_avatar_url, m.body, m.timestamp, m.synced_at, m.is_archived, m.reply_to_id, m.media_type, m.metadata, m.context_id, m.is_saved
-             FROM messages_fts fts
-             JOIN messages m ON m.rowid = fts.rowid
-             WHERE messages_fts MATCH ?1",
-        );
-        let mut count_sql = String::from(
-            "SELECT COUNT(*)
-             FROM messages_fts fts
-             JOIN messages m ON m.rowid = fts.rowid
-             WHERE messages_fts MATCH ?1",
-        );
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(escaped)];
-
-        if !include_muted {
-            let muted_clause = " AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.is_muted = 1)";
-            sql.push_str(muted_clause);
-            count_sql.push_str(muted_clause);
-        }
-        if dedup_context {
-            sql.push_str(DEDUP_CONTEXT_CLAUSE_ALIASED);
-            count_sql.push_str(DEDUP_CONTEXT_CLAUSE_ALIASED);
-        }
-        if let Some(acct) = connection_filter {
-            let pattern = format!("%{acct}%");
-            let clause = format!(" AND m.connection_id LIKE ?{}", param_values.len() + 1);
-            sql.push_str(&clause);
-            count_sql.push_str(&clause);
-            param_values.push(Box::new(pattern));
-        }
-        if let Some(conn_type) = connector_filter {
-            let clause = format!(" AND m.connector = ?{}", param_values.len() + 1);
-            sql.push_str(&clause);
-            count_sql.push_str(&clause);
-            param_values.push(Box::new(conn_type.to_string()));
-        }
-
-        sql.push_str(&format!(
-            " ORDER BY bm25(messages_fts) LIMIT ?{} OFFSET ?{}",
-            param_values.len() + 1,
-            param_values.len() + 2
-        ));
-
-        let (mut results, mut total) = {
-            let conn = self.conn()?;
-
-            let count_params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                param_values.iter().map(|p| p.as_ref()).collect();
-            let mut count_stmt = conn.prepare(&count_sql)?;
-            let total: i64 = count_stmt.query_row(count_params_ref.as_slice(), |row| row.get(0))?;
-            drop(count_stmt);
-
-            param_values.push(Box::new(limit));
-            param_values.push(Box::new(offset));
-
-            let mut stmt = conn.prepare(&sql)?;
-            let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                param_values.iter().map(|p| p.as_ref()).collect();
-            let rows = stmt.query_map(params_ref.as_slice(), row::row_to_message)?;
-            let results: Vec<Message> = rows.collect::<Result<_, _>>()?;
-            Ok::<_, crate::error::DbError>((results, total))
-        }?;
-
-        // FTS5 MATCH cannot be combined with OR in one WHERE clause; run a second
-        // query for conversation display names and merge (e.g. search "Aubin").
-        if !terms.is_empty() {
-            let (name_rows, name_total) = self.search_messages_by_conversation_name(
-                &terms,
-                connection_filter,
-                connector_filter,
-                include_muted,
-                dedup_context,
-            )?;
-            total += name_total;
-            let seen: std::collections::HashSet<String> =
-                results.iter().map(|m| m.id.clone()).collect();
-            for msg in name_rows {
-                if seen.contains(&msg.id) {
-                    continue;
-                }
-                results.push(msg);
-            }
-        }
-
-        debug!(query, result_count = results.len(), "search messages");
-        Ok((results, total))
-    }
-
-    /// Supplemental search: messages in conversations whose display name contains
-    /// every query term (case-sensitive `LIKE`).
-    fn search_messages_by_conversation_name(
-        &self,
-        terms: &[&str],
-        connection_filter: Option<&str>,
-        connector_filter: Option<&str>,
-        include_muted: bool,
-        dedup_context: bool,
-    ) -> Result<(Vec<Message>, i64), crate::error::DbError> {
-        let (name_clause, name_patterns) = conversation_name_match_sql(terms, 1);
-        if name_clause.is_empty() {
-            return Ok((Vec::new(), 0));
-        }
-
-        let mut sql = format!(
-            "SELECT m.id, m.conversation_id, m.connection_id, m.connector, m.external_id, m.sender, m.sender_name, m.sender_avatar_url, m.body, m.timestamp, m.synced_at, m.is_archived, m.reply_to_id, m.media_type, m.metadata, m.context_id, m.is_saved
-             FROM messages m
-             WHERE 1=1{name_clause}",
-        );
-        let mut count_sql = format!("SELECT COUNT(*) FROM messages m WHERE 1=1{name_clause}",);
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        for pattern in name_patterns {
-            param_values.push(Box::new(pattern));
-        }
-
-        if !include_muted {
-            let muted_clause = " AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.is_muted = 1)";
-            sql.push_str(muted_clause);
-            count_sql.push_str(muted_clause);
-        }
-        if dedup_context {
-            sql.push_str(DEDUP_CONTEXT_CLAUSE_ALIASED);
-            count_sql.push_str(DEDUP_CONTEXT_CLAUSE_ALIASED);
-        }
-        if let Some(acct) = connection_filter {
-            let pattern = format!("%{acct}%");
-            let clause = format!(" AND m.connection_id LIKE ?{}", param_values.len() + 1);
-            sql.push_str(&clause);
-            count_sql.push_str(&clause);
-            param_values.push(Box::new(pattern));
-        }
-        if let Some(conn_type) = connector_filter {
-            let clause = format!(" AND m.connector = ?{}", param_values.len() + 1);
-            sql.push_str(&clause);
-            count_sql.push_str(&clause);
-            param_values.push(Box::new(conn_type.to_string()));
-        }
-
         let conn = self.conn()?;
-        let count_params_ref: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-        let mut count_stmt = conn.prepare(&count_sql)?;
-        let total: i64 = count_stmt.query_row(count_params_ref.as_slice(), |row| row.get(0))?;
-        drop(count_stmt);
+        let mut f = Filter::new();
+        let fts_param = f.param(fts5_escape(query));
 
+        // `MATCH` cannot sit under an `OR` in a WHERE clause, so the FTS hits are
+        // materialised first and the union is expressed on `messages`: body
+        // matches, or conversations whose name contains every term
+        // (case-insensitive `LIKE`).
+        let mut matcher = String::from("m.rowid IN (SELECT rid FROM fts)");
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        if !terms.is_empty() {
+            let conds: Vec<String> = terms
+                .iter()
+                .map(|t| {
+                    let p = f.param(format!("%{}%", like_escape(t)));
+                    format!("c.name LIKE {p} ESCAPE '\\'")
+                })
+                .collect();
+            matcher = format!(
+                "({matcher} OR m.conversation_id IN (SELECT c.id FROM conversations c WHERE {}))",
+                conds.join(" AND ")
+            );
+        }
+        f.raw(&format!(" AND {matcher}"));
+        if !include_muted {
+            f.raw(" AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.is_muted = 1)");
+        }
+        if dedup_context {
+            f.raw(&dedup_context_clause("m", false));
+        }
+        f.connection(&conn, "m.connection_id", connection_filter)?
+            .bind_opt(" AND m.connector = ?", connector_filter.map(str::to_owned));
+
+        let fts_cte = format!(
+            "WITH fts(rid, score) AS MATERIALIZED (
+                SELECT rowid, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH {fts_param}
+             ) "
+        );
+        let count_sql = format!(
+            "{fts_cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}",
+            f.sql()
+        );
+        let total: i64 = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
+
+        let (tail, params) = f.page(
+            "fts.score IS NULL, fts.score, m.timestamp DESC, m.id DESC",
+            &limit,
+            &offset,
+        );
+        let sql = format!(
+            "{fts_cte}SELECT {MESSAGE_COLUMNS_M}
+             FROM messages m
+             LEFT JOIN fts ON fts.rid = m.rowid
+             WHERE 1=1{}{tail}",
+            f.sql()
+        );
         let mut stmt = conn.prepare(&sql)?;
-        let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt.query_map(params_ref.as_slice(), row::row_to_message)?;
-        let results: Vec<Message> = rows.collect::<Result<_, _>>()?;
+        let results: Vec<Message> = stmt
+            .query_map(params.as_slice(), row::row_to_message)?
+            .collect::<Result<_, _>>()?;
+
+        debug!(
+            query,
+            result_count = results.len(),
+            total,
+            "search messages"
+        );
         Ok((results, total))
     }
 }

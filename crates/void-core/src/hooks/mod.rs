@@ -1,20 +1,27 @@
+mod agents;
+mod cron;
 mod execute;
 mod hook_fs;
+mod log_queries;
 mod model;
 mod placeholders;
 mod runner;
+mod suppress;
 
 #[cfg(test)]
 mod tests;
 
+pub use agents::AgentKind;
+pub use cron::{next_cron_fire, next_cron_fire_in};
 pub use execute::{execute_hook_public, HookExecOptions, HookExecResult, HOOK_ENV_VAR};
 pub use hook_fs::{
-    delete_hook, find_hook, hook_files, hooks_dir, hooks_dir_for, load_hooks, save_hook, slugify,
-    update_hook_enabled,
+    create_hook, delete_hook, find_hook, find_hook_file, hook_files, hooks_dir, hooks_dir_for,
+    load_hook_files, load_hooks, save_hook, slugify, update_hook_enabled,
 };
 pub use model::{
     validate_agent, ActiveWindow, Hook, HookLog, HookLogInsert, HookRunSummary, PromptConfig,
-    Trigger, Weekday, SUPPORTED_AGENTS,
+    Trigger, Weekday, DEFAULT_MAX_MESSAGE_AGE_SECS, DEFAULT_TIMEOUT_SECS, SUPPORTED_AGENTS,
 };
-pub use placeholders::expand_placeholders_public;
-pub use runner::HookRunner;
+pub use placeholders::expand_placeholders;
+pub use runner::{AgentExecutor, Clock, HookExecutor, HookRunner, SystemClock};
+pub use suppress::{without_hooks, without_hooks_sync};

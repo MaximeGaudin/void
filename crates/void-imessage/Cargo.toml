@@ -25,7 +25,12 @@ rusqlite = { workspace = true }
 # Home directory lookup for the default store path, consistent with
 # void_core::config::paths rather than reading HOME directly.
 dirs = { workspace = true }
+# File-system events on ~/Library/Messages (FSEvents), so a new message is
+# synced as soon as Messages writes it instead of at the next poll.
+notify = "9"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Paused time for the polling-loop tests.
+tokio = { workspace = true, features = ["test-util"] }
 rusqlite = { workspace = true }

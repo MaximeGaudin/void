@@ -1,10 +1,12 @@
 pub mod archive;
 pub mod calendar;
 pub mod channels;
+pub mod config;
 pub mod connector_factory;
 pub mod contacts;
 pub mod doctor;
 mod doctor_hooks;
+pub mod download;
 pub mod forward;
 pub mod gmail;
 pub mod googlenews;
@@ -28,6 +30,7 @@ pub mod snooze;
 pub mod status;
 pub mod sync;
 pub mod telegram;
+pub mod time_args;
 pub mod update;
 pub mod whatsapp;
 
@@ -35,8 +38,28 @@ pub mod whatsapp;
 /// Download commands receive staging paths in remote mode; the staging
 /// directory may not exist yet on a fresh store.
 /// `-` and `/dev/stdout` stream the bytes to stdout untouched.
+/// Agents (hook or MCP) may only write where `guard::check_download_target`
+/// allows (CLI-03).
 pub(crate) fn write_download(path: &str, data: &[u8]) -> std::io::Result<()> {
+    crate::service::guard::check_download_target(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
     write_download_to(path, data, &mut std::io::stdout().lock())
+}
+
+/// Prepare `path` (not stdout) for a download written by someone else (the
+/// WhatsApp daemon streams media straight to disk): the agent `--out` guard
+/// (CLI-03), then the parent directories. Returns the absolute path.
+pub(crate) fn prepare_download_file(path: &str) -> anyhow::Result<std::path::PathBuf> {
+    crate::service::guard::check_download_target(path)?;
+    prepare_download_path(path)
+}
+
+fn prepare_download_path(path: &str) -> anyhow::Result<std::path::PathBuf> {
+    let path = std::path::absolute(path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(path)
 }
 
 fn write_download_to(
@@ -57,9 +80,85 @@ fn write_download_to(
     std::fs::write(path, data)
 }
 
+/// A file name chosen by a message's sender, made safe to join to a local
+/// directory: the last path component only, characters outside
+/// `[A-Za-z0-9._ -]` replaced by `_`, no leading dot, at most 120 bytes,
+/// `file` when nothing is left.
+pub(crate) fn safe_file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut out: String = last
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ' ' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = out.trim_start_matches(['.', ' ']).trim_end().to_string();
+    out = trimmed;
+    while out.len() > 120 {
+        out.pop();
+    }
+    if out.is_empty() {
+        "file".into()
+    } else {
+        out
+    }
+}
+
+/// `<dir>/<i>_<safe name>`, guaranteed to be directly inside `dir`.
+pub(crate) fn numbered_download_path(
+    dir: &str,
+    index: usize,
+    name: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let base = std::path::Path::new(dir);
+    let dest = base.join(format!("{index}_{}", safe_file_name(name)));
+    if dest.parent() != Some(base) {
+        anyhow::bail!("refusing to write {} outside {dir}", dest.display());
+    }
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{write_download, write_download_to};
+    use super::{
+        numbered_download_path, prepare_download_path, safe_file_name, write_download,
+        write_download_to,
+    };
+
+    /// WA-19: a streamed download gets an absolute path whose parent exists.
+    #[test]
+    fn prepare_download_path_is_absolute_with_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a/b/photo.jpg");
+        let prepared = prepare_download_path(target.to_str().unwrap()).unwrap();
+        assert!(prepared.is_absolute());
+        assert!(dir.path().join("a/b").is_dir());
+        assert!(!prepared.exists());
+    }
+
+    #[test]
+    fn sender_file_names_cannot_leave_the_output_directory() {
+        for (name, expected) in [
+            ("../../evil", "evil"),
+            ("../../../escaped_cli.txt", "escaped_cli.txt"),
+            ("a/b.png", "b.png"),
+            ("C:\\x\\..\\y.doc", "y.doc"),
+            ("", "file"),
+            ("..", "file"),
+            ("/etc/passwd", "passwd"),
+            (".bashrc", "bashrc"),
+            ("rapport d'été.pdf", "rapport d__t_.pdf"),
+        ] {
+            assert_eq!(safe_file_name(name), expected, "{name:?}");
+        }
+        let p = numbered_download_path("/tmp/out", 0, "../../etc/x").unwrap();
+        assert_eq!(p, std::path::Path::new("/tmp/out/0_x"));
+        assert_eq!(safe_file_name(&"a".repeat(300)).len(), 120);
+    }
 
     /// `--out -` / `--out /dev/stdout` stream raw bytes (issue #155).
     #[test]

@@ -260,112 +260,31 @@ fn message_content_text_returns_caption_for_file() {
     assert_eq!(no_caption.text(), "");
 }
 
-fn make_msg_ts(id: &str, ts: i64, ctx_id: Option<&str>) -> Message {
-    Message {
-        id: id.into(),
-        conversation_id: "c1".into(),
-        connection_id: "a1".into(),
-        connector: "slack".into(),
-        external_id: format!("ext-{id}"),
-        sender: "user@test".into(),
-        sender_name: None,
-        sender_avatar_url: None,
-        body: Some(format!("body of {id}")),
-        timestamp: ts,
-        synced_at: None,
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
-        metadata: None,
-        context_id: ctx_id.map(|s| s.to_string()),
-        context: None,
-    }
-}
-
-fn make_msg(id: &str) -> Message {
-    make_msg_ts(id, 1_000, None)
+#[test]
+fn message_new_sets_identity_and_empty_defaults() {
+    let before = chrono::Utc::now().timestamp();
+    let msg = Message::new("hackernews", "hn", "hn-feed", "hn-42", "hackernews_hn_42");
+    assert_eq!(msg.connector, "hackernews");
+    assert_eq!(msg.connection_id, "hn");
+    assert_eq!(msg.conversation_id, "hn-feed");
+    assert_eq!(msg.id, "hn-42");
+    assert_eq!(msg.external_id, "hackernews_hn_42");
+    assert!(msg.sender.is_empty() && msg.body.is_none() && msg.metadata.is_none());
+    assert!(!msg.is_archived && !msg.is_saved);
+    assert!(msg.timestamp >= before);
+    assert_eq!(msg.synced_at, Some(msg.timestamp));
 }
 
 #[test]
-fn dedup_no_context_returns_all() {
-    let messages = vec![make_msg("m1"), make_msg("m2"), make_msg("m3")];
-    let result = message::dedup_context_messages(messages);
-    assert_eq!(result.len(), 3);
-}
-
-#[test]
-fn dedup_removes_messages_shown_in_other_context() {
-    let m1 = make_msg_ts("m1", 100, Some("ctx1"));
-    let m2 = make_msg_ts("m2", 200, Some("ctx1"));
-    let mut m3 = make_msg_ts("m3", 300, Some("ctx1"));
-    m3.context = Some(vec![m1.clone(), m2.clone(), m3.clone()]);
-
-    let mut m1_with_ctx = m1.clone();
-    m1_with_ctx.context = Some(vec![m1.clone(), m2.clone(), m3.clone()]);
-    let mut m2_with_ctx = m2.clone();
-    m2_with_ctx.context = Some(vec![m1.clone(), m2.clone(), m3.clone()]);
-
-    let messages = vec![m1_with_ctx, m2_with_ctx, m3];
-    let result = message::dedup_context_messages(messages);
-
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].id, "m3");
-}
-
-#[test]
-fn dedup_keeps_anchor_even_if_in_own_context() {
-    let m1 = make_msg_ts("m1", 100, Some("ctx1"));
-    let mut m2 = make_msg_ts("m2", 200, Some("ctx1"));
-    m2.context = Some(vec![m1.clone(), m2.clone()]);
-
-    let mut m1_with_ctx = m1.clone();
-    m1_with_ctx.context = Some(vec![m1.clone(), m2.clone()]);
-
-    let messages = vec![m1_with_ctx, m2];
-    let result = message::dedup_context_messages(messages);
-
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].id, "m2");
-    assert!(result[0].context.is_some());
-}
-
-#[test]
-fn dedup_preserves_messages_without_context_overlap() {
-    let m1 = make_msg_ts("m1", 100, Some("ctx1"));
-    let mut m2 = make_msg_ts("m2", 200, Some("ctx1"));
-    m2.context = Some(vec![m1.clone(), m2.clone()]);
-
-    let mut m1_with_ctx = m1.clone();
-    m1_with_ctx.context = Some(vec![m1.clone(), m2.clone()]);
-
-    let standalone = make_msg_ts("m3", 300, None);
-
-    let messages = vec![m1_with_ctx, m2, standalone];
-    let result = message::dedup_context_messages(messages);
-
-    assert_eq!(result.len(), 2);
-    assert_eq!(result[0].id, "m2");
-    assert_eq!(result[1].id, "m3");
-}
-
-#[test]
-fn dedup_all_same_context_keeps_most_recent() {
-    let m1 = make_msg_ts("m1", 100, Some("ctx1"));
-    let m2 = make_msg_ts("m2", 200, Some("ctx1"));
-    let m3 = make_msg_ts("m3", 300, Some("ctx1"));
-    let ctx = vec![m1.clone(), m2.clone(), m3.clone()];
-
-    let mut m1e = m1;
-    m1e.context = Some(ctx.clone());
-    let mut m2e = m2;
-    m2e.context = Some(ctx.clone());
-    let mut m3e = m3;
-    m3e.context = Some(ctx);
-
-    let messages = vec![m1e, m2e, m3e];
-    let result = message::dedup_context_messages(messages);
-
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].id, "m3");
+fn health_status_builders() {
+    let ty = ConnectorType::from_static("github");
+    let ok = HealthStatus::healthy("gh", ty, "fine").with_last_sync(Some(7));
+    assert!(ok.ok);
+    assert_eq!(ok.message, "fine");
+    assert_eq!(ok.last_sync, Some(7));
+    assert_eq!(ok.message_count, None);
+    let bad = HealthStatus::unhealthy("gh", ty, "token revoked").with_message_count(Some(3));
+    assert!(!bad.ok);
+    assert_eq!(bad.connection_id, "gh");
+    assert_eq!(bad.message_count, Some(3));
 }

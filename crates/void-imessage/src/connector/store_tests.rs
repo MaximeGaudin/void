@@ -5,32 +5,9 @@
 //! without Full Disk Access.
 
 use super::store::{apple_time_to_unix, fetch_since, open_read_only, resolve_body, StoreError};
+use super::test_fixtures::make_chat_db;
 
 const ASCII_BLOB: &[u8] = include_bytes!("fixtures/ts_ascii.bin");
-
-/// Build a throwaway database with the subset of the Messages schema Void reads.
-fn make_db(path: &std::path::Path) -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE message (
-            ROWID INTEGER PRIMARY KEY,
-            guid TEXT,
-            text TEXT,
-            attributedBody BLOB,
-            handle_id INTEGER,
-            service TEXT,
-            is_from_me INTEGER,
-            date INTEGER,
-            date_delivered INTEGER,
-            date_read INTEGER
-         );
-         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
-         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT);
-         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);",
-    )
-    .unwrap();
-    conn
-}
 
 #[test]
 fn prefers_text_column_when_it_has_content() {
@@ -100,7 +77,7 @@ fn treats_zero_timestamp_as_zero_not_as_2001() {
 fn reads_rows_after_the_cursor_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.db");
-    let conn = make_db(&path);
+    let conn = make_chat_db(&path);
     conn.execute(
         "INSERT INTO handle (ROWID, id) VALUES (1, '+15551234567')",
         [],
@@ -146,7 +123,7 @@ fn reads_rows_after_the_cursor_only() {
 fn decodes_attributed_body_through_the_query() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.db");
-    let conn = make_db(&path);
+    let conn = make_chat_db(&path);
     conn.execute(
         "INSERT INTO message
          (ROWID, guid, text, attributedBody, handle_id, service, is_from_me,
@@ -173,7 +150,7 @@ fn decodes_attributed_body_through_the_query() {
 fn respects_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.db");
-    let conn = make_db(&path);
+    let conn = make_chat_db(&path);
     for rowid in 1..=10 {
         conn.execute(
             "INSERT INTO message
@@ -211,4 +188,98 @@ fn access_denied_error_names_full_disk_access() {
     let text = err.to_string();
     assert!(text.contains("Full Disk Access"), "got: {text}");
     assert!(text.contains("System Settings"), "got: {text}");
+}
+
+#[test]
+fn group_detection_uses_chat_style_then_guid() {
+    use super::store::is_group_chat;
+    assert!(is_group_chat(Some(43), "iMessage;-;whatever"));
+    assert!(!is_group_chat(Some(45), "iMessage;+;chat1"));
+    // Every chat GUID contains ';': the old check classified all of them as Dm.
+    assert!(is_group_chat(None, "iMessage;+;chat123456789012345678"));
+    assert!(!is_group_chat(None, "iMessage;-;+15551234567"));
+}
+
+#[test]
+fn fetch_since_reads_chat_style_and_display_name() {
+    use super::test_fixtures::{add_chat, add_handle, join_chat};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let conn = make_chat_db(&path);
+    let h = add_handle(&conn, "+15550000001");
+    let chat = add_chat(&conn, "iMessage;+;chat99", 43, "chat99", Some("Family"));
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, handle_id, service, date)
+         VALUES (1, 'g1', 'hi', ?1, 'iMessage', 0)",
+        [h],
+    )
+    .unwrap();
+    join_chat(&conn, chat, 1);
+    drop(conn);
+
+    let rows = fetch_since(&open_read_only(&path).unwrap(), 0, 10).unwrap();
+    assert_eq!(rows[0].chat_style, Some(43));
+    assert_eq!(rows[0].chat_display_name.as_deref(), Some("Family"));
+}
+
+/// A directory is not "grant Full Disk Access": the advice would be wrong.
+#[test]
+fn directory_path_is_not_reported_as_access_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = open_read_only(dir.path()).unwrap_err();
+    assert!(matches!(err, StoreError::NotAFile(_)), "got: {err}");
+}
+
+#[test]
+fn unix_permission_denial_is_not_reported_as_full_disk_access() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    drop(make_chat_db(&path));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads anything: nothing to check there.
+    if std::fs::File::open(&path).is_ok() {
+        return;
+    }
+    let err = open_read_only(&path).unwrap_err();
+    assert!(matches!(err, StoreError::Unreadable(_)), "got: {err}");
+}
+
+#[test]
+fn apple_time_threshold_and_negative_values() {
+    // Exactly at the threshold the value is still read as seconds.
+    assert_eq!(
+        apple_time_to_unix(1_000_000_000_000),
+        1_000_000_000_000 + 978_307_200
+    );
+    // One past it, nanoseconds.
+    assert_eq!(apple_time_to_unix(1_000_000_000_001), 1_000 + 978_307_200);
+    // Dates before 2001 are negative in both encodings.
+    assert_eq!(apple_time_to_unix(-86_400), 978_307_200 - 86_400);
+    assert_eq!(
+        apple_time_to_unix(-86_400 * 1_000_000_000),
+        978_307_200 - 86_400
+    );
+}
+
+/// A message joined to two chats must come back once, not twice.
+#[test]
+fn message_joined_to_two_chats_is_read_once() {
+    use super::test_fixtures::{add_chat, join_chat};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let conn = make_chat_db(&path);
+    let a = add_chat(&conn, "iMessage;-;+1", 45, "+1", None);
+    let b = add_chat(&conn, "SMS;-;+1", 45, "+1", None);
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, date) VALUES (1, 'g1', 'x', 0)",
+        [],
+    )
+    .unwrap();
+    join_chat(&conn, a, 1);
+    join_chat(&conn, b, 1);
+    drop(conn);
+
+    let rows = fetch_since(&open_read_only(&path).unwrap(), 0, 10).unwrap();
+    assert_eq!(rows.len(), 1);
 }

@@ -8,6 +8,49 @@ use crate::error::LinkedInError;
 
 fn test_client(server: &MockServer) -> UnipileClient {
     UnipileClient::with_api_base(&format!("{}/api/v1", server.uri()), "test-api-key")
+        .with_retry_policy(void_core::http::RetryPolicy {
+            initial_backoff: std::time::Duration::from_millis(1),
+            max_backoff: std::time::Duration::from_millis(2),
+            ..Default::default()
+        })
+}
+
+#[tokio::test]
+async fn a_rate_limited_get_is_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/accounts/acc-1"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/accounts/acc-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "acc-1"})))
+        .mount(&server)
+        .await;
+
+    let account = test_client(&server).get_account("acc-1").await.unwrap();
+    assert_eq!(account.id.as_deref(), Some("acc-1"));
+}
+
+#[tokio::test]
+async fn a_failed_send_is_not_retried_and_its_body_is_truncated() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/chats/c1/messages"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("<p>".repeat(5_000)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = test_client(&server)
+        .send_message_in_chat("c1", "hi", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("503"), "{err}");
+    assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
 }
 
 #[tokio::test]

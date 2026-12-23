@@ -110,3 +110,53 @@ pub struct HealthStatus {
     pub last_sync: Option<i64>,
     pub message_count: Option<i64>,
 }
+
+impl HealthStatus {
+    /// A status with no `last_sync` and no `message_count`; add them with
+    /// [`HealthStatus::with_last_sync`] / [`HealthStatus::with_message_count`].
+    pub fn new(
+        connection_id: impl Into<String>,
+        connector_type: ConnectorType,
+        ok: bool,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            connection_id: connection_id.into(),
+            connector_type,
+            ok,
+            message: message.into(),
+            last_sync: None,
+            message_count: None,
+        }
+    }
+
+    /// Healthy, with `message`.
+    pub fn healthy(
+        connection_id: impl Into<String>,
+        connector_type: ConnectorType,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(connection_id, connector_type, true, message)
+    }
+
+    /// Unhealthy, with `message` explaining why.
+    pub fn unhealthy(
+        connection_id: impl Into<String>,
+        connector_type: ConnectorType,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(connection_id, connector_type, false, message)
+    }
+
+    /// Set the time of the last successful sync (epoch seconds).
+    pub fn with_last_sync(mut self, last_sync: Option<i64>) -> Self {
+        self.last_sync = last_sync;
+        self
+    }
+
+    /// Set the number of stored messages.
+    pub fn with_message_count(mut self, count: Option<i64>) -> Self {
+        self.message_count = count;
+        self
+    }
+}

@@ -9,8 +9,8 @@ use void_core::models::ConnectorType;
 use void_withings::auth::{token_cache_path, OAUTH_REDIRECT_URI};
 use void_withings::{parse_streams, Stream, ALL_STREAMS, DEFAULT_BACKFILL_DAYS};
 
-use super::auth::{pick_connector_action, ConnectorAction};
-use super::prompt::{prompt, prompt_default};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
+use super::prompt::{prompt, prompt_default, prompt_secret};
 
 pub(crate) async fn setup_withings(
     cfg: &mut VoidConfig,
@@ -39,34 +39,22 @@ pub(crate) async fn setup_withings(
     eprintln!("Then copy the Client ID and Client Secret it gives you.");
 
     let withings_type = ConnectorType::from_static(void_withings::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == withings_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        match pick_connector_action("Withings", &existing, cfg) {
-            ConnectorAction::Skip | ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, withings_type, "Withings", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
-    let client_id = prompt("Withings client ID: ");
+    let client_id = prompt("Withings client ID: ")?;
     if client_id.trim().is_empty() {
-        anyhow::bail!("Withings client ID is required");
+        eprintln!("  Skipped (no client ID provided).");
+        return Ok(());
     }
 
     eprintln!();
-    let client_secret = prompt("Withings client secret: ");
+    let client_secret = prompt_secret("Withings client secret: ")?;
     if client_secret.trim().is_empty() {
-        anyhow::bail!("Withings client secret is required");
+        eprintln!("  Skipped (no client secret provided).");
+        return Ok(());
     }
 
     eprintln!();
@@ -76,7 +64,7 @@ pub(crate) async fn setup_withings(
     let stream_input = prompt_default(
         "Streams",
         "measures, activity, sleep, workouts, heart, devices",
-    );
+    )?;
     let stream_values: Vec<String> = stream_input
         .split(',')
         .map(|s| s.trim().to_string())
@@ -86,12 +74,12 @@ pub(crate) async fn setup_withings(
 
     eprintln!();
     eprintln!("How far back should the first sync reach?");
-    let backfill_input = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string());
+    let backfill_input = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string())?;
     let backfill_days: u32 = backfill_input.parse().unwrap_or(DEFAULT_BACKFILL_DAYS);
 
     // The token file is keyed by connection id, so the name comes before the
     // browser flow.
-    let connection_id = prompt_default("\nAccount name", "withings");
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "withings")?;
 
     eprintln!();
     eprintln!("Withings only gives 30 seconds to redeem the authorization code,");
@@ -111,12 +99,13 @@ pub(crate) async fn setup_withings(
     settings_set_string_list(&mut settings, "streams", &stream_ids(&streams));
     settings_set_u32(&mut settings, "backfill_days", backfill_days);
 
-    cfg.connections.push(ConnectionConfig {
+    let connection = ConnectionConfig {
         id: connection_id,
         connector_type: withings_type,
         ignore_conversations: vec![],
         settings,
-    });
+    };
+    finish_setup(cfg, slot, connection);
     eprintln!("  ✓ Withings configured.");
     Ok(())
 }

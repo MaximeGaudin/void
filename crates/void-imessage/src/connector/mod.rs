@@ -10,6 +10,8 @@ pub mod typedstream;
 mod send_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod store_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod test_fixtures;
 #[cfg(test)]
 mod typedstream_tests;
 
@@ -24,6 +26,9 @@ use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 
 use crate::CONNECTOR_ID;
 
+/// Days of history the first sync imports unless configured otherwise.
+pub const DEFAULT_BACKFILL_DAYS: u64 = 15;
+
 /// Off macOS the two store fields are carried but never read: every code path
 /// that touches them is `#[cfg(target_os = "macos")]`, so `-D warnings` turns
 /// the resulting dead-code lint into a build error on Linux and Windows. The
@@ -35,6 +40,7 @@ pub struct ImessageConnector {
     config_id: String,
     db_path: PathBuf,
     poll_interval_secs: u64,
+    backfill_days: u64,
 }
 
 impl ImessageConnector {
@@ -43,7 +49,15 @@ impl ImessageConnector {
             config_id: connection_id.to_string(),
             db_path,
             poll_interval_secs,
+            backfill_days: DEFAULT_BACKFILL_DAYS,
         }
+    }
+
+    /// How much history the first sync imports, in days (default
+    /// [`DEFAULT_BACKFILL_DAYS`]). Later syncs continue from the cursor.
+    pub fn with_backfill_days(mut self, days: u64) -> Self {
+        self.backfill_days = days;
+        self
     }
 }
 
@@ -84,6 +98,7 @@ impl Connector for ImessageConnector {
                 &self.config_id,
                 &self.db_path,
                 self.poll_interval_secs,
+                self.backfill_days,
                 _cancel,
             )
             .await
@@ -118,14 +133,11 @@ impl Connector for ImessageConnector {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Ok(HealthStatus {
-                connection_id: self.config_id.clone(),
-                connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                ok: false,
-                message: "iMessage is only available on macOS".to_string(),
-                last_sync: None,
-                message_count: None,
-            })
+            Ok(HealthStatus::unhealthy(
+                &self.config_id,
+                ConnectorType::from_static(CONNECTOR_ID),
+                "iMessage is only available on macOS".to_string(),
+            ))
         }
     }
 
@@ -134,6 +146,7 @@ impl Connector for ImessageConnector {
         {
             send::send_and_confirm(
                 &self.db_path,
+                &self.config_id,
                 to,
                 &content,
                 std::time::Duration::from_secs(15),
@@ -155,14 +168,15 @@ impl Connector for ImessageConnector {
     ) -> anyhow::Result<String> {
         #[cfg(target_os = "macos")]
         {
-            // Parse recipient from reply_id: either "conv_id:msg_id" or raw external_id
-            let to = if let Ok((conv_ext, _)) = void_core::models::parse_reply_id(message_id) {
-                conv_ext
-            } else {
-                message_id.to_string()
+            // The reply id names a message, not a recipient: look up its chat
+            // (or sender) in the Messages store.
+            let to = {
+                let conn = store::open_read_only(&self.db_path)?;
+                send::resolve_reply_recipient(&conn, &self.config_id, message_id)?
             };
             send::send_and_confirm(
                 &self.db_path,
+                &self.config_id,
                 &to,
                 &content,
                 std::time::Duration::from_secs(15),

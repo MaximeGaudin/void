@@ -27,7 +27,7 @@ pub fn run() {
             }
             _ => "stopped (remote)",
         }
-    } else if store_path.join("LOCK").exists() {
+    } else if void_core::sync::daemon_running(&store_path) {
         "running"
     } else {
         "stopped"
@@ -44,10 +44,7 @@ pub fn run() {
     eprintln!("store: {mode} | {connections} connection(s) | sync {sync_label}");
 
     if let Ok(db) = crate::context::open_db() {
-        let convs = db
-            .list_conversations(None, None, 10000, true)
-            .map(|c| c.len())
-            .unwrap_or(0);
+        let convs = db.count_conversations().unwrap_or(0);
         let recent = db
             .recent_messages(None, None, 5, true, true)
             .unwrap_or_default();
@@ -61,19 +58,49 @@ pub fn run() {
             for msg in &recent {
                 let sender = msg.sender_name.as_deref().unwrap_or(&msg.sender);
                 let body = msg.body.as_deref().unwrap_or("(no text)");
-                let preview = if body.len() > 50 {
-                    format!("{}...", &body[..47])
-                } else {
-                    body.to_string()
-                };
-                eprintln!("  {sender}: {preview}");
+                eprintln!("  {sender}: {}", preview(body));
             }
         }
     }
 
-    if !crate::context::is_remote() && !store_path.join("LOCK").exists() {
+    if !crate::context::is_remote() && !void_core::sync::daemon_running(&store_path) {
         eprintln!("\nRun `void sync` to start syncing messages.");
     } else if crate::context::is_remote() {
         eprintln!("\nUse `void remote status` for cache and SSH details.");
+    }
+}
+
+/// One-line preview of a message body: newlines collapsed, cut at 50
+/// characters (not bytes: slicing a `&str` inside a multi-byte character
+/// panics).
+fn preview(body: &str) -> String {
+    let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > 50 {
+        flat.chars().take(47).chain("...".chars()).collect()
+    } else {
+        flat
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview;
+
+    #[test]
+    fn preview_cuts_on_char_boundaries() {
+        let body = "Bonjour je voulais vous dire que le problème été réglé hier soir";
+        let p = preview(body);
+        assert!(p.ends_with("..."));
+        assert_eq!(p.chars().count(), 50);
+
+        let accents = "é".repeat(60);
+        let p = preview(&accents);
+        assert_eq!(p, format!("{}...", "é".repeat(47)));
+    }
+
+    #[test]
+    fn preview_keeps_short_bodies_and_flattens_newlines() {
+        assert_eq!(preview("hi"), "hi");
+        assert_eq!(preview("line one\nline two"), "line one line two");
     }
 }

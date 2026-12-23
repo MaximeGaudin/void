@@ -1,90 +1,57 @@
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use futures_util::StreamExt;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
+
+/// sync_state key: time of the last complete poll (absent until the first).
+const LAST_SYNC_KEY: &str = "hn_last_sync";
 
 use crate::api::{HnClient, HnItem};
 
 const HN_BASE: &str = "https://news.ycombinator.com/item?id=";
 
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+/// What one Hacker News connection polls for.
+pub(super) struct Feed<'a> {
+    pub connection_id: &'a str,
+    pub keywords: &'a [String],
+    pub min_score: u32,
+}
 
+/// Poll Hacker News every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`): interval clamped, in-flight poll cancellable, errors
+/// backed off and recorded in `health`.
 pub(super) async fn run_sync(
     db: &Arc<Database>,
-    connection_id: &str,
-    keywords: &[String],
-    min_score: u32,
+    client: &HnClient,
+    feed: &Feed<'_>,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let client = HnClient::new();
-
-    ensure_feed_conversation(db, connection_id)?;
-
-    info!(connection_id, "running initial HN sync");
-    if let Err(e) = poll_stories(
-        &client,
-        db,
-        connection_id,
-        keywords,
-        min_score,
-        &cancel,
-        true,
+    let connection_id = feed.connection_id;
+    let spec = PollSpec::new(
+        format!("hackernews:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
     )
-    .await
-    {
-        error!(connection_id, error = %e, "initial HN sync failed");
-    }
-
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval_secs));
-    // First tick fires immediately; skip it since we just did initial sync.
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "HN sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "HN sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[hackernews:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling Hacker News");
-                }
-                if let Err(e) = poll_stories(
-                    &client,
-                    db,
-                    connection_id,
-                    keywords,
-                    min_score,
-                    &cancel,
-                    elapsed > IDLE_THRESHOLD,
-                )
-                .await
-                {
-                    error!(connection_id, error = %e, "HN poll error");
-                }
-                last_poll = SystemTime::now();
-            }
+    .persist_in(Arc::clone(db), connection_id);
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        if ctx.catching_up {
+            info!(connection_id, "Hacker News sync catching up");
+        } else {
+            info!(connection_id, "polling Hacker News");
         }
-    }
-    Ok(())
+        poll_stories(client, db, feed, &ctx.cancel, ctx.catching_up).await?;
+        Ok(PollOutcome::Continue)
+    })
+    .await
 }
 
 fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::Result<()> {
@@ -105,16 +72,43 @@ fn ensure_feed_conversation(db: &Arc<Database>, connection_id: &str) -> anyhow::
     Ok(())
 }
 
-async fn poll_stories(
+/// One Hacker News poll: store the top stories that match the filters.
+///
+/// The first poll of a connection stores what is already there (history,
+/// not news): it runs inside `without_hooks` so no `new_message` hook fires
+/// for it (CORE-04).
+pub(super) async fn poll_stories(
     client: &HnClient,
     db: &Arc<Database>,
-    connection_id: &str,
-    keywords: &[String],
-    min_score: u32,
+    feed: &Feed<'_>,
     cancel: &CancellationToken,
     show_progress: bool,
 ) -> anyhow::Result<()> {
-    let story_ids = client.top_stories().await.unwrap_or_default();
+    let first_run = db
+        .get_sync_state(feed.connection_id, LAST_SYNC_KEY)?
+        .is_none();
+    let poll = poll_stories_stored(client, db, feed, cancel, show_progress);
+    if first_run {
+        void_core::hooks::without_hooks(poll).await
+    } else {
+        poll.await
+    }
+}
+
+async fn poll_stories_stored(
+    client: &HnClient,
+    db: &Arc<Database>,
+    feed: &Feed<'_>,
+    cancel: &CancellationToken,
+    show_progress: bool,
+) -> anyhow::Result<()> {
+    let Feed {
+        connection_id,
+        keywords,
+        min_score,
+    } = *feed;
+    // A failure here used to become an empty list and a "successful" poll.
+    let story_ids = client.top_stories().await?;
     let total = story_ids.len() as u64;
 
     let conv_id = format!("{connection_id}-feed");
@@ -126,50 +120,66 @@ async fn poll_stories(
         p
     });
 
+    // Stories that can never match (keyword or item type) are remembered for
+    // as long as they stay on the front page: re-downloading ~495 of 500
+    // stories every poll to learn about a handful was pure waste. A
+    // `min_score` miss is not remembered (the score can still grow).
+    let fingerprint = keywords.join("\u{1f}");
+    let rejected_before = load_rejected(db, connection_id, &fingerprint)?;
+    let mut rejected: HashSet<u64> = HashSet::new();
+    let mut to_fetch = Vec::new();
     for id in story_ids {
+        let external_id = format!("hackernews_{connection_id}_{id}");
+        if rejected_before.contains(&id) {
+            rejected.insert(id);
+        } else if !db.message_exists(connection_id, &external_id)? {
+            to_fetch.push(id);
+            continue;
+        }
+        if let Some(ref mut p) = progress {
+            p.inc(1);
+        }
+    }
+
+    let mut items = futures_util::stream::iter(to_fetch)
+        .map(|id| async move { (id, client.get_item(id).await) })
+        .buffered(FETCH_CONCURRENCY);
+    while let Some((id, fetched)) = items.next().await {
         if cancel.is_cancelled() {
             break;
         }
-
-        let external_id = format!("hackernews_{connection_id}_{id}");
-        if db.message_exists(connection_id, &external_id)? {
-            if let Some(ref mut p) = progress {
-                p.inc(1);
-            }
-            continue;
+        if let Some(ref mut p) = progress {
+            p.inc(1);
         }
-
-        let item = match client.get_item(id).await {
+        let item = match fetched {
             Ok(Some(item)) => item,
-            Ok(None) => {
-                if let Some(ref mut p) = progress {
-                    p.inc(1);
-                }
-                continue;
-            }
+            Ok(None) => continue,
             Err(e) => {
                 warn!(id, error = %e, "failed to fetch HN item");
-                if let Some(ref mut p) = progress {
-                    p.inc(1);
-                }
                 continue;
             }
         };
 
-        if !matches_filters(&item, keywords, min_score) {
-            if let Some(ref mut p) = progress {
-                p.inc(1);
+        match matches_filters(&item, keywords, min_score) {
+            Filter::Keep => {}
+            Filter::Never => {
+                rejected.insert(id);
+                continue;
             }
-            continue;
+            Filter::NotYet => continue,
         }
 
         let msg = build_message(&item, connection_id, &conv_id);
+        // Re-asserted before every insert: the daily retention prune deletes
+        // a conversation left empty, and the insert would then hit the
+        // foreign key until the daemon restarts.
+        ensure_feed_conversation(db, connection_id)?;
         db.upsert_message(&msg)?;
         if let Some(ref mut p) = progress {
-            p.inc(1);
             p.inc_secondary(1);
         }
     }
+    save_rejected(db, connection_id, &fingerprint, &rejected)?;
 
     if let Some(p) = progress {
         p.finish();
@@ -178,7 +188,7 @@ async fn poll_stories(
     if !cancel.is_cancelled() {
         db.set_sync_state(
             connection_id,
-            "hn_last_sync",
+            LAST_SYNC_KEY,
             &chrono::Utc::now().timestamp().to_string(),
         )?;
     }
@@ -186,22 +196,74 @@ async fn poll_stories(
     Ok(())
 }
 
-fn matches_filters(item: &HnItem, keywords: &[String], min_score: u32) -> bool {
+/// What the filters say about a story.
+#[derive(Debug, PartialEq, Eq)]
+enum Filter {
+    /// Store it.
+    Keep,
+    /// Not a story, or no keyword in its title: that will not change.
+    Never,
+    /// Below `min_score` for now.
+    NotYet,
+}
+
+fn matches_filters(item: &HnItem, keywords: &[String], min_score: u32) -> Filter {
     if item.item_type.as_deref() != Some("story") {
-        return false;
+        return Filter::Never;
     }
 
-    let score = item.score.unwrap_or(0);
-    if score < min_score {
-        return false;
+    if !keywords.is_empty() {
+        let title = item.title.as_deref().unwrap_or("").to_lowercase();
+        if !keywords.iter().any(|kw| title.contains(kw.as_str())) {
+            return Filter::Never;
+        }
     }
 
-    if keywords.is_empty() {
-        return true;
+    if item.score.unwrap_or(0) < min_score {
+        return Filter::NotYet;
     }
+    Filter::Keep
+}
 
-    let title = item.title.as_deref().unwrap_or("").to_lowercase();
-    keywords.iter().any(|kw| title.contains(kw.as_str()))
+/// sync_state key: `{keywords fingerprint, ids}` of front-page stories that
+/// can never match. Forgotten when the keywords change.
+const REJECTED_KEY: &str = "hn_rejected";
+/// Items downloaded at the same time.
+const FETCH_CONCURRENCY: usize = 8;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Rejected {
+    keywords: String,
+    ids: Vec<u64>,
+}
+
+fn load_rejected(
+    db: &Database,
+    connection_id: &str,
+    fingerprint: &str,
+) -> anyhow::Result<HashSet<u64>> {
+    Ok(db
+        .get_sync_state(connection_id, REJECTED_KEY)?
+        .and_then(|raw| serde_json::from_str::<Rejected>(&raw).ok())
+        .filter(|r| r.keywords == fingerprint)
+        .map(|r| r.ids.into_iter().collect())
+        .unwrap_or_default())
+}
+
+fn save_rejected(
+    db: &Database,
+    connection_id: &str,
+    fingerprint: &str,
+    ids: &HashSet<u64>,
+) -> anyhow::Result<()> {
+    let mut ids: Vec<u64> = ids.iter().copied().collect();
+    ids.sort_unstable();
+    let value = Rejected {
+        keywords: fingerprint.to_string(),
+        ids,
+    };
+    db.set_sync_state(connection_id, REJECTED_KEY, &serde_json::to_string(&value)?)?;
+    Ok(())
 }
 
 fn build_message(item: &HnItem, connection_id: &str, conv_id: &str) -> Message {
@@ -228,24 +290,207 @@ fn build_message(item: &HnItem, connection_id: &str, conv_id: &str) -> Message {
     });
 
     Message {
-        id: format!("{connection_id}-{id}"),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "hackernews".to_string(),
-        external_id: format!("hackernews_{connection_id}_{id}"),
         sender: author.to_string(),
         sender_name: Some(author.to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp: item.time.unwrap_or_else(|| chrono::Utc::now().timestamp()),
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(metadata),
-        context_id: None,
-        context: None,
+        ..Message::new(
+            "hackernews",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-{id}"),
+            format!("hackernews_{connection_id}_{id}"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn hn_server(stories: &[(u64, &str)]) -> MockServer {
+        let server = MockServer::start().await;
+        let ids: Vec<u64> = stories.iter().map(|(id, _)| *id).collect();
+        Mock::given(method("GET"))
+            .and(path("/topstories.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ids))
+            .mount(&server)
+            .await;
+        for (id, title) in stories {
+            Mock::given(method("GET"))
+                .and(path(format!("/item/{id}.json")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id, "title": title, "type": "story", "score": 10,
+                    "by": "pg", "time": chrono::Utc::now().timestamp()
+                })))
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    /// The loop polls into the database, a zero interval does not panic
+    /// (it is clamped), and cancelling ends `run_sync` promptly.
+    #[tokio::test]
+    async fn run_sync_stores_stories_and_stops_on_cancel() {
+        let server = hn_server(&[(1, "Rust 2.0")]).await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let client = HnClient::with_base_url(server.uri());
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let health = PollHealth::new();
+        let cancel = CancellationToken::new();
+        let stop = async {
+            for _ in 0..200 {
+                if db.message_exists("hn", "hackernews_hn_1").unwrap() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                run_sync(&db, &client, &feed, 0, health.clone(), cancel.clone()),
+                stop
+            )
+        })
+        .await
+        .expect("run_sync ends after cancel");
+        result.unwrap();
+        assert!(db.message_exists("hn", "hackernews_hn_1").unwrap());
+        assert!(health.status().last_success.is_some());
+    }
+
+    /// CORE-04: the first poll stores the current front page without firing
+    /// hooks; a story that appears later fires one.
+    #[tokio::test]
+    async fn the_first_poll_is_stored_without_hooks() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let cancel = CancellationToken::new();
+
+        let server = hn_server(&[(1, "Old")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("hn", "hackernews_hn_1").unwrap());
+        assert!(runs.settled_runs().await.is_empty());
+
+        let server = hn_server(&[(1, "Old"), (2, "New")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["hn-2".to_string()]);
+    }
+
+    /// POLL-14: a story rejected for its keywords is not downloaded again on
+    /// the next poll; one below `min_score` is.
+    #[tokio::test]
+    async fn keyword_rejected_stories_are_not_fetched_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/topstories.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![1_u64, 2]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/item/1.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 1, "title": "Python news", "type": "story", "score": 500
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/item/2.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 2, "title": "Rust news", "type": "story", "score": 1
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let keywords = vec!["rust".to_string()];
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &keywords,
+            min_score: 100,
+        };
+        let client = HnClient::with_base_url(server.uri());
+        let cancel = CancellationToken::new();
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        // `expect` checks: item 1 fetched once, item 2 (score may grow) twice.
+    }
+
+    /// POLL-14: a failing front-page request is an error, not an empty poll.
+    #[tokio::test]
+    async fn a_failing_front_page_is_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/topstories.json"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let client = HnClient::with_base_url(server.uri());
+        assert!(
+            poll_stories(&client, &db, &feed, &CancellationToken::new(), false)
+                .await
+                .is_err()
+        );
+        assert!(db.get_sync_state("hn", LAST_SYNC_KEY).unwrap().is_none());
+    }
+
+    /// POLL-01: the retention prune deletes the empty feed conversation; the
+    /// next story must still be stored (it used to hit the foreign key).
+    #[tokio::test]
+    async fn a_story_after_the_retention_prune_is_still_stored() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let cancel = CancellationToken::new();
+
+        let server = hn_server(&[(1, "First")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        db.prune_messages_before(i64::MAX).unwrap();
+
+        let server = hn_server(&[(2, "Second")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        poll_stories(&client, &db, &feed, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("hn", "hackernews_hn_2").unwrap());
     }
 }
 
@@ -270,27 +515,27 @@ mod tests {
     fn matches_keyword_case_insensitive() {
         let item = make_item(1, "Rust is Amazing", 200);
         let keywords = vec!["rust".to_string()];
-        assert!(matches_filters(&item, &keywords, 0));
+        assert_eq!(matches_filters(&item, &keywords, 0), Filter::Keep);
     }
 
     #[test]
     fn rejects_below_min_score() {
         let item = make_item(1, "Rust is Amazing", 50);
         let keywords = vec!["rust".to_string()];
-        assert!(!matches_filters(&item, &keywords, 100));
+        assert_ne!(matches_filters(&item, &keywords, 100), Filter::Keep);
     }
 
     #[test]
     fn rejects_non_matching_keyword() {
         let item = make_item(1, "Python is Great", 200);
         let keywords = vec!["rust".to_string()];
-        assert!(!matches_filters(&item, &keywords, 0));
+        assert_ne!(matches_filters(&item, &keywords, 0), Filter::Keep);
     }
 
     #[test]
     fn empty_keywords_matches_all_stories() {
         let item = make_item(1, "Anything Goes", 200);
-        assert!(matches_filters(&item, &[], 0));
+        assert_eq!(matches_filters(&item, &[], 0), Filter::Keep);
     }
 
     #[test]
@@ -298,7 +543,7 @@ mod tests {
         let mut item = make_item(1, "Rust job", 200);
         item.item_type = Some("job".to_string());
         let keywords = vec!["rust".to_string()];
-        assert!(!matches_filters(&item, &keywords, 0));
+        assert_ne!(matches_filters(&item, &keywords, 0), Filter::Keep);
     }
 
     #[test]
@@ -319,11 +564,14 @@ mod tests {
         assert_eq!(item.score, Some(111));
         // Above min_score and matching keyword -> included.
         let keywords = vec!["dropbox".to_string()];
-        assert!(matches_filters(&item, &keywords, 100));
+        assert_eq!(matches_filters(&item, &keywords, 100), Filter::Keep);
         // Below threshold -> skipped.
-        assert!(!matches_filters(&item, &keywords, 200));
+        assert_ne!(matches_filters(&item, &keywords, 200), Filter::Keep);
         // Non-matching keyword -> skipped.
-        assert!(!matches_filters(&item, &["nonsense".to_string()], 0));
+        assert_ne!(
+            matches_filters(&item, &["nonsense".to_string()], 0),
+            Filter::Keep
+        );
         // Message build round-trips the fields.
         let msg = build_message(&item, "hn", "hn-feed");
         assert!(msg.body.as_ref().unwrap().contains("111 points"));
@@ -343,7 +591,7 @@ mod tests {
         let item: HnItem = serde_json::from_str(json).unwrap();
         assert_eq!(item.item_type.as_deref(), Some("job"));
         // Jobs are never matched regardless of keywords/score.
-        assert!(!matches_filters(&item, &[], 0));
+        assert_ne!(matches_filters(&item, &[], 0), Filter::Keep);
     }
 
     #[test]
@@ -358,8 +606,8 @@ mod tests {
         let item: HnItem = serde_json::from_str(json).unwrap();
         assert_eq!(item.score, None);
         // Missing score treated as 0 -> passes only with min_score 0.
-        assert!(matches_filters(&item, &[], 0));
-        assert!(!matches_filters(&item, &[], 1));
+        assert_eq!(matches_filters(&item, &[], 0), Filter::Keep);
+        assert_ne!(matches_filters(&item, &[], 1), Filter::Keep);
         // build_message tolerates missing score/descendants.
         let msg = build_message(&item, "hn", "hn-feed");
         assert!(msg.body.as_ref().unwrap().contains("0 points"));
@@ -382,9 +630,12 @@ mod tests {
         assert!(item.url.is_none());
         assert!(item.score.is_none());
         // No title, empty keywords -> story still matches at score 0.
-        assert!(matches_filters(&item, &[], 0));
+        assert_eq!(matches_filters(&item, &[], 0), Filter::Keep);
         // With a keyword and empty title -> no match.
-        assert!(!matches_filters(&item, &["rust".to_string()], 0));
+        assert_ne!(
+            matches_filters(&item, &["rust".to_string()], 0),
+            Filter::Keep
+        );
         // build_message falls back to placeholders and HN url (no external url).
         let msg = build_message(&item, "hn", "hn-feed");
         let body = msg.body.as_ref().unwrap();

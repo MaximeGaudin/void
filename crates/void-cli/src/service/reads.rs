@@ -5,11 +5,9 @@ use serde_json::Value;
 use void_core::db::Database;
 use void_core::models::{Message, Snooze};
 
-use crate::commands::calendar::parsing::{
-    parse_date_to_ts_local, parse_date_to_ts_utc, parse_day_spec,
-};
 use crate::commands::pagination::{build_meta, parse_page};
 use crate::commands::resolve::{resolve_messages_target, MessagesTarget};
+use crate::commands::time_args;
 use crate::output::{json_wrap, json_wrap_paginated, resolve_connector_filter};
 
 pub struct InboxQuery<'a> {
@@ -73,8 +71,12 @@ pub struct CalendarQuery<'a> {
     pub day: Option<&'a str>,
     pub from: Option<&'a str>,
     pub to: Option<&'a str>,
+    /// This week, Monday to Sunday (instead of `day` / `from` / `to`).
+    pub week: bool,
     pub connection: Option<&'a str>,
     pub connector: Option<&'a str>,
+    pub size: i64,
+    pub page: i64,
 }
 
 pub fn inbox(db: &Database, query: &InboxQuery<'_>, enrich_context: bool) -> anyhow::Result<Value> {
@@ -151,7 +153,7 @@ pub fn messages(
             conversation_id: _,
         } => {
             let msg = db
-                .get_message(&message_id)?
+                .get_message_exact(&message_id)?
                 .ok_or_else(|| anyhow::anyhow!("Message vanished after lookup: {message_id}"))?;
             let mut messages = vec![msg];
             if enrich_context {
@@ -168,8 +170,18 @@ pub fn messages(
             The channel may not be synced yet, or the specific message hasn't been fetched — try `void sync` first."
         ),
         MessagesTarget::ConversationId(conv_id) => {
-            let since = query.since.and_then(parse_date_to_ts_utc);
-            let until = query.until.and_then(parse_date_to_ts_utc);
+            if db.get_conversation(&conv_id)?.is_none() {
+                anyhow::bail!("Conversation not found: {conv_id}");
+            }
+            let since = query
+                .since
+                .map(|s| time_args::range_start(s, "--since"))
+                .transpose()?;
+            // A day is inclusive; the store compares `timestamp <= until`.
+            let until = query
+                .until
+                .map(|s| time_args::range_end(s, "--until").map(|end| end - 1))
+                .transpose()?;
             let offset = parse_page(query.size, query.page)?;
 
             let (mut messages, total_elements) = db.list_messages_paginated(
@@ -274,62 +286,212 @@ pub fn slack_saved(db: &Database, query: &SlackSavedQuery<'_>) -> anyhow::Result
 
 pub fn calendar_list(db: &Database, query: &CalendarQuery<'_>) -> anyhow::Result<Value> {
     let connector = resolve_connector_filter(query.connector)?;
+    let offset = parse_page(query.size, query.page)?;
 
-    let (from, to) = if let Some(day) = query.day {
-        let date = parse_day_spec(day)?;
-        let start = date
-            .and_hms_opt(0, 0, 0)
-            .and_then(|dt| dt.and_local_timezone(Local).single())
-            .map(|dt| dt.timestamp());
-        let end = (date + chrono::Duration::days(1))
-            .and_hms_opt(0, 0, 0)
-            .and_then(|dt| dt.and_local_timezone(Local).single())
-            .map(|dt| dt.timestamp());
-        (start, end)
-    } else {
-        let today = Local::now().date_naive();
-        let from = query.from.and_then(parse_date_to_ts_local).or_else(|| {
-            today
-                .and_hms_opt(0, 0, 0)
-                .and_then(|dt| dt.and_local_timezone(Local).single())
-                .map(|dt| dt.timestamp())
-        });
-
-        let to = query.to.and_then(parse_date_to_ts_local).or_else(|| {
-            (today + chrono::Duration::days(1))
-                .and_hms_opt(0, 0, 0)
-                .and_then(|dt| dt.and_local_timezone(Local).single())
-                .map(|dt| dt.timestamp())
-        });
-        (from, to)
+    // `week`: Monday to Sunday of the current week, as whole days.
+    let week = query.week.then(|| week_days(Local::now().date_naive()));
+    let (day, from, to) = match &week {
+        Some((monday, sunday)) => (None, Some(monday.as_str()), Some(sunday.as_str())),
+        None => (query.day, query.from, query.to),
     };
-
-    let events = db.list_events(from, to, query.connection, connector.as_deref(), 200)?;
-    Ok(json_wrap(&events))
+    let (start, end) = time_args::calendar_window_at(day, from, to, &Local::now())?;
+    // Both the window and the store's comparison are half-open
+    // (`start_at < to`): pass the exclusive end as is.
+    let (events, total) = db.list_events_paginated(
+        Some(start),
+        Some(end),
+        query.connection,
+        connector.as_deref(),
+        query.size,
+        offset,
+    )?;
+    // CLI-12: a window with more events than the page says so
+    // (`pagination.has_more`) instead of being cut silently.
+    let meta = build_meta(query.page, query.size, total);
+    Ok(json_wrap_paginated(&events, meta))
 }
 
-pub fn calendar_week(db: &Database) -> anyhow::Result<Value> {
-    let today = Local::now().date_naive();
-    let weekday = today.weekday().num_days_from_monday();
-    let monday = today - chrono::Duration::days(weekday as i64);
-    let sunday = monday + chrono::Duration::days(7);
+/// Calendar connections a `--refresh` asks Google about: the one(s)
+/// matching `filter` (exact id, else substring), or all of them.
+fn calendar_connections<'c>(
+    cfg: &'c void_core::config::VoidConfig,
+    filter: Option<&str>,
+) -> Vec<&'c void_core::config::ConnectionConfig> {
+    let calendars = cfg
+        .connections
+        .iter()
+        .filter(|c| c.connector_type.as_str() == void_calendar::CONNECTOR_ID);
+    match filter {
+        None => calendars.collect(),
+        Some(f) => {
+            let all: Vec<_> = calendars.collect();
+            let exact: Vec<_> = all.iter().copied().filter(|c| c.id == f).collect();
+            if exact.is_empty() {
+                all.into_iter().filter(|c| c.id.contains(f)).collect()
+            } else {
+                exact
+            }
+        }
+    }
+}
 
-    let from = monday
-        .and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(Local).single())
-        .map(|dt| dt.timestamp());
-    let to = sunday
-        .and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(Local).single())
-        .map(|dt| dt.timestamp());
+/// CAL-09: bring the stored events up to date before a read (`calendar
+/// list --refresh`): one `events.list?syncToken=` per calendar of each
+/// selected connection. A failure is returned as a warning; the read then
+/// shows what the store has.
+pub async fn refresh_calendars(
+    cfg: &void_core::config::VoidConfig,
+    store_path: &std::path::Path,
+    db: &Database,
+    connection: Option<&str>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for conn in calendar_connections(cfg, connection) {
+        let refreshed = match crate::connectors::build_calendar(conn, store_path, &cfg.sync) {
+            Ok(connector) => connector.refresh(db).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = refreshed {
+            warnings.push(format!(
+                "calendar refresh failed for '{}', showing stored events: {e:#}",
+                conn.id
+            ));
+        }
+    }
+    warnings
+}
 
-    let events = db.list_events(from, to, None, None, 200)?;
-    Ok(json_wrap(&events))
+/// Monday and Sunday (`YYYY-MM-DD`) of the week containing `today`.
+fn week_days(today: chrono::NaiveDate) -> (String, String) {
+    let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+    let sunday = monday + chrono::Duration::days(6);
+    (monday.to_string(), sunday.to_string())
+}
+
+/// Unix time of the first instant of `date` in the local time zone (also
+/// on a day whose DST change skips midnight).
+#[cfg(test)]
+fn local_midnight(date: chrono::NaiveDate) -> Option<i64> {
+    void_core::time::start_of_local_day(&Local, date)
+        .ok()
+        .map(|dt| dt.timestamp())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn calendar_query() -> CalendarQuery<'static> {
+        CalendarQuery {
+            day: None,
+            from: None,
+            to: None,
+            week: false,
+            connection: None,
+            connector: None,
+            size: 200,
+            page: 1,
+        }
+    }
+
+    /// CLI-12: more events than the page are reported (`has_more`), and the
+    /// next page returns the rest.
+    #[test]
+    fn calendar_list_reports_truncation() {
+        let db = test_db();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let start = local_midnight(date).unwrap() + 3600;
+        for i in 0..3 {
+            db.upsert_event(&event(&format!("e{i}"), start + i))
+                .unwrap();
+        }
+        let page = |page| {
+            calendar_list(
+                &db,
+                &CalendarQuery {
+                    day: Some("2026-03-10"),
+                    size: 2,
+                    page,
+                    ..calendar_query()
+                },
+            )
+            .unwrap()
+        };
+        let first = page(1);
+        assert_eq!(first["data"].as_array().unwrap().len(), 2);
+        assert_eq!(first["pagination"]["has_more"], true);
+        assert_eq!(first["pagination"]["total_elements"], 3);
+        let second = page(2);
+        assert_eq!(second["data"].as_array().unwrap().len(), 1);
+        assert_eq!(second["pagination"]["has_more"], false);
+    }
+
+    /// CAL-09: `--refresh` asks only the selected calendar connections.
+    #[test]
+    fn refresh_selects_calendar_connections() {
+        let cfg = void_core::config::VoidConfig::parse(
+            "[[connections]]\nid = \"work-cal\"\ntype = \"calendar\"\n\n\
+             [[connections]]\nid = \"home-cal\"\ntype = \"calendar\"\n\n\
+             [[connections]]\nid = \"work\"\ntype = \"gmail\"\n",
+        )
+        .unwrap();
+        let ids = |f| -> Vec<String> {
+            calendar_connections(&cfg, f)
+                .into_iter()
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(None), ["work-cal", "home-cal"]);
+        assert_eq!(ids(Some("home-cal")), ["home-cal"]);
+        assert_eq!(ids(Some("work")), ["work-cal"]);
+        assert!(ids(Some("nope")).is_empty());
+    }
+
+    #[test]
+    fn week_runs_monday_to_sunday() {
+        let wed = chrono::NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        assert_eq!(week_days(wed), ("2026-12-21".into(), "2026-12-27".into()));
+        let mon = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        assert_eq!(week_days(mon).0, "2026-12-21");
+    }
+
+    /// CAL-07 / CMD-17: the day window is [midnight, next midnight); an
+    /// event in the day's last second is in it, one at the next midnight is
+    /// not.
+    #[test]
+    fn calendar_day_includes_its_last_second() {
+        let db = test_db();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let next = local_midnight(date + chrono::Duration::days(1)).unwrap();
+        db.upsert_event(&event("last-second", next - 1)).unwrap();
+        db.upsert_event(&event("next-day", next)).unwrap();
+        let v = calendar_list(
+            &db,
+            &CalendarQuery {
+                day: Some("2026-03-10"),
+                ..calendar_query()
+            },
+        )
+        .unwrap();
+        let ids: Vec<&str> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["last-second"]);
+    }
+
+    #[test]
+    fn local_midnight_is_the_start_of_the_local_day() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        let ts = local_midnight(date).unwrap();
+        let local = chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(local.date_naive(), date);
+        assert_eq!(local.time(), chrono::NaiveTime::MIN);
+    }
     use void_core::models::ConversationKind;
     use void_core::test_fixtures::{make_conversation_named, make_message_with_sender};
 
@@ -439,9 +601,94 @@ mod tests {
         assert_eq!(data[0].get("id").unwrap(), "m1");
     }
 
+    fn messages_query<'a>(target: &'a str, since: Option<&'a str>) -> MessagesQuery<'a> {
+        MessagesQuery {
+            target,
+            since,
+            until: None,
+            size: 50,
+            page: 1,
+        }
+    }
+
     #[test]
-    fn parse_day_spec_today_via_calendar_parsing() {
-        let today = Local::now().date_naive();
-        assert_eq!(parse_day_spec("today").unwrap(), today);
+    fn messages_rejects_invalid_dates_and_unknown_conversations() {
+        let db = test_db();
+        seed_basic(&db);
+        let err = messages(&db, &messages_query("c-chan", Some("garbage")), false).unwrap_err();
+        assert!(err.to_string().contains("--since"), "{err}");
+        let err = messages(&db, &messages_query("nosuchconv", None), false).unwrap_err();
+        assert!(err.to_string().contains("Conversation not found"), "{err}");
+        let ok = messages(&db, &messages_query("c-chan", Some("2020-01-01")), false).unwrap();
+        assert_eq!(ok["data"].as_array().unwrap().len(), 2);
+    }
+
+    fn event(id: &str, start_at: i64) -> void_core::models::CalendarEvent {
+        void_core::models::CalendarEvent {
+            id: id.into(),
+            connection_id: "cal".into(),
+            connector: "calendar".into(),
+            external_id: id.into(),
+            title: id.into(),
+            description: None,
+            location: None,
+            start_at,
+            end_at: start_at + 1800,
+            all_day: false,
+            attendees: None,
+            status: None,
+            calendar_name: None,
+            meet_link: None,
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn calendar_list_ranges_include_the_to_day() {
+        let db = test_db();
+        let local_ts = |y, m, d, h| {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+        db.upsert_event(&event("nye", local_ts(2026, 12, 31, 10)))
+            .unwrap();
+        db.upsert_event(&event("jan", local_ts(2027, 1, 10, 10)))
+            .unwrap();
+        let titles = |from: Option<&str>, to: Option<&str>| -> Vec<String> {
+            let query = CalendarQuery {
+                from,
+                to,
+                ..calendar_query()
+            };
+            calendar_list(&db, &query).unwrap()["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["title"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(titles(Some("2026-12-31"), Some("2026-12-31")), ["nye"]);
+        assert_eq!(titles(Some("2026-12-30"), Some("2026-12-31")), ["nye"]);
+        assert_eq!(titles(Some("2027-01-10"), None), ["jan"]);
+        assert_eq!(
+            titles(Some("2026-12-30"), Some("2027-01-10")),
+            ["nye", "jan"]
+        );
+    }
+
+    #[test]
+    fn calendar_list_rejects_invalid_dates() {
+        let db = test_db();
+        let query = CalendarQuery {
+            from: Some("10/01/2027"),
+            ..calendar_query()
+        };
+        assert!(calendar_list(&db, &query).is_err());
     }
 }

@@ -3,30 +3,12 @@
 use std::path::PathBuf;
 use void_core::models::MessageContent;
 
-use super::send::{build_applescript, escape_applescript_string, find_sent_message};
-
-fn make_test_db(path: &std::path::Path) -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE message (
-            ROWID INTEGER PRIMARY KEY,
-            guid TEXT,
-            text TEXT,
-            attributedBody BLOB,
-            handle_id INTEGER,
-            service TEXT,
-            is_from_me INTEGER,
-            date INTEGER,
-            date_delivered INTEGER,
-            date_read INTEGER
-         );
-         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
-         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT);
-         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);",
-    )
-    .unwrap();
-    conn
-}
+use super::send::{
+    build_applescript, escape_applescript_string, find_sent_message, max_rowid, SendTarget,
+    SentCheck,
+};
+use super::test_fixtures::make_chat_db;
+use super::test_fixtures::{add_chat, add_handle, join_chat};
 
 #[test]
 fn escape_applescript_string_handles_quotes_and_backslashes() {
@@ -138,94 +120,172 @@ fn build_applescript_file_message_with_caption() {
     assert!(script.contains(r#"send "Look at this!" to targetBuddy"#));
 }
 
-#[test]
-fn find_sent_message_finds_matching_outgoing_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+fn buddy(handle: &str) -> SendTarget {
+    SendTarget::Buddy {
+        service: "iMessage",
+        handle: handle.to_string(),
+    }
+}
 
+/// Insert an outgoing row (ROWID, guid, handle, error, is_sent) and join it.
+fn outgoing(
+    conn: &rusqlite::Connection,
+    rowid: i64,
+    guid: &str,
+    handle: i64,
+    error: i64,
+    sent: i64,
+    chat: Option<i64>,
+) {
     conn.execute(
-        "INSERT INTO handle (ROWID, id) VALUES (1, '+14155551212')",
-        [],
+        "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, error, is_sent, date)
+         VALUES (?1, ?2, 'x', ?3, 1, ?4, ?5, 0)",
+        rusqlite::params![rowid, guid, handle, error, sent],
     )
     .unwrap();
-
-    let target_apple_time = 780_000_000_000_000_000i64; // arbitrary nanoseconds since 2001
-
-    // Incoming message from other person -> should NOT match
-    conn.execute(
-        "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
-         VALUES (1, 'guid-inbound', 'hey', 1, 0, ?1)",
-        [target_apple_time + 100],
-    )
-    .unwrap();
-
-    // Outgoing message before threshold -> should NOT match
-    conn.execute(
-        "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
-         VALUES (2, 'guid-old', 'old sent', 1, 1, ?1)",
-        [target_apple_time - 1_000],
-    )
-    .unwrap();
-
-    // Outgoing message after threshold -> should MATCH
-    conn.execute(
-        "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
-         VALUES (3, 'guid-confirmed-123', 'new sent', 1, 1, ?1)",
-        [target_apple_time + 10_000],
-    )
-    .unwrap();
-
-    let found = find_sent_message(&conn, "+14155551212", target_apple_time).unwrap();
-    assert_eq!(found.as_deref(), Some("guid-confirmed-123"));
+    if let Some(chat) = chat {
+        join_chat(conn, chat, rowid);
+    }
 }
 
 #[test]
-fn find_sent_message_returns_none_if_not_found() {
+fn find_sent_message_finds_the_new_sent_row() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "+14155551212");
+    // Inbound row: never a confirmation.
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date) VALUES (1, 'in', 'hey', ?1, 0, 0)",
+        [h],
+    )
+    .unwrap();
+    let baseline = max_rowid(&conn).unwrap();
+    outgoing(&conn, 2, "guid-confirmed-123", h, 0, 1, None);
 
-    let found = find_sent_message(&conn, "+141****1212", 1_000_000).unwrap();
-    assert_eq!(found, None);
+    assert_eq!(
+        find_sent_message(&conn, &buddy("+14155551212"), baseline, 1).unwrap(),
+        SentCheck::Sent("guid-confirmed-123".into())
+    );
+}
+
+/// (a) An outgoing row written before the send (an earlier send to the same
+/// person, a message the user typed) must not confirm this one.
+#[test]
+fn find_sent_message_ignores_rows_older_than_the_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "+14155551212");
+    outgoing(&conn, 1, "OLD-TYPED-BY-USER", h, 0, 1, None);
+    let baseline = max_rowid(&conn).unwrap();
+
+    assert_eq!(
+        find_sent_message(&conn, &buddy("+14155551212"), baseline, 1).unwrap(),
+        SentCheck::Pending
+    );
+}
+
+/// (b) A row Messages wrote with an error code is a failed send.
+#[test]
+fn find_sent_message_reports_a_failed_row_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "+14155551212");
+    outgoing(&conn, 1, "NEW-BUT-FAILED", h, 22, 0, None);
+
+    assert_eq!(
+        find_sent_message(&conn, &buddy("+14155551212"), 0, 1).unwrap(),
+        SentCheck::Failed(22)
+    );
+}
+
+#[test]
+fn find_sent_message_waits_until_the_row_is_marked_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "+14155551212");
+    outgoing(&conn, 1, "SENDING", h, 0, 0, None);
+    assert_eq!(
+        find_sent_message(&conn, &buddy("+14155551212"), 0, 1).unwrap(),
+        SentCheck::Pending
+    );
+    conn.execute("UPDATE message SET is_sent = 1 WHERE ROWID = 1", [])
+        .unwrap();
+    assert_eq!(
+        find_sent_message(&conn, &buddy("+14155551212"), 0, 1).unwrap(),
+        SentCheck::Sent("SENDING".into())
+    );
+}
+
+/// (c) A short recipient must not match an unrelated group chat.
+#[test]
+fn find_sent_message_does_not_match_a_group_for_a_buddy_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let group = add_chat(&conn, "iMessage;+;chat123", 43, "chat123", None);
+    outgoing(&conn, 1, "GROUP-MSG", 0, 0, 1, Some(group));
+
+    assert_eq!(
+        find_sent_message(&conn, &buddy("chat"), 0, 1).unwrap(),
+        SentCheck::Pending
+    );
+    assert_eq!(
+        find_sent_message(&conn, &buddy("123"), 0, 1).unwrap(),
+        SentCheck::Pending
+    );
+}
+
+#[test]
+fn find_sent_message_matches_a_group_by_exact_guid() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let group = add_chat(&conn, "iMessage;+;chat123", 43, "chat123", None);
+    let other = add_chat(&conn, "iMessage;+;chat1234", 43, "chat1234", None);
+    outgoing(&conn, 1, "OTHER-GROUP", 0, 0, 1, Some(other));
+    let target = SendTarget::Chat {
+        guid: "iMessage;+;chat123".into(),
+    };
+    assert_eq!(
+        find_sent_message(&conn, &target, 0, 1).unwrap(),
+        SentCheck::Pending
+    );
+    outgoing(&conn, 2, "THIS-GROUP", 0, 0, 1, Some(group));
+    assert_eq!(
+        find_sent_message(&conn, &target, 0, 1).unwrap(),
+        SentCheck::Sent("THIS-GROUP".into())
+    );
+}
+
+/// A file with a caption is two messages: both must be written.
+#[test]
+fn find_sent_message_waits_for_every_expected_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "+14155551212");
+    outgoing(&conn, 1, "FILE", h, 0, 1, None);
+    assert_eq!(
+        find_sent_message(&conn, &buddy("+14155551212"), 0, 2).unwrap(),
+        SentCheck::Pending
+    );
+    outgoing(&conn, 2, "CAPTION", h, 0, 1, None);
+    assert_eq!(
+        find_sent_message(&conn, &buddy("+14155551212"), 0, 2).unwrap(),
+        SentCheck::Sent("CAPTION".into())
+    );
 }
 
 /// A recipient containing a SQL `LIKE` wildcard must not confirm a message that
-/// went to somebody else.
-///
-/// `_` matches any single character in a `LIKE` pattern, so the unescaped
-/// suffix clause `h.id LIKE '%' || ?2` turned the address `a_b@example.com`
-/// into a pattern matching `axb@example.com`. The consequence is the worst kind
-/// for a send-confirmation loop: a message that never arrived is reported sent,
-/// carrying the GUID of a different conversation. Underscores are legal and
-/// common in real email addresses, so this is reachable without any hostile
-/// intent.
+/// went to somebody else: `_` matches any single character in a `LIKE`
+/// pattern, and underscores are common in real email addresses.
 #[test]
 fn find_sent_message_does_not_treat_underscore_in_recipient_as_a_wildcard() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "axb@example.com");
+    outgoing(&conn, 1, "guid-someone-else", h, 0, 1, None);
 
-    // The only handle in the store is a DIFFERENT address that the naive
-    // pattern `%a_b@example.com` matches because `_` is a wildcard.
-    conn.execute(
-        "INSERT INTO handle (ROWID, id) VALUES (1, 'axb@example.com')",
-        [],
-    )
-    .unwrap();
-
-    let target_apple_time = 780_000_000_000_000_000i64;
-
-    conn.execute(
-        "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
-         VALUES (1, 'guid-someone-else', 'not for you', 1, 1, ?1)",
-        [target_apple_time + 10_000],
-    )
-    .unwrap();
-
-    let found = find_sent_message(&conn, "a_b@example.com", target_apple_time).unwrap();
     assert_eq!(
-        found, None,
+        find_sent_message(&conn, &buddy("a_b@example.com"), 0, 1).unwrap(),
+        SentCheck::Pending,
         "an underscore in the recipient must not match a different handle"
     );
 }
@@ -234,27 +294,13 @@ fn find_sent_message_does_not_treat_underscore_in_recipient_as_a_wildcard() {
 #[test]
 fn find_sent_message_does_not_treat_percent_in_recipient_as_a_wildcard() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "anything@example.com");
+    outgoing(&conn, 1, "guid-someone-else", h, 0, 1, None);
 
-    conn.execute(
-        "INSERT INTO handle (ROWID, id) VALUES (1, 'anything@example.com')",
-        [],
-    )
-    .unwrap();
-
-    let target_apple_time = 780_000_000_000_000_000i64;
-
-    conn.execute(
-        "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
-         VALUES (1, 'guid-someone-else', 'not for you', 1, 1, ?1)",
-        [target_apple_time + 10_000],
-    )
-    .unwrap();
-
-    let found = find_sent_message(&conn, "%@example.com", target_apple_time).unwrap();
     assert_eq!(
-        found, None,
+        find_sent_message(&conn, &buddy("%@example.com"), 0, 1).unwrap(),
+        SentCheck::Pending,
         "a percent sign in the recipient must not match a different handle"
     );
 }
@@ -264,25 +310,190 @@ fn find_sent_message_does_not_treat_percent_in_recipient_as_a_wildcard() {
 #[test]
 fn find_sent_message_still_matches_on_phone_number_suffix() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("chat.db");
-    let conn = make_test_db(&db_path);
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "4155551212");
+    outgoing(&conn, 1, "guid-suffix-match", h, 0, 1, None);
 
-    // Stored without the leading "+1" that the caller passes.
+    assert_eq!(
+        find_sent_message(&conn, &buddy("+14155551212"), 0, 1).unwrap(),
+        SentCheck::Sent("guid-suffix-match".into())
+    );
+}
+
+fn text(body: &str) -> MessageContent {
+    MessageContent::Text {
+        body: body.to_string(),
+        subject: None,
+        append_signature: false,
+        signature_from: None,
+        cc: None,
+        bcc: None,
+    }
+}
+
+/// `void send --conversation` passes the stored chat GUID. A 1:1 GUID must
+/// address the handle inside it, not a buddy named after the whole GUID.
+#[test]
+fn build_applescript_addresses_the_handle_of_a_one_to_one_chat_guid() {
+    let script = build_applescript("iMessage;-;+15551234567", &text("hi")).unwrap();
+    assert!(
+        script.contains(r#"buddy "+15551234567" of targetService"#),
+        "{script}"
+    );
+    assert!(script.contains("service type = iMessage"), "{script}");
+    assert!(!script.contains("iMessage;-;"), "{script}");
+}
+
+#[test]
+fn build_applescript_keeps_the_sms_service_of_an_sms_chat() {
+    let script = build_applescript("SMS;-;+15551234567", &text("hi")).unwrap();
+    assert!(script.contains("service type = SMS"), "{script}");
+    assert!(script.contains(r#"buddy "+15551234567""#), "{script}");
+}
+
+/// A group cannot be a buddy: it is addressed by chat id.
+#[test]
+fn build_applescript_addresses_a_group_by_chat_id() {
+    let script = build_applescript("iMessage;+;chat123456789012345678", &text("hi")).unwrap();
+    assert!(
+        script.contains(r#"set targetChat to chat id "iMessage;+;chat123456789012345678""#),
+        "{script}"
+    );
+    assert!(script.contains(r#"send "hi" to targetChat"#), "{script}");
+    assert!(!script.contains("buddy"), "{script}");
+}
+
+#[test]
+fn build_applescript_sends_file_and_caption_to_a_group() {
+    let content = MessageContent::File {
+        path: PathBuf::from("/tmp/photo.jpg"),
+        caption: Some("Look".to_string()),
+        mime_type: None,
+        subject: None,
+        append_signature: false,
+        signature_from: None,
+        cc: None,
+        bcc: None,
+    };
+    let script = build_applescript("iMessage;+;chat42", &content).unwrap();
+    assert_eq!(script.matches(r#"chat id "iMessage;+;chat42""#).count(), 2);
+    assert!(script.contains(r#"send (POSIX file "/tmp/photo.jpg") to targetChat"#));
+    assert!(script.contains(r#"send "Look" to targetChat"#));
+}
+
+#[test]
+fn parse_target_forms() {
+    use super::send::parse_target;
+    assert_eq!(
+        parse_target("a@b.com"),
+        SendTarget::Buddy {
+            service: "iMessage",
+            handle: "a@b.com".into()
+        }
+    );
+    // A service AppleScript has no constant for is addressed by chat id
+    // rather than interpolated as a constant.
+    assert_eq!(
+        parse_target("any;-;+1555"),
+        SendTarget::Chat {
+            guid: "any;-;+1555".into()
+        }
+    );
+    // An empty identifier is not a GUID.
+    assert!(matches!(
+        parse_target("iMessage;-;"),
+        SendTarget::Buddy { .. }
+    ));
+}
+
+/// `void reply` passes the stored external id `imessage_<conn>_<guid>`. The
+/// recipient must come from the message's chat, not from the id itself.
+#[test]
+fn reply_resolves_the_chat_of_the_message() {
+    use super::send::resolve_reply_recipient;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "+15551234567");
+    let chat = add_chat(&conn, "iMessage;-;+15551234567", 45, "+15551234567", None);
     conn.execute(
-        "INSERT INTO handle (ROWID, id) VALUES (1, '4155551212')",
-        [],
+        "INSERT INTO message (ROWID, guid, text, handle_id, date)
+         VALUES (1, 'A1B2C3D4-0000-1111-2222-333344445555', 'hi', ?1, 0)",
+        [h],
     )
     .unwrap();
+    join_chat(&conn, chat, 1);
 
-    let target_apple_time = 780_000_000_000_000_000i64;
-
-    conn.execute(
-        "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
-         VALUES (1, 'guid-suffix-match', 'sent', 1, 1, ?1)",
-        [target_apple_time + 10_000],
+    let to = resolve_reply_recipient(
+        &conn,
+        "imessage",
+        "imessage_imessage_A1B2C3D4-0000-1111-2222-333344445555",
     )
     .unwrap();
+    assert_eq!(to, "iMessage;-;+15551234567");
+    let script = build_applescript(&to, &text("ok")).unwrap();
+    assert!(script.contains(r#"buddy "+15551234567""#), "{script}");
 
-    let found = find_sent_message(&conn, "+14155551212", target_apple_time).unwrap();
-    assert_eq!(found.as_deref(), Some("guid-suffix-match"));
+    // Conversation-prefixed form resolves the same way.
+    let to = resolve_reply_recipient(
+        &conn,
+        "imessage",
+        "iMessage;-;+15551234567:imessage_imessage_A1B2C3D4-0000-1111-2222-333344445555",
+    )
+    .unwrap();
+    assert_eq!(to, "iMessage;-;+15551234567");
+}
+
+#[test]
+fn reply_falls_back_to_the_sender_handle_without_a_chat() {
+    use super::send::resolve_reply_recipient;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let h = add_handle(&conn, "bob@example.com");
+    conn.execute(
+        "INSERT INTO message (ROWID, guid, text, handle_id, date) VALUES (1, 'G', 'x', ?1, 0)",
+        [h],
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_reply_recipient(&conn, "c", "imessage_c_G").unwrap(),
+        "bob@example.com"
+    );
+}
+
+#[test]
+fn reply_to_an_unknown_message_is_an_error_not_a_bogus_buddy() {
+    use super::send::resolve_reply_recipient;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = make_chat_db(&dir.path().join("chat.db"));
+    let err = resolve_reply_recipient(&conn, "c", "imessage_c_NOPE").unwrap_err();
+    assert!(err.to_string().contains("NOPE"), "{err}");
+}
+
+#[test]
+fn split_reply_id_handles_all_forms() {
+    use super::send::split_reply_id;
+    assert_eq!(split_reply_id("c", "imessage_c_G"), (None, "G"));
+    assert_eq!(
+        split_reply_id("c", "conv:imessage_c_G"),
+        (Some("conv"), "G")
+    );
+    // A connection id containing ':' does not break the split.
+    assert_eq!(split_reply_id("a:b", "imessage_a:b_G"), (None, "G"));
+    assert_eq!(split_reply_id("c", "G"), (None, "G"));
+}
+
+/// Every special character at once, end to end in the assembled script:
+/// the recipient and the body each stay one AppleScript string literal.
+#[test]
+fn build_applescript_escapes_recipient_and_body_end_to_end() {
+    let body = "say \"hi\"\nC:\\path \\\" end";
+    let script = build_applescript("a\"b\\c@example.com", &text(body)).unwrap();
+    assert!(
+        script.contains(r#"buddy "a\"b\\c@example.com" of targetService"#),
+        "{script}"
+    );
+    assert!(
+        script.contains("send \"say \\\"hi\\\"\nC:\\\\path \\\\\\\" end\" to targetBuddy"),
+        "{script}"
+    );
 }

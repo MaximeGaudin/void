@@ -1,0 +1,109 @@
+use super::*;
+
+use rusqlite::Connection;
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.prepare(&format!("SELECT {column} FROM {table} LIMIT 0"))
+        .is_ok()
+}
+
+fn max_version(conn: &Connection) -> i32 {
+    conn.query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Build a database at schema v1 with one conversation and one message.
+fn v1_database(path: &std::path::Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+        .unwrap();
+    super::schema::MIGRATIONS[0](&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO conversations (id, account_id, external_id, name, kind)
+             VALUES ('acme-C1', 'acme', 'C1', 'general', 'channel');
+         INSERT INTO messages (id, conversation_id, account_id, external_id, sender, body, timestamp)
+             VALUES ('acme-1', 'acme-C1', 'acme', '1', 'alice', 'hello from v1', 1000);",
+    )
+    .unwrap();
+}
+
+#[test]
+fn v1_database_migrates_to_current_with_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    v1_database(&path);
+
+    let db = Database::open(&path).unwrap();
+    assert_eq!(max_version(&db.conn().unwrap()), SCHEMA_VERSION);
+    let msg = db.get_message("acme-1").unwrap().expect("message kept");
+    assert_eq!(msg.connection_id, "acme");
+    assert_eq!(msg.body.as_deref(), Some("hello from v1"));
+    let hits = db.search_messages("hello", None, None, 10, true).unwrap();
+    assert_eq!(hits.len(), 1, "FTS index survives the migrations");
+}
+
+#[test]
+fn failed_migration_rolls_back_every_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    v1_database(&path);
+    // State left by a crash in the old, non-transactional code: v13's column
+    // exists although the version says 1. Migration v13 now fails...
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE messages ADD COLUMN is_saved INTEGER NOT NULL DEFAULT 0")
+        .unwrap();
+
+    assert!(Database::open(&path).is_err());
+
+    // ...and v2..v12 are rolled back with it: nothing half-applied.
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(max_version(&conn), 1);
+    assert!(!column_exists(&conn, "messages", "synced_at"));
+    assert!(column_exists(&conn, "messages", "account_id"));
+}
+
+#[test]
+fn concurrent_open_of_fresh_file_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || Database::open(&path).map(|_| ()))
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(max_version(&conn), SCHEMA_VERSION);
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_version WHERE version = ?1",
+            [SCHEMA_VERSION],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "migrations ran once");
+}
+
+#[test]
+fn newer_schema_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    drop(Database::open(&path).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            [SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+
+    let err = Database::open(&path)
+        .err()
+        .expect("must refuse")
+        .to_string();
+    assert!(err.contains("newer"), "{err}");
+}

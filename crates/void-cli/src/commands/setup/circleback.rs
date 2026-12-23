@@ -3,8 +3,8 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{pick_connector_action, ConnectorAction};
-use super::prompt::{confirm_default_yes, prompt, prompt_default};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
+use super::prompt::{confirm_default_yes, prompt_default, prompt_secret};
 use void_circleback::DEFAULT_BACKFILL_DAYS;
 
 pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -19,31 +19,16 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
     );
 
     let cb_type = ConnectorType::from_static(void_circleback::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == cb_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("Circleback", &existing, cfg);
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, cb_type, "Circleback", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
-    let api_key = prompt("Circleback API key: ");
+    let api_key = prompt_secret("Circleback API key: ")?;
     let api_key = api_key.trim().to_string();
     if api_key.is_empty() {
-        anyhow::bail!("Circleback API key is required");
+        eprintln!("  Skipped (no API key provided).");
+        return Ok(());
     }
 
     let client = void_circleback::api::CirclebackClient::new(api_key.clone());
@@ -55,14 +40,14 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
 
     eprintln!();
     eprintln!("How far back to import on the first sync (0 = everything).");
-    let backfill_days: u32 = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string())
+    let backfill_days: u32 = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string())?
         .trim()
         .parse()
         .unwrap_or(DEFAULT_BACKFILL_DAYS);
     let include_transcript =
-        confirm_default_yes("Import full transcripts (one message per speaker turn)?");
+        confirm_default_yes("Import full transcripts (one message per speaker turn)?")?;
 
-    let connection_id = prompt_default("\nAccount name", "circleback");
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "circleback")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "api_key", &api_key);
@@ -79,7 +64,7 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
         settings,
     };
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     eprintln!("  ✓ Circleback configured.");
     Ok(())
 }

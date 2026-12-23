@@ -2,205 +2,147 @@
 
 use rusqlite::Connection;
 
-use super::row;
+use super::filter::Filter;
+use super::row::{self, CONVERSATION_COLUMNS};
+use super::Database;
 use crate::error::DbError;
 use crate::models::{Contact, Conversation};
 
-pub(super) fn list_contacts(
+fn contacts_filter(
     conn: &Connection,
     connection_filter: Option<&str>,
     connector_filter: Option<&str>,
     search: Option<&str>,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<Contact>, DbError> {
-    let mut sql = String::from(
-        "SELECT sender, sender_name, connection_id, connector, COUNT(*) as msg_count, MAX(timestamp) as last_ts, MAX(sender_avatar_url) as avatar_url
-         FROM messages WHERE sender != connection_id",
-    );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-
-    if let Some(q) = search {
-        let pattern = format!("%{q}%");
-        sql.push_str(&format!(
-            " AND (sender LIKE ?{} OR sender_name LIKE ?{})",
-            param_values.len() + 1,
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
-    }
-
-    sql.push_str(" GROUP BY sender, connection_id");
-    sql.push_str(&format!(
-        " ORDER BY last_ts DESC LIMIT ?{} OFFSET ?{}",
-        param_values.len() + 1,
-        param_values.len() + 2
-    ));
-    param_values.push(Box::new(limit));
-    param_values.push(Box::new(offset));
-
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), |row| {
-        Ok(Contact {
-            sender: row.get(0)?,
-            sender_name: row.get(1)?,
-            avatar_url: row.get(6)?,
-            connection_id: row.get(2)?,
-            connector: row.get(3)?,
-            message_count: row.get(4)?,
-            last_message_at: row.get(5)?,
-        })
-    })?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+) -> Result<Filter, DbError> {
+    let mut f = Filter::new();
+    f.raw(" AND sender != connection_id")
+        .connection(conn, "connection_id", connection_filter)?
+        .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned))
+        .contains(&["sender", "sender_name"], search);
+    Ok(f)
 }
 
-pub(super) fn count_contacts(
-    conn: &Connection,
-    connection_filter: Option<&str>,
-    connector_filter: Option<&str>,
-    search: Option<&str>,
-) -> Result<i64, DbError> {
-    let mut sql = String::from(
-        "SELECT COUNT(*) FROM (
-            SELECT 1
-            FROM messages
-            WHERE sender != connection_id",
-    );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-    if let Some(q) = search {
-        let pattern = format!("%{q}%");
-        sql.push_str(&format!(
-            " AND (sender LIKE ?{} OR sender_name LIKE ?{})",
-            param_values.len() + 1,
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
-    }
-
-    sql.push_str(" GROUP BY sender, connection_id )");
-
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let count = stmt.query_row(params_ref.as_slice(), |row| row.get(0))?;
-    Ok(count)
-}
-
-pub(super) fn list_channels(
-    conn: &Connection,
-    connection_filter: Option<&str>,
-    connector_filter: Option<&str>,
-    search: Option<&str>,
-    limit: i64,
-    offset: i64,
-    include_muted: bool,
-) -> Result<Vec<Conversation>, DbError> {
-    let mut sql = String::from(
-        "SELECT id, connection_id, connector, external_id, name, kind, last_message_at, unread_count, is_muted, metadata
-         FROM conversations WHERE kind IN ('group', 'channel')",
-    );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if !include_muted {
-        sql.push_str(" AND is_muted = 0");
-    }
-    if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-
-    if let Some(q) = search {
-        let pattern = format!("%{q}%");
-        sql.push_str(&format!(" AND name LIKE ?{}", param_values.len() + 1));
-        param_values.push(Box::new(pattern));
-    }
-
-    sql.push_str(&format!(
-        " ORDER BY last_message_at DESC NULLS LAST LIMIT ?{} OFFSET ?{}",
-        param_values.len() + 1,
-        param_values.len() + 2
-    ));
-    param_values.push(Box::new(limit));
-    param_values.push(Box::new(offset));
-
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), row::row_to_conversation)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-}
-
-pub(super) fn count_channels(
+fn channels_filter(
     conn: &Connection,
     connection_filter: Option<&str>,
     connector_filter: Option<&str>,
     search: Option<&str>,
     include_muted: bool,
-) -> Result<i64, DbError> {
-    let mut sql =
-        String::from("SELECT COUNT(*) FROM conversations WHERE kind IN ('group', 'channel')");
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
+) -> Result<Filter, DbError> {
+    let mut f = Filter::new();
+    f.raw(" AND kind IN ('group', 'channel')");
     if !include_muted {
-        sql.push_str(" AND is_muted = 0");
+        f.raw(" AND is_muted = 0");
     }
-    if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
-    }
-    if let Some(q) = search {
-        let pattern = format!("%{q}%");
-        sql.push_str(&format!(" AND name LIKE ?{}", param_values.len() + 1));
-        param_values.push(Box::new(pattern));
+    f.connection(conn, "connection_id", connection_filter)?
+        .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned))
+        .contains(&["name"], search);
+    Ok(f)
+}
+
+impl Database {
+    /// Test shorthand; production code uses the paginated variant.
+    #[cfg(test)]
+    pub fn list_contacts(
+        &self,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        search: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Contact>, DbError> {
+        Ok(self
+            .list_contacts_paginated(connection_filter, connector_filter, search, limit, 0)?
+            .0)
     }
 
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let count = stmt.query_row(params_ref.as_slice(), |row| row.get(0))?;
-    Ok(count)
+    pub fn list_contacts_paginated(
+        &self,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Contact>, i64), DbError> {
+        let conn = self.conn()?;
+        let f = contacts_filter(&conn, connection_filter, connector_filter, search)?;
+        let (tail, params) = f.page("last_ts DESC", &limit, &offset);
+        let sql = format!(
+            "SELECT sender, sender_name, connection_id, connector, COUNT(*) as msg_count, MAX(timestamp) as last_ts, MAX(sender_avatar_url) as avatar_url
+             FROM messages WHERE 1=1{} GROUP BY sender, connection_id{tail}",
+            f.sql()
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params.as_slice(), |row| {
+                Ok(Contact {
+                    sender: row.get(0)?,
+                    sender_name: row.get(1)?,
+                    avatar_url: row.get(6)?,
+                    connection_id: row.get(2)?,
+                    connector: row.get(3)?,
+                    message_count: row.get(4)?,
+                    last_message_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE 1=1{} GROUP BY sender, connection_id)",
+            f.sql()
+        );
+        let total = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
+        Ok((rows, total))
+    }
+
+    /// Test shorthand; production code uses the paginated variant.
+    #[cfg(test)]
+    pub fn list_channels(
+        &self,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        search: Option<&str>,
+        limit: i64,
+        include_muted: bool,
+    ) -> Result<Vec<Conversation>, DbError> {
+        Ok(self
+            .list_channels_paginated(
+                connection_filter,
+                connector_filter,
+                search,
+                limit,
+                0,
+                include_muted,
+            )?
+            .0)
+    }
+
+    pub fn list_channels_paginated(
+        &self,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+        include_muted: bool,
+    ) -> Result<(Vec<Conversation>, i64), DbError> {
+        let conn = self.conn()?;
+        let f = channels_filter(
+            &conn,
+            connection_filter,
+            connector_filter,
+            search,
+            include_muted,
+        )?;
+        let (tail, params) = f.page("last_message_at DESC NULLS LAST", &limit, &offset);
+        let sql = format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE 1=1{}{tail}",
+            f.sql()
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params.as_slice(), row::row_to_conversation)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let count_sql = format!("SELECT COUNT(*) FROM conversations WHERE 1=1{}", f.sql());
+        let total = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
+        Ok((rows, total))
+    }
 }

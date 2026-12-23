@@ -2,7 +2,10 @@
 
 mod connector_trait;
 mod delivery;
+mod events;
 mod extract;
+mod jid_alias;
+mod lifecycle;
 mod media;
 mod ops;
 mod presence;
@@ -14,19 +17,23 @@ mod sync;
 mod tests;
 
 // Re-export public API for external crates
+pub use media::MAX_TRANSFER_TIMEOUT;
 pub use self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
-pub use send::{normalize_phone, parse_jid};
+pub use send::{normalize_phone, normalize_recipient, parse_jid};
 
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use wa_rs::bot::Bot;
 use wa_rs::client::Client;
 use wa_rs::types::events::Event;
 use wa_rs_sqlite_storage::SqliteStore;
 use wa_rs_tokio_transport::TokioWebSocketTransportFactory;
 use wa_rs_ureq_http::UreqHttpClient;
+
+/// How long a CLI-side connection may take to come up.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Where a sent message went, to file it under the conversation sync uses.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +61,9 @@ pub struct WhatsAppConnector {
     own_identity: Arc<std::sync::Mutex<OwnIdentity>>,
     /// Store that sent messages are recorded into (see [`Self::attach_store`]).
     store_db: Arc<std::sync::Mutex<Option<Arc<void_core::db::Database>>>>,
+    /// Last terminal event of the sync connection (logout, ban, replaced
+    /// stream...). Cleared when a new sync run starts.
+    terminal: Arc<std::sync::Mutex<Option<lifecycle::TerminalReason>>>,
 }
 
 /// Open the WhatsApp session store, restricting it (and its WAL sidecars) to
@@ -78,6 +88,7 @@ impl WhatsAppConnector {
             client: Arc::new(Mutex::new(None)),
             own_identity: Arc::new(std::sync::Mutex::new(OwnIdentity::default())),
             store_db: Arc::new(std::sync::Mutex::new(None)),
+            terminal: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -105,6 +116,16 @@ impl WhatsAppConnector {
         let identity = self.own_identity.lock().expect("mutex").clone();
         let identity = identity.enrich_from_client(client).await;
         let chat_jid = to.chat_jid(&identity);
+        if let Some(lid_user) = chat_jid.strip_suffix("@lid") {
+            if let Some(pn) = client.get_phone_number_from_lid(lid_user).await {
+                jid_alias::remember(
+                    &db,
+                    &self.config_id,
+                    &chat_jid,
+                    &format!("{pn}@s.whatsapp.net"),
+                );
+            }
+        }
         self.store_sent(&db, &identity, &chat_jid, msg_id, msg);
     }
 
@@ -124,77 +145,168 @@ impl WhatsAppConnector {
         }
     }
 
-    /// Connects to WhatsApp if not already connected using the saved session.
-    /// Used by send/reply to establish a temporary connection.
-    async fn ensure_connected(&self) -> anyhow::Result<()> {
-        {
-            let guard = self.client.lock().await;
-            if guard.is_some() {
-                return Ok(());
+    /// The store a CLI-side connection writes into: the attached one, else
+    /// `void.db` next to the session file (both live in the store directory).
+    ///
+    /// Whatever WhatsApp delivers to a connection is acked by wa-rs and never
+    /// delivered again, so a connection without a store loses messages.
+    fn store_for_connection(&self) -> Option<Arc<void_core::db::Database>> {
+        if let Some(db) = self.store_db.lock().expect("mutex").clone() {
+            return Some(db);
+        }
+        let dir = std::path::Path::new(&self.session_db_path).parent()?;
+        if !dir.is_dir() {
+            return None;
+        }
+        match void_core::db::Database::open(&dir.join("void.db")) {
+            Ok(db) => {
+                let db = Arc::new(db);
+                self.attach_store(Arc::clone(&db));
+                Some(db)
+            }
+            Err(e) => {
+                warn!(connection_id = %self.config_id, error = %e, "cannot open the void store");
+                None
             }
         }
+    }
 
-        info!(connection_id = %self.config_id, "starting WhatsApp connection for send");
+    fn event_sink(
+        &self,
+        db: Option<Arc<void_core::db::Database>>,
+        waiter: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
+    ) -> events::EventSink {
+        events::EventSink::new(
+            &self.config_id,
+            db,
+            Arc::clone(&self.own_identity),
+            Arc::clone(&self.terminal),
+            waiter,
+        )
+    }
+
+    /// Build a bot whose events go through the shared [`events::EventSink`],
+    /// and publish its client. Every connection this crate opens goes
+    /// through here, so none of them can drop incoming messages.
+    async fn build_bot(
+        &self,
+        db: Option<Arc<void_core::db::Database>>,
+        waiter: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
+    ) -> anyhow::Result<Bot> {
         let backend = open_session_store(&self.session_db_path).await?;
-        let client_holder = Arc::clone(&self.client);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-
-        let mut bot = Bot::builder()
+        let sink = Arc::new(self.event_sink(db, waiter));
+        let bot = Bot::builder()
             .with_backend(backend)
             .with_transport_factory(TokioWebSocketTransportFactory::new())
             .with_http_client(UreqHttpClient::new())
             .on_event(move |event, client| {
-                let client_holder = Arc::clone(&client_holder);
-                let tx = tx.clone();
-                async move {
-                    {
-                        let mut holder = client_holder.lock().await;
-                        if holder.is_none() {
-                            *holder = Some(Arc::clone(&client));
-                        }
-                    }
-                    if matches!(event, Event::Connected(_)) {
-                        presence::schedule_unavailable(client);
-                    }
-                    let _ = tx.send(event);
-                }
+                let sink = Arc::clone(&sink);
+                async move { sink.handle(event, client).await }
             })
             .build()
             .await?;
+        *self.client.lock().await = Some(bot.client());
+        Ok(bot)
+    }
 
-        let bot_future = bot.run().await?;
-
-        tokio::select! {
-            _ = bot_future => {
-                anyhow::bail!("WhatsApp disconnected before connecting");
-            }
-            result = async {
-                loop {
-                    match rx.recv().await {
-                        Some(Event::Connected(_)) => {
-                            info!("WhatsApp connected for send");
-                            return Ok::<(), anyhow::Error>(());
+    /// Wait until a connection opened with a waiter channel is usable.
+    ///
+    /// `pairing` allows showing a QR code and accepts `PairSuccess`; without
+    /// it a QR code means the session is not paired, which is an error.
+    async fn await_ready(
+        &self,
+        bot_future: tokio::task::JoinHandle<()>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+        pairing: bool,
+    ) -> anyhow::Result<()> {
+        let wait = async {
+            loop {
+                match rx.recv().await {
+                    Some(Event::Connected(_)) => {
+                        info!(connection_id = %self.config_id, "WhatsApp connected");
+                        return Ok(());
+                    }
+                    Some(Event::PairSuccess(_)) if pairing => {
+                        info!(connection_id = %self.config_id, "WhatsApp paired successfully");
+                        return Ok(());
+                    }
+                    Some(Event::PairingQrCode { code, .. }) if pairing => {
+                        eprintln!(
+                            "Scan this QR code with WhatsApp > Linked Devices > Link a Device:\n"
+                        );
+                        sync::render_qr(&code);
+                    }
+                    Some(Event::PairingQrCode { .. }) => {
+                        anyhow::bail!(
+                            "WhatsApp connection '{}' is not paired. Run `void setup` first.",
+                            self.config_id
+                        );
+                    }
+                    Some(Event::PairError(e)) => {
+                        error!(connection_id = %self.config_id, error = ?e, "WhatsApp PairError");
+                        anyhow::bail!("WhatsApp pairing error: {:?}. Run `void setup` first.", e);
+                    }
+                    Some(other) => {
+                        if let Some(reason) = lifecycle::TerminalReason::from_event(&other) {
+                            anyhow::bail!("{reason}");
                         }
-                        Some(Event::PairError(e)) => {
-                            error!(connection_id = %self.config_id, error = ?e, "WhatsApp PairError");
-                            return Err(anyhow::anyhow!("Auth error: {:?}. Run `void setup` first.", e));
-                        }
-                        Some(Event::LoggedOut(_)) => {
-                            error!(connection_id = %self.config_id, "WhatsApp LoggedOut");
-                            return Err(anyhow::anyhow!("Session expired. Run `void setup` to re-authenticate."));
-                        }
-                        None => {
-                            error!(connection_id = %self.config_id, "WhatsApp connection closed unexpectedly");
-                            return Err(anyhow::anyhow!("Connection closed unexpectedly"));
-                        }
-                        _ => {}
+                    }
+                    None => {
+                        error!(connection_id = %self.config_id, "WhatsApp connection closed unexpectedly");
+                        anyhow::bail!("WhatsApp connection closed unexpectedly");
                     }
                 }
-            } => {
-                result?;
             }
+        };
+        let result = tokio::select! {
+            _ = bot_future => Err(anyhow::anyhow!("WhatsApp disconnected before connecting")),
+            result = wait => result,
+        };
+        if result.is_err() {
+            *self.client.lock().await = None;
+        }
+        result
+    }
+
+    /// Connects to WhatsApp if not already connected using the saved session.
+    /// Used by send/reply/download outside the daemon. Messages WhatsApp
+    /// delivers to this connection are stored like the daemon would.
+    async fn ensure_connected(&self) -> anyhow::Result<()> {
+        if self.client.lock().await.is_some() {
+            return Ok(());
         }
 
-        Ok(())
+        let Some(db) = self.store_for_connection() else {
+            anyhow::bail!(
+                "cannot open the void store to connect WhatsApp '{}' outside the daemon \
+                 (messages received on that connection would be lost). Start `void sync` \
+                 and retry.",
+                self.config_id
+            );
+        };
+
+        info!(connection_id = %self.config_id, "starting WhatsApp connection for send");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let mut bot = self.build_bot(Some(db), Some(tx)).await?;
+        let bot_future = bot.run().await?;
+        // wa-rs retries a failed connect forever: offline, this would never
+        // return.
+        match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.await_ready(bot_future, &mut rx, false),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(client) = self.client.lock().await.take() {
+                    client.disconnect().await;
+                }
+                anyhow::bail!(
+                    "WhatsApp did not connect within {}s (offline?)",
+                    CONNECT_TIMEOUT.as_secs()
+                )
+            }
+        }
     }
 }

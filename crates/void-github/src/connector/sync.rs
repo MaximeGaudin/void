@@ -1,82 +1,157 @@
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 
-use crate::api::{repo_full_name_from_url, GhNotification, GitHubClient};
+use crate::api::{repo_full_name_from_url, GhNotification, GitHubClient, InvalidToken};
 
 const NOTIFICATIONS_CURSOR_KEY: &str = "github_notifications_since";
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+/// `Last-Modified` of the last notifications answer (conditional requests).
+const NOTIFICATIONS_LAST_MODIFIED_KEY: &str = "github_notifications_last_modified";
 
+/// Poll GitHub every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`). A rejected token ends the loop with an error so the
+/// supervisor reports it, instead of failing every two minutes forever.
 pub(super) async fn run_sync(
     db: &Arc<Database>,
     connection_id: &str,
-    token: &str,
+    client: &GitHubClient,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let client = GitHubClient::new(token);
-
-    info!(connection_id, "running initial GitHub sync");
-    if let Err(e) = poll_github(&client, db, connection_id, &cancel).await {
-        error!(connection_id, error = %e, "initial GitHub sync failed");
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs));
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "GitHub sync cancelled");
-                break;
+    let spec = PollSpec::new(
+        format!("github:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    )
+    .persist_in(Arc::clone(db), connection_id);
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        info!(
+            connection_id,
+            catching_up = ctx.catching_up,
+            "polling GitHub"
+        );
+        let asked = poll_github(client, db, connection_id, &ctx.cancel)
+            .await
+            .map_err(|e| if e.is::<InvalidToken>() { fatal(e) } else { e })?;
+        // Never poll more often than GitHub's `X-Poll-Interval` asks.
+        Ok(match asked {
+            Some(secs) if secs > poll_interval_secs => {
+                PollOutcome::NextIn(Duration::from_secs(secs))
             }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "GitHub sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[github:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling GitHub");
-                }
-                if let Err(e) = poll_github(&client, db, connection_id, &cancel).await {
-                    error!(connection_id, error = %e, "GitHub poll error");
-                }
-                last_poll = SystemTime::now();
-            }
-        }
-    }
-    Ok(())
+            _ => PollOutcome::Continue,
+        })
+    })
+    .await
 }
 
-async fn poll_github(
+/// One GitHub poll: review requests, then notifications. The two are
+/// independent: a failing search (rate limit, 422) no longer prevents the
+/// notification sync. Returns GitHub's `X-Poll-Interval`, when given.
+pub(super) async fn poll_github(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
     cancel: &CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<u64>> {
     if cancel.is_cancelled() {
-        return Ok(());
+        return Ok(None);
     }
 
-    sync_review_requests(client, db, connection_id).await?;
-    if cancel.is_cancelled() {
-        return Ok(());
+    // The first sync stores what is already pending (history, not news):
+    // no `new_message` hook fires for it (CORE-04).
+    let first_reviews = db.get_sync_state(connection_id, REVIEW_SEEN_KEY)?.is_none();
+    let reviews = quiet_if(
+        first_reviews,
+        sync_review_requests(client, db, connection_id),
+    )
+    .await;
+    if let Err(e) = &reviews {
+        warn!(connection_id, "GitHub review-request sync failed: {e:#}");
     }
-    sync_notifications(client, db, connection_id).await?;
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let first_notifications = db
+        .get_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY)?
+        .is_none();
+    let poll_interval = quiet_if(
+        first_notifications,
+        sync_notifications(client, db, connection_id),
+    )
+    .await?;
+    reviews?;
+    Ok(poll_interval)
+}
+
+/// Run `fut` inside `without_hooks` when `quiet`.
+async fn quiet_if<F: std::future::Future>(quiet: bool, fut: F) -> F::Output {
+    if quiet {
+        void_core::hooks::without_hooks(fut).await
+    } else {
+        fut.await
+    }
+}
+
+/// sync_state key: external ids of the review requests returned by the last
+/// successful search. A request still listed is never inserted again, even
+/// after the retention job deleted its row (which used to bring it back as
+/// "new" every day while the PR stayed untouched).
+const REVIEW_SEEN_KEY: &str = "github_review_requests_seen";
+
+/// Ids stored under `key`, `None` when the key was never written.
+fn load_seen(
+    db: &Database,
+    connection_id: &str,
+    key: &str,
+) -> anyhow::Result<Option<HashSet<String>>> {
+    Ok(db
+        .get_sync_state(connection_id, key)?
+        .map(|raw| serde_json::from_str(&raw).unwrap_or_default()))
+}
+
+fn save_seen(
+    db: &Database,
+    connection_id: &str,
+    key: &str,
+    seen: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let mut ids: Vec<&String> = seen.iter().collect();
+    ids.sort();
+    db.set_sync_state(connection_id, key, &serde_json::to_string(&ids)?)?;
     Ok(())
+}
+
+/// The message id for a review request listed now, or `None` when it needs
+/// no new message.
+///
+/// A request still listed since the last search is the same request. One
+/// that appears again after it left the list (the review was given, then
+/// asked for again) is a new request: it gets its own message, keyed by the
+/// time it was seen, instead of being dropped because the first one exists.
+fn review_request_message_id(
+    db: &Database,
+    connection_id: &str,
+    request_id: &str,
+    previous: Option<&HashSet<String>>,
+) -> anyhow::Result<Option<String>> {
+    if previous.is_some_and(|p| p.contains(request_id)) {
+        return Ok(None);
+    }
+    if !db.message_exists(connection_id, request_id)? {
+        return Ok(Some(request_id.to_string()));
+    }
+    // Before the seen list existed (upgrade), a stored request is the same one.
+    if previous.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(format!("{request_id}@{}", Utc::now().timestamp())))
 }
 
 async fn sync_review_requests(
@@ -85,50 +160,58 @@ async fn sync_review_requests(
     connection_id: &str,
 ) -> anyhow::Result<()> {
     let prs = client.review_requested_prs().await?;
+    let previous = load_seen(db, connection_id, REVIEW_SEEN_KEY)?;
+    let mut seen = HashSet::new();
     for pr in prs {
         let repo_full_name = repo_full_name_from_url(&pr.repository_url)
             .unwrap_or_else(|| "unknown/unknown".to_string());
-        let (conv_id, conv_external_id) =
-            upsert_repo_conversation(db, connection_id, &repo_full_name)?;
 
-        let external_id = format!(
+        let request_id = format!(
             "github_{connection_id}_review_{repo_full_name}_{}",
             pr.number
         );
-        if db.message_exists(connection_id, &external_id)? {
+        seen.insert(request_id.clone());
+        let Some(external_id) =
+            review_request_message_id(db, connection_id, &request_id, previous.as_ref())?
+        else {
             continue;
-        }
+        };
+        let (conv_id, conv_external_id) =
+            upsert_repo_conversation(db, connection_id, &repo_full_name)?;
 
         let body = format!(
             "Review requested: {}\n{}\nAuthor: @{}",
             pr.title, pr.html_url, pr.user.login
         );
-        let timestamp = parse_github_timestamp(&pr.updated_at);
+        // The request is the event: date it when it was first seen, not by
+        // the PR's last update (which can be weeks old and would make the
+        // row expire at once under retention).
+        let timestamp = Utc::now().timestamp();
 
         let msg = Message {
-            id: format!("{connection_id}-review-{}", pr.id),
-            conversation_id: conv_id,
-            connection_id: connection_id.to_string(),
-            connector: "github".to_string(),
-            external_id: external_id.clone(),
             sender: pr.user.login.clone(),
             sender_name: Some(pr.user.login.clone()),
-            sender_avatar_url: None,
             body: Some(body.clone()),
             timestamp,
-            synced_at: Some(Utc::now().timestamp()),
-            is_archived: false,
-            is_saved: false,
-            reply_to_id: None,
-            media_type: None,
             metadata: Some(serde_json::json!({
                 "kind": "review_request",
                 "pr_number": pr.number,
                 "repo": repo_full_name,
                 "html_url": pr.html_url,
+                "pr_updated_at": pr.updated_at,
             })),
             context_id: Some(conv_external_id),
-            context: None,
+            ..Message::new(
+                "github",
+                connection_id,
+                conv_id,
+                if external_id == request_id {
+                    format!("{connection_id}-review-{}", pr.id)
+                } else {
+                    format!("{connection_id}-review-{}-{timestamp}", pr.id)
+                },
+                &external_id,
+            )
         };
         db.upsert_message(&msg)?;
         log_new_message(
@@ -139,6 +222,7 @@ async fn sync_review_requests(
             &pr.title,
         );
     }
+    save_seen(db, connection_id, REVIEW_SEEN_KEY, &seen)?;
 
     Ok(())
 }
@@ -147,12 +231,19 @@ async fn sync_notifications(
     client: &GitHubClient,
     db: &Arc<Database>,
     connection_id: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<u64>> {
     let since = db
         .get_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY)?
         .filter(|value| !value.is_empty());
+    let last_modified = db.get_sync_state(connection_id, NOTIFICATIONS_LAST_MODIFIED_KEY)?;
 
-    let notifications = client.notifications(since.as_deref()).await?;
+    let page = client
+        .notifications_since(since.as_deref(), last_modified.as_deref())
+        .await?;
+    if page.not_modified {
+        return Ok(page.poll_interval_secs);
+    }
+    let notifications = page.items;
     let mut latest_updated: Option<String> = since;
 
     for notification in notifications {
@@ -165,8 +256,16 @@ async fn sync_notifications(
             continue;
         }
 
-        let external_id = format!("github_{connection_id}_notification_{}", notification.id);
-        if db.message_exists(connection_id, &external_id)? {
+        // `id` names the thread: a new mention or comment in the same issue
+        // or PR comes back with the same id and a newer `updated_at`. Each
+        // update is its own message (it used to be dropped as a duplicate).
+        let external_id = format!(
+            "github_{connection_id}_notification_{}_{}",
+            notification.id, notification.updated_at
+        );
+        if db.message_exists(connection_id, &external_id)?
+            || stored_before_upgrade(db, connection_id, &notification)?
+        {
             continue;
         }
 
@@ -201,21 +300,10 @@ async fn sync_notifications(
             .unwrap_or_else(|| "github".to_string());
 
         let msg = Message {
-            id: format!("{connection_id}-notification-{}", notification.id),
-            conversation_id: conv_id,
-            connection_id: connection_id.to_string(),
-            connector: "github".to_string(),
-            external_id: external_id.clone(),
             sender: sender.clone(),
             sender_name: Some(sender.clone()),
-            sender_avatar_url: None,
             body: Some(body.clone()),
             timestamp,
-            synced_at: Some(Utc::now().timestamp()),
-            is_archived: false,
-            is_saved: false,
-            reply_to_id: None,
-            media_type: None,
             metadata: Some(serde_json::json!({
                 "kind": notification.reason,
                 "subject_type": notification.subject.subject_type,
@@ -223,7 +311,17 @@ async fn sync_notifications(
                 "subject_url": notification.subject.url,
             })),
             context_id: Some(conv_external_id),
-            context: None,
+            ..Message::new(
+                "github",
+                connection_id,
+                conv_id,
+                format!(
+                    "{connection_id}-notification-{}-{}",
+                    notification.id,
+                    parse_github_timestamp(&notification.updated_at)
+                ),
+                &external_id,
+            )
         };
         db.upsert_message(&msg)?;
         log_new_message(
@@ -238,8 +336,24 @@ async fn sync_notifications(
     if let Some(latest) = latest_updated {
         db.set_sync_state(connection_id, NOTIFICATIONS_CURSOR_KEY, &latest)?;
     }
+    if let Some(value) = &page.last_modified {
+        db.set_sync_state(connection_id, NOTIFICATIONS_LAST_MODIFIED_KEY, value)?;
+    }
 
-    Ok(())
+    Ok(page.poll_interval_secs)
+}
+
+/// Rows written before thread updates were keyed by `updated_at` used the
+/// thread id alone; the same update must not be stored twice.
+fn stored_before_upgrade(
+    db: &Database,
+    connection_id: &str,
+    notification: &GhNotification,
+) -> anyhow::Result<bool> {
+    let legacy = format!("github_{connection_id}_notification_{}", notification.id);
+    Ok(db
+        .find_message_by_external_id(connection_id, &legacy)?
+        .is_some_and(|m| m.timestamp == parse_github_timestamp(&notification.updated_at)))
 }
 
 fn should_include_notification(notification: &GhNotification) -> bool {
@@ -299,6 +413,246 @@ fn update_latest_cursor(latest: &mut Option<String>, candidate: &str) {
 fn log_new_message(connection_id: &str, repo: &str, kind: &str, sender: &str, preview: &str) {
     let preview = preview.chars().take(80).collect::<String>();
     eprintln!("[github:{connection_id}] (new) {repo} — {kind} — {sender}: {preview}");
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A revoked token ends `run_sync` with an error (the supervisor reports
+    /// it) instead of failing every interval forever.
+    #[tokio::test]
+    async fn a_rejected_token_ends_the_loop_with_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let client = GitHubClient::with_base_url(server.uri(), "revoked");
+        let health = PollHealth::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_sync(
+                &db,
+                "gh",
+                &client,
+                120,
+                health.clone(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("loop ends")
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid or expired"), "{err}");
+        assert_eq!(health.status().consecutive_failures, 1);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) async fn review_server(updated_at: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{
+                    "id": 9, "number": 42, "title": "Fix bug",
+                    "html_url": "https://github.com/o/r/pull/42",
+                    "repository_url": "https://api.github.com/repos/o/r",
+                    "user": { "login": "alice" },
+                    "updated_at": updated_at
+                }]
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// POLL-16: the notification request is conditional; a `304` stores
+    /// nothing and keeps the cursor.
+    #[tokio::test]
+    async fn an_unchanged_notification_list_is_a_free_304() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .and(wiremock::matchers::header_regex(
+                "if-modified-since",
+                "^Mon",
+            ))
+            .respond_with(ResponseTemplate::new(304).insert_header("x-poll-interval", "60"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.set_sync_state(
+            "gh",
+            NOTIFICATIONS_LAST_MODIFIED_KEY,
+            "Mon, 01 Jan 2026 00:00:00 GMT",
+        )
+        .unwrap();
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let asked = sync_notifications(&client, &db, "gh").await.unwrap();
+        assert_eq!(asked, Some(60));
+        assert!(db
+            .get_sync_state("gh", NOTIFICATIONS_CURSOR_KEY)
+            .unwrap()
+            .is_none());
+    }
+
+    /// POLL-16: a failing search does not prevent the notification sync, and
+    /// the poll still reports the failure.
+    #[tokio::test]
+    async fn a_failing_search_does_not_block_notifications() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("x-ratelimit-reset", "1767225600"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", "Tue, 02 Jan 2026 00:00:00 GMT")
+                    .set_body_json(serde_json::json!([])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let err = poll_github(&client, &db, "gh", &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("rate limit exhausted"),
+            "{err:#}"
+        );
+        assert_eq!(
+            db.get_sync_state("gh", NOTIFICATIONS_LAST_MODIFIED_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("Tue, 02 Jan 2026 00:00:00 GMT")
+        );
+    }
+
+    /// POLL-08: a review requested again after it left the list is a new
+    /// message; one still listed is not.
+    #[tokio::test]
+    async fn a_second_review_request_on_the_same_pr_is_a_new_message() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let listed = review_server("2024-01-01T00:00:00Z").await;
+        let empty = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})),
+            )
+            .mount(&empty)
+            .await;
+        let listed = GitHubClient::with_base_url(listed.uri(), "t");
+        let empty = GitHubClient::with_base_url(empty.uri(), "t");
+        let count = |db: &Database| {
+            db.list_messages("gh-o/r", 100, None, None)
+                .unwrap()
+                .iter()
+                .filter(|m| m.external_id.starts_with("github_gh_review_o/r_42"))
+                .count()
+        };
+
+        sync_review_requests(&listed, &db, "gh").await.unwrap();
+        sync_review_requests(&listed, &db, "gh").await.unwrap();
+        assert_eq!(count(&db), 1, "still listed: same request");
+        sync_review_requests(&empty, &db, "gh").await.unwrap();
+        sync_review_requests(&listed, &db, "gh").await.unwrap();
+        assert_eq!(count(&db), 2, "requested again: a new message");
+    }
+
+    /// POLL-08: the same notification thread with a newer `updated_at` (a
+    /// second mention in the same issue) is a second message.
+    #[tokio::test]
+    async fn each_update_of_a_notification_thread_is_a_message() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        for updated in ["2026-01-01T10:00:00Z", "2026-01-02T10:00:00Z"] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/notifications"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                        "id": "123", "reason": "mention", "updated_at": updated,
+                        "subject": {"title": "Bug", "type": "Issue", "url": null},
+                        "repository": {"full_name": "o/r"}
+                    }])),
+                )
+                .mount(&server)
+                .await;
+            let client = GitHubClient::with_base_url(server.uri(), "t");
+            sync_notifications(&client, &db, "gh").await.unwrap();
+        }
+        let ids: Vec<String> = db
+            .list_messages("gh-o/r", 100, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.external_id)
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+    }
+
+    /// CORE-04: the first sync stores pending review requests without firing
+    /// hooks.
+    #[tokio::test]
+    async fn the_first_sync_is_stored_without_hooks() {
+        let server = review_server("2024-01-01T00:00:00Z").await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+
+        poll_github(&client, &db, "gh", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(db.message_exists("gh", "github_gh_review_o/r_42").unwrap());
+        assert!(runs.settled_runs().await.is_empty());
+    }
+
+    /// POLL-02: a review request on a PR untouched for 40 days is stored
+    /// once; after the retention prune deleted it, it is not inserted (and
+    /// notified) again while the request is still listed.
+    #[tokio::test]
+    async fn a_pruned_review_request_is_not_inserted_again() {
+        let server = review_server("2020-01-01T00:00:00Z").await;
+        let client = GitHubClient::with_base_url(server.uri(), "t");
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let id = "github_gh_review_o/r_42";
+
+        sync_review_requests(&client, &db, "gh").await.unwrap();
+        let stored = db.find_message_by_external_id("gh", id).unwrap().unwrap();
+        assert!(
+            stored.timestamp > Utc::now().timestamp() - 60,
+            "dated when first seen, not by the PR's last update"
+        );
+
+        db.prune_messages_before(i64::MAX).unwrap();
+        sync_review_requests(&client, &db, "gh").await.unwrap();
+        assert!(!db.message_exists("gh", id).unwrap());
+    }
 }
 
 #[cfg(test)]

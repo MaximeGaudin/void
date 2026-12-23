@@ -1,20 +1,19 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
 use crate::api::{
     afib_label, meas_label, workout_label, Activity, Device, HeartMeasure, MeasureGroup,
     SleepSummary, WithingsClient, Workout,
 };
+use crate::error::WithingsError;
 use crate::{Stream, CONNECTOR_ID};
-
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 
 /// After the first sync, activity and sleep are re-read over this window: a day
 /// keeps changing until it ends, and a night lands hours after it started.
@@ -22,80 +21,45 @@ const RECHECK_WINDOW_DAYS: i64 = 7;
 
 const STATE_LAST_POLL: &str = "withings_last_poll";
 const STATE_MEAS_LASTUPDATE: &str = "withings_meas_lastupdate";
+/// Prefix of the per-stream "backfill done" marker.
+const STATE_BACKFILLED_PREFIX: &str = "withings_backfilled_";
+/// Device ids stored at least once.
+const STATE_DEVICES_SEEN: &str = "withings_devices_seen";
 
+/// Poll Withings every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`). A dead grant (re-authorization needed) ends the loop
+/// with an error so the supervisor reports it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_sync(
     db: &Arc<Database>,
     connection_id: &str,
-    client: WithingsClient,
-    streams: Vec<Stream>,
+    client: &WithingsClient,
+    streams: &[Stream],
     backfill_days: u32,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    for stream in &streams {
-        ensure_conversation(db, connection_id, *stream)?;
-    }
-
-    info!(
-        connection_id,
-        backfill_days, "running initial Withings sync"
-    );
-    if let Err(e) = sync_once(
-        &client,
-        db,
-        connection_id,
-        &streams,
-        backfill_days,
-        &cancel,
-        true,
+    info!(connection_id, backfill_days, "starting Withings sync");
+    let spec = PollSpec::new(
+        format!("withings:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
     )
+    .persist_in(Arc::clone(db), connection_id);
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        sync_once(
+            client,
+            db,
+            connection_id,
+            streams,
+            backfill_days,
+            &ctx.cancel,
+            ctx.catching_up,
+        )
+        .await?;
+        Ok(PollOutcome::Continue)
+    })
     .await
-    {
-        error!(connection_id, error = %e, "initial Withings sync failed");
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs.max(60)));
-    // First tick fires immediately; skip it since we just did the initial sync.
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "Withings sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                let catching_up = elapsed > IDLE_THRESHOLD + Duration::from_secs(poll_interval_secs);
-                if catching_up {
-                    warn!(connection_id, idle_secs = elapsed.as_secs(), "Withings sync was idle, catching up");
-                    void_core::status!(
-                        "[withings:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling Withings");
-                }
-                if let Err(e) = sync_once(
-                    &client,
-                    db,
-                    connection_id,
-                    &streams,
-                    backfill_days,
-                    &cancel,
-                    catching_up,
-                )
-                .await
-                {
-                    error!(connection_id, error = %e, "Withings poll error");
-                }
-                last_poll = SystemTime::now();
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -104,6 +68,11 @@ pub(super) struct SyncStats {
     pub imported: u64,
 }
 
+/// One Withings poll (the first one walks `backfill_days` of every stream).
+///
+/// The first poll of a connection stores what is already there (history,
+/// not news): it runs inside `without_hooks` so no `new_message` hook fires
+/// for it (CORE-04).
 pub(super) async fn sync_once(
     client: &WithingsClient,
     db: &Arc<Database>,
@@ -113,77 +82,125 @@ pub(super) async fn sync_once(
     cancel: &CancellationToken,
     show_progress: bool,
 ) -> anyhow::Result<SyncStats> {
-    let now = chrono::Utc::now().timestamp();
     let first_run = db.get_sync_state(connection_id, STATE_LAST_POLL)?.is_none();
+    let poll = sync_once_stored(
+        client,
+        db,
+        connection_id,
+        streams,
+        backfill_days,
+        cancel,
+        show_progress,
+    );
+    if first_run {
+        void_core::hooks::without_hooks(poll).await
+    } else {
+        poll.await
+    }
+}
+
+async fn sync_once_stored(
+    client: &WithingsClient,
+    db: &Arc<Database>,
+    connection_id: &str,
+    streams: &[Stream],
+    backfill_days: u32,
+    cancel: &CancellationToken,
+    show_progress: bool,
+) -> anyhow::Result<SyncStats> {
+    let now = chrono::Utc::now().timestamp();
     let backfill_start = now - i64::from(backfill_days.max(1)) * 86_400;
 
     let mut progress = show_progress
         .then(|| BackfillProgress::new(&format!("withings:{connection_id}"), "records"));
     let mut stats = SyncStats::default();
+    let mut failed = 0usize;
+    let mut last_error: Option<anyhow::Error> = None;
 
     for stream in streams {
         if cancel.is_cancelled() {
             break;
         }
-        let result = match stream {
-            Stream::Measures => {
-                sync_measures(
-                    client,
-                    db,
-                    connection_id,
-                    backfill_start,
-                    now,
-                    &mut progress,
-                )
-                .await
+        // Re-asserted on every poll: the daily retention prune deletes a
+        // stream's conversation once its last row aged out (someone weighing
+        // in every three weeks), and inserts would then hit the foreign key.
+        ensure_conversation(db, connection_id, *stream)?;
+        // Each windowed stream walks the whole backfill until that stream's
+        // own walk once succeeded. One shared "last poll" marker used to end
+        // the backfill of every stream, including one whose walk had failed.
+        let backfilled_key = format!("{STATE_BACKFILLED_PREFIX}{}", stream.id());
+        let windowed = !matches!(stream, Stream::Measures | Stream::Devices);
+        let first_run = windowed && db.get_sync_state(connection_id, &backfilled_key)?.is_none();
+        let walk = async {
+            match stream {
+                Stream::Measures => {
+                    sync_measures(
+                        client,
+                        db,
+                        connection_id,
+                        backfill_start,
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                Stream::Activity => {
+                    sync_activity(
+                        client,
+                        db,
+                        connection_id,
+                        window_start(first_run, backfill_start, now),
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                Stream::Sleep => {
+                    sync_sleep(
+                        client,
+                        db,
+                        connection_id,
+                        window_start(first_run, backfill_start, now),
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                Stream::Workouts => {
+                    sync_workouts(
+                        client,
+                        db,
+                        connection_id,
+                        window_start(first_run, backfill_start, now),
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                Stream::Heart => {
+                    sync_heart(
+                        client,
+                        db,
+                        connection_id,
+                        window_start(first_run, backfill_start, now),
+                        now,
+                        &mut progress,
+                    )
+                    .await
+                }
+                // Devices are current state, not history: there is no window to walk.
+                Stream::Devices => sync_devices(client, db, connection_id, &mut progress).await,
             }
-            Stream::Activity => {
-                sync_activity(
-                    client,
-                    db,
-                    connection_id,
-                    window_start(first_run, backfill_start, now),
-                    now,
-                    &mut progress,
-                )
-                .await
-            }
-            Stream::Sleep => {
-                sync_sleep(
-                    client,
-                    db,
-                    connection_id,
-                    window_start(first_run, backfill_start, now),
-                    now,
-                    &mut progress,
-                )
-                .await
-            }
-            Stream::Workouts => {
-                sync_workouts(
-                    client,
-                    db,
-                    connection_id,
-                    window_start(first_run, backfill_start, now),
-                    now,
-                    &mut progress,
-                )
-                .await
-            }
-            Stream::Heart => {
-                sync_heart(
-                    client,
-                    db,
-                    connection_id,
-                    window_start(first_run, backfill_start, now),
-                    now,
-                    &mut progress,
-                )
-                .await
-            }
-            // Devices are current state, not history: there is no window to walk.
-            Stream::Devices => sync_devices(client, db, connection_id, &mut progress).await,
         };
+        // A backfill is history, not news (CORE-04).
+        let result = if first_run {
+            void_core::hooks::without_hooks(walk).await
+        } else {
+            walk.await
+        };
+        if result.is_ok() && first_run && !cancel.is_cancelled() {
+            db.set_sync_state(connection_id, &backfilled_key, &now.to_string())?;
+        }
 
         match result {
             Ok(stream_stats) => {
@@ -192,6 +209,15 @@ pub(super) async fn sync_once(
             }
             Err(e) => {
                 warn!(connection_id, stream = stream.id(), error = %e, "Withings stream sync failed");
+                // Re-authorization needed: no later poll can succeed.
+                if matches!(
+                    e.downcast_ref::<WithingsError>(),
+                    Some(WithingsError::Auth(_))
+                ) {
+                    return Err(fatal(e));
+                }
+                failed += 1;
+                last_error = Some(e);
             }
         }
     }
@@ -202,6 +228,14 @@ pub(super) async fn sync_once(
 
     if !cancel.is_cancelled() {
         db.set_sync_state(connection_id, STATE_LAST_POLL, &now.to_string())?;
+    }
+
+    // Every stream failing is a failed poll (reported to the loop and
+    // `health_check`); one failing stream is only logged.
+    if let Some(e) = last_error {
+        if failed == streams.len() {
+            return Err(e.context("every Withings stream failed"));
+        }
     }
 
     Ok(stats)
@@ -265,6 +299,33 @@ async fn sync_measures(
     Ok(stats)
 }
 
+/// Store the messages of one stream in one transaction and count them.
+/// `to_message` returns `None` for an item that is not worth a row.
+fn write_stream<T>(
+    db: &Database,
+    connection_id: &str,
+    stream: Stream,
+    items: &[T],
+    progress: &mut Option<BackfillProgress>,
+    to_message: impl Fn(&T, &str, &str) -> Option<Message>,
+) -> anyhow::Result<SyncStats> {
+    let conv_id = conversation_id(connection_id, stream);
+    let messages: Vec<Message> = items
+        .iter()
+        .filter_map(|item| to_message(item, connection_id, &conv_id))
+        .collect();
+    db.upsert_messages(&messages)?;
+    let stats = SyncStats {
+        seen: items.len() as u64,
+        imported: messages.len() as u64,
+    };
+    if let Some(p) = progress.as_mut() {
+        p.inc(stats.seen);
+        p.inc_secondary(stats.imported);
+    }
+    Ok(stats)
+}
+
 async fn sync_activity(
     client: &WithingsClient,
     db: &Arc<Database>,
@@ -273,27 +334,21 @@ async fn sync_activity(
     now: i64,
     progress: &mut Option<BackfillProgress>,
 ) -> anyhow::Result<SyncStats> {
-    let activities = client.activities(&to_ymd(start), &to_ymd(now)).await?;
-    let conv_id = conversation_id(connection_id, Stream::Activity);
-    let mut stats = SyncStats::default();
-
-    for activity in &activities {
-        stats.seen += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc(1);
-        }
-        // A day with no steps at all is a day the watch was not worn.
-        if activity.steps.unwrap_or(0) == 0 && activity.totalcalories.is_none() {
-            continue;
-        }
-        db.upsert_message(&activity_message(activity, connection_id, &conv_id))?;
-        stats.imported += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc_secondary(1);
-        }
-    }
-
-    Ok(stats)
+    let activities = client
+        .activities(&to_ymd(start), &window_end_ymd(now))
+        .await?;
+    write_stream(
+        db,
+        connection_id,
+        Stream::Activity,
+        &activities,
+        progress,
+        |activity, connection_id, conv_id| {
+            // A day with no steps at all is a day the watch was not worn.
+            let worn = activity.steps.unwrap_or(0) != 0 || activity.totalcalories.is_some();
+            worn.then(|| activity_message(activity, connection_id, conv_id))
+        },
+    )
 }
 
 async fn sync_sleep(
@@ -304,23 +359,17 @@ async fn sync_sleep(
     now: i64,
     progress: &mut Option<BackfillProgress>,
 ) -> anyhow::Result<SyncStats> {
-    let series = client.sleep_summaries(&to_ymd(start), &to_ymd(now)).await?;
-    let conv_id = conversation_id(connection_id, Stream::Sleep);
-    let mut stats = SyncStats::default();
-
-    for night in &series {
-        stats.seen += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc(1);
-        }
-        db.upsert_message(&sleep_message(night, connection_id, &conv_id))?;
-        stats.imported += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc_secondary(1);
-        }
-    }
-
-    Ok(stats)
+    let series = client
+        .sleep_summaries(&to_ymd(start), &window_end_ymd(now))
+        .await?;
+    write_stream(
+        db,
+        connection_id,
+        Stream::Sleep,
+        &series,
+        progress,
+        |n, c, v| Some(sleep_message(n, c, v)),
+    )
 }
 
 async fn sync_workouts(
@@ -331,23 +380,17 @@ async fn sync_workouts(
     now: i64,
     progress: &mut Option<BackfillProgress>,
 ) -> anyhow::Result<SyncStats> {
-    let workouts = client.workouts(&to_ymd(start), &to_ymd(now)).await?;
-    let conv_id = conversation_id(connection_id, Stream::Workouts);
-    let mut stats = SyncStats::default();
-
-    for workout in &workouts {
-        stats.seen += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc(1);
-        }
-        db.upsert_message(&workout_message(workout, connection_id, &conv_id))?;
-        stats.imported += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc_secondary(1);
-        }
-    }
-
-    Ok(stats)
+    let workouts = client
+        .workouts(&to_ymd(start), &window_end_ymd(now))
+        .await?;
+    write_stream(
+        db,
+        connection_id,
+        Stream::Workouts,
+        &workouts,
+        progress,
+        |w, c, v| Some(workout_message(w, c, v)),
+    )
 }
 
 async fn sync_heart(
@@ -359,22 +402,14 @@ async fn sync_heart(
     progress: &mut Option<BackfillProgress>,
 ) -> anyhow::Result<SyncStats> {
     let measures = client.heart_measures(start, now).await?;
-    let conv_id = conversation_id(connection_id, Stream::Heart);
-    let mut stats = SyncStats::default();
-
-    for measure in &measures {
-        stats.seen += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc(1);
-        }
-        db.upsert_message(&heart_message(measure, connection_id, &conv_id))?;
-        stats.imported += 1;
-        if let Some(p) = progress.as_mut() {
-            p.inc_secondary(1);
-        }
-    }
-
-    Ok(stats)
+    write_stream(
+        db,
+        connection_id,
+        Stream::Heart,
+        &measures,
+        progress,
+        |m, c, v| Some(heart_message(m, c, v)),
+    )
 }
 
 async fn sync_devices(
@@ -386,6 +421,10 @@ async fn sync_devices(
     let devices = client.devices().await?;
     let conv_id = conversation_id(connection_id, Stream::Devices);
     let mut stats = SyncStats::default();
+    let known: std::collections::HashSet<String> = db
+        .get_sync_state(connection_id, STATE_DEVICES_SEEN)?
+        .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+        .unwrap_or_default();
 
     for device in &devices {
         stats.seen += 1;
@@ -393,13 +432,37 @@ async fn sync_devices(
             p.inc(1);
         }
         // One row per device, rewritten on each poll: the battery level and the
-        // last session are state, not events.
-        db.upsert_message(&device_message(device, connection_id, &conv_id))?;
+        // last session are state, not events. The row is dated when it is
+        // created (an upsert keeps that date), not by the device's last
+        // session, which was often already past the retention window.
+        //
+        // Retention still deletes the row after `retention_days`; a device
+        // seen before is then re-created quietly (no hook) and archived, so
+        // it does not come back to the inbox as news.
+        let mut msg = device_message(device, connection_id, &conv_id);
+        msg.timestamp = chrono::Utc::now().timestamp();
+        let recreated = known.contains(&device.deviceid)
+            && !db.message_exists(connection_id, &msg.external_id)?;
+        if recreated {
+            msg.is_archived = true;
+            void_core::hooks::without_hooks_sync(|| db.upsert_message(&msg))?;
+        } else {
+            db.upsert_message(&msg)?;
+        }
         stats.imported += 1;
         if let Some(p) = progress.as_mut() {
             p.inc_secondary(1);
         }
     }
+    let mut ids: Vec<&str> = devices.iter().map(|d| d.deviceid.as_str()).collect();
+    ids.extend(known.iter().map(String::as_str));
+    ids.sort_unstable();
+    ids.dedup();
+    db.set_sync_state(
+        connection_id,
+        STATE_DEVICES_SEEN,
+        &serde_json::to_string(&ids)?,
+    )?;
 
     Ok(stats)
 }
@@ -443,24 +506,12 @@ fn base_message(
     metadata: serde_json::Value,
 ) -> Message {
     Message {
-        id,
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: CONNECTOR_ID.to_string(),
-        external_id,
         sender: "withings".to_string(),
         sender_name: Some("Withings".to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp,
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(metadata),
-        context_id: None,
-        context: None,
+        ..Message::new(CONNECTOR_ID, connection_id, conv_id, id, external_id)
     }
 }
 
@@ -855,10 +906,24 @@ fn day_start_timestamp(date: &str) -> i64 {
         .unwrap_or_else(|| chrono::Utc::now().timestamp())
 }
 
+/// A moment as local wall-clock time with its UTC offset
+/// (`2026-09-10 08:13 +02:00`). It was UTC without saying so: an 08:13
+/// weigh-in in Paris read `06:13`, to the user and to hook agents.
 fn format_timestamp(timestamp: i64) -> String {
     chrono::DateTime::from_timestamp(timestamp, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M %:z")
+                .to_string()
+        })
         .unwrap_or_else(|| timestamp.to_string())
+}
+
+/// Last day (`YYYY-MM-DD`, inclusive) of a day-based window ending `now`:
+/// tomorrow in UTC, so the user's local "today" is always included even
+/// east of UTC, where it starts before the UTC date changes.
+fn window_end_ymd(now: i64) -> String {
+    to_ymd(now + 86_400)
 }
 
 /// Two decimals at most, and no trailing zeros: `78.4`, not `78.40`.
@@ -885,6 +950,244 @@ fn format_duration(secs: i64) -> String {
 }
 
 #[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use crate::auth::TokenCache;
+    use std::path::{Path, PathBuf};
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) fn token_file(dir: &Path) -> PathBuf {
+        let path = dir.join("w-withings-token.json");
+        TokenCache {
+            access_token: "acc".into(),
+            refresh_token: "ref".into(),
+            expires_at: chrono::Utc::now().timestamp() + 3_600,
+            userid: Some("1".into()),
+            scope: None,
+        }
+        .save(&path)
+        .unwrap();
+        path
+    }
+
+    pub(super) fn client(server: &MockServer, token: &Path) -> WithingsClient {
+        WithingsClient::with_api_base("cid", "secret", token, &server.uri())
+    }
+
+    pub(super) fn measures_body(grpid: i64, updatetime: i64) -> String {
+        format!(
+            r#"{{"status":0,"body":{{"updatetime":{updatetime},"measuregrps":[
+            {{"grpid":{grpid},"attrib":0,"date":{},"measures":[{{"value":705,"type":1,"unit":-1}}]}}]}}}}"#,
+            chrono::Utc::now().timestamp()
+        )
+    }
+
+    /// POLL-12: the sleep walk fails on the first sync; the next sync still
+    /// asks for the whole backfill window, not the last seven days.
+    #[tokio::test]
+    async fn a_stream_that_failed_its_backfill_is_backfilled_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        let server = MockServer::start().await;
+        let start = to_ymd(chrono::Utc::now().timestamp() - 30 * 86_400);
+        Mock::given(method("POST"))
+            .and(path("/v2/sleep"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"status":2554,"body":{}}"#),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/sleep"))
+            .and(body_string_contains(format!("startdateymd={start}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"status":0,"body":{"series":[]}}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/measure"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"status":0,"body":{"activities":[]}}"#),
+            )
+            .mount(&server)
+            .await;
+        let c = client(&server, &token);
+        let streams = [Stream::Activity, Stream::Sleep];
+
+        sync_once(&c, &db, "w", &streams, 30, &cancel, false)
+            .await
+            .unwrap();
+        sync_once(&c, &db, "w", &streams, 30, &cancel, false)
+            .await
+            .unwrap();
+        // The `expect(1)` above checks the second sleep request.
+    }
+
+    /// POLL-27: the shared stream writer stores worn days only, in one go.
+    #[tokio::test]
+    async fn activity_days_without_wear_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/measure"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"status":0,"body":{"activities":[
+                    {"date":"2026-09-01","steps":5000},
+                    {"date":"2026-09-02","steps":0}]}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let stats = sync_once(
+            &client(&server, &token),
+            &db,
+            "w",
+            &[Stream::Activity],
+            30,
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!((stats.seen, stats.imported), (2, 1));
+        assert!(db
+            .message_exists("w", "withings_w_activity_2026-09-01")
+            .unwrap());
+        assert!(!db
+            .message_exists("w", "withings_w_activity_2026-09-02")
+            .unwrap());
+    }
+
+    /// POLL-03: an idle device (last session 100 days ago) is stored dated
+    /// now; once retention deleted its row it comes back archived and without
+    /// firing a hook.
+    #[tokio::test]
+    async fn a_pruned_device_row_comes_back_archived_and_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        // Not the first run: hooks are live.
+        db.set_sync_state("w", STATE_LAST_POLL, "1").unwrap();
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let server = MockServer::start().await;
+        let old = chrono::Utc::now().timestamp() - 100 * 86_400;
+        Mock::given(method("POST"))
+            .and(path("/v2/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"{{"status":0,"body":{{"devices":[{{"deviceid":"d1","type":"Scale","last_session_date":{old}}}]}}}}"#
+            )))
+            .mount(&server)
+            .await;
+        let c = client(&server, &token);
+        let cancel = CancellationToken::new();
+        let id = "withings_w_device_d1";
+
+        sync_once(&c, &db, "w", &[Stream::Devices], 30, &cancel, false)
+            .await
+            .unwrap();
+        let row = db.find_message_by_external_id("w", id).unwrap().unwrap();
+        assert!(row.timestamp > chrono::Utc::now().timestamp() - 60);
+        assert_eq!(
+            runs.settled_runs().await.len(),
+            1,
+            "a new device is news once"
+        );
+
+        db.prune_messages_before(i64::MAX).unwrap();
+        sync_once(&c, &db, "w", &[Stream::Devices], 30, &cancel, false)
+            .await
+            .unwrap();
+        let row = db.find_message_by_external_id("w", id).unwrap().unwrap();
+        assert!(row.is_archived);
+        assert_eq!(
+            runs.settled_runs().await.len(),
+            1,
+            "no hook for a re-created row"
+        );
+    }
+
+    /// CORE-04: the first sync (the backfill) is stored without firing
+    /// hooks; a weigh-in seen by a later poll fires one.
+    #[tokio::test]
+    async fn the_backfill_is_stored_without_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let cancel = CancellationToken::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/measure"))
+            .and(body_string_contains("startdate"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(1, 100)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/measure"))
+            .and(body_string_contains("lastupdate=100"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(2, 200)))
+            .mount(&server)
+            .await;
+
+        let c = client(&server, &token);
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert!(runs.settled_runs().await.is_empty());
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["w-meas-2".to_string()]);
+    }
+
+    /// POLL-01: the retention prune deletes the "Body measurements"
+    /// conversation after the last weigh-in aged out; the next weigh-in must
+    /// still be stored.
+    #[tokio::test]
+    async fn a_measure_after_the_retention_prune_is_still_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = token_file(dir.path());
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/measure"))
+            .and(body_string_contains("startdate"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(1, 100)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/measure"))
+            .and(body_string_contains("lastupdate=100"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(measures_body(2, 200)))
+            .mount(&server)
+            .await;
+
+        let c = client(&server, &token);
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("w", "withings_w_meas_1").unwrap());
+        db.prune_messages_before(i64::MAX).unwrap();
+
+        sync_once(&c, &db, "w", &[Stream::Measures], 30, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("w", "withings_w_meas_2").unwrap());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::{BloodPressure, Ecg, Measure, SleepData, WorkoutData};
@@ -899,6 +1202,25 @@ mod tests {
             deviceid: Some("dev".into()),
             measures,
         }
+    }
+
+    #[test]
+    fn times_are_local_with_their_offset() {
+        let ts = 1_757_900_000;
+        let local = chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        let shown = format_timestamp(ts);
+        assert_eq!(shown, local.format("%Y-%m-%d %H:%M %:z").to_string());
+        assert!(shown.ends_with(&local.format("%:z").to_string()));
+    }
+
+    #[test]
+    fn day_windows_end_tomorrow_utc() {
+        // 2026-09-10 23:30 UTC is already the 11th in UTC+2.
+        let now = 1_789_083_000;
+        assert_eq!(to_ymd(now), "2026-09-10");
+        assert_eq!(window_end_ymd(now), "2026-09-11");
     }
 
     #[test]
@@ -954,6 +1276,42 @@ mod tests {
         let meta = msg.metadata.unwrap();
         assert_eq!(meta["grpid"], 77);
         assert_eq!(meta["measures"]["weight"], 78.4);
+    }
+
+    #[test]
+    fn body_scan_water_and_visceral_fat_are_labelled() {
+        let msg = measure_message(
+            &group(
+                0,
+                vec![
+                    Measure {
+                        value: 184,
+                        meas_type: 168,
+                        unit: -1,
+                    },
+                    Measure {
+                        value: 221,
+                        meas_type: 169,
+                        unit: -1,
+                    },
+                    Measure {
+                        value: 7,
+                        meas_type: 170,
+                        unit: 0,
+                    },
+                ],
+            ),
+            "health",
+            "health-measures",
+        );
+        let body = msg.body.unwrap();
+        assert!(body.contains("Extracellular water 18.4 kg"), "{body}");
+        assert!(body.contains("Intracellular water 22.1 kg"), "{body}");
+        assert!(body.contains("Visceral fat 7"), "{body}");
+        let meta = msg.metadata.unwrap();
+        let ecw = meta["measures"]["extracellular_water"].as_f64().unwrap();
+        assert!((ecw - 18.4).abs() < 1e-9, "{ecw}");
+        assert_eq!(meta["measures"]["visceral_fat"], 7.0);
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use std::io::{BufRead, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +12,10 @@ const GMAIL_BASE_SCOPES: &str = "https://www.googleapis.com/auth/gmail.readonly 
 
 /// Extra scope for reading send-as HTML signatures (`--signature`).
 const GMAIL_SETTINGS_BASIC: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
+
+/// Full mail access, the only scope Gmail's IMAP server accepts. Requested
+/// only for connections with `push = "imap_idle"` (see `connector::push`).
+pub const MAIL_SCOPE: &str = "https://mail.google.com/";
 
 /// Google OAuth2 token state, cached to disk.
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,22 +76,20 @@ impl std::fmt::Debug for InstalledCredentials {
 
 impl TokenCache {
     pub fn load(path: &Path) -> Result<Self, GmailError> {
-        debug!(path = %path.display(), "loading token cache");
-        let content = std::fs::read_to_string(path).map_err(|e| {
-            GmailError::Auth(format!(
-                "failed to read token cache at {}: {e}",
-                path.display()
-            ))
-        })?;
-        serde_json::from_str(&content).map_err(|e| GmailError::Parse(e.to_string()))
+        void_core::oauth::load_json(path, "Google token").map_err(oauth_error)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), GmailError> {
-        debug!(path = %path.display(), "saving token cache");
-        let content = serde_json::to_string_pretty(self).map_err(GmailError::from)?;
-        // Holds OAuth access/refresh tokens — keep it owner-only.
-        void_core::config::write_secure(path, content)?;
-        Ok(())
+        // Holds OAuth access/refresh tokens — owner-only, written atomically.
+        void_core::oauth::save_json(path, self).map_err(oauth_error)
+    }
+
+    /// Whether the access token expires within `margin_secs` (or has no
+    /// known expiry).
+    pub fn expires_within(&self, margin_secs: i64) -> bool {
+        self.expires_at
+            .map(|exp| chrono::Utc::now().timestamp() >= exp - margin_secs)
+            .unwrap_or(true)
     }
 
     /// Keep `prior` when an incremental code exchange omitted `refresh_token`.
@@ -96,6 +97,15 @@ impl TokenCache {
         if self.refresh_token.is_none() {
             self.refresh_token = prior;
         }
+    }
+}
+
+/// Map a shared OAuth error into this crate's error type.
+pub(crate) fn oauth_error(e: void_core::oauth::OAuthError) -> GmailError {
+    match e {
+        void_core::oauth::OAuthError::Decode(msg) => GmailError::Parse(msg),
+        void_core::oauth::OAuthError::Io(e) => GmailError::Io(e),
+        void_core::oauth::OAuthError::Auth(msg) => GmailError::Auth(msg),
     }
 }
 
@@ -142,8 +152,17 @@ pub fn scopes_with_settings() -> String {
     format!("{GMAIL_BASE_SCOPES} {GMAIL_SETTINGS_BASIC}")
 }
 
+/// Base scopes plus [`MAIL_SCOPE`], for a connection with IMAP IDLE push.
+pub fn scopes_with_push() -> String {
+    format!("{GMAIL_BASE_SCOPES} {MAIL_SCOPE}")
+}
+
 /// Run the full OAuth2 installed-app flow: open browser, listen on localhost
 /// for the redirect, exchange code for tokens, and return the token cache.
+///
+/// The request carries a random `state` and a PKCE (S256) challenge, so a
+/// redirect forged by another local page (login CSRF) is rejected; the
+/// listener skips browser noise and gives up after three minutes.
 pub async fn authorize_interactive(
     creds: &InstalledCredentials,
     custom_scopes: Option<&str>,
@@ -154,64 +173,56 @@ pub async fn authorize_interactive(
     info!(port, "starting OAuth flow");
     let redirect_uri = format!("http://127.0.0.1:{port}");
     let scopes = custom_scopes.unwrap_or(GMAIL_BASE_SCOPES);
+    let state = void_core::oauth::random_state();
+    let pkce = void_core::oauth::Pkce::new();
 
-    let auth_url = format!(
-        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&include_granted_scopes=true",
-        creds.auth_uri,
-        urlencoding::encode(&creds.client_id),
-        urlencoding::encode(&redirect_uri),
-        urlencoding::encode(scopes),
-    );
+    let auth_url = authorization_url(creds, &redirect_uri, scopes, &state, &pkce.challenge);
 
     eprintln!("\nOpening browser for Google authorization...");
     eprintln!("If it doesn't open, visit this URL manually:\n{auth_url}\n");
     open::that(&auth_url).ok();
 
-    let code = wait_for_auth_code(&listener)?;
+    // The wait blocks on the socket: keep it off the async workers.
+    let code = tokio::task::spawn_blocking(move || wait_for_auth_code(&listener, &state))
+        .await
+        .map_err(|e| GmailError::Auth(format!("redirect listener failed: {e}")))??;
     debug!(code_len = code.len(), "authorization code received");
 
-    let tokens = exchange_code_for_tokens(creds, &code, &redirect_uri).await?;
+    let tokens = exchange_code_for_tokens(creds, &code, &redirect_uri, &pkce.verifier).await?;
     info!("token exchange successful");
     Ok(tokens)
 }
 
-/// Block until the OAuth redirect hits our local server, extract the `code` param.
-fn wait_for_auth_code(listener: &TcpListener) -> Result<String, GmailError> {
-    let (mut stream, _) = listener
-        .accept()
-        .map_err(|e| GmailError::Auth(format!("failed to accept connection: {e}")))?;
-    let mut reader = std::io::BufReader::new(&stream);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+fn authorization_url(
+    creds: &InstalledCredentials,
+    redirect_uri: &str,
+    scopes: &str,
+    state: &str,
+    code_challenge: &str,
+) -> String {
+    format!(
+        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&include_granted_scopes=true&state={}&code_challenge={}&code_challenge_method=S256",
+        creds.auth_uri,
+        urlencoding::encode(&creds.client_id),
+        urlencoding::encode(redirect_uri),
+        urlencoding::encode(scopes),
+        urlencoding::encode(state),
+        urlencoding::encode(code_challenge),
+    )
+}
 
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| GmailError::Auth("malformed HTTP request from redirect".into()))?;
-
-    let code = url::Url::parse(&format!("http://localhost{path}"))
-        .ok()
-        .and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k == "code")
-                .map(|(_, v)| v.to_string())
-        })
-        .ok_or_else(|| {
-            GmailError::Auth(
-                "no authorization code found in redirect (did you deny access?)".into(),
-            )
-        })?;
-    debug!(code_len = code.len(), "authorization code extracted");
-
-    let body = "<!DOCTYPE html><html><body><h2>Authorization successful!</h2>\
-                <p>You can close this tab and return to your terminal.</p></body></html>";
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes()).ok();
-
-    Ok(code)
+/// Serve the loopback port until the redirect carrying `expected_state`
+/// arrives and return its `code` (shared implementation in `void_core`).
+fn wait_for_auth_code(listener: &TcpListener, expected_state: &str) -> Result<String, GmailError> {
+    void_core::oauth::wait_for_redirect(
+        listener,
+        void_core::oauth::RedirectWait {
+            provider: "Google",
+            expected_state,
+            timeout: void_core::oauth::DEFAULT_REDIRECT_TIMEOUT,
+        },
+    )
+    .map_err(oauth_error)
 }
 
 /// Exchange the authorization code for access + refresh tokens.
@@ -219,6 +230,7 @@ async fn exchange_code_for_tokens(
     creds: &InstalledCredentials,
     code: &str,
     redirect_uri: &str,
+    code_verifier: &str,
 ) -> Result<TokenCache, GmailError> {
     let http = crate::api::build_http_client();
     let resp = http
@@ -229,40 +241,106 @@ async fn exchange_code_for_tokens(
             ("client_secret", &creds.client_secret),
             ("redirect_uri", redirect_uri),
             ("grant_type", "authorization_code"),
+            ("code_verifier", code_verifier),
         ])
         .send()
         .await?;
+    let body = token_endpoint_body(resp, "token exchange failed").await?;
+    let mut tokens = token_cache_from(&body, "token response")?;
+    tokens.refresh_token = body["refresh_token"].as_str().map(str::to_string);
+    Ok(tokens)
+}
 
+/// The JSON body of a token-endpoint answer, or an error carrying Google's
+/// `error: error_description` for a non-2xx answer.
+async fn token_endpoint_body(
+    resp: reqwest::Response,
+    context: &str,
+) -> Result<serde_json::Value, GmailError> {
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await?;
-
+    let text = resp.text().await?;
     if !status.is_success() {
         return Err(GmailError::Auth(format!(
-            "token exchange failed ({}): {}",
-            status,
-            body.get("error_description")
-                .or(body.get("error"))
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| body.to_string())
+            "{context} ({status}): {}",
+            crate::error::google_error_message(&text)
         )));
     }
+    serde_json::from_str(&text).map_err(|e| GmailError::Parse(e.to_string()))
+}
 
+fn token_cache_from(body: &serde_json::Value, what: &str) -> Result<TokenCache, GmailError> {
     let access_token = body["access_token"]
         .as_str()
-        .ok_or_else(|| GmailError::Auth("no access_token in token response".into()))?
+        .ok_or_else(|| GmailError::Auth(format!("no access_token in {what}")))?
         .to_string();
-    let refresh_token = body["refresh_token"].as_str().map(|s| s.to_string());
     let expires_in = body["expires_in"].as_i64().unwrap_or(3600);
-    let expires_at = chrono::Utc::now().timestamp() + expires_in;
-
     Ok(TokenCache {
         access_token,
-        refresh_token,
-        expires_at: Some(expires_at),
+        refresh_token: None,
+        expires_at: Some(chrono::Utc::now().timestamp() + expires_in),
     })
 }
 
+/// A usable access token for `connection_id`: the cached one, or a refreshed
+/// one (written back to the cache) when it expires within a minute.
+///
+/// The one place Gmail and Calendar refresh Google tokens.
+pub async fn fresh_access_token(
+    store_path: &Path,
+    connection_id: &str,
+    credentials_file: Option<&str>,
+) -> Result<String, GmailError> {
+    let http = crate::api::build_http_client();
+    Ok(
+        fresh_token(&http, store_path, connection_id, credentials_file)
+            .await?
+            .access_token,
+    )
+}
+
+/// [`fresh_access_token`], returning the whole cache entry (with its
+/// expiry) and reusing the caller's HTTP client for a refresh.
+pub async fn fresh_token(
+    http: &reqwest::Client,
+    store_path: &Path,
+    connection_id: &str,
+    credentials_file: Option<&str>,
+) -> Result<TokenCache, GmailError> {
+    let token_path = token_cache_path(store_path, connection_id);
+    fresh_token_at(http, &token_path, connection_id, credentials_file).await
+}
+
+/// [`fresh_token`] for the token cache at `token_path` (Calendar keeps its
+/// own file, see `void_calendar::connector::calendar_token_path`).
+pub async fn fresh_token_at(
+    http: &reqwest::Client,
+    token_path: &Path,
+    connection_id: &str,
+    credentials_file: Option<&str>,
+) -> Result<TokenCache, GmailError> {
+    let token_path = token_path.to_path_buf();
+    let cache = TokenCache::load(&token_path)?;
+    if !cache.expires_within(60) {
+        debug!(connection_id, "token fresh, reusing");
+        return Ok(cache);
+    }
+    debug!(connection_id, "refreshing access token");
+    let Some(refresh_token) = cache.refresh_token.clone() else {
+        return Err(GmailError::Auth(
+            "token expired and no refresh token available. Run `void setup`".into(),
+        ));
+    };
+    let creds = load_client_credentials(credentials_file)?;
+    let cache = refresh_access_token(http, &creds, &refresh_token).await?;
+    cache.save(&token_path)?;
+    Ok(cache)
+}
+
 /// Refresh the access token using the refresh token.
+///
+/// A rejected refresh (revoked or expired grant) says so and points at
+/// `void setup`, instead of a bare "no access_token". Google does not rotate
+/// refresh tokens today, but a returned one replaces the old.
 pub async fn refresh_access_token(
     http: &reqwest::Client,
     creds: &InstalledCredentials,
@@ -278,21 +356,22 @@ pub async fn refresh_access_token(
         ])
         .send()
         .await?;
-
-    let body: serde_json::Value = resp.json().await?;
-    let access_token = body["access_token"]
-        .as_str()
-        .ok_or_else(|| GmailError::Auth("no access_token in refresh response".into()))?
-        .to_string();
-
-    let expires_in = body["expires_in"].as_i64().unwrap_or(3600);
-    let expires_at = chrono::Utc::now().timestamp() + expires_in;
-
-    Ok(TokenCache {
-        access_token,
-        refresh_token: Some(refresh_token.to_string()),
-        expires_at: Some(expires_at),
-    })
+    let body = token_endpoint_body(resp, "Google token refresh failed")
+        .await
+        .map_err(|e| match e {
+            GmailError::Auth(msg) => {
+                GmailError::Auth(format!("{msg} — run `void setup` to re-authenticate"))
+            }
+            other => other,
+        })?;
+    let mut tokens = token_cache_from(&body, "refresh response")?;
+    tokens.refresh_token = Some(
+        body["refresh_token"]
+            .as_str()
+            .unwrap_or(refresh_token)
+            .to_string(),
+    );
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -305,6 +384,15 @@ mod tests {
         assert!(scopes().contains("gmail.readonly"));
         assert!(scopes().contains("gmail.send"));
         assert!(scopes().contains("gmail.modify"));
+    }
+
+    #[test]
+    fn mail_scope_is_requested_only_with_push() {
+        assert!(!scopes().contains(MAIL_SCOPE));
+        assert!(!scopes_with_settings().contains(MAIL_SCOPE));
+        let push = scopes_with_push();
+        assert!(push.contains(MAIL_SCOPE));
+        assert!(push.contains("gmail.modify"));
     }
 
     #[test]
@@ -356,6 +444,152 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn creds(token_uri: &str) -> InstalledCredentials {
+        InstalledCredentials {
+            client_id: "cid".into(),
+            client_secret: "secret".into(),
+            auth_uri: "https://accounts.example/auth".into(),
+            token_uri: token_uri.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_rejection_keeps_googles_reason_and_points_at_setup() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "Token has been expired or revoked."
+            })))
+            .mount(&server)
+            .await;
+        let err = refresh_access_token(
+            &crate::api::build_http_client(),
+            &creds(&server.uri()),
+            "1//rt",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("invalid_grant: Token has been expired or revoked."),
+            "{err}"
+        );
+        assert!(err.contains("void setup"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_a_rotated_refresh_token() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.new", "expires_in": 3599, "refresh_token": "1//rotated"
+            })))
+            .mount(&server)
+            .await;
+        let http = crate::api::build_http_client();
+        let tokens = refresh_access_token(&http, &creds(&server.uri()), "1//old")
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "ya29.new");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("1//rotated"));
+    }
+
+    fn write_creds(dir: &std::path::Path, token_uri: &str) -> String {
+        let path = dir.join("creds.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"installed": {
+                "client_id": "cid", "client_secret": "s",
+                "auth_uri": "https://accounts.example/auth", "token_uri": token_uri}})
+            .to_string(),
+        )
+        .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn fresh_token_refreshes_an_expired_token_and_rewrites_the_file() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.new", "expires_in": 3600})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let creds = write_creds(dir.path(), &server.uri());
+        let token_path = token_cache_path(dir.path(), "g");
+        TokenCache {
+            access_token: "ya29.old".into(),
+            refresh_token: Some("1//r".into()),
+            expires_at: Some(0),
+        }
+        .save(&token_path)
+        .unwrap();
+        let http = crate::api::build_http_client();
+        let fresh = fresh_token(&http, dir.path(), "g", Some(&creds))
+            .await
+            .unwrap();
+        assert_eq!(fresh.access_token, "ya29.new");
+        let on_disk = TokenCache::load(&token_path).unwrap();
+        assert_eq!(on_disk.access_token, "ya29.new");
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("1//r"));
+        // Now fresh: served from the file, no second request (expect(1)).
+        fresh_token(&http, dir.path(), "g", Some(&creds))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_token_without_refresh_token_points_at_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        TokenCache {
+            access_token: "ya29.old".into(),
+            refresh_token: None,
+            expires_at: Some(0),
+        }
+        .save(&token_cache_path(dir.path(), "g"))
+        .unwrap();
+        let err = fresh_access_token(dir.path(), "g", None).await.unwrap_err();
+        assert!(err.to_string().contains("void setup"), "{err}");
+    }
+
+    #[test]
+    fn authorization_url_carries_state_and_pkce() {
+        let url = authorization_url(&creds("x"), "http://127.0.0.1:1", "s", "st-1", "chal");
+        assert!(url.contains("&state=st-1"));
+        assert!(url.contains("&code_challenge=chal&code_challenge_method=S256"));
+    }
+
+    #[test]
+    fn stray_requests_are_skipped_and_a_forged_redirect_is_rejected() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let browser = std::thread::spawn(move || {
+            let send = |path: &str| {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+                    .unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).ok();
+                out
+            };
+            send("/favicon.ico");
+            send("/?code=ATTACKER_CODE&state=guess")
+        });
+        let err = wait_for_auth_code(&listener, "real-state").unwrap_err();
+        assert!(err.to_string().contains("state mismatch"), "{err}");
+        assert!(browser.join().unwrap().contains("400"));
+    }
+
     #[test]
     fn token_cache_path_joins_connection_id() {
         let store_dir = std::env::temp_dir().join("void-store");
@@ -372,10 +606,7 @@ mod tests {
         let err = TokenCache::load(&path).unwrap_err();
         match err {
             GmailError::Auth(msg) => {
-                assert!(
-                    msg.contains("failed to read token cache"),
-                    "unexpected message: {msg}"
-                );
+                assert!(msg.contains("void setup"), "unexpected message: {msg}");
             }
             other => panic!("expected Auth error, got {other:?}"),
         }

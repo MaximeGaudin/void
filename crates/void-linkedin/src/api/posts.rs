@@ -204,15 +204,15 @@ impl UnipileClient {
         }
 
         let resp = self
-            .http
-            .post(self.url(&path))
-            .header("X-API-KEY", &self.api_key)
-            .header("accept", "application/json")
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| LinkedInError::Connection(e.to_string()))?;
+            .send(
+                self.http
+                    .post(self.url(&path))
+                    .header("X-API-KEY", &self.api_key)
+                    .header("accept", "application/json")
+                    .header("content-type", "application/json")
+                    .json(&body),
+            )
+            .await?;
 
         super::UnipileClient::parse_send_response(resp, "send post comment").await
     }

@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use tracing::{debug, info};
 
-const SLACK_API_BASE: &str = "https://slack.com/api";
+pub(crate) const SLACK_API_BASE: &str = "https://slack.com/api";
 
 const EXPECTED_USER_EVENTS: &[&str] = &[
     "message.channels",
@@ -16,6 +16,16 @@ const EXPECTED_USER_EVENTS: &[&str] = &[
     "message.im",
     "message.mpim",
 ];
+
+/// Events that keep the live user directory current (SLK-12). Slack only
+/// accepts them when the app holds the `users:read` user scope, which `void
+/// setup` asks for (and `users.list` needs anyway); they are added only when
+/// the exported manifest shows that scope, and dropped again if Slack still
+/// refuses the update, so they can never block the message-event repair.
+const DIRECTORY_USER_EVENTS: &[&str] = &["user_change", "team_join"];
+
+/// User scope required by [`DIRECTORY_USER_EVENTS`].
+const DIRECTORY_EVENTS_SCOPE: &str = "users:read";
 
 // ---------------------------------------------------------------------------
 // Low-level Slack API calls
@@ -124,6 +134,14 @@ pub(crate) async fn update_manifest_with_url(
     Ok(())
 }
 
+/// HTTP client for the tooling / manifest API, with the same kind of limits
+/// as the Web API client: a stalled call must fail, not hang sync startup.
+fn manifest_http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(void_core::http::client_builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?)
+}
+
 // ---------------------------------------------------------------------------
 // Manifest patching
 // ---------------------------------------------------------------------------
@@ -147,7 +165,8 @@ pub(crate) fn has_expected_events(manifest: &serde_json::Value) -> bool {
         .all(|expected| events.iter().any(|e| e.as_str() == Some(expected)))
 }
 
-/// Patch the manifest in-place to include the expected user events.
+/// Patch the manifest in-place to include the expected user events, keeping
+/// any other subscribed event.
 pub(crate) fn patch_event_subscriptions(manifest: &mut serde_json::Value) {
     let settings = manifest.as_object_mut().and_then(|m| {
         m.entry("settings")
@@ -162,12 +181,51 @@ pub(crate) fn patch_event_subscriptions(manifest: &mut serde_json::Value) {
         .or_insert_with(|| serde_json::json!({}));
 
     if let Some(obj) = event_subs.as_object_mut() {
-        let events: Vec<serde_json::Value> = EXPECTED_USER_EVENTS
-            .iter()
-            .map(|e| serde_json::Value::String(e.to_string()))
-            .collect();
+        // Add the events void needs to whatever the app already subscribes
+        // to; never drop the others.
+        let mut events: Vec<serde_json::Value> = obj
+            .get("user_events")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for expected in EXPECTED_USER_EVENTS {
+            if !events.iter().any(|e| e.as_str() == Some(expected)) {
+                events.push(serde_json::Value::String(expected.to_string()));
+            }
+        }
         obj.insert("user_events".to_string(), serde_json::Value::Array(events));
     }
+}
+
+/// Whether the manifest grants `scope` to user tokens
+/// (`oauth_config.scopes.user`).
+pub(crate) fn grants_user_scope(manifest: &serde_json::Value, scope: &str) -> bool {
+    manifest
+        .pointer("/oauth_config/scopes/user")
+        .and_then(|v| v.as_array())
+        .is_some_and(|scopes| scopes.iter().any(|s| s.as_str() == Some(scope)))
+}
+
+/// Add [`DIRECTORY_USER_EVENTS`] to the user events when the app holds
+/// `users:read`. Returns whether the manifest changed.
+pub(crate) fn add_directory_events(manifest: &mut serde_json::Value) -> bool {
+    if !grants_user_scope(manifest, DIRECTORY_EVENTS_SCOPE) {
+        return false;
+    }
+    let Some(events) = manifest
+        .pointer_mut("/settings/event_subscriptions/user_events")
+        .and_then(|v| v.as_array_mut())
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for event in DIRECTORY_USER_EVENTS {
+        if !events.iter().any(|e| e.as_str() == Some(event)) {
+            events.push(serde_json::Value::String(event.to_string()));
+            changed = true;
+        }
+    }
+    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -184,16 +242,26 @@ pub(crate) fn patch_event_subscriptions(manifest: &mut serde_json::Value) {
 /// This is designed to be **non-fatal**: callers should log errors and
 /// continue with sync even if this fails.
 ///
-/// On success, `config_refresh_token` is updated when Slack rotates the token.
+/// `config_refresh_token` is updated as soon as Slack rotates the token, and
+/// `on_rotated` is called with the new refresh token **before** any other
+/// call: rotation invalidates the old token, so the new one must be saved
+/// even if the manifest export or update fails afterwards.
 /// On `invalid_refresh_token`, callers should reload from config and retry —
 /// the token is not cleared here because another process may have rotated it.
 pub async fn ensure_event_subscriptions(
     config_refresh_token: &mut Option<String>,
     app_id: &str,
     connection_id: &str,
+    on_rotated: &mut (dyn FnMut(&str) + Send),
 ) -> anyhow::Result<()> {
-    ensure_event_subscriptions_with_url(config_refresh_token, app_id, connection_id, SLACK_API_BASE)
-        .await
+    ensure_event_subscriptions_with_url(
+        config_refresh_token,
+        app_id,
+        connection_id,
+        SLACK_API_BASE,
+        on_rotated,
+    )
+    .await
 }
 
 pub(crate) async fn ensure_event_subscriptions_with_url(
@@ -201,12 +269,13 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
     app_id: &str,
     connection_id: &str,
     base_url: &str,
+    on_rotated: &mut (dyn FnMut(&str) + Send),
 ) -> anyhow::Result<()> {
     let Some(refresh_token) = config_refresh_token.clone() else {
         return Ok(());
     };
 
-    let http = reqwest::Client::new();
+    let http = manifest_http_client()?;
 
     debug!(connection_id, "rotating Slack config token");
     let rotated = match rotate_config_token_with_url(&http, base_url, &refresh_token).await {
@@ -224,6 +293,7 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
     };
 
     *config_refresh_token = Some(rotated.refresh_token.clone());
+    on_rotated(&rotated.refresh_token);
     debug!(connection_id, "saved rotated refresh token");
 
     debug!(connection_id, app_id, "exporting Slack app manifest");
@@ -231,7 +301,21 @@ pub(crate) async fn ensure_event_subscriptions_with_url(
 
     let events_present = has_expected_events(&manifest);
     patch_event_subscriptions(&mut manifest);
-    update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await?;
+    let required_only = manifest.clone();
+    if add_directory_events(&mut manifest) {
+        if let Err(e) =
+            update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await
+        {
+            info!(
+                connection_id,
+                "manifest update with user directory events refused ({e:#}); retrying without them"
+            );
+            update_manifest_with_url(&http, base_url, &rotated.token, app_id, &required_only)
+                .await?;
+        }
+    } else {
+        update_manifest_with_url(&http, base_url, &rotated.token, app_id, &manifest).await?;
+    }
 
     if events_present {
         void_core::status!(

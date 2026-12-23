@@ -3,10 +3,59 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
+use super::Database;
 use crate::config::conversation_matches_ignore;
 use crate::error::DbError;
+use crate::models::Conversation;
 
-pub(super) fn update_conversation_mute(
+impl Database {
+    pub fn update_conversation_mute(
+        &self,
+        conversation_id: &str,
+        is_muted: bool,
+    ) -> Result<bool, DbError> {
+        update_conversation_mute(&*self.conn()?, conversation_id, is_muted)
+    }
+
+    /// Remember each connection's `ignore_conversations` patterns, so that
+    /// [`upsert_conversation`](Self::upsert_conversation) mutes a matching
+    /// conversation the moment it is stored. The sync daemon calls this at
+    /// start and whenever `config.toml` changes, followed by
+    /// [`sync_ignore_conversations`](Self::sync_ignore_conversations) for the
+    /// rows that already exist. Connections absent from `rules` keep the
+    /// flag the connector passes.
+    pub fn set_ignore_patterns(&self, rules: std::collections::HashMap<String, Vec<String>>) {
+        if let Ok(mut guard) = self.ignore_patterns.write() {
+            *guard = rules;
+        }
+    }
+
+    /// Whether `conv` matches its connection's `ignore_conversations`
+    /// patterns, or `None` when the patterns of that connection are unknown.
+    pub(super) fn pattern_mute(&self, conv: &Conversation) -> Option<bool> {
+        let guard = self.ignore_patterns.read().ok()?;
+        let patterns = guard.get(&conv.connection_id)?;
+        Some(conversation_matches_ignore(
+            conv.name.as_deref(),
+            &conv.external_id,
+            patterns,
+        ))
+    }
+
+    /// Sync conversation mute flags from config ignore patterns for one
+    /// connection, in one transaction. Returns `(newly_muted, newly_unmuted)`.
+    pub fn sync_ignore_conversations(
+        &self,
+        connection_id: &str,
+        patterns: &[String],
+    ) -> Result<(usize, usize), DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            sync_ignore_conversations(conn, connection_id, patterns)
+        })
+    }
+}
+
+fn update_conversation_mute(
     conn: &Connection,
     conversation_id: &str,
     is_muted: bool,
@@ -22,26 +71,7 @@ pub(super) fn update_conversation_mute(
     Ok(updated > 0)
 }
 
-pub(super) fn set_mute_by_external_id(
-    conn: &Connection,
-    connection_id: &str,
-    external_id: &str,
-    is_muted: bool,
-) -> Result<bool, DbError> {
-    debug!(
-        connection_id,
-        external_id, is_muted, "setting mute by external_id"
-    );
-    let updated = conn.execute(
-        "UPDATE conversations SET is_muted = ?3 WHERE connection_id = ?1 AND external_id = ?2",
-        params![connection_id, external_id, is_muted as i32],
-    )?;
-    Ok(updated > 0)
-}
-
-/// Sync conversation mute flags from config ignore patterns for one connection.
-/// Returns `(newly_muted, newly_unmuted)` counts.
-pub(super) fn sync_ignore_conversations(
+fn sync_ignore_conversations(
     conn: &Connection,
     connection_id: &str,
     patterns: &[String],
@@ -85,115 +115,260 @@ pub(super) fn sync_ignore_conversations(
     Ok((newly_muted, newly_unmuted))
 }
 
-/// Auto-mute conversations whose name or external_id matches any of the given
-/// patterns (case-insensitive substring match). Only affects non-muted
-/// conversations for the specified connection. Returns the number of newly muted
-/// conversations.
-#[allow(dead_code)]
-pub(super) fn auto_mute_matching_conversations(
-    conn: &Connection,
-    connection_id: &str,
-    patterns: &[String],
-) -> Result<usize, DbError> {
-    if patterns.is_empty() {
-        return Ok(0);
+impl Database {
+    pub fn list_sync_states(&self) -> Result<Vec<(String, String, String)>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT connection_id, key, value FROM sync_state ORDER BY connection_id, key",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    let mut sql = String::from(
-        "UPDATE conversations SET is_muted = 1
-         WHERE connection_id = ?1 AND is_muted = 0 AND (",
-    );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> =
-        vec![Box::new(connection_id.to_string())];
-
-    for (i, pattern) in patterns.iter().enumerate() {
-        if i > 0 {
-            sql.push_str(" OR ");
-        }
-        let like = format!("%{}%", pattern.to_lowercase());
-        let idx = param_values.len() + 1;
-        sql.push_str(&format!(
-            "LOWER(COALESCE(name, '')) LIKE ?{idx} OR LOWER(external_id) LIKE ?{idx}"
-        ));
-        param_values.push(Box::new(like));
+    pub fn get_sync_state(
+        &self,
+        connection_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.conn()?
+            .query_row(
+                "SELECT value FROM sync_state WHERE connection_id = ?1 AND key = ?2",
+                params![connection_id, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
-    sql.push(')');
 
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let updated = stmt.execute(params_ref.as_slice())?;
-
-    if updated > 0 {
-        debug!(
-            connection_id,
-            count = updated,
-            "auto-muted conversations matching ignore patterns"
-        );
-    }
-    Ok(updated)
-}
-
-pub(super) fn list_sync_states(
-    conn: &Connection,
-) -> Result<Vec<(String, String, String)>, DbError> {
-    let mut stmt = conn
-        .prepare("SELECT connection_id, key, value FROM sync_state ORDER BY connection_id, key")?;
-    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-}
-
-pub(super) fn get_sync_state(
-    conn: &Connection,
-    connection_id: &str,
-    key: &str,
-) -> Result<Option<String>, DbError> {
-    conn.query_row(
-        "SELECT value FROM sync_state WHERE connection_id = ?1 AND key = ?2",
-        params![connection_id, key],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
-pub(super) fn set_sync_state(
-    conn: &Connection,
-    connection_id: &str,
-    key: &str,
-    value: &str,
-) -> Result<(), DbError> {
-    debug!(connection_id, key, "setting sync state");
-    conn.execute(
-        "INSERT INTO sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)
+    pub fn set_sync_state(
+        &self,
+        connection_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), DbError> {
+        debug!(connection_id, key, "setting sync state");
+        self.conn()?.execute(
+            "INSERT INTO sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)
          ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value",
-        params![connection_id, key, value],
-    )?;
-    Ok(())
+            params![connection_id, key, value],
+        )?;
+        Ok(())
+    }
 }
 
-pub(super) fn rename_connection(
-    conn: &Connection,
-    old_id: &str,
-    new_id: &str,
-) -> Result<(), DbError> {
-    // Temporarily disable FKs: we update conversation ids first, which orphans
-    // messages; then we update messages. With FKs on, the order would violate.
-    conn.execute("PRAGMA foreign_keys = OFF", [])?;
-    conn.execute(
-        "UPDATE sync_state SET connection_id = ?2 WHERE connection_id = ?1",
-        params![old_id, new_id],
+/// Rewrite a stored id that embeds the connection id `old` so that it embeds `new`.
+///
+/// Connectors build ids in two shapes: `{connection_id}-{native}` (most ids,
+/// Gmail `context_id`s, calendar event ids) and `{prefix}_{connection_id}_{native}`
+/// or `{prefix}_{connection_id}-{native}` (Telegram/Reddit/LinkedIn/... external
+/// ids, WhatsApp and iMessage ids). Only that leading occurrence is replaced, never
+/// an occurrence inside the native part. Returns `None` when `value` does not embed
+/// `old` in one of those shapes.
+pub(crate) fn rewrite_connection_in_id(value: &str, old: &str, new: &str) -> Option<String> {
+    if let Some(rest) = value.strip_prefix(old) {
+        if rest.starts_with('-') {
+            return Some(format!("{new}{rest}"));
+        }
+    }
+    let (prefix, rest) = value.split_once('_')?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let tail = rest.strip_prefix(old)?;
+    if tail.starts_with('_') || tail.starts_with('-') {
+        return Some(format!("{prefix}_{new}{tail}"));
+    }
+    None
+}
+
+fn rewrite_opt(value: Option<String>, old: &str, new: &str) -> Option<String> {
+    value.map(|v| rewrite_connection_in_id(&v, old, new).unwrap_or(v))
+}
+
+fn rewrite_or_keep(value: String, old: &str, new: &str) -> String {
+    rewrite_connection_in_id(&value, old, new).unwrap_or(value)
+}
+
+/// Rename a connection everywhere in the database, atomically.
+///
+/// Rewrites `connection_id` and every id that embeds it (see
+/// [`rewrite_connection_in_id`]) in `sync_state`, `conversations`, `messages`
+/// (`id`, `conversation_id`, `external_id`, `context_id`, `reply_to_id`),
+/// `events`, `snoozes` and `hook_logs.message_id`. Runs in one `BEGIN IMMEDIATE`
+/// transaction with deferred foreign keys: on any error nothing is changed.
+/// Refuses to rename onto a connection id that already has rows.
+impl Database {
+    pub fn rename_connection(&self, old_id: &str, new_id: &str) -> Result<(), DbError> {
+        let guard = self.conn()?;
+        let conn: &Connection = &guard;
+        if old_id == new_id {
+            return Ok(());
+        }
+        if new_id.is_empty() {
+            return Err(DbError::Other("new connection id is empty".into()));
+        }
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+
+        for table in [
+            "sync_state",
+            "conversations",
+            "messages",
+            "events",
+            "snoozes",
+        ] {
+            let in_use: bool = tx.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE connection_id = ?1)"),
+                params![new_id],
+                |row| row.get(0),
+            )?;
+            if in_use {
+                return Err(DbError::Other(format!(
+                "cannot rename connection '{old_id}' to '{new_id}': '{new_id}' already has data in the database"
+            )));
+            }
+        }
+
+        tx.execute(
+            "UPDATE sync_state SET connection_id = ?2 WHERE connection_id = ?1",
+            params![old_id, new_id],
+        )?;
+
+        // conversations
+        let rows: Vec<(i64, String, String)> = tx
+            .prepare("SELECT rowid, id, external_id FROM conversations WHERE connection_id = ?1")?
+            .query_map(params![old_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        {
+            let mut upd = tx.prepare(
+            "UPDATE conversations SET connection_id = ?2, id = ?3, external_id = ?4 WHERE rowid = ?1",
+        )?;
+            for (rowid, id, ext) in rows {
+                upd.execute(params![
+                    rowid,
+                    new_id,
+                    rewrite_or_keep(id, old_id, new_id),
+                    rewrite_or_keep(ext, old_id, new_id)
+                ])?;
+            }
+        }
+
+        // messages (keep an old -> new id map for hook_logs)
+        tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS rename_msg_map (old TEXT PRIMARY KEY, new TEXT NOT NULL);
+         DELETE FROM temp.rename_msg_map;",
     )?;
-    conn.execute(
-        "UPDATE conversations SET connection_id = ?2, id = REPLACE(id, ?1, ?2) WHERE connection_id = ?1",
-        params![old_id, new_id],
-    )?;
-    conn.execute(
-        "UPDATE messages SET connection_id = ?2, id = REPLACE(id, ?1, ?2), conversation_id = REPLACE(conversation_id, ?1, ?2) WHERE connection_id = ?1",
-        params![old_id, new_id],
-    )?;
-    conn.execute("PRAGMA foreign_keys = ON", [])?;
-    Ok(())
+        type MsgRow = (i64, String, String, String, Option<String>, Option<String>);
+        let rows: Vec<MsgRow> = tx
+            .prepare(
+                "SELECT rowid, id, conversation_id, external_id, context_id, reply_to_id
+             FROM messages WHERE connection_id = ?1",
+            )?
+            .query_map(params![old_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE messages SET connection_id = ?2, id = ?3, conversation_id = ?4,
+                 external_id = ?5, context_id = ?6, reply_to_id = ?7
+             WHERE rowid = ?1",
+            )?;
+            let mut map =
+                tx.prepare("INSERT INTO temp.rename_msg_map (old, new) VALUES (?1, ?2)")?;
+            for (rowid, id, conv_id, ext, ctx, reply) in rows {
+                let new_msg_id = rewrite_or_keep(id.clone(), old_id, new_id);
+                if new_msg_id != id {
+                    map.execute(params![id, new_msg_id])?;
+                }
+                upd.execute(params![
+                    rowid,
+                    new_id,
+                    new_msg_id,
+                    rewrite_or_keep(conv_id, old_id, new_id),
+                    rewrite_or_keep(ext, old_id, new_id),
+                    rewrite_opt(ctx, old_id, new_id),
+                    rewrite_opt(reply, old_id, new_id)
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE hook_logs
+         SET message_id = (SELECT new FROM temp.rename_msg_map WHERE old = hook_logs.message_id)
+         WHERE message_id IN (SELECT old FROM temp.rename_msg_map)",
+            [],
+        )?;
+        tx.execute_batch("DROP TABLE temp.rename_msg_map")?;
+
+        // events
+        let rows: Vec<(i64, String, String)> = tx
+            .prepare("SELECT rowid, id, external_id FROM events WHERE connection_id = ?1")?
+            .query_map(params![old_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE events SET connection_id = ?2, id = ?3, external_id = ?4 WHERE rowid = ?1",
+            )?;
+            for (rowid, id, ext) in rows {
+                upd.execute(params![
+                    rowid,
+                    new_id,
+                    rewrite_or_keep(id, old_id, new_id),
+                    rewrite_or_keep(ext, old_id, new_id)
+                ])?;
+            }
+        }
+
+        // snoozes: group_key is `msg:{message_id}` or `ctx:{context_id}`
+        type SnoozeRow = (String, String, String, Option<String>);
+        let rows: Vec<SnoozeRow> = tx
+            .prepare(
+                "SELECT group_key, message_id, conversation_id, context_id
+             FROM snoozes WHERE connection_id = ?1",
+            )?
+            .query_map(params![old_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE snoozes SET group_key = ?2, connection_id = ?3, message_id = ?4,
+                 conversation_id = ?5, context_id = ?6
+             WHERE group_key = ?1",
+            )?;
+            for (key, msg_id, conv_id, ctx) in rows {
+                let new_key = match key.split_once(':') {
+                    Some((kind, rest)) => {
+                        format!(
+                            "{kind}:{}",
+                            rewrite_or_keep(rest.to_string(), old_id, new_id)
+                        )
+                    }
+                    None => key.clone(),
+                };
+                upd.execute(params![
+                    key,
+                    new_key,
+                    new_id,
+                    rewrite_or_keep(msg_id, old_id, new_id),
+                    rewrite_or_keep(conv_id, old_id, new_id),
+                    rewrite_opt(ctx, old_id, new_id)
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        debug!(old_id, new_id, "renamed connection");
+        Ok(())
+    }
 }
 
 /// WhatsApp sync briefly stored messages under the account JID instead of the
@@ -206,8 +381,7 @@ pub(super) fn migrate_whatsapp_jid_connections(conn: &Connection) -> Result<(), 
     )?;
     let jid_ids: Vec<String> = stmt
         .query_map([], |row| row.get(0))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
     if jid_ids.is_empty() {
         return Ok(());
     }
@@ -221,8 +395,7 @@ pub(super) fn migrate_whatsapp_jid_connections(conn: &Connection) -> Result<(), 
              ) WHERE instr(connection_id, '@') = 0",
         )?
         .query_map([], |row| row.get(0))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
     canonical_ids.sort();
     canonical_ids.dedup();
 
@@ -244,7 +417,9 @@ pub(super) fn migrate_whatsapp_jid_connections(conn: &Connection) -> Result<(), 
 /// Like `rename_connection`, but drops rows whose target id already exists.
 fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<(), DbError> {
     debug!(old_id, new_id, "merging WhatsApp JID connection id");
-    conn.execute("PRAGMA foreign_keys = OFF", [])?;
+    // Runs inside the migration transaction, where `PRAGMA foreign_keys` is a
+    // no-op: defer the checks to commit instead.
+    conn.execute_batch("PRAGMA defer_foreign_keys = ON")?;
 
     let mut stmt = conn
         .prepare("SELECT id, conversation_id, context_id FROM messages WHERE connection_id = ?1")?;
@@ -252,8 +427,7 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
         .query_map(params![old_id], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     for (msg_id, conv_id, context_id) in rows {
         let new_msg_id = msg_id.replace(old_id, new_id);
@@ -266,7 +440,8 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
                 params![new_msg_id],
                 |_| Ok(()),
             )
-            .is_ok();
+            .optional()?
+            .is_some();
 
         if target_exists {
             conn.execute("DELETE FROM messages WHERE id = ?1", params![msg_id])?;
@@ -281,8 +456,7 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
     let mut stmt = conn.prepare("SELECT id FROM conversations WHERE connection_id = ?1")?;
     let conv_ids: Vec<String> = stmt
         .query_map(params![old_id], |row| row.get(0))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     for conv_id in conv_ids {
         let new_conv_id = conv_id.replace(old_id, new_id);
@@ -292,7 +466,8 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
                 params![new_conv_id],
                 |_| Ok(()),
             )
-            .is_ok();
+            .optional()?
+            .is_some();
 
         if target_exists {
             conn.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
@@ -308,6 +483,5 @@ fn merge_connection_id(conn: &Connection, old_id: &str, new_id: &str) -> Result<
         "UPDATE sync_state SET connection_id = ?2 WHERE connection_id = ?1",
         params![old_id, new_id],
     )?;
-    conn.execute("PRAGMA foreign_keys = ON", [])?;
     Ok(())
 }

@@ -1,0 +1,691 @@
+//! Tests for the sync loop, over a synthetic `chat.db` and an in-memory store.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+use void_core::db::Database;
+
+use super::super::store::APPLE_EPOCH_OFFSET;
+use super::super::test_fixtures::{add_chat, add_handle, join_chat, make_chat_db};
+use super::*;
+
+const CONN: &str = "im";
+
+/// Apple nanosecond timestamp for a Unix time.
+fn apple_ns(unix: i64) -> i64 {
+    (unix - APPLE_EPOCH_OFFSET) * 1_000_000_000
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    conn: rusqlite::Connection,
+    chat: i64,
+    handle: i64,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let conn = make_chat_db(&path);
+    let handle = add_handle(&conn, "+15551234567");
+    let chat = add_chat(&conn, "iMessage;-;+15551234567", 45, "+15551234567", None);
+    Fixture {
+        _dir: dir,
+        path,
+        conn,
+        chat,
+        handle,
+    }
+}
+
+impl Fixture {
+    fn add_message(&self, rowid: i64, unix: i64, text: &str) {
+        self.conn
+            .execute(
+                "INSERT INTO message (ROWID, guid, text, handle_id, service, date)
+                 VALUES (?1, ?2, ?3, ?4, 'iMessage', ?5)",
+                rusqlite::params![
+                    rowid,
+                    format!("g{rowid}"),
+                    text,
+                    self.handle,
+                    apple_ns(unix)
+                ],
+            )
+            .unwrap();
+        join_chat(&self.conn, self.chat, rowid);
+    }
+}
+
+fn stored(db: &Database, rowid: i64) -> bool {
+    db.message_exists(CONN, &format!("imessage_{CONN}_g{rowid}"))
+        .unwrap()
+}
+
+async fn poll(db: &Arc<Database>, path: &Path, backfill_days: u64) -> usize {
+    poll_once(db, CONN, path, backfill_days, &CancellationToken::new())
+        .await
+        .unwrap()
+}
+
+/// The first sync must not import the whole history: only the backfill
+/// window (IMSG-03).
+#[tokio::test]
+async fn first_sync_skips_rows_older_than_the_backfill_window() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    let two_years = 2 * 365 * 86_400;
+    f.add_message(1, now - two_years, "ancient");
+    f.add_message(2, now - two_years + 60, "ancient too");
+    f.add_message(3, now - 3_600, "recent");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    assert!(!stored(&db, 1));
+    assert!(!stored(&db, 2));
+    assert!(stored(&db, 3));
+}
+
+/// An old row inserted late (iCloud download) must not hide recent rows
+/// with lower ROWIDs.
+#[tokio::test]
+async fn first_sync_starts_at_the_first_recent_row_not_after_the_last_old_one() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 400 * 86_400, "old");
+    f.add_message(2, now - 60, "recent");
+    f.add_message(3, now - 400 * 86_400, "old, downloaded later");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    assert!(!stored(&db, 1));
+    assert!(stored(&db, 2));
+}
+
+#[tokio::test]
+async fn first_sync_on_a_store_with_nothing_recent_starts_at_the_end() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 400 * 86_400, "old");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    assert_eq!(poll(&db, &f.path, 15).await, 0);
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(1));
+
+    // Later rows are picked up from there.
+    f.add_message(2, now, "new");
+    poll(&db, &f.path, 15).await;
+    assert!(stored(&db, 2));
+}
+
+#[tokio::test]
+async fn polling_twice_is_a_no_op() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now, "one");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    assert_eq!(poll(&db, &f.path, 15).await, 1);
+    assert_eq!(poll(&db, &f.path, 15).await, 0);
+    assert!(stored(&db, 1));
+}
+
+/// A large catch-up is split in batches and checks cancellation between
+/// them: a cancelled sync returns without reading anything.
+#[tokio::test]
+async fn cancelled_poll_returns_promptly_without_reading() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=(BATCH_SIZE as i64 + 5) {
+        f.add_message(rowid, now, "bulk");
+    }
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let read = poll_once(&db, CONN, &f.path, 15, &cancel).await.unwrap();
+
+    assert_eq!(read, 0);
+    assert!(!stored(&db, 1));
+}
+
+#[tokio::test]
+async fn catch_up_crosses_the_batch_boundary() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    let last = BATCH_SIZE as i64 + 1;
+    for rowid in 1..=last {
+        f.add_message(rowid, now, "bulk");
+    }
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    assert_eq!(poll(&db, &f.path, 15).await, last as usize);
+    assert!(stored(&db, last));
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(last));
+}
+
+/// A batch that fails to store must not be skipped: it is written in one
+/// transaction, so nothing of it lands, the cursor stays before it and the
+/// next pass stores it (IMSG-05, IMSG-03).
+#[tokio::test]
+async fn failed_batch_leaves_the_cursor_and_is_retried() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=4 {
+        f.add_message(rowid, now - 60, "m");
+    }
+    let db = Database::open_in_memory().unwrap();
+    save_cursor(&db, CONN, 0).unwrap();
+
+    let failing = |_: &Database, _: &[void_core::models::Message]| -> anyhow::Result<()> {
+        anyhow::bail!("database is locked")
+    };
+    assert!(poll_batch_with(&db, CONN, &f.path, 15, now, failing).is_err());
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(0));
+    assert!(!stored(&db, 1));
+
+    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 4);
+    assert!(stored(&db, 1) && stored(&db, 4));
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(4));
+}
+
+/// One write per batch: the messages of a pass reach the store in a single
+/// `upsert_messages` call.
+#[tokio::test]
+async fn a_batch_is_written_in_one_call() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    for rowid in 1..=5 {
+        f.add_message(rowid, now - 60, "m");
+    }
+    let db = Database::open_in_memory().unwrap();
+    save_cursor(&db, CONN, 0).unwrap();
+    let calls = std::sync::Mutex::new(Vec::new());
+    let counting = |db: &Database, msgs: &[void_core::models::Message]| -> anyhow::Result<()> {
+        calls.lock().unwrap().push(msgs.len());
+        db.upsert_messages(msgs)?;
+        Ok(())
+    };
+    assert_eq!(
+        poll_batch_with(&db, CONN, &f.path, 15, now, counting).unwrap(),
+        5
+    );
+    assert_eq!(*calls.lock().unwrap(), vec![5]);
+}
+
+/// A fresh row whose chat join is not written yet waits for the next pass
+/// instead of being filed under its handle.
+#[tokio::test]
+async fn fresh_row_without_chat_join_is_retried_not_misfiled() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, service, date)
+             VALUES (1, 'g1', 'just now', ?1, 'iMessage', ?2)",
+            rusqlite::params![f.handle, apple_ns(now)],
+        )
+        .unwrap();
+    let db = Database::open_in_memory().unwrap();
+    save_cursor(&db, CONN, 0).unwrap();
+
+    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 0);
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(0));
+
+    // Messages writes the join; the next pass files it under the chat.
+    join_chat(&f.conn, f.chat, 1);
+    assert_eq!(poll_batch(&db, CONN, &f.path, 15, now).unwrap(), 1);
+    let msg = db
+        .find_message_by_external_id(CONN, &format!("imessage_{CONN}_g1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        msg.conversation_id,
+        format!("im_{CONN}_iMessage;-;+15551234567")
+    );
+}
+
+// -- tapbacks, attachments, edits (IMSG-06) --
+
+fn insert_row(f: &Fixture, rowid: i64, sql_cols: &str, sql_vals: &str) {
+    f.conn
+        .execute(
+            &format!(
+                "INSERT INTO message (ROWID, guid, handle_id, service, date, {sql_cols})
+                 VALUES (?1, ?2, ?3, 'iMessage', ?4, {sql_vals})"
+            ),
+            rusqlite::params![
+                rowid,
+                format!("g{rowid}"),
+                f.handle,
+                apple_ns(chrono::Utc::now().timestamp() - 60)
+            ],
+        )
+        .unwrap();
+    join_chat(&f.conn, f.chat, rowid);
+}
+
+fn message(db: &Database, rowid: i64) -> void_core::models::Message {
+    db.find_message_by_external_id(CONN, &format!("imessage_{CONN}_g{rowid}"))
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn tapback_is_folded_into_its_target_not_stored_as_a_message() {
+    let f = fixture();
+    f.add_message(1, chrono::Utc::now().timestamp() - 120, "see you at 8");
+    insert_row(
+        &f,
+        2,
+        "text, associated_message_type, associated_message_guid",
+        "'Loved “see you at 8”', 2000, 'p:0/g1'",
+    );
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    assert!(!stored(&db, 2), "a tapback is not a message");
+    let target = message(&db, 1);
+    let reactions = &target.metadata.unwrap()["reactions"];
+    assert_eq!(reactions[0]["emoji"], "❤️");
+    assert_eq!(reactions[0]["sender"], "+15551234567");
+
+    // Removing the tapback empties the list.
+    insert_row(
+        &f,
+        3,
+        "associated_message_type, associated_message_guid",
+        "3000, 'p:0/g1'",
+    );
+    poll(&db, &f.path, 15).await;
+    let target = message(&db, 1);
+    assert_eq!(target.metadata.unwrap()["reactions"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn attachment_row_gets_a_media_type_and_a_readable_body() {
+    let f = fixture();
+    insert_row(&f, 1, "text, cache_has_attachments", "'\u{FFFC}', 1");
+    f.conn
+        .execute(
+            "INSERT INTO attachment (ROWID, guid, filename, mime_type, transfer_name, total_bytes)
+             VALUES (1, 'a1', '~/Library/Messages/Attachments/IMG_1.HEIC', 'image/heic', 'IMG_1.HEIC', 1234)",
+            [],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO message_attachment_join (message_id, attachment_id) VALUES (1, 1)",
+            [],
+        )
+        .unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    let msg = message(&db, 1);
+    assert_eq!(msg.media_type.as_deref(), Some("image"));
+    assert_eq!(msg.body.as_deref(), Some("📎 IMG_1.HEIC"));
+    assert_eq!(
+        msg.metadata.unwrap()["attachments"][0]["mime_type"],
+        "image/heic"
+    );
+}
+
+#[tokio::test]
+async fn inline_reply_records_its_target() {
+    let f = fixture();
+    insert_row(&f, 1, "text, thread_originator_guid", "'yes', 'g0'");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    assert_eq!(
+        message(&db, 1).reply_to_id.as_deref(),
+        Some(format!("imessage_{CONN}_g0").as_str())
+    );
+}
+
+/// The ROWID cursor reads a row once; an edit or an unsend afterwards must
+/// still reach the store.
+#[tokio::test]
+async fn edited_and_unsent_messages_are_refreshed() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 120, "original");
+    f.add_message(2, now - 110, "oops");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    // The first pass only sets the edit watermark.
+    let watermark: i64 = db
+        .get_sync_state(CONN, "imessage_edit_watermark")
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    f.conn
+        .execute(
+            "UPDATE message SET text = 'edited', date_edited = ?1 WHERE ROWID = 1",
+            [apple_ns(watermark + 5)],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE message SET date_retracted = ?1 WHERE ROWID = 2",
+            [apple_ns(watermark + 6)],
+        )
+        .unwrap();
+    poll(&db, &f.path, 15).await;
+
+    assert_eq!(message(&db, 1).body.as_deref(), Some("edited"));
+    let unsent = message(&db, 2);
+    assert_eq!(unsent.body, None);
+    assert_eq!(unsent.metadata.unwrap()["retracted"], true);
+}
+
+/// Stores from older macOS versions lack the newer columns: sync still works.
+#[tokio::test]
+async fn store_without_the_newer_columns_still_syncs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB,
+            handle_id INTEGER, service TEXT, is_from_me INTEGER, date INTEGER);
+         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, style INTEGER, display_name TEXT);
+         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+         CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES (1, 'g1', 'old mac', NULL, 0, 'SMS', 1, ?1)",
+        [apple_ns(chrono::Utc::now().timestamp())],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO chat VALUES (1, 'SMS;-;+1555', 45, NULL)", [])
+        .unwrap();
+    conn.execute("INSERT INTO chat_message_join VALUES (1, 1)", [])
+        .unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &path, 15).await;
+    poll(&db, &path, 15).await;
+
+    assert!(stored(&db, 1));
+}
+
+// -- real-time trigger (IMSG-07) --
+
+#[test]
+fn store_change_filter_matches_the_database_files_only() {
+    let db = std::ffi::OsStr::new("chat.db");
+    let p = |s: &str| vec![PathBuf::from(s)];
+    assert!(is_store_change(&p("/x/Messages/chat.db"), db));
+    assert!(is_store_change(&p("/x/Messages/chat.db-wal"), db));
+    assert!(is_store_change(&p("/x/Messages/chat.db-shm"), db));
+    assert!(!is_store_change(&p("/x/Messages/other.db-wal"), db));
+    assert!(!is_store_change(&p("/x/Messages/Attachments"), db));
+}
+
+/// A read does not change the store signature (no self-triggered loop); a
+/// write does.
+#[test]
+fn store_signature_changes_on_writes_not_reads() {
+    let f = fixture();
+    f.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    // The first open may create the WAL; Messages keeps one open anyway.
+    drop(store::open_read_only(&f.path).unwrap());
+    let before = store_signature(&f.path);
+    let read = store::open_read_only(&f.path).unwrap();
+    store::fetch_since(&read, 0, 10).unwrap();
+    drop(read);
+    assert_eq!(store_signature(&f.path), before);
+    f.add_message(1, 0, "x");
+    assert_ne!(store_signature(&f.path), before);
+}
+
+/// A row written to a WAL-mode store is synced long before the (one hour)
+/// poll interval: the watcher triggers the pass.
+#[tokio::test]
+async fn new_row_is_synced_without_waiting_for_the_interval() {
+    let f = fixture();
+    f.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let cancel = CancellationToken::new();
+    let task = {
+        let (db, path, cancel) = (Arc::clone(&db), f.path.clone(), cancel.clone());
+        tokio::spawn(async move { run_sync(&db, CONN, &path, 3600, 15, cancel).await })
+    };
+    // Let the initial pass run and the watcher start.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    f.add_message(1, chrono::Utc::now().timestamp() - 30, "live");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !stored(&db, 1) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    assert!(stored(&db, 1), "row not synced by the watcher");
+}
+
+// -- conversation names (IMSG-08) --
+
+#[tokio::test]
+async fn group_name_stays_stable_across_senders() {
+    let f = fixture();
+    let alice = add_handle(&f.conn, "+15550000001");
+    let bob = add_handle(&f.conn, "+15550000002");
+    let group = add_chat(&f.conn, "iMessage;+;chat7", 43, "chat7", None);
+    for h in [alice, bob] {
+        f.conn
+            .execute(
+                "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (?1, ?2)",
+                [group, h],
+            )
+            .unwrap();
+    }
+    let now = chrono::Utc::now().timestamp() - 60;
+    for (rowid, handle, from_me) in [(1, alice, 0), (2, bob, 0), (3, 0, 1)] {
+        f.conn
+            .execute(
+                "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+                 VALUES (?1, ?2, 'x', ?3, ?4, ?5)",
+                rusqlite::params![rowid, format!("g{rowid}"), handle, from_me, apple_ns(now)],
+            )
+            .unwrap();
+        join_chat(&f.conn, group, rowid);
+    }
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    poll(&db, &f.path, 15).await;
+
+    let conv = db
+        .get_conversation(&format!("im_{CONN}_iMessage;+;chat7"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.name.as_deref(), Some("+15550000001, +15550000002"));
+    assert_eq!(conv.kind, void_core::models::ConversationKind::Group);
+}
+
+#[tokio::test]
+async fn chat_display_name_wins_and_follows_renames() {
+    let f = fixture();
+    let group = add_chat(&f.conn, "iMessage;+;chat8", 43, "chat8", Some("Family"));
+    let now = chrono::Utc::now().timestamp() - 60;
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, date) VALUES (1, 'g1', 'x', ?1, ?2)",
+            rusqlite::params![f.handle, apple_ns(now)],
+        )
+        .unwrap();
+    join_chat(&f.conn, group, 1);
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    let id = format!("im_{CONN}_iMessage;+;chat8");
+    assert_eq!(
+        db.get_conversation(&id).unwrap().unwrap().name.as_deref(),
+        Some("Family")
+    );
+
+    f.conn
+        .execute(
+            "UPDATE chat SET display_name = 'Famille' WHERE ROWID = ?1",
+            [group],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, date) VALUES (2, 'g2', 'y', ?1, ?2)",
+            rusqlite::params![f.handle, apple_ns(now)],
+        )
+        .unwrap();
+    join_chat(&f.conn, group, 2);
+    poll(&db, &f.path, 15).await;
+    assert_eq!(
+        db.get_conversation(&id).unwrap().unwrap().name.as_deref(),
+        Some("Famille")
+    );
+}
+
+// -- resilience (IMSG-10) --
+
+/// `tokio::time::interval(0)` panics; a zero interval must not take the
+/// connector down.
+#[tokio::test]
+async fn zero_poll_interval_does_not_panic() {
+    let f = fixture();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let cancel = CancellationToken::new();
+    let task = {
+        let (db, path, cancel) = (Arc::clone(&db), f.path.clone(), cancel.clone());
+        tokio::spawn(async move { run_sync(&db, CONN, &path, 0, 15, cancel).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.cancel();
+    task.await.expect("no panic").unwrap();
+}
+
+/// A store that keeps failing ends the sync with an error, so the
+/// supervisor reports it, instead of looping on errors forever. Time is
+/// paused: the retry after the first failure waits the (clamped) interval.
+#[tokio::test(start_paused = true)]
+async fn repeated_poll_failures_end_the_sync_with_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    std::fs::write(&path, b"this is not a sqlite database, not even close....").unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(120),
+        run_sync_with(&db, CONN, &path, 1, 15, CancellationToken::new(), 2),
+    )
+    .await
+    .expect("sync must give up, not loop forever");
+
+    let err = result.unwrap_err();
+    assert!(format!("{err:#}").contains("2 times in a row"), "{err:#}");
+}
+
+// -- row storage details (IMSG-11) --
+
+#[tokio::test]
+async fn own_message_is_sent_by_me_in_its_chat() {
+    let f = fixture();
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, is_from_me, date)
+             VALUES (1, 'g1', 'mine', ?1, 1, ?2)",
+            rusqlite::params![f.handle, apple_ns(chrono::Utc::now().timestamp() - 60)],
+        )
+        .unwrap();
+    join_chat(&f.conn, f.chat, 1);
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    let msg = message(&db, 1);
+    assert_eq!(msg.sender, "me");
+    assert_eq!(
+        msg.conversation_id,
+        format!("im_{CONN}_iMessage;-;+15551234567")
+    );
+}
+
+/// A settled row with neither a chat nor a handle is bookkeeping: skipped,
+/// and the cursor moves past it.
+#[tokio::test]
+async fn row_without_chat_or_handle_is_skipped() {
+    let f = fixture();
+    f.conn
+        .execute(
+            "INSERT INTO message (ROWID, guid, text, handle_id, date) VALUES (1, 'g1', 'x', 0, ?1)",
+            [apple_ns(chrono::Utc::now().timestamp() - 600)],
+        )
+        .unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    poll(&db, &f.path, 15).await;
+    assert!(!stored(&db, 1));
+    assert_eq!(load_cursor(&db, CONN).unwrap(), Some(1));
+}
+
+// -- hooks: first-sync backfill is not an event (CORE-04 / IMSG-03) --
+
+#[derive(Default)]
+struct CountingExecutor(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl void_core::hooks::HookExecutor for CountingExecutor {
+    async fn execute(
+        &self,
+        _hook: &void_core::hooks::Hook,
+        prompt: &str,
+        _cancel: &CancellationToken,
+    ) -> anyhow::Result<void_core::hooks::HookExecResult> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(void_core::hooks::HookExecResult {
+            input_prompt: prompt.into(),
+            raw_output: String::new(),
+            result_summary: "ok".into(),
+            success: true,
+            error: None,
+        })
+    }
+}
+
+async fn hook_runs_after_settling(exec: &CountingExecutor) -> usize {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    exec.0.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn first_sync_backfill_fires_no_hook_but_later_messages_do() {
+    let f = fixture();
+    let now = chrono::Utc::now().timestamp();
+    f.add_message(1, now - 600, "already there");
+    f.add_message(2, now - 500, "already there too");
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let exec = Arc::new(CountingExecutor::default());
+    let mut hook = void_core::hooks::Hook::new(
+        "count",
+        void_core::hooks::Trigger::NewMessage { connector: None },
+        "{message_id}",
+    );
+    hook.max_message_age_secs = 0;
+    db.set_hook_runner(Arc::new(
+        void_core::hooks::HookRunner::new(vec![hook])
+            .with_executor(Arc::clone(&exec) as Arc<dyn void_core::hooks::HookExecutor>),
+    ));
+
+    poll(&db, &f.path, 15).await;
+    assert!(stored(&db, 1) && stored(&db, 2));
+    assert_eq!(hook_runs_after_settling(&exec).await, 0);
+
+    f.add_message(3, now, "new");
+    poll(&db, &f.path, 15).await;
+    assert_eq!(hook_runs_after_settling(&exec).await, 1);
+}

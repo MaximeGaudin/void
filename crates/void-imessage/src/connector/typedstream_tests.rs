@@ -81,3 +81,51 @@ fn rejects_truncated_blob_instead_of_panicking() {
 fn empty_input_is_an_error_not_a_panic() {
     assert!(decode_text(&[]).is_err());
 }
+
+/// Header + class chain stand-in + text marker, then `len_bytes`, then `body`.
+fn synthetic_blob(len_bytes: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut blob = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01\x40".to_vec();
+    blob.extend_from_slice(&[0x84, 0x01, b'+']);
+    blob.extend_from_slice(len_bytes);
+    blob.extend_from_slice(body);
+    blob.extend_from_slice(&[0x86, 0x84]);
+    blob
+}
+
+/// A body of 32 768-65 535 bytes uses the 16-bit form with the high bit set:
+/// read as signed it was a negative length and the message lost its body.
+#[test]
+fn decodes_a_body_longer_than_32767_bytes() {
+    let body = "a".repeat(40_000);
+    let len = 40_000u16.to_le_bytes();
+    let blob = synthetic_blob(&[0x81, len[0], len[1]], body.as_bytes());
+    assert_eq!(decode_text(&blob).unwrap(), Some(body));
+}
+
+#[test]
+fn decodes_a_32_bit_length() {
+    let body = "b".repeat(70_000);
+    let blob = synthetic_blob(&[0x82], &[]);
+    let mut blob = blob[..blob.len() - 2].to_vec();
+    blob.extend_from_slice(&70_000u32.to_le_bytes());
+    blob.extend_from_slice(body.as_bytes());
+    assert_eq!(decode_text(&blob).unwrap(), Some(body));
+}
+
+/// The text marker is located once; marker bytes inside the body itself are
+/// just text.
+#[test]
+fn body_containing_the_marker_bytes_is_returned_whole() {
+    let body = [b'x', 0x84, 0x01, b'+', b'y'];
+    let blob = synthetic_blob(&[body.len() as u8], &body);
+    assert_eq!(
+        decode_text(&blob).unwrap(),
+        Some(String::from_utf8_lossy(&body).into_owned())
+    );
+}
+
+#[test]
+fn huge_declared_length_is_an_error_not_a_panic() {
+    let blob = synthetic_blob(&[0x82, 0xff, 0xff, 0xff, 0xff], b"short");
+    assert!(decode_text(&blob).is_err());
+}

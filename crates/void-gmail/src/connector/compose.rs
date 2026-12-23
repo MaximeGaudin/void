@@ -2,13 +2,47 @@ use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
+/// Bytes of UTF-8 per encoded-word: 39 bytes are 52 base64 characters, so a
+/// word is 64 characters and `Subject: ` plus the first word stays within the
+/// 76-character line limit of RFC 2047.
+const ENCODED_WORD_BYTES: usize = 39;
+
 /// RFC 2047 encode a header value if it contains non-ASCII characters.
+///
+/// Long values are split into several encoded-words, cut on character
+/// boundaries and folded onto continuation lines (RFC 2047 §2 caps a word at
+/// 75 characters); decoders join adjacent encoded-words back without spaces.
 pub fn encode_rfc2047(value: &str) -> String {
     if value.is_ascii() {
         return value.to_string();
     }
-    let encoded = STANDARD.encode(value.as_bytes());
-    format!("=?UTF-8?B?{encoded}?=")
+    let mut words = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    for (i, c) in value.char_indices() {
+        let next = i + c.len_utf8();
+        if next - start > ENCODED_WORD_BYTES && end > start {
+            words.push(&value[start..end]);
+            start = end;
+        }
+        end = next;
+    }
+    words.push(&value[start..]);
+    words
+        .into_iter()
+        .map(|w| format!("=?UTF-8?B?{}?=", STANDARD.encode(w.as_bytes())))
+        .collect::<Vec<_>>()
+        .join("\r\n ")
+}
+
+/// RFC 5322 "specials" that force a display name into a quoted string.
+fn needs_quoting(name: &str) -> bool {
+    name.chars().any(|c| {
+        matches!(
+            c,
+            '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.'
+        )
+    })
 }
 
 /// Addressing headers for an outgoing RFC 2822 message.
@@ -50,10 +84,49 @@ fn reject_header_injection(field: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validate a free-text header value (Subject, In-Reply-To, References, an
+/// attachment's MIME type) and return it ready to be written.
+///
+/// A CR or LF would end the header and start a new one: a subject such as
+/// `"Hello\r\nBcc: x@evil"` (typically produced by an agent summarising
+/// untrusted mail) would add a hidden recipient. Every control character is
+/// rejected except tab, then non-ASCII text is RFC 2047-encoded.
+fn header_value(field: &str, value: &str) -> anyhow::Result<String> {
+    // A tab is ordinary header whitespace (and survives unfolding); it cannot
+    // end the header line.
+    if value.chars().any(|c| c.is_control() && c != '\t') {
+        anyhow::bail!(
+            "invalid {field}: header values must not contain control characters (e.g. CR/LF)"
+        );
+    }
+    Ok(encode_rfc2047(value))
+}
+
+/// Append the threading headers after validating them.
+fn push_threading_headers(
+    headers: &mut String,
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(irt) = in_reply_to {
+        headers.push_str(&format!(
+            "In-Reply-To: {}\r\n",
+            header_value("In-Reply-To", irt)?
+        ));
+    }
+    if let Some(refs) = references {
+        headers.push_str(&format!(
+            "References: {}\r\n",
+            header_value("References", refs)?
+        ));
+    }
+    Ok(())
+}
+
 /// Splits a comma-separated RFC 5322 address list at top-level commas,
 /// treating commas inside a double-quoted display name as part of that name
 /// (e.g. `"Le Fèvre, Zoé" <j@x.com>, Bob <b@x.com>`).
-fn split_address_list(value: &str) -> Vec<&str> {
+pub(super) fn split_address_list(value: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut start = 0;
@@ -88,14 +161,26 @@ fn encode_address_entry(entry: &str) -> String {
     let entry = entry.trim();
     match entry.find('<') {
         Some(lt) => {
-            let name = entry[..lt].trim().trim_matches('"');
+            let raw_name = entry[..lt].trim();
+            let name = raw_name.trim_matches('"');
             let addr_and_rest = &entry[lt..];
-            if name.is_empty() || name.is_ascii() {
-                entry.to_string()
-            } else {
+            if name.is_empty() {
+                addr_and_rest.to_string()
+            } else if !name.is_ascii() {
+                // An encoded-word cannot sit inside quotes; it stands alone.
                 format!("{} {addr_and_rest}", encode_rfc2047(name))
+            } else if needs_quoting(name) && !raw_name.starts_with('"') {
+                // `J. Doe <j@x>` would not parse as one mailbox unquoted.
+                let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\" {addr_and_rest}")
+            } else {
+                entry.to_string()
             }
         }
+        // A bare internationalised address (EAI): encoding it as a display
+        // name would leave the header without any address. Gmail accepts
+        // UTF-8 addresses as they are.
+        None if entry.contains('@') => entry.to_string(),
         None if !entry.is_ascii() => encode_rfc2047(entry),
         None => entry.to_string(),
     }
@@ -153,37 +238,40 @@ pub fn compose_rfc2822_ex(
     references: Option<&str>,
     body_is_html: Option<bool>,
 ) -> anyhow::Result<String> {
-    let subject = encode_rfc2047(subject);
+    let subject = header_value("Subject", subject)?;
 
     let is_html = body_is_html.unwrap_or_else(|| looks_like_html_for_compose(body));
-    let final_body = if is_html {
-        body.to_string()
-    } else {
-        body.replace('\n', "<br>\n")
-    };
-    let content_type = "text/html";
 
     let mut headers = String::new();
     push_address_headers(&mut headers, recipients)?;
-    headers.push_str(&format!(
-        "Subject: {subject}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n"
-    ));
-    if let Some(irt) = in_reply_to {
-        headers.push_str(&format!("In-Reply-To: {irt}\r\n"));
-    }
-    if let Some(refs) = references {
-        headers.push_str(&format!("References: {refs}\r\n"));
-    }
-    let body_encoded = STANDARD.encode(final_body.as_bytes());
-    let body_wrapped = body_encoded
-        .as_bytes()
-        .chunks(76)
-        .map(|c| std::str::from_utf8(c).expect("base64 output is ASCII"))
-        .collect::<Vec<_>>()
-        .join("\r\n");
-
-    headers.push_str(&format!("\r\n{body_wrapped}"));
+    headers.push_str(&format!("Subject: {subject}\r\nMIME-Version: 1.0\r\n"));
+    push_threading_headers(&mut headers, in_reply_to, references)?;
+    headers.push_str(&body_entity(body, is_html));
     Ok(headers)
+}
+
+/// The MIME entity (its headers, a blank line, its content) for a message
+/// body. HTML goes out as `text/html`. Plain text goes out as
+/// `multipart/alternative`: the text itself as `text/plain`, plus an
+/// HTML-escaped copy, so `<jean@example.com>` or `a < b && c > d` read the
+/// same in every client instead of being parsed as markup.
+fn body_entity(body: &str, is_html: bool) -> String {
+    const ALT_BOUNDARY: &str = "void_alt_001";
+    if is_html {
+        return format!(
+            "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            wrap_base64(body.as_bytes())
+        );
+    }
+    let text = body.replace("\r\n", "\n").replace('\n', "\r\n");
+    format!(
+        "Content-Type: multipart/alternative; boundary=\"{ALT_BOUNDARY}\"\r\n\r\n\
+         --{ALT_BOUNDARY}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --{ALT_BOUNDARY}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+         --{ALT_BOUNDARY}--",
+        wrap_base64(text.as_bytes()),
+        wrap_base64(plain_text_to_html(body).as_bytes())
+    )
 }
 
 pub fn compose_rfc2822_with_attachment(
@@ -241,48 +329,116 @@ pub fn compose_rfc2822_with_attachments(
     in_reply_to: Option<&str>,
     references: Option<&str>,
 ) -> anyhow::Result<String> {
+    compose_with_attachments_ex(
+        recipients,
+        subject,
+        body,
+        attachments,
+        in_reply_to,
+        references,
+        None,
+    )
+}
+
+/// [`compose_rfc2822_with_attachments`] with forced HTML handling, as
+/// [`compose_rfc2822_ex`] has.
+pub(super) fn compose_with_attachments_ex(
+    recipients: ComposeRecipients<'_>,
+    subject: &str,
+    body: &str,
+    attachments: &[OutgoingAttachment],
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+    body_is_html: Option<bool>,
+) -> anyhow::Result<String> {
     if attachments.is_empty() {
-        return compose_rfc2822_ex(recipients, subject, body, in_reply_to, references, None);
+        return compose_rfc2822_ex(
+            recipients,
+            subject,
+            body,
+            in_reply_to,
+            references,
+            body_is_html,
+        );
     }
 
     const BOUNDARY: &str = "void_boundary_001";
 
-    let subject = encode_rfc2047(subject);
+    let subject = header_value("Subject", subject)?;
     let mut headers = String::new();
     push_address_headers(&mut headers, recipients)?;
     headers.push_str(&format!(
         "Subject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{BOUNDARY}\"\r\n"
     ));
-    if let Some(irt) = in_reply_to {
-        headers.push_str(&format!("In-Reply-To: {irt}\r\n"));
-    }
-    if let Some(refs) = references {
-        headers.push_str(&format!("References: {refs}\r\n"));
-    }
+    push_threading_headers(&mut headers, in_reply_to, references)?;
     headers.push_str("\r\n");
 
-    let final_body = if looks_like_html_for_compose(body) {
-        body.to_string()
-    } else {
-        body.replace('\n', "<br>\n")
-    };
-
+    let is_html = body_is_html.unwrap_or_else(|| looks_like_html_for_compose(body));
     let mut raw = format!(
-        "{headers}--{BOUNDARY}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-        wrap_base64(final_body.as_bytes())
+        "{headers}--{BOUNDARY}\r\n{}\r\n",
+        body_entity(body, is_html)
     );
     for att in attachments {
         // Filenames can come from an existing Gmail draft: keep them out of
         // the header syntax.
-        let filename = att.filename.replace(['"', '\r', '\n'], "_");
-        let mime = &att.mime_type;
+        let filename: String = att
+            .filename
+            .chars()
+            .map(|c| if c == '"' || c.is_control() { '_' } else { c })
+            .collect();
+        let mime = attachment_mime_type(&att.mime_type)?;
+        let (name_param, filename_param) = filename_params(&filename);
         raw.push_str(&format!(
-            "--{BOUNDARY}\r\nContent-Type: {mime}; name=\"{filename}\"\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            "--{BOUNDARY}\r\nContent-Type: {mime}; {name_param}\r\nContent-Disposition: attachment; {filename_param}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
             wrap_base64(&att.data)
         ));
     }
     raw.push_str(&format!("--{BOUNDARY}--"));
     Ok(raw)
+}
+
+/// `name=` / `filename=` parameters for an attachment. A non-ASCII name gets
+/// an ASCII fallback plus the RFC 2231 form (`filename*=UTF-8''caf%C3%A9.pdf`)
+/// instead of raw UTF-8 bytes in the header.
+fn filename_params(filename: &str) -> (String, String) {
+    if filename.is_ascii() {
+        return (
+            format!("name=\"{filename}\""),
+            format!("filename=\"{filename}\""),
+        );
+    }
+    let fallback: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    let encoded: String = filename
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    (
+        format!("name=\"{fallback}\"; name*=UTF-8''{encoded}"),
+        format!("filename=\"{fallback}\"; filename*=UTF-8''{encoded}"),
+    )
+}
+
+/// An attachment's MIME type, which comes from `--mime-type` or from Gmail:
+/// it must be a bare `type/subtype`, nothing that could extend the header.
+fn attachment_mime_type(mime: &str) -> anyhow::Result<&str> {
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    match mime.split_once('/') {
+        Some((top, sub)) if valid(top) && valid(sub) => Ok(mime),
+        _ => anyhow::bail!("invalid attachment MIME type {mime:?}: expected type/subtype"),
+    }
 }
 
 /// Standard base64 wrapped at 76 columns with CRLF, as MIME requires.
@@ -456,7 +612,7 @@ pub fn append_gmail_signature(body: &str, signature_html: &str) -> String {
     let body_html = if looks_like_html_for_compose(body) {
         body.to_string()
     } else {
-        body.replace('\n', "<br>\n")
+        plain_text_to_html(body)
     };
 
     format!(

@@ -3,8 +3,8 @@ use std::path::Path;
 use void_core::config::{empty_settings, settings_set_string, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, pick_connector_action, ConnectorAction};
-use super::prompt::{prompt, prompt_default};
+use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
+use super::prompt::{prompt, prompt_default, prompt_secret};
 
 pub(crate) async fn setup_linkedin(
     cfg: &mut VoidConfig,
@@ -20,45 +20,31 @@ pub(crate) async fn setup_linkedin(
     eprintln!();
 
     let li_type = ConnectorType::from_static(void_linkedin::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == li_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("LinkedIn", &existing, cfg);
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, li_type, "LinkedIn", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
-    let api_key = prompt("Unipile API key: ");
+    let api_key = prompt_secret("Unipile API key: ")?;
     if api_key.trim().is_empty() {
-        anyhow::bail!("API key is required.");
+        eprintln!("  Skipped (no API key provided).");
+        return Ok(());
     }
 
     eprintln!();
     eprintln!("DSN is your Unipile API host (from the dashboard).");
     eprintln!("  Examples: api45.unipile.com:17560  or  https://api1.unipile.com:13111");
-    let dsn = prompt_default("Unipile DSN", "api1.unipile.com:13111");
+    let dsn = prompt_default("Unipile DSN", "api1.unipile.com:13111")?;
 
     eprintln!();
     eprintln!("Account ID is the Unipile id of your connected LinkedIn account.");
-    let account_id = prompt("Unipile account ID: ");
+    let account_id = prompt("Unipile account ID: ")?;
     if account_id.trim().is_empty() {
-        anyhow::bail!("Account ID is required.");
+        eprintln!("  Skipped (no account ID provided).");
+        return Ok(());
     }
 
-    let connection_id = prompt_default("\nConnection name", "linkedin");
+    let connection_id = prompt_connection_id(cfg, &slot, "\nConnection name", "linkedin")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "api_key", api_key.trim());
@@ -78,6 +64,6 @@ pub(crate) async fn setup_linkedin(
         Err(e) => eprintln!("  ✗ Verification failed: {e}"),
     }
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     Ok(())
 }

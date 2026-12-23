@@ -9,15 +9,9 @@ use void_core::models::MessageContent;
 
 use super::path::endpoint_path;
 use super::protocol::{
-    message_content_to_rpc, RpcDownloadParams, RpcMethod, RpcRequest, RpcResponse, RpcResponseBody,
-    RpcResult,
+    message_content_to_rpc, RpcDownloadParams, RpcEmailFields, RpcMethod, RpcRequest, RpcResponse,
+    RpcResponseBody, RpcResult,
 };
-
-static REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_id() -> u64 {
-    REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
 
 pub async fn send_message(
     store_path: &Path,
@@ -26,7 +20,6 @@ pub async fn send_message(
     content: MessageContent,
 ) -> anyhow::Result<String> {
     let request = RpcRequest {
-        id: next_id(),
         connection_id: connection_id.to_string(),
         method: RpcMethod::Send {
             to: to.to_string(),
@@ -47,7 +40,6 @@ pub async fn reply_message(
     in_thread: bool,
 ) -> anyhow::Result<String> {
     let request = RpcRequest {
-        id: next_id(),
         connection_id: connection_id.to_string(),
         method: RpcMethod::Reply {
             message_id: message_id.to_string(),
@@ -61,13 +53,36 @@ pub async fn reply_message(
     }
 }
 
+/// Forward a stored message through the daemon's connection.
+pub async fn forward_message(
+    store_path: &Path,
+    connection_id: &str,
+    external_id: &str,
+    conversation_external_id: &str,
+    to: &str,
+    options: void_core::connector::ForwardOptions<'_>,
+) -> anyhow::Result<String> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::Forward {
+            external_id: external_id.to_string(),
+            conversation_external_id: conversation_external_id.to_string(),
+            to: to.to_string(),
+            email: RpcEmailFields::from_forward_options(&options),
+        },
+    };
+    match call(store_path, request).await? {
+        RpcResult::MessageId { message_id } => Ok(message_id),
+        other => anyhow::bail!("unexpected RPC result for forward: {other:?}"),
+    }
+}
+
 pub async fn download_media(
     store_path: &Path,
     connection_id: &str,
     params: RpcDownloadParams,
 ) -> anyhow::Result<Vec<u8>> {
     let request = RpcRequest {
-        id: next_id(),
         connection_id: connection_id.to_string(),
         method: RpcMethod::DownloadMedia { params },
     };
@@ -79,8 +94,53 @@ pub async fn download_media(
     }
 }
 
+/// Longest the daemon may take to answer: its own worst case for a send (the
+/// capped media transfer, then the stanza write and the delivery barrier)
+/// plus a margin. Past it the daemon is considered stuck.
+pub(crate) const RPC_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(crate::connector::MAX_TRANSFER_TIMEOUT.as_secs() + 2 * 60);
+
+/// Have the daemon download media straight into `out`, streaming, instead
+/// of sending it back base64-encoded. `out` is made absolute against the
+/// caller's working directory. Returns the number of bytes written.
+pub async fn download_media_to_file(
+    store_path: &Path,
+    connection_id: &str,
+    params: RpcDownloadParams,
+    out: &Path,
+) -> anyhow::Result<u64> {
+    let out = std::path::absolute(out)?;
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::DownloadMediaToFile {
+            params,
+            path: out.to_string_lossy().into_owned(),
+        },
+    };
+    match call(store_path, request).await? {
+        RpcResult::FileWritten { bytes, .. } => Ok(bytes),
+        other => anyhow::bail!("unexpected RPC result for download: {other:?}"),
+    }
+}
+
 async fn call(store_path: &Path, request: RpcRequest) -> anyhow::Result<RpcResult> {
-    let response = transport_round_trip(store_path, request).await?;
+    call_with_deadline(store_path, request, RPC_DEADLINE).await
+}
+
+pub(crate) async fn call_with_deadline(
+    store_path: &Path,
+    request: RpcRequest,
+    deadline: std::time::Duration,
+) -> anyhow::Result<RpcResult> {
+    let response = tokio::time::timeout(deadline, transport_round_trip(store_path, request))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the sync daemon did not answer within {}s. \
+                 Delivery is unknown; check `void sync --status` and the daemon log.",
+                deadline.as_secs()
+            )
+        })??;
     match response.body {
         RpcResponseBody::Ok { result } => Ok(result),
         RpcResponseBody::Error { error } => anyhow::bail!("{error}"),
@@ -88,12 +148,18 @@ async fn call(store_path: &Path, request: RpcRequest) -> anyhow::Result<RpcResul
 }
 
 #[cfg(unix)]
-async fn transport_round_trip(
+pub(crate) async fn transport_round_trip(
     store_path: &Path,
     request: RpcRequest,
 ) -> anyhow::Result<RpcResponse> {
     use tokio::net::UnixStream;
     let path = endpoint_path(store_path);
+    if path.exists() && !super::path::endpoint_owned_by_us(&path) {
+        anyhow::bail!(
+            "refusing to use the WhatsApp RPC socket at {}: it is not owned by this user",
+            path.display()
+        );
+    }
     let mut stream = UnixStream::connect(&path).await.map_err(|e| {
         anyhow::anyhow!(
             "failed to connect to WhatsApp RPC socket at {}: {e}",
@@ -108,7 +174,7 @@ async fn transport_round_trip(
 }
 
 #[cfg(windows)]
-async fn transport_round_trip(
+pub(crate) async fn transport_round_trip(
     store_path: &Path,
     request: RpcRequest,
 ) -> anyhow::Result<RpcResponse> {

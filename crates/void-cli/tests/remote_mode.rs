@@ -1,0 +1,223 @@
+//! Remote store mode end to end through the `void` binary (TC-04, CLI half).
+//!
+//! A fake `ssh` on `PATH` runs every remote command on this machine, and a
+//! `void` symlink next to it plays the server's binary, so the client's
+//! snapshot fetch, its proxying (with `--local-store` on the "server") and
+//! its error paths run for real against a local "server" store.
+#![cfg(unix)]
+
+use std::path::PathBuf;
+
+use assert_cmd::Command;
+use tempfile::TempDir;
+use void_core::db::Database;
+use void_core::models::ConversationKind;
+use void_core::test_fixtures::{make_conversation_named, make_message_with_sender};
+
+struct Remote {
+    dir: TempDir,
+    bin: PathBuf,
+    client_config: PathBuf,
+    server_store: PathBuf,
+}
+
+impl Remote {
+    /// `ssh_exit`: `None` runs commands, `Some(code)` fails every call.
+    fn new(ssh_exit: Option<i32>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("void"), bin.join("void")).unwrap();
+        let log = dir.path().join("ssh.log");
+        let body = match ssh_exit {
+            None => format!(
+                "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' \"$last\" | tr '\\n' ' ' >> '{log}'; echo >> '{log}'\nexec sh -c \"$last\"\n",
+                log = log.display()
+            ),
+            Some(code) => format!(
+                "#!/bin/sh\necho 'ssh: connect to host h port 22: Connection refused' >&2\nexit {code}\n"
+            ),
+        };
+        let ssh = bin.join("ssh");
+        std::fs::write(&ssh, body).unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+
+        // The "server": its config and store.
+        let server_store = dir.path().join("server-store");
+        let server_config = dir.path().join("server-config.toml");
+        std::fs::write(
+            &server_config,
+            format!(
+                "[store]\npath = \"{}\"\n\n[[connections]]\nid = \"test-slack\"\ntype = \"hackernews\"\n",
+                server_store.display()
+            ),
+        )
+        .unwrap();
+        let db = Database::open(&server_store.join("void.db")).unwrap();
+        db.upsert_conversation(&make_conversation_named(
+            "c1",
+            "C1",
+            "general",
+            ConversationKind::Channel,
+        ))
+        .unwrap();
+        db.upsert_message(&make_message_with_sender(
+            "m1",
+            "c1",
+            "alice@example.com",
+            "PANGOLIN on the server",
+            chrono::Utc::now().timestamp(),
+        ))
+        .unwrap();
+        drop(db);
+
+        let client_config = dir.path().join("client.toml");
+        std::fs::write(
+            &client_config,
+            format!(
+                "[store]\nmode = \"remote\"\n[store.remote]\nhost = \"h\"\n\
+                 remote_config_path = \"{}\"\nremote_store_path = \"{}\"\n\
+                 [store.remote.cache]\npath = \"{}\"\n",
+                server_config.display(),
+                server_store.display(),
+                dir.path().join("cache").display()
+            ),
+        )
+        .unwrap();
+        Self {
+            dir,
+            bin,
+            client_config,
+            server_store,
+        }
+    }
+
+    fn void(&self, args: &[&str]) -> std::process::Output {
+        let path = format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::cargo_bin("void")
+            .unwrap()
+            .env("PATH", path)
+            .env("HOME", self.dir.path())
+            .env_remove("VOID_HOOK")
+            .env_remove("VOID_MCP")
+            .arg("--config")
+            .arg(&self.client_config)
+            .args(args)
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .unwrap()
+    }
+
+    fn ssh_log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("ssh.log")).unwrap_or_default()
+    }
+
+    fn server_db(&self) -> Database {
+        Database::open(&self.server_store.join("void.db")).unwrap()
+    }
+}
+
+fn stdout(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn reads_use_a_snapshot_of_the_server_store() {
+    let r = Remote::new(None);
+    let out = r.void(&["inbox"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("PANGOLIN"), "{}", stdout(&out));
+    assert!(r.dir.path().join("cache").join("void.db").exists());
+
+    // Within the TTL the second read does not connect again.
+    let calls = r.ssh_log().lines().count();
+    let out = r.void(&["search", "PANGOLIN"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(r.ssh_log().lines().count(), calls, "{}", r.ssh_log());
+}
+
+#[test]
+fn writes_are_proxied_to_the_server_store() {
+    let r = Remote::new(None);
+    let out = r.void(&["archive", "m1"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        r.server_db()
+            .get_message("m1")
+            .unwrap()
+            .unwrap()
+            .is_archived,
+        "archived on the server"
+    );
+    let log = r.ssh_log();
+    assert!(log.contains("--local-store"), "{log}");
+    assert!(log.contains(&r.server_store.display().to_string()), "{log}");
+    assert!(
+        !log.contains(&r.client_config.display().to_string()),
+        "client-only --config stripped: {log}"
+    );
+
+    // The remote exit code is relayed.
+    let out = r.void(&["archive", "nope"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}
+
+#[test]
+fn hook_guard_applies_before_proxying() {
+    let r = Remote::new(None);
+    let path = format!(
+        "{}:{}",
+        r.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::cargo_bin("void")
+        .unwrap()
+        .env("PATH", path)
+        .env("HOME", r.dir.path())
+        .env("VOID_HOOK", "triage")
+        .env_remove("VOID_MCP")
+        .arg("--config")
+        .arg(&r.client_config)
+        .args(["send", "--via", "slack", "--to", "C1", "--message", "hi"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("disabled for agents started by a hook"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !r.ssh_log().contains(" send "),
+        "never proxied: {}",
+        r.ssh_log()
+    );
+}
+
+#[test]
+fn unreachable_host_is_reported() {
+    let r = Remote::new(Some(255));
+    let out = r.void(&["archive", "m1"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("Connection refused") || err.contains("255"),
+        "{err}"
+    );
+
+    let out = r.void(&["inbox"]);
+    assert!(
+        !out.status.success(),
+        "no snapshot and no host: {}",
+        stdout(&out)
+    );
+}

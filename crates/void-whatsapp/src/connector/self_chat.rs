@@ -1,19 +1,11 @@
 //! WhatsApp "Message yourself" (notes-to-self) detection and outbound routing.
 
-use std::sync::Arc;
-
-use tracing::info;
 use wa_rs::client::Client;
-use wa_rs::send::SendOptions;
 use wa_rs::types::message::MessageSource;
 use wa_rs::Jid;
 use wa_rs_binary::jid::JidExt;
-use wa_rs_proto::whatsapp::{ContextInfo, Message as WaMessage};
 
-use super::delivery::with_send_timeout;
-use super::media::upload_and_build_media_message;
-use super::send::{build_wa_message, normalize_phone, parse_jid};
-use void_core::models::MessageContent;
+use super::send::{normalize_phone, parse_jid};
 
 pub const SELF_CHAT_DISPLAY_NAME: &str = "Message yourself";
 
@@ -72,6 +64,16 @@ impl OwnIdentity {
         self.is_self_chat(target) || self.is_own_address(target)
     }
 
+    /// The `sender` stored for my own messages, whichever path stored them
+    /// (history, live from the phone, sent by void): my LID, else my phone
+    /// JID, else the connection id.
+    pub fn own_sender(&self, connection_id: &str) -> String {
+        self.lid_jid
+            .clone()
+            .or_else(|| self.phone_jid.clone())
+            .unwrap_or_else(|| connection_id.to_string())
+    }
+
     pub fn self_chat_jid(&self) -> Option<&str> {
         self.lid_jid.as_deref()
     }
@@ -90,72 +92,6 @@ impl OwnIdentity {
         }
         identity
     }
-}
-
-/// Attributes for an inbound notes-to-self stanza (kept for reference / future use).
-#[allow(dead_code)]
-pub fn apply_self_chat_stanza_attrs(
-    stanza: &mut wa_rs_binary::node::Node,
-    own_lid: &Jid,
-    own_pn: &Jid,
-) {
-    stanza
-        .attrs
-        .insert("recipient".to_string(), own_lid.to_non_ad().to_string());
-    stanza.attrs.insert(
-        "peer_recipient_pn".to_string(),
-        own_pn.to_non_ad().to_string(),
-    );
-}
-
-pub async fn send_self_chat_message(
-    client: &Arc<Client>,
-    identity: &OwnIdentity,
-    content: MessageContent,
-    context_info: Option<ContextInfo>,
-    connection_id: &str,
-) -> anyhow::Result<(String, WaMessage)> {
-    let identity = identity.enrich_from_client(client).await;
-    let own_pn = identity.phone_jid.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("WhatsApp phone JID not available for notes-to-self send")
-    })?;
-    let own_pn = parse_jid(own_pn)?;
-
-    let msg = match &content {
-        MessageContent::File {
-            path,
-            caption,
-            mime_type,
-            ..
-        } => {
-            upload_and_build_media_message(
-                client,
-                path,
-                caption.as_deref(),
-                mime_type.as_deref(),
-                context_info,
-            )
-            .await?
-        }
-        _ => build_wa_message(&content, context_info)?,
-    };
-
-    info!(
-        own_pn = %own_pn,
-        "sending WhatsApp notes-to-self message"
-    );
-
-    // Use the same DM path as wa-rs for regular sends. The custom LID-targeted
-    // stanza from 0.10.1 encrypted only for linked-device LIDs and never reached
-    // the primary phone.
-    // Timeout covers the stanza write only. Enrich + media upload sit above
-    // this, matching the regular DM path in `ops`.
-    let msg_id = with_send_timeout(
-        connection_id,
-        client.send_message_with_options(own_pn, msg.clone(), SendOptions::default()),
-    )
-    .await?;
-    Ok((msg_id, msg))
 }
 
 fn jid_same_user(a: &str, b: &str) -> bool {
@@ -223,25 +159,5 @@ mod tests {
         };
         id.update_from_message(&source);
         assert_eq!(id.lid_jid.as_deref(), Some("94004066660357@lid"));
-    }
-
-    #[test]
-    fn apply_self_chat_stanza_attrs_sets_recipient_fields() {
-        let own_lid = parse_jid("94004066660357@lid").unwrap();
-        let own_pn = parse_jid("33600000000@s.whatsapp.net").unwrap();
-        let mut stanza =
-            wa_rs_binary::node::Node::new("message", wa_rs_binary::node::Attrs::new(), None);
-        apply_self_chat_stanza_attrs(&mut stanza, &own_lid, &own_pn);
-        assert_eq!(
-            stanza.attrs.get("recipient").and_then(|v| v.as_str()),
-            Some("94004066660357@lid")
-        );
-        assert_eq!(
-            stanza
-                .attrs
-                .get("peer_recipient_pn")
-                .and_then(|v| v.as_str()),
-            Some("33600000000@s.whatsapp.net")
-        );
     }
 }

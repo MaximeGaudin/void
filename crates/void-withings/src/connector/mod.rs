@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::models::{ConnectorType, HealthStatus};
+use void_core::poll::PollHealth;
 
 use crate::api::WithingsClient;
 use crate::auth::token_cache_path;
@@ -21,9 +22,17 @@ pub struct WithingsConnector {
     streams: Vec<Stream>,
     backfill_days: u32,
     poll_interval_secs: u64,
+    health: PollHealth,
 }
 
 impl WithingsConnector {
+    /// Clamp the first sync to the database's retention window
+    /// ([`crate::effective_backfill_days`]).
+    pub fn with_retention_days(mut self, retention_days: u64) -> Self {
+        self.backfill_days = crate::effective_backfill_days(self.backfill_days, retention_days);
+        self
+    }
+
     pub fn new(
         connection_id: &str,
         client_id: String,
@@ -41,6 +50,7 @@ impl WithingsConnector {
             streams,
             backfill_days,
             poll_interval_secs,
+            health: PollHealth::new(),
         }
     }
 
@@ -76,10 +86,11 @@ impl Connector for WithingsConnector {
         sync::run_sync(
             &db,
             &self.config_id,
-            self.client(),
-            self.streams.clone(),
+            &self.client(),
+            &self.streams,
             self.backfill_days,
             self.poll_interval_secs,
+            self.health.clone(),
             cancel,
         )
         .await
@@ -90,36 +101,25 @@ impl Connector for WithingsConnector {
             Ok(()) => None,
             Err(e) => Some(e.to_string()),
         };
-        Ok(HealthStatus {
-            connection_id: self.config_id.clone(),
-            connector_type: ConnectorType::from_static(CONNECTOR_ID),
-            ok: message.is_none(),
-            message: message.unwrap_or_else(|| {
-                format!(
-                    "Withings credentials valid ({})",
-                    self.streams
-                        .iter()
-                        .map(|s| s.id())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }),
-            last_sync: None,
-            message_count: None,
-        })
-    }
-
-    async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
-        anyhow::bail!("Withings is a read-only connector")
-    }
-
-    async fn reply(
-        &self,
-        _message_id: &str,
-        _content: MessageContent,
-        _in_thread: bool,
-    ) -> anyhow::Result<String> {
-        anyhow::bail!("Withings is a read-only connector")
+        let ok_message = format!(
+            "Withings credentials valid ({})",
+            self.streams
+                .iter()
+                .map(|s| s.id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut status = void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(CONNECTOR_ID),
+            &self.health,
+            &ok_message,
+        );
+        if let Some(message) = message {
+            status.ok = false;
+            status.message = message;
+        }
+        Ok(status)
     }
 }
 
@@ -156,7 +156,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let connector = connector(dir.path());
         let err = connector
-            .send_message("anyone", MessageContent::from_text("hi"))
+            .send_message("anyone", void_core::models::MessageContent::from_text("hi"))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("read-only"));

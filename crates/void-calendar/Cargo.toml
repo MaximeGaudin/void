@@ -20,6 +20,10 @@ reqwest = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 tokio-util = { workspace = true }
+urlencoding = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

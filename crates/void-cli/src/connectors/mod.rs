@@ -7,7 +7,7 @@ mod gmail;
 mod googlenews;
 mod hackernews;
 mod imessage;
-mod linkedin;
+pub(crate) mod linkedin;
 mod reddit;
 mod slack;
 mod telegram;
@@ -35,6 +35,9 @@ pub struct SetupCtx<'a> {
     pub add_only: bool,
 }
 
+/// See [`ConnectorPlugin::reauth_prompt`].
+pub type ReauthPromptFn = fn(&mut ConnectionConfig) -> anyhow::Result<()>;
+
 pub type SetupFn = fn(SetupCtx<'_>) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>>;
 
 pub struct ConnectorPlugin {
@@ -45,13 +48,40 @@ pub struct ConnectorPlugin {
     pub default_poll_interval_secs: Option<u64>,
     pub reply_id_style: ReplyIdStyle,
     pub supports_scheduling: bool,
-    pub uses_daemon_rpc: bool,
-    pub prompt_token_reauth: bool,
+    /// Asks the user for new credentials during "Re-authenticate a
+    /// connection" and stores them in the connection's settings. `None`:
+    /// the generic flow (OAuth, pairing) re-runs authentication.
+    pub reauth_prompt: Option<ReauthPromptFn>,
     pub session_files: fn(store: &Path, connection_id: &str) -> Vec<PathBuf>,
     pub build: fn(&ConnectionConfig, &Path, &SyncConfig) -> anyhow::Result<Arc<dyn Connector>>,
     pub setup: SetupFn,
     pub parse_settings: fn(&toml::Table) -> anyhow::Result<()>,
     pub show_config: fn(&toml::Table, &mut dyn std::fmt::Write) -> std::fmt::Result,
+}
+
+impl ConnectorPlugin {
+    /// Defaults for the optional parts of a plugin, for struct-update syntax
+    /// in `inventory::submit!` (`..ConnectorPlugin::DEFAULTS`): no session
+    /// files, no settings to validate, nothing extra to show, no scheduling,
+    /// no daemon RPC, generic re-authentication. `id`, `aliases`,
+    /// `menu_label`, `badge`, `build` and `setup` must always be given.
+    pub const DEFAULTS: ConnectorPlugin = ConnectorPlugin {
+        id: "",
+        aliases: &[],
+        menu_label: "",
+        badge: "",
+        default_poll_interval_secs: None,
+        reply_id_style: ReplyIdStyle::MsgOnly,
+        supports_scheduling: false,
+        reauth_prompt: None,
+        session_files: |_, _| Vec::new(),
+        build: |connection, _, _| {
+            anyhow::bail!("connector {} cannot be built", connection.connector_type)
+        },
+        setup: |_| Box::pin(async { anyhow::bail!("this connector has no setup") }),
+        parse_settings: |_| Ok(()),
+        show_config: |_, _| Ok(()),
+    };
 }
 
 inventory::collect!(ConnectorPlugin);
@@ -72,6 +102,29 @@ pub fn by_alias_or_id(s: &str) -> Option<&'static ConnectorPlugin> {
 
 pub fn connector_type_from_alias(s: &str) -> Option<ConnectorType> {
     by_alias_or_id(s).map(|p| ConnectorType::from_static(p.id))
+}
+
+/// Unknown sections and keys, typos, wrong types and out-of-range values in
+/// the config file at `path` (the file parses; void falls back to defaults
+/// for these). Connector ids come from this registry.
+pub fn config_diagnostics(
+    path: &std::path::Path,
+) -> Result<Vec<void_core::config::ConfigDiagnostic>, void_core::error::ConfigError> {
+    let ids: Vec<&str> = inventory::iter::<ConnectorPlugin>().map(|p| p.id).collect();
+    void_core::config::check_config_file(path, &ids)
+}
+
+/// Write [`config_diagnostics`] to the log (sync daemon start and reload).
+pub fn log_config_diagnostics(path: &std::path::Path) {
+    match config_diagnostics(path) {
+        Ok(diagnostics) => {
+            for d in diagnostics {
+                tracing::warn!(path = %path.display(), "config: {d}");
+                void_core::status!("[config] {d}");
+            }
+        }
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "cannot check config.toml"),
+    }
 }
 
 pub fn known_ids_csv() -> String {
@@ -121,6 +174,18 @@ pub(crate) use whatsapp::{build_whatsapp, build_whatsapp_owned};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connector-specific re-auth prompts live with their plugin (CMD-21):
+    /// only token-based connectors without an OAuth flow declare one.
+    #[test]
+    fn reauth_prompts_are_declared_by_plugins() {
+        let with_prompt: Vec<&str> = all()
+            .into_iter()
+            .filter(|p| p.reauth_prompt.is_some())
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(with_prompt, [void_slack::CONNECTOR_ID]);
+    }
 
     #[test]
     fn every_plugin_has_unique_id() {

@@ -1,6 +1,6 @@
 //! Attendee list building for calendar event creation and RSVP.
 
-use crate::api::{AttendeeRequest, AttendeeResponseRequest, EventAttendee};
+use crate::api::{AttendeeRequest, EventAttendee};
 
 /// Pick the attendee entry that represents the calendar owner.
 ///
@@ -33,31 +33,26 @@ pub(crate) fn find_self_attendee(
     account_email.and_then(by_email)
 }
 
-/// Rebuild the attendee list with `me`'s response set to `status`.
-/// Other attendees keep their current response; no attendee is ever added.
+/// Rebuild the attendee list with `me`'s response set to `status` (and its
+/// comment, when given). Every attendee is sent back exactly as Google
+/// returned it otherwise; no attendee is ever added.
 pub(crate) fn build_response_attendees(
     attendees: &[EventAttendee],
     me: &str,
     status: &str,
     comment: Option<&str>,
-) -> Vec<AttendeeResponseRequest> {
+) -> Vec<EventAttendee> {
     attendees
         .iter()
         .map(|a| {
-            let is_me = a.email.as_deref() == Some(me);
-            AttendeeResponseRequest {
-                email: a.email.clone().unwrap_or_default(),
-                response_status: if is_me {
-                    Some(status.to_string())
-                } else {
-                    a.response_status.clone()
-                },
-                comment: if is_me {
-                    comment.map(str::to_string)
-                } else {
-                    None
-                },
+            let mut a = a.clone();
+            if a.email.as_deref() == Some(me) {
+                a.response_status = Some(status.to_string());
+                if let Some(comment) = comment {
+                    a.extra.insert("comment".into(), comment.into());
+                }
             }
+            a
         })
         .collect()
 }

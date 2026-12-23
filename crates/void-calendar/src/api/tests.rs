@@ -151,12 +151,11 @@ async fn list_events_401_preserves_status() {
         .list_events("primary", None, None, None, None)
         .await
         .expect_err("expected error");
-    match err {
-        CalendarError::Http(e) => {
-            assert_eq!(e.status(), Some(reqwest::StatusCode::UNAUTHORIZED))
-        }
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::UNAUTHORIZED),
+        "got {err:?}"
+    );
 }
 
 /// `get_event` 429 is preserved via `.error_for_status()`.
@@ -174,12 +173,11 @@ async fn get_event_429_preserves_status() {
         .get_event("primary", "ev1")
         .await
         .expect_err("expected error");
-    match err {
-        CalendarError::Http(e) => {
-            assert_eq!(e.status(), Some(reqwest::StatusCode::TOO_MANY_REQUESTS))
-        }
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        "got {err:?}"
+    );
 }
 
 /// `search_events` 5xx is preserved via `.error_for_status()`.
@@ -197,16 +195,14 @@ async fn search_events_500_preserves_status() {
         .search_events("primary", "lunch", None, None)
         .await
         .expect_err("expected error");
-    match err {
-        CalendarError::Http(e) => {
-            assert_eq!(e.status(), Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR))
-        }
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+        "got {err:?}"
+    );
 }
 
-/// `list_calendars` decodes directly (no `error_for_status`); a non-JSON 500
-/// body surfaces as an Http decode error rather than a panic.
+/// `list_calendars` checks the status: a non-JSON 500 is an error with its status.
 #[tokio::test]
 async fn list_calendars_5xx_surfaces_http_error() {
     let server = MockServer::start().await;
@@ -218,7 +214,10 @@ async fn list_calendars_5xx_surfaces_http_error() {
 
     let api = CalendarApiClient::with_base_url("test-token", &server.uri());
     let err = api.list_calendars().await.expect_err("expected error");
-    assert!(matches!(err, CalendarError::Http(_)), "got {err:?}");
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+    );
 }
 
 /// Malformed JSON: a CalendarListEntry missing required `id` -> clean Err.
@@ -239,4 +238,86 @@ async fn list_calendars_malformed_json_is_clean_err() {
         .await
         .expect_err("expected decode error");
     assert!(matches!(err, CalendarError::Http(_)), "got {err:?}");
+}
+
+// -- Retry (shared with Gmail) --
+
+#[tokio::test]
+async fn list_events_retries_503_then_succeeds() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/calendar/v3/calendars/primary/events"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/calendar/v3/calendars/primary/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": []})))
+        .mount(&server)
+        .await;
+    let api = CalendarApiClient::with_base_url("test-token", &server.uri());
+    api.list_events("primary", None, None, None, None)
+        .await
+        .expect("503 then 200 succeeds");
+}
+
+#[tokio::test]
+async fn get_event_retries_429_and_quota_403() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/calendar/v3/calendars/primary/events/ev1"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/calendar/v3/calendars/primary/events/ev1"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(
+            r#"{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}],"message":"Rate Limit Exceeded"}}"#,
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/calendar/v3/calendars/primary/events/ev1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "ev1"})))
+        .mount(&server)
+        .await;
+    let api = CalendarApiClient::with_base_url("test-token", &server.uri());
+    let ev = api.get_event("primary", "ev1").await.unwrap();
+    assert_eq!(ev.id.as_deref(), Some("ev1"));
+}
+
+#[tokio::test]
+async fn insert_event_is_not_retried_on_503() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/calendar/v3/calendars/primary/events"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = CalendarApiClient::with_base_url("test-token", &server.uri());
+    let req = InsertEventRequest {
+        summary: "x".into(),
+        description: None,
+        start: EventDateTimeRequest {
+            date_time: "2026-01-01T10:00:00Z".into(),
+            time_zone: "UTC".into(),
+        },
+        end: EventDateTimeRequest {
+            date_time: "2026-01-01T11:00:00Z".into(),
+            time_zone: "UTC".into(),
+        },
+        attendees: None,
+        conference_data: None,
+        visibility: None,
+        transparency: None,
+    };
+    let err = api
+        .insert_event("primary", &req, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(reqwest::StatusCode::SERVICE_UNAVAILABLE));
 }

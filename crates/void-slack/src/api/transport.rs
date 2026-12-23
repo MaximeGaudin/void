@@ -10,11 +10,32 @@ use super::types::SlackResponse;
 use super::SlackApiClient;
 use crate::error::SlackError;
 
-pub(crate) const MAX_RETRIES: u32 = 5;
-const DEFAULT_RETRY_SECS: u64 = 5;
+use void_core::http::{is_retryable_status, is_retryable_transport, RetryPolicy};
 
-fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+pub(crate) const MAX_RETRIES: u32 = 5;
+/// Wait used when a `429` / `5xx` / `ratelimited` answer has no
+/// `Retry-After`.
+const DEFAULT_RETRY_WAIT: Duration = Duration::from_secs(5);
+
+/// Transport-error retries for idempotent calls: the shared policy (capped
+/// `Retry-After`, jittered exponential backoff) with 3 retries starting at
+/// 1 s, short enough that a CLI command on a dead network fails fast.
+fn transport_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_retries: 3,
+        initial_backoff: Duration::from_secs(1),
+        ..RetryPolicy::default()
+    }
+}
+
+/// Seconds to wait before retrying, from a `Retry-After` value (seconds or
+/// HTTP date), defaulted and capped like every other connector.
+pub(crate) fn retry_wait(header: Option<&str>) -> Duration {
+    let cap = RetryPolicy::default().max_retry_after;
+    header
+        .and_then(|v| void_core::http::parse_retry_after(v, chrono::Utc::now()))
+        .unwrap_or(DEFAULT_RETRY_WAIT)
+        .min(cap)
 }
 
 fn is_retryable_json(err: &str) -> bool {
@@ -22,13 +43,13 @@ fn is_retryable_json(err: &str) -> bool {
 }
 
 impl SlackApiClient {
-    /// Extract `Retry-After` header (seconds) from a response, default to `DEFAULT_RETRY_SECS`.
-    fn retry_after(resp: &Response) -> u64 {
-        resp.headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_RETRY_SECS)
+    /// `Retry-After` of a response, defaulted and capped.
+    fn retry_after(resp: &Response) -> Duration {
+        retry_wait(
+            resp.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        )
     }
 
     /// Send with automatic retry on 429, 5xx, and retryable Slack JSON errors.
@@ -36,14 +57,35 @@ impl SlackApiClient {
     /// POST calls (including `chat.postMessage`) are retried too: a 5xx that
     /// already applied the write can produce a duplicate message. This is an
     /// accepted trade-off — the same policy as the Gmail connector.
-    async fn request_with_retry<T, F, Fut>(&self, label: &str, mut send: F) -> Result<T, SlackError>
+    /// Transport failures (no response at all) are retried only when
+    /// `idempotent` is set: a POST may have been applied before the
+    /// connection dropped.
+    pub(crate) async fn request_with_retry<T, F, Fut>(
+        &self,
+        label: &str,
+        idempotent: bool,
+        mut send: F,
+    ) -> Result<T, SlackError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,
         T: DeserializeOwned,
     {
         for attempt in 0..=MAX_RETRIES {
-            let resp = send().await?;
+            let resp = match send().await {
+                Ok(resp) => resp,
+                Err(e)
+                    if idempotent
+                        && attempt < transport_policy().max_retries
+                        && is_retryable_transport(&e) =>
+                {
+                    let wait = transport_policy().backoff(attempt + 1);
+                    warn!(error = %e, attempt, label, wait_secs = wait.as_secs(), "slack: transport error, retrying");
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let status = resp.status();
             let wait = Self::retry_after(&resp);
 
@@ -51,12 +93,12 @@ impl SlackApiClient {
                 if attempt < MAX_RETRIES {
                     warn!(
                         %status,
-                        wait_secs = wait,
+                        wait_secs = wait.as_secs(),
                         attempt,
                         label,
                         "slack: transient HTTP failure, backing off"
                     );
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -65,17 +107,17 @@ impl SlackApiClient {
                 return Err(resp.error_for_status().expect_err("retryable 5xx").into());
             }
 
-            let slack_resp: SlackResponse<T> = resp.json().await?;
+            let slack_resp = SlackResponse::from_value(resp.json().await?);
             if let Some(ref err) = slack_resp.error {
                 if is_retryable_json(err) && attempt < MAX_RETRIES {
                     warn!(
                         error = %err,
-                        wait_secs = wait,
+                        wait_secs = wait.as_secs(),
                         attempt,
                         label,
                         "slack: transient API error, backing off"
                     );
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
             }
@@ -91,7 +133,7 @@ impl SlackApiClient {
         params: &[(&str, String)],
         label: &str,
     ) -> Result<T, SlackError> {
-        self.request_with_retry(label, || {
+        self.request_with_retry(label, true, || {
             self.http
                 .get(url)
                 .bearer_auth(&self.user_token)
@@ -108,7 +150,7 @@ impl SlackApiClient {
         body: &serde_json::Value,
         label: &str,
     ) -> Result<T, SlackError> {
-        self.request_with_retry(label, || {
+        self.request_with_retry(label, false, || {
             self.http
                 .post(url)
                 .bearer_auth(&self.user_token)
@@ -136,6 +178,20 @@ mod tests {
         assert!(!is_retryable_status(reqwest::StatusCode::UNAUTHORIZED));
         assert!(!is_retryable_status(reqwest::StatusCode::NOT_FOUND));
         assert!(!is_retryable_status(reqwest::StatusCode::OK));
+    }
+
+    #[test]
+    fn retry_after_is_capped_and_defaulted() {
+        assert_eq!(retry_wait(Some("0")), Duration::ZERO);
+        assert_eq!(retry_wait(Some("30")), Duration::from_secs(30));
+        assert_eq!(retry_wait(Some("100000")), Duration::from_secs(120));
+        assert_eq!(retry_wait(Some("soon")), DEFAULT_RETRY_WAIT);
+        assert_eq!(retry_wait(None), DEFAULT_RETRY_WAIT);
+        // HTTP-date form, now supported through void_core::http.
+        assert_eq!(
+            retry_wait(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Duration::ZERO
+        );
     }
 
     #[test]

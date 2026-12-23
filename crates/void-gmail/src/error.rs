@@ -18,6 +18,18 @@ pub enum GmailError {
     /// window, so incremental sync must fall back to a full INBOX refresh.
     #[error("gmail history expired; full inbox refresh required")]
     HistoryExpired,
+    /// More history than [`crate::api::GmailApiClient::list_history`] reads in
+    /// one call: advancing the cursor would skip the rest, so the caller must
+    /// fall back to a full INBOX refresh, as for an expired cursor.
+    #[error("gmail history too long to page through; full inbox refresh required")]
+    HistoryTruncated,
+    /// Google answered with a non-2xx status. `message` is Google's own
+    /// explanation (`error.message`), or the start of the body when it has none.
+    #[error("Gmail API returned {status}: {message}")]
+    Status {
+        status: reqwest::StatusCode,
+        message: String,
+    },
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("Parse error: {0}")]
@@ -28,6 +40,50 @@ pub enum GmailError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+}
+
+impl GmailError {
+    /// The HTTP status behind this error, when there is one.
+    pub fn status(&self) -> Option<reqwest::StatusCode> {
+        match self {
+            Self::Status { status, .. } => Some(*status),
+            Self::Http(e) => e.status(),
+            _ => None,
+        }
+    }
+}
+
+/// Human-readable reason from a Google error body.
+///
+/// API errors carry `{"error":{"message":…}}`; the OAuth token endpoint uses
+/// `{"error":"invalid_grant","error_description":…}`. Anything else (HTML from a
+/// proxy, plain text) is returned trimmed and cut to a readable length, so the
+/// user always sees something more useful than a bare status code.
+pub fn google_error_message(body: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
+        let error = parsed.get("error");
+        if let Some(msg) = error
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            return msg.to_string();
+        }
+        if let Some(code) = error.and_then(|e| e.as_str()) {
+            return match parsed.get("error_description").and_then(|d| d.as_str()) {
+                Some(desc) => format!("{code}: {desc}"),
+                None => code.to_string(),
+            };
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "(empty response body)".into();
+    }
+    const MAX: usize = 300;
+    match trimmed.char_indices().nth(MAX) {
+        Some((idx, _)) => format!("{}…", &trimmed[..idx]),
+        None => trimmed.to_string(),
+    }
 }
 
 /// The `reason` values carried by a Google API error body, lowercased.
@@ -63,6 +119,24 @@ const RETRYABLE_REASONS: [&str; 4] = [
     "quotaexceeded",
     "backenderror",
 ];
+
+/// Whether a quota error body proves the request was rejected before Google
+/// acted on it (rate or quota limits). Unlike [`is_retryable_quota_body`] this
+/// excludes `backendError`, which can follow a request that was processed.
+pub fn is_unprocessed_quota_body(body: &str) -> bool {
+    if is_insufficient_scope_body(body) {
+        return false;
+    }
+    let unprocessed = &RETRYABLE_REASONS[..3];
+    if google_error_reasons(body)
+        .iter()
+        .any(|r| unprocessed.contains(&r.as_str()))
+    {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    unprocessed.iter().any(|r| lower.contains(r))
+}
 
 /// Whether a Gmail API error body indicates missing OAuth scopes (vs other 403s).
 ///
@@ -179,6 +253,23 @@ mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use std::time::Duration;
+
+    #[test]
+    fn google_error_message_reads_api_and_oauth_shapes() {
+        assert_eq!(
+            google_error_message(r#"{"error":{"code":400,"message":"Invalid To header"}}"#),
+            "Invalid To header"
+        );
+        assert_eq!(
+            google_error_message(
+                r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#
+            ),
+            "invalid_grant: Token has been expired or revoked."
+        );
+        assert_eq!(google_error_message("  Bad Gateway \n"), "Bad Gateway");
+        assert_eq!(google_error_message(""), "(empty response body)");
+        assert!(google_error_message(&"x".repeat(1000)).chars().count() < 400);
+    }
 
     #[test]
     fn insufficient_scope_body_detects_google_reason() {

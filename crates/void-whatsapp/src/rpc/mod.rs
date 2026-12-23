@@ -8,9 +8,11 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use client::{download_media, reply_message, send_message};
+pub use client::{
+    download_media, download_media_to_file, forward_message, reply_message, send_message,
+};
 pub use protocol::{
-    message_content_to_rpc, rpc_to_message_content, RpcContent, RpcDownloadParams, RpcMethod,
-    RpcRequest, RpcResponse, RpcResult,
+    check_rpc_content, message_content_to_rpc, rpc_to_message_content, RpcContent,
+    RpcDownloadParams, RpcEmailFields, RpcMethod, RpcRequest, RpcResponse, RpcResult,
 };
 pub use server::Server;

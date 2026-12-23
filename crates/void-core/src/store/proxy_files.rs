@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::config::expand_tilde;
 use crate::error::ConfigError;
 
-use super::remote::{fetch_remote_file, SshTarget};
+use super::remote::{shell_quote, SshTarget, REMOTE_PATH_PREFIX};
 
 /// Upload local paths referenced by `--file` / `--prompt-file` before SSH proxy; pull `--out` / `--output`
 /// downloads back to the local machine after a successful proxied command.
@@ -45,21 +45,19 @@ pub fn plan_proxy_file_transfer(
         match rewritten[i].as_str() {
             flag @ ("--file" | "--prompt-file") => {
                 if let Some(path) = take_flag_value(&rewritten, i).filter(|p| *p != "-") {
-                    let local_path = expand_tilde(path);
-                    if !local_path.is_file() {
-                        return Err(ConfigError::Remote(format!(
-                            "local file not found for {flag}: {}",
-                            local_path.display()
-                        )));
-                    }
-                    let remote_path = upload_staging_path(&staging_dir, &local_path);
-                    rewritten[i + 1] = remote_path.clone();
-                    uploads.push(StagedUpload {
-                        local_path,
-                        remote_path,
-                    });
+                    let upload = stage_upload(&staging_dir, flag, path)?;
+                    rewritten[i + 1] = upload.remote_path.clone();
+                    uploads.push(upload);
                     i += 2;
                     continue;
+                }
+            }
+            arg if upload_flag_with_value(arg).is_some() => {
+                let (flag, path) = upload_flag_with_value(arg).expect("checked by the guard");
+                if path != "-" {
+                    let upload = stage_upload(&staging_dir, flag, path)?;
+                    rewritten[i] = format!("{flag}={}", upload.remote_path);
+                    uploads.push(upload);
                 }
             }
             "--out" if is_download_command(args) => {
@@ -87,6 +85,27 @@ pub fn plan_proxy_file_transfer(
         args: rewritten,
         uploads,
         download,
+    })
+}
+
+/// `--file=<path>` / `--prompt-file=<path>` split into flag and value.
+fn upload_flag_with_value(arg: &str) -> Option<(&str, &str)> {
+    let (flag, value) = arg.split_once('=')?;
+    UPLOAD_FLAGS.contains(&flag).then_some((flag, value))
+}
+
+fn stage_upload(staging_dir: &str, flag: &str, path: &str) -> Result<StagedUpload, ConfigError> {
+    let local_path = expand_tilde(path);
+    if !local_path.is_file() {
+        return Err(ConfigError::Remote(format!(
+            "local file not found for {flag}: {}",
+            local_path.display()
+        )));
+    }
+    let remote_path = upload_staging_path(staging_dir, &local_path);
+    Ok(StagedUpload {
+        local_path,
+        remote_path,
     })
 }
 
@@ -125,117 +144,107 @@ pub fn is_stdout_path(path: &str) -> bool {
     path == "-" || path == STDOUT_PATH
 }
 
-/// Rewrite staged `~` paths to absolute remote paths for the proxied `void` command.
-pub fn resolve_staged_paths_for_remote(
-    ssh: &SshTarget,
-    plan: &mut ProxyFileTransferPlan,
-) -> Result<(), ConfigError> {
-    for upload in &plan.uploads {
-        let resolved = resolve_remote_path(ssh, &upload.remote_path)?;
-        for flag in UPLOAD_FLAGS {
-            replace_flag_value(&mut plan.args, flag, &upload.remote_path, &resolved);
+/// Upload every staged file (one SSH session each). If one fails, the
+/// directories already created are removed before the error is returned.
+pub fn upload_all(ssh: &SshTarget, uploads: &[StagedUpload]) -> Result<(), ConfigError> {
+    for (i, upload) in uploads.iter().enumerate() {
+        if let Err(e) = ssh.upload(&upload.local_path, &upload.remote_path) {
+            let dirs: Vec<String> = uploads[..=i]
+                .iter()
+                .map(|u| u.remote_dir().to_string())
+                .collect();
+            cleanup_remote_staging(ssh, &dirs);
+            return Err(e);
         }
     }
+    Ok(())
+}
+
+/// The single shell line that runs a proxied command on the server.
+///
+/// It runs `void` from the remote `PATH` against the remote config and
+/// store, creates the staging directory a download needs, and removes the
+/// staged uploads when the command ends (even when it is interrupted) and a
+/// failed download's file. The command's own exit code is the script's.
+pub fn proxied_command_script(
+    remote_config_path: &str,
+    remote_store_path: &str,
+    plan: &ProxyFileTransferPlan,
+) -> String {
+    let mut words = vec![
+        "void".to_string(),
+        "--config".to_string(),
+        remote_config_path.to_string(),
+        "--local-store".to_string(),
+        "--store".to_string(),
+        remote_store_path.to_string(),
+    ];
+    words.extend(plan.args.iter().cloned());
+    let command = words
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut script = format!("{REMOTE_PATH_PREFIX}; ");
+    if !plan.uploads.is_empty() {
+        let dirs = plan
+            .uploads
+            .iter()
+            .map(|u| shell_quote(u.remote_dir()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        script.push_str(&format!(
+            "trap 'rm -rf {}' EXIT HUP INT TERM; ",
+            dirs.replace('\'', "'\\''")
+        ));
+    }
     if let Some(download) = &plan.download {
-        let resolved = resolve_remote_path(ssh, &download.remote_path)?;
-        replace_flag_value(&mut plan.args, "--out", &download.remote_path, &resolved);
+        script.push_str(&format!(
+            "(umask 077; mkdir -p {}) || exit 1; ",
+            shell_quote(parent_dir(&download.remote_path))
+        ));
     }
-    Ok(())
-}
-
-pub fn execute_proxy_uploads(ssh: &SshTarget, uploads: &[StagedUpload]) -> Result<(), ConfigError> {
-    for upload in uploads {
-        ensure_remote_dir(ssh, parent_dir(&upload.remote_path))?;
-        ssh.scp_to(&upload.local_path, &upload.remote_path)?;
+    script.push_str(&format!("{command}; rc=$?; "));
+    if let Some(download) = &plan.download {
+        script.push_str(&format!(
+            "[ $rc -eq 0 ] || rm -rf {}; ",
+            shell_quote(&download.remote_path)
+        ));
     }
-    Ok(())
+    script.push_str("exit $rc");
+    script
 }
 
-/// Create the remote staging directory ahead of a staged download.
-/// Uploads create it themselves in [`execute_proxy_uploads`]; download-only
-/// commands need it to exist before the proxied `void` writes its `--out` file.
-pub fn ensure_remote_staging(ssh: &SshTarget, remote_store_path: &str) -> Result<(), ConfigError> {
-    ensure_remote_dir(ssh, &format!("{remote_store_path}/staging"))
-}
-
+/// Pull a staged download back to its local `--out` path and delete it on
+/// the server (one SSH session).
 pub fn execute_proxy_download(
     ssh: &SshTarget,
     download: &StagedDownload,
 ) -> Result<(), ConfigError> {
-    if let Some(parent) = download.local_out.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    fetch_remote_file(ssh, &download.remote_path, &download.local_out)?;
-    Ok(())
+    ssh.download(&download.remote_path, &download.local_out, true)
 }
 
-/// Remove staged files, then the per-upload directories that held them.
-pub fn cleanup_remote_staging(ssh: &SshTarget, paths: &[String], dirs: &[String]) {
-    for path in paths {
-        let resolved = match resolve_remote_path(ssh, path) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let escaped = shell_escape_path(&resolved);
-        let _ = ssh.run_remote(&format!("rm -f {escaped}"));
+/// Remove staged paths on the server in one SSH session (best effort).
+///
+/// Every path is one void generated under `<store>/staging/<uuid>…`, so a
+/// recursive remove is safe.
+pub fn cleanup_remote_staging(ssh: &SshTarget, paths: &[String]) {
+    if paths.is_empty() {
+        return;
     }
-    for dir in dirs {
-        let resolved = match resolve_remote_path(ssh, dir) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let escaped = shell_escape_path(&resolved);
-        let _ = ssh.run_remote(&format!("rmdir {escaped}"));
-    }
+    let quoted = paths
+        .iter()
+        .map(|p| shell_quote(p))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = ssh.run_remote(&format!("rm -rf {quoted}"));
 }
 
 impl StagedUpload {
     /// The per-upload directory created under `staging/` for this file.
     pub fn remote_dir(&self) -> &str {
         parent_dir(&self.remote_path)
-    }
-}
-
-fn ensure_remote_dir(ssh: &SshTarget, dir: &str) -> Result<(), ConfigError> {
-    let resolved = if dir.starts_with('~') {
-        ssh.resolve_path_on_host(dir)?
-    } else {
-        dir.to_string()
-    };
-    let escaped = shell_escape_path(&resolved);
-    let output = ssh.run_remote(&format!("mkdir -p {escaped}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(ConfigError::Remote(format!(
-            "failed to create remote staging directory ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )))
-    }
-}
-
-fn resolve_remote_path(ssh: &SshTarget, path: &str) -> Result<String, ConfigError> {
-    if path.starts_with('~') {
-        ssh.resolve_path_on_host(path)
-    } else {
-        Ok(path.to_string())
-    }
-}
-
-fn replace_flag_value(args: &mut [String], flag: &str, old: &str, new: &str) {
-    let joined = format!("{flag}={old}");
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == flag && args.get(i + 1).is_some_and(|v| v == old) {
-            args[i + 1] = new.to_string();
-            return;
-        }
-        if args[i] == joined {
-            args[i] = format!("{flag}={new}");
-            return;
-        }
-        i += 1;
     }
 }
 
@@ -274,10 +283,9 @@ fn take_flag_value(args: &[String], flag_index: usize) -> Option<&str> {
     }
 }
 
-/// Every command taking a download `--out`, staged or not.
+/// Every command taking a download `--out`.
 fn is_download_command(args: &[String]) -> bool {
     is_download_proxy_command(args)
-        || matches!(proxy_command_verb(args), Some(("slack", "download")))
 }
 
 /// Download commands whose `--out` file is staged remotely and pulled back.
@@ -288,6 +296,28 @@ fn is_download_proxy_command(args: &[String]) -> bool {
             | Some(("whatsapp", "download"))
             | Some(("telegram", "download"))
             | Some(("linkedin", "download"))
+            | Some(("slack", "download"))
+            | Some(("download", _))
+    )
+}
+
+/// Extra advice when pulling a staged download back failed.
+///
+/// `slack download` without `--file-index` writes a *directory* when the
+/// message has several files; only single files are pulled back.
+pub fn download_failure_hint(args: &[String]) -> Option<&'static str> {
+    let slack = matches!(
+        proxy_command_verb(args),
+        Some(("slack", "download")) | Some(("download", _))
+    );
+    let indexed = args.iter().any(|a| {
+        ["--file-index", "--index"]
+            .iter()
+            .any(|f| a == f || a.starts_with(&format!("{f}=")))
+    });
+    (slack && !indexed).then_some(
+        "in remote store mode a message with several files is downloaded one file \
+         at a time: pass --index N",
     )
 }
 
@@ -297,20 +327,21 @@ fn proxy_command_verb(args: &[String]) -> Option<(&str, &str)> {
     Some((first, second))
 }
 
-fn shell_escape_path(path: &str) -> String {
-    if path
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
-    {
-        path.to_string()
-    } else {
-        format!("'{}'", path.replace('\'', "'\\''"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_download_out_is_staged_and_pulled_back() {
+        let args: Vec<String> = ["download", "m1", "--index", "0", "--out", "/tmp/x.pdf"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let plan = plan_proxy_file_transfer("/store", &args).unwrap();
+        assert!(plan.download.is_some());
+        assert!(download_failure_hint(&["download".into(), "m1".into()]).is_some());
+        assert!(download_failure_hint(&args).is_none());
+    }
 
     /// Regression (issue #155): `--out /dev/stdout` / `--out -` must not be
     /// staged into a file on the remote host; the bytes are streamed back on
@@ -589,6 +620,62 @@ mod tests {
         }
     }
 
+    /// `--file=<path>` is uploaded exactly like `--file <path>`.
+    #[test]
+    fn plan_uploads_equals_form_like_spaced_form() {
+        let tmp = std::env::temp_dir().join(format!("void-proxy-eq-{}", Uuid::new_v4()));
+        std::fs::write(&tmp, b"x").unwrap();
+        let path = tmp.to_string_lossy().into_owned();
+
+        for (flag, args) in [
+            ("--file", vec!["send".to_string(), format!("--file={path}")]),
+            (
+                "--prompt-file",
+                vec![
+                    "hook".into(),
+                    "create".into(),
+                    format!("--prompt-file={path}"),
+                ],
+            ),
+        ] {
+            let plan = plan_proxy_file_transfer("/store", &args).unwrap();
+            assert_eq!(plan.uploads.len(), 1, "{args:?}");
+            assert_eq!(plan.uploads[0].local_path, tmp);
+            assert_eq!(
+                plan.args.last().unwrap(),
+                &format!("{flag}={}", plan.uploads[0].remote_path)
+            );
+        }
+        let missing = plan_proxy_file_transfer("/store", &["--file=/no/such/file".into()]);
+        assert!(missing.is_err());
+        // `--prompt-file=-` reads the caller's stdin, which is forwarded.
+        let stdin = plan_proxy_file_transfer("/store", &["--prompt-file=-".into()]).unwrap();
+        assert!(stdin.uploads.is_empty());
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    /// `slack download --out <path>` is staged and pulled back like the others.
+    #[test]
+    fn plan_stages_slack_download() {
+        let args: Vec<String> = [
+            "slack",
+            "download",
+            "m1",
+            "--file-index",
+            "0",
+            "--out",
+            "/tmp/a.pdf",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let plan = plan_proxy_file_transfer("/store", &args).unwrap();
+        let download = plan.download.expect("staged");
+        assert_eq!(download.local_out, PathBuf::from("/tmp/a.pdf"));
+        assert!(download_failure_hint(&args).is_none());
+        assert!(download_failure_hint(&args[..3]).is_some());
+    }
+
     #[test]
     fn plan_rewrites_gmail_draft_create_file() {
         let tmp = std::env::temp_dir().join(format!("void-proxy-draft-{}", Uuid::new_v4()));
@@ -637,13 +724,5 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w[0] == "--connection" && w[1] == "work@gmail"));
-    }
-
-    #[test]
-    fn shell_escape_path_quotes_spaces() {
-        assert_eq!(
-            shell_escape_path("/path/with spaces/file"),
-            "'/path/with spaces/file'"
-        );
     }
 }

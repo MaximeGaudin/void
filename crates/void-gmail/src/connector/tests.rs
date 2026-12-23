@@ -1,7 +1,4 @@
-use super::api_methods::{
-    build_reply_all_recipients, create_draft_with_api, list_draft_refs_with_api,
-    list_drafts_with_api, search_with_api,
-};
+use super::api_methods::{build_reply_all_recipients, create_draft_with_api, search_with_api};
 use super::*;
 use crate::api::{GmailApiClient, GmailMessage};
 use base64::Engine;
@@ -83,6 +80,17 @@ async fn api_list_messages_paginates() {
     assert_eq!(all_messages[2].id, "m3");
 }
 
+/// The real connector, pointed at `server` (no token cache involved).
+fn wired_connector(server: &MockServer) -> GmailConnector {
+    GmailConnector::new(
+        "test-gmail",
+        None,
+        std::path::Path::new("/nonexistent-void-gmail-test-store"),
+        60,
+    )
+    .with_api_base_url(&server.uri())
+}
+
 #[tokio::test]
 async fn initial_sync_saves_history_id() {
     let server = MockServer::start().await;
@@ -127,97 +135,13 @@ async fn initial_sync_saves_history_id() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let db = Database::open_in_memory().unwrap();
+    wired_connector(&server).initial_sync(&db).await.unwrap();
 
-    let config_id = "test-gmail";
-    let profile = api.get_profile().await.unwrap();
-
-    if let Some(history_id) = &profile.history_id {
-        db.set_sync_state(config_id, "history_id", history_id)
-            .unwrap();
-    }
-
-    let mut page_token: Option<String> = None;
-    loop {
-        let resp = api
-            .list_messages(100, page_token.as_deref(), Some(&["INBOX"]), None)
-            .await
-            .unwrap();
-        if let Some(msgs) = resp.messages {
-            for msg_ref in &msgs {
-                let msg = api.get_message(&msg_ref.id).await.unwrap();
-                let msg_id = msg.id.as_deref().unwrap_or("");
-                let thread_id = msg.thread_id.as_deref().unwrap_or(msg_id);
-                let from = msg.get_header("From").unwrap_or_default();
-                let connection_id = profile
-                    .email_address
-                    .as_deref()
-                    .unwrap_or(config_id)
-                    .to_string();
-                let conv_id = format!("{}-{}", connection_id, thread_id);
-                let subject = msg
-                    .get_header("Subject")
-                    .unwrap_or_else(|| "(no subject)".into());
-
-                let conversation = Conversation {
-                    id: conv_id.clone(),
-                    connection_id: connection_id.clone(),
-                    connector: "gmail".into(),
-                    external_id: thread_id.to_string(),
-                    name: Some(subject),
-                    kind: ConversationKind::Thread,
-                    last_message_at: msg
-                        .internal_date
-                        .as_deref()
-                        .and_then(|d| d.parse().ok())
-                        .map(|ms: i64| ms / 1000),
-                    unread_count: 0,
-                    is_muted: false,
-                    metadata: None,
-                };
-                db.upsert_conversation(&conversation).unwrap();
-
-                let message = Message {
-                    id: format!("{}-{}", connection_id, msg_id),
-                    conversation_id: conv_id,
-                    connection_id: connection_id.clone(),
-                    connector: "gmail".into(),
-                    external_id: msg_id.to_string(),
-                    sender: from
-                        .find('<')
-                        .map(|i| from[i + 1..].trim_end_matches('>').trim().to_string())
-                        .unwrap_or_else(|| from.clone()),
-                    sender_name: None,
-                    sender_avatar_url: None,
-                    body: msg.text_body().or(msg.snippet.clone()),
-                    timestamp: msg
-                        .internal_date
-                        .as_deref()
-                        .and_then(|d| d.parse().ok())
-                        .map(|ms: i64| ms / 1000)
-                        .unwrap_or(0),
-                    synced_at: None,
-                    is_archived: false,
-                    is_saved: false,
-                    reply_to_id: None,
-                    media_type: None,
-                    metadata: None,
-                    context_id: Some(format!("{}-thread-{}", connection_id, thread_id)),
-                    context: None,
-                };
-                db.upsert_message(&message).unwrap();
-            }
-        }
-        page_token = resp.next_page_token;
-        if page_token.is_none() {
-            break;
-        }
-    }
-
-    let history_id = db.get_sync_state(config_id, "history_id").unwrap();
+    let history_id = db.get_sync_state("test-gmail", "history_id").unwrap();
     assert_eq!(history_id, Some("12345".to_string()));
 
+    // Rows are stored under the account address once the profile is known.
     let msg = db
         .get_message("test@example.com-m1")
         .unwrap()
@@ -268,88 +192,17 @@ async fn incremental_sync_uses_history_id() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let db = Database::open_in_memory().unwrap();
     db.set_sync_state("test-gmail", "history_id", "12345")
         .unwrap();
 
-    let config_id = "test-gmail";
-    let history_id = db.get_sync_state(config_id, "history_id").unwrap();
-    let history_id = history_id.expect("history_id should be set");
+    let arrived = wired_connector(&server)
+        .incremental_sync(&db)
+        .await
+        .unwrap();
+    assert_eq!(arrived, 1);
 
-    let resp = api.list_history(&history_id, Some("INBOX")).await.unwrap();
-
-    if let Some(records) = resp.history {
-        for record in &records {
-            if let Some(added) = &record.messages_added {
-                for item in added {
-                    let msg = api.get_message(&item.message.id).await.unwrap();
-                    let msg_id = msg.id.as_deref().unwrap_or("");
-                    let thread_id = msg.thread_id.as_deref().unwrap_or(msg_id);
-                    let connection_id = "test-gmail".to_string();
-                    let conv_id = format!("{}-{}", connection_id, thread_id);
-
-                    let conversation = Conversation {
-                        id: conv_id.clone(),
-                        connection_id: connection_id.clone(),
-                        connector: "gmail".into(),
-                        external_id: thread_id.to_string(),
-                        name: Some(
-                            msg.get_header("Subject")
-                                .unwrap_or_else(|| "(no subject)".into()),
-                        ),
-                        kind: ConversationKind::Thread,
-                        last_message_at: msg
-                            .internal_date
-                            .as_deref()
-                            .and_then(|d| d.parse().ok())
-                            .map(|ms: i64| ms / 1000),
-                        unread_count: 0,
-                        is_muted: false,
-                        metadata: None,
-                    };
-                    db.upsert_conversation(&conversation).unwrap();
-
-                    let from = msg.get_header("From").unwrap_or_default();
-                    let message = Message {
-                        id: format!("{}-{}", connection_id, msg_id),
-                        conversation_id: conv_id.clone(),
-                        connection_id: connection_id.clone(),
-                        connector: "gmail".into(),
-                        external_id: msg_id.to_string(),
-                        sender: from
-                            .find('<')
-                            .map(|i| from[i + 1..].trim_end_matches('>').trim().to_string())
-                            .unwrap_or_else(|| from.clone()),
-                        sender_name: None,
-                        sender_avatar_url: None,
-                        body: msg.text_body().or(msg.snippet.clone()),
-                        timestamp: msg
-                            .internal_date
-                            .as_deref()
-                            .and_then(|d| d.parse().ok())
-                            .map(|ms: i64| ms / 1000)
-                            .unwrap_or(0),
-                        synced_at: None,
-                        is_archived: false,
-                        is_saved: false,
-                        reply_to_id: None,
-                        media_type: None,
-                        metadata: None,
-                        context_id: Some(format!("{}-thread-{}", connection_id, thread_id)),
-                        context: None,
-                    };
-                    db.upsert_message(&message).unwrap();
-                }
-            }
-        }
-    }
-
-    if let Some(new_id) = resp.history_id {
-        db.set_sync_state(config_id, "history_id", &new_id).unwrap();
-    }
-
-    let updated = db.get_sync_state(config_id, "history_id").unwrap();
+    let updated = db.get_sync_state("test-gmail", "history_id").unwrap();
     assert_eq!(updated, Some("12346".to_string()));
 
     let msg = db
@@ -360,8 +213,10 @@ async fn incremental_sync_uses_history_id() {
     assert_eq!(msg.body.as_deref(), Some("New message"));
 }
 
+/// The production INBOX page cap (20 pages): the listing stops there and the
+/// truncated listing does not archive anything.
 #[tokio::test]
-async fn initial_sync_respects_max_pages() {
+async fn inbox_refresh_stops_at_the_page_cap_without_archiving() {
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -370,30 +225,25 @@ async fn initial_sync_respects_max_pages() {
             "messages": [{"id": "m1", "threadId": "t1"}],
             "nextPageToken": "next"
         })))
-        .expect(5)
+        .expect(20)
         .named("list_messages pages")
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(full_inbox_message("m1")))
+        .mount(&server)
+        .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
-
-    let max_pages: u64 = 5;
-    let mut page_token: Option<String> = None;
-    let mut page_count = 0u64;
-
-    while page_count < max_pages {
-        let resp = api
-            .list_messages(100, page_token.as_deref(), Some(&["INBOX"]), None)
-            .await
-            .unwrap();
-        page_count += 1;
-        page_token = resp.next_page_token;
-        if page_token.is_none() {
-            break;
-        }
-    }
-
-    assert_eq!(page_count, 5);
+    let db = Database::open_in_memory().unwrap();
+    // A stored inbox thread that the (truncated) listing does not mention.
+    seed_gmail_message_in(&db, "old", "t-old", false);
+    let c = wired_connector(&server);
+    c.refresh_inbox(&db).await.unwrap();
+    assert!(
+        !archived(&db, "test-gmail-old"),
+        "truncated listing must not archive"
+    );
     drop(server);
 }
 
@@ -497,15 +347,14 @@ async fn refresh_inbox_reconciles_complete_inbox_without_date_filter() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let db = Database::open_in_memory().unwrap();
     // Simulated drift: `old1` is still in Gmail INBOX but locally archived
     // (the old 7d-window reconcile did this); `gone1` lost its INBOX label.
     seed_gmail_message_in(&db, "old1", "t1", true);
     seed_gmail_message_in(&db, "gone1", "t9", false);
 
-    let connector = test_connector();
-    connector.refresh_inbox_with_api(&db, &api).await.unwrap();
+    let connector = test_connector().with_api_base_url(&server.uri());
+    connector.refresh_inbox(&db).await.unwrap();
 
     let old1 = db.get_message("test-gmail-old1").unwrap().unwrap();
     assert!(!old1.is_archived, "INBOX message must be un-archived");
@@ -553,18 +402,14 @@ async fn incremental_sync_history_expired_falls_back_to_inbox_refresh() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let db = Database::open_in_memory().unwrap();
     db.set_sync_state("test-gmail", "history_id", "12345")
         .unwrap();
     seed_gmail_message_in(&db, "gone1", "t9", false);
     seed_gmail_message_in(&db, "still1", "t1", true);
 
-    let connector = test_connector();
-    connector
-        .incremental_sync_with_api(&db, &api)
-        .await
-        .unwrap();
+    let connector = test_connector().with_api_base_url(&server.uri());
+    connector.incremental_sync(&db).await.unwrap();
 
     let gone1 = db.get_message("test-gmail-gone1").unwrap().unwrap();
     assert!(gone1.is_archived, "archive state reconciled with Gmail");
@@ -590,9 +435,10 @@ fn archived(db: &Database, id: &str) -> bool {
 async fn run_incremental(server: &MockServer, db: &Database) {
     db.set_sync_state("test-gmail", "history_id", "100")
         .unwrap();
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
+
     test_connector()
-        .incremental_sync_with_api(db, &api)
+        .with_api_base_url(&server.uri())
+        .incremental_sync(db)
         .await
         .unwrap();
 }
@@ -615,9 +461,9 @@ async fn refresh_inbox_unarchives_whole_thread() {
     seed_gmail_message_in(&db, "first", "t1", true);
     seed_gmail_message_in(&db, "reply", "t1", true);
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
     test_connector()
-        .refresh_inbox_with_api(&db, &api)
+        .with_api_base_url(&server.uri())
+        .refresh_inbox(&db)
         .await
         .unwrap();
 
@@ -1758,7 +1604,7 @@ async fn search_serves_complete_store_body_without_get_message() {
     let body = "x".repeat(200);
     seed_gmail_store(&db, &body);
 
-    let msgs = search_with_api(&api, Some(&db), "in:inbox", 10)
+    let msgs = search_with_api(&api, Some(&db), &[], "in:inbox", 10)
         .await
         .unwrap();
     assert_eq!(msgs.len(), 1);
@@ -1786,7 +1632,7 @@ async fn search_fetches_when_store_body_is_snippet() {
     let db = Database::open_in_memory().unwrap();
     seed_gmail_store(&db, "tiny snippet");
 
-    let msgs = search_with_api(&api, Some(&db), "in:inbox", 10)
+    let msgs = search_with_api(&api, Some(&db), &[], "in:inbox", 10)
         .await
         .unwrap();
     assert_eq!(msgs.len(), 1);
@@ -1812,7 +1658,9 @@ async fn search_live_skips_store() {
     let db = Database::open_in_memory().unwrap();
     seed_gmail_store(&db, &"x".repeat(200));
 
-    let msgs = search_with_api(&api, None, "in:inbox", 10).await.unwrap();
+    let msgs = search_with_api(&api, None, &[], "in:inbox", 10)
+        .await
+        .unwrap();
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].get_header("Subject").as_deref(), Some("Live"));
 }
@@ -1856,8 +1704,10 @@ async fn list_draft_refs_paginates_without_fetching_drafts() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
-    let refs = list_draft_refs_with_api(&api, 100, None).await.unwrap();
+    let refs = wired_connector(&server)
+        .list_draft_refs(100, None)
+        .await
+        .unwrap();
     let ids: Vec<_> = refs
         .iter()
         .map(|r| {
@@ -1888,8 +1738,8 @@ async fn list_draft_refs_stops_at_max_and_passes_query() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
-    let refs = list_draft_refs_with_api(&api, 2, Some("to:alice"))
+    let refs = wired_connector(&server)
+        .list_draft_refs(2, Some("to:alice"))
         .await
         .unwrap();
     assert_eq!(refs.len(), 2);
@@ -1925,8 +1775,10 @@ async fn list_drafts_fetches_metadata_in_list_order_and_keeps_failed_ones() {
         .mount(&server)
         .await;
 
-    let api = GmailApiClient::with_base_url("test-token", &server.uri());
-    let drafts = list_drafts_with_api(&api, 100, None).await.unwrap();
+    let drafts = wired_connector(&server)
+        .list_drafts(100, None)
+        .await
+        .unwrap();
 
     let ids: Vec<_> = drafts.iter().map(|d| d.id.as_deref().unwrap()).collect();
     assert_eq!(ids, vec!["d1", "d2", "d3"]);
@@ -2041,7 +1893,7 @@ async fn search_fetches_when_store_row_predates_recipients() {
         .remove("to");
     db.upsert_message(&row).unwrap();
 
-    let msgs = search_with_api(&api, Some(&db), "in:inbox", 10)
+    let msgs = search_with_api(&api, Some(&db), &[], "in:inbox", 10)
         .await
         .unwrap();
     assert_eq!(msgs.len(), 1);

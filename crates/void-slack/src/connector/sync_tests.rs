@@ -1,0 +1,452 @@
+//! Tests for history sync: per-conversation cursors, pagination, failures.
+
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use void_core::db::Database;
+use void_core::models::Message;
+
+use super::sync::history_cursor_key;
+use super::SlackConnector;
+
+pub(crate) fn test_connector(server_uri: &str) -> SlackConnector {
+    SlackConnector::new(
+        "test-slack",
+        "test-token",
+        "xapp-test",
+        None,
+        None,
+        &std::env::temp_dir(),
+        None,
+    )
+    .unwrap()
+    .with_api_base_url(server_uri)
+}
+
+pub(crate) fn channel_json(id: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "name": name,
+        "is_channel": true,
+        "is_group": false,
+        "is_im": false,
+        "is_mpim": false,
+        "is_private": false
+    })
+}
+
+pub(crate) async fn mount_users_and_channels(
+    server: &MockServer,
+    channels: Vec<serde_json::Value>,
+) {
+    Mock::given(method("GET"))
+        .and(path("/users.list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "members": []})),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "channels": channels})),
+        )
+        .mount(server)
+        .await;
+}
+
+fn history(messages: Vec<(&str, &str)>) -> serde_json::Value {
+    let msgs: Vec<serde_json::Value> = messages
+        .into_iter()
+        .map(|(ts, text)| serde_json::json!({"ts": ts, "user": "U1", "text": text}))
+        .collect();
+    serde_json::json!({"ok": true, "messages": msgs})
+}
+
+/// Seed one stored message so `catch_up` has a watermark. The conversation
+/// is stored as sync stores it (with its Slack flags).
+pub(crate) fn seed_message(db: &Database, channel: &str, ts: &str) {
+    let flags: crate::api::SlackConversation =
+        serde_json::from_value(channel_json(channel, channel)).unwrap();
+    db.upsert_conversation(&super::map_conversation(
+        &flags,
+        "test-slack",
+        &Default::default(),
+    ))
+    .unwrap();
+    db.upsert_message(&Message {
+        id: format!("test-slack-{channel}-{ts}"),
+        conversation_id: format!("test-slack-{channel}"),
+        connection_id: "test-slack".into(),
+        connector: "slack".into(),
+        external_id: format!("{channel}:{ts}"),
+        sender: "U1".into(),
+        sender_name: None,
+        sender_avatar_url: None,
+        body: Some("seed".into()),
+        timestamp: super::parse_ts(ts).unwrap(),
+        synced_at: None,
+        is_archived: false,
+        is_saved: false,
+        reply_to_id: None,
+        media_type: None,
+        metadata: None,
+        context_id: None,
+        context: None,
+    })
+    .unwrap();
+}
+
+/// SLK-01: a conversation that fails during catch-up keeps its own cursor,
+/// so the next catch-up asks for its gap again instead of starting after the
+/// newest message of another conversation.
+#[tokio::test]
+async fn failed_conversation_keeps_its_gap_for_next_catch_up() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(
+        &server,
+        vec![channel_json("C1", "one"), channel_json("C2", "two")],
+    )
+    .await;
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), "1741700000.000100")
+        .unwrap();
+    db.set_sync_state("test-slack", &history_cursor_key("C2"), "1741700000.000100")
+        .unwrap();
+
+    // Run 1: C1 fails (non-retryable error), C2 returns a newer message.
+    let c1_fail = Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "not_in_channel"})),
+        )
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(history(vec![("1741709999.000100", "c2")])),
+        )
+        .mount(&server)
+        .await;
+
+    let connector = test_connector(&server.uri());
+    let failed = connector.catch_up(&db).await.unwrap();
+    assert_eq!(failed, 1);
+    assert_eq!(
+        db.get_sync_state("test-slack", &history_cursor_key("C1"))
+            .unwrap()
+            .as_deref(),
+        Some("1741700000.000100"),
+        "the failed conversation's cursor must not move"
+    );
+    assert_eq!(
+        db.get_sync_state("test-slack", &history_cursor_key("C2"))
+            .unwrap()
+            .as_deref(),
+        Some("1741709999.000100")
+    );
+    drop(c1_fail);
+
+    // Run 2: C1 is healthy again and is asked from its own cursor.
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C1"))
+        .and(query_param("oldest", "1741700000.000100"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(history(vec![("1741705000.000100", "gap")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let failed = connector.catch_up(&db).await.unwrap();
+    assert_eq!(failed, 0);
+    let gap = db.get_message("test-slack-C1-1741705000.000100").unwrap();
+    assert_eq!(gap.unwrap().body.as_deref(), Some("gap"));
+}
+
+/// SLK-01: history is paginated to the end; there is no 10-page cap that
+/// silently drops the oldest part of a large gap.
+#[tokio::test]
+async fn history_pagination_has_no_page_cap() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+
+    const PAGES: usize = 12;
+    for page in 0..PAGES {
+        let ts = format!("17417{:05}.000100", page);
+        let mut body = history(vec![(ts.as_str(), "m")]);
+        if page + 1 < PAGES {
+            body["has_more"] = serde_json::json!(true);
+            body["response_metadata"] =
+                serde_json::json!({"next_cursor": format!("p{}", page + 1)});
+        }
+        let mock = Mock::given(method("GET"))
+            .and(path("/conversations.history"))
+            .and(query_param("channel", "C1"));
+        let mock = if page == 0 {
+            mock.and(query_param_is_missing("cursor"))
+        } else {
+            mock.and(query_param("cursor", format!("p{page}")))
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let db = Database::open_in_memory().unwrap();
+    let failed = test_connector(&server.uri()).backfill(&db).await.unwrap();
+    assert_eq!(failed, 0);
+    for page in 0..PAGES {
+        let id = format!("test-slack-C1-17417{:05}.000100", page);
+        assert!(
+            db.get_message(&id).unwrap().is_some(),
+            "page {page} missing"
+        );
+    }
+}
+
+/// SLK-01: a backfill with a failed conversation is reported as incomplete,
+/// so `backfill_done` is not recorded.
+#[tokio::test]
+async fn backfill_with_failed_conversation_is_not_done() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "not_in_channel"})),
+        )
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    let failed = test_connector(&server.uri()).backfill(&db).await.unwrap();
+    assert_eq!(failed, 1);
+    assert!(db
+        .get_sync_state("test-slack", &history_cursor_key("C1"))
+        .unwrap()
+        .is_none());
+}
+
+/// SLK-02: a reply posted while void was offline, in a thread whose parent
+/// is older than the catch-up window, is fetched through
+/// `conversations.replies` even though `conversations.history` returns
+/// nothing for the window.
+#[tokio::test]
+async fn catch_up_refreshes_locally_known_threads() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+
+    let now = chrono::Utc::now().timestamp();
+    let parent_ts = format!("{}.000100", now - 2 * 86_400);
+    let cursor_ts = format!("{}.000100", now - 3_600);
+    let reply_ts = format!("{}.000100", now - 600);
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", &parent_ts);
+    // Mark the seeded message as a thread parent, as the mapping does.
+    let mut parent = db
+        .get_message(&format!("test-slack-C1-{parent_ts}"))
+        .unwrap()
+        .unwrap();
+    parent.context_id = Some(format!("test-slack-thread-{parent_ts}"));
+    db.upsert_message(&parent).unwrap();
+    db.set_sync_state("test-slack", &history_cursor_key("C1"), &cursor_ts)
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.replies"))
+        .and(query_param("ts", parent_ts.as_str()))
+        .and(query_param("oldest", cursor_ts.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "messages": [
+                {"ts": parent_ts, "thread_ts": parent_ts, "user": "U1", "text": "parent", "reply_count": 1},
+                {"ts": reply_ts, "thread_ts": parent_ts, "user": "U1", "text": "late reply"}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let failed = test_connector(&server.uri()).catch_up(&db).await.unwrap();
+    assert_eq!(failed, 0);
+    let reply = db
+        .get_message(&format!("test-slack-C1-{reply_ts}"))
+        .unwrap()
+        .expect("late thread reply stored");
+    assert_eq!(reply.body.as_deref(), Some("late reply"));
+}
+
+/// SLK-03: when the manifest export fails after `tooling.tokens.rotate`
+/// succeeded, the new refresh token is kept in memory and saved to
+/// `config.toml` (the old one is already consumed by Slack).
+#[tokio::test]
+async fn rotated_config_token_is_saved_even_if_manifest_export_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/tooling.tokens.rotate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "token": "xoxe.xoxp-new-access",
+            "refresh_token": "xoxe-new-refresh"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/apps.manifest.export"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[[connections]]
+id = "test-slack"
+type = "slack"
+app_token = "xapp-test"
+user_token = "xoxp-test"
+app_id = "A0123456"
+config_refresh_token = "xoxe-old-refresh"
+"#,
+    )
+    .unwrap();
+
+    let mut connector = SlackConnector::new(
+        "test-slack",
+        "xoxp-test",
+        "xapp-test",
+        Some("A0123456"),
+        Some("xoxe-old-refresh"),
+        dir.path(),
+        Some(&config_path),
+    )
+    .unwrap();
+    connector.manifest_base_url = server.uri();
+
+    assert!(connector.run_event_subscription_check().await.is_err());
+
+    assert_eq!(
+        connector.config_refresh_token.lock().unwrap().as_deref(),
+        Some("xoxe-new-refresh")
+    );
+    let saved = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        saved.contains("xoxe-new-refresh"),
+        "config.toml must hold the rotated token: {saved}"
+    );
+    assert!(connector.config_token_error().is_none());
+}
+
+/// SLK-03: a refresh token Slack rejects is remembered, so `health_check`
+/// can report it instead of only checking that a token is present.
+#[tokio::test]
+async fn rejected_config_token_is_reported() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/tooling.tokens.rotate"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": false, "error": "invalid_refresh_token"})),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut connector = SlackConnector::new(
+        "test-slack",
+        "xoxp-test",
+        "xapp-test",
+        Some("A0123456"),
+        Some("xoxe-old-refresh"),
+        dir.path(),
+        Some(&dir.path().join("missing.toml")),
+    )
+    .unwrap();
+    connector.manifest_base_url = server.uri();
+
+    assert!(connector.run_event_subscription_check().await.is_err());
+    let err = connector.config_token_error().expect("error recorded");
+    assert!(err.contains("invalid_refresh_token"), "{err}");
+}
+
+/// SLK-04: `updated` (a settings-change timestamp) no longer decides which
+/// conversations are read; a channel whose settings have not changed in
+/// years still gets its new messages.
+#[tokio::test]
+async fn stale_updated_field_does_not_skip_conversation() {
+    let server = MockServer::start().await;
+    let mut chan = channel_json("C1", "one");
+    chan["updated"] = serde_json::json!(1_500_000_000_000u64);
+    let mut chan_secs = channel_json("C2", "two");
+    chan_secs["updated"] = serde_json::json!(1_500_000_000u64);
+    mount_users_and_channels(&server, vec![chan, chan_secs]).await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(history(vec![("1741705000.000100", "new")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/conversations.history"))
+        .and(query_param("channel", "C1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    test_connector(&server.uri()).catch_up(&db).await.unwrap();
+    assert!(db
+        .get_message("test-slack-C2-1741705000.000100")
+        .unwrap()
+        .is_some());
+}
+
+/// SLK-06: a public channel the user is not a member of is not read.
+#[tokio::test]
+async fn non_member_channels_are_not_read() {
+    let server = MockServer::start().await;
+    let mut joined = channel_json("C1", "joined");
+    joined["is_member"] = serde_json::json!(true);
+    let mut other = channel_json("C2", "not-joined");
+    other["is_member"] = serde_json::json!(false);
+    let dm = serde_json::json!({"id": "D1", "is_im": true, "user": "U1"});
+    mount_users_and_channels(&server, vec![joined, other, dm]).await;
+    for (channel, calls) in [("C1", 1), ("C2", 0), ("D1", 1)] {
+        Mock::given(method("GET"))
+            .and(path("/conversations.history"))
+            .and(query_param("channel", channel))
+            .respond_with(ResponseTemplate::new(200).set_body_json(history(vec![])))
+            .expect(calls)
+            .named(channel)
+            .mount(&server)
+            .await;
+    }
+    let db = Database::open_in_memory().unwrap();
+    test_connector(&server.uri()).backfill(&db).await.unwrap();
+    assert!(db.get_conversation("test-slack-C2").unwrap().is_none());
+}

@@ -1,15 +1,16 @@
 //! History sync, message handling, and QR rendering.
 
-use tracing::{debug, info};
+use tracing::debug;
 
 use wa_rs::proto_helpers::MessageExt;
 use wa_rs::types::message::MessageInfo;
-use wa_rs_proto::whatsapp::{Conversation as WaConversation, HistorySync, Message as WaMessage};
+use wa_rs_proto::whatsapp::{Conversation as WaConversation, Message as WaMessage};
 
 use void_core::db::Database;
 use void_core::models::*;
 
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
+use super::jid_alias;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 
 /// Returns true for system/protocol messages that have no user-visible content.
@@ -25,35 +26,12 @@ pub(super) fn is_system_message(msg: &WaMessage) -> bool {
             .is_some()
 }
 
-pub(super) fn handle_history_sync(
-    db: &Database,
-    connection_id: &str,
-    own_identity: &OwnIdentity,
-    history: &HistorySync,
-) -> anyhow::Result<()> {
-    let mut total_stored = 0u64;
-
-    for conv in &history.conversations {
-        total_stored += store_conversation(db, connection_id, own_identity, conv)?;
-    }
-
-    info!(
-        connection_id = %connection_id,
-        sync_type = history.sync_type,
-        stored = total_stored,
-        "history sync processed"
-    );
-    Ok(())
-}
-
 /// Stores one history conversation and its messages. Returns the number stored.
 ///
-/// Split out of `handle_history_sync`: `wa-rs` 0.2 never dispatches
-/// `Event::HistorySync`. It streams the backfill one conversation at a time as
-/// `Event::JoinedGroup(LazyConversation)` (see `history_sync.rs`, "Receive and
-/// dispatch lazy conversations as they come in"). The `Event::HistorySync`
-/// variant still exists in the enum, so the arm matching it kept compiling
-/// while silently receiving nothing.
+/// `wa-rs` 0.2 never dispatches `Event::HistorySync`. It streams the backfill
+/// one conversation at a time as `Event::JoinedGroup(LazyConversation)` (see
+/// `history_sync.rs`, "Receive and dispatch lazy conversations as they come
+/// in"), which is what this handles.
 ///
 /// Measured on a fresh pairing before the fix: 775 conversations parsed by
 /// `wa-rs`, 4 rows stored, and not a single "history sync" line in the log.
@@ -63,11 +41,28 @@ pub(super) fn store_conversation(
     own_identity: &OwnIdentity,
     conv: &WaConversation,
 ) -> anyhow::Result<u64> {
+    // History is backfill, not news: it must not spawn a hook agent per old
+    // message (CORE-04).
+    void_core::hooks::without_hooks_sync(|| {
+        store_conversation_quiet(db, connection_id, own_identity, conv)
+    })
+}
+
+fn store_conversation_quiet(
+    db: &Database,
+    connection_id: &str,
+    own_identity: &OwnIdentity,
+    conv: &WaConversation,
+) -> anyhow::Result<u64> {
     let mut total_stored = 0u64;
-    let chat_jid = &conv.id;
-    if chat_jid.is_empty() {
+    if conv.id.is_empty() {
         return Ok(0);
     }
+    let chat_jid = &if own_identity.is_self_chat(&conv.id) {
+        conv.id.clone()
+    } else {
+        jid_alias::canonical_chat_jid(db, connection_id, &conv.id, None)
+    };
     let is_group = chat_jid.ends_with("@g.us");
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
 
@@ -90,13 +85,7 @@ pub(super) fn store_conversation(
         } else {
             conv_name
         }),
-        kind: if is_group {
-            ConversationKind::Group
-        } else if is_self {
-            ConversationKind::SelfChat
-        } else {
-            ConversationKind::Dm
-        },
+        kind: conversation_kind(is_group, is_self),
         last_message_at: last_ts,
         unread_count: conv.unread_count.unwrap_or(0) as i64,
         is_muted: false,
@@ -139,17 +128,7 @@ pub(super) fn store_conversation(
 
         let from_me = wmi.key.from_me.unwrap_or(false);
         let sender_jid = if from_me {
-            own_identity
-                .lid_jid
-                .clone()
-                .or_else(|| own_identity.phone_jid.clone())
-                .or_else(|| {
-                    wmi.key
-                        .participant
-                        .clone()
-                        .or_else(|| wmi.participant.clone())
-                })
-                .unwrap_or_else(|| connection_id.to_string())
+            own_identity.own_sender(connection_id)
         } else if is_group {
             wmi.key
                 .participant
@@ -162,15 +141,8 @@ pub(super) fn store_conversation(
 
         let sender_name = wmi.push_name.clone();
 
-        let context_id = if let (Some(prev_cid), Some(pt)) = (&prev_context_id, prev_ts) {
-            if (*msg_ts - pt).abs() <= 3600 {
-                prev_cid.clone()
-            } else {
-                format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}")
-            }
-        } else {
-            format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}")
-        };
+        let previous = prev_context_id.as_deref().zip(prev_ts);
+        let context_id = next_context_id(connection_id, chat_jid, previous, *msg_ts);
 
         prev_context_id = Some(context_id.clone());
         prev_ts = Some(*msg_ts);
@@ -193,7 +165,7 @@ pub(super) fn store_conversation(
             is_saved: false,
             reply_to_id,
             media_type,
-            metadata: media_metadata,
+            metadata: with_from_me(media_metadata, from_me),
             context_id: Some(context_id),
             context: None,
         };
@@ -202,6 +174,19 @@ pub(super) fn store_conversation(
     }
 
     Ok(total_stored)
+}
+
+/// Mark my own messages in their metadata (`"is_from_me": true`), so a
+/// consumer does not have to match `sender` against my JIDs.
+fn with_from_me(metadata: Option<serde_json::Value>, from_me: bool) -> Option<serde_json::Value> {
+    if !from_me {
+        return metadata;
+    }
+    let mut meta = metadata
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    meta["is_from_me"] = true.into();
+    Some(meta)
 }
 
 pub(super) struct StoredMessageInfo {
@@ -225,44 +210,50 @@ pub(super) fn handle_message(
     let base = msg.get_base_message();
 
     if let Some(ref reaction) = base.reaction_message {
-        handle_reaction(db, connection_id, reaction, info)?;
+        handle_reaction(db, connection_id, reaction, info, own_identity)?;
         return Ok(None);
     }
 
-    let chat_jid = info.source.chat.to_string();
-    let sender_jid = info.source.sender.to_string();
+    let raw_chat_jid = info.source.chat.to_string();
+    // `sender` carries the device suffix of the stanza's `from`; store the
+    // bare user JID, and the same value for my own messages on every path.
+    let sender_jid = if info.source.is_from_me {
+        own_identity.own_sender(connection_id)
+    } else {
+        info.source.sender.to_non_ad().to_string()
+    };
     let is_group = info.source.is_group;
-    let is_self = own_identity.is_self_chat(&chat_jid);
+    let is_self = own_identity.is_self_chat(&raw_chat_jid);
+    let chat_jid = if is_group || is_self {
+        raw_chat_jid
+    } else {
+        // The other identity of the chat: the sender's for an inbound DM,
+        // the recipient's for my own.
+        let alt = if info.source.is_from_me {
+            info.source.recipient_alt.as_ref()
+        } else {
+            info.source.sender_alt.as_ref()
+        }
+        .map(|j| j.to_non_ad().to_string());
+        jid_alias::canonical_chat_jid(db, connection_id, &raw_chat_jid, alt.as_deref())
+    };
 
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
-    let conversation = Conversation {
-        id: conv_id.clone(),
-        connection_id: connection_id.to_string(),
-        connector: "whatsapp".into(),
-        external_id: chat_jid.clone(),
-        name: if is_group {
-            Some(chat_jid.clone())
-        } else if is_self {
-            Some(SELF_CHAT_DISPLAY_NAME.to_string())
-        } else {
-            Some(if info.push_name.is_empty() {
-                sender_jid.clone()
-            } else {
-                info.push_name.clone()
-            })
+    let msg_ts = info.timestamp.timestamp();
+    let conversation = live_conversation(
+        db.get_conversation(&conv_id)?,
+        LiveConversationInput {
+            conv_id: &conv_id,
+            connection_id,
+            chat_jid: &chat_jid,
+            sender_jid: &sender_jid,
+            push_name: &info.push_name,
+            is_group,
+            is_self,
+            is_from_me: info.source.is_from_me,
+            timestamp: msg_ts,
         },
-        kind: if is_group {
-            ConversationKind::Group
-        } else if is_self {
-            ConversationKind::SelfChat
-        } else {
-            ConversationKind::Dm
-        },
-        last_message_at: Some(info.timestamp.timestamp()),
-        unread_count: 0,
-        is_muted: false,
-        metadata: None,
-    };
+    );
     db.upsert_conversation(&conversation)?;
 
     let body = extract_text(msg);
@@ -274,7 +265,6 @@ pub(super) fn handle_message(
         return Ok(None);
     }
 
-    let msg_ts = info.timestamp.timestamp();
     let context_id = context_id_for(db, connection_id, &conv_id, &chat_jid, msg_ts);
 
     let message = void_core::models::Message {
@@ -297,7 +287,7 @@ pub(super) fn handle_message(
         is_saved: false,
         reply_to_id: extract_quoted_id(msg),
         media_type,
-        metadata: media_metadata,
+        metadata: with_from_me(media_metadata, info.source.is_from_me),
         context_id: Some(context_id),
         context: None,
     };
@@ -320,6 +310,70 @@ pub(super) fn handle_message(
     }))
 }
 
+pub(super) struct LiveConversationInput<'a> {
+    pub conv_id: &'a str,
+    pub connection_id: &'a str,
+    pub chat_jid: &'a str,
+    pub sender_jid: &'a str,
+    pub push_name: &'a str,
+    pub is_group: bool,
+    pub is_self: bool,
+    pub is_from_me: bool,
+    pub timestamp: i64,
+}
+
+/// The conversation row to write for a live message.
+///
+/// The upsert replaces name, kind, unread count and metadata, while a live
+/// message only says who sent this one message. So an existing conversation
+/// keeps what history sync (or an earlier message) stored, and the name only
+/// changes for an inbound 1:1 message carrying the contact's push name: a
+/// group is never renamed to its JID, and my own message from the phone
+/// never renames a chat after me.
+pub(super) fn live_conversation(
+    existing: Option<Conversation>,
+    input: LiveConversationInput<'_>,
+) -> Conversation {
+    let kind = conversation_kind(input.is_group, input.is_self);
+    let inbound_dm_name =
+        (!input.is_group && !input.is_self && !input.is_from_me && !input.push_name.is_empty())
+            .then(|| input.push_name.to_string());
+
+    match existing {
+        Some(mut conv) => {
+            conv.last_message_at = conv.last_message_at.max(Some(input.timestamp));
+            if input.is_self {
+                conv.name = Some(SELF_CHAT_DISPLAY_NAME.to_string());
+                conv.kind = ConversationKind::SelfChat;
+            } else if let Some(name) = inbound_dm_name {
+                conv.name = Some(name);
+            }
+            conv
+        }
+        None => Conversation {
+            id: input.conv_id.to_string(),
+            connection_id: input.connection_id.to_string(),
+            connector: "whatsapp".into(),
+            external_id: input.chat_jid.to_string(),
+            name: Some(if input.is_self {
+                SELF_CHAT_DISPLAY_NAME.to_string()
+            } else if let Some(name) = inbound_dm_name {
+                name
+            } else if input.is_group || input.is_from_me {
+                // Placeholder until history sync brings the real name.
+                input.chat_jid.to_string()
+            } else {
+                input.sender_jid.to_string()
+            }),
+            kind,
+            last_message_at: Some(input.timestamp),
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        },
+    }
+}
+
 /// Context window id for a new message: joins the previous message's context
 /// when it is less than an hour older, starts a new one otherwise.
 fn context_id_for(
@@ -330,11 +384,44 @@ fn context_id_for(
     msg_ts: i64,
 ) -> String {
     let last = db.last_message_in_conversation(conv_id).ok().flatten();
-    match last {
-        Some(prev) if (msg_ts - prev.timestamp).abs() <= 3600 => prev
-            .context_id
-            .unwrap_or_else(|| format!("wa_{connection_id}-group-{chat_jid}-{}", prev.timestamp)),
-        _ => format!("wa_{connection_id}-group-{chat_jid}-{msg_ts}"),
+    let previous_id = last.as_ref().map(|prev| {
+        prev.context_id
+            .clone()
+            .unwrap_or_else(|| new_context_id(connection_id, chat_jid, prev.timestamp))
+    });
+    let previous = previous_id.as_deref().zip(last.map(|prev| prev.timestamp));
+    next_context_id(connection_id, chat_jid, previous, msg_ts)
+}
+
+/// Messages less than this far apart share a context group.
+const CONTEXT_WINDOW_SECS: i64 = 3600;
+
+fn new_context_id(connection_id: &str, chat_jid: &str, ts: i64) -> String {
+    format!("wa_{connection_id}-group-{chat_jid}-{ts}")
+}
+
+/// Context group of a message at `msg_ts`: the previous message's group
+/// (`(id, timestamp)`) when it is within the window, else a new one.
+fn next_context_id(
+    connection_id: &str,
+    chat_jid: &str,
+    previous: Option<(&str, i64)>,
+    msg_ts: i64,
+) -> String {
+    match previous {
+        Some((id, ts)) if (msg_ts - ts).abs() <= CONTEXT_WINDOW_SECS => id.to_string(),
+        _ => new_context_id(connection_id, chat_jid, msg_ts),
+    }
+}
+
+/// Kind of a conversation, the same way on every path.
+fn conversation_kind(is_group: bool, is_self: bool) -> ConversationKind {
+    if is_group {
+        ConversationKind::Group
+    } else if is_self {
+        ConversationKind::SelfChat
+    } else {
+        ConversationKind::Dm
     }
 }
 
@@ -357,6 +444,36 @@ pub(super) fn store_sent_message(
     msg: &WaMessage,
     timestamp: i64,
 ) -> anyhow::Result<()> {
+    // A message void itself sent is not an event for the hooks: storing it
+    // must not trigger the agent that sent it (CORE-04).
+    void_core::hooks::without_hooks_sync(|| {
+        store_sent_message_quiet(
+            db,
+            connection_id,
+            own_identity,
+            chat_jid,
+            msg_id,
+            msg,
+            timestamp,
+        )
+    })
+}
+
+fn store_sent_message_quiet(
+    db: &Database,
+    connection_id: &str,
+    own_identity: &OwnIdentity,
+    chat_jid: &str,
+    msg_id: &str,
+    msg: &WaMessage,
+    timestamp: i64,
+) -> anyhow::Result<()> {
+    let chat_jid = &if own_identity.is_self_chat(chat_jid) {
+        chat_jid.to_string()
+    } else {
+        jid_alias::canonical_chat_jid(db, connection_id, chat_jid, None)
+    };
+    let chat_jid = chat_jid.as_str();
     let conv_id = format!("wa_{connection_id}_{chat_jid}");
     let conversation = match db.get_conversation(&conv_id)? {
         Some(mut existing) => {
@@ -375,13 +492,7 @@ pub(super) fn store_sent_message(
                 } else {
                     chat_jid.to_string()
                 }),
-                kind: if chat_jid.ends_with("@g.us") {
-                    ConversationKind::Group
-                } else if is_self {
-                    ConversationKind::SelfChat
-                } else {
-                    ConversationKind::Dm
-                },
+                kind: conversation_kind(chat_jid.ends_with("@g.us"), is_self),
                 last_message_at: Some(timestamp),
                 unread_count: 0,
                 is_muted: false,
@@ -391,11 +502,7 @@ pub(super) fn store_sent_message(
     };
     db.upsert_conversation(&conversation)?;
 
-    let sender = own_identity
-        .lid_jid
-        .clone()
-        .or_else(|| own_identity.phone_jid.clone())
-        .unwrap_or_else(|| connection_id.to_string());
+    let sender = own_identity.own_sender(connection_id);
     let context_id = context_id_for(db, connection_id, &conv_id, chat_jid, timestamp);
     let message = void_core::models::Message {
         id: format!("wa_{connection_id}_{msg_id}"),
@@ -413,7 +520,7 @@ pub(super) fn store_sent_message(
         is_saved: false,
         reply_to_id: extract_quoted_id(msg),
         media_type: extract_media_type(msg),
-        metadata: extract_media_metadata(msg),
+        metadata: with_from_me(extract_media_metadata(msg), true),
         context_id: Some(context_id),
         context: None,
     };
@@ -427,6 +534,7 @@ fn handle_reaction(
     connection_id: &str,
     reaction: &wa_rs_proto::whatsapp::message::ReactionMessage,
     info: &MessageInfo,
+    own_identity: &OwnIdentity,
 ) -> anyhow::Result<()> {
     let target_id = reaction
         .key
@@ -435,7 +543,11 @@ fn handle_reaction(
         .ok_or_else(|| anyhow::anyhow!("reaction has no target message key"))?;
 
     let emoji = reaction.text.as_deref().unwrap_or("");
-    let sender = info.source.sender.to_string();
+    let sender = if info.source.is_from_me {
+        own_identity.own_sender(connection_id)
+    } else {
+        info.source.sender.to_non_ad().to_string()
+    };
     let sender_name = if info.push_name.is_empty() {
         sender.clone()
     } else {

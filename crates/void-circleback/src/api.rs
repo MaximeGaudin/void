@@ -2,25 +2,39 @@
 //!
 //! Endpoints used:
 //! - `GET /meetings?cursor=…` — newest first, 20 per page, RFC 8288 `Link: <…>; rel="next"`
-//! - `GET /meeting/{id}` — one meeting (notes, attendees, action items)
 //! - `GET /meeting/{id}/transcript` — `[{speaker, text, timestamp}]`
 //!
 //! Rate limits are per account (free plan: 3 req/s, 20 req/min); the client
-//! paces every call and honours `Retry-After` on `429`.
+//! paces every call and retries `429`/`5xx` through `void_core::http`
+//! (`Retry-After` honoured, capped).
 
 use std::time::Duration;
 
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+use void_core::http::{self, HttpError, RetryPolicy};
 
 pub const DEFAULT_BASE_URL: &str = "https://circleback.ai/api";
 
 /// Minimum spacing between two requests.
 const REQUEST_PACE: Duration = Duration::from_millis(350);
-/// How many times a `429` is retried before giving up.
-const MAX_RATE_LIMIT_RETRIES: u32 = 3;
-/// Fallback wait when `429` comes without a usable `Retry-After`.
-const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(20);
+
+/// Retries for Circleback: the per-minute quota is small, so a `429` without
+/// `Retry-After` waits seconds, not milliseconds.
+fn default_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        max_retries: 3,
+        initial_backoff: Duration::from_secs(5),
+        max_backoff: Duration::from_secs(30),
+        ..RetryPolicy::default()
+    }
+}
+
+/// The API key was refused (`401`/`403`): retrying cannot help.
+#[derive(Debug, thiserror::Error)]
+#[error("Circleback rejected the API key ({0})")]
+pub struct RejectedKey(pub StatusCode);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +161,8 @@ pub struct CirclebackClient {
     http: Client,
     base_url: String,
     api_key: String,
+    retry: RetryPolicy,
+    cancel: CancellationToken,
 }
 
 impl CirclebackClient {
@@ -157,42 +173,45 @@ impl CirclebackClient {
     /// Override the API base URL (tests point it at a mock server).
     pub fn with_base_url(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            http: http::client_builder()
+                .build()
+                .expect("HTTP client (TLS backend) initialises"),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
+            retry: default_retry_policy(),
+            cancel: CancellationToken::new(),
         }
     }
 
+    /// Replace the retry policy (tests use a fast one).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Paced GET with retries. `404` is returned to the caller; `401`/`403`
+    /// become [`RejectedKey`]; any other non-2xx an error with a truncated body.
     async fn get(&self, path: &str) -> anyhow::Result<Response> {
         let url = format!("{}/{}", self.base_url, path.trim_start_matches('/'));
-        let mut attempt = 0;
-        loop {
-            tokio::time::sleep(REQUEST_PACE).await;
-            let resp = self
-                .http
-                .get(&url)
-                .bearer_auth(&self.api_key)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .send()
-                .await?;
-            match resp.status() {
-                StatusCode::TOO_MANY_REQUESTS if attempt < MAX_RATE_LIMIT_RETRIES => {
-                    let wait = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .map(Duration::from_secs)
-                        .unwrap_or(DEFAULT_RETRY_AFTER);
-                    tracing::warn!(?wait, attempt, "circleback rate limited, waiting");
-                    tokio::time::sleep(wait).await;
-                    attempt += 1;
-                }
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                    anyhow::bail!("Circleback rejected the API key ({})", resp.status())
-                }
-                _ => return Ok(resp),
+        tokio::time::sleep(REQUEST_PACE).await;
+        let req = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .header(reqwest::header::ACCEPT, "application/json");
+        let resp = http::send_with_retry(req, &self.retry, &self.cancel).await?;
+        match resp.status() {
+            StatusCode::NOT_FOUND => Ok(resp),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                Err(RejectedKey(resp.status()).into())
             }
+            _ => match http::ensure_success(resp).await {
+                Ok(resp) => Ok(resp),
+                Err(e @ HttpError::Status { .. }) => {
+                    Err(anyhow::Error::new(e).context(format!("GET /{path} failed")))
+                }
+                Err(e) => Err(e.into()),
+            },
         }
     }
 
@@ -217,20 +236,6 @@ impl CirclebackClient {
             meetings,
             next_cursor,
         })
-    }
-
-    /// A single meeting, `None` when it does not exist (or is not visible).
-    pub async fn get_meeting(&self, id: &str) -> anyhow::Result<Option<Meeting>> {
-        let resp = self
-            .get(&format!("meeting/{}", urlencoding::encode(id)))
-            .await?;
-        if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            anyhow::bail!("GET /meeting/{id} failed: {}", resp.status());
-        }
-        Ok(Some(resp.json().await?))
     }
 
     /// Speaker turns of a meeting; empty when no transcript exists.
@@ -280,6 +285,30 @@ mod tests {
     use super::*;
     use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn fast() -> RetryPolicy {
+        RetryPolicy {
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn server_error_is_retried_and_its_body_truncated() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/meetings"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("<html>".repeat(5_000)))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let client =
+            CirclebackClient::with_base_url("cb_test", server.uri()).with_retry_policy(fast());
+        let err = format!("{:#}", client.list_meetings(None).await.unwrap_err());
+        assert!(err.contains("500"), "{err}");
+        assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
+    }
 
     fn meeting_json(id: &str, notes: Option<&str>) -> serde_json::Value {
         serde_json::json!({
@@ -352,7 +381,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = CirclebackClient::with_base_url("cb_test", server.uri());
+        let client =
+            CirclebackClient::with_base_url("cb_test", server.uri()).with_retry_policy(fast());
         let first = client.list_meetings(None).await.unwrap();
         assert_eq!(first.meetings.len(), 1);
         assert_eq!(first.next_cursor.as_deref(), Some("page2"));
@@ -381,7 +411,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = CirclebackClient::with_base_url("cb_test", server.uri());
+        let client =
+            CirclebackClient::with_base_url("cb_test", server.uri()).with_retry_policy(fast());
         let turns = client.transcript("m1").await.unwrap();
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[1].speaker.as_deref(), Some("Bob"));
@@ -411,14 +442,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = CirclebackClient::with_base_url("cb_test", server.uri());
+        let client =
+            CirclebackClient::with_base_url("cb_test", server.uri()).with_retry_policy(fast());
         let page = client.list_meetings(None).await.unwrap();
         assert_eq!(page.meetings.len(), 1);
         assert_eq!(page.meetings[0].id, "m1");
         // Both mocks verified on drop: exactly one 429 then one 200.
     }
 
-    /// The client gives up after `MAX_RATE_LIMIT_RETRIES` and surfaces the
+    /// The client gives up after the policy's retries and surfaces the
     /// `429` instead of looping forever.
     #[tokio::test]
     async fn rate_limit_retries_are_bounded() {
@@ -426,13 +458,14 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/meetings"))
             .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
-            .expect(u64::from(MAX_RATE_LIMIT_RETRIES) + 1)
+            .expect(u64::from(fast().max_retries) + 1)
             .mount(&server)
             .await;
 
-        let client = CirclebackClient::with_base_url("cb_test", server.uri());
-        let err = client.list_meetings(None).await.unwrap_err();
-        assert!(err.to_string().contains("429"), "{err}");
+        let client =
+            CirclebackClient::with_base_url("cb_test", server.uri()).with_retry_policy(fast());
+        let err = format!("{:#}", client.list_meetings(None).await.unwrap_err());
+        assert!(err.contains("429"), "{err}");
     }
 
     #[tokio::test]
@@ -443,20 +476,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(401))
             .mount(&server)
             .await;
-        let client = CirclebackClient::with_base_url("bad", server.uri());
+        let client = CirclebackClient::with_base_url("bad", server.uri()).with_retry_policy(fast());
         let err = client.list_meetings(None).await.unwrap_err();
         assert!(err.to_string().contains("401"));
-    }
-
-    #[tokio::test]
-    async fn get_meeting_returns_none_on_404() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/meeting/nope"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-        let client = CirclebackClient::with_base_url("cb_test", server.uri());
-        assert!(client.get_meeting("nope").await.unwrap().is_none());
     }
 }

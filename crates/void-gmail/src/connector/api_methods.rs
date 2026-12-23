@@ -15,30 +15,70 @@ impl GmailConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(GmailApiClient::with_base_url("test-token", base_url));
         }
-        let token_path = self.token_path();
-        let mut cache = auth::TokenCache::load(&token_path)?;
-
-        let is_expired = cache
-            .expires_at
-            .map(|exp| chrono::Utc::now().timestamp() >= exp - 60)
-            .unwrap_or(true);
-
-        if is_expired {
-            debug!(config_id = %self.config_id, "refreshing access token");
-            if let Some(ref refresh_token) = cache.refresh_token {
-                let creds = auth::load_client_credentials(self.credentials_file.as_deref())?;
-                let http = crate::api::build_http_client();
-                cache = auth::refresh_access_token(&http, &creds, refresh_token).await?;
-                cache.save(&token_path)?;
-            } else {
-                anyhow::bail!("token expired and no refresh token available. Run `void setup`");
+        let cached = self
+            .token
+            .lock()
+            .expect("token mutex")
+            .clone()
+            .filter(|t| !t.expires_within(60));
+        let token = match cached {
+            Some(token) => token,
+            None => {
+                let token = auth::fresh_token(
+                    &self.http,
+                    &self.store_path,
+                    &self.config_id,
+                    self.credentials_file.as_deref(),
+                )
+                .await?;
+                *self.token.lock().expect("token mutex") = Some(token.clone());
+                token
             }
-        } else {
-            debug!(config_id = %self.config_id, "token fresh, reusing");
-        }
+        };
+        let limiter = self
+            .limiter_store
+            .get_or_init(|| crate::api::open_limiter_store(&self.store_path))
+            .clone()
+            .map(|db| crate::api::StoreRateLimiter::new(db, self.config_id.clone()));
+        let api = GmailApiClient::with_http(self.http.clone(), &token.access_token);
+        Ok(match limiter {
+            Some(limiter) => api.with_limiter(limiter),
+            None => api,
+        })
+    }
 
-        Ok(GmailApiClient::new(&cache.access_token)
-            .with_store_limiter(&self.store_path, &self.config_id))
+    /// The account's email address: known after a sync, else read once from
+    /// the profile. Falls back to the connection id when Gmail cannot say.
+    pub(crate) async fn account_email(&self, api: &GmailApiClient) -> String {
+        if let Some(email) = self.account.lock().expect("mutex").clone() {
+            return email;
+        }
+        match api.get_profile().await {
+            Ok(profile) => {
+                if let Some(email) = profile.email_address {
+                    self.set_account_email(email.clone());
+                    return email;
+                }
+            }
+            Err(e) => warn!(config_id = %self.config_id, "gmail: cannot read account address: {e}"),
+        }
+        self.config_id.clone()
+    }
+
+    /// Connection ids this account's rows can be stored under: its address
+    /// (what sync uses once the profile is known) and the connection name.
+    async fn account_ids(&self, api: &GmailApiClient) -> Vec<String> {
+        let mut ids = vec![self.account_email(api).await];
+        if !ids.contains(&self.config_id) {
+            ids.push(self.config_id.clone());
+        }
+        ids
+    }
+
+    /// Forget the in-memory access token (after a 401), so the next
+    /// [`Self::get_client`] reloads or refreshes it.
+    pub(crate) fn invalidate_token(&self) {
+        *self.token.lock().expect("token mutex") = None;
     }
 
     pub async fn search_api(
@@ -53,7 +93,12 @@ impl GmailConnector {
         } else {
             super::store::open_store(&self.store_path)?
         };
-        search_with_api(&api, db.as_ref(), query, max_results).await
+        let accounts = if db.is_some() {
+            self.account_ids(&api).await
+        } else {
+            Vec::new()
+        };
+        search_with_api(&api, db.as_ref(), &accounts, query, max_results).await
     }
 
     pub async fn get_thread(
@@ -61,14 +106,17 @@ impl GmailConnector {
         thread_id: &str,
         live: bool,
     ) -> anyhow::Result<crate::api::GmailThread> {
+        let api = self.get_client().await?;
         if !live {
             if let Some(db) = super::store::open_store(&self.store_path)? {
-                if let Some(thread) = super::store::load_stored_thread(&db, thread_id) {
-                    return Ok(thread);
+                let accounts = self.account_ids(&api).await;
+                if let Some(thread) = super::store::load_stored_thread(&db, thread_id, &accounts) {
+                    if let Some(thread) = complete_stored_thread(&api, thread_id, thread).await {
+                        return Ok(thread);
+                    }
                 }
             }
         }
-        let api = self.get_client().await?;
         get_thread_resolving_message_id(&api, thread_id).await
     }
 
@@ -129,12 +177,7 @@ impl GmailConnector {
     ) -> anyhow::Result<Vec<u8>> {
         let api = self.get_client().await?;
         let resp = api.get_attachment(message_id, attachment_id).await?;
-        let data = resp
-            .data
-            .ok_or_else(|| anyhow::anyhow!("attachment has no data"))?;
-        URL_SAFE_NO_PAD
-            .decode(data.trim_end_matches('='))
-            .map_err(|e| anyhow::anyhow!("failed to decode attachment: {e}"))
+        Ok(resp.bytes()?)
     }
 
     pub async fn list_labels(&self) -> anyhow::Result<Vec<crate::api::GmailLabel>> {
@@ -175,7 +218,19 @@ impl GmailConnector {
         query: Option<&str>,
     ) -> anyhow::Result<Vec<crate::api::DraftRef>> {
         let api = self.get_client().await?;
-        list_draft_refs_with_api(&api, max_results, query).await
+        let mut refs = Vec::new();
+        let mut page: Option<String> = None;
+        while (refs.len() as u32) < max_results {
+            let want = (max_results - refs.len() as u32).min(500);
+            let resp = api.list_drafts(want, page.as_deref(), query).await?;
+            refs.extend(resp.drafts.unwrap_or_default());
+            match resp.next_page_token {
+                Some(t) if !t.is_empty() => page = Some(t),
+                _ => break,
+            }
+        }
+        refs.truncate(max_results as usize);
+        Ok(refs)
     }
 
     /// Drafts with To / Subject / snippet. Details are fetched with
@@ -188,8 +243,24 @@ impl GmailConnector {
         max_results: u32,
         query: Option<&str>,
     ) -> anyhow::Result<Vec<crate::api::GmailDraft>> {
-        let api = self.get_client().await?;
-        list_drafts_with_api(&api, max_results, query).await
+        use futures_util::stream::{self, StreamExt};
+
+        let refs = self.list_draft_refs(max_results, query).await?;
+        let api = &self.get_client().await?;
+        let drafts = stream::iter(refs)
+            .map(|r| async move {
+                match api.get_draft_metadata(&r.id).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!(draft_id = %r.id, "failed to fetch draft: {e}");
+                        crate::api::GmailDraft::from_ref(r)
+                    }
+                }
+            })
+            .buffered(DRAFT_FETCH_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        Ok(drafts)
     }
 
     /// Create a draft, optionally as a reply.
@@ -212,9 +283,16 @@ impl GmailConnector {
     ) -> anyhow::Result<crate::api::GmailDraft> {
         let body = maybe_append_signature(self, body, signature).await?;
         let api = self.get_client().await?;
+        // Reply-all must leave the account owner out: that needs the account
+        // address, not the connection name (often just "gmail").
+        let own_email = if reply_to_message_id.is_some() && recipients.to.is_none() {
+            self.account_email(&api).await
+        } else {
+            self.config_id.clone()
+        };
         create_draft_with_api(
             &api,
-            &self.config_id,
+            &own_email,
             recipients,
             subject,
             &body,
@@ -286,10 +364,14 @@ impl GmailConnector {
             .ok()
             .and_then(|c| c.refresh_token);
         let creds = auth::load_client_credentials(self.credentials_file.as_deref())?;
-        let scopes = auth::scopes_with_settings();
+        let mut scopes = auth::scopes_with_settings();
+        if self.push.is_some() {
+            scopes = format!("{scopes} {}", auth::MAIL_SCOPE);
+        }
         let mut cache = auth::authorize_interactive(&creds, Some(&scopes)).await?;
         cache.preserve_refresh_token(prior_refresh);
         cache.save(&token_path)?;
+        self.invalidate_token();
         Ok(())
     }
 }
@@ -379,50 +461,6 @@ impl ReplyContext {
 /// Parallel detail fetches for `list_drafts`. The client's retry/rate limiter
 /// still applies to each request.
 pub const DRAFT_FETCH_CONCURRENCY: usize = 8;
-
-pub(super) async fn list_draft_refs_with_api(
-    api: &GmailApiClient,
-    max_results: u32,
-    query: Option<&str>,
-) -> anyhow::Result<Vec<crate::api::DraftRef>> {
-    let mut refs = Vec::new();
-    let mut page: Option<String> = None;
-    while (refs.len() as u32) < max_results {
-        let want = (max_results - refs.len() as u32).min(500);
-        let resp = api.list_drafts(want, page.as_deref(), query).await?;
-        refs.extend(resp.drafts.unwrap_or_default());
-        match resp.next_page_token {
-            Some(t) if !t.is_empty() => page = Some(t),
-            _ => break,
-        }
-    }
-    refs.truncate(max_results as usize);
-    Ok(refs)
-}
-
-pub(super) async fn list_drafts_with_api(
-    api: &GmailApiClient,
-    max_results: u32,
-    query: Option<&str>,
-) -> anyhow::Result<Vec<crate::api::GmailDraft>> {
-    use futures_util::stream::{self, StreamExt};
-
-    let refs = list_draft_refs_with_api(api, max_results, query).await?;
-    let drafts = stream::iter(refs)
-        .map(|r| async move {
-            match api.get_draft_metadata(&r.id).await {
-                Ok(d) => d,
-                Err(e) => {
-                    warn!(draft_id = %r.id, "failed to fetch draft: {e}");
-                    crate::api::GmailDraft::from_ref(r)
-                }
-            }
-        })
-        .buffered(DRAFT_FETCH_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-    Ok(drafts)
-}
 
 pub(super) async fn create_draft_with_api(
     api: &GmailApiClient,
@@ -558,7 +596,7 @@ fn load_attachments(
 }
 
 /// Fetch every file attachment of `msg` so it can be re-embedded.
-async fn download_attachments(
+pub(super) async fn download_attachments(
     api: &GmailApiClient,
     msg: &crate::api::GmailMessage,
 ) -> anyhow::Result<Vec<super::compose::OutgoingAttachment>> {
@@ -578,10 +616,9 @@ async fn download_attachments(
             .map_err(|e| {
                 anyhow::anyhow!("failed to fetch draft attachment {}: {e}", att.filename)
             })?;
-        let data = resp.data.unwrap_or_default();
-        let data = URL_SAFE_NO_PAD
-            .decode(data.trim_end_matches('='))
-            .map_err(|e| anyhow::anyhow!("invalid attachment data for {}: {e}", att.filename))?;
+        let data = resp
+            .bytes()
+            .map_err(|e| anyhow::anyhow!("{e} ({})", att.filename))?;
         out.push(super::compose::OutgoingAttachment {
             filename: att.filename,
             mime_type: att
@@ -593,6 +630,25 @@ async fn download_attachments(
     Ok(out)
 }
 
+/// Where a reply to `msg` goes: its `Reply-To` when set (mailing lists,
+/// ticketing systems, "noreply" senders), else its `From`. A reply to a
+/// message the user sent themselves (`SENT` label) goes to its recipients.
+pub(super) fn reply_recipient(msg: &crate::api::GmailMessage) -> String {
+    let is_own = msg
+        .label_ids
+        .as_ref()
+        .is_some_and(|labels| labels.iter().any(|l| l == "SENT"));
+    if is_own {
+        if let Some(to) = msg.get_header("To").filter(|v| !v.trim().is_empty()) {
+            return to;
+        }
+    }
+    msg.get_header("Reply-To")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| msg.get_header("From"))
+        .unwrap_or_default()
+}
+
 /// Build a reply-all recipient string from From + To + CC headers, excluding `own_email`.
 pub(super) fn build_reply_all_recipients(
     msg: &crate::api::GmailMessage,
@@ -602,20 +658,25 @@ pub(super) fn build_reply_all_recipients(
     let mut seen: Vec<String> = Vec::new();
     let mut recipients: Vec<String> = Vec::new();
 
-    for header in ["From", "To", "Cc"] {
-        if let Some(val) = msg.get_header(header) {
-            for raw_addr in val.split(',') {
-                let raw_addr = raw_addr.trim();
-                if raw_addr.is_empty() {
-                    continue;
-                }
-                let email = super::compose::parse_email_address(raw_addr).to_lowercase();
-                if email == own || seen.contains(&email) {
-                    continue;
-                }
-                seen.push(email);
-                recipients.push(raw_addr.to_string());
+    // The sender's slot honours Reply-To, as a single reply does.
+    let sender = msg
+        .get_header("Reply-To")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| msg.get_header("From"));
+    let headers = [sender, msg.get_header("To"), msg.get_header("Cc")];
+    for val in headers.into_iter().flatten() {
+        // Quoted display names may contain commas ("Doe, John" <j@x>).
+        for raw_addr in super::compose::split_address_list(&val) {
+            let raw_addr = raw_addr.trim();
+            if raw_addr.is_empty() {
+                continue;
             }
+            let email = super::compose::parse_email_address(raw_addr).to_lowercase();
+            if email == own || seen.contains(&email) {
+                continue;
+            }
+            seen.push(email);
+            recipients.push(raw_addr.to_string());
         }
     }
 
@@ -625,6 +686,7 @@ pub(super) fn build_reply_all_recipients(
 pub(super) async fn search_with_api(
     api: &GmailApiClient,
     db: Option<&Database>,
+    accounts: &[String],
     query: &str,
     max_results: u32,
 ) -> anyhow::Result<Vec<crate::api::GmailMessage>> {
@@ -635,7 +697,7 @@ pub(super) async fn search_with_api(
     if let Some(refs) = resp.messages {
         for r in &refs {
             if let Some(db) = db {
-                if let Some(stored) = super::store::load_stored_message(db, &r.id) {
+                if let Some(stored) = super::store::load_stored_message(db, &r.id, accounts) {
                     debug!(message_id = %r.id, "gmail: serving message from local store");
                     messages.push(stored);
                     continue;
@@ -650,6 +712,55 @@ pub(super) async fn search_with_api(
     Ok(messages)
 }
 
+/// Serve a thread from the store only when it holds every message Gmail has.
+///
+/// Sync stores INBOX mail only, so the user's own replies (`SENT`) and mail
+/// that never had `INBOX` are missing from the store. One cheap
+/// `threads.get?format=minimal` (ids and labels) tells whether the stored
+/// copy is complete; it also restores the real labels, which the store does
+/// not keep. `None` means "read the thread from the API".
+async fn complete_stored_thread(
+    api: &GmailApiClient,
+    thread_id: &str,
+    mut stored: crate::api::GmailThread,
+) -> Option<crate::api::GmailThread> {
+    let remote = match api.get_thread_minimal(thread_id).await {
+        Ok(remote) => remote,
+        Err(e) => {
+            debug!(
+                thread_id,
+                "gmail: cannot check stored thread, reading it live: {e}"
+            );
+            return None;
+        }
+    };
+    let remote_messages = remote.messages.unwrap_or_default();
+    let remote_ids: std::collections::HashSet<&str> = remote_messages
+        .iter()
+        .filter_map(|m| m.id.as_deref())
+        .collect();
+    let stored_messages = stored.messages.as_mut()?;
+    let stored_ids: std::collections::HashSet<&str> = stored_messages
+        .iter()
+        .filter_map(|m| m.id.as_deref())
+        .collect();
+    if remote_ids != stored_ids {
+        debug!(
+            thread_id,
+            remote = remote_ids.len(),
+            stored = stored_ids.len(),
+            "gmail: stored thread is incomplete, reading it live"
+        );
+        return None;
+    }
+    for msg in stored_messages.iter_mut() {
+        if let Some(remote) = remote_messages.iter().find(|r| r.id == msg.id) {
+            msg.label_ids = remote.label_ids.clone();
+        }
+    }
+    Some(stored)
+}
+
 /// Fetch a thread; when Gmail 404s, treat `thread_id` as a message id (what
 /// `inbox` and `search` print), resolve its thread and retry once.
 pub(crate) async fn get_thread_resolving_message_id(
@@ -657,9 +768,7 @@ pub(crate) async fn get_thread_resolving_message_id(
     thread_id: &str,
 ) -> anyhow::Result<crate::api::GmailThread> {
     match api.get_thread(thread_id).await {
-        Err(crate::error::GmailError::Http(e))
-            if e.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
-        {
+        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
             let msg = api.get_message(thread_id).await.map_err(|_| e)?;
             let resolved = msg
                 .thread_id
@@ -680,4 +789,29 @@ pub(crate) async fn move_thread_to_inbox(
 ) -> anyhow::Result<()> {
     api.modify_thread(thread_id, &["INBOX"], &[]).await?;
     Ok(())
+}
+
+/// A body part's text: the inline data when present, else the separately
+/// stored part (`messages.attachments.get`), decoded in `charset`.
+pub(crate) async fn resolve_body_part(
+    api: &GmailApiClient,
+    message_id: &str,
+    inline: Option<String>,
+    attachment_id: Option<String>,
+    charset: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(body) = inline.filter(|s| !s.is_empty()) {
+        return Ok(Some(body));
+    }
+    let Some(attachment_id) = attachment_id else {
+        return Ok(None);
+    };
+    let resp = api
+        .get_attachment(message_id, &attachment_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
+    let data = resp
+        .data
+        .ok_or_else(|| anyhow::anyhow!("message body attachment has no data"))?;
+    Ok(crate::api::decode_attachment_data(&data, charset))
 }

@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use void_core::config::{settings_string, ConnectionConfig, SyncConfig};
+use void_core::config::{settings_string, settings_u32, ConnectionConfig, SyncConfig};
 use void_core::connector::Connector;
 
-use super::{ConnectorPlugin, ReplyIdStyle, SetupCtx};
+use super::{ConnectorPlugin, SetupCtx};
 
 /// The Messages store is local, so polling is cheap. A minute keeps the inbox
 /// close to live without spinning on a file the Messages app is writing to.
@@ -18,21 +18,11 @@ inventory::submit! {
         menu_label: "iMessage (macOS)",
         badge: "iM",
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
-        reply_id_style: ReplyIdStyle::MsgOnly,
-        supports_scheduling: false,
-        uses_daemon_rpc: false,
-        prompt_token_reauth: false,
-        session_files,
         build,
         setup,
-        parse_settings,
         show_config,
+        ..ConnectorPlugin::DEFAULTS
     }
-}
-
-fn session_files(_store: &Path, _connection_id: &str) -> Vec<PathBuf> {
-    // The store belongs to macOS; void never copies or owns any part of it.
-    vec![]
 }
 
 fn build(
@@ -54,11 +44,14 @@ fn build(
 
     let poll_secs =
         sync.poll_interval_secs(void_imessage::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS);
-    Ok(Arc::new(void_imessage::connector::ImessageConnector::new(
-        &connection.id,
-        db_path,
-        poll_secs,
-    )))
+    let connector =
+        void_imessage::connector::ImessageConnector::new(&connection.id, db_path, poll_secs);
+    Ok(Arc::new(
+        match settings_u32(&connection.settings, "backfill_days") {
+            Some(days) => connector.with_backfill_days(u64::from(days)),
+            None => connector,
+        },
+    ))
 }
 
 /// Expand a leading `~` so a config written by hand still resolves.
@@ -82,10 +75,6 @@ fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::
         crate::commands::setup::imessage::setup_imessage(ctx.cfg, ctx.add_only)?;
         Ok(())
     })
-}
-
-fn parse_settings(_table: &toml::Table) -> anyhow::Result<()> {
-    Ok(())
 }
 
 fn show_config(table: &toml::Table, out: &mut dyn std::fmt::Write) -> std::fmt::Result {

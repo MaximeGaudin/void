@@ -2,7 +2,19 @@ mod handlers;
 
 pub(crate) use handlers::warn_local_hooks_ignored;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
+
+/// `hook create --trigger` values (case-insensitive; the former spellings
+/// `new-message`, `message` and `cron` are still accepted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TriggerKind {
+    /// Run for each new message (optionally of one connector)
+    #[value(name = "new_message", alias = "new-message", alias = "message")]
+    NewMessage,
+    /// Run on a cron schedule (`--cron`)
+    #[value(alias = "cron")]
+    Schedule,
+}
 
 #[derive(Debug, Args)]
 pub struct HookArgs {
@@ -20,9 +32,9 @@ pub enum HookCommand {
         /// Hook name
         #[arg(long)]
         name: String,
-        /// Trigger type: new_message or schedule
-        #[arg(long)]
-        trigger: String,
+        /// Trigger type
+        #[arg(long, value_enum, ignore_case = true)]
+        trigger: TriggerKind,
         /// Connector filter (only for new_message triggers)
         #[arg(long)]
         connector: Option<String>,
@@ -38,8 +50,12 @@ pub enum HookCommand {
         /// Max agent turns
         #[arg(long, default_value = "3")]
         max_turns: usize,
-        /// Agent to run: claude, cursor-agent, codex, gemini, opencode, or an
-        /// absolute path to an executable
+        /// Kill the agent if one run takes longer than this many seconds
+        /// (0 = no limit)
+        #[arg(long, default_value_t = void_core::hooks::DEFAULT_TIMEOUT_SECS)]
+        timeout_secs: u64,
+        /// Agent to run: claude, or an absolute path to an executable that
+        /// accepts the same command line (see docs/hooks.md)
         #[arg(long, default_value = "claude")]
         agent: String,
         /// Active window: days of the week (comma-separated, e.g. "mon,tue,wed,thu,fri")
@@ -48,12 +64,16 @@ pub enum HookCommand {
         /// Active window: start time in HH:MM 24h format (e.g. "08:00")
         #[arg(long, requires = "active_days")]
         active_start: Option<String>,
-        /// Active window: end time in HH:MM 24h format (e.g. "21:00")
+        /// Active window: end time in HH:MM 24h format (e.g. "21:00"; default
+        /// "24:00", end of day)
         #[arg(long, requires = "active_days")]
         active_end: Option<String>,
         /// Active window: UTC offset in hours (e.g. 2 for UTC+2, -5 for UTC-5). Defaults to local time.
         #[arg(long)]
         active_utc_offset: Option<i32>,
+        /// Replace an existing hook with the same name
+        #[arg(long)]
+        force: bool,
     },
     /// Show a hook's full configuration
     Show {
@@ -122,25 +142,29 @@ pub fn run(args: &HookArgs) -> anyhow::Result<()> {
             prompt,
             prompt_file,
             max_turns,
+            timeout_secs,
             agent,
             active_days,
             active_start,
             active_end,
             active_utc_offset,
+            force,
         } => cmd_create(
             &dir,
             name,
-            trigger,
+            *trigger,
             connector.as_deref(),
             cron.as_deref(),
             prompt.as_deref(),
             prompt_file.as_deref(),
             *max_turns,
+            *timeout_secs,
             agent,
             active_days.as_deref(),
             active_start.as_deref(),
             active_end.as_deref(),
             *active_utc_offset,
+            *force,
         ),
         HookCommand::Show { name } => cmd_show(&dir, name),
         HookCommand::Delete { name } => cmd_delete(&dir, name),

@@ -45,6 +45,76 @@ async fn health_check_empty_session_db_file_is_ok() {
     let _ = std::fs::remove_file(&session_path);
 }
 
+/// After a logout the session file is still on disk, but the connection is
+/// gone for good: health must say so and point at `void setup` (WA-01).
+#[tokio::test]
+async fn health_check_reports_a_logged_out_session_as_broken() {
+    let session_path =
+        std::env::temp_dir().join(format!("void-wa-loggedout-{}.db", uuid::Uuid::new_v4()));
+    std::fs::File::create(&session_path).unwrap();
+    let connector = WhatsAppConnector::new("test-conn", &session_path.to_string_lossy());
+    *connector.terminal.lock().unwrap() =
+        Some(lifecycle::TerminalReason::LoggedOut("code 401".into()));
+
+    let status = connector.health_check().await.unwrap();
+
+    assert!(!status.ok);
+    assert!(status.message.contains("void setup"), "{}", status.message);
+    let _ = std::fs::remove_file(&session_path);
+}
+
+/// A CLI-side connection (send without the daemon, download, setup) must
+/// store what WhatsApp delivers to it: wa-rs acks every message, so a dropped
+/// one is never delivered again (WA-02).
+#[tokio::test]
+async fn cli_side_connection_stores_incoming_messages() {
+    let dir = tempfile_dir("void-wa-cli-store");
+    let session = dir.join("whatsapp-c.db");
+    let connector = WhatsAppConnector::new("c", &session.to_string_lossy());
+
+    let db = connector
+        .store_for_connection()
+        .expect("store next to the session file");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink = connector.event_sink(Some(Arc::clone(&db)), Some(tx));
+
+    let info = wa_rs::types::message::MessageInfo {
+        id: "MSG1".into(),
+        push_name: "Alice".into(),
+        timestamp: chrono::Utc::now(),
+        source: wa_rs::types::message::MessageSource {
+            chat: parse_jid("33611111111@s.whatsapp.net").unwrap(),
+            sender: parse_jid("33611111111@s.whatsapp.net").unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let msg = WaMessage {
+        conversation: Some("hello while the daemon was down".into()),
+        ..Default::default()
+    };
+    sink.store(&wa_rs::types::events::Event::Message(Box::new(msg), info))
+        .await;
+
+    let stored = db
+        .find_message_by_external_id("c", "MSG1")
+        .unwrap()
+        .expect("message stored by the CLI-side connection");
+    assert_eq!(
+        stored.body.as_deref(),
+        Some("hello while the daemon was down")
+    );
+    // The on-disk store next to the session file holds it, not a scratch DB.
+    assert!(dir.join("void.db").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[test]
 fn parse_jid_phone_number() {
     let jid = parse_jid("33612345678").unwrap();
@@ -71,23 +141,23 @@ fn normalize_phone_strips_prefix() {
 #[test]
 fn determine_media_type_from_extension() {
     assert_eq!(
-        media::determine_media_type(None, "photo.jpg").0,
+        media::determine_media_type("photo.jpg").0,
         WaMediaType::Image
     );
     assert_eq!(
-        media::determine_media_type(None, "clip.mp4").0,
+        media::determine_media_type("clip.mp4").0,
         WaMediaType::Video
     );
     assert_eq!(
-        media::determine_media_type(None, "voice.ogg").0,
+        media::determine_media_type("voice.ogg").0,
         WaMediaType::Audio
     );
     assert_eq!(
-        media::determine_media_type(None, "doc.pdf").0,
+        media::determine_media_type("doc.pdf").0,
         WaMediaType::Document
     );
     assert_eq!(
-        media::determine_media_type(None, "file.unknown").0,
+        media::determine_media_type("file.unknown").0,
         WaMediaType::Document
     );
 }
@@ -533,51 +603,38 @@ fn normalize_phone_empty() {
 }
 
 #[test]
-fn determine_media_type_mime_priority_over_extension() {
-    // MIME wins even when the extension suggests a different type.
-    assert_eq!(
-        media::determine_media_type(Some("image/png"), "file.pdf").0,
-        WaMediaType::Image
-    );
-    assert_eq!(
-        media::determine_media_type(Some("video/mp4"), "file.jpg").0,
-        WaMediaType::Video
-    );
-    assert_eq!(
-        media::determine_media_type(Some("audio/ogg"), "file.txt").0,
-        WaMediaType::Audio
-    );
-}
-
-#[test]
-fn determine_media_type_mime_case_insensitive() {
-    assert_eq!(
-        media::determine_media_type(Some("IMAGE/JPEG"), "x").0,
-        WaMediaType::Image
-    );
-}
-
-#[test]
-fn determine_media_type_unknown_mime_falls_back_to_extension() {
-    // An unrecognized MIME type falls through to the extension check.
-    assert_eq!(
-        media::determine_media_type(Some("application/x-weird"), "clip.mov").0,
-        WaMediaType::Video
-    );
-}
-
-#[test]
 fn determine_media_type_default_mime_strings() {
     // PNG announces image/png: claiming image/jpeg on PNG bytes broke rendering
     // on receiving clients. See determine_media_type_does_not_lie_about_png_gif_webp.
-    assert_eq!(media::determine_media_type(None, "a.png").1, "image/png");
-    assert_eq!(media::determine_media_type(None, "a.mp4").1, "video/mp4");
+    assert_eq!(media::determine_media_type("a.png").1, "image/png");
+    assert_eq!(media::determine_media_type("a.mp4").1, "video/mp4");
     assert_eq!(
-        media::determine_media_type(None, "a.ogg").1,
+        media::determine_media_type("a.ogg").1,
         "audio/ogg; codecs=opus"
     );
+    // Each audio/video format announces its own MIME, not Ogg/Opus or MP4.
     assert_eq!(
-        media::determine_media_type(None, "a.bin").1,
+        media::determine_media_type("a.mp3"),
+        (WaMediaType::Audio, "audio/mpeg")
+    );
+    assert_eq!(
+        media::determine_media_type("a.m4a"),
+        (WaMediaType::Audio, "audio/mp4")
+    );
+    assert_eq!(
+        media::determine_media_type("a.wav"),
+        (WaMediaType::Document, "audio/wav")
+    );
+    assert_eq!(
+        media::determine_media_type("a.mov"),
+        (WaMediaType::Document, "video/quicktime")
+    );
+    assert_eq!(
+        media::determine_media_type("a.avi"),
+        (WaMediaType::Document, "video/x-msvideo")
+    );
+    assert_eq!(
+        media::determine_media_type("a.bin").1,
         "application/octet-stream"
     );
 }
@@ -586,7 +643,7 @@ fn determine_media_type_default_mime_strings() {
 fn determine_media_type_uppercase_extension() {
     // Extension is lowercased before matching.
     assert_eq!(
-        media::determine_media_type(None, "PHOTO.JPG").0,
+        media::determine_media_type("PHOTO.JPG").0,
         WaMediaType::Image
     );
 }
@@ -1065,15 +1122,15 @@ async fn a_send_that_returns_an_id_but_is_never_confirmed_is_a_failure() {
 fn determine_media_type_heic_and_heif_are_images() {
     // iPhone photos land as .heic/.heif and must not fall through to Document.
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heic").0,
+        media::determine_media_type("IMG_0042.heic").0,
         WaMediaType::Image
     );
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heif").0,
+        media::determine_media_type("IMG_0042.heif").0,
         WaMediaType::Image
     );
     assert_eq!(
-        media::determine_media_type(None, "IMG_0042.HEIC").0,
+        media::determine_media_type("IMG_0042.HEIC").0,
         WaMediaType::Image
     );
 }
@@ -1082,42 +1139,27 @@ fn determine_media_type_heic_and_heif_are_images() {
 #[test]
 fn determine_media_type_heic_declares_jpeg_because_we_transcode() {
     // With the `heic` feature we transcode before upload, so MIME is JPEG.
-    assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heic").1,
-        "image/jpeg"
-    );
-    assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heif").1,
-        "image/jpeg"
-    );
-    assert_eq!(
-        media::determine_media_type(None, "IMG_0042.HEIC").1,
-        "image/jpeg"
-    );
+    assert_eq!(media::determine_media_type("IMG_0042.heic").1, "image/jpeg");
+    assert_eq!(media::determine_media_type("IMG_0042.heif").1, "image/jpeg");
+    assert_eq!(media::determine_media_type("IMG_0042.HEIC").1, "image/jpeg");
 }
 
 #[cfg(not(feature = "heic"))]
 #[test]
 fn determine_media_type_does_not_lie_about_heic_without_feature() {
     // Without libheif we must not announce image/jpeg over raw HEIC bytes.
-    assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heic").1,
-        "image/heic"
-    );
-    assert_eq!(
-        media::determine_media_type(None, "IMG_0042.heif").1,
-        "image/heif"
-    );
+    assert_eq!(media::determine_media_type("IMG_0042.heic").1, "image/heic");
+    assert_eq!(media::determine_media_type("IMG_0042.heif").1, "image/heif");
 }
 
 #[test]
 fn determine_media_type_does_not_lie_about_png_gif_webp() {
     // Announcing image/jpeg on PNG bytes breaks rendering on receiving clients.
-    assert_eq!(media::determine_media_type(None, "a.png").1, "image/png");
-    assert_eq!(media::determine_media_type(None, "a.gif").1, "image/gif");
-    assert_eq!(media::determine_media_type(None, "a.webp").1, "image/webp");
-    assert_eq!(media::determine_media_type(None, "a.jpg").1, "image/jpeg");
-    assert_eq!(media::determine_media_type(None, "a.jpeg").1, "image/jpeg");
+    assert_eq!(media::determine_media_type("a.png").1, "image/png");
+    assert_eq!(media::determine_media_type("a.gif").1, "image/gif");
+    assert_eq!(media::determine_media_type("a.webp").1, "image/webp");
+    assert_eq!(media::determine_media_type("a.jpg").1, "image/jpeg");
+    assert_eq!(media::determine_media_type("a.jpeg").1, "image/jpeg");
 }
 
 // --- prepare_image: dimensions, thumbnail, HEIC transcoding ---
@@ -1401,4 +1443,914 @@ fn sent_notes_to_self_is_filed_under_own_lid() {
         .unwrap();
     assert_eq!(conv.kind, void_core::models::ConversationKind::SelfChat);
     assert_eq!(conv.name.as_deref(), Some(SELF_CHAT_DISPLAY_NAME));
+}
+
+// -- handle_message (live messages) --
+
+pub(super) fn live_info(
+    id: &str,
+    chat: &str,
+    sender: &str,
+    is_from_me: bool,
+    push_name: &str,
+) -> wa_rs::types::message::MessageInfo {
+    let chat = parse_jid(chat).unwrap();
+    wa_rs::types::message::MessageInfo {
+        id: id.into(),
+        push_name: push_name.into(),
+        timestamp: chrono::Utc::now(),
+        source: wa_rs::types::message::MessageSource {
+            is_group: chat.server == "g.us",
+            chat,
+            // FromStr, unlike parse_jid, reads a `:device` suffix.
+            sender: sender.parse().unwrap(),
+            is_from_me,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub(super) fn text_msg(body: &str) -> WaMessage {
+    WaMessage {
+        conversation: Some(body.into()),
+        ..Default::default()
+    }
+}
+
+fn seed_conversation(db: &void_core::db::Database, jid: &str, name: &str, unread: i64) {
+    db.upsert_conversation(&void_core::models::Conversation {
+        id: format!("wa_c_{jid}"),
+        connection_id: "c".into(),
+        connector: "whatsapp".into(),
+        external_id: jid.into(),
+        name: Some(name.into()),
+        kind: if jid.ends_with("@g.us") {
+            void_core::models::ConversationKind::Group
+        } else {
+            void_core::models::ConversationKind::Dm
+        },
+        last_message_at: Some(1),
+        unread_count: unread,
+        is_muted: false,
+        metadata: None,
+    })
+    .unwrap();
+}
+
+/// A live group message must not rename the group to its JID (WA-04).
+#[test]
+fn live_group_message_keeps_the_history_name_and_unread_count() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    seed_conversation(&db, "120363@g.us", "Family", 4);
+    let info = live_info(
+        "M1",
+        "120363@g.us",
+        "33611111111@s.whatsapp.net",
+        false,
+        "Bob",
+    );
+
+    sync::handle_message(&db, "c", &text_msg("hi"), &info, &OwnIdentity::default()).unwrap();
+
+    let conv = db.get_conversation("wa_c_120363@g.us").unwrap().unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Family"));
+    assert_eq!(conv.unread_count, 4);
+    assert_eq!(conv.kind, void_core::models::ConversationKind::Group);
+}
+
+/// My own message from the phone must not rename the chat after me.
+#[test]
+fn own_message_in_a_dm_does_not_rename_it() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    seed_conversation(&db, "33622222222@s.whatsapp.net", "Alice", 0);
+    let info = live_info(
+        "M2",
+        "33622222222@s.whatsapp.net",
+        "33600000000@s.whatsapp.net",
+        true,
+        "Me Myself",
+    );
+
+    sync::handle_message(&db, "c", &text_msg("yo"), &info, &OwnIdentity::default()).unwrap();
+
+    let conv = db
+        .get_conversation("wa_c_33622222222@s.whatsapp.net")
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Alice"));
+}
+
+#[test]
+fn inbound_dm_names_a_new_conversation_after_the_contact() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let info = live_info(
+        "M3",
+        "33622222222@s.whatsapp.net",
+        "33622222222@s.whatsapp.net",
+        false,
+        "Alice",
+    );
+
+    sync::handle_message(&db, "c", &text_msg("hello"), &info, &OwnIdentity::default()).unwrap();
+
+    let conv = db
+        .get_conversation("wa_c_33622222222@s.whatsapp.net")
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Alice"));
+    assert!(db.find_message_by_external_id("c", "M3").unwrap().is_some());
+}
+
+// -- recipient normalisation (WA-05) --
+
+#[test]
+fn normalize_recipient_strips_phone_formatting() {
+    assert_eq!(
+        normalize_recipient("+33612345678").unwrap().to_string(),
+        "33612345678@s.whatsapp.net"
+    );
+    assert_eq!(
+        normalize_recipient("+33 6 12 34 56 78")
+            .unwrap()
+            .to_string(),
+        "33612345678@s.whatsapp.net"
+    );
+    assert_eq!(
+        normalize_recipient("+33612345678@s.whatsapp.net")
+            .unwrap()
+            .to_string(),
+        "33612345678@s.whatsapp.net"
+    );
+}
+
+#[test]
+fn normalize_recipient_refuses_an_unresolved_name() {
+    let err = normalize_recipient("#Family").unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("no WhatsApp conversation named 'Family'"));
+}
+
+#[test]
+fn normalize_recipient_refuses_bogus_jids() {
+    assert!(normalize_recipient("@g.us").is_err());
+    assert!(normalize_recipient("alice").is_err());
+    assert!(normalize_recipient("123").is_err());
+    assert!(normalize_recipient("x@example.com").is_err());
+}
+
+#[test]
+fn normalize_recipient_keeps_valid_jids() {
+    for jid in [
+        "120363@g.us",
+        "94004066660357@lid",
+        "33612345678@s.whatsapp.net",
+    ] {
+        assert_eq!(normalize_recipient(jid).unwrap().to_string(), jid);
+    }
+}
+
+// -- one conversation per contact, PN or LID (WA-06) --
+
+const PN: &str = "33612345678@s.whatsapp.net";
+const LID: &str = "123456789012345@lid";
+
+/// `void send --to <phone>` files the sent message under the PN; the answer
+/// arrives addressed by LID with the PN as `sender_alt`, and must land in the
+/// same conversation.
+#[test]
+fn inbound_lid_message_lands_in_the_conversation_of_a_send_to_the_phone() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    sync::store_sent_message(&db, "c", &identity, PN, "SENT1", &text_msg("hi"), 100).unwrap();
+
+    let mut info = live_info("REPLY1", LID, LID, false, "Alice");
+    info.source.sender_alt = Some(parse_jid(PN).unwrap());
+    sync::handle_message(&db, "c", &text_msg("hello back"), &info, &identity).unwrap();
+
+    let reply = db
+        .find_message_by_external_id("c", "REPLY1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.conversation_id, format!("wa_c_{PN}"));
+    assert!(db
+        .get_conversation(&format!("wa_c_{LID}"))
+        .unwrap()
+        .is_none());
+
+    // Once the pair is known, a later send to the LID joins it too.
+    sync::store_sent_message(&db, "c", &identity, LID, "SENT2", &text_msg("again"), 200).unwrap();
+    let sent = db
+        .find_message_by_external_id("c", "SENT2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.conversation_id, format!("wa_c_{PN}"));
+}
+
+#[test]
+fn unrelated_jids_are_not_merged() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    sync::store_sent_message(&db, "c", &identity, PN, "S1", &text_msg("hi"), 100).unwrap();
+    let info = live_info("R1", LID, LID, false, "Someone else");
+    sync::handle_message(&db, "c", &text_msg("hey"), &info, &identity).unwrap();
+    let msg = db.find_message_by_external_id("c", "R1").unwrap().unwrap();
+    assert_eq!(msg.conversation_id, format!("wa_c_{LID}"));
+}
+
+#[test]
+fn transfer_timeout_grows_with_size_and_is_capped() {
+    use super::media::transfer_timeout;
+    assert_eq!(transfer_timeout(0), std::time::Duration::from_secs(30));
+    assert_eq!(
+        transfer_timeout(10_000_000),
+        std::time::Duration::from_secs(130)
+    );
+    assert_eq!(transfer_timeout(u64::MAX), MAX_TRANSFER_TIMEOUT);
+}
+
+/// An image the decoder cannot read is sent as a document, not an error
+/// that fails the whole send (WA-12).
+#[test]
+fn undecodable_image_is_sent_as_a_document() {
+    let prepared = media::prepare_media("broken.jpg", b"not really a jpeg".to_vec());
+    assert_eq!(prepared.media_type, WaMediaType::Document);
+    assert_eq!(prepared.mime, "image/jpeg");
+    assert_eq!(prepared.data, b"not really a jpeg");
+}
+
+#[test]
+fn non_image_media_keeps_its_bytes_and_mime() {
+    let prepared = media::prepare_media("song.mp3", vec![1, 2, 3]);
+    assert_eq!(prepared.media_type, WaMediaType::Audio);
+    assert_eq!(prepared.mime, "audio/mpeg");
+    assert_eq!(prepared.data, vec![1, 2, 3]);
+}
+
+// -- quoted ids and media metadata (WA-13) --
+
+fn quoting(id: &str) -> Option<Box<ContextInfo>> {
+    Some(Box::new(ContextInfo {
+        stanza_id: Some(id.into()),
+        ..Default::default()
+    }))
+}
+
+#[test]
+fn quoted_id_of_an_image_reply() {
+    let msg = WaMessage {
+        image_message: Some(Box::new(wa_rs_proto::whatsapp::message::ImageMessage {
+            context_info: quoting("ORIG1"),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    assert_eq!(extract::extract_quoted_id(&msg).as_deref(), Some("ORIG1"));
+}
+
+#[test]
+fn quoted_id_through_an_ephemeral_wrapper() {
+    let inner = WaMessage {
+        extended_text_message: Some(Box::new(ExtendedTextMessage {
+            text: Some("reply".into()),
+            context_info: quoting("ORIG2"),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let msg = WaMessage {
+        ephemeral_message: Some(Box::new(
+            wa_rs_proto::whatsapp::message::FutureProofMessage {
+                message: Some(Box::new(inner)),
+            },
+        )),
+        ..Default::default()
+    };
+    assert_eq!(extract::extract_quoted_id(&msg).as_deref(), Some("ORIG2"));
+}
+
+#[test]
+fn sticker_and_video_note_have_download_metadata() {
+    let sticker = WaMessage {
+        sticker_message: Some(Box::new(wa_rs_proto::whatsapp::message::StickerMessage {
+            direct_path: Some("/s".into()),
+            media_key: Some(vec![1]),
+            file_sha256: Some(vec![2]),
+            file_enc_sha256: Some(vec![3]),
+            mimetype: Some("image/webp".into()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let meta = extract::extract_media_metadata(&sticker).expect("sticker metadata");
+    assert_eq!(meta["media_type"], "sticker");
+    assert_eq!(meta["direct_path"], "/s");
+    assert!(meta["media_key"].is_string());
+
+    let note = WaMessage {
+        ptv_message: Some(Box::new(wa_rs_proto::whatsapp::message::VideoMessage {
+            direct_path: Some("/v".into()),
+            media_key: Some(vec![1]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let meta = extract::extract_media_metadata(&note).expect("video note metadata");
+    assert_eq!(meta["media_type"], "video");
+    assert_eq!(meta["video_note"], true);
+}
+
+// -- one `sender` for my own messages (WA-14) --
+
+#[test]
+fn own_messages_get_the_same_sender_on_every_path() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity {
+        phone_jid: Some("33600000000@s.whatsapp.net".into()),
+        lid_jid: Some("94004066660357@lid".into()),
+    };
+    let chat = "33622222222@s.whatsapp.net";
+
+    // Live, from my phone, with a device suffix on `from`.
+    let info = live_info("LIVE", chat, "33600000000:12@s.whatsapp.net", true, "Me");
+    sync::handle_message(&db, "c", &text_msg("from phone"), &info, &identity).unwrap();
+
+    // Sent by void.
+    sync::store_sent_message(
+        &db,
+        "c",
+        &identity,
+        chat,
+        "SENT",
+        &text_msg("from void"),
+        100,
+    )
+    .unwrap();
+
+    // History.
+    let conv = wa_rs_proto::whatsapp::Conversation {
+        id: chat.into(),
+        messages: vec![wa_rs_proto::whatsapp::HistorySyncMsg {
+            message: Some(wa_rs_proto::whatsapp::WebMessageInfo {
+                key: wa_rs_proto::whatsapp::MessageKey {
+                    id: Some("HIST".into()),
+                    from_me: Some(true),
+                    ..Default::default()
+                },
+                message: Some(text_msg("from history")),
+                message_timestamp: Some(50),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    sync::store_conversation(&db, "c", &identity, &conv).unwrap();
+
+    for id in ["LIVE", "SENT", "HIST"] {
+        let msg = db.find_message_by_external_id("c", id).unwrap().unwrap();
+        assert_eq!(msg.sender, "94004066660357@lid", "{id}");
+        assert_eq!(msg.metadata.unwrap()["is_from_me"], true, "{id}");
+    }
+}
+
+#[test]
+fn inbound_sender_is_stored_without_its_device_suffix() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let info = live_info(
+        "IN",
+        "120363@g.us",
+        "33611111111:3@s.whatsapp.net",
+        false,
+        "Bob",
+    );
+    sync::handle_message(&db, "c", &text_msg("hi"), &info, &OwnIdentity::default()).unwrap();
+    let msg = db.find_message_by_external_id("c", "IN").unwrap().unwrap();
+    assert_eq!(msg.sender, "33611111111@s.whatsapp.net");
+    assert!(msg.metadata.is_none());
+}
+
+#[test]
+fn context_window_joins_within_an_hour_and_splits_after() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    let chat = "33622222222@s.whatsapp.net";
+    for (id, ts) in [
+        ("A", 1_000),
+        ("B", 1_000 + 3_600),
+        ("C", 1_000 + 3_600 + 3_601),
+    ] {
+        sync::store_sent_message(&db, "c", &identity, chat, id, &text_msg(id), ts).unwrap();
+    }
+    let ctx = |id| {
+        db.find_message_by_external_id("c", id)
+            .unwrap()
+            .unwrap()
+            .context_id
+            .unwrap()
+    };
+    assert_eq!(ctx("A"), ctx("B"));
+    assert_ne!(ctx("B"), ctx("C"));
+    assert_eq!(
+        ctx("C"),
+        format!("wa_c-group-{chat}-{}", 1_000 + 3_600 + 3_601)
+    );
+}
+
+// -- remaining WA-18 cases --
+
+fn reaction_msg(target: &str, emoji: &str) -> WaMessage {
+    WaMessage {
+        reaction_message: Some(wa_rs_proto::whatsapp::message::ReactionMessage {
+            key: Some(wa_rs_proto::whatsapp::MessageKey {
+                id: Some(target.into()),
+                ..Default::default()
+            }),
+            text: Some(emoji.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn reactions_of(db: &void_core::db::Database, id: &str) -> serde_json::Value {
+    db.find_message_by_external_id("c", id)
+        .unwrap()
+        .unwrap()
+        .metadata
+        .unwrap_or_default()["reactions"]
+        .clone()
+}
+
+#[test]
+fn reactions_are_added_replaced_and_removed_per_sender() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    let chat = "120363@g.us";
+    let bob = "33611111111@s.whatsapp.net";
+    let carol = "33633333333@s.whatsapp.net";
+    sync::handle_message(
+        &db,
+        "c",
+        &text_msg("hi"),
+        &live_info("T", chat, bob, false, "Bob"),
+        &identity,
+    )
+    .unwrap();
+
+    let react = |id: &str, sender: &str, emoji: &str| {
+        let info = live_info(id, chat, sender, false, "x");
+        sync::handle_message(&db, "c", &reaction_msg("T", emoji), &info, &identity).unwrap();
+    };
+    react("R1", bob, "👍");
+    react("R2", carol, "❤️");
+    react("R3", bob, "😂");
+    let reactions = reactions_of(&db, "T");
+    assert_eq!(reactions.as_array().unwrap().len(), 2);
+    assert!(reactions
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["sender"] == bob && r["emoji"] == "😂"));
+
+    react("R4", bob, "");
+    let reactions = reactions_of(&db, "T");
+    assert_eq!(reactions.as_array().unwrap().len(), 1);
+    assert_eq!(reactions[0]["sender"], carol);
+
+    // A reaction is not a message.
+    assert!(db.find_message_by_external_id("c", "R1").unwrap().is_none());
+}
+
+#[test]
+fn reaction_to_an_unknown_message_is_ignored() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let info = live_info(
+        "R",
+        "120363@g.us",
+        "33611111111@s.whatsapp.net",
+        false,
+        "Bob",
+    );
+    sync::handle_message(
+        &db,
+        "c",
+        &reaction_msg("MISSING", "👍"),
+        &info,
+        &OwnIdentity::default(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn reaction_replaces_non_object_metadata() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity::default();
+    let chat = "120363@g.us";
+    let bob = "33611111111@s.whatsapp.net";
+    sync::handle_message(
+        &db,
+        "c",
+        &text_msg("hi"),
+        &live_info("T", chat, bob, false, "Bob"),
+        &identity,
+    )
+    .unwrap();
+    let id = db
+        .find_message_by_external_id("c", "T")
+        .unwrap()
+        .unwrap()
+        .id;
+    db.update_message_metadata(&id, &serde_json::json!("garbage"))
+        .unwrap();
+    sync::handle_message(
+        &db,
+        "c",
+        &reaction_msg("T", "👍"),
+        &live_info("R", chat, bob, false, "Bob"),
+        &identity,
+    )
+    .unwrap();
+    assert_eq!(reactions_of(&db, "T")[0]["emoji"], "👍");
+}
+
+#[test]
+fn notes_to_self_message_lands_in_the_self_chat() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let identity = OwnIdentity {
+        phone_jid: Some("33600000000@s.whatsapp.net".into()),
+        lid_jid: Some("94004066660357@lid".into()),
+    };
+    let info = live_info("N", "94004066660357@lid", "94004066660357@lid", true, "Me");
+    sync::handle_message(&db, "c", &text_msg("note"), &info, &identity).unwrap();
+    let conv = db
+        .get_conversation("wa_c_94004066660357@lid")
+        .unwrap()
+        .unwrap();
+    assert_eq!(conv.kind, void_core::models::ConversationKind::SelfChat);
+    assert_eq!(conv.name.as_deref(), Some(SELF_CHAT_DISPLAY_NAME));
+}
+
+#[test]
+fn message_without_content_is_not_stored_and_wrapped_text_is() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let chat = "33622222222@s.whatsapp.net";
+    let info = live_info("EMPTY", chat, chat, false, "Alice");
+    let stored = sync::handle_message(
+        &db,
+        "c",
+        &WaMessage::default(),
+        &info,
+        &OwnIdentity::default(),
+    )
+    .unwrap();
+    assert!(stored.is_none());
+    assert!(db
+        .find_message_by_external_id("c", "EMPTY")
+        .unwrap()
+        .is_none());
+
+    let wrapped = WaMessage {
+        ephemeral_message: Some(Box::new(
+            wa_rs_proto::whatsapp::message::FutureProofMessage {
+                message: Some(Box::new(text_msg("disappearing"))),
+            },
+        )),
+        ..Default::default()
+    };
+    let info = live_info("WRAPPED", chat, chat, false, "Alice");
+    sync::handle_message(&db, "c", &wrapped, &info, &OwnIdentity::default()).unwrap();
+    let msg = db
+        .find_message_by_external_id("c", "WRAPPED")
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.body.as_deref(), Some("disappearing"));
+}
+
+#[test]
+fn history_keeps_unread_count_and_falls_back_to_the_participant() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let conv = wa_rs_proto::whatsapp::Conversation {
+        id: "120363@g.us".into(),
+        name: Some("Family".into()),
+        unread_count: Some(3),
+        messages: vec![wa_rs_proto::whatsapp::HistorySyncMsg {
+            message: Some(wa_rs_proto::whatsapp::WebMessageInfo {
+                key: wa_rs_proto::whatsapp::MessageKey {
+                    id: Some("H1".into()),
+                    from_me: Some(false),
+                    ..Default::default()
+                },
+                participant: Some("33611111111@s.whatsapp.net".into()),
+                message: Some(text_msg("old")),
+                message_timestamp: Some(10),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    sync::store_conversation(&db, "c", &OwnIdentity::default(), &conv).unwrap();
+    let stored = db.get_conversation("wa_c_120363@g.us").unwrap().unwrap();
+    assert_eq!(stored.unread_count, 3);
+    let msg = db.find_message_by_external_id("c", "H1").unwrap().unwrap();
+    assert_eq!(msg.sender, "33611111111@s.whatsapp.net");
+}
+
+/// `void reply --file` stores the quoted id of the media reply (WA-13/18).
+#[test]
+fn sent_media_reply_keeps_its_quoted_id() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let msg = WaMessage {
+        image_message: Some(Box::new(wa_rs_proto::whatsapp::message::ImageMessage {
+            caption: Some("look".into()),
+            context_info: quoting("ORIG"),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    sync::store_sent_message(
+        &db,
+        "c",
+        &OwnIdentity::default(),
+        "33622222222@s.whatsapp.net",
+        "SENTIMG",
+        &msg,
+        10,
+    )
+    .unwrap();
+    let stored = db
+        .find_message_by_external_id("c", "SENTIMG")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.reply_to_id.as_deref(), Some("ORIG"));
+    assert_eq!(stored.body.as_deref(), Some("look"));
+}
+
+#[test]
+fn context_id_falls_back_when_the_previous_message_has_none() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    let chat = "33622222222@s.whatsapp.net";
+    sync::store_sent_message(
+        &db,
+        "c",
+        &OwnIdentity::default(),
+        chat,
+        "A",
+        &text_msg("a"),
+        100,
+    )
+    .unwrap();
+    // Strip A's context id, as rows stored before context groups existed.
+    let mut a = db.find_message_by_external_id("c", "A").unwrap().unwrap();
+    a.context_id = None;
+    // upsert keeps an existing context_id (COALESCE), so write a fresh row.
+    a.external_id = "A0".into();
+    a.id = "wa_c_A0".into();
+    a.timestamp = 150;
+    db.upsert_message(&a).unwrap();
+    sync::store_sent_message(
+        &db,
+        "c",
+        &OwnIdentity::default(),
+        chat,
+        "B",
+        &text_msg("b"),
+        200,
+    )
+    .unwrap();
+    let b = db.find_message_by_external_id("c", "B").unwrap().unwrap();
+    assert_eq!(
+        b.context_id.as_deref(),
+        Some(format!("wa_c-group-{chat}-150").as_str())
+    );
+}
+
+fn fake_upload() -> wa_rs::upload::UploadResponse {
+    wa_rs::upload::UploadResponse {
+        url: "https://mmg/x".into(),
+        direct_path: "/v/x".into(),
+        media_key: vec![1],
+        file_enc_sha256: vec![2],
+        file_sha256: vec![3],
+        file_length: 4,
+    }
+}
+
+#[test]
+fn media_message_document_keeps_its_file_name_and_caption_goes_on_images() {
+    let doc = media::media_message(
+        media::prepare_media("report.pdf", vec![0]),
+        fake_upload(),
+        None,
+        "report.pdf",
+        None,
+    );
+    let d = doc.document_message.expect("document");
+    assert_eq!(d.file_name.as_deref(), Some("report.pdf"));
+    assert_eq!(d.mimetype.as_deref(), Some("application/pdf"));
+
+    let prepared = media::PreparedMedia {
+        media_type: WaMediaType::Image,
+        data: Vec::new(),
+        mime: "image/png".into(),
+        width: Some(1),
+        height: Some(1),
+        thumbnail: None,
+    };
+    let img = media::media_message(
+        prepared,
+        fake_upload(),
+        Some("cap"),
+        "a.png",
+        quoting("Q").map(|b| *b),
+    )
+    .image_message
+    .expect("image");
+    assert_eq!(img.caption.as_deref(), Some("cap"));
+    assert_eq!(img.context_info.unwrap().stanza_id.as_deref(), Some("Q"));
+}
+
+// -- hooks: backfill and own sends are not events (CORE-04 / WA-03) --
+
+#[derive(Default)]
+struct CountingExecutor(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl void_core::hooks::HookExecutor for CountingExecutor {
+    async fn execute(
+        &self,
+        _hook: &void_core::hooks::Hook,
+        prompt: &str,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<void_core::hooks::HookExecResult> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(void_core::hooks::HookExecResult {
+            input_prompt: prompt.into(),
+            raw_output: String::new(),
+            result_summary: "ok".into(),
+            success: true,
+            error: None,
+        })
+    }
+}
+
+/// A database whose `new_message` hook (any connector, any age) counts runs.
+fn db_with_counting_hook() -> (Arc<void_core::db::Database>, Arc<CountingExecutor>) {
+    let db = Arc::new(void_core::db::Database::open_in_memory().unwrap());
+    let exec = Arc::new(CountingExecutor::default());
+    let mut hook = void_core::hooks::Hook::new(
+        "count",
+        void_core::hooks::Trigger::NewMessage { connector: None },
+        "{message_id}",
+    );
+    hook.max_message_age_secs = 0;
+    let runner = void_core::hooks::HookRunner::new(vec![hook])
+        .with_executor(Arc::clone(&exec) as Arc<dyn void_core::hooks::HookExecutor>);
+    db.set_hook_runner(Arc::new(runner));
+    (db, exec)
+}
+
+async fn hook_runs_after_settling(exec: &CountingExecutor) -> usize {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    exec.0.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn history_and_own_sends_fire_no_hook_but_a_live_message_does() {
+    let (db, exec) = db_with_counting_hook();
+    let now = chrono::Utc::now().timestamp();
+    let chat = "33622222222@s.whatsapp.net";
+
+    let conv = wa_rs_proto::whatsapp::Conversation {
+        id: chat.into(),
+        messages: vec![wa_rs_proto::whatsapp::HistorySyncMsg {
+            message: Some(wa_rs_proto::whatsapp::WebMessageInfo {
+                key: wa_rs_proto::whatsapp::MessageKey {
+                    id: Some("HIST".into()),
+                    from_me: Some(false),
+                    ..Default::default()
+                },
+                message: Some(text_msg("old news")),
+                message_timestamp: Some(now as u64),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    sync::store_conversation(&db, "c", &OwnIdentity::default(), &conv).unwrap();
+    sync::store_sent_message(
+        &db,
+        "c",
+        &OwnIdentity::default(),
+        chat,
+        "SENT",
+        &text_msg("mine"),
+        now,
+    )
+    .unwrap();
+    assert_eq!(hook_runs_after_settling(&exec).await, 0);
+
+    // Control: a live inbound message is an event.
+    let info = live_info("LIVE", chat, chat, false, "Alice");
+    sync::handle_message(&db, "c", &text_msg("news"), &info, &OwnIdentity::default()).unwrap();
+    assert_eq!(hook_runs_after_settling(&exec).await, 1);
+}
+
+// -- merging conversations duplicated before PN/LID pairs were known (WA-06) --
+
+fn seed_dm(db: &void_core::db::Database, jid: &str, name: &str, unread: i64, msg: &str, ts: i64) {
+    seed_conversation(db, jid, name, unread);
+    let mut info = live_info(msg, jid, jid, false, "");
+    info.timestamp = chrono::DateTime::from_timestamp(ts, 0).unwrap();
+    sync::handle_message(db, "c", &text_msg(msg), &info, &OwnIdentity::default()).unwrap();
+}
+
+#[test]
+fn learning_a_pair_merges_the_two_existing_conversations() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    seed_dm(&db, PN, PN, 1, "TO_PN", 100);
+    seed_dm(&db, LID, "Alice", 2, "FROM_LID", 200);
+
+    // WhatsApp now reports the pair: the LID conversation folds into the PN one.
+    let mut info = live_info("NEW", LID, LID, false, "Alice");
+    info.source.sender_alt = Some(parse_jid(PN).unwrap());
+    sync::handle_message(&db, "c", &text_msg("again"), &info, &OwnIdentity::default()).unwrap();
+
+    assert!(db
+        .get_conversation(&format!("wa_c_{LID}"))
+        .unwrap()
+        .is_none());
+    let conv = db.get_conversation(&format!("wa_c_{PN}")).unwrap().unwrap();
+    assert_eq!(conv.name.as_deref(), Some("Alice"));
+    assert_eq!(conv.unread_count, 3);
+    for id in ["TO_PN", "FROM_LID", "NEW"] {
+        let msg = db.find_message_by_external_id("c", id).unwrap().unwrap();
+        assert_eq!(msg.conversation_id, format!("wa_c_{PN}"), "{id}");
+    }
+}
+
+#[test]
+fn startup_sweep_merges_recorded_pairs_once() {
+    let db = void_core::db::Database::open_in_memory().unwrap();
+    // The pair was recorded before both conversations existed.
+    jid_alias::remember(&db, "c", PN, LID);
+    seed_dm(&db, PN, PN, 0, "A", 100);
+    seed_dm(&db, LID, LID, 0, "B", 200);
+
+    assert_eq!(jid_alias::merge_known_duplicates(&db, "c"), 1);
+    assert!(db
+        .get_conversation(&format!("wa_c_{LID}"))
+        .unwrap()
+        .is_none());
+    let b = db.find_message_by_external_id("c", "B").unwrap().unwrap();
+    assert_eq!(b.conversation_id, format!("wa_c_{PN}"));
+
+    // Recorded in sync_state: a second run does nothing.
+    seed_dm(&db, LID, LID, 0, "C", 300);
+    assert_eq!(jid_alias::merge_known_duplicates(&db, "c"), 0);
+    // And a single remaining conversation is left alone by a direct merge.
+    assert!(!jid_alias::merge_pair(
+        &db,
+        "c",
+        "33699999999@s.whatsapp.net",
+        LID
+    ));
+}
+
+// -- streaming downloads to a file (WA-19) --
+
+#[cfg(unix)]
+#[test]
+fn download_part_file_is_owner_only_and_next_to_the_output() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile_dir("void-wa-part");
+    let out = dir.join("photo.jpg");
+    let (part, _file) = media::create_part_file(&out).unwrap();
+    assert_eq!(part, dir.join("photo.jpg.void-part"));
+    let mode = std::fs::metadata(&part).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn daemon_refuses_a_relative_download_path() {
+    let connector = WhatsAppConnector::new("c", "/nonexistent/whatsapp-c.db");
+    let err = connector
+        .dispatch_rpc(crate::rpc::RpcMethod::DownloadMediaToFile {
+            params: crate::rpc::RpcDownloadParams {
+                direct_path: "/v".into(),
+                media_key: String::new(),
+                file_sha256: String::new(),
+                file_enc_sha256: String::new(),
+                file_length: 0,
+                media_type: "image".into(),
+            },
+            path: "void.db".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("relative"), "{err}");
 }

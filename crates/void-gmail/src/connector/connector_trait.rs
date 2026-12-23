@@ -7,9 +7,16 @@ use base64::Engine;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Slack:
+/// Minimum wall-clock gap treated as a hibernation (same rationale as Slack:
 /// `SystemTime` survives macOS sleep where the monotonic clock pauses).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+const MIN_IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+
+/// Gap between two ticks that means the machine slept: three poll periods,
+/// and never less than [`MIN_IDLE_THRESHOLD`]. A fixed 3 minutes made every
+/// tick of a 5-minute poll look like a wake-up and run a full INBOX refresh.
+fn idle_threshold(poll: Duration) -> Duration {
+    (poll * 3).max(MIN_IDLE_THRESHOLD)
+}
 /// Full INBOX reconciliation cadence. Incremental history can miss label
 /// changes (filtered history, dropped fetches), so local archive state is
 /// re-aligned with Gmail on this interval.
@@ -43,8 +50,9 @@ impl Connector for GmailConnector {
         let creds = auth::load_client_credentials(self.credentials_file.as_deref())?;
         let token_path = self.token_path();
 
-        let cache = auth::authorize_interactive(&creds, None).await?;
+        let cache = auth::authorize_interactive(&creds, Some(&self.setup_scopes())).await?;
         cache.save(&token_path)?;
+        self.invalidate_token();
 
         let api = GmailApiClient::new(&cache.access_token)
             .with_store_limiter(&self.store_path, &self.config_id);
@@ -61,49 +69,15 @@ impl Connector for GmailConnector {
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
-        self.initial_sync(&db).await?;
-
-        let mut interval = tokio::time::interval(Duration::from_secs(self.poll_interval_secs));
-        let mut last_sync = SystemTime::now();
-        let mut last_refresh = SystemTime::now();
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    info!(connection_id = %self.config_id, "Gmail sync cancelled");
-                    break;
-                }
-                _ = interval.tick() => {
-                    let elapsed = last_sync.elapsed().unwrap_or_default();
-                    if elapsed > IDLE_THRESHOLD {
-                        warn!(
-                            connection_id = %self.config_id,
-                            idle_secs = elapsed.as_secs(),
-                            "Gmail sync was idle, refreshing inbox"
-                        );
-                        void_core::status!(
-                            "[gmail:{}] sync idle for {}s, refreshing inbox",
-                            self.config_id,
-                            elapsed.as_secs(),
-                        );
-                        if let Err(e) = self.refresh_inbox(&db).await {
-                            error!(connection_id = %self.config_id, "inbox refresh after idle failed: {e}");
-                        }
-                        last_refresh = SystemTime::now();
-                    } else if last_refresh.elapsed().unwrap_or_default() > FULL_REFRESH_INTERVAL {
-                        debug!(connection_id = %self.config_id, "periodic inbox refresh");
-                        if let Err(e) = self.refresh_inbox(&db).await {
-                            error!(connection_id = %self.config_id, "periodic inbox refresh failed: {e}");
-                        }
-                        last_refresh = SystemTime::now();
-                    }
-                    if let Err(e) = self.incremental_sync(&db).await {
-                        error!(connection_id = %self.config_id, "incremental sync error: {e}");
-                    }
-                    last_sync = SystemTime::now();
-                }
+        // The optional IMAP IDLE trigger runs beside the poll loop and wakes
+        // it through `push_state`; both stop on `cancel`.
+        let push = async {
+            if let Some(settings) = &self.push {
+                self.run_push(settings, &db, &cancel).await;
             }
-        }
-        Ok(())
+        };
+        let (_, result) = tokio::join!(push, self.poll_loop(&db, &cancel));
+        result
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
@@ -203,7 +177,7 @@ impl Connector for GmailConnector {
         let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
         let api = self.get_client().await?;
         let resp = api.send_message(&encoded).await?;
-        let message_id = resp.id.clone().unwrap_or_default();
+        let message_id = sent_message_id(resp)?;
         debug!(message_id = %message_id, "Gmail message sent");
         Ok(message_id)
     }
@@ -276,11 +250,11 @@ impl Connector for GmailConnector {
 
         let api = self.get_client().await?;
         let orig = api.get_message(message_id).await?;
-        let to = orig.get_header("From").unwrap_or_default();
+        let to = super::api_methods::reply_recipient(&orig);
         let subj = orig
             .get_header("Subject")
             .unwrap_or_else(|| "(no subject)".into());
-        let subject = if subj.starts_with("Re:") {
+        let subject = if has_prefix_ci(&subj, &["Re:"]) {
             subj
         } else {
             format!("Re: {subj}")
@@ -339,7 +313,7 @@ impl Connector for GmailConnector {
         let resp = api
             .send_message_in_thread(&encoded, reply_ctx.thread_id.as_deref())
             .await?;
-        let reply_id = resp.id.clone().unwrap_or_default();
+        let reply_id = sent_message_id(resp)?;
         debug!(reply_id = %reply_id, "Gmail reply sent");
         Ok(reply_id)
     }
@@ -363,24 +337,26 @@ impl Connector for GmailConnector {
             .get_header("Subject")
             .unwrap_or_else(|| "(no subject)".into());
 
-        let subject = if orig_subject.starts_with("Fwd:") || orig_subject.starts_with("Fw:") {
+        let subject = if has_prefix_ci(&orig_subject, &["Fwd:", "Fw:"]) {
             orig_subject.clone()
         } else {
             format!("Fwd: {orig_subject}")
         };
 
-        let html_body = resolve_body_part(
+        let html_body = super::api_methods::resolve_body_part(
             &api,
             external_id,
             orig.html_body(),
             orig.html_body_attachment_id(),
+            orig.body_charset("text/html").as_deref(),
         )
         .await?;
-        let text_body = resolve_body_part(
+        let text_body = super::api_methods::resolve_body_part(
             &api,
             external_id,
             orig.text_body(),
             orig.text_body_attachment_id(),
+            orig.body_charset("text/plain").as_deref(),
         )
         .await?;
 
@@ -400,7 +376,12 @@ impl Connector for GmailConnector {
             (body, is_html) = apply_signature_to_forward(&body, is_html, &sig_html);
         }
 
-        let raw = compose_rfc2822_ex(
+        // A forward carries the original's attachments, as Gmail's own does.
+        let attachments = super::api_methods::download_attachments(&api, &orig).await?;
+        if !attachments.is_empty() {
+            info!(count = attachments.len(), "forwarding Gmail attachments");
+        }
+        let raw = super::compose::compose_with_attachments_ex(
             ComposeRecipients {
                 to,
                 cc: options.cc,
@@ -408,6 +389,7 @@ impl Connector for GmailConnector {
             },
             &subject,
             &body,
+            &attachments,
             None,
             None,
             Some(is_html),
@@ -417,30 +399,195 @@ impl Connector for GmailConnector {
         // Fresh client in case signature resolve triggered settings-scope re-auth.
         let api = self.get_client().await?;
         let resp = api.send_message(&encoded).await?;
-        let fwd_id = resp.id.clone().unwrap_or_default();
+        let fwd_id = sent_message_id(resp)?;
         debug!(fwd_id = %fwd_id, "Gmail message forwarded");
         Ok(fwd_id)
     }
 }
 
-async fn resolve_body_part(
-    api: &GmailApiClient,
-    message_id: &str,
-    inline: Option<String>,
-    attachment_id: Option<String>,
-) -> anyhow::Result<Option<String>> {
-    if let Some(body) = inline.filter(|s| !s.is_empty()) {
-        return Ok(Some(body));
+impl GmailConnector {
+    /// The poll loop: first sync (retried until it works), then history
+    /// syncs every poll period, on every push notification, and a full INBOX
+    /// refresh hourly or after the machine slept.
+    async fn poll_loop(&self, db: &Database, cancel: &CancellationToken) -> anyhow::Result<()> {
+        // The first sync needs the network (token, profile, INBOX listing).
+        // A daemon started offline (train, captive portal) must not fail the
+        // connector: the bootstrap is retried on every tick until it works.
+        let mut bootstrapped = match self.initial_sync(db).await {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
+                false
+            }
+        };
+
+        let poll = Duration::from_secs(self.poll_interval_secs);
+        // While IMAP IDLE is connected the API poll is only a safety net.
+        let push_poll = self.push.as_ref().map(|p| p.fallback_poll.max(poll));
+        // Length of the wait that ends at the next wake-up.
+        let mut period = poll;
+        let mut next = tokio::time::Instant::now();
+        let mut active_until: Option<tokio::time::Instant> = None;
+        // End of the previous wake-up (wall clock: survives a machine sleep).
+        let mut last_wake = SystemTime::now();
+        let mut last_sync = tokio::time::Instant::now();
+        let mut last_refresh = SystemTime::now();
+        loop {
+            let pushed = tokio::select! {
+                _ = cancel.cancelled() => {
+                    info!(connection_id = %self.config_id, "Gmail sync cancelled");
+                    break;
+                }
+                _ = tokio::time::sleep_until(next) => false,
+                _ = self.push_state.wake.notified() => true,
+            };
+            let elapsed = last_wake.elapsed().unwrap_or_default();
+            if !bootstrapped {
+                match self.initial_sync(db).await {
+                    Ok(()) => {
+                        info!(connection_id = %self.config_id, "Gmail initial sync succeeded after retry");
+                        bootstrapped = true;
+                        last_refresh = SystemTime::now();
+                    }
+                    Err(e) => {
+                        warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
+                        last_wake = SystemTime::now();
+                        period = poll;
+                        next = tokio::time::Instant::now() + poll;
+                        continue;
+                    }
+                }
+            } else if elapsed > idle_threshold(period) {
+                warn!(
+                    connection_id = %self.config_id,
+                    idle_secs = elapsed.as_secs(),
+                    "Gmail sync was idle, refreshing inbox"
+                );
+                void_core::status!(
+                    "[gmail:{}] sync idle for {}s, refreshing inbox",
+                    self.config_id,
+                    elapsed.as_secs(),
+                );
+                if let Err(e) = self.refresh_inbox(db).await {
+                    error!(connection_id = %self.config_id, "inbox refresh after idle failed: {e}");
+                }
+                last_refresh = SystemTime::now();
+            } else if !pushed
+                && self.push_state.is_healthy()
+                && push_poll.is_some_and(|p| last_sync.elapsed() < p)
+            {
+                // IDLE is connected and the safety-net poll is not due:
+                // nothing to ask the API (this wake-up costs no request).
+                last_wake = SystemTime::now();
+                period = poll;
+                next = tokio::time::Instant::now() + poll;
+                continue;
+            } else if last_refresh.elapsed().unwrap_or_default() > FULL_REFRESH_INTERVAL {
+                debug!(connection_id = %self.config_id, "periodic inbox refresh");
+                if let Err(e) = self.refresh_inbox(db).await {
+                    error!(connection_id = %self.config_id, "periodic inbox refresh failed: {e}");
+                }
+                last_refresh = SystemTime::now();
+            }
+            if pushed {
+                debug!(connection_id = %self.config_id, "Gmail push notification, syncing");
+            }
+            let arrived = match self.incremental_sync(db).await {
+                Ok(arrived) => arrived,
+                Err(e) => {
+                    error!(connection_id = %self.config_id, "incremental sync error: {e}");
+                    0
+                }
+            };
+            last_wake = SystemTime::now();
+            // Measured from the end of the tick: after a long refresh
+            // the next poll waits a full period instead of firing at
+            // once (no burst of missed ticks).
+            let now = tokio::time::Instant::now();
+            last_sync = now;
+            if arrived > 0 {
+                active_until = Some(now + ACTIVE_WINDOW);
+            }
+            // With push connected, new mail wakes the loop by itself: no
+            // faster polling after an arrival.
+            period = if self.push_state.is_healthy() {
+                poll
+            } else {
+                poll_period(poll, active_until, now)
+            };
+            next = now + period;
+        }
+        Ok(())
     }
-    let Some(attachment_id) = attachment_id else {
-        return Ok(None);
-    };
-    let resp = api
-        .get_attachment(message_id, &attachment_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
-    let data = resp
-        .data
-        .ok_or_else(|| anyhow::anyhow!("message body attachment has no data"))?;
-    Ok(crate::api::decode_attachment_data(&data))
+}
+
+/// Whether `subject` already starts with one of `prefixes` (`Re:`, `RE:`, …).
+fn has_prefix_ci(subject: &str, prefixes: &[&str]) -> bool {
+    let subject = subject.trim_start();
+    prefixes.iter().any(|p| {
+        subject
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    })
+}
+
+/// The id Gmail gave a sent message. A 2xx answer without one is not a
+/// confirmed send: report it instead of printing an empty id.
+fn sent_message_id(resp: crate::api::GmailMessage) -> anyhow::Result<String> {
+    resp.id.filter(|id| !id.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Gmail answered the send request without a message id; \
+             check the Sent folder before retrying"
+        )
+    })
+}
+
+/// Poll period while a conversation is active (mail arrived recently).
+const ACTIVE_POLL: Duration = Duration::from_secs(15);
+/// How long "recently" lasts after a message arrives.
+const ACTIVE_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Wait before the next poll: the configured period, shortened to
+/// [`ACTIVE_POLL`] for a few minutes after mail arrived, when a reply is
+/// most likely. Never longer than what the user configured.
+fn poll_period(
+    poll: Duration,
+    active_until: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Duration {
+    match active_until {
+        Some(until) if until > now => poll.min(ACTIVE_POLL),
+        _ => poll,
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_threshold_scales_with_the_poll_period() {
+        assert_eq!(idle_threshold(Duration::from_secs(30)), MIN_IDLE_THRESHOLD);
+        // A 5-minute poll is not "idle" after one ordinary 5-minute tick.
+        assert_eq!(
+            idle_threshold(Duration::from_secs(300)),
+            Duration::from_secs(900)
+        );
+        assert!(idle_threshold(Duration::from_secs(300)) > Duration::from_secs(300));
+    }
+
+    #[test]
+    fn poll_period_speeds_up_while_mail_arrives() {
+        let now = tokio::time::Instant::now();
+        let poll = Duration::from_secs(60);
+        assert_eq!(poll_period(poll, None, now), poll);
+        assert_eq!(
+            poll_period(poll, Some(now + Duration::from_secs(10)), now),
+            ACTIVE_POLL
+        );
+        assert_eq!(poll_period(poll, Some(now), now), poll);
+        // A poll already faster than the active one is kept.
+        let fast = Duration::from_secs(5);
+        assert_eq!(poll_period(fast, Some(now + ACTIVE_WINDOW), now), fast);
+    }
 }

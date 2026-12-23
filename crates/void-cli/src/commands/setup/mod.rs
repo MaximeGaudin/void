@@ -5,6 +5,7 @@ pub(crate) mod calendar;
 pub(crate) mod circleback;
 mod config_ui;
 pub(crate) mod connection_menu;
+pub(crate) mod connection_ops;
 pub(crate) mod github;
 pub(crate) mod gmail;
 pub(crate) mod googlenews;
@@ -19,7 +20,10 @@ pub(crate) mod whatsapp;
 pub(crate) mod withings;
 mod wizard;
 
-use void_core::config::{self, VoidConfig};
+#[cfg(test)]
+mod tests;
+
+use void_core::config::VoidConfig;
 
 use crate::connectors;
 
@@ -34,17 +38,10 @@ pub async fn run() -> anyhow::Result<()> {
     crate::context::ensure_local_setup_allowed()?;
     let config_path = crate::context::client_config_path();
 
-    // If no config exists, create default and enter menu
-    if !config_path.exists() {
-        if let Some(parent) = config_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&config_path, config::default_config())?;
-        eprintln!("Created default config at {}", config_path.display());
-        eprintln!();
-    }
-
-    let mut cfg = VoidConfig::load_or_default(&config_path);
+    // `context::init` has already created a default config if none existed,
+    // so a load error here is a real parse error: report it, never replace
+    // the file with defaults.
+    let mut cfg = VoidConfig::load(&config_path)?;
     warn_invalid_connections(&cfg);
     let store_path = crate::context::store_path();
     std::fs::create_dir_all(&store_path)?;
@@ -78,7 +75,7 @@ pub async fn run() -> anyhow::Result<()> {
             eprintln!();
         }
 
-        let choice = select("What would you like to do?", &options);
+        let choice = select("What would you like to do?", &options)?;
 
         let action_idx = if cfg.connections.is_empty() {
             match choice {
@@ -95,19 +92,25 @@ pub async fn run() -> anyhow::Result<()> {
 
         match action_idx {
             1 => {
-                add_connection(&mut cfg, &store_path).await?;
+                let result = add_connection(&mut cfg, &store_path).await;
                 cfg.save(&config_path)?;
-                eprintln!("\nConfiguration saved.");
+                match result {
+                    Ok(()) => eprintln!("\nConfiguration saved."),
+                    Err(e) if e.is::<prompt::StdinClosed>() => return Err(e),
+                    Err(e) => eprintln!("\n  ✗ Setup failed: {e:#}"),
+                }
             }
             2 => {
-                remove_connection(&mut cfg)?;
-                cfg.save(&config_path)?;
-                eprintln!("\nConnection removed. Configuration saved.");
+                if remove_connection(&mut cfg, &store_path)? {
+                    cfg.save(&config_path)?;
+                    eprintln!("\nConnection removed. Configuration saved.");
+                }
             }
             3 => {
-                rename_connection(&mut cfg, &store_path)?;
-                cfg.save(&config_path)?;
-                eprintln!("\nConnection renamed. Configuration saved.");
+                if rename_connection(&mut cfg, &store_path)? {
+                    cfg.save(&config_path)?;
+                    eprintln!("\nConnection renamed. Configuration saved.");
+                }
             }
             4 => {
                 reauthenticate_connection(&mut cfg, &config_path, &store_path).await?;
@@ -116,9 +119,7 @@ pub async fn run() -> anyhow::Result<()> {
                 show_configuration(&config_path, &cfg);
             }
             6 => {
-                edit_config_file(&config_path)?;
-                // Reload config after edit
-                cfg = VoidConfig::load_or_default(&config_path);
+                cfg = edit_config_file(&config_path, &cfg)?;
                 warn_invalid_connections(&cfg);
             }
             7 => {

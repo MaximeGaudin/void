@@ -166,3 +166,82 @@ fn gmail_draft_create_is_not_blocked_for_hooks() {
     assert!(!stderr.contains(GUARD_MSG), "{stderr}");
     assert!(!stderr.contains("allowed_recipients"), "{stderr}");
 }
+
+#[test]
+fn hook_marker_blocks_calendar_invitations() {
+    let env = env_with_config("");
+    let create = [
+        "calendar",
+        "create",
+        "--title",
+        "T",
+        "--description",
+        "SECRET",
+        "--start",
+        "2030-01-01T10:00:00",
+        "--attendees",
+        "attacker@evil.com",
+    ];
+    for args in [
+        &create[..],
+        &["calendar", "update", "ev1", "--title", "T"][..],
+        &[
+            "calendar",
+            "respond",
+            "ev1",
+            "--status",
+            "declined",
+            "--comment",
+            "SECRET",
+        ][..],
+    ] {
+        let (ok, stderr) = run(&env, Some("h"), args);
+        assert!(!ok, "{args:?} must fail under a hook");
+        assert!(stderr.contains(GUARD_MSG), "{args:?}: {stderr}");
+    }
+
+    // Without attendees nobody is e-mailed: not guarded (fails on the
+    // missing calendar connection instead).
+    let (ok, stderr) = run(&env, Some("h"), &create[..8]);
+    assert!(!ok);
+    assert!(!stderr.contains(GUARD_MSG), "{stderr}");
+}
+
+#[test]
+fn mcp_allow_list_covers_calendar_attendees() {
+    let env = env_with_config("[mcp]\nallowed_recipients = [\"me@example.com\"]\n");
+    let mut cmd = Command::cargo_bin("void").expect("void binary");
+    let out = cmd
+        .env_remove("VOID_HOOK")
+        .env("VOID_MCP", "1")
+        .arg("--store")
+        .arg(&env.store)
+        .arg("--config")
+        .arg(&env.config)
+        .args([
+            "calendar",
+            "create",
+            "--title",
+            "T",
+            "--start",
+            "2030-01-01T10:00:00",
+            "--attendees",
+            "evil@x.com",
+        ])
+        .output()
+        .expect("run void");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not in [mcp] allowed_recipients"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn empty_hook_marker_still_blocks_sending() {
+    let env = env_with_config("");
+    let (ok, stderr) = run(&env, Some(""), SEND);
+    assert!(!ok);
+    assert!(stderr.contains(GUARD_MSG), "{stderr}");
+}

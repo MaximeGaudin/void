@@ -3,7 +3,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::commands;
 use crate::context;
 
-/// Void: unified communication CLI for WhatsApp, Telegram, Slack, Gmail, Google Calendar, and LinkedIn
+/// Void: unified communication CLI (the full connector list is
+/// added at runtime by `output::patch_connector_arg_help`).
 #[derive(Debug, Parser)]
 #[command(name = "void", version, about)]
 pub(crate) struct Cli {
@@ -22,8 +23,11 @@ pub(crate) struct Cli {
     #[arg(long, short, global = true)]
     pub(crate) verbose: bool,
 
-    /// Disable context enrichment (related messages) on output
-    #[arg(long, global = true)]
+    /// Disable context enrichment (related messages) on output. Read by
+    /// `inbox`, `messages` and `search` only, so it is hidden from the
+    /// help of every command (it stays global: `void --no-context inbox`
+    /// and the MCP `run` tool pass it before the subcommand).
+    #[arg(long, global = true, hide = true)]
     pub(crate) no_context: bool,
 
     /// Force local store (set by SSH proxy on the server; hidden)
@@ -35,21 +39,21 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Interactive setup wizard — configure all connectors
     Setup,
-    /// Start background sync
-    Sync(commands::sync::SyncArgs),
+    /// Sync messages in the background: start, stop, restart, status, clear
+    Sync(commands::sync::SyncCli),
     /// Check configuration and connectivity
     Doctor(commands::doctor::DoctorArgs),
-    /// Show recent messages across all connectors
+    /// Show recent messages across all connectors (--no-context: without related messages)
     Inbox(commands::inbox::InboxArgs),
     /// List conversations
-    Conversations(commands::inbox::InboxArgs),
-    /// Show messages in a conversation
+    Conversations(commands::inbox::ConversationsArgs),
+    /// Show messages in a conversation (--no-context: without related messages)
     Messages(commands::messages::MessagesArgs),
     /// List contacts across all connectors
     Contacts(commands::contacts::ContactsArgs),
     /// List channels and groups (excluding DMs)
     Channels(commands::channels::ChannelsArgs),
-    /// Full-text search across messages
+    /// Full-text search across messages (--no-context: without related messages)
     Search(commands::search::SearchArgs),
     /// Send a new message
     Send(commands::send::SendArgs),
@@ -57,30 +61,41 @@ pub(crate) enum Command {
     Reply(commands::reply::ReplyArgs),
     /// Forward a message to another recipient
     Forward(commands::forward::ForwardArgs),
+    /// Save a message's media or attachments to a file
+    Download(commands::download::DownloadArgs),
     /// Archive one or more messages (e.g., remove from Gmail inbox)
     Archive(commands::archive::ArchiveArgs),
     /// Hide messages from the inbox until a given time (the sync daemon brings them back)
     Snooze(commands::snooze::SnoozeArgs),
     /// Put snoozed messages back in the inbox now
     Unsnooze(commands::snooze::UnsnoozeArgs),
-    /// Mute or unmute conversations/channels (hides from inbox)
+    /// Mute conversations/channels (hidden from the inbox); `mute list` shows them
     Mute(commands::mute::MuteArgs),
-    /// Gmail-specific operations (search, threads, drafts, labels, attachments, forward)
+    /// Unmute conversations/channels
+    Unmute(commands::mute::UnmuteArgs),
+    /// Gmail-specific operations (search, threads, drafts, labels)
     Gmail(commands::gmail::GmailArgs),
-    /// Hacker News configuration (keywords, min-score)
+    /// Read and change a connection's settings (keywords, min_score, ...)
+    Config(commands::config::ConfigArgs),
+    /// Hacker News configuration (hidden alias of `void config`)
+    #[command(hide = true, alias = "hackernews")]
     Hn(commands::hackernews::HackerNewsArgs),
-    /// Google News configuration (keywords, recency, language, country)
+    /// Google News configuration (hidden alias of `void config`)
+    #[command(hide = true, alias = "googlenews")]
     Gn(commands::googlenews::GoogleNewsArgs),
-    /// Reddit configuration (subreddits, keywords, min-score)
-    #[command(name = "reddit", alias = "rd")]
+    /// Reddit configuration (hidden alias of `void config`)
+    #[command(name = "reddit", alias = "rd", hide = true)]
     Reddit(commands::reddit::RedditArgs),
-    /// Slack-specific operations (react, edit, schedule, open, forward)
+    /// Slack-specific operations (react, edit, schedule, open, saved)
     Slack(commands::slack::SlackArgs),
-    /// WhatsApp-specific operations (media download)
+    /// WhatsApp media download (hidden alias of `void download`)
+    #[command(hide = true)]
     Whatsapp(commands::whatsapp::WhatsAppArgs),
-    /// Telegram-specific operations (media download, forward)
+    /// Telegram download/forward (hidden aliases of `void download` / `void forward`)
+    #[command(hide = true)]
     Telegram(commands::telegram::TelegramArgs),
-    /// LinkedIn-specific operations (media download via Unipile)
+    /// LinkedIn media download (hidden alias of `void download`)
+    #[command(hide = true)]
     Linkedin(commands::linkedin::LinkedInArgs),
     /// Calendar events
     Calendar(commands::calendar::CalendarArgs),
@@ -94,24 +109,12 @@ pub(crate) enum Command {
     Update(commands::update::UpdateArgs),
 }
 
+/// How the remote snapshot is treated for this command. Only remote store
+/// mode looks at it (`ResolvedContext::load` ignores it for a local
+/// store), so the config file need not be read here: a proxied command never
+/// refreshes the snapshot, the others use it within its TTL.
 fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
-    use void_core::config::{resolve_config_path, StoreMode, VoidConfig};
     use void_core::store::RefreshPolicy;
-
-    let config_path = cli
-        .config
-        .as_deref()
-        .map(|s| resolve_config_path(Some(std::path::Path::new(s))))
-        .unwrap_or_else(void_core::config::default_config_path);
-
-    let is_remote = std::fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|content| VoidConfig::parse(&content).ok())
-        .is_some_and(|cfg| cfg.store.mode == StoreMode::Remote);
-
-    if !is_remote {
-        return RefreshPolicy::UseCache;
-    }
 
     match &cli.command {
         Some(cmd) if !context::runs_with_local_cache(cmd) => RefreshPolicy::ProxyOnly,
@@ -122,6 +125,7 @@ fn refresh_policy_for_cli(cli: &Cli) -> void_core::store::RefreshPolicy {
 /// Name of the outbound (message-sending) action `cmd` performs, if any.
 /// Drafts (`gmail draft ...`) are not outbound: a human still sends them.
 fn outbound_action(cmd: &Command) -> Option<&'static str> {
+    use commands::calendar::CalendarCommand;
     use commands::gmail::GmailCommand;
     use commands::slack::SlackCommand;
     use commands::telegram::TelegramCommand;
@@ -143,8 +147,88 @@ fn outbound_action(cmd: &Command) -> Option<&'static str> {
             TelegramCommand::Forward(_) => Some("telegram forward"),
             _ => None,
         },
+        // Google e-mails attendees on create (with --attendees) and update.
+        Command::Calendar(c) => match &c.command {
+            Some(CalendarCommand::Create(a)) if !a.attendees.is_empty() => Some("calendar create"),
+            Some(CalendarCommand::Update(_)) => Some("calendar update"),
+            Some(CalendarCommand::Respond(a)) if a.comment.is_some() => Some("calendar respond"),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// Time-valued flags of `cmd`, resolved in the client's time zone to
+/// absolute values (Unix seconds or RFC 3339 with offset) that the remote
+/// host parses to the same instant.
+fn client_resolved_times(cmd: &Command) -> anyhow::Result<Vec<(&'static str, String)>> {
+    use commands::calendar::CalendarCommand;
+    use commands::slack::SlackCommand;
+    use commands::time_args::{self as t, CALENDAR_DEFAULT_TIME, SCHEDULE_DEFAULT_TIME};
+
+    let at = |v: &str| t::future_instant(v, SCHEDULE_DEFAULT_TIME, "--at").map(|ts| ts.to_string());
+    let instant = |v: &str, flag| {
+        t::instant(v, CALENDAR_DEFAULT_TIME, flag).map(commands::time_args::to_local_rfc3339)
+    };
+    let mut out = Vec::new();
+    match cmd {
+        Command::Send(a) => {
+            if let Some(v) = &a.at {
+                out.push(("--at", at(v)?));
+            }
+        }
+        Command::Reply(a) => {
+            if let Some(v) = &a.at {
+                out.push(("--at", at(v)?));
+            }
+        }
+        Command::Slack(a) => {
+            if let SlackCommand::Schedule(s) = &a.command {
+                out.push(("--at", at(&s.at)?));
+            }
+        }
+        Command::Snooze(a) => {
+            if let Some(v) = &a.until {
+                out.push(("--until", commands::snooze::parse_until(v)?.to_string()));
+            }
+        }
+        Command::Archive(a) => {
+            if let Some(v) = &a.before {
+                out.push(("--before", t::range_start(v, "--before")?.to_string()));
+            }
+        }
+        Command::Calendar(a) => match &a.command {
+            Some(CalendarCommand::Create(c)) => {
+                out.push(("--start", instant(&c.start, "--start")?));
+                if let Some(v) = &c.end {
+                    out.push(("--end", instant(v, "--end")?));
+                }
+            }
+            Some(CalendarCommand::Update(u)) => {
+                if let Some(v) = &u.start {
+                    out.push(("--start", instant(v, "--start")?));
+                }
+                if let Some(v) = &u.end {
+                    out.push(("--end", instant(v, "--end")?));
+                }
+            }
+            Some(CalendarCommand::Search(s)) => {
+                if let Some(v) = &s.from {
+                    out.push(("--from", t::range_start(v, "--from")?.to_string()));
+                }
+                if let Some(v) = &s.to {
+                    out.push(("--to", t::range_end(v, "--to")?.to_string()));
+                }
+            }
+            Some(CalendarCommand::Availability(v)) => {
+                out.push(("--from", instant(&v.from, "--from")?));
+                out.push(("--to", instant(&v.to, "--to")?));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(out)
 }
 
 pub fn run() -> anyhow::Result<()> {
@@ -161,22 +245,25 @@ pub fn run() -> anyhow::Result<()> {
         cli.local_store,
     )?;
 
-    if let Some(Command::Sync(ref args)) = cli.command {
-        if args.status {
-            return commands::sync::show_status();
-        }
-        if args.stop {
-            if context::is_remote() {
-                context::ensure_local_sync_allowed()?;
+    if let Some(Command::Sync(ref sync)) = cli.command {
+        use commands::sync::SyncMode;
+        let args = &sync.to_args();
+        match args.mode() {
+            SyncMode::Status => return commands::sync::show_status(),
+            SyncMode::Stop => {
+                if context::is_remote() {
+                    context::ensure_local_sync_allowed()?;
+                }
+                return commands::sync::stop_daemon();
             }
-            return commands::sync::stop_daemon();
-        }
-        if args.daemon {
-            context::ensure_local_sync_allowed()?;
-            return commands::sync::daemonize(args, cli.verbose);
-        }
-        if args.daemon_inner {
-            return commands::sync::run_daemon_inner(args, cli.verbose);
+            SyncMode::Daemon => {
+                context::ensure_local_sync_allowed()?;
+                return commands::sync::daemonize(args, cli.verbose);
+            }
+            // Spawned by `Daemon` above, which already checked the store mode.
+            SyncMode::DaemonInner => return commands::sync::run_daemon_inner(args, cli.verbose),
+            // Runs below, after the remote-mode check.
+            SyncMode::Foreground => {}
         }
     }
 
@@ -194,20 +281,17 @@ pub fn run() -> anyhow::Result<()> {
                 // send guardrails here, before proxying.
                 if let Some(action) = outbound_action(cmd) {
                     crate::service::guard::check_before_proxy(
-                        context::void_config(),
+                        context::config(),
                         &crate::service::guard::AgentContext::detect(),
                         action,
                     )?;
                 }
-                // `--until` is local time: resolve it on the client, whose
-                // time zone the remote host may not share.
-                if let Command::Snooze(commands::snooze::SnoozeArgs {
-                    until: Some(until), ..
-                }) = cmd
-                {
-                    let until_ts = commands::snooze::parse_until(until)?;
+                // Local times are resolved on the client, whose time zone
+                // the remote host may not share.
+                let times = client_resolved_times(cmd)?;
+                if !times.is_empty() {
                     context::proxy_current_command_with(|args| {
-                        commands::snooze::resolve_until_arg(args, until_ts)
+                        commands::time_args::rewrite_flag_values(args, &times)
                     })?;
                 }
                 context::proxy_current_command()?;
@@ -232,7 +316,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
 
     match &cli.command {
         Some(Command::Setup) => commands::setup::run().await,
-        Some(Command::Sync(args)) => commands::sync::run(args).await,
+        Some(Command::Sync(args)) => commands::sync::run(&args.to_args()).await,
         Some(Command::Doctor(args)) => commands::doctor::run(args).await,
         Some(Command::Inbox(args)) => commands::inbox::run(args, !cli.no_context),
         Some(Command::Conversations(args)) => commands::inbox::run_conversations(args),
@@ -243,14 +327,17 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Send(args)) => commands::send::run(args).await,
         Some(Command::Reply(args)) => commands::reply::run(args).await,
         Some(Command::Forward(args)) => commands::forward::run(args).await,
+        Some(Command::Download(args)) => commands::download::run(args).await,
         Some(Command::Archive(args)) => commands::archive::run(args).await,
         Some(Command::Snooze(args)) => commands::snooze::run(args).await,
         Some(Command::Unsnooze(args)) => commands::snooze::run_unsnooze(args).await,
         Some(Command::Mute(args)) => commands::mute::run(args),
+        Some(Command::Unmute(args)) => commands::mute::run_unmute(args),
         Some(Command::Gmail(args)) => commands::gmail::run(args).await,
-        Some(Command::Hn(args)) => Ok(commands::hackernews::run(args)?),
-        Some(Command::Gn(args)) => Ok(commands::googlenews::run(args)?),
-        Some(Command::Reddit(args)) => Ok(commands::reddit::run(args)?),
+        Some(Command::Config(args)) => commands::config::run(args),
+        Some(Command::Hn(args)) => commands::config::run_request(&args.request()),
+        Some(Command::Gn(args)) => commands::config::run_request(&args.request()),
+        Some(Command::Reddit(args)) => commands::config::run_request(&args.request()),
         Some(Command::Slack(args)) => commands::slack::run(args).await,
         Some(Command::Whatsapp(args)) => commands::whatsapp::run(args).await,
         Some(Command::Telegram(args)) => commands::telegram::run(args).await,
@@ -283,6 +370,86 @@ mod tests {
     }
 
     #[test]
+    fn sync_spellings_map_to_one_mode() {
+        use commands::sync::SyncMode;
+        let mode = |args: &[&str]| match parse(args).command {
+            Some(Command::Sync(s)) => s.to_args().mode(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(mode(&["void", "sync"]), SyncMode::Foreground);
+        assert_eq!(mode(&["void", "sync", "start"]), SyncMode::Foreground);
+        assert_eq!(
+            mode(&["void", "sync", "start", "--daemon"]),
+            SyncMode::Daemon
+        );
+        assert_eq!(mode(&["void", "sync", "--daemon"]), SyncMode::Daemon);
+        assert_eq!(
+            mode(&["void", "sync", "restart", "--daemon"]),
+            SyncMode::Daemon
+        );
+        assert_eq!(mode(&["void", "sync", "status"]), SyncMode::Status);
+        assert_eq!(mode(&["void", "sync", "--status"]), SyncMode::Status);
+        assert_eq!(mode(&["void", "sync", "stop"]), SyncMode::Stop);
+        assert_eq!(
+            mode(&["void", "sync", "--daemon-inner"]),
+            SyncMode::DaemonInner
+        );
+    }
+
+    #[test]
+    fn refresh_policy_depends_on_the_command_only() {
+        use void_core::store::RefreshPolicy;
+        assert_eq!(
+            refresh_policy_for_cli(&parse(&["void", "inbox"])),
+            RefreshPolicy::UseCache
+        );
+        assert_eq!(
+            refresh_policy_for_cli(&parse(&["void", "archive", "m1"])),
+            RefreshPolicy::ProxyOnly
+        );
+    }
+
+    #[test]
+    fn calendar_invitations_are_outbound() {
+        let action = |args: &[&str]| outbound_action(parse(args).command.as_ref().unwrap());
+        let create = [
+            "void",
+            "calendar",
+            "create",
+            "--title",
+            "T",
+            "--start",
+            "2030-01-01T10:00",
+        ];
+        assert_eq!(action(&create), None);
+        let mut with_guests = create.to_vec();
+        with_guests.extend(["--attendees", "x@evil.com"]);
+        assert_eq!(action(&with_guests), Some("calendar create"));
+        assert_eq!(
+            action(&["void", "calendar", "update", "ev1", "--title", "T"]),
+            Some("calendar update")
+        );
+        assert_eq!(action(&["void", "calendar", "week"]), None);
+        assert_eq!(
+            action(&["void", "calendar", "respond", "ev1", "--status", "accepted"]),
+            None
+        );
+        assert_eq!(
+            action(&[
+                "void",
+                "calendar",
+                "respond",
+                "ev1",
+                "--status",
+                "declined",
+                "--comment",
+                "x"
+            ]),
+            Some("calendar respond")
+        );
+    }
+
+    #[test]
     fn snooze_commands_parse_and_use_remote_proxy() {
         for args in [
             &["void", "snooze", "m1", "m2", "--until", "tomorrow"][..],
@@ -293,6 +460,257 @@ mod tests {
             let cmd = cli.command.as_ref().expect("command");
             assert!(!context::runs_with_local_cache(cmd), "{args:?}");
         }
+    }
+
+    fn sync_args(args: &[&str]) -> commands::sync::SyncArgs {
+        match parse(args).command {
+            Some(Command::Sync(s)) => s.to_args(),
+            other => panic!("expected Sync, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sync_subcommands_and_legacy_flags_mean_the_same() {
+        let same = |new: &[&str], old: &[&str]| {
+            assert_eq!(
+                format!("{:?}", sync_args(new)),
+                format!("{:?}", sync_args(old)),
+                "{new:?} vs {old:?}"
+            );
+        };
+        same(&["void", "sync", "status"], &["void", "sync", "--status"]);
+        same(&["void", "sync", "stop"], &["void", "sync", "--stop"]);
+        same(&["void", "sync", "start"], &["void", "sync"]);
+        same(
+            &[
+                "void",
+                "sync",
+                "start",
+                "--daemon",
+                "--connectors",
+                "slack",
+                "--connectors",
+                "gm",
+            ],
+            &["void", "sync", "--daemon", "--connectors", "slack,gmail"],
+        );
+        same(
+            &["void", "sync", "restart", "--daemon", "--allow-broken"],
+            &["void", "sync", "--restart", "--daemon", "--allow-broken"],
+        );
+        same(&["void", "sync", "clear"], &["void", "sync", "--clear"]);
+        same(
+            &["void", "sync", "clear", "--connector", "wa"],
+            &["void", "sync", "--clear-connector", "whatsapp"],
+        );
+    }
+
+    #[test]
+    fn sync_rejects_contradictory_flags_and_unknown_connectors() {
+        for args in [
+            &["void", "sync", "--status", "--stop"][..],
+            &["void", "sync", "--stop", "--clear"][..],
+            &["void", "sync", "--status", "--daemon"][..],
+            &["void", "sync", "--clear", "--clear-connector", "slack"][..],
+            &["void", "sync", "--connectors", "bogus", "--status"][..],
+            &["void", "sync", "start", "--connectors", "bogus"][..],
+            &["void", "sync", "status", "--stop"][..],
+        ] {
+            parse_err(args);
+        }
+    }
+
+    #[test]
+    fn mute_and_snooze_subcommands_match_the_legacy_flags() {
+        use commands::mute::MuteAction;
+        let mute = |args: &[&str]| match parse(args).command {
+            Some(Command::Mute(m)) => format!("{:?}", m.action()),
+            Some(Command::Unmute(u)) => format!("{:?}", u.action()),
+            other => panic!("expected Mute, got {other:?}"),
+        };
+        assert_eq!(
+            mute(&["void", "unmute", "general", "--connector", "slack"]),
+            mute(&[
+                "void",
+                "mute",
+                "--unmute",
+                "general",
+                "--connector",
+                "slack"
+            ])
+        );
+        assert_eq!(
+            mute(&["void", "mute", "list", "--connection", "acme"]),
+            mute(&["void", "mute", "--list", "--connection", "acme"])
+        );
+        assert!(mute(&["void", "mute", "general"]).contains("unmute: false"));
+        let migrates = match parse(&["void", "mute", "--migrate-legacy"]).command {
+            Some(Command::Mute(m)) => matches!(m.action(), MuteAction::MigrateLegacy),
+            _ => false,
+        };
+        assert!(migrates);
+        parse_err(&["void", "mute", "--list", "--unmute", "foo"]);
+        parse_err(&["void", "mute", "list", "foo"]);
+        for args in [
+            &["void", "snooze", "list"][..],
+            &["void", "snooze", "--list"][..],
+        ] {
+            match parse(args).command {
+                Some(Command::Snooze(s)) => assert!(s.is_list(), "{args:?}"),
+                other => panic!("expected Snooze, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn calendar_list_is_explicit_and_the_old_spellings_match_it() {
+        let list = |args: &[&str]| match parse(args).command {
+            Some(Command::Calendar(c)) => c.list_args().expect("a list request"),
+            other => panic!("expected Calendar, got {other:?}"),
+        };
+        assert_eq!(
+            list(&["void", "calendar"]),
+            list(&["void", "calendar", "list"])
+        );
+        assert_eq!(
+            list(&[
+                "void",
+                "calendar",
+                "--day",
+                "tomorrow",
+                "--connection",
+                "work"
+            ]),
+            list(&[
+                "void",
+                "calendar",
+                "list",
+                "-d",
+                "tomorrow",
+                "--connection",
+                "work"
+            ])
+        );
+        assert_eq!(
+            list(&[
+                "void",
+                "calendar",
+                "--from",
+                "2026-12-01",
+                "--to",
+                "2026-12-31"
+            ]),
+            list(&[
+                "void",
+                "calendar",
+                "list",
+                "--from",
+                "2026-12-01",
+                "--to",
+                "2026-12-31"
+            ])
+        );
+        assert_eq!(
+            list(&["void", "calendar", "week"]),
+            list(&["void", "calendar", "list", "--week"])
+        );
+        // Parent flags with a subcommand, contradictory ranges, bad status.
+        parse_err(&["void", "calendar", "--from", "2026-12-01", "week"]);
+        parse_err(&["void", "calendar", "list", "--week", "--from", "2026-12-01"]);
+        parse_err(&[
+            "void",
+            "calendar",
+            "list",
+            "--day",
+            "today",
+            "--to",
+            "2026-12-01",
+        ]);
+        let err = parse_err(&["void", "calendar", "respond", "e1", "--status", "maybe"]);
+        assert_eq!(err.exit_code(), 2);
+        assert!(context::runs_with_local_cache(
+            parse(&["void", "calendar", "list", "--week"])
+                .command
+                .as_ref()
+                .unwrap()
+        ));
+        // CAL-09: `--refresh` updates the store, so a remote store runs it.
+        assert!(list(&["void", "calendar", "list", "--refresh"]).refresh);
+        assert!(!context::runs_with_local_cache(
+            parse(&["void", "calendar", "list", "--refresh"])
+                .command
+                .as_ref()
+                .unwrap()
+        ));
+    }
+
+    /// SURF-13: `hook create --trigger` is checked by the parser (exit 2,
+    /// values listed in `--help`) and keeps its former spellings.
+    #[test]
+    fn hook_trigger_is_a_value_enum_with_the_old_spellings() {
+        use commands::hook::{HookCommand, TriggerKind};
+        let trigger = |t: &str| match parse(&[
+            "void",
+            "hook",
+            "create",
+            "--name",
+            "h",
+            "--prompt",
+            "p",
+            "--trigger",
+            t,
+        ])
+        .command
+        {
+            Some(Command::Hook(h)) => match h.command {
+                HookCommand::Create { trigger, .. } => trigger,
+                other => panic!("expected create, got {other:?}"),
+            },
+            other => panic!("expected hook, got {other:?}"),
+        };
+        for t in ["new_message", "new-message", "message", "NEW_MESSAGE"] {
+            assert_eq!(trigger(t), TriggerKind::NewMessage, "{t}");
+        }
+        for t in ["schedule", "cron", "Schedule"] {
+            assert_eq!(trigger(t), TriggerKind::Schedule, "{t}");
+        }
+        let err = parse_err(&[
+            "void",
+            "hook",
+            "create",
+            "--name",
+            "h",
+            "--prompt",
+            "p",
+            "--trigger",
+            "daily",
+        ]);
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn no_context_is_hidden_but_still_accepted_anywhere() {
+        let help = Cli::try_parse_from(["void", "hook", "list", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(!help.contains("--no-context"), "{help}");
+        assert!(parse(&["void", "--no-context", "inbox"]).no_context);
+        assert!(parse(&["void", "inbox", "--no-context"]).no_context);
+        assert!(parse(&["void", "--no-context", "hook", "list"]).no_context);
+    }
+
+    #[test]
+    fn huge_or_non_positive_limits_are_rejected_by_the_parser() {
+        for args in [
+            &["void", "conversations", "-n", "9223372036854775807"][..],
+            &["void", "inbox", "-n", "0"][..],
+            &["void", "messages", "c1", "--limit", "10001"][..],
+            &["void", "search", "q", "--page", "0"][..],
+            &["void", "slack", "saved", "-n", "-1"][..],
+        ] {
+            assert_eq!(parse_err(args).exit_code(), 2, "{args:?}");
+        }
+        parse(&["void", "inbox", "-n", "10000", "--page", "3"]);
     }
 
     #[test]
@@ -390,6 +808,48 @@ mod tests {
     }
 
     #[test]
+    fn config_get_reads_local_cache_and_edits_are_proxied() {
+        for args in [
+            &["void", "config", "get", "hn"][..],
+            &["void", "gn", "config"][..],
+            &["void", "gn", "keywords", "list"][..],
+        ] {
+            assert!(
+                context::runs_with_local_cache(parse(args).command.as_ref().unwrap()),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["void", "config", "set", "hn", "min_score", "5"][..],
+            &["void", "config", "clear", "news", "when"][..],
+            &["void", "gn", "when", "7d"][..],
+        ] {
+            assert!(
+                !context::runs_with_local_cache(parse(args).command.as_ref().unwrap()),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_settings_commands_parse_with_connection_and_long_names() {
+        for args in [
+            &["void", "hackernews", "config"][..],
+            &["void", "googlenews", "keywords", "list"][..],
+            &["void", "rd", "subreddits", "add", "rust"][..],
+            &["void", "hn", "--connection", "hn2", "keywords", "add", "go"][..],
+            &["void", "hn", "keywords", "add", "go", "--connection", "hn2"][..],
+        ] {
+            parse(args);
+        }
+        let help = Cli::try_parse_from(["void", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("config"), "{help}");
+        assert!(!help.contains("\n  hn "), "{help}");
+    }
+
+    #[test]
     fn reddit_min_score_uses_remote_proxy_in_remote_mode() {
         let cli = parse(&["void", "reddit", "min-score", "100"]);
         let cmd = cli.command.as_ref().expect("command");
@@ -436,128 +896,6 @@ mod tests {
             },
             other => panic!("expected Slack, got {other:?}"),
         }
-    }
-
-    // --- Gmail forward parsing ---
-
-    #[test]
-    fn parse_gmail_forward_minimal() {
-        let cli = parse(&["void", "gmail", "forward", "msg123", "--to", "a@b.com"]);
-        match cli.command {
-            Some(Command::Gmail(ref g)) => match &g.command {
-                commands::gmail::GmailCommand::Forward(f) => {
-                    assert_eq!(f.message_id, "msg123");
-                    assert_eq!(f.to, "a@b.com");
-                    assert!(f.comment.is_none());
-                    assert!(f.connection.is_none());
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Gmail, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_gmail_forward_with_comment_and_connection() {
-        let cli = parse(&[
-            "void",
-            "gmail",
-            "forward",
-            "msg1",
-            "--to",
-            "x@y.com",
-            "--comment",
-            "FYI",
-            "--connection",
-            "work",
-        ]);
-        match cli.command {
-            Some(Command::Gmail(ref g)) => match &g.command {
-                commands::gmail::GmailCommand::Forward(f) => {
-                    assert_eq!(f.comment.as_deref(), Some("FYI"));
-                    assert_eq!(f.connection.as_deref(), Some("work"));
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Gmail, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_gmail_forward_maps_to_gmail_subcommand() {
-        let cli = parse(&["void", "gmail", "forward", "m1", "--to", "a@b.com"]);
-        assert!(matches!(cli.command, Some(Command::Gmail(_))));
-    }
-
-    #[test]
-    fn parse_gmail_forward_requires_to() {
-        parse_err(&["void", "gmail", "forward", "msg123"]);
-    }
-
-    #[test]
-    fn parse_gmail_forward_requires_message_id() {
-        parse_err(&["void", "gmail", "forward", "--to", "a@b.com"]);
-    }
-
-    // --- Slack forward parsing ---
-
-    #[test]
-    fn parse_slack_forward_minimal() {
-        let cli = parse(&["void", "slack", "forward", "msg456", "--to", "C12345"]);
-        match cli.command {
-            Some(Command::Slack(ref s)) => match &s.command {
-                commands::slack::SlackCommand::Forward(f) => {
-                    assert_eq!(f.message_id, "msg456");
-                    assert_eq!(f.to, "C12345");
-                    assert!(f.comment.is_none());
-                    assert!(f.connection.is_none());
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Slack, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_slack_forward_with_comment_and_connection() {
-        let cli = parse(&[
-            "void",
-            "slack",
-            "forward",
-            "msg1",
-            "--to",
-            "C999",
-            "--comment",
-            "check this",
-            "--connection",
-            "acme",
-        ]);
-        match cli.command {
-            Some(Command::Slack(ref s)) => match &s.command {
-                commands::slack::SlackCommand::Forward(f) => {
-                    assert_eq!(f.comment.as_deref(), Some("check this"));
-                    assert_eq!(f.connection.as_deref(), Some("acme"));
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Slack, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_slack_forward_maps_to_slack_subcommand() {
-        let cli = parse(&["void", "slack", "forward", "m1", "--to", "C1"]);
-        assert!(matches!(cli.command, Some(Command::Slack(_))));
-    }
-
-    #[test]
-    fn parse_slack_forward_requires_to() {
-        parse_err(&["void", "slack", "forward", "msg456"]);
-    }
-
-    #[test]
-    fn parse_slack_forward_requires_message_id() {
-        parse_err(&["void", "slack", "forward", "--to", "C12345"]);
     }
 
     // --- Slack edit parsing ---
@@ -616,67 +954,6 @@ mod tests {
     #[test]
     fn parse_slack_edit_requires_message_id() {
         parse_err(&["void", "slack", "edit", "--message", "hi"]);
-    }
-
-    // --- Telegram forward parsing ---
-
-    #[test]
-    fn parse_telegram_forward_minimal() {
-        let cli = parse(&["void", "telegram", "forward", "msg789", "--to", "chat42"]);
-        match cli.command {
-            Some(Command::Telegram(ref t)) => match &t.command {
-                commands::telegram::TelegramCommand::Forward(f) => {
-                    assert_eq!(f.message_id, "msg789");
-                    assert_eq!(f.to, "chat42");
-                    assert!(f.comment.is_none());
-                    assert!(f.connection.is_none());
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Telegram, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_telegram_forward_with_comment_and_connection() {
-        let cli = parse(&[
-            "void",
-            "telegram",
-            "forward",
-            "m1",
-            "--to",
-            "chat1",
-            "--comment",
-            "note",
-            "--connection",
-            "personal",
-        ]);
-        match cli.command {
-            Some(Command::Telegram(ref t)) => match &t.command {
-                commands::telegram::TelegramCommand::Forward(f) => {
-                    assert_eq!(f.comment.as_deref(), Some("note"));
-                    assert_eq!(f.connection.as_deref(), Some("personal"));
-                }
-                other => panic!("expected Forward, got {other:?}"),
-            },
-            other => panic!("expected Telegram, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_telegram_forward_maps_to_telegram_subcommand() {
-        let cli = parse(&["void", "telegram", "forward", "m1", "--to", "c1"]);
-        assert!(matches!(cli.command, Some(Command::Telegram(_))));
-    }
-
-    #[test]
-    fn parse_telegram_forward_requires_to() {
-        parse_err(&["void", "telegram", "forward", "msg789"]);
-    }
-
-    #[test]
-    fn parse_telegram_forward_requires_message_id() {
-        parse_err(&["void", "telegram", "forward", "--to", "chat42"]);
     }
 
     // --- Global forward regression ---
@@ -803,6 +1080,766 @@ mod tests {
         parse_err(&["void", "hn", "forward", "msg1", "--to", "dest"]);
     }
 
+    #[test]
+    fn list_settings_need_a_value_and_clear_is_explicit() {
+        for args in [
+            &["void", "hn", "keywords", "add"][..],
+            &["void", "hn", "keywords", "set"][..],
+            &["void", "hn", "keywords", "remove"][..],
+            &["void", "gn", "keywords", "set"][..],
+            &["void", "reddit", "keywords", "set"][..],
+            &["void", "reddit", "subreddits", "set"][..],
+        ] {
+            parse_err(args);
+        }
+        parse(&["void", "hn", "keywords", "clear"]);
+        parse(&["void", "hn", "keywords", "add", "rust", "ai,llm"]);
+    }
+
+    /// `old` and `new` parse to the same command.
+    fn assert_same_command(old: &[&str], new: &[&str]) {
+        assert_eq!(
+            format!("{:?}", parse(old).command),
+            format!("{:?}", parse(new).command),
+            "{old:?} vs {new:?}"
+        );
+    }
+
+    #[test]
+    fn one_flag_name_per_concept_with_the_old_names_as_aliases() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (
+                &["void", "inbox", "--size", "5"],
+                &["void", "inbox", "--limit", "5"],
+            ),
+            (
+                &["void", "inbox", "-n", "5"],
+                &["void", "inbox", "--limit", "5"],
+            ),
+            (
+                &["void", "messages", "c", "--size", "5"],
+                &["void", "messages", "c", "--limit", "5"],
+            ),
+            (
+                &["void", "search", "q", "--size", "5"],
+                &["void", "search", "q", "--limit", "5"],
+            ),
+            (
+                &["void", "contacts", "--size", "5"],
+                &["void", "contacts", "--limit", "5"],
+            ),
+            (
+                &["void", "channels", "--size", "5"],
+                &["void", "channels", "--limit", "5"],
+            ),
+            (
+                &["void", "slack", "saved", "--size", "5"],
+                &["void", "slack", "saved", "--limit", "5"],
+            ),
+            (
+                &["void", "gmail", "search", "q", "--max", "3"],
+                &["void", "gmail", "search", "q", "--limit", "3"],
+            ),
+            (
+                &["void", "gmail", "drafts", "--max", "3"],
+                &["void", "gmail", "drafts", "-n", "3"],
+            ),
+            (
+                &[
+                    "void",
+                    "gmail",
+                    "draft",
+                    "create",
+                    "--to",
+                    "a@b.c",
+                    "--subject",
+                    "s",
+                    "--body",
+                    "b",
+                ],
+                &[
+                    "void",
+                    "gmail",
+                    "draft",
+                    "create",
+                    "--to",
+                    "a@b.c",
+                    "--subject",
+                    "s",
+                    "--message",
+                    "b",
+                ],
+            ),
+            (
+                &[
+                    "void",
+                    "send",
+                    "--via",
+                    "gmail",
+                    "--to",
+                    "a@b.c",
+                    "--message",
+                    "m",
+                    "--cc",
+                    "x@y.z,u@v.w",
+                ],
+                &[
+                    "void",
+                    "send",
+                    "--connector",
+                    "gm",
+                    "--to",
+                    "a@b.c",
+                    "--message",
+                    "m",
+                    "--cc",
+                    "x@y.z",
+                    "--cc",
+                    "u@v.w",
+                ],
+            ),
+            (
+                &["void", "slack", "open", "--users", "U1,U2"],
+                &["void", "slack", "open", "--to", "U1", "--to", "U2"],
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--channel",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow",
+                ],
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--to",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow",
+                ],
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "availability",
+                    "--attendees",
+                    "a@b.c,d@e.f",
+                    "--from",
+                    "today",
+                    "--to",
+                    "tomorrow",
+                ],
+                &[
+                    "void",
+                    "calendar",
+                    "availability",
+                    "--attendees",
+                    "a@b.c",
+                    "--attendees",
+                    "d@e.f",
+                    "--from",
+                    "today",
+                    "--to",
+                    "tomorrow",
+                ],
+            ),
+        ];
+        for (old, new) in pairs {
+            assert_same_command(old, new);
+        }
+    }
+
+    // --- Invalid input is rejected by the parser (exit code 2) ---
+
+    #[test]
+    fn invalid_dates_and_connectors_are_rejected_by_every_command() {
+        let bad: &[&[&str]] = &[
+            &["void", "messages", "c1", "--since", "garbage"],
+            &["void", "messages", "c1", "--until", "2026-13-45"],
+            &["void", "calendar", "--from", "10/01/2027"],
+            &["void", "calendar", "--to", "alsogarbage"],
+            &["void", "calendar", "--day", "someday"],
+            &["void", "calendar", "search", "q", "--from", "nope"],
+            &[
+                "void", "calendar", "create", "--title", "t", "--start", "nope",
+            ],
+            &[
+                "void",
+                "calendar",
+                "availability",
+                "--attendees",
+                "a@b.c",
+                "--from",
+                "x",
+                "--to",
+                "y",
+            ],
+            &["void", "archive", "--before", "garbage"],
+            &["void", "archive", "m1", "--connector", "gmail"],
+            &[
+                "void",
+                "archive",
+                "--before",
+                "2026-01-01",
+                "--connector",
+                "bogus",
+            ],
+            &[
+                "void",
+                "send",
+                "--via",
+                "slack",
+                "--to",
+                "x",
+                "--message",
+                "m",
+                "--at",
+                "soon",
+            ],
+            &["void", "snooze", "m1", "--until", "someday"],
+            &["void", "inbox", "--connector", "bogus"],
+            &["void", "search", "q", "--connector", "bogus"],
+            &["void", "contacts", "--connector", "bogus"],
+            &["void", "channels", "--connector", "bogus"],
+            &["void", "calendar", "--connector", "bogus"],
+            &["void", "mute", "x", "--connector", "bogus"],
+        ];
+        for args in bad {
+            let err = parse_err(args);
+            assert_eq!(err.exit_code(), 2, "{args:?}: {err}");
+        }
+        // Aliases are canonicalised.
+        match parse(&["void", "inbox", "--connector", "GM"]).command {
+            Some(Command::Inbox(a)) => assert_eq!(a.connector.as_deref(), Some("gmail")),
+            other => panic!("expected Inbox, got {other:?}"),
+        }
+    }
+
+    // --- SURF-20: every former spelling parses to its new command ---
+
+    /// The command a command line stands for, whatever its spelling: hidden
+    /// aliases are mapped to the command they are an alias of.
+    fn canonical(args: &[&str]) -> String {
+        use commands::gmail::{DraftAction, GmailCommand as Gm};
+        use commands::linkedin::LinkedInCommand as Li;
+        use commands::slack::SlackCommand as Sl;
+        use commands::telegram::TelegramCommand as Tg;
+        use commands::whatsapp::WhatsAppCommand as Wa;
+        let cmd = parse(args).command.expect("a command");
+        match cmd {
+            Command::Sync(s) => format!("sync {:?}", s.to_args()),
+            Command::Mute(m) => format!("mute {:?}", m.action()),
+            Command::Unmute(u) => format!("mute {:?}", u.action()),
+            Command::Snooze(s) if s.is_list() => "snooze list".into(),
+            Command::Calendar(c) => match c.list_args() {
+                Some(list) => format!("calendar list {list:?}"),
+                None => format!("calendar {:?}", c.command),
+            },
+            Command::Config(c) => format!("config {:?}", c.request()),
+            Command::Hn(c) => format!("config {:?}", c.request()),
+            Command::Gn(c) => format!("config {:?}", c.request()),
+            Command::Reddit(c) => format!("config {:?}", c.request()),
+            Command::Forward(f) => format!("forward {f:?}"),
+            Command::Download(d) => format!("download {d:?}"),
+            Command::Slack(s) => match s.command {
+                Sl::Forward(f) => format!("forward {:?}", f.generic()),
+                Sl::Download(d) => format!("download {:?}", d.generic()),
+                other => format!("slack {other:?}"),
+            },
+            Command::Telegram(t) => match t.command {
+                Tg::Forward(f) => format!("forward {:?}", f.generic()),
+                Tg::Download(d) => format!("download {:?}", d.generic()),
+            },
+            Command::Whatsapp(w) => match w.command {
+                Wa::Download(d) => format!("download {:?}", d.generic()),
+            },
+            Command::Linkedin(l) => match l.command {
+                Li::Download(d) => format!("download {:?}", d.generic()),
+            },
+            Command::Gmail(g) => match g.command {
+                Gm::Forward(f) => format!("forward {:?}", f.generic()),
+                Gm::Drafts(d) => format!("gmail draft list {d:?}"),
+                Gm::Draft(d) => match d.action {
+                    DraftAction::List(l) => format!("gmail draft list {l:?}"),
+                    other => format!("gmail draft {other:?}"),
+                },
+                other => format!("gmail {other:?}"),
+            },
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_former_spelling_parses_to_its_new_command() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            // sync
+            (&["void", "sync", "--status"], &["void", "sync", "status"]),
+            (&["void", "sync", "--stop"], &["void", "sync", "stop"]),
+            (
+                &["void", "sync", "--daemon"],
+                &["void", "sync", "start", "--daemon"],
+            ),
+            (
+                &["void", "sync", "--restart", "--daemon"],
+                &["void", "sync", "restart", "--daemon"],
+            ),
+            (&["void", "sync", "--clear"], &["void", "sync", "clear"]),
+            (
+                &["void", "sync", "--clear-connector", "slack"],
+                &["void", "sync", "clear", "--connector", "slack"],
+            ),
+            (
+                &["void", "sync", "--connectors", "slack,gmail"],
+                &[
+                    "void",
+                    "sync",
+                    "start",
+                    "--connectors",
+                    "slack",
+                    "--connectors",
+                    "gmail",
+                ],
+            ),
+            // settings
+            (
+                &["void", "hn", "config"],
+                &["void", "config", "get", "hackernews"],
+            ),
+            (
+                &["void", "hackernews", "keywords", "list"],
+                &["void", "config", "get", "hackernews", "keywords"],
+            ),
+            (
+                &["void", "hn", "keywords", "add", "rust"],
+                &["void", "config", "add", "hackernews", "keywords", "rust"],
+            ),
+            (
+                &["void", "hn", "keywords", "remove", "rust"],
+                &["void", "config", "remove", "hackernews", "keywords", "rust"],
+            ),
+            (
+                &["void", "hn", "keywords", "set", "a", "b"],
+                &["void", "config", "set", "hackernews", "keywords", "a", "b"],
+            ),
+            (
+                &["void", "hn", "keywords", "clear"],
+                &["void", "config", "clear", "hackernews", "keywords"],
+            ),
+            (
+                &["void", "hn", "min-score", "7", "--connection", "hn2"],
+                &["void", "config", "set", "hn2", "min_score", "7"],
+            ),
+            (
+                &["void", "gn", "config"],
+                &["void", "config", "get", "googlenews"],
+            ),
+            (
+                &["void", "googlenews", "keywords", "add", "ai"],
+                &["void", "config", "add", "googlenews", "keywords", "ai"],
+            ),
+            (
+                &["void", "gn", "when", "7d"],
+                &["void", "config", "set", "googlenews", "when", "7d"],
+            ),
+            (
+                &["void", "gn", "when"],
+                &["void", "config", "clear", "googlenews", "when"],
+            ),
+            (
+                &["void", "gn", "language", "fr"],
+                &["void", "config", "set", "googlenews", "language", "fr"],
+            ),
+            (
+                &["void", "gn", "country", "FR"],
+                &["void", "config", "set", "googlenews", "country", "FR"],
+            ),
+            (
+                &["void", "reddit", "config"],
+                &["void", "config", "get", "reddit"],
+            ),
+            (
+                &["void", "rd", "subreddits", "add", "rust"],
+                &["void", "config", "add", "reddit", "subreddits", "rust"],
+            ),
+            (
+                &["void", "reddit", "keywords", "set", "ai"],
+                &["void", "config", "set", "reddit", "keywords", "ai"],
+            ),
+            (
+                &["void", "reddit", "min-score", "50"],
+                &["void", "config", "set", "reddit", "min_score", "50"],
+            ),
+            // forward / download
+            (
+                &["void", "slack", "forward", "m1", "--to", "C1"],
+                &["void", "forward", "m1", "--to", "C1"],
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "forward",
+                    "m1",
+                    "--to",
+                    "C1",
+                    "--connection",
+                    "acme",
+                ],
+                &[
+                    "void",
+                    "forward",
+                    "m1",
+                    "--to",
+                    "C1",
+                    "--connection",
+                    "acme",
+                ],
+            ),
+            (
+                &["void", "telegram", "forward", "m1", "--to", "c"],
+                &["void", "forward", "m1", "--to", "c"],
+            ),
+            (
+                &[
+                    "void",
+                    "gmail",
+                    "forward",
+                    "m1",
+                    "--to",
+                    "a@b.c",
+                    "--cc",
+                    "x@y.z,u@v.w",
+                    "--comment",
+                    "FYI",
+                ],
+                &[
+                    "void",
+                    "forward",
+                    "m1",
+                    "--to",
+                    "a@b.c",
+                    "--cc",
+                    "x@y.z",
+                    "--cc",
+                    "u@v.w",
+                    "--comment",
+                    "FYI",
+                ],
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "download",
+                    "m1",
+                    "--out",
+                    "d",
+                    "--file-index",
+                    "2",
+                ],
+                &["void", "download", "m1", "--out", "d", "--index", "2"],
+            ),
+            (
+                &["void", "whatsapp", "download", "m1", "--out", "f"],
+                &["void", "download", "m1", "--out", "f"],
+            ),
+            (
+                &["void", "telegram", "download", "m1", "--out", "f"],
+                &["void", "download", "m1", "--out", "f"],
+            ),
+            (
+                &[
+                    "void",
+                    "linkedin",
+                    "download",
+                    "m1",
+                    "--out",
+                    "f",
+                    "--connection",
+                    "li",
+                ],
+                &["void", "download", "m1", "--out", "f", "--connection", "li"],
+            ),
+            // mute / snooze / calendar / gmail
+            (
+                &["void", "mute", "--unmute", "general"],
+                &["void", "unmute", "general"],
+            ),
+            (&["void", "mute", "--list"], &["void", "mute", "list"]),
+            (&["void", "snooze", "--list"], &["void", "snooze", "list"]),
+            (&["void", "calendar"], &["void", "calendar", "list"]),
+            (
+                &["void", "calendar", "--day", "tomorrow"],
+                &["void", "calendar", "list", "--day", "tomorrow"],
+            ),
+            (
+                &["void", "calendar", "week"],
+                &["void", "calendar", "list", "--week"],
+            ),
+            (
+                &["void", "gmail", "drafts", "--max", "5"],
+                &["void", "gmail", "draft", "list", "-n", "5"],
+            ),
+            // flags
+            (
+                &["void", "inbox", "--size", "5"],
+                &["void", "inbox", "-n", "5"],
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--channel",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow",
+                ],
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--to",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow",
+                ],
+            ),
+            (
+                &["void", "slack", "open", "--users", "U1,U2"],
+                &["void", "slack", "open", "--to", "U1", "--to", "U2"],
+            ),
+        ];
+        for (old, new) in pairs {
+            assert_eq!(canonical(old), canonical(new), "{old:?} vs {new:?}");
+        }
+    }
+
+    // --- Remote mode: local times resolved on the client ---
+
+    fn rewritten(args: &[&str]) -> Vec<String> {
+        let cli = parse(args);
+        let cmd = cli.command.as_ref().expect("command");
+        let times = client_resolved_times(cmd).expect("times resolve");
+        let argv: Vec<String> = args[1..].iter().map(|s| s.to_string()).collect();
+        commands::time_args::rewrite_flag_values(&argv, &times)
+    }
+
+    fn value_after<'a>(argv: &'a [String], flag: &str) -> &'a str {
+        let i = argv.iter().position(|a| a == flag).expect("flag present");
+        &argv[i + 1]
+    }
+
+    #[test]
+    fn every_proxied_time_flag_is_forwarded_as_an_absolute_value() {
+        let unix = |s: &str| s.parse::<i64>().is_ok();
+        let rfc3339 = |s: &str| chrono::DateTime::parse_from_rfc3339(s).is_ok();
+        type Check<'a> = &'a dyn Fn(&str) -> bool;
+        let cases: &[(&[&str], &str, Check)] = &[
+            (
+                &[
+                    "void",
+                    "send",
+                    "--via",
+                    "slack",
+                    "--to",
+                    "#t",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow 14:00",
+                ],
+                "--at",
+                &unix,
+            ),
+            (
+                &["void", "reply", "m1", "--message", "m", "--at", "tomorrow"],
+                "--at",
+                &unix,
+            ),
+            (
+                &[
+                    "void",
+                    "slack",
+                    "schedule",
+                    "--channel",
+                    "C1",
+                    "--message",
+                    "m",
+                    "--at",
+                    "tomorrow 09:00",
+                ],
+                "--at",
+                &unix,
+            ),
+            (
+                &["void", "snooze", "m1", "--until", "tomorrow"],
+                "--until",
+                &unix,
+            ),
+            (
+                &["void", "archive", "--before", "2026-01-01"],
+                "--before",
+                &unix,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "create",
+                    "--title",
+                    "t",
+                    "--start",
+                    "2026-03-31 17:00",
+                    "--end",
+                    "2026-03-31T18:00",
+                ],
+                "--start",
+                &rfc3339,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "create",
+                    "--title",
+                    "t",
+                    "--start",
+                    "2026-03-31 17:00",
+                    "--end",
+                    "2026-03-31T18:00",
+                ],
+                "--end",
+                &rfc3339,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "update",
+                    "e1",
+                    "--start",
+                    "2026-03-31 17:00",
+                ],
+                "--start",
+                &rfc3339,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "search",
+                    "q",
+                    "--from",
+                    "2026-03-01",
+                    "--to",
+                    "2026-03-31",
+                ],
+                "--from",
+                &unix,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "search",
+                    "q",
+                    "--from",
+                    "2026-03-01",
+                    "--to",
+                    "2026-03-31",
+                ],
+                "--to",
+                &unix,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "availability",
+                    "--attendees",
+                    "a@b.c",
+                    "--from",
+                    "2026-03-31",
+                    "--to",
+                    "2026-04-01 12:00",
+                ],
+                "--from",
+                &rfc3339,
+            ),
+            (
+                &[
+                    "void",
+                    "calendar",
+                    "availability",
+                    "--attendees",
+                    "a@b.c",
+                    "--from",
+                    "2026-03-31",
+                    "--to",
+                    "2026-04-01 12:00",
+                ],
+                "--to",
+                &rfc3339,
+            ),
+        ];
+        for (args, flag, is_absolute) in cases {
+            let argv = rewritten(args);
+            let value = value_after(&argv, flag);
+            assert!(is_absolute(value), "{args:?}: {flag} = {value}");
+        }
+    }
+
+    #[test]
+    fn forwarded_time_means_the_same_instant_in_any_time_zone() {
+        use chrono::{FixedOffset, TimeZone};
+        let argv = rewritten(&["void", "snooze", "m1", "--until=tomorrow 09:00"]);
+        let value = argv[2].strip_prefix("--until=").expect("inline form kept");
+        let expected = commands::snooze::parse_until("tomorrow 09:00").unwrap();
+        // The remote host parses the value in its own zone.
+        let far_away = FixedOffset::west_opt(10 * 3600)
+            .unwrap()
+            .from_utc_datetime(&chrono::Utc::now().naive_utc());
+        let remote = commands::time_args::instant_at(
+            value,
+            &far_away,
+            commands::time_args::SNOOZE_DEFAULT_TIME,
+            "--until",
+        )
+        .unwrap();
+        assert_eq!(remote.timestamp(), expected);
+    }
+
+    #[test]
+    fn commands_without_time_flags_are_forwarded_unchanged() {
+        assert_eq!(
+            rewritten(&[
+                "void",
+                "send",
+                "--via",
+                "slack",
+                "--to",
+                "#t",
+                "--message",
+                "m"
+            ]),
+            ["send", "--via", "slack", "--to", "#t", "--message", "m"]
+        );
+    }
+
     // --- Help surface tests ---
 
     #[test]
@@ -815,32 +1852,56 @@ mod tests {
     }
 
     #[test]
-    fn help_gmail_lists_forward_subcommand() {
-        let err = Cli::try_parse_from(["void", "gmail", "help"]).unwrap_err();
-        let help = err.to_string();
-        assert!(
-            help.contains("forward"),
-            "Gmail help should list 'forward': {help}"
-        );
-    }
-
-    #[test]
-    fn help_slack_lists_forward_subcommand() {
-        let err = Cli::try_parse_from(["void", "slack", "help"]).unwrap_err();
-        let help = err.to_string();
-        assert!(
-            help.contains("forward"),
-            "Slack help should list 'forward': {help}"
-        );
-    }
-
-    #[test]
-    fn help_telegram_lists_forward_subcommand() {
-        let err = Cli::try_parse_from(["void", "telegram", "help"]).unwrap_err();
-        let help = err.to_string();
-        assert!(
-            help.contains("forward"),
-            "Telegram help should list 'forward': {help}"
-        );
+    fn connector_specific_forwards_and_downloads_are_hidden_aliases() {
+        for (cmd, hidden) in [
+            ("gmail", "forward"),
+            ("gmail", "attachment"),
+            ("slack", "forward"),
+            ("slack", "download"),
+            ("telegram", "forward"),
+        ] {
+            let help = Cli::try_parse_from(["void", cmd, "help"])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !help.contains(&format!("  {hidden} ")),
+                "{cmd} help should not list {hidden}: {help}"
+            );
+        }
+        let top = Cli::try_parse_from(["void", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(top.contains("download"), "{top}");
+        for alias in ["whatsapp", "telegram", "linkedin"] {
+            assert!(!top.contains(&format!("  {alias} ")), "{alias}: {top}");
+        }
+        for args in [
+            &["void", "download", "m1", "--out", "/tmp/x", "--index", "1"][..],
+            &[
+                "void",
+                "download",
+                "m1",
+                "--out",
+                "/tmp/x",
+                "--file-index",
+                "1",
+            ][..],
+            &[
+                "void",
+                "slack",
+                "download",
+                "m1",
+                "--out",
+                "/tmp/x",
+                "--file-index",
+                "1",
+            ][..],
+            &["void", "whatsapp", "download", "m1", "--out", "/tmp/x"][..],
+            &["void", "telegram", "download", "m1", "--out", "/tmp/x"][..],
+            &["void", "linkedin", "download", "m1", "--out", "/tmp/x"][..],
+            &["void", "gmail", "attachment", "m1", "a1", "--out", "/tmp/x"][..],
+        ] {
+            parse(args);
+        }
     }
 }

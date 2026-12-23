@@ -5,26 +5,17 @@ mod args;
 mod list;
 pub(crate) mod parsing;
 
-pub use args::{CalendarArgs, CalendarCommand};
+pub use args::{CalendarArgs, CalendarCommand, ListArgs};
 
 use tracing::debug;
 
 /// Dispatch `void calendar` subcommands.
 pub async fn run(args: &CalendarArgs) -> anyhow::Result<()> {
-    let subcommand = match &args.command {
-        None => "list",
-        Some(CalendarCommand::Week) => "week",
-        Some(CalendarCommand::Create(_)) => "create",
-        Some(CalendarCommand::Search(_)) => "search",
-        Some(CalendarCommand::Calendars) => "calendars",
-        Some(CalendarCommand::Update(_)) => "update",
-        Some(CalendarCommand::Respond(_)) => "respond",
-        Some(CalendarCommand::Delete(_)) => "delete",
-        Some(CalendarCommand::Availability(_)) => "availability",
-    };
-    debug!(subcommand, "calendar");
+    if let Some(list) = args.list_args() {
+        debug!(?list, "calendar list");
+        return list::run_list(&list).await;
+    }
     match &args.command {
-        Some(CalendarCommand::Week) => list::run_week(),
         Some(CalendarCommand::Create(create_args)) => api::run_create(create_args).await,
         Some(CalendarCommand::Search(search_args)) => api::run_search(search_args).await,
         Some(CalendarCommand::Calendars) => api::run_calendars().await,
@@ -32,6 +23,8 @@ pub async fn run(args: &CalendarArgs) -> anyhow::Result<()> {
         Some(CalendarCommand::Respond(respond_args)) => api::run_respond(respond_args).await,
         Some(CalendarCommand::Delete(delete_args)) => api::run_delete(delete_args).await,
         Some(CalendarCommand::Availability(avail_args)) => api::run_availability(avail_args).await,
-        None => list::run_list(args),
+        Some(CalendarCommand::List(_) | CalendarCommand::Week) | None => {
+            unreachable!("handled by list_args")
+        }
     }
 }

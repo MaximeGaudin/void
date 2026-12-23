@@ -12,18 +12,13 @@ use wa_rs_proto::whatsapp::ContextInfo;
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
 use super::media::{download_media_with_client, upload_and_build_media_message};
-use super::self_chat::send_self_chat_message;
-use super::send::{build_wa_message, parse_jid};
+use super::send::{build_wa_message, normalize_recipient, parse_jid};
 use super::{SentTo, WhatsAppConnector};
-use crate::rpc::rpc_to_message_content;
+use crate::rpc::{check_rpc_content, rpc_to_message_content};
 use crate::rpc::{RpcMethod, RpcResult};
 use void_core::models::parse_reply_id;
 
 impl WhatsAppConnector {
-    pub fn connection_id(&self) -> &str {
-        &self.config_id
-    }
-
     pub(crate) async fn require_sync_client(&self) -> anyhow::Result<Arc<Client>> {
         self.client.lock().await.clone().ok_or_else(|| {
             anyhow::anyhow!(
@@ -36,6 +31,7 @@ impl WhatsAppConnector {
     pub async fn dispatch_rpc(&self, method: RpcMethod) -> anyhow::Result<RpcResult> {
         match method {
             RpcMethod::Send { to, content } => {
+                check_rpc_content(&content)?;
                 let message_id = self
                     .send_via_sync(&to, rpc_to_message_content(content))
                     .await?;
@@ -46,12 +42,29 @@ impl WhatsAppConnector {
                 content,
                 in_thread,
             } => {
+                check_rpc_content(&content)?;
                 let sent_id = self
                     .reply_via_sync(&message_id, rpc_to_message_content(content), in_thread)
                     .await?;
                 Ok(RpcResult::MessageId {
                     message_id: sent_id,
                 })
+            }
+            RpcMethod::Forward {
+                external_id,
+                conversation_external_id,
+                to,
+                email,
+            } => {
+                let message_id = void_core::connector::Connector::forward(
+                    self,
+                    &external_id,
+                    &conversation_external_id,
+                    &to,
+                    email.forward_options(),
+                )
+                .await?;
+                Ok(RpcResult::MessageId { message_id })
             }
             RpcMethod::DownloadMedia { params } => {
                 let data = self
@@ -68,61 +81,23 @@ impl WhatsAppConnector {
                     data_base64: STANDARD.encode(data),
                 })
             }
+            RpcMethod::DownloadMediaToFile { params, path } => {
+                let out = std::path::PathBuf::from(&path);
+                if !out.is_absolute() {
+                    anyhow::bail!(
+                        "output path '{path}' is relative; the daemon needs an absolute path"
+                    );
+                }
+                let client = self.require_sync_client().await?;
+                let bytes = super::media::download_params_to_path(&client, &params, &out).await?;
+                Ok(RpcResult::FileWritten { path, bytes })
+            }
         }
     }
 
     pub async fn send_via_sync(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
-        let client = self.require_sync_client().await?;
-        let identity = self.own_identity.lock().expect("mutex").clone();
-
-        // Refuse to write into a dead socket. See `delivery` for why the
-        // library's own `Ok(id)` is not evidence that anything was sent.
-        precheck(&client, &self.config_id).await?;
-
-        if identity.should_route_as_self_chat(to) {
-            let (msg_id, sent) =
-                send_self_chat_message(&client, &identity, content, None, &self.config_id).await?;
-            confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
-            self.record_sent(&client, SentTo::SelfChat(to), &msg_id, &sent)
-                .await;
-            super::presence::schedule_unavailable(Arc::clone(&client));
-            return Ok(msg_id);
-        }
-
-        let jid = parse_jid(to)?;
-        info!(connection_id = %self.config_id, recipient_jid = %jid, "sending WhatsApp message via sync");
-
-        let msg = match &content {
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
-                upload_and_build_media_message(
-                    &client,
-                    path,
-                    caption.as_deref(),
-                    mime_type.as_deref(),
-                    None,
-                )
-                .await?
-            }
-            _ => build_wa_message(&content, None)?,
-        };
-
-        let chat_jid = jid.to_string();
-        let msg_id = with_send_timeout(
-            &self.config_id,
-            client.send_message_with_options(jid, msg.clone(), SendOptions::default()),
-        )
-        .await?;
-        confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
-        debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp message sent via sync");
-        self.record_sent(&client, SentTo::Chat(&chat_jid), &msg_id, &msg)
-            .await;
-        super::presence::schedule_unavailable(Arc::clone(&client));
-        Ok(msg_id)
+        info!(connection_id = %self.config_id, "sending WhatsApp message via sync");
+        self.send_to(to, content, None).await
     }
 
     pub async fn reply_via_sync(
@@ -131,85 +106,74 @@ impl WhatsAppConnector {
         content: MessageContent,
         in_thread: bool,
     ) -> anyhow::Result<String> {
-        let (chat_jid_str, quoted_msg_id) = parse_reply_id(message_id)?;
+        let (chat_jid, quoted_msg_id) = parse_reply_id(message_id)?;
         info!(
             connection_id = %self.config_id,
-            reply_target = %chat_jid_str,
             quoted_msg_id = %quoted_msg_id,
             in_thread,
             "sending WhatsApp reply via sync"
         );
+        self.send_to(&chat_jid, content, in_thread.then_some(quoted_msg_id))
+            .await
+    }
 
+    /// The one send sequence behind send, reply and notes-to-self: liveness
+    /// precheck, build (quoting `quote` when given), write, barrier, record.
+    async fn send_to(
+        &self,
+        target: &str,
+        content: MessageContent,
+        quote: Option<String>,
+    ) -> anyhow::Result<String> {
         let client = self.require_sync_client().await?;
         let identity = self.own_identity.lock().expect("mutex").clone();
 
+        // Refuse to write into a dead socket. See `delivery` for why the
+        // library's own `Ok(id)` is not evidence that anything was sent.
         precheck(&client, &self.config_id).await?;
 
-        if identity.should_route_as_self_chat(&chat_jid_str) {
-            let context_info = if in_thread {
-                Some(ContextInfo {
-                    stanza_id: Some(quoted_msg_id.clone()),
-                    ..Default::default()
-                })
-            } else {
-                None
-            };
-            info!(
-                connection_id = %self.config_id,
-                quoted_msg_id = %quoted_msg_id,
-                in_thread,
-                "sending WhatsApp notes-to-self reply via sync"
-            );
-            let (msg_id, sent) =
-                send_self_chat_message(&client, &identity, content, context_info, &self.config_id)
-                    .await?;
-            confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
-            self.record_sent(&client, SentTo::SelfChat(&chat_jid_str), &msg_id, &sent)
-                .await;
-            super::presence::schedule_unavailable(Arc::clone(&client));
-            return Ok(msg_id);
-        }
-
-        let jid = parse_jid(&chat_jid_str)?;
-
-        let context_info = if in_thread {
-            Some(ContextInfo {
-                stanza_id: Some(quoted_msg_id),
-                ..Default::default()
-            })
+        let self_chat = identity.should_route_as_self_chat(target);
+        let jid = if self_chat {
+            // Notes-to-self go out through the regular DM path to my own
+            // phone JID: the LID-targeted stanza of 0.10.1 encrypted only for
+            // linked devices and never reached the phone.
+            let identity = identity.enrich_from_client(&client).await;
+            let own_pn = identity.phone_jid.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("WhatsApp phone JID not available for notes-to-self send")
+            })?;
+            parse_jid(own_pn)?
         } else {
-            None
+            normalize_recipient(target)?
         };
+        let chat_jid = jid.to_string();
 
+        let context_info = quote.map(|id| ContextInfo {
+            stanza_id: Some(id),
+            ..Default::default()
+        });
         let msg = match &content {
-            MessageContent::File {
-                path,
-                caption,
-                mime_type,
-                ..
-            } => {
-                upload_and_build_media_message(
-                    &client,
-                    path,
-                    caption.as_deref(),
-                    mime_type.as_deref(),
-                    context_info,
-                )
-                .await?
+            MessageContent::File { path, caption, .. } => {
+                upload_and_build_media_message(&client, path, caption.as_deref(), context_info)
+                    .await?
             }
             _ => build_wa_message(&content, context_info)?,
         };
 
-        let chat_jid = jid.to_string();
+        // The timeout covers the stanza write; the media upload above has its
+        // own size-proportional deadline.
         let msg_id = with_send_timeout(
             &self.config_id,
             client.send_message_with_options(jid, msg.clone(), SendOptions::default()),
         )
         .await?;
         confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
-        debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp reply sent via sync");
-        self.record_sent(&client, SentTo::Chat(&chat_jid), &msg_id, &msg)
-            .await;
+        debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp message sent via sync");
+        let sent_to = if self_chat {
+            SentTo::SelfChat(target)
+        } else {
+            SentTo::Chat(&chat_jid)
+        };
+        self.record_sent(&client, sent_to, &msg_id, &msg).await;
         super::presence::schedule_unavailable(Arc::clone(&client));
         Ok(msg_id)
     }

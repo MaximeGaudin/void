@@ -37,6 +37,15 @@ pub enum StoreError {
          existence check is not enough to tell the two cases apart."
     )]
     AccessDenied(PathBuf),
+    #[error("the Messages database path {0} is a directory, not a database file")]
+    NotAFile(PathBuf),
+    /// Unix permissions (not macOS privacy protection) refuse the read.
+    #[error(
+        "the Messages database at {0} is not readable by this user (file permissions refuse it).\n\
+         Check its owner and mode; if they look right, grant Full Disk Access as well:\n\
+         System Settings > Privacy & Security > Full Disk Access."
+    )]
+    Unreadable(PathBuf),
     #[error("could not open the Messages database at {path}: {source}")]
     Open {
         path: PathBuf,
@@ -95,21 +104,16 @@ pub fn open_read_only(path: &Path) -> Result<rusqlite::Connection, StoreError> {
     if !path.exists() {
         return Err(StoreError::Missing(path.to_path_buf()));
     }
+    if path.is_dir() {
+        return Err(StoreError::NotAFile(path.to_path_buf()));
+    }
 
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
         | rusqlite::OpenFlags::SQLITE_OPEN_URI
         | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-    let conn = rusqlite::Connection::open_with_flags(path, flags).map_err(|source| {
-        if is_access_denied(&source) {
-            StoreError::AccessDenied(path.to_path_buf())
-        } else {
-            StoreError::Open {
-                path: path.to_path_buf(),
-                source,
-            }
-        }
-    })?;
+    let conn = rusqlite::Connection::open_with_flags(path, flags)
+        .map_err(|source| classify_open_error(path, source))?;
 
     // Opening can succeed lazily; the first real read is what actually trips
     // the sandbox. Force it here so health_check reports the truth.
@@ -117,11 +121,31 @@ pub fn open_read_only(path: &Path) -> Result<rusqlite::Connection, StoreError> {
         Ok(()) => Ok(conn),
         // An empty table is a perfectly healthy store.
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(conn),
-        Err(err) if is_access_denied(&err) => Err(StoreError::AccessDenied(path.to_path_buf())),
-        Err(source) => Err(StoreError::Open {
+        Err(source) => Err(classify_open_error(path, source)),
+    }
+}
+
+/// Map an open/read failure to "grant Full Disk Access" only when that is
+/// the actual cause.
+///
+/// `SQLITE_CANTOPEN` on an existing path is also what a directory or a file
+/// closed by ordinary Unix permissions gives. Opening the file directly tells
+/// them apart: macOS privacy protection refuses with `EPERM`, Unix
+/// permissions with `EACCES`. (A directory is refused before opening.)
+fn classify_open_error(path: &Path, source: rusqlite::Error) -> StoreError {
+    if !is_access_denied(&source) {
+        return StoreError::Open {
             path: path.to_path_buf(),
             source,
-        }),
+        };
+    }
+    match std::fs::File::open(path) {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error() == Some(13) =>
+        {
+            StoreError::Unreadable(path.to_path_buf())
+        }
+        _ => StoreError::AccessDenied(path.to_path_buf()),
     }
 }
 
@@ -145,45 +169,221 @@ fn is_access_denied(err: &rusqlite::Error) -> bool {
     }
 }
 
-/// One message as Void sees it.
+/// A file attached to a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub transfer_name: Option<String>,
+    pub total_bytes: i64,
+}
+
+/// One message as Void sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImessageRow {
     pub rowid: i64,
     pub guid: String,
     pub body: Option<String>,
     pub handle: Option<String>,
     pub chat_guid: Option<String>,
+    /// `chat.style`: 43 for a group, 45 for a 1:1 chat.
+    pub chat_style: Option<i64>,
+    pub chat_display_name: Option<String>,
+    /// Handles of the chat's participants, comma-separated.
+    pub chat_participants: Option<String>,
     pub service: Option<String>,
     pub is_from_me: bool,
     pub date_unix: i64,
-    pub date_delivered_unix: i64,
-    pub date_read_unix: i64,
+    /// `associated_message_type`: 2000-2007 add a tapback, 3000-3007 remove one.
+    pub associated_type: i64,
+    /// Target of a tapback, as stored (`p:0/<guid>`, `bp:<guid>`).
+    pub associated_guid: Option<String>,
+    /// GUID of the message an inline reply answers.
+    pub thread_originator_guid: Option<String>,
+    /// Unix time of the last edit, 0 when never edited (or unknown).
+    pub date_edited_unix: i64,
+    /// Unix time the sender unsent the message, 0 when not unsent.
+    pub date_retracted_unix: i64,
+    /// `cache_has_attachments`.
+    pub has_attachments: bool,
+    pub attachments: Vec<Attachment>,
+}
+
+impl ImessageRow {
+    /// Whether this row is a tapback (reaction) rather than a message.
+    pub fn is_tapback(&self) -> bool {
+        (2000..=2007).contains(&self.associated_type)
+            || (3000..=3007).contains(&self.associated_type)
+    }
+}
+
+/// Columns of `message` that only some macOS versions have. A missing one
+/// is read as NULL, so an older store still syncs.
+const OPTIONAL_MESSAGE_COLUMNS: &[&str] = &[
+    "associated_message_type",
+    "associated_message_guid",
+    "thread_originator_guid",
+    "date_edited",
+    "date_retracted",
+    "cache_has_attachments",
+];
+
+fn message_select_list(conn: &rusqlite::Connection) -> Result<String> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('message')")?;
+    let present: std::collections::HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(OPTIONAL_MESSAGE_COLUMNS
+        .iter()
+        .map(|col| {
+            if present.contains(*col) {
+                format!("m.{col}")
+            } else {
+                "NULL".to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+
+/// Attachments of message `rowid`.
+pub fn fetch_attachments(conn: &rusqlite::Connection, rowid: i64) -> Result<Vec<Attachment>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.filename, a.mime_type, a.transfer_name, COALESCE(a.total_bytes, 0)
+         FROM message_attachment_join maj
+         JOIN attachment a ON a.ROWID = maj.attachment_id
+         WHERE maj.message_id = ?1
+         ORDER BY a.ROWID",
+    )?;
+    let rows = stmt.query_map([rowid], |row| {
+        Ok(Attachment {
+            filename: row.get(0)?,
+            mime_type: row.get(1)?,
+            transfer_name: row.get(2)?,
+            total_bytes: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// `chat.style` of a group chat.
+pub const CHAT_STYLE_GROUP: i64 = 43;
+/// `chat.style` of a 1:1 chat.
+pub const CHAT_STYLE_DIRECT: i64 = 45;
+
+/// Whether a chat is a group, from its style, else from its GUID
+/// (`<service>;+;<id>` for groups, `<service>;-;<handle>` for 1:1 chats).
+pub fn is_group_chat(style: Option<i64>, chat_guid: &str) -> bool {
+    match style {
+        Some(CHAT_STYLE_GROUP) => true,
+        Some(CHAT_STYLE_DIRECT) => false,
+        _ => chat_guid.contains(";+;"),
+    }
+}
+
+/// Cursor for a first sync: just before the first message of the last
+/// `backfill_days`, or the end of the store when nothing is that recent.
+///
+/// Picks the first recent row rather than the last old one: Messages in
+/// iCloud can insert old messages with high ROWIDs, and starting after them
+/// would skip recent rows. Rows written in the legacy seconds encoding are
+/// old by construction and compare below any nanosecond cutoff.
+pub fn initial_cursor(
+    conn: &rusqlite::Connection,
+    now_unix: i64,
+    backfill_days: u64,
+) -> Result<i64> {
+    let window = i64::try_from(backfill_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+    let cutoff_apple_ns = now_unix
+        .saturating_sub(window)
+        .saturating_sub(APPLE_EPOCH_OFFSET)
+        .saturating_mul(1_000_000_000);
+    let first_recent: Option<i64> = conn
+        .query_row(
+            "SELECT MIN(ROWID) FROM message WHERE date >= ?1",
+            [cutoff_apple_ns],
+            |row| row.get(0),
+        )
+        .context("finding the first message of the backfill window")?;
+    match first_recent {
+        Some(rowid) => Ok(rowid - 1),
+        None => conn
+            .query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |row| {
+                row.get(0)
+            })
+            .context("finding the end of the Messages store"),
+    }
 }
 
 /// Fetch messages with `ROWID` greater than `after_rowid`, oldest first.
+///
+/// A message joined to several chats comes back once.
 pub fn fetch_since(
     conn: &rusqlite::Connection,
     after_rowid: i64,
     limit: usize,
 ) -> Result<Vec<ImessageRow>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.ROWID, m.guid, m.text, m.attributedBody, h.id, c.guid,
-                    m.service, m.is_from_me, m.date, m.date_delivered, m.date_read
-             FROM message m
-             LEFT JOIN handle h ON m.handle_id = h.ROWID
-             LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-             LEFT JOIN chat c ON c.ROWID = cmj.chat_id
-             WHERE m.ROWID > ?1
-             ORDER BY m.ROWID ASC
-             LIMIT ?2",
-        )
-        .context("preparing the message query")?;
+    fetch_where(
+        conn,
+        "m.ROWID > ?1 ORDER BY m.ROWID ASC LIMIT ?2",
+        rusqlite::params![after_rowid, limit as i64],
+    )
+}
+
+/// Messages up to `max_rowid` edited or unsent after `after_unix`, so rows
+/// already synced pick up their new text. Empty on stores without the
+/// `date_edited` / `date_retracted` columns.
+pub fn fetch_changed_since(
+    conn: &rusqlite::Connection,
+    after_unix: i64,
+    max_rowid: i64,
+    limit: usize,
+) -> Result<Vec<ImessageRow>> {
+    let select = message_select_list(conn)?;
+    if !select.contains("m.date_edited") || !select.contains("m.date_retracted") {
+        return Ok(Vec::new());
+    }
+    let after_ns = after_unix
+        .saturating_sub(APPLE_EPOCH_OFFSET)
+        .saturating_mul(1_000_000_000);
+    fetch_where(
+        conn,
+        "m.ROWID <= ?1 AND (m.date_edited > ?2 OR m.date_retracted > ?2)
+         ORDER BY MAX(COALESCE(m.date_edited, 0), COALESCE(m.date_retracted, 0)) ASC LIMIT ?3",
+        rusqlite::params![max_rowid, after_ns, limit as i64],
+    )
+}
+
+fn fetch_where(
+    conn: &rusqlite::Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<ImessageRow>> {
+    let optional = message_select_list(conn)?;
+    let sql = format!(
+        "SELECT m.ROWID, m.guid, m.text, m.attributedBody, h.id, c.guid,
+                m.service, m.is_from_me, m.date, c.style, c.display_name, {optional},
+                (SELECT group_concat(ph.id, ', ')
+                   FROM chat_handle_join chj JOIN handle ph ON ph.ROWID = chj.handle_id
+                  WHERE chj.chat_id = c.ROWID)
+         FROM message m
+         LEFT JOIN handle h ON m.handle_id = h.ROWID
+         LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+         LEFT JOIN chat c ON c.ROWID = cmj.chat_id
+         WHERE {}",
+        condition.replacen("ORDER BY", "GROUP BY m.ROWID ORDER BY", 1)
+    );
+    let mut stmt = conn.prepare(&sql).context("preparing the message query")?;
 
     let rows = stmt
-        .query_map(rusqlite::params![after_rowid, limit as i64], |row| {
+        .query_map(params, |row| {
             let text: Option<String> = row.get(2)?;
             let blob: Option<Vec<u8>> = row.get(3)?;
+            let opt_time = |idx: usize| -> rusqlite::Result<i64> {
+                Ok(apple_time_to_unix(
+                    row.get::<_, Option<i64>>(idx)?.unwrap_or(0),
+                ))
+            };
             Ok(ImessageRow {
                 rowid: row.get(0)?,
                 guid: row.get(1)?,
@@ -192,13 +392,29 @@ pub fn fetch_since(
                 chat_guid: row.get(5)?,
                 service: row.get(6)?,
                 is_from_me: row.get::<_, i64>(7)? != 0,
-                date_unix: apple_time_to_unix(row.get(8)?),
-                date_delivered_unix: apple_time_to_unix(row.get::<_, Option<i64>>(9)?.unwrap_or(0)),
-                date_read_unix: apple_time_to_unix(row.get::<_, Option<i64>>(10)?.unwrap_or(0)),
+                date_unix: apple_time_to_unix(row.get::<_, Option<i64>>(8)?.unwrap_or(0)),
+                chat_style: row.get(9)?,
+                chat_display_name: row.get(10)?,
+                associated_type: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                associated_guid: row.get(12)?,
+                thread_originator_guid: row.get(13)?,
+                date_edited_unix: opt_time(14)?,
+                date_retracted_unix: opt_time(15)?,
+                has_attachments: row.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
+                chat_participants: row.get(17)?,
+                // Filled below for the rows that have attachments.
+                attachments: Vec::new(),
             })
         })
         .context("running the message query")?;
 
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|err| anyhow!("reading message rows: {err}"))
+    let mut rows = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| anyhow!("reading message rows: {err}"))?;
+    for row in &mut rows {
+        if row.has_attachments {
+            row.attachments = fetch_attachments(conn, row.rowid)?;
+        }
+    }
+    Ok(rows)
 }

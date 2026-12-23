@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use void_core::config::{resolve_config_path, StoreMode, VoidConfig};
 use void_core::db::Database;
@@ -19,7 +20,14 @@ pub fn init(
     CONTEXT
         .set(ctx)
         .map_err(|_| anyhow::anyhow!("application context already initialized"))?;
+    let _ = LIVE.set(LiveContext::new(config_path, store, force_local_store));
     Ok(())
+}
+
+/// The `--store` the user passed, if any (in remote mode: the store path on
+/// the remote host).
+pub fn store_override() -> Option<PathBuf> {
+    get().store_override().map(Path::to_path_buf)
 }
 
 pub fn get() -> &'static ResolvedContext {
@@ -29,10 +37,6 @@ pub fn get() -> &'static ResolvedContext {
 }
 
 /// Effective config: remote connections and store paths when `store.mode = remote`.
-pub fn void_config() -> &'static VoidConfig {
-    config()
-}
-
 pub fn config() -> &'static VoidConfig {
     get().config()
 }
@@ -67,11 +71,94 @@ pub fn hooks_dir() -> PathBuf {
     void_core::hooks::hooks_dir_for(get().client_config_path())
 }
 
-pub fn refresh_cache() -> anyhow::Result<()> {
-    // OnceLock doesn't allow mutation; reload by replacing via new init isn't possible.
-    // Force refresh by loading fresh context into a temp and copying...
-    // For remote refresh command, we'll call ResolvedContext::load directly.
-    Ok(())
+/// Size and modification time of a file, to notice that it changed.
+pub(crate) fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+/// How long a long-lived process keeps a remote-mode context before loading
+/// it again (which re-checks the snapshot's own TTL).
+const LIVE_REMOTE_TTL: Duration = Duration::from_secs(30);
+
+static LIVE: OnceLock<LiveContext> = OnceLock::new();
+
+/// The context for long-lived processes (`void mcp`), which must not keep
+/// the configuration and remote snapshot they had at start-up: a tightened
+/// `[mcp] allowed_recipients` or a new connection applies to the next tool
+/// call.
+pub(crate) struct LiveContext {
+    config_path: Option<PathBuf>,
+    store: Option<String>,
+    force_local: bool,
+    state: Mutex<Option<LiveState>>,
+}
+
+struct LiveState {
+    ctx: Arc<ResolvedContext>,
+    stamp: Option<(u64, Option<SystemTime>)>,
+    loaded: Instant,
+}
+
+impl LiveContext {
+    pub(crate) fn new(
+        config_path: Option<PathBuf>,
+        store: Option<&str>,
+        force_local: bool,
+    ) -> Self {
+        Self {
+            config_path,
+            store: store.map(str::to_string),
+            force_local,
+            state: Mutex::new(None),
+        }
+    }
+
+    /// The current context: reloaded when `config.toml` changed, and in
+    /// remote mode every [`LIVE_REMOTE_TTL`]. A reload that fails keeps the
+    /// previous context (and logs why).
+    pub(crate) fn get(&self) -> anyhow::Result<Arc<ResolvedContext>> {
+        let path = resolve_config_path(self.config_path.as_deref());
+        let stamp = file_stamp(&path);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = state.as_ref() {
+            let stale_remote = s.ctx.is_remote() && s.loaded.elapsed() >= LIVE_REMOTE_TTL;
+            if s.stamp == stamp && !stale_remote {
+                return Ok(Arc::clone(&s.ctx));
+            }
+        }
+        match ResolvedContext::load(
+            self.config_path.as_deref(),
+            self.store.as_deref(),
+            RefreshPolicy::UseCache,
+            self.force_local,
+        ) {
+            Ok(ctx) => {
+                let ctx = Arc::new(ctx);
+                *state = Some(LiveState {
+                    ctx: Arc::clone(&ctx),
+                    stamp,
+                    loaded: Instant::now(),
+                });
+                Ok(ctx)
+            }
+            Err(e) => match state.as_ref() {
+                Some(s) => {
+                    tracing::warn!(error = %e, "reloading the configuration failed, keeping the previous one");
+                    Ok(Arc::clone(&s.ctx))
+                }
+                None => Err(anyhow::anyhow!("{e}")),
+            },
+        }
+    }
+}
+
+/// See [`LiveContext`].
+pub fn current() -> anyhow::Result<Arc<ResolvedContext>> {
+    LIVE.get()
+        .ok_or_else(|| anyhow::anyhow!("void context not initialized — this is an internal error"))?
+        .get()
 }
 
 pub fn load_fresh(config: Option<&str>, store: Option<&str>) -> anyhow::Result<ResolvedContext> {
@@ -130,6 +217,10 @@ pub(crate) fn filter_proxy_args(args: &[String]) -> Vec<String> {
             "--store" | "--config" => {
                 i += 2;
             }
+            // clap also accepts `--store=<path>` / `--config=<path>`.
+            arg if arg.starts_with("--store=") || arg.starts_with("--config=") => {
+                i += 1;
+            }
             "-v" | "--verbose" | "--no-context" => {
                 i += 1;
             }
@@ -158,13 +249,29 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Mcp(_)
         | Command::Update(_) => true,
         Command::Calendar(args) => calendar_reads_local_cache(args),
-        Command::Hn(args) => hackernews_reads_local_cache(args),
-        Command::Reddit(args) => reddit_reads_local_cache(args),
+        Command::Config(args) => args.request().is_read_only(),
+        Command::Hn(args) => args.request().is_read_only(),
+        Command::Gn(args) => args.request().is_read_only(),
+        Command::Reddit(args) => args.request().is_read_only(),
         Command::Slack(args) => slack_reads_local_cache(args),
         Command::Hook(args) => hook_runs_locally(args),
-        Command::Sync(args) => args.status,
-        Command::Setup => false,
-        _ => false,
+        Command::Sync(args) => args.is_status(),
+        // Exhaustive on purpose: a new command must be classified here, not
+        // proxied by default.
+        Command::Setup
+        | Command::Send(_)
+        | Command::Reply(_)
+        | Command::Forward(_)
+        | Command::Archive(_)
+        | Command::Snooze(_)
+        | Command::Unsnooze(_)
+        | Command::Mute(_)
+        | Command::Unmute(_)
+        | Command::Download(_)
+        | Command::Gmail(_)
+        | Command::Whatsapp(_)
+        | Command::Telegram(_)
+        | Command::Linkedin(_) => false,
     }
 }
 
@@ -172,7 +279,13 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
 fn calendar_reads_local_cache(args: &crate::commands::calendar::CalendarArgs) -> bool {
     use crate::commands::calendar::CalendarCommand;
 
-    matches!(args.command, None | Some(CalendarCommand::Week))
+    match &args.command {
+        None | Some(CalendarCommand::Week) => true,
+        // `--refresh` writes what Google returns into the store: in remote
+        // mode the server does it (CAL-09).
+        Some(CalendarCommand::List(list)) => !list.refresh,
+        Some(_) => false,
+    }
 }
 
 /// `hook push` copies client files to the remote host itself; every other
@@ -189,27 +302,6 @@ fn slack_reads_local_cache(args: &crate::commands::slack::SlackArgs) -> bool {
     matches!(args.command, SlackCommand::Saved(_))
 }
 
-fn hackernews_reads_local_cache(args: &crate::commands::hackernews::HackerNewsArgs) -> bool {
-    use crate::commands::hackernews::{HnCommand, KeywordsAction};
-
-    match &args.command {
-        HnCommand::Config => true,
-        HnCommand::Keywords(kw) => matches!(kw.action, KeywordsAction::List),
-        HnCommand::MinScore(_) => false,
-    }
-}
-
-fn reddit_reads_local_cache(args: &crate::commands::reddit::RedditArgs) -> bool {
-    use crate::commands::reddit::{KeywordsAction, RedditCommand, SubredditsAction};
-
-    match &args.command {
-        RedditCommand::Config => true,
-        RedditCommand::Keywords(kw) => matches!(kw.action, KeywordsAction::List),
-        RedditCommand::Subreddits(sr) => matches!(sr.action, SubredditsAction::List),
-        RedditCommand::MinScore(_) => false,
-    }
-}
-
 pub fn mode_label() -> &'static str {
     match get().mode() {
         StoreMode::Local => "local",
@@ -224,6 +316,50 @@ mod tests {
     use void_core::store::plan_proxy_file_transfer;
 
     #[test]
+    fn live_context_follows_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let store = dir.path().join("store");
+        std::fs::write(&path, "").unwrap();
+        let live = LiveContext::new(Some(path.clone()), Some(store.to_str().unwrap()), false);
+
+        let first = live.get().unwrap();
+        assert!(first.config().mcp.allowed_recipients.is_empty());
+        assert!(
+            Arc::ptr_eq(&first, &live.get().unwrap()),
+            "unchanged: cached"
+        );
+
+        std::fs::write(&path, "[mcp]\nallowed_recipients = [\"me@example.com\"]\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        let second = live.get().unwrap();
+        assert_eq!(second.config().mcp.allowed_recipients, ["me@example.com"]);
+        let agent = crate::service::guard::AgentContext {
+            hook: None,
+            mcp: true,
+        };
+        assert!(crate::service::guard::check_recipients(
+            second.config(),
+            &agent,
+            "send",
+            &[crate::service::guard::Recipient::new(["evil@x.com"])]
+        )
+        .is_err());
+
+        // A broken edit keeps the last good configuration.
+        std::fs::write(&path, "[mcp\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            live.get().unwrap().config().mcp.allowed_recipients,
+            ["me@example.com"]
+        );
+    }
+
+    #[test]
     fn filter_proxy_args_strips_client_globals() {
         let filtered = filter_proxy_args(&[
             "--config".into(),
@@ -232,6 +368,8 @@ mod tests {
             "/cache".into(),
             "-v".into(),
             "--no-context".into(),
+            "--store=/other-cache".into(),
+            "--config=/Users/me/alt.toml".into(),
             "gmail".into(),
             "attachment".into(),
             "m1".into(),

@@ -15,16 +15,12 @@ inventory::submit! {
         aliases: &["telegram", "tg"],
         menu_label: "Telegram",
         badge: "TG",
-        default_poll_interval_secs: None,
         reply_id_style: ReplyIdStyle::ConvMsg,
-        supports_scheduling: false,
-        uses_daemon_rpc: false,
-        prompt_token_reauth: false,
         session_files,
         build,
         setup,
-        parse_settings,
         show_config,
+        ..ConnectorPlugin::DEFAULTS
     }
 }
 
@@ -35,9 +31,11 @@ fn session_files(store: &Path, connection_id: &str) -> Vec<PathBuf> {
 fn build(
     connection: &ConnectionConfig,
     store_path: &Path,
-    _sync: &SyncConfig,
+    sync: &SyncConfig,
 ) -> anyhow::Result<Arc<dyn Connector>> {
-    Ok(Arc::new(build_telegram(connection, store_path)?))
+    Ok(Arc::new(
+        build_telegram(connection, store_path)?.with_history_days(sync.retention_days()),
+    ))
 }
 
 pub(crate) fn build_telegram(
@@ -61,10 +59,6 @@ fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::
         ctx.store_path,
         ctx.add_only,
     ))
-}
-
-fn parse_settings(_table: &toml::Table) -> anyhow::Result<()> {
-    Ok(())
 }
 
 fn show_config(table: &toml::Table, out: &mut dyn std::fmt::Write) -> std::fmt::Result {

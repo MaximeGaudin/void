@@ -3,10 +3,31 @@ use void_core::connector::Connector;
 use crate::commands::connector_factory::build_gmail_connector;
 
 use super::{
-    strip_void_id_prefix, AttachmentArgs, BatchModifyArgs, DraftAction, DraftCommand, DraftsArgs,
+    to_gmail_id, AttachmentArgs, BatchModifyArgs, DraftAction, DraftCommand, DraftsArgs,
     ForwardArgs, GmailArgs, GmailCommand, LabelModifyArgs, LabelsArgs, SearchArgs, ThreadArgs,
     UrlArgs,
 };
+
+/// Print `data` in the standard `{"data": ..., "error": null}` envelope.
+fn print_data<T: serde::Serialize>(data: T) -> anyhow::Result<()> {
+    println!(
+        "{}",
+        crate::service::render(&crate::output::json_wrap(data))?
+    );
+    Ok(())
+}
+
+/// Split a comma-separated label list, dropping empty entries so `"A,"` or
+/// `""` never sends an empty label id to Gmail.
+fn split_labels(list: Option<&str>) -> Vec<&str> {
+    list.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
 
 pub(super) async fn dispatch(args: &GmailArgs) -> anyhow::Result<()> {
     match &args.command {
@@ -29,85 +50,34 @@ async fn run_search(args: &SearchArgs) -> anyhow::Result<()> {
         .search_api(&args.query, args.max, args.live)
         .await?;
 
-    let items: Vec<serde_json::Value> = messages
+    let items: Vec<_> = messages
         .iter()
-        .map(|m| {
-            let attachments: Vec<serde_json::Value> = m
-                .file_attachments()
-                .iter()
-                .map(|a| serde_json::json!(a))
-                .collect();
-            serde_json::json!({
-                "id": m.id,
-                "threadId": m.thread_id,
-                "from": m.get_header("From"),
-                "to": m.get_header("To"),
-                "cc": m.get_header("Cc"),
-                "bcc": m.get_header("Bcc"),
-                "subject": m.get_header("Subject"),
-                "date": m.timestamp_rfc3339(),
-                "timestamp": m.timestamp_rfc3339(),
-                "snippet": m.snippet,
-                "labels": m.label_ids,
-                "attachments": attachments,
-            })
-        })
+        .map(void_gmail::api::MessageView::summary)
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": items, "error": null }))?
-    );
+    print_data(items)?;
     Ok(())
 }
 
 async fn run_thread(args: &ThreadArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
-    let thread = connector.get_thread(&args.thread_id, args.live).await?;
+    let thread_id = to_gmail_id(&args.thread_id, connector.connection_id());
+    let thread = connector.get_thread(thread_id, args.live).await?;
 
-    let msgs: Vec<serde_json::Value> = thread
+    let msgs: Vec<_> = thread
         .messages
-        .as_ref()
-        .map(|msgs| {
-            msgs.iter()
-                .map(|m| {
-                    let attachments: Vec<serde_json::Value> = m
-                        .file_attachments()
-                        .iter()
-                        .map(|a| serde_json::json!(a))
-                        .collect();
-                    serde_json::json!({
-                        "id": m.id,
-                        "from": m.get_header("From"),
-                        "to": m.get_header("To"),
-                        "cc": m.get_header("Cc"),
-                        "bcc": m.get_header("Bcc"),
-                        "subject": m.get_header("Subject"),
-                        "date": m.timestamp_rfc3339(),
-                        "timestamp": m.timestamp_rfc3339(),
-                        "snippet": m.snippet,
-                        "labels": m.label_ids,
-                        "body": m.text_body(),
-                        "attachments": attachments,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "data": {
-                "threadId": thread.id,
-                "messages": msgs,
-            },
-            "error": null,
-        }))?
-    );
+        .iter()
+        .flatten()
+        .map(void_gmail::api::MessageView::full)
+        .collect();
+    print_data(serde_json::json!({
+        "threadId": thread.id,
+        "messages": msgs,
+    }))?;
     Ok(())
 }
 
 fn run_url(args: &UrlArgs) -> anyhow::Result<()> {
-    let url = void_gmail::connector::GmailConnector::gmail_url(&args.thread_id);
+    let url = void_gmail::connector::GmailConnector::gmail_url(to_gmail_id(&args.thread_id, ""));
     println!("{url}");
     Ok(())
 }
@@ -128,33 +98,23 @@ async fn run_labels(args: &LabelsArgs) -> anyhow::Result<()> {
             })
         })
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": items, "error": null }))?
-    );
+    print_data(items)?;
     Ok(())
 }
 
 async fn run_label_modify(args: &LabelModifyArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
 
-    let add_labels: Vec<&str> = args
-        .add
-        .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim()).collect())
-        .unwrap_or_default();
-    let remove_labels: Vec<&str> = args
-        .remove
-        .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim()).collect())
-        .unwrap_or_default();
+    let add_labels = split_labels(args.add.as_deref());
+    let remove_labels = split_labels(args.remove.as_deref());
 
     if add_labels.is_empty() && remove_labels.is_empty() {
         anyhow::bail!("Specify at least --add or --remove labels.");
     }
 
+    let thread_id = to_gmail_id(&args.thread_id, connector.connection_id());
     connector
-        .modify_thread_labels(&args.thread_id, &add_labels, &remove_labels)
+        .modify_thread_labels(thread_id, &add_labels, &remove_labels)
         .await?;
 
     eprintln!(
@@ -167,22 +127,18 @@ async fn run_label_modify(args: &LabelModifyArgs) -> anyhow::Result<()> {
 async fn run_batch_modify(args: &BatchModifyArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
 
-    let add_labels: Vec<&str> = args
-        .add
-        .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim()).collect())
-        .unwrap_or_default();
-    let remove_labels: Vec<&str> = args
-        .remove
-        .as_deref()
-        .map(|s| s.split(',').map(|l| l.trim()).collect())
-        .unwrap_or_default();
+    let add_labels = split_labels(args.add.as_deref());
+    let remove_labels = split_labels(args.remove.as_deref());
 
     if add_labels.is_empty() && remove_labels.is_empty() {
         anyhow::bail!("Specify at least --add or --remove labels.");
     }
 
-    let ids: Vec<&str> = args.message_ids.iter().map(|s| s.as_str()).collect();
+    let ids: Vec<&str> = args
+        .message_ids
+        .iter()
+        .map(|s| to_gmail_id(s, connector.connection_id()))
+        .collect();
     connector
         .batch_modify(&ids, &add_labels, &remove_labels)
         .await?;
@@ -233,10 +189,7 @@ async fn run_drafts(args: &DraftsArgs) -> anyhow::Result<()> {
             })
             .collect()
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": items, "error": null }))?
-    );
+    print_data(items)?;
     Ok(())
 }
 
@@ -254,10 +207,14 @@ fn draft_ids_json(draft: &void_gmail::api::GmailDraft) -> serde_json::Value {
 
 async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
     match &args.action {
+        DraftAction::List(a) => run_drafts(a).await,
         DraftAction::Create(a) => {
             let connector = build_gmail_connector(a.connection.as_deref())?;
             let files: Vec<&std::path::Path> = a.file.iter().map(std::path::Path::new).collect();
-            let reply_to = a.reply_to.as_deref().map(strip_void_id_prefix);
+            let reply_to = a
+                .reply_to
+                .as_deref()
+                .map(|id| to_gmail_id(id, connector.connection_id()));
             let draft = connector
                 .create_draft(
                     void_gmail::connector::DraftRecipients {
@@ -276,19 +233,16 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
                 )
                 .await?;
 
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "data": draft_ids_json(&draft),
-                    "error": null,
-                }))?
-            );
+            print_data(draft_ids_json(&draft))?;
             Ok(())
         }
         DraftAction::Update(a) => {
             let connector = build_gmail_connector(a.connection.as_deref())?;
             let files: Vec<&std::path::Path> = a.file.iter().map(std::path::Path::new).collect();
-            let reply_to = a.reply_to.as_deref().map(strip_void_id_prefix);
+            let reply_to = a
+                .reply_to
+                .as_deref()
+                .map(|id| to_gmail_id(id, connector.connection_id()));
             let draft = connector
                 .update_draft(
                     &a.draft_id,
@@ -308,78 +262,48 @@ async fn run_draft(args: &DraftCommand) -> anyhow::Result<()> {
                 )
                 .await?;
 
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "data": draft_ids_json(&draft),
-                    "error": null,
-                }))?
-            );
+            print_data(draft_ids_json(&draft))?;
             Ok(())
         }
         DraftAction::Delete(a) => {
             let connector = build_gmail_connector(a.connection.as_deref())?;
             connector.delete_draft(&a.draft_id).await?;
 
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "data": { "deleted": true },
-                    "error": null,
-                }))?
-            );
+            print_data(serde_json::json!({ "deleted": true }))?;
             Ok(())
         }
     }
 }
 
+/// `void gmail forward`: hidden alias of `void forward`.
 async fn run_forward(args: &ForwardArgs) -> anyhow::Result<()> {
-    crate::service::guard::check_outbound_lists(
-        crate::context::void_config(),
-        "gmail forward",
-        &[Some(&args.to), args.cc.as_deref(), args.bcc.as_deref()],
-    )?;
-    let db = crate::context::open_db()?;
-
-    let msg = crate::commands::resolve::resolve_message(&db, &args.message_id)?;
-    crate::commands::resolve::check_forward_connector(&args.message_id, &msg.connector, "gmail")?;
-
-    let conv = db
-        .get_conversation(&msg.conversation_id)?
-        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
-
-    let conn_id = crate::commands::resolve::resolve_forward_connection(
-        args.connection.as_deref(),
-        &msg.connection_id,
-    );
-    let connector = build_gmail_connector(Some(conn_id))?;
-
-    let fwd_id = connector
-        .forward(
-            &msg.external_id,
-            &conv.external_id,
-            &args.to,
-            void_core::connector::ForwardOptions {
-                comment: args.comment.as_deref(),
-                append_signature: args.signature,
-                signature_from: args.signature_from.as_deref(),
-                cc: args.cc.as_deref(),
-                bcc: args.bcc.as_deref(),
-            },
-        )
-        .await?;
-
-    eprintln!("Message forwarded (id: {fwd_id})");
-    Ok(())
+    crate::commands::forward::run_for("gmail", &args.generic()).await
 }
 
 async fn run_attachment(args: &AttachmentArgs) -> anyhow::Result<()> {
     let connector = build_gmail_connector(args.connection.as_deref())?;
     let data = connector
-        .get_attachment_data(&args.message_id, &args.attachment_id)
+        .get_attachment_data(
+            to_gmail_id(&args.message_id, connector.connection_id()),
+            &args.attachment_id,
+        )
         .await?;
 
     crate::commands::write_download(&args.out, &data)?;
     eprintln!("Attachment saved to {} ({} bytes).", args.out, data.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_labels;
+
+    #[test]
+    fn split_labels_drops_empty_entries() {
+        assert_eq!(split_labels(Some("STARRED, INBOX")), ["STARRED", "INBOX"]);
+        assert_eq!(split_labels(Some("STARRED,")), ["STARRED"]);
+        assert!(split_labels(Some("")).is_empty());
+        assert!(split_labels(Some(" , ")).is_empty());
+        assert!(split_labels(None).is_empty());
+    }
 }

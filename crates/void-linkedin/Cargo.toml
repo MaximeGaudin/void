@@ -22,4 +22,6 @@ base64 = { workspace = true }
 urlencoding = { workspace = true }
 
 [dev-dependencies]
+void-core = { workspace = true, features = ["test-fixtures"] }
 wiremock = { workspace = true }
+tempfile = { workspace = true }

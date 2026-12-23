@@ -63,12 +63,14 @@ impl SlackApiClient {
     }
 
     /// Fetch replies for a single thread.  Slack returns the parent message
-    /// first, followed by all replies. Pagination via `cursor` is supported.
+    /// first, followed by all replies. Pagination via `cursor` is supported;
+    /// `oldest` restricts the replies to those newer than a `ts`.
     pub async fn conversations_replies(
         &self,
         channel_id: &str,
         thread_ts: &str,
         limit: u32,
+        oldest: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<ConversationsHistoryResponse, SlackError> {
         let mut params: Vec<(&str, String)> = vec![
@@ -76,6 +78,9 @@ impl SlackApiClient {
             ("ts", thread_ts.to_string()),
             ("limit", limit.to_string()),
         ];
+        if let Some(o) = oldest {
+            params.push(("oldest", o.to_string()));
+        }
         if let Some(c) = cursor {
             params.push(("cursor", c.to_string()));
         }
@@ -87,6 +92,9 @@ impl SlackApiClient {
         .await
     }
 
+    /// Fetch one message by `ts`. Thread replies are not part of channel
+    /// history, so when `conversations.history` does not return it, the
+    /// thread containing it is asked through `conversations.replies`.
     pub async fn get_single_message(
         &self,
         channel_id: &str,
@@ -107,7 +115,26 @@ impl SlackApiClient {
                 "conversations.history (single)",
             )
             .await?;
-        Ok(resp.messages.into_iter().next())
+        if let Some(found) = resp.messages.into_iter().find(|m| m.ts == ts) {
+            return Ok(Some(found));
+        }
+
+        let mut params = params;
+        params.push(("ts", ts.to_string()));
+        let replies: ConversationsHistoryResponse = match self
+            .get_with_retry(
+                &format!("{}/conversations.replies", self.base_url),
+                &params,
+                "conversations.replies (single)",
+            )
+            .await
+        {
+            Ok(r) => r,
+            // Not a thread message either.
+            Err(SlackError::Api(e)) if e.contains("thread_not_found") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(replies.messages.into_iter().find(|m| m.ts == ts))
     }
 
     pub async fn users_info(&self, user_id: &str) -> Result<UserInfoResponse, SlackError> {
@@ -216,9 +243,14 @@ impl SlackApiClient {
     }
 
     /// Search for messages saved for later (`is:saved` modifier).
+    ///
+    /// The first request sends `cursor=*` to opt into cursor pagination
+    /// (`next_cursor` in the response). If Slack answers in page mode
+    /// instead (`messages.paging`), later pages are requested with `page`.
     pub async fn search_messages_saved(
         &self,
         cursor: Option<&str>,
+        page: Option<u32>,
         count: u32,
     ) -> Result<SearchMessagesResponse, SlackError> {
         let mut params: Vec<(&str, String)> = vec![
@@ -227,8 +259,9 @@ impl SlackApiClient {
             ("sort_dir", "desc".into()),
             ("count", count.to_string()),
         ];
-        if let Some(c) = cursor {
-            params.push(("cursor", c.to_string()));
+        match page {
+            Some(p) => params.push(("page", p.to_string())),
+            None => params.push(("cursor", cursor.unwrap_or("*").to_string())),
         }
         self.get_with_retry(
             &format!("{}/search.messages", self.base_url),

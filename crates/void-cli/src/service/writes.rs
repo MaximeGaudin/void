@@ -12,7 +12,6 @@ use void_core::sync::is_daemon_running;
 
 use tracing::{debug, warn};
 
-use crate::commands::calendar::parsing::parse_date_to_ts_utc;
 use crate::commands::connector_factory;
 use crate::commands::resolve::resolve_message;
 use crate::connectors;
@@ -96,6 +95,15 @@ impl OutboundResult {
             scheduled_at: Some(at),
         }
     }
+
+    /// The JSON envelope of a send or reply for the MCP tools: the CLI's
+    /// `output::outbound_data` (`id`, `status`, RFC 3339 `scheduled_at`), plus
+    /// `message_id`, the key the MCP tools have always returned.
+    pub fn envelope(&self) -> Value {
+        let mut data = crate::output::outbound_data(&self.id, self.scheduled_at);
+        data["message_id"] = json!(self.id);
+        json!({ "data": data, "error": null })
+    }
 }
 
 pub fn format_scheduled_at(post_at: i64) -> String {
@@ -118,33 +126,24 @@ pub async fn send(
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", params.via))?;
 
     let target_type = connector_type.to_string();
-    let connection = cfg
-        .connections
-        .iter()
-        .find(|a| {
-            let type_matches = a.connector_type.to_string() == target_type;
-            let name_matches = params.connection.is_none_or(|n| a.id == n);
-            type_matches && name_matches
-        })
-        .ok_or_else(|| anyhow::anyhow!("No {target_type} connection found in config.toml"))?;
+    let SendTarget { connection, to } = resolve_send(
+        db,
+        cfg,
+        &target_type,
+        params.connection,
+        params.to,
+        params.conversation,
+    )?;
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
 
-    if let Some(at_str) = params.at {
+    if params.at.is_some() {
         if !plugin.supports_scheduling {
             anyhow::bail!("Scheduled sending (--at) is only supported for Slack.");
         }
-        let to = params
-            .to
-            .ok_or_else(|| anyhow::anyhow!("--to is required for scheduled Slack sends"))?;
-        guard::check_recipients(cfg, &agent, "send", &[Recipient::new([to])])?;
-        let (id, scheduled_at) =
-            run_slack_scheduled_send(connection, to, params.message, at_str).await?;
-        return Ok(OutboundResult::scheduled(id, scheduled_at));
+        reject_unschedulable(params.file, params.subject, params.cc, params.bcc)?;
     }
-
-    let to = resolve_send_target(db, params.to, params.conversation, &target_type)?;
 
     // Gmail accepts `a@x.com,b@y.com`: check each address on its own.
     let mut recipients = if to.contains(',') {
@@ -159,6 +158,20 @@ pub async fn send(
     recipients.extend(guard::recipients_from_list(params.cc));
     recipients.extend(guard::recipients_from_list(params.bcc));
     guard::check_recipients(cfg, &agent, "send", &recipients)?;
+
+    if let Some(at_str) = params.at {
+        let (id, scheduled_at) = schedule_slack(
+            cfg,
+            connection,
+            store_path,
+            &to,
+            None,
+            params.message,
+            at_str,
+        )
+        .await?;
+        return Ok(OutboundResult::scheduled(id, scheduled_at));
+    }
 
     let content = if let Some(path) = params.file {
         MessageContent::File {
@@ -182,12 +195,16 @@ pub async fn send(
         }
     };
 
-    let msg_id = if plugin.uses_daemon_rpc && is_daemon_running(store_path) {
-        void_whatsapp::rpc::send_message(store_path, &connection.id, &to, content).await?
-    } else {
-        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
-        conn.send_message(&to, content).await?
-    };
+    let use_daemon = is_daemon_running(store_path);
+    let msg_id = via_daemon_or_direct(
+        use_daemon,
+        || void_whatsapp::rpc::send_message(store_path, &connection.id, &to, content.clone()),
+        || async {
+            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+            conn.send_message(&to, content.clone()).await
+        },
+    )
+    .await?;
     Ok(OutboundResult::immediate(msg_id))
 }
 
@@ -211,15 +228,7 @@ pub async fn reply(
     recipients.extend(guard::recipients_from_list(params.bcc));
     guard::check_recipients(cfg, &agent, "reply", &recipients)?;
 
-    let connection = cfg
-        .find_connection_by_connector(&msg.connector)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No {} connection found in config.toml for message {}",
-                msg.connector,
-                msg.id
-            )
-        })?;
+    let connection = connection_of_message(cfg, &msg)?;
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
@@ -228,10 +237,13 @@ pub async fn reply(
         if !plugin.supports_scheduling {
             anyhow::bail!("Scheduled sending (--at) is only supported for Slack.");
         }
-        let (id, scheduled_at) = run_slack_scheduled_reply(
+        reject_unschedulable(params.file, None, params.cc, params.bcc)?;
+        let (id, scheduled_at) = schedule_slack(
+            cfg,
             connection,
+            store_path,
             &conv.external_id,
-            slack_thread_root_ts(&msg),
+            scheduled_thread_ts(&msg, params.in_thread),
             params.message,
             at_str,
         )
@@ -270,20 +282,70 @@ pub async fn reply(
         }
     };
 
-    let sent_id = if plugin.uses_daemon_rpc && is_daemon_running(store_path) {
-        void_whatsapp::rpc::reply_message(
-            store_path,
-            &connection.id,
-            &reply_id,
-            content,
-            params.in_thread,
-        )
-        .await?
-    } else {
-        let conn = connector_factory::build_outbound_connector(connection, store_path)?;
-        conn.reply(&reply_id, content, params.in_thread).await?
-    };
+    let use_daemon = is_daemon_running(store_path);
+    let sent_id = via_daemon_or_direct(
+        use_daemon,
+        || {
+            void_whatsapp::rpc::reply_message(
+                store_path,
+                &connection.id,
+                &reply_id,
+                content.clone(),
+                params.in_thread,
+            )
+        },
+        || async {
+            let conn = connector_factory::build_outbound_connector(connection, store_path)?;
+            conn.reply(&reply_id, content.clone(), params.in_thread)
+                .await
+        },
+    )
+    .await?;
     Ok(OutboundResult::immediate(sent_id))
+}
+
+/// Send through the running daemon's connection when it has one, directly
+/// otherwise. The daemon serves every connection it runs (TG-09 / WA-16),
+/// so a CLI write shares the daemon's session (WhatsApp, Telegram) instead
+/// of opening a second one.
+///
+/// "A daemon holds the lock" does not mean "it serves this connection": it
+/// may have been started with `--connectors slack`, or the connection failed
+/// its start-up check under `--allow-broken`. When the
+/// endpoint is missing, refuses the connection, or does not know the
+/// connection, the daemon is not using that session, so the direct route is
+/// safe and is taken instead of failing.
+async fn via_daemon_or_direct<T, R, RF, D, DF>(
+    use_daemon: bool,
+    rpc: R,
+    direct: D,
+) -> anyhow::Result<T>
+where
+    R: FnOnce() -> RF,
+    RF: std::future::Future<Output = anyhow::Result<T>>,
+    D: FnOnce() -> DF,
+    DF: std::future::Future<Output = anyhow::Result<T>>,
+{
+    if use_daemon {
+        match rpc().await {
+            Ok(v) => return Ok(v),
+            Err(e) if daemon_does_not_serve(&e) => {
+                debug!(error = %e, "daemon does not serve this connection, sending directly");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    direct().await
+}
+
+/// RPC errors meaning the daemon does not serve the connection (as opposed
+/// to a send that failed): no endpoint, connection refused, or connection not
+/// registered.
+fn daemon_does_not_serve(e: &anyhow::Error) -> bool {
+    let msg = format!("{e:#}");
+    msg.contains("failed to connect to WhatsApp RPC")
+        // "no WhatsApp connection registered for" from daemons before WA-16.
+        || msg.contains("connection registered for")
 }
 
 /// Who a reply reaches, for the agent allow-lists: the original sender for
@@ -304,35 +366,34 @@ pub(crate) fn conversation_recipient(conv: &void_core::models::Conversation) -> 
     Recipient::new([conv.id.as_str(), conv.external_id.as_str()])
 }
 
-/// External id an immediate reply targets: the thread root for a threaded
-/// Slack reply, the message itself otherwise.
+/// External id an immediate reply targets: for Slack the bare `ts` (the
+/// thread root for a threaded reply), the message itself otherwise.
 fn reply_target_external_id(
     msg: &void_core::models::Message,
     connector_type: void_core::models::ConnectorType,
     in_thread: bool,
 ) -> &str {
-    if in_thread
-        && connector_type == void_core::models::ConnectorType::from_static(void_slack::CONNECTOR_ID)
-    {
+    if connector_type != void_core::models::ConnectorType::from_static(void_slack::CONNECTOR_ID) {
+        &msg.external_id
+    } else if in_thread {
         slack_thread_root_ts(msg)
     } else {
-        &msg.external_id
+        void_slack::connector::ids::message_ts(&msg.external_id)
     }
 }
 
 /// `ts` of the thread a Slack reply should land in.
 ///
 /// Slack requires `thread_ts` to be the parent's `ts`, never a reply's. Sync
-/// stores the parent as `reply_to_id` (`{connection_id}-{thread_ts}`), so a
+/// stores the parent as `reply_to_id` (`{connection_id}-{channel}-{thread_ts}`,
+/// or `{connection_id}-{thread_ts}` for rows stored before SLK-14), so a
 /// message that is itself a threaded reply resolves to its parent; anything
 /// else is (or starts) its own thread.
 fn slack_thread_root_ts(msg: &void_core::models::Message) -> &str {
     msg.reply_to_id
         .as_deref()
-        .and_then(|id| id.strip_prefix(msg.connection_id.as_str()))
-        .and_then(|rest| rest.strip_prefix('-'))
-        .filter(|ts| !ts.is_empty())
-        .unwrap_or(&msg.external_id)
+        .and_then(|id| void_slack::connector::ids::ts_from_row_id(id, &msg.connection_id))
+        .unwrap_or_else(|| void_slack::connector::ids::message_ts(&msg.external_id))
 }
 
 /// Edit a Slack message body via `chat.update`.
@@ -363,20 +424,13 @@ pub async fn edit(
 
     guard::check_recipients(cfg, &agent, "slack edit", &[conversation_recipient(&conv)])?;
 
-    let connection_filter = resolve_edit_connection_filter(params.connection, &msg.connection_id);
-    let connector = connector_factory::build_slack_connector(connection_filter, cfg)?;
+    // The message's own workspace unless told otherwise, so multi-workspace
+    // configs edit with the right token.
+    let connection = params.connection.unwrap_or(&msg.connection_id);
+    let connector = connector_factory::build_slack_connector(Some(connection), cfg)?;
     connector
         .edit_message(&conv.external_id, &msg.external_id, params.message)
         .await
-}
-
-/// Prefers an explicit connection filter; otherwise falls back to the
-/// message's own connection so multi-workspace configs edit with the right token.
-fn resolve_edit_connection_filter<'a>(
-    explicit: Option<&'a str>,
-    message_connection_id: &'a str,
-) -> Option<&'a str> {
-    explicit.or(Some(message_connection_id))
 }
 
 pub async fn forward(
@@ -404,23 +458,32 @@ pub async fn forward(
             )
         })?;
 
-    let conn = connector_factory::build_connector(connection, store_path)?;
-
-    let fwd_id = conn
-        .forward(
-            &msg.external_id,
-            &conv.external_id,
-            params.to,
-            void_core::connector::ForwardOptions {
-                comment: params.comment,
-                append_signature: params.signature,
-                signature_from: params.signature_from,
-                cc: params.cc,
-                bcc: params.bcc,
-            },
-        )
-        .await?;
-    Ok(fwd_id)
+    let options = void_core::connector::ForwardOptions {
+        comment: params.comment,
+        append_signature: params.signature,
+        signature_from: params.signature_from,
+        cc: params.cc,
+        bcc: params.bcc,
+    };
+    via_daemon_or_direct(
+        is_daemon_running(store_path),
+        || {
+            void_whatsapp::rpc::forward_message(
+                store_path,
+                &connection.id,
+                &msg.external_id,
+                &conv.external_id,
+                params.to,
+                options,
+            )
+        },
+        || async {
+            let conn = connector_factory::build_connector(connection, store_path)?;
+            conn.forward(&msg.external_id, &conv.external_id, params.to, options)
+                .await
+        },
+    )
+    .await
 }
 
 pub async fn archive(
@@ -469,6 +532,18 @@ pub fn mute(
         }
 
         for conv in matches {
+            // The mute lives in the connection's `ignore_conversations`: a
+            // conversation whose connection is not in this config cannot be
+            // (un)muted, and must not be reported as done.
+            if cfg.find_connection(&conv.connection_id).is_none() {
+                results.push(json!({
+                    "id": conv.id,
+                    "connection_id": conv.connection_id,
+                    "is_muted": conv.is_muted,
+                    "error": format!("connection '{}' is not in config.toml", conv.connection_id),
+                }));
+                continue;
+            }
             let changed = if mute {
                 cfg.add_ignore_conversation(&conv.connection_id, conv.external_id.clone())
             } else {
@@ -503,11 +578,123 @@ pub fn mute(
         }
     }
 
-    Ok(json!({ "data": results, "error": null }))
+    Ok(batch_envelope(results))
+}
+
+/// The account a reply (or any outbound action on an existing message) must
+/// use: the connection that received the message. Never another account of the
+/// same connector type, which would answer from the wrong number or workspace.
+pub(crate) fn connection_of_message<'c>(
+    cfg: &'c VoidConfig,
+    msg: &void_core::models::Message,
+) -> anyhow::Result<&'c void_core::config::ConnectionConfig> {
+    cfg.find_connection(&msg.connection_id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Connection '{}' of message {} is not in config.toml",
+            msg.connection_id,
+            msg.id
+        )
+    })
+}
+
+/// Account and connector-side recipient of a `send`.
+pub(crate) struct SendTarget<'c> {
+    pub connection: &'c void_core::config::ConnectionConfig,
+    pub to: String,
+}
+
+/// Pick the account and recipient of a `send`.
+///
+/// `--conversation` sends from the conversation's own account (`--connection`
+/// must agree with it). Otherwise the account is the first connection of the
+/// type, or the one named by `--connection`, and a `#name` recipient is looked
+/// up among that account's conversations only.
+pub(crate) fn resolve_send<'c>(
+    db: &Database,
+    cfg: &'c VoidConfig,
+    connector_type: &str,
+    explicit_connection: Option<&str>,
+    to: Option<&str>,
+    conversation: Option<&str>,
+) -> anyhow::Result<SendTarget<'c>> {
+    if let Some(conv_id) = conversation {
+        let conv = conversation_for_send(db, conv_id, connector_type)?;
+        if let Some(explicit) = explicit_connection {
+            if explicit != conv.connection_id {
+                anyhow::bail!(
+                    "Conversation {conv_id} belongs to connection '{}', not '{explicit}'",
+                    conv.connection_id
+                );
+            }
+        }
+        let connection = cfg.find_connection(&conv.connection_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Connection '{}' of conversation {conv_id} is not in config.toml",
+                conv.connection_id
+            )
+        })?;
+        return Ok(SendTarget {
+            connection,
+            to: conv.external_id,
+        });
+    }
+
+    let connection = cfg
+        .connections
+        .iter()
+        .find(|a| {
+            a.connector_type.as_str() == connector_type
+                && explicit_connection.is_none_or(|n| a.id == n)
+        })
+        .ok_or_else(|| anyhow::anyhow!("No {connector_type} connection found in config.toml"))?;
+    let to = to.ok_or_else(|| anyhow::anyhow!("Either --to or --conversation is required"))?;
+    let to = resolve_channel_name(db, to, connector_type, Some(&connection.id))?;
+    Ok(SendTarget { connection, to })
+}
+
+fn conversation_for_send(
+    db: &Database,
+    conv_id: &str,
+    connector_type: &str,
+) -> anyhow::Result<void_core::models::Conversation> {
+    let conv = db
+        .get_conversation(conv_id)?
+        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {conv_id}"))?;
+    if conv.connector != connector_type {
+        anyhow::bail!(
+            "Conversation {conv_id} belongs to connector {}, not {connector_type}",
+            conv.connector
+        );
+    }
+    Ok(conv)
+}
+
+/// Map `#name` to the external id of the conversation with that exact name,
+/// restricted to `connection_id` when given (two Slack workspaces can both have
+/// `#general`). Anything else, or an unknown name, is passed through.
+fn resolve_channel_name(
+    db: &Database,
+    to: &str,
+    connector_type: &str,
+    connection_id: Option<&str>,
+) -> anyhow::Result<String> {
+    let Some(name) = to.strip_prefix('#') else {
+        return Ok(to.to_string());
+    };
+    let found = db
+        .find_conversations_by_name_contains(name, Some(connector_type))?
+        .into_iter()
+        .find(|c| {
+            c.name.as_deref() == Some(name) && connection_id.is_none_or(|id| c.connection_id == id)
+        });
+    Ok(found
+        .map(|c| c.external_id)
+        .unwrap_or_else(|| to.to_string()))
 }
 
 /// Resolve `#channel-name` to a channel ID using the local database, or map a
 /// void conversation id to its connector external id when `--conversation` is used.
+#[cfg(test)]
 pub fn resolve_send_target(
     db: &Database,
     to: Option<&str>,
@@ -515,29 +702,10 @@ pub fn resolve_send_target(
     connector_type: &str,
 ) -> anyhow::Result<String> {
     if let Some(conv_id) = conversation {
-        let conv = db
-            .get_conversation(conv_id)?
-            .ok_or_else(|| anyhow::anyhow!("Conversation not found: {conv_id}"))?;
-        if conv.connector != connector_type {
-            anyhow::bail!(
-                "Conversation {conv_id} belongs to connector {}, not {connector_type}",
-                conv.connector
-            );
-        }
-        return Ok(conv.external_id);
+        return Ok(conversation_for_send(db, conv_id, connector_type)?.external_id);
     }
-
     let to = to.ok_or_else(|| anyhow::anyhow!("Either --to or --conversation is required"))?;
-
-    if !to.starts_with('#') {
-        return Ok(to.to_string());
-    }
-    let name = &to[1..];
-    if let Some(conv) = db.find_conversation_by_name(name, connector_type)? {
-        Ok(conv.external_id)
-    } else {
-        Ok(to.to_string())
-    }
+    resolve_channel_name(db, to, connector_type, None)
 }
 
 fn archive_bulk_before(
@@ -545,8 +713,7 @@ fn archive_bulk_before(
     date_str: &str,
     connector: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let before_ts = parse_date_to_ts_utc(date_str)
-        .ok_or_else(|| anyhow::anyhow!("invalid date \"{date_str}\", expected YYYY-MM-DD"))?;
+    let before_ts = crate::commands::time_args::range_start(date_str, "--before")?;
 
     let connector_filter = resolve_connector_filter(connector)?;
 
@@ -564,17 +731,17 @@ async fn archive_by_ids(
     store_path: &Path,
     message_ids: &[String],
 ) -> anyhow::Result<Value> {
-    let mut connectors: HashMap<String, std::sync::Arc<dyn Connector>> = HashMap::new();
+    let mut connectors = ConnectorCache::default();
     let mut results = Vec::new();
 
     for message_id in message_ids {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
-            Err(_) => {
+            Err(e) => {
                 results.push(json!({
                     "message_id": message_id,
                     "is_archived": false,
-                    "error": "message not found",
+                    "error": e.to_string(),
                 }));
                 continue;
             }
@@ -592,27 +759,15 @@ async fn archive_by_ids(
             }
         };
 
-        let connector_key = format!("{}:{}", msg.connector, msg.connection_id);
-        if !connectors.contains_key(&connector_key) {
-            if let Some(connection) = cfg
-                .find_connection(&msg.connection_id)
-                .or_else(|| cfg.find_connection_by_connector(&msg.connector))
-            {
-                if let Ok(c) = connector_factory::build_connector(connection, store_path) {
-                    connectors.insert(connector_key.clone(), c);
-                }
-            }
-        }
-
         let archived = db.mark_message_archived_with_context(&msg.id)?;
         // An explicit archive ends any snooze (and its resurfaced flag).
         db.delete_snooze_for_message(&msg)?;
 
-        let remote_synced = match connectors.get(&connector_key) {
-            Some(conn) => {
+        let remote_error = match connectors.get(cfg, store_path, &msg) {
+            Ok(conn) => {
                 sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived).await?
             }
-            None => false,
+            Err(e) => Some(e),
         };
 
         if archived.is_empty() {
@@ -625,37 +780,70 @@ async fn archive_by_ids(
             }
         }
 
-        results.push(json!({
+        let mut row = json!({
             "message_id": message_id,
             "is_archived": true,
             // Rows newly archived by this call: the message plus its context
             // siblings. Zero means it was already archived.
             "archived_count": archived.len(),
-            "remote_synced": remote_synced,
-        }));
+            "remote_synced": remote_error.is_none(),
+        });
+        if let Some(e) = remote_error {
+            row["remote_error"] = json!(e);
+        }
+        results.push(row);
     }
 
-    Ok(json!({ "data": results, "error": null }))
+    Ok(batch_envelope(results))
 }
 
-/// Connector for `msg`, built once per connection and cached in `cache`.
-fn connector_for_message(
-    cache: &mut HashMap<String, Option<std::sync::Arc<dyn Connector>>>,
-    cfg: &VoidConfig,
-    store_path: &Path,
-    msg: &void_core::models::Message,
-) -> Option<std::sync::Arc<dyn Connector>> {
-    let key = format!("{}:{}", msg.connector, msg.connection_id);
-    cache
-        .entry(key)
-        .or_insert_with(|| {
-            cfg.find_connection(&msg.connection_id)
-                .or_else(|| cfg.find_connection_by_connector(&msg.connector))
-                .and_then(|connection| {
-                    connector_factory::build_connector(connection, store_path).ok()
-                })
-        })
-        .clone()
+/// Envelope of a batch write (`archive`, `snooze`, `unsnooze`, `mute`): one
+/// row per item in `data`, and a top-level `error` when any item failed
+/// (`error`) or could not be applied on the service (`remote_error`), so a
+/// caller checking `error` or the exit code sees it.
+pub(crate) fn batch_envelope(results: Vec<Value>) -> Value {
+    let has = |r: &Value, key: &str| r.get(key).is_some_and(|v| !v.is_null());
+    let total = results.len();
+    let failed = results.iter().filter(|r| has(r, "error")).count();
+    let remote = results.iter().filter(|r| has(r, "remote_error")).count();
+    let mut problems = Vec::new();
+    if failed > 0 {
+        problems.push(format!("{failed} of {total} item(s) failed"));
+    }
+    if remote > 0 {
+        problems.push(format!(
+            "{remote} of {total} item(s) not updated on the remote service"
+        ));
+    }
+    let error = if problems.is_empty() {
+        Value::Null
+    } else {
+        json!(problems.join("; "))
+    };
+    json!({ "data": results, "error": error })
+}
+
+/// Connectors for remote updates of stored messages, built once per
+/// connection. A message is only ever updated through its own connection.
+#[derive(Default)]
+struct ConnectorCache(HashMap<String, Result<std::sync::Arc<dyn Connector>, String>>);
+
+impl ConnectorCache {
+    fn get(
+        &mut self,
+        cfg: &VoidConfig,
+        store_path: &Path,
+        msg: &void_core::models::Message,
+    ) -> Result<std::sync::Arc<dyn Connector>, String> {
+        self.0
+            .entry(msg.connection_id.clone())
+            .or_insert_with(|| {
+                let connection = connection_of_message(cfg, msg).map_err(|e| e.to_string())?;
+                connector_factory::build_connector(connection, store_path)
+                    .map_err(|e| format!("cannot build the {} connector: {e}", msg.connector))
+            })
+            .clone()
+    }
 }
 
 fn iso8601(ts: i64) -> Value {
@@ -691,17 +879,17 @@ pub async fn snooze(
         anyhow::bail!("--until must be in the future");
     }
 
-    let mut connectors = HashMap::new();
+    let mut connectors = ConnectorCache::default();
     let mut results = Vec::new();
 
     for message_id in message_ids {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
-            Err(_) => {
+            Err(e) => {
                 results.push(json!({
                     "message_id": message_id,
                     "is_snoozed": false,
-                    "error": "message not found",
+                    "error": e.to_string(),
                 }));
                 continue;
             }
@@ -718,27 +906,31 @@ pub async fn snooze(
         // Archive first, then record the snooze: the daemon ends a snooze as
         // soon as a message of its group is unarchived.
         let archived = db.mark_message_archived_with_context(&msg.id)?;
-        let remote_synced = match connector_for_message(&mut connectors, cfg, store_path, &msg) {
-            Some(conn) => {
+        let remote_error = match connectors.get(cfg, store_path, &msg) {
+            Ok(conn) => {
                 sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived).await?
             }
-            None => false,
+            Err(e) => Some(e),
         };
         let snooze = db.snooze_message(&msg, now, until_ts)?;
 
-        results.push(json!({
+        let mut row = json!({
             "message_id": message_id,
             "is_snoozed": true,
             "snoozed_until": iso8601(snooze.snoozed_until),
             "archived_count": archived.len(),
-            "remote_synced": remote_synced,
-        }));
+            "remote_synced": remote_error.is_none(),
+        });
+        if let Some(e) = remote_error {
+            row["remote_error"] = json!(e);
+        }
+        results.push(row);
     }
 
     if results.iter().any(|r| r["is_snoozed"] == true) {
         warn_if_no_daemon(store_path);
     }
-    Ok(json!({ "data": results, "error": null }))
+    Ok(batch_envelope(results))
 }
 
 /// Put snoozed messages back in the inbox now and forget their snooze.
@@ -752,17 +944,17 @@ pub async fn unsnooze(
         anyhow::bail!("at least one message ID is required");
     }
 
-    let mut connectors = HashMap::new();
+    let mut connectors = ConnectorCache::default();
     let mut results = Vec::new();
 
     for message_id in message_ids {
         let msg = match resolve_message(db, message_id) {
             Ok(m) => m,
-            Err(_) => {
+            Err(e) => {
                 results.push(json!({
                     "message_id": message_id,
                     "is_snoozed": false,
-                    "error": "message not found",
+                    "error": e.to_string(),
                 }));
                 continue;
             }
@@ -776,32 +968,37 @@ pub async fn unsnooze(
             continue;
         };
 
-        let remote_synced = match (
-            connector_for_message(&mut connectors, cfg, store_path, &msg),
+        let remote_error = match (
+            connectors.get(cfg, store_path, &msg),
             db.get_conversation(&snooze.conversation_id)?,
         ) {
-            (Some(conn), Some(conv)) => {
+            (Ok(conn), Some(conv)) => {
                 match conn.unarchive(&msg.external_id, &conv.external_id).await {
-                    Ok(()) => true,
+                    Ok(()) => None,
                     Err(e) => {
                         warn!(message_id = %msg.id, error = %e, "remote unarchive failed");
-                        false
+                        Some(format!("remote unarchive failed: {e}"))
                     }
                 }
             }
-            _ => false,
+            (Err(e), _) => Some(e),
+            (Ok(_), None) => Some("conversation not found".to_string()),
         };
         let unarchived = db.cancel_snooze(&snooze)?;
 
-        results.push(json!({
+        let mut row = json!({
             "message_id": message_id,
             "is_snoozed": false,
             "unarchived_count": unarchived,
-            "remote_synced": remote_synced,
-        }));
+            "remote_synced": remote_error.is_none(),
+        });
+        if let Some(e) = remote_error {
+            row["remote_error"] = json!(e);
+        }
+        results.push(row);
     }
 
-    Ok(json!({ "data": results, "error": null }))
+    Ok(batch_envelope(results))
 }
 
 /// Active snoozes, soonest wake-up first: each entry is the snoozed message
@@ -809,7 +1006,7 @@ pub async fn unsnooze(
 pub fn list_snoozes(db: &Database) -> anyhow::Result<Value> {
     let mut data = Vec::new();
     for snooze in db.list_active_snoozes()? {
-        let mut entry = match db.get_message(&snooze.message_id)? {
+        let mut entry = match db.get_message_exact(&snooze.message_id)? {
             Some(msg) => serde_json::to_value(&msg)?,
             None => json!({
                 "id": snooze.message_id,
@@ -830,21 +1027,23 @@ pub fn list_snoozes(db: &Database) -> anyhow::Result<Value> {
 
 /// Push an archive to the remote service for every row that was just archived,
 /// grouped by conversation so connectors with a bulk endpoint issue one call per
-/// conversation instead of one per message. Returns whether every call succeeded.
+/// conversation instead of one per message. Returns the remote error, if
+/// any call failed.
 async fn sync_remote_archive(
     db: &Database,
     conn: &dyn Connector,
     msg: &void_core::models::Message,
     conv_external_id: &str,
     archived: &[void_core::models::Message],
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<String>> {
     if archived.is_empty() {
         // Nothing newly archived: still push the resolved message so remote
         // state converges even when the local row was already archived.
         return Ok(conn
             .archive(&msg.external_id, conv_external_id)
             .await
-            .is_ok());
+            .err()
+            .map(|e| format!("remote archive failed: {e}")));
     }
 
     let mut conv_ext_cache: HashMap<String, String> = HashMap::new();
@@ -868,83 +1067,63 @@ async fn sync_remote_archive(
             .push(archived_msg.external_id.as_str());
     }
 
-    let mut synced = true;
+    let mut errors = Vec::new();
     for (peer_conv_ext, external_ids) in &by_conversation {
         if let Err(e) = conn.archive_batch(external_ids, peer_conv_ext).await {
             warn!(conversation = %peer_conv_ext, error = %e, "remote archive failed");
-            synced = false;
+            errors.push(e.to_string());
         }
     }
-    Ok(synced)
+    Ok((!errors.is_empty()).then(|| format!("remote archive failed: {}", errors.join("; "))))
 }
 
-async fn run_slack_scheduled_send(
+/// `--at` schedules a plain Slack text message: refuse the options it would
+/// otherwise drop silently.
+fn reject_unschedulable(
+    file: Option<&str>,
+    subject: Option<&str>,
+    cc: Option<&str>,
+    bcc: Option<&str>,
+) -> anyhow::Result<()> {
+    for (flag, value) in [
+        ("--file", file),
+        ("--subject", subject),
+        ("--cc", cc),
+        ("--bcc", bcc),
+    ] {
+        if value.is_some() {
+            anyhow::bail!("{flag} cannot be combined with --at (Slack schedules text only)");
+        }
+    }
+    Ok(())
+}
+
+/// Thread a scheduled reply lands in: the thread root with `--in-thread`, the
+/// channel otherwise (as an immediate reply does).
+fn scheduled_thread_ts(msg: &void_core::models::Message, in_thread: bool) -> Option<&str> {
+    in_thread.then(|| slack_thread_root_ts(msg))
+}
+
+/// Schedule a Slack message with the connection's own client (`send --at`,
+/// `reply --at` and `slack schedule`).
+pub(crate) async fn schedule_slack(
+    cfg: &VoidConfig,
     connection: &void_core::config::ConnectionConfig,
+    store_path: &Path,
     channel: &str,
+    thread_ts: Option<&str>,
     message: &str,
     at_str: &str,
 ) -> anyhow::Result<(String, i64)> {
     use crate::commands::slack::parse_schedule_time;
 
     let post_at = parse_schedule_time(at_str)?;
-    let now = chrono::Utc::now().timestamp();
-    if post_at <= now {
+    if post_at <= chrono::Utc::now().timestamp() {
         anyhow::bail!("Scheduled time must be in the future.");
     }
-
-    let user_token = void_core::config::settings_string(&connection.settings, "user_token")
-        .ok_or_else(|| anyhow::anyhow!("missing user_token"))?;
-    let app_token = void_core::config::settings_string(&connection.settings, "app_token")
-        .ok_or_else(|| anyhow::anyhow!("missing app_token"))?;
-
-    let connector = void_slack::connector::SlackConnector::new(
-        &connection.id,
-        &user_token,
-        &app_token,
-        None,
-        None,
-        std::env::temp_dir().as_path(),
-        None,
-    )?;
-
+    let connector = connectors::build_slack(connection, store_path, &cfg.sync)?;
     let id = connector
-        .schedule_message(channel, message, post_at, None)
-        .await?;
-    Ok((id, post_at))
-}
-
-async fn run_slack_scheduled_reply(
-    connection: &void_core::config::ConnectionConfig,
-    channel_id: &str,
-    thread_ts: &str,
-    message: &str,
-    at_str: &str,
-) -> anyhow::Result<(String, i64)> {
-    use crate::commands::slack::parse_schedule_time;
-
-    let post_at = parse_schedule_time(at_str)?;
-    let now = chrono::Utc::now().timestamp();
-    if post_at <= now {
-        anyhow::bail!("Scheduled time must be in the future.");
-    }
-
-    let user_token = void_core::config::settings_string(&connection.settings, "user_token")
-        .ok_or_else(|| anyhow::anyhow!("missing user_token"))?;
-    let app_token = void_core::config::settings_string(&connection.settings, "app_token")
-        .ok_or_else(|| anyhow::anyhow!("missing app_token"))?;
-
-    let connector = void_slack::connector::SlackConnector::new(
-        &connection.id,
-        &user_token,
-        &app_token,
-        None,
-        None,
-        std::env::temp_dir().as_path(),
-        None,
-    )?;
-
-    let id = connector
-        .schedule_message(channel_id, message, post_at, Some(thread_ts))
+        .schedule_message(channel, message, post_at, thread_ts)
         .await?;
     Ok((id, post_at))
 }
@@ -1102,6 +1281,29 @@ mod tests {
         assert_eq!(slack_thread_root_ts(&msg), "1700000005.000200");
     }
 
+    /// SLK-14: messages stored as `channel:ts` (with a `{conn}-{channel}-{ts}`
+    /// parent) resolve to bare Slack ts values.
+    #[test]
+    fn slack_ids_in_channel_ts_format_resolve_to_bare_ts() {
+        let mut msg = stub_message(
+            "test-slack-C1-1700000005.000200",
+            "c1",
+            "C1:1700000005.000200",
+        );
+        let slack = ConnectorType::from_static(void_slack::CONNECTOR_ID);
+        assert_eq!(slack_thread_root_ts(&msg), "1700000005.000200");
+        assert_eq!(
+            reply_target_external_id(&msg, slack, false),
+            "1700000005.000200"
+        );
+        msg.reply_to_id = Some("test-slack-C1-1700000000.000100".into());
+        assert_eq!(slack_thread_root_ts(&msg), "1700000000.000100");
+        assert_eq!(
+            reply_target_external_id(&msg, slack, true),
+            "1700000000.000100"
+        );
+    }
+
     #[test]
     fn reply_target_external_id_uses_thread_root_only_for_slack_in_thread() {
         let mut msg = stub_message("test-slack-1700000005.000200", "c1", "1700000005.000200");
@@ -1123,22 +1325,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_edit_connection_filter_falls_back_to_message_connection() {
-        assert_eq!(
-            resolve_edit_connection_filter(None, "workspace-b"),
-            Some("workspace-b")
-        );
-    }
-
-    #[test]
-    fn resolve_edit_connection_filter_prefers_explicit_connection() {
-        assert_eq!(
-            resolve_edit_connection_filter(Some("workspace-a"), "workspace-b"),
-            Some("workspace-a")
-        );
-    }
-
     #[tokio::test]
     async fn sync_remote_archive_groups_siblings_by_conversation() {
         let db = test_db();
@@ -1152,11 +1338,11 @@ mod tests {
             stub_message("m3", "c2", "ts-3"),
         ];
 
-        let synced = sync_remote_archive(&db, &conn, &archived[0], "C111", &archived)
+        let error = sync_remote_archive(&db, &conn, &archived[0], "C111", &archived)
             .await
             .expect("sync");
 
-        assert!(synced);
+        assert_eq!(error, None);
         assert!(conn.singles.lock().unwrap().is_empty());
         let mut batches = conn.batches.lock().unwrap().clone();
         batches.sort();
@@ -1180,11 +1366,11 @@ mod tests {
         let conn = RecordingConnector::new();
         let msg = stub_message("m1", "c1", "ts-1");
 
-        let synced = sync_remote_archive(&db, &conn, &msg, "C111", &[])
+        let error = sync_remote_archive(&db, &conn, &msg, "C111", &[])
             .await
             .expect("sync");
 
-        assert!(synced);
+        assert_eq!(error, None);
         assert!(conn.batches.lock().unwrap().is_empty());
         assert_eq!(
             *conn.singles.lock().unwrap(),
@@ -1231,6 +1417,192 @@ mod tests {
         let db = test_db();
         let target = resolve_send_target(&db, Some("33600000000"), None, "whatsapp").unwrap();
         assert_eq!(target, "33600000000");
+    }
+
+    fn two_account_config() -> VoidConfig {
+        VoidConfig::parse(
+            r#"
+[[connections]]
+id = "wa-perso"
+type = "whatsapp"
+
+[[connections]]
+id = "wa-work"
+type = "whatsapp"
+
+[[connections]]
+id = "slack-a"
+type = "slack"
+
+[[connections]]
+id = "slack-b"
+type = "slack"
+"#,
+        )
+        .expect("config")
+    }
+
+    fn seed_conv(db: &Database, id: &str, connection_id: &str, connector: &str, name: &str) {
+        db.upsert_conversation(&Conversation {
+            id: id.into(),
+            connection_id: connection_id.into(),
+            connector: connector.into(),
+            external_id: format!("ext-{id}"),
+            name: Some(name.into()),
+            kind: ConversationKind::Group,
+            last_message_at: None,
+            unread_count: 0,
+            is_muted: false,
+            metadata: None,
+        })
+        .expect("seed conversation");
+    }
+
+    #[test]
+    fn reply_uses_the_account_that_received_the_message() {
+        let cfg = two_account_config();
+        let mut msg = make_message("m1", "c1", "wa-work", "hi", 0);
+        msg.connector = "whatsapp".into();
+        assert_eq!(connection_of_message(&cfg, &msg).unwrap().id, "wa-work");
+
+        msg.connection_id = "wa-gone".into();
+        let err = connection_of_message(&cfg, &msg).unwrap_err().to_string();
+        assert!(err.contains("wa-gone"), "{err}");
+    }
+
+    #[test]
+    fn send_conversation_uses_the_conversation_account() {
+        let db = test_db();
+        let cfg = two_account_config();
+        seed_conv(&db, "wa-work-chat", "wa-work", "whatsapp", "Team");
+
+        let target = resolve_send(&db, &cfg, "whatsapp", None, None, Some("wa-work-chat")).unwrap();
+        assert_eq!(target.connection.id, "wa-work");
+        assert_eq!(target.to, "ext-wa-work-chat");
+
+        let err = resolve_send(
+            &db,
+            &cfg,
+            "whatsapp",
+            Some("wa-perso"),
+            None,
+            Some("wa-work-chat"),
+        )
+        .err()
+        .expect("contradicting --connection is refused")
+        .to_string();
+        assert!(err.contains("wa-work"), "{err}");
+    }
+
+    #[test]
+    fn send_channel_name_is_resolved_in_the_chosen_workspace() {
+        let db = test_db();
+        let cfg = two_account_config();
+        seed_conv(&db, "a-general", "slack-a", "slack", "general");
+        seed_conv(&db, "b-general", "slack-b", "slack", "general");
+
+        let target =
+            resolve_send(&db, &cfg, "slack", Some("slack-b"), Some("#general"), None).unwrap();
+        assert_eq!(target.connection.id, "slack-b");
+        assert_eq!(target.to, "ext-b-general");
+
+        let target = resolve_send(&db, &cfg, "slack", None, Some("#general"), None).unwrap();
+        assert_eq!(target.connection.id, "slack-a");
+        assert_eq!(target.to, "ext-a-general");
+    }
+
+    #[test]
+    fn scheduled_send_refuses_options_it_would_drop() {
+        let db = test_db();
+        let cfg = VoidConfig::parse(
+            "[[connections]]\nid = \"slack-a\"\ntype = \"slack\"\nuser_token = \"xoxp-1\"\napp_token = \"xapp-1\"\n",
+        )
+        .unwrap();
+        let params = |file, cc| SendParams {
+            to: Some("C123"),
+            conversation: None,
+            via: "slack",
+            connection: None,
+            message: "report",
+            subject: None,
+            signature: false,
+            signature_from: None,
+            cc,
+            bcc: None,
+            file,
+            at: Some("2999-01-01 09:00"),
+        };
+        let store = std::env::temp_dir();
+        let err = run(send(&db, &cfg, &store, params(Some("q3.pdf"), None)))
+            .err()
+            .expect("--file with --at is refused")
+            .to_string();
+        assert!(err.contains("--file cannot be combined with --at"), "{err}");
+        let err = run(send(&db, &cfg, &store, params(None, Some("x@y.z"))))
+            .err()
+            .expect("--cc with --at is refused")
+            .to_string();
+        assert!(err.contains("--cc"), "{err}");
+    }
+
+    #[test]
+    fn scheduled_reply_threads_only_with_in_thread() {
+        let mut msg = stub_message("test-slack-1700000005.000200", "c1", "1700000005.000200");
+        msg.reply_to_id = Some("test-slack-1700000000.000100".into());
+        assert_eq!(scheduled_thread_ts(&msg, false), None);
+        assert_eq!(scheduled_thread_ts(&msg, true), Some("1700000000.000100"));
+    }
+
+    #[test]
+    fn whatsapp_send_falls_back_when_the_daemon_has_no_endpoint() {
+        // The real client error for a store whose daemon serves no socket.
+        let store = tempfile::tempdir().unwrap();
+        let content = MessageContent::Text {
+            body: "hi".into(),
+            subject: None,
+            append_signature: false,
+            signature_from: None,
+            cc: None,
+            bcc: None,
+        };
+        let id = run(via_daemon_or_direct(
+            true,
+            || void_whatsapp::rpc::send_message(store.path(), "wa", "336", content.clone()),
+            || async { Ok("direct-id".to_string()) },
+        ))
+        .unwrap();
+        assert_eq!(id, "direct-id");
+
+        // Not registered in the daemon: also direct.
+        let id = run(via_daemon_or_direct(
+            true,
+            || async { anyhow::bail!("no WhatsApp connection registered for 'wa'") },
+            || async { Ok("direct-id".to_string()) },
+        ))
+        .unwrap();
+        assert_eq!(id, "direct-id");
+
+        // A real send failure from the daemon is not retried directly (that
+        // would open a second session next to the daemon's).
+        let err = run(via_daemon_or_direct::<String, _, _, _, _>(
+            true,
+            || async { anyhow::bail!("recipient not on WhatsApp") },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("recipient"));
+    }
+
+    #[test]
+    fn outbound_envelope_shape() {
+        let sent = OutboundResult::immediate("m1".into()).envelope();
+        assert_eq!(sent["data"]["id"], "m1");
+        assert_eq!(sent["data"]["message_id"], "m1");
+        assert_eq!(sent["data"]["status"], "sent");
+        assert_eq!(sent["error"], Value::Null);
+        let scheduled = OutboundResult::scheduled("Q1".into(), 1_900_000_000).envelope();
+        assert_eq!(scheduled["data"]["status"], "scheduled");
+        assert_eq!(scheduled["data"]["scheduled_at"], "2030-03-17T17:46:40Z");
     }
 
     #[test]
@@ -1298,7 +1670,9 @@ mod tests {
 
         let until = chrono::Utc::now().timestamp() + 60;
         let value = run(snooze(&db, &cfg, &store, &["nope".to_string()], until)).unwrap();
-        assert_eq!(value["data"][0]["error"], "message not found");
+        let err = value["data"][0]["error"].as_str().unwrap();
+        assert!(err.contains("not found"), "{err}");
+        assert_eq!(value["error"], "1 of 1 item(s) failed");
     }
 
     #[test]
@@ -1320,6 +1694,57 @@ mod tests {
 
         let value = run(unsnooze(&db, &cfg, &store, &["m1".to_string()])).unwrap();
         assert_eq!(value["data"][0]["error"], "message is not snoozed");
+    }
+
+    /// DB-05: an id read back from the database is looked up exactly. A
+    /// snooze whose message is gone must not list `acct-100` for `100`.
+    #[test]
+    fn list_snoozes_does_not_suffix_match_the_snoozed_id() {
+        let db = test_db();
+        seed_conversation(&db, "c1", "C1");
+        let other = stub_message("acct-100", "c1", "x");
+        db.upsert_message(&other).unwrap();
+        let gone = stub_message("100", "c1", "y");
+        let now = chrono::Utc::now().timestamp();
+        db.snooze_message(&gone, now, now + 3_600).unwrap();
+
+        let listed = list_snoozes(&db).unwrap();
+        let entry = &listed["data"][0];
+        assert_eq!(entry["id"], "100", "{entry}");
+        assert!(
+            entry.get("body").is_none(),
+            "not the other message: {entry}"
+        );
+    }
+
+    #[test]
+    fn mute_reports_conversations_of_unknown_connections() {
+        let db = test_db();
+        seed_conversation(&db, "c1", "C1"); // connection "test-slack"
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let mut cfg = VoidConfig::default();
+        cfg.save(&config_path).unwrap();
+
+        let value = mute(
+            &db,
+            &mut cfg,
+            &config_path,
+            MuteParams {
+                targets: &["c1".to_string()],
+                unmute: false,
+                connection: None,
+                connector: None,
+            },
+        )
+        .unwrap();
+        let row = &value["data"][0];
+        assert_eq!(row["is_muted"], false, "{row}");
+        assert!(
+            row["error"].as_str().unwrap().contains("test-slack"),
+            "{row}"
+        );
+        assert!(!db.get_conversation("c1").unwrap().unwrap().is_muted);
     }
 
     #[test]

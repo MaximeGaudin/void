@@ -47,47 +47,47 @@ pub struct Message {
     pub context: Option<Vec<Message>>,
 }
 
-/// Remove messages that already appear in another message's context to avoid duplication.
-/// For each context group, the most recent message in the top-level list is the anchor;
-/// all other messages from that group are removed.
-///
-/// NOTE: This in-memory dedup is superseded by SQL-level context dedup in queries
-/// (see `DEDUP_CONTEXT_CLAUSE` in `db::messages`). Retained for unit tests.
-#[cfg(test)]
-pub(crate) fn dedup_context_messages(messages: Vec<Message>) -> Vec<Message> {
-    use std::collections::{HashMap, HashSet};
-
-    let mut best_per_context: HashMap<String, (i64, String)> = HashMap::new();
-    for msg in &messages {
-        if let Some(ctx_id) = &msg.context_id {
-            if msg.context.is_some() {
-                let entry = best_per_context
-                    .entry(ctx_id.clone())
-                    .or_insert((0, String::new()));
-                if msg.timestamp > entry.0 {
-                    *entry = (msg.timestamp, msg.id.clone());
-                }
-            }
+impl Message {
+    /// A message with its identity set and every other field empty: no
+    /// sender, no body, not archived or saved, `timestamp` and `synced_at`
+    /// = now. Connectors fill in the rest with struct-update syntax:
+    ///
+    /// ```
+    /// # use void_core::models::Message;
+    /// let msg = Message {
+    ///     sender: "alice".into(),
+    ///     body: Some("hello".into()),
+    ///     ..Message::new("hackernews", "hn", "hn-feed", "hn-42", "hackernews_hn_42")
+    /// };
+    /// assert!(!msg.is_archived);
+    /// ```
+    pub fn new(
+        connector: impl Into<String>,
+        connection_id: impl Into<String>,
+        conversation_id: impl Into<String>,
+        id: impl Into<String>,
+        external_id: impl Into<String>,
+    ) -> Self {
+        let now = chrono::Utc::now().timestamp();
+        Self {
+            id: id.into(),
+            conversation_id: conversation_id.into(),
+            connection_id: connection_id.into(),
+            connector: connector.into(),
+            external_id: external_id.into(),
+            sender: String::new(),
+            sender_name: None,
+            sender_avatar_url: None,
+            body: None,
+            timestamp: now,
+            synced_at: Some(now),
+            is_archived: false,
+            is_saved: false,
+            reply_to_id: None,
+            media_type: None,
+            metadata: None,
+            context_id: None,
+            context: None,
         }
     }
-
-    if best_per_context.is_empty() {
-        return messages;
-    }
-
-    let mut removable: HashSet<String> = HashSet::new();
-    for msg in &messages {
-        if let Some(ctx_id) = &msg.context_id {
-            if let Some((_, anchor_id)) = best_per_context.get(ctx_id) {
-                if msg.id != *anchor_id {
-                    removable.insert(msg.id.clone());
-                }
-            }
-        }
-    }
-
-    messages
-        .into_iter()
-        .filter(|m| !removable.contains(&m.id))
-        .collect()
 }

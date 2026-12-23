@@ -20,13 +20,16 @@ pub enum GmailCommand {
     Label(LabelModifyArgs),
     /// Batch modify labels on multiple messages
     BatchModify(BatchModifyArgs),
-    /// List drafts
+    /// List drafts (hidden: `void gmail draft list`)
+    #[command(hide = true)]
     Drafts(DraftsArgs),
-    /// Draft management (create, update, delete)
+    /// Drafts: list, create, update, delete
     Draft(DraftCommand),
-    /// Download an attachment
+    /// Download an attachment by id (hidden: use `void download <id> --index N`)
+    #[command(hide = true)]
     Attachment(AttachmentArgs),
-    /// Forward a message to another recipient
+    /// Forward a message (hidden alias of `void forward`)
+    #[command(hide = true)]
     Forward(ForwardArgs),
 }
 
@@ -34,8 +37,8 @@ pub enum GmailCommand {
 pub struct SearchArgs {
     /// Gmail search query (e.g. "newer_than:7d", "from:alice@example.com")
     pub query: String,
-    /// Max results to return
-    #[arg(long, default_value = "20")]
+    /// Maximum number of results to return
+    #[arg(short = 'n', long = "limit", alias = "max", default_value = "20")]
     pub max: u32,
     /// Skip the local store and hit the Gmail API for every message.
     ///
@@ -103,10 +106,10 @@ pub struct BatchModifyArgs {
     pub connection: Option<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, PartialEq, Eq, Args)]
 pub struct DraftsArgs {
-    /// Max results (paginates past Gmail's 500-per-page limit)
-    #[arg(long, default_value = "20")]
+    /// Maximum number of results (paginates past Gmail's 500-per-page limit)
+    #[arg(short = 'n', long = "limit", alias = "max", default_value = "20")]
     pub max: u32,
     /// Only drafts matching this Gmail query (e.g. "to:alice", "subject:invoice")
     #[arg(long, short = 'q')]
@@ -128,6 +131,8 @@ pub struct DraftCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum DraftAction {
+    /// List drafts
+    List(DraftsArgs),
     /// Create a new draft
     Create(DraftCreateArgs),
     /// Update an existing draft
@@ -151,7 +156,7 @@ pub struct DraftCreateArgs {
     #[arg(long)]
     pub subject: String,
     /// Email body
-    #[arg(long)]
+    #[arg(long = "message", alias = "body")]
     pub body: String,
     /// File to attach. Repeat to attach several files (`--file a.pdf --file b.png`).
     #[arg(long)]
@@ -188,7 +193,7 @@ pub struct DraftUpdateArgs {
     #[arg(long)]
     pub subject: String,
     /// Email body
-    #[arg(long)]
+    #[arg(long = "message", alias = "body")]
     pub body: String,
     /// File to attach. Repeat to attach several files. Replaces the draft's existing
     /// attachments; without it they are kept.
@@ -258,4 +263,28 @@ pub struct AttachmentArgs {
     /// Gmail connection to use
     #[arg(long)]
     pub connection: Option<String>,
+}
+
+impl ForwardArgs {
+    /// The `void forward` command this hidden alias stands for.
+    pub fn generic(&self) -> crate::commands::forward::ForwardArgs {
+        let split = |list: &Option<String>| -> Vec<String> {
+            list.iter()
+                .flat_map(|s| s.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        crate::commands::forward::ForwardArgs {
+            message_id: self.message_id.clone(),
+            to: self.to.clone(),
+            comment: self.comment.clone(),
+            signature: self.signature,
+            signature_from: self.signature_from.clone(),
+            cc: split(&self.cc),
+            bcc: split(&self.bcc),
+            connection: self.connection.clone(),
+        }
+    }
 }

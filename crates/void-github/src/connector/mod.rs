@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::models::{ConnectorType, HealthStatus};
+use void_core::poll::PollHealth;
 
 use crate::CONNECTOR_ID;
 
@@ -15,6 +16,7 @@ pub struct GitHubConnector {
     token: String,
     username: String,
     poll_interval_secs: u64,
+    health: PollHealth,
 }
 
 impl GitHubConnector {
@@ -29,6 +31,7 @@ impl GitHubConnector {
             token,
             username,
             poll_interval_secs,
+            health: PollHealth::new(),
         }
     }
 }
@@ -60,8 +63,9 @@ impl Connector for GitHubConnector {
         sync::run_sync(
             &db,
             &self.config_id,
-            &self.token,
+            &crate::api::GitHubClient::new(&self.token),
             self.poll_interval_secs,
+            self.health.clone(),
             cancel,
         )
         .await
@@ -69,36 +73,25 @@ impl Connector for GitHubConnector {
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
         let client = crate::api::GitHubClient::new(&self.token);
-        match client.current_user().await {
-            Ok(user) => Ok(HealthStatus {
-                connection_id: self.config_id.clone(),
-                connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                ok: true,
-                message: format!("Authenticated as @{}", user.login),
-                last_sync: None,
-                message_count: None,
-            }),
-            Err(e) => Ok(HealthStatus {
-                connection_id: self.config_id.clone(),
-                connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                ok: false,
-                message: e.to_string(),
-                last_sync: None,
-                message_count: None,
-            }),
-        }
-    }
-
-    async fn send_message(&self, _to: &str, _content: MessageContent) -> anyhow::Result<String> {
-        anyhow::bail!("GitHub is a read-only connector")
-    }
-
-    async fn reply(
-        &self,
-        _message_id: &str,
-        _content: MessageContent,
-        _in_thread: bool,
-    ) -> anyhow::Result<String> {
-        anyhow::bail!("GitHub is a read-only connector")
+        let ok_message = match client.current_user().await {
+            Ok(user) => format!("Authenticated as @{}", user.login),
+            Err(e) => {
+                let mut status = void_core::poll::health_status(
+                    &self.config_id,
+                    ConnectorType::from_static(CONNECTOR_ID),
+                    &self.health,
+                    "",
+                );
+                status.ok = false;
+                status.message = format!("{e:#}");
+                return Ok(status);
+            }
+        };
+        Ok(void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(CONNECTOR_ID),
+            &self.health,
+            &ok_message,
+        ))
     }
 }

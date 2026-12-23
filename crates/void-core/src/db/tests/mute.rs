@@ -30,28 +30,6 @@ fn update_conversation_mute() {
 }
 
 #[test]
-fn set_mute_by_external_id() {
-    let db = test_db();
-    let conv = make_conversation("c1", "my-wa-jid", "chat@g.us");
-    db.upsert_conversation(&conv).unwrap();
-
-    let updated = db
-        .set_mute_by_external_id("my-wa-jid", "chat@g.us", true)
-        .unwrap();
-    assert!(updated);
-
-    let loaded = db.get_conversation("c1").unwrap().unwrap();
-    assert!(loaded.is_muted);
-}
-
-#[test]
-fn set_mute_by_external_id_nonexistent_returns_false() {
-    let db = test_db();
-    let updated = db.set_mute_by_external_id("nope", "nope", true).unwrap();
-    assert!(!updated);
-}
-
-#[test]
 fn upsert_does_not_reset_mute() {
     let db = test_db();
     let conv = make_conversation("c1", "test-slack", "C123");
@@ -289,5 +267,54 @@ fn sync_ignore_unmutes_when_pattern_removed() {
     let (muted, unmuted) = db.sync_ignore_conversations("my-wa", &[]).unwrap();
     assert_eq!(muted, 0);
     assert_eq!(unmuted, 1);
+    assert!(!db.get_conversation("c1").unwrap().unwrap().is_muted);
+}
+
+fn patterns(connection: &str, list: &[&str]) -> std::collections::HashMap<String, Vec<String>> {
+    std::iter::once((
+        connection.to_string(),
+        list.iter().map(|s| s.to_string()).collect(),
+    ))
+    .collect()
+}
+
+#[test]
+fn new_conversation_matching_a_pattern_is_muted_on_insert() {
+    let db = test_db();
+    db.set_ignore_patterns(patterns("test-slack", &["random"]));
+
+    let mut conv = make_conversation("c1", "test-slack", "C123");
+    conv.name = Some("random".into());
+    db.upsert_conversation(&conv).unwrap();
+    assert!(db.get_conversation("c1").unwrap().unwrap().is_muted);
+
+    // Another connection's patterns do not apply.
+    let mut other = make_conversation("c2", "other", "C123");
+    other.name = Some("random".into());
+    db.upsert_conversation(&other).unwrap();
+    assert!(!db.get_conversation("c2").unwrap().unwrap().is_muted);
+}
+
+#[test]
+fn upsert_with_patterns_keeps_flag_unless_renamed() {
+    let db = test_db();
+    db.set_ignore_patterns(patterns("test-slack", &["noisy"]));
+    let mut conv = make_conversation("c1", "test-slack", "C123");
+    conv.name = Some("general".into());
+    db.upsert_conversation(&conv).unwrap();
+
+    // `void mute` from another process: the next message upsert (same name)
+    // must not undo it.
+    db.update_conversation_mute("c1", true).unwrap();
+    db.upsert_conversation(&conv).unwrap();
+    assert!(db.get_conversation("c1").unwrap().unwrap().is_muted);
+
+    // A rename re-evaluates against the patterns.
+    conv.name = Some("noisy-alerts".into());
+    db.update_conversation_mute("c1", false).unwrap();
+    db.upsert_conversation(&conv).unwrap();
+    assert!(db.get_conversation("c1").unwrap().unwrap().is_muted);
+    conv.name = Some("quiet".into());
+    db.upsert_conversation(&conv).unwrap();
     assert!(!db.get_conversation("c1").unwrap().unwrap().is_muted);
 }

@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{parse_reply_id, ConnectorType, HealthStatus, MessageContent};
+use void_core::poll::PollHealth;
 
 pub struct RedditConnector {
     config_id: String,
@@ -17,6 +18,7 @@ pub struct RedditConnector {
     keywords: Vec<String>,
     min_score: u32,
     poll_interval_secs: u64,
+    health: PollHealth,
 }
 
 impl RedditConnector {
@@ -44,6 +46,7 @@ impl RedditConnector {
             keywords: keywords.iter().map(|k| k.to_lowercase()).collect(),
             min_score,
             poll_interval_secs,
+            health: PollHealth::new(),
         }
     }
 
@@ -73,16 +76,19 @@ impl Connector for RedditConnector {
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
+        let subs = sync::Subscriptions {
+            connection_id: &self.config_id,
+            subreddits: &self.subreddits,
+            keywords: &self.keywords,
+            min_score: self.min_score,
+            comment_sync_enabled: self.refresh_token.is_some(),
+        };
         sync::run_sync(
             &db,
-            &self.config_id,
-            &self.client_id,
-            &self.client_secret,
-            self.refresh_token.as_deref(),
-            &self.subreddits,
-            &self.keywords,
-            self.min_score,
+            &self.client(),
+            &subs,
             self.poll_interval_secs,
+            self.health.clone(),
             cancel,
         )
         .await
@@ -90,23 +96,24 @@ impl Connector for RedditConnector {
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
         let client = self.client();
-        let ok = client.subreddit_hot("all", 1).await.is_ok();
-        Ok(HealthStatus {
-            connection_id: self.config_id.clone(),
-            connector_type: ConnectorType::from_static(crate::CONNECTOR_ID),
-            ok,
-            message: if ok {
-                if self.refresh_token.is_some() {
-                    "Reddit OAuth credentials valid (commenting enabled)".to_string()
-                } else {
-                    "Reddit OAuth credentials valid (read-only)".to_string()
-                }
-            } else {
-                "Reddit OAuth check failed".to_string()
-            },
-            last_sync: None,
-            message_count: None,
-        })
+        let check = client.subreddit_hot("all", 1).await;
+        let ok_message = if self.refresh_token.is_some() {
+            "Reddit OAuth credentials valid (commenting enabled)"
+        } else {
+            "Reddit OAuth credentials valid (read-only)"
+        };
+        let mut status = void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(crate::CONNECTOR_ID),
+            &self.health,
+            ok_message,
+        );
+        if let Err(e) = check {
+            status.ok = false;
+            // The reason used to be discarded ("Reddit OAuth check failed").
+            status.message = format!("Reddit OAuth check failed: {e:#}");
+        }
+        Ok(status)
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {

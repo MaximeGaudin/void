@@ -2,21 +2,53 @@
 
 Complete reference for every `void` command. For per-service credential setup, see [Connector setup](connectors.md).
 
+- [Command tree](#command-tree)
 - [Global flags](#global-flags)
 - [Common read flags](#common-read-flags)
+- [Dates and times](#dates-and-times)
+- [Output](#output)
 - [Reading](#reading)
 - [Acting](#acting)
 - [Calendar](#calendar)
 - [Gmail](#gmail)
 - [Slack](#slack)
-- [WhatsApp](#whatsapp)
-- [Telegram](#telegram)
-- [LinkedIn](#linkedin)
-- [Hacker News](#hacker-news)
+- [WhatsApp, Telegram, LinkedIn](#whatsapp-telegram-linkedin)
+- [Connection settings](#connection-settings)
 - [Hooks](#hooks)
 - [System](#system)
 - [MCP](#mcp)
 - [Remote store](#remote-store)
+
+## Command tree
+
+```
+void setup | doctor | update | mcp
+void sync start|stop|restart|status|clear
+void inbox | conversations | messages <conv> | search <q> | contacts | channels
+void send | reply <id> | forward <id> | download <id>
+void archive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
+void config get|set|add|remove|clear <connection> <key> [values…]
+void gmail search|thread|url|labels|label|batch-modify|draft (list|create|update|delete)
+void slack react|edit|schedule|open|saved
+void calendar list|create|update|respond|delete|search|availability|calendars
+void hook list|show|create|delete|enable|disable|test|push|log
+void remote status|refresh|update
+```
+
+Former spellings are hidden aliases and keep working:
+
+| Former | Now |
+|--------|-----|
+| `void sync --daemon` / `--status` / `--stop` / `--restart` / `--clear` / `--clear-connector X` | `void sync start --daemon` / `status` / `stop` / `restart` / `clear` / `clear --connector X` |
+| `void hn …`, `void gn …`, `void reddit …` (`rd`) | `void config get|set|add|remove|clear <connection> <key>` |
+| `void slack forward`, `void telegram forward`, `void gmail forward` | `void forward` |
+| `void slack download [--file-index N]`, `void whatsapp download`, `void telegram download`, `void linkedin download` | `void download [--index N]` |
+| `void mute --unmute X`, `void mute --list`, `void snooze --list` | `void unmute X`, `void mute list`, `void snooze list` |
+| `void calendar [--day/--from/--to]`, `void calendar week` | `void calendar list [--day/--from/--to]`, `void calendar list --week` |
+| `void gmail drafts` | `void gmail draft list` |
+| `--size`, `--max` | `-n` / `--limit` |
+| `gmail draft --body` | `gmail draft --message` |
+| `slack schedule --channel`, `slack open --users` | `--to` |
 
 ## Global flags
 
@@ -27,7 +59,7 @@ Available on every command:
 | `--store <path>` | Override store directory |
 | `--config <path>` | Override config file path |
 | `-v`, `--verbose` | Enable debug logging |
-| `--no-context` | Disable context enrichment (related messages) |
+| `--no-context` | `inbox`, `messages`, `search`: leave out the related messages (thread / context group) added to each result. Accepted anywhere, listed only in those commands' help |
 
 ## Common read flags
 
@@ -36,12 +68,37 @@ Most read commands accept:
 | Flag | Description |
 |------|-------------|
 | `--connector <type>` | Filter by connector: `slack`, `gmail`, `whatsapp`, `telegram`, `calendar`, `linkedin` (alias: `li`), `hackernews` (alias: `hn`), `googlenews` (alias: `gn`), `reddit` (alias: `rd`), `circleback` (alias: `cb`) |
-| `--connection <id>` | Filter by connection ID (when you have several accounts of one type) |
-| `-n`, `--size <N>` | Limit number of results (default: 50) |
+| `--connection <id>` | Filter by connection ID (when you have several accounts of one type). A connection ID matches that connection only; any other value matches connection IDs that contain it |
+| `-n`, `--limit <N>` | Limit number of results, 1 to 10000 (default: 50; `--size` still works) |
 | `--page <N>` | Page through results |
 | `--include-muted` | Include muted conversations |
 
 Paginated commands (`inbox`, `conversations`, `messages`, …) return a `pagination` object next to `data`: `current_page`, `page_size`, `total_elements`, `total_pages` and `has_more`. When `has_more` is `true`, more results wait on `--page <N+1>` — the default page holds only 50 items.
+
+## Dates and times
+
+Every flag that takes a date or a time (`snooze --until`, `send` / `reply` / `slack schedule --at`, `calendar --start` / `--end` / `--day` / `--from` / `--to`, `messages --since` / `--until`, `archive --before`) uses one parser, in your local time zone:
+
+| Input | Meaning |
+|-------|---------|
+| `HH:MM`, `HH:MM:SS` | Today at that time |
+| `YYYY-MM-DD` | That day (at the flag's default time, see below) |
+| `YYYY-MM-DD HH:MM[:SS]`, `YYYY-MM-DDTHH:MM[:SS]` | That local date and time |
+| `2026-03-31T17:00:00+02:00`, `…Z` | That exact instant (RFC 3339) |
+| `today`, `tomorrow`, `yesterday` `[HH:MM]` | That day |
+| `monday`, `mon`, `next fri` `[HH:MM]` | The next such day (never today) |
+| `30m`, `3h`, `2d`, `1w` | Now plus the duration |
+| `1767225600` | Unix timestamp in seconds (a 13-digit millisecond value is refused) |
+
+A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:00 for calendar times. A local time that happens twice (daylight-saving change) is the first one; one that does not exist is an error. `--until` and `--at` must be in the future and at most five years ahead.
+
+## Output
+
+Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
+
+Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`.
+
+One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
 
 ## Reading
 
@@ -50,7 +107,7 @@ Paginated commands (`inbox`, `conversations`, `messages`, …) return a `paginat
 | `void inbox` | Unarchived messages across all connectors. `--all` includes archived items |
 | `void search <query>` | Full-text search (SQLite FTS5) across all messages |
 | `void conversations` | List conversations |
-| `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` |
+| `void messages <id>` | Messages in a conversation. `--since <date>`, `--until <date>` (local days) |
 | `void contacts [search]` | List or search contacts |
 | `void channels [search]` | List channels and groups (excluding DMs) |
 
@@ -60,28 +117,32 @@ Paginated commands (`inbox`, `conversations`, `messages`, …) return a `paginat
 |---------|-------------|
 | `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach, `--at <time>` to schedule delivery (Slack only), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
 | `void reply <id> --message <text>` | Reply to a message. `--in-thread` for threaded replies, `--file` to attach, `--at` to schedule (Slack only), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
-| `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note, `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
+| `void forward <id> --to <recipient>` | Forward a message. `--comment <text>` to add a note (not on Telegram, whose forwards carry no text), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only; signature sits between comment and quote) |
+| `void download <id> --out <path>` | Save a message's media or attachments, whatever its connector (Slack files, Gmail attachments, WhatsApp / Telegram / LinkedIn media). `--index <N>` picks one file of a message with several (without it they are all saved into the `--out` directory as `<N>_<name>`); `--out -` streams a single file to stdout. Uses the message's own connection unless `--connection` is given |
 | `void archive <ids...>` | Archive one or more messages (mark as processed). Archiving an id dismisses its whole context group — Slack thread, Slack 1-hour channel group, Gmail thread — and reports `archived_count`. `--before <date>` and `--connector <type>` for bulk archiving |
-| `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` is local time: `HH:MM` (today; an error when already past), `YYYY-MM-DD HH:MM`, `YYYY-MM-DD`, a Unix timestamp, `tomorrow`, a weekday (`monday`, `next fri`) optionally followed by `HH:MM`, or a duration (`30m`, `3h`, `2d`, `1w`). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `--list` prints active snoozes, soonest first |
+| `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `void snooze list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
-| `void mute <targets...>` | Mute conversations/channels (hidden from inbox). `--unmute` to reverse, `--list` to show muted, `--connection`/`--connector` to scope |
+
+`void mute --unmute`, `void mute --list` and `void snooze --list` still work (hidden former spellings).
+| `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
+| `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
+| `void mute list` | Show muted conversations. `--connection`/`--connector` to scope |
 
 ## Calendar
 
-`void calendar` with no subcommand lists today's events. Top-level flags: `--day <date>` (`YYYY-MM-DD`, `today`, `tomorrow`, `yesterday`), `--from <date>`, `--to <date>`, `--connection`, `--connector`.
+`void calendar list` lists events from the synced calendar (`void calendar` alone lists today's). Flags: `-d`/`--day <date>` (`YYYY-MM-DD`, `today`, `tomorrow`, `yesterday`), `--from <date>`, `--to <date>` (both days included; `--from` alone lists that day, `--to` alone starts today), `--week` (Monday to Sunday), `--connection`, `-n`/`--limit` (default 200), `--page`, and `--refresh` (ask Google Calendar for changes first, one request per calendar, instead of showing what the last background sync stored; on failure a warning is printed and the stored events are shown; in remote store mode the server refreshes). The output carries `pagination` (`total_elements`, `has_more`), so a range with more events than the limit is reported instead of cut silently. The former spellings `void calendar --day …` / `--from` / `--to` and `void calendar week` still work.
 
-Times are ISO 8601: `2026-03-31T17:00:00`, `2026-03-31 17:00`, or `2026-03-31` (midnight local). Timezone offsets are accepted; without one, local time is assumed.
+Times use the [common date/time formats](#dates-and-times): `2026-03-31T17:00:00`, `2026-03-31 17:00`, `tomorrow 14:00`, or `2026-03-31` (midnight local). Timezone offsets are accepted; without one, local time is assumed.
 
 | Command | Description |
 |---------|-------------|
-| `void calendar` | Today's events |
-| `void calendar week` | This week's events |
+| `void calendar list` | Today's events (`--day`, `--from`/`--to`, `--week`, `--connection`, `--refresh`) |
 | `void calendar create --title <t> --start <time>` | Create an event. `--end` (default: start + 30 min), `--description`, `--attendees`, `--meet` (attach a Google Meet link), `--visibility <default\|public\|private\|confidential>`, `--transparency <opaque\|transparent>` (busy / free). Omitted flags are not sent, so the calendar defaults apply |
 | `void calendar search <query>` | Search events. `--from`, `--to` |
 | `void calendar respond <id> --status <accepted\|declined\|tentative>` | Respond to an invite. `--comment`, `--email` |
 | `void calendar update <id>` | Update an event: `--title`, `--description`, `--start`, `--end`, `--visibility`, `--transparency` |
 | `void calendar delete <id>` | Delete an event |
-| `void calendar availability --attendees <emails> --from <t> --to <t>` | Check attendee availability (FreeBusy) |
+| `void calendar availability --attendees <email>... --from <t> --to <t>` | Check attendee availability (FreeBusy) |
 | `void calendar calendars` | List available calendars |
 
 ## Gmail
@@ -92,21 +153,20 @@ Outgoing Gmail compose (`send`, `reply`, `forward`, and draft create/update) acc
 
 | Command | Description |
 |---------|-------------|
-| `void gmail search <query>` | Search with Gmail query syntax (`from:`, `newer_than:7d`, …). `--max <N>`. Reads the local INBOX store when a usable body is already synced; `--live` forces the Gmail API. `date` / `timestamp` are RFC 3339 UTC (from Gmail `internalDate`) |
-| `void gmail thread <id>` | View a full email thread. Serves the local INBOX mirror when every message has a usable stored body; `--live` fetches from Gmail |
+| `void gmail search <query>` | Search with Gmail query syntax (`from:`, `newer_than:7d`, …). `-n`/`--limit <N>` (`--max` still works). Reads the local INBOX store when a usable body is already synced; `--live` forces the Gmail API. `date` / `timestamp` are RFC 3339 UTC (from Gmail `internalDate`) |
+| `void gmail thread <id>` | View a full email thread. Serves the local INBOX mirror when it holds every message of the thread (checked with one cheap Gmail call, which also supplies the real labels) and each has a usable stored body; otherwise, or with `--live`, fetches from Gmail |
 | `void gmail url <id>` | Generate the Gmail web URL for a thread |
 | `void gmail labels` | List labels |
 | `void gmail label <id> --add <labels> --remove <labels>` | Modify labels on a thread |
 | `void gmail batch-modify <ids...> --add <labels> --remove <labels>` | Batch-modify labels on multiple messages |
-| `void gmail drafts` | List drafts. `--max <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
-| `void gmail draft create --subject <s> --body <b>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
-| `void gmail draft update <id> --to <t> --subject <s> --body <b>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
+| `void gmail draft list` | List drafts (`void gmail drafts` still works). `-n`/`--limit <N>`, `--query <q>` (Gmail search syntax), `--ids-only` (draft / message / thread ids from one list call, no per-draft fetch) |
+| `void gmail draft create --subject <s> --message <text>` | Create a draft (never sends directly). `--to`, `--cc`, `--bcc`, `--file` to attach (repeat for several files), `--reply-to <id>` to draft a reply (folds original From/To/Cc into `To` when `--to` is omitted; `--cc` / `--bcc` are additive), `--signature` / `--signature-from <email>` |
+| `void gmail draft update <id> --to <t> --subject <s> --message <text>` | Update a draft. Same `--cc` / `--bcc` / `--signature` / `--signature-from` flags as create. Keeps the draft's thread and `In-Reply-To` / `References` (`--reply-to <id>` re-targets it) and its existing attachments; `--file` (repeatable) replaces them |
 | `void gmail draft delete <id>` | Delete a draft |
-| `void gmail attachment <id> <attachment-id> --out <path>` | Download an attachment |
-| `void gmail forward <id> --to <recipient>` | Forward a message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
 | `void send --via gmail --to <email> --message <text>` | Send a new email. `--subject`, `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
 | `void reply <id> --message <text>` | Reply to a Gmail message. `--cc`, `--bcc`, `--file`, `--signature` / `--signature-from <email>` |
-| `void forward <id> --to <email>` | Forward a Gmail message (same flags as `void gmail forward`) |
+| `void forward <id> --to <email>` | Forward a Gmail message. `--cc`, `--bcc`, `--comment`, `--signature` / `--signature-from <email>` (signature between comment and quote) |
+| `void download <id> --out <path>` | Save the attachments (`--index <N>` for one) |
 
 ## Slack
 
@@ -116,59 +176,46 @@ All Slack subcommands accept `--connection <id>`.
 |---------|-------------|
 | `void slack react <id> --emoji <name>` | Add an emoji reaction |
 | `void slack edit <id> --message <text>` | Edit a message you sent |
-| `void slack schedule --channel <c> --message <m> --at <time>` | Schedule a message. `--at` accepts `HH:MM` (today), `YYYY-MM-DD HH:MM`, or a Unix timestamp. `--thread <ts>` for threaded |
-| `void slack open --users <u1,u2,...>` | Open a DM or group DM with one or more users |
-| `void slack forward <id> --to <channel-or-user>` | Forward a message. `--comment` |
+| `void slack schedule --to <channel> --message <m> --at <time>` | Schedule a message. `--at` takes any [date/time format](#dates-and-times) (a day alone means 09:00). `--thread <ts>` for threaded |
+| `void slack open --to <user>...` | Open a DM or group DM with one or more users |
 | `void slack saved` | Messages saved for later (Later view). Synced during background sync; requires `search:read` user scope. Items outside the sync window are fetched on demand. `--connection`, `-n`, `--page` |
 
-## WhatsApp
+## WhatsApp, Telegram, LinkedIn
+
+Media and attachments are saved with `void download <id> --out <path>` and messages forwarded with `void forward <id> --to <recipient>`, for every connector.
+
+The former connector-specific spellings still work as hidden aliases: `void gmail forward`, `void slack forward`, `void telegram forward` (same as `void forward`; `--connection` may only name the message's own connection), and `void slack download [--file-index N]`, `void whatsapp download`, `void telegram download`, `void linkedin download` (same as `void download`), `void gmail attachment <id> <attachment-id> --out <path>`.
+
+## Connection settings
+
+Change a connection's settings without editing `config.toml` (comments and layout are kept). `<connection>` is a connection id, or a connector name when you have a single connection of that type (`hn`, `googlenews`, `reddit`, ...). See [Connector setup](connectors.md).
 
 | Command | Description |
 |---------|-------------|
-| `void whatsapp download <id> --out <path>` | Download media from a message |
+| `void config get <connection> [key]` | Show the settings (credentials redacted), or one of them |
+| `void config set <connection> <key> <value>...` | Set a value, or replace a list |
+| `void config add <connection> <key> <value>...` | Add to a list (several arguments and/or comma-separated; case-insensitive duplicates skipped) |
+| `void config remove <connection> <key> <value>...` | Remove from a list (case-insensitive) |
+| `void config clear <connection> <key>` | Empty a list, or reset a value to its default |
 
-## Telegram
+| Connector | Settings |
+|-----------|----------|
+| `hackernews` | `keywords` (list), `min_score` (default 100) |
+| `googlenews` | `keywords` (list), `when` (`24h`, `7d`, ...: a number and `h`/`d`/`m`/`y`; empty = no limit), `language`, `country` |
+| `reddit` | `subreddits` (list, at least one), `keywords` (list), `min_score` |
+| `github` | `username` |
+| `circleback` | `backfill_days` |
+| `withings` | `streams` (list), `backfill_days` |
+| `gmail` | `push` (`imap_idle` or `off`; needs the permission granted by `void setup`, see [Gmail push](connectors.md#instant-new-mail-imap-idle-push-opt-in)), `push_poll_interval_secs` (default 300, at least 1) |
+| `calendar` | `calendar_ids` (list), `push_listen` then `push_url` (opt-in push, see [Calendar push notifications](deployment.md#calendar-push-notifications-optional); `push_url` needs `push_listen`, so set `push_listen` first and clear `push_url` first) |
 
-| Command | Description |
-|---------|-------------|
-| `void telegram download <id> --out <path>` | Download media from a message |
-| `void telegram forward <id> --to <chat>` | Forward a message. `--comment` |
+`push`, `push_url` and `push_listen` can only be changed from a terminal: an agent (MCP server, hook) is refused.
 
-## LinkedIn
+Examples: `void config add hn keywords rust llm`, `void config set reddit min_score 50`, `void config clear googlenews when`.
 
-| Command | Description |
-|---------|-------------|
-| `void linkedin download <id> --out <path>` | Download message media (via Unipile) |
-
-## Hacker News
-
-Tune the watched-keywords feed without editing `config.toml`. See [Connector setup](connectors.md#hacker-news).
-
-| Command | Description |
-|---------|-------------|
-| `void hn config` | Show current keywords and minimum score |
-| `void hn keywords list` | List watched keywords |
-| `void hn keywords add <csv>` | Add one or more keywords (comma-separated) |
-| `void hn keywords remove <csv>` | Remove one or more keywords (comma-separated) |
-| `void hn keywords set <csv>` | Replace all keywords (empty to clear) |
-| `void hn min-score <N>` | Set the minimum score threshold for stories |
+The former per-connector commands still work as hidden aliases, now with `--connection <id>` for a second connection of the same type: `void hn config|keywords list|add|remove|set|clear|min-score`, `void gn config|keywords …|when|language|country`, `void reddit` (`rd`) `config|subreddits …|keywords …|min-score`.
 
 ## Reddit
-
-Tune watched subreddits, keywords, and score threshold without editing `config.toml`. See [Connector setup](connectors.md#reddit).
-
-| Command | Description |
-|---------|-------------|
-| `void reddit config` | Show current subreddits, keywords, and minimum score (credentials redacted) |
-| `void reddit subreddits list` | List watched subreddits |
-| `void reddit subreddits add <csv>` | Add one or more subreddits (comma-separated) |
-| `void reddit subreddits remove <csv>` | Remove one or more subreddits (comma-separated) |
-| `void reddit subreddits set <csv>` | Replace all subreddits |
-| `void reddit keywords list` | List watched keywords |
-| `void reddit keywords add <csv>` | Add one or more keywords (comma-separated) |
-| `void reddit keywords remove <csv>` | Remove one or more keywords (comma-separated) |
-| `void reddit keywords set <csv>` | Replace all keywords (empty to clear) |
-| `void reddit min-score <N>` | Set the minimum score threshold for posts |
 
 Reply to synced Reddit comments (requires OAuth commenting enabled during setup):
 
@@ -177,7 +224,6 @@ Reply to synced Reddit comments (requires OAuth commenting enabled during setup)
 | `void reply <message-id> --message "..."` | Reply to a post or comment in a Reddit thread |
 | `void send --via reddit --to <post-id> --message "..."` | Post a top-level comment on a Reddit post |
 
-Alias: `void rd …`
 
 ## Hooks
 
@@ -199,16 +245,16 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | Command | Description |
 |---------|-------------|
 | `void setup` | Interactive wizard — add, configure, and rename connections |
-| `void sync` | Run sync in the foreground (Ctrl+C to stop) |
-| `void sync --daemon` | Start the background sync daemon |
-| `void sync --status` | Show daemon status |
-| `void sync --restart` | Restart the daemon |
-| `void sync --stop` | Stop the daemon |
-| `void sync --connectors <list>` | Sync only the listed connectors |
-| `void sync --clear` | Clear the database and start fresh |
-| `void sync --clear-connector <type>` | Clear one connector's data |
-| `void sync --allow-broken` | Keep syncing even if a connector fails |
+| `void sync start` | Run sync in the foreground (Ctrl+C to stop); `void sync` alone does the same. `--daemon` to start the background daemon, `--connectors <list>` to sync only some connectors (repeat or comma-separate), `--allow-broken` to keep syncing when a connector fails |
+| `void sync status` | Show daemon status and per-connector sync info |
+| `void sync stop` | Stop the daemon |
+| `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`) |
+| `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram) |
 | `void doctor` | Check configuration and connectivity. `--non-interactive` for scripts/CI |
+
+While the daemon runs, `send`, `reply` and `forward` go through its connection for every connector it syncs (one session per account: Telegram and WhatsApp no longer open a second connection on the same session file). A connection the daemon does not run (filtered out with `--connectors`, or skipped with `--allow-broken`) is used directly.
+
+The former flags still work: `void sync --daemon`, `--status`, `--stop`, `--restart`, `--clear`, `--clear-connector <type>`, `--connectors <list>`, `--allow-broken`. Contradictory combinations (`--status --stop`, `--stop --clear`, ...) and unknown connector names are now rejected instead of silently keeping one flag.
 
 ## MCP
 

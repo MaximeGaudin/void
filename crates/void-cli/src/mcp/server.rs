@@ -8,15 +8,22 @@ use rmcp::{
     tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt,
 };
 
+use crate::commands::archive::ArchiveArgs;
+use crate::commands::calendar::ListArgs;
+use crate::commands::channels::ChannelsArgs;
+use crate::commands::contacts::ContactsArgs;
+use crate::commands::forward::ForwardArgs;
+use crate::commands::inbox::{ConversationsArgs, InboxArgs};
+use crate::commands::messages::MessagesArgs;
+use crate::commands::mute::MuteArgs;
+use crate::commands::reply::ReplyArgs;
+use crate::commands::search::SearchArgs;
+use crate::commands::send::SendArgs;
+use crate::commands::slack::EditArgs;
 use crate::service::exec::{self, ExecParams};
 use crate::service::health;
-use crate::service::reads::{
-    self, CalendarQuery, ChannelsQuery, ContactsQuery, ConversationsQuery, InboxQuery,
-    MessagesQuery, SearchQuery, SlackSavedQuery,
-};
-use crate::service::writes::{
-    self, ArchiveParams, EditParams, ForwardParams, MuteParams, ReplyParams, SendParams,
-};
+use crate::service::reads::{self, SlackSavedQuery};
+use crate::service::writes::{self, MuteParams};
 
 #[derive(Clone)]
 pub struct VoidMcpServer {
@@ -35,76 +42,10 @@ impl VoidMcpServer {
 #[derive(Debug, Deserialize, JsonSchema, Default)]
 struct HealthToolParams {}
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendToolParams {
-    via: String,
-    connection: Option<String>,
-    to: Option<String>,
-    conversation: Option<String>,
-    message: String,
-    subject: Option<String>,
-    #[serde(default)]
-    signature: bool,
-    signature_from: Option<String>,
-    cc: Option<String>,
-    bcc: Option<String>,
-    file: Option<String>,
-    at: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ReplyToolParams {
-    message_id: String,
-    message: String,
-    file: Option<String>,
-    #[serde(default)]
-    in_thread: bool,
-    #[serde(default)]
-    signature: bool,
-    signature_from: Option<String>,
-    cc: Option<String>,
-    bcc: Option<String>,
-    at: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ForwardToolParams {
-    message_id: String,
-    to: String,
-    comment: Option<String>,
-    #[serde(default)]
-    signature: bool,
-    signature_from: Option<String>,
-    cc: Option<String>,
-    bcc: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct EditToolParams {
-    /// Void message ID (`{connection}-{ts}`) or Slack permalink
-    message_id: String,
-    /// Replacement message text
-    message: String,
-    /// Slack connection id (defaults to the message's connection)
-    connection: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ArchiveToolParams {
-    #[serde(default)]
-    message_ids: Vec<String>,
-    before: Option<String>,
-    connector: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct MuteToolParams {
-    targets: Vec<String>,
-    #[serde(default)]
-    unmute: bool,
-    connection: Option<String>,
-    connector: Option<String>,
-}
+// The write tools take the CLI's own parameter structs too (CLI-23):
+// `SendArgs`, `ReplyArgs`, `ForwardArgs`, `EditArgs`, `ArchiveArgs` and
+// `MuteArgs`. CLI-only fields are `#[serde(skip)]`, and `cc`/`bcc` keep the
+// tools' comma-separated string.
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SlackSavedToolParams {
@@ -121,10 +62,29 @@ struct RunToolParams {
     args: Vec<String>,
     #[serde(default)]
     no_context: bool,
+    /// Kill the command after this many seconds (default 120, at most 600)
+    timeout_secs: Option<u64>,
+}
+
+/// `?` for tool handlers: an `Err(CallToolResult)` is the tool's answer.
+macro_rules! tool_try {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(err) => return Ok(err),
+        }
+    };
+}
+
+/// The context for this tool call: re-read when `config.toml` changed (and
+/// in remote mode when the snapshot may be stale), so a long-running server
+/// applies the current `[mcp]` rules and connections.
+fn live() -> Result<std::sync::Arc<void_core::store::ResolvedContext>, CallToolResult> {
+    crate::context::current().map_err(tool_err)
 }
 
 fn require_local_store_for_writes() -> Option<CallToolResult> {
-    if crate::context::is_remote() {
+    if live().is_ok_and(|ctx| ctx.is_remote()) {
         Some(tool_err(
             "MCP write tools require local store mode; run `void mcp` on the machine that hosts the sync daemon",
         ))
@@ -168,115 +128,60 @@ fn exec_to_tool_result(result: exec::ExecResult) -> CallToolResult {
     tool_ok(wrap)
 }
 
-fn open_db() -> Result<void_core::db::Database, CallToolResult> {
-    crate::context::open_db().map_err(tool_err)
+/// `--store` for a `run` child. Locally it is the store in use. In remote
+/// mode the child reads `--store` as the path on the remote host, so only the
+/// user's own `--store` may be forwarded, never the local cache directory
+/// that [`crate::context::store_path`] returns there.
+fn child_store_arg(
+    remote: bool,
+    user_override: Option<std::path::PathBuf>,
+    resolved: std::path::PathBuf,
+) -> Option<std::path::PathBuf> {
+    if remote {
+        user_override
+    } else {
+        Some(resolved)
+    }
 }
+
+fn open_db() -> Result<void_core::db::Database, CallToolResult> {
+    live()?.open_database().map_err(tool_err)
+}
+
+// The read tools take the CLI's own parameter structs (CLI-23): one
+// definition per command, so names and defaults cannot drift between
+// `void <command>` and the MCP tool. `enrich_context` is the MCP spelling
+// of the CLI's global `--no-context`.
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct InboxToolParams {
-    /// Filter by connection (partial match on connection_id)
-    connection: Option<String>,
-    /// Filter by connector (slack, gmail, whatsapp, etc.)
-    connector: Option<String>,
-    #[serde(default = "default_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    #[serde(default)]
-    all: bool,
-    #[serde(default)]
-    include_muted: bool,
+    #[serde(flatten)]
+    args: InboxArgs,
+    /// Attach related messages (thread/context); default true
     #[serde(default = "default_true")]
     enrich_context: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct ConversationsToolParams {
-    connection: Option<String>,
-    connector: Option<String>,
-    #[serde(default = "default_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    #[serde(default)]
-    include_muted: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct MessagesToolParams {
-    /// Conversation ID, connector name, or Slack message link
-    target: String,
-    since: Option<String>,
-    until: Option<String>,
-    #[serde(default = "default_messages_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
+    #[serde(flatten)]
+    args: MessagesArgs,
+    /// Attach related messages (thread/context); default true
     #[serde(default = "default_true")]
     enrich_context: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchToolParams {
-    query: String,
-    connection: Option<String>,
-    connector: Option<String>,
-    #[serde(default = "default_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    #[serde(default)]
-    include_muted: bool,
+    #[serde(flatten)]
+    args: SearchArgs,
+    /// Attach related messages (thread/context); default true
     #[serde(default = "default_true")]
     enrich_context: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ContactsToolParams {
-    search: Option<String>,
-    connection: Option<String>,
-    connector: Option<String>,
-    #[serde(default = "default_contacts_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ChannelsToolParams {
-    search: Option<String>,
-    connection: Option<String>,
-    connector: Option<String>,
-    #[serde(default = "default_contacts_size")]
-    size: i64,
-    #[serde(default = "default_page")]
-    page: i64,
-    #[serde(default)]
-    include_muted: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct CalendarToolParams {
-    /// Show this week's events instead of the default day/range filter
-    #[serde(default)]
-    week: bool,
-    day: Option<String>,
-    from: Option<String>,
-    to: Option<String>,
-    connection: Option<String>,
-    connector: Option<String>,
-}
-
 fn default_size() -> i64 {
     50
-}
-
-fn default_messages_size() -> i64 {
-    100
-}
-
-fn default_contacts_size() -> i64 {
-    100
 }
 
 fn default_page() -> i64 {
@@ -316,21 +221,11 @@ impl VoidMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn inbox(&self, params: Parameters<InboxToolParams>) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::inbox(
             &db,
-            &InboxQuery {
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-                all: p.all,
-                include_muted: p.include_muted,
-            },
+            &p.args.query(),
             p.enrich_context,
         )))
     }
@@ -341,23 +236,10 @@ impl VoidMcpServer {
     )]
     async fn conversations(
         &self,
-        params: Parameters<ConversationsToolParams>,
+        params: Parameters<ConversationsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
-        let p = params.0;
-        Ok(service_result(reads::conversations(
-            &db,
-            &ConversationsQuery {
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-                include_muted: p.include_muted,
-            },
-        )))
+        let db = tool_try!(open_db());
+        Ok(service_result(reads::conversations(&db, &params.0.query())))
     }
 
     #[tool(
@@ -368,20 +250,11 @@ impl VoidMcpServer {
         &self,
         params: Parameters<MessagesToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::messages(
             &db,
-            &MessagesQuery {
-                target: &p.target,
-                since: p.since.as_deref(),
-                until: p.until.as_deref(),
-                size: p.size,
-                page: p.page,
-            },
+            &p.args.query(),
             p.enrich_context,
         )))
     }
@@ -394,21 +267,11 @@ impl VoidMcpServer {
         &self,
         params: Parameters<SearchToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::search(
             &db,
-            &SearchQuery {
-                query: &p.query,
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-                include_muted: p.include_muted,
-            },
+            &p.args.query(),
             p.enrich_context,
         )))
     }
@@ -417,81 +280,50 @@ impl VoidMcpServer {
         description = "List contacts across all connectors",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn contacts(
-        &self,
-        params: Parameters<ContactsToolParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
-        let p = params.0;
-        Ok(service_result(reads::contacts(
-            &db,
-            &ContactsQuery {
-                search: p.search.as_deref(),
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-            },
-        )))
+    async fn contacts(&self, params: Parameters<ContactsArgs>) -> Result<CallToolResult, McpError> {
+        let db = tool_try!(open_db());
+        Ok(service_result(reads::contacts(&db, &params.0.query())))
     }
 
     #[tool(
         description = "List channels and groups (excluding DMs)",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn channels(
-        &self,
-        params: Parameters<ChannelsToolParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
-        let p = params.0;
-        Ok(service_result(reads::channels(
-            &db,
-            &ChannelsQuery {
-                search: p.search.as_deref(),
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
-                size: p.size,
-                page: p.page,
-                include_muted: p.include_muted,
-            },
-        )))
+    async fn channels(&self, params: Parameters<ChannelsArgs>) -> Result<CallToolResult, McpError> {
+        let db = tool_try!(open_db());
+        Ok(service_result(reads::channels(&db, &params.0.query())))
     }
 
     #[tool(
         description = "List calendar events from the local sync cache",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn calendar(
-        &self,
-        params: Parameters<CalendarToolParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+    async fn calendar(&self, params: Parameters<ListArgs>) -> Result<CallToolResult, McpError> {
         let p = params.0;
-        let result = if p.week {
-            reads::calendar_week(&db)
-        } else {
-            reads::calendar_list(
+        let db = if p.refresh {
+            let ctx = tool_try!(live());
+            if ctx.is_remote() {
+                return Ok(tool_err(
+                    "calendar refresh requires local store mode; the remote daemon keeps the calendar in sync",
+                ));
+            }
+            let db = tool_try!(ctx.open_database_writable().map_err(tool_err));
+            for warning in reads::refresh_calendars(
+                ctx.config(),
+                &ctx.store_path(),
                 &db,
-                &CalendarQuery {
-                    day: p.day.as_deref(),
-                    from: p.from.as_deref(),
-                    to: p.to.as_deref(),
-                    connection: p.connection.as_deref(),
-                    connector: p.connector.as_deref(),
-                },
+                p.connection.as_deref(),
             )
+            .await
+            {
+                tracing::warn!("{warning}");
+            }
+            db
+        } else {
+            tool_try!(open_db())
         };
-        Ok(service_result(result))
+        // `week` honours the connection filters too (CLI-12).
+        Ok(service_result(reads::calendar_list(&db, &p.query())))
     }
 
     #[tool(
@@ -502,9 +334,11 @@ impl VoidMcpServer {
         &self,
         _params: Parameters<HealthToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let cfg = crate::context::void_config();
-        let store_path = crate::context::store_path();
-        let statuses = health::check_connections(cfg, &store_path).await;
+        let ctx = tool_try!(live());
+        let cfg = ctx.config();
+        let store_path = ctx.store_path();
+        let db = open_db().ok();
+        let statuses = health::check_connections(cfg, &store_path, db.as_ref()).await;
         Ok(tool_ok(statuses))
     }
 
@@ -516,10 +350,7 @@ impl VoidMcpServer {
         &self,
         params: Parameters<SlackSavedToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         let p = params.0;
         Ok(service_result(reads::slack_saved(
             &db,
@@ -532,7 +363,7 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Run any void CLI subcommand with full parity (e.g. args=[\"slack\",\"saved\"], [\"gmail\",\"search\",\"from:alice\"], [\"hook\",\"list\"]). Blocks interactive setup, sync --daemon, and hook subcommands other than list/show/log.",
+        description = "Run any void CLI subcommand with full parity (e.g. args=[\"slack\",\"saved\"], [\"gmail\",\"search\",\"from:alice\"], [\"hook\",\"list\"]). Blocks setup, mcp, update, remote update, every sync form except --status, and hook subcommands other than list/show/log. The command is killed after timeout_secs (default 120).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -544,14 +375,26 @@ impl VoidMcpServer {
         if p.args.is_empty() {
             return Ok(tool_err("args must include a void subcommand"));
         }
-        let store = crate::context::store_path();
-        let config = crate::context::client_config_path();
+        let ctx = tool_try!(live());
+        let store = child_store_arg(
+            ctx.is_remote(),
+            crate::context::store_override(),
+            ctx.store_path(),
+        );
+        let config = ctx.client_config_path().to_path_buf();
         match exec::run_subcommand(&ExecParams {
             args: &p.args,
-            store: Some(store.as_path()),
+            store: store.as_deref(),
             config: Some(config.as_path()),
             no_context: p.no_context,
-        }) {
+            timeout: p
+                .timeout_secs
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(exec::DEFAULT_RUN_TIMEOUT)
+                .min(exec::MAX_RUN_TIMEOUT),
+        })
+        .await
+        {
             Ok(result) => Ok(exec_to_tool_result(result)),
             Err(e) => Ok(tool_err(e)),
         }
@@ -565,45 +408,14 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn send(&self, params: Parameters<SendToolParams>) -> Result<CallToolResult, McpError> {
+    async fn send(&self, params: Parameters<SendArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
-        let store_path = crate::context::store_path();
-        let p = params.0;
-        match writes::send(
-            &db,
-            cfg,
-            &store_path,
-            SendParams {
-                via: &p.via,
-                connection: p.connection.as_deref(),
-                to: p.to.as_deref(),
-                conversation: p.conversation.as_deref(),
-                message: &p.message,
-                subject: p.subject.as_deref(),
-                signature: p.signature,
-                signature_from: p.signature_from.as_deref(),
-                cc: p.cc.as_deref(),
-                bcc: p.bcc.as_deref(),
-                file: p.file.as_deref(),
-                at: p.at.as_deref(),
-            },
-        )
-        .await
-        {
-            Ok(result) => {
-                let mut payload = serde_json::json!({ "message_id": result.id });
-                if let Some(at) = result.scheduled_at {
-                    payload["scheduled_at"] = serde_json::json!(at);
-                }
-                Ok(tool_ok(payload))
-            }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
+            Ok(result) => Ok(json_result(result.envelope())),
             Err(e) => Ok(tool_err(e)),
         }
     }
@@ -616,42 +428,14 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn reply(&self, params: Parameters<ReplyToolParams>) -> Result<CallToolResult, McpError> {
+    async fn reply(&self, params: Parameters<ReplyArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
-        let store_path = crate::context::store_path();
-        let p = params.0;
-        match writes::reply(
-            &db,
-            cfg,
-            &store_path,
-            ReplyParams {
-                message_id: &p.message_id,
-                message: &p.message,
-                file: p.file.as_deref(),
-                in_thread: p.in_thread,
-                signature: p.signature,
-                signature_from: p.signature_from.as_deref(),
-                cc: p.cc.as_deref(),
-                bcc: p.bcc.as_deref(),
-                at: p.at.as_deref(),
-            },
-        )
-        .await
-        {
-            Ok(result) => {
-                let mut payload = serde_json::json!({ "message_id": result.id });
-                if let Some(at) = result.scheduled_at {
-                    payload["scheduled_at"] = serde_json::json!(at);
-                }
-                Ok(tool_ok(payload))
-            }
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
+            Ok(result) => Ok(json_result(result.envelope())),
             Err(e) => Ok(tool_err(e)),
         }
     }
@@ -664,27 +448,13 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn edit(&self, params: Parameters<EditToolParams>) -> Result<CallToolResult, McpError> {
+    async fn edit(&self, params: Parameters<EditArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
-        let p = params.0;
-        match writes::edit(
-            &db,
-            cfg,
-            EditParams {
-                message_id: &p.message_id,
-                message: &p.message,
-                connection: p.connection.as_deref(),
-            },
-        )
-        .await
-        {
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        match params.0.execute(&db, ctx.config()).await {
             Ok(ts) => Ok(tool_ok(serde_json::json!({ "message_id": ts }))),
             Err(e) => Ok(tool_err(e)),
         }
@@ -698,36 +468,13 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn forward(
-        &self,
-        params: Parameters<ForwardToolParams>,
-    ) -> Result<CallToolResult, McpError> {
+    async fn forward(&self, params: Parameters<ForwardArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
-        let store_path = crate::context::store_path();
-        let p = params.0;
-        match writes::forward(
-            &db,
-            cfg,
-            &store_path,
-            ForwardParams {
-                message_id: &p.message_id,
-                to: &p.to,
-                comment: p.comment.as_deref(),
-                signature: p.signature,
-                signature_from: p.signature_from.as_deref(),
-                cc: p.cc.as_deref(),
-                bcc: p.bcc.as_deref(),
-            },
-        )
-        .await
-        {
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
+        match params.0.execute(&db, ctx.config(), &ctx.store_path()).await {
             Ok(message_id) => Ok(tool_ok(serde_json::json!({ "message_id": message_id }))),
             Err(e) => Ok(tool_err(e)),
         }
@@ -741,32 +488,14 @@ impl VoidMcpServer {
             open_world_hint = true
         )
     )]
-    async fn archive(
-        &self,
-        params: Parameters<ArchiveToolParams>,
-    ) -> Result<CallToolResult, McpError> {
+    async fn archive(&self, params: Parameters<ArchiveArgs>) -> Result<CallToolResult, McpError> {
         if let Some(err) = require_local_store_for_writes() {
             return Ok(err);
         }
-        let cfg = crate::context::void_config();
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
-        let store_path = crate::context::store_path();
-        let p = params.0;
+        let ctx = tool_try!(live());
+        let db = tool_try!(open_db());
         Ok(service_result(
-            writes::archive(
-                &db,
-                cfg,
-                &store_path,
-                ArchiveParams {
-                    message_ids: &p.message_ids,
-                    before: p.before.as_deref(),
-                    connector: p.connector.as_deref(),
-                },
-            )
-            .await,
+            params.0.execute(&db, ctx.config(), &ctx.store_path()).await,
         ))
     }
 
@@ -778,29 +507,31 @@ impl VoidMcpServer {
             open_world_hint = false
         )
     )]
-    async fn mute(&self, params: Parameters<MuteToolParams>) -> Result<CallToolResult, McpError> {
-        let p = params.0;
+    async fn mute(&self, params: Parameters<MuteArgs>) -> Result<CallToolResult, McpError> {
+        // The client profile of a remote store has no connections and its
+        // snapshot is read-only: `void mute` is proxied, this tool cannot be.
+        if let Some(err) = require_local_store_for_writes() {
+            return Ok(err);
+        }
+        let p = params.0.targets;
         if p.targets.is_empty() {
             return Ok(tool_err("at least one target is required"));
         }
-        let config_path = crate::context::client_config_path();
+        let config_path = tool_try!(live()).client_config_path().to_path_buf();
         let mut cfg = match void_core::config::VoidConfig::load(&config_path) {
             Ok(c) => c,
             Err(e) => return Ok(tool_err(format!("Cannot load config: {e}"))),
         };
-        let db = match open_db() {
-            Ok(db) => db,
-            Err(err) => return Ok(err),
-        };
+        let db = tool_try!(open_db());
         Ok(service_result(writes::mute(
             &db,
             &mut cfg,
             &config_path,
             MuteParams {
                 targets: &p.targets,
-                unmute: p.unmute,
-                connection: p.connection.as_deref(),
-                connector: p.connector.as_deref(),
+                unmute: params.0.unmute,
+                connection: p.filter.connection.as_deref(),
+                connector: p.filter.connector.as_deref(),
             },
         )))
     }
@@ -860,6 +591,320 @@ mod tests {
         }
     }
 
+    /// CLI-23: the read tools take the CLI's parameter structs; their
+    /// parameter names, required fields and defaults are unchanged.
+    #[test]
+    fn read_tool_parameters_keep_names_and_defaults() {
+        let server = VoidMcpServer::new();
+        let tools = server.tool_router.list_all();
+        let schema = |name: &str| {
+            let t = tools.iter().find(|t| t.name == name).unwrap();
+            serde_json::Value::Object((*t.input_schema).clone())
+        };
+        for (tool, params, required) in [
+            (
+                "inbox",
+                &[
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "all",
+                    "include_muted",
+                    "enrich_context",
+                ][..],
+                &[][..],
+            ),
+            (
+                "conversations",
+                &["connection", "connector", "size", "page", "include_muted"][..],
+                &[][..],
+            ),
+            (
+                "messages",
+                &["target", "since", "until", "size", "page", "enrich_context"][..],
+                &["target"][..],
+            ),
+            (
+                "search",
+                &[
+                    "query",
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "include_muted",
+                    "enrich_context",
+                ][..],
+                &["query"][..],
+            ),
+            (
+                "contacts",
+                &["search", "connection", "connector", "size", "page"][..],
+                &[][..],
+            ),
+            (
+                "channels",
+                &[
+                    "search",
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "include_muted",
+                ][..],
+                &[][..],
+            ),
+            (
+                "calendar",
+                &[
+                    "week",
+                    "day",
+                    "from",
+                    "to",
+                    "connection",
+                    "connector",
+                    "size",
+                    "page",
+                    "refresh",
+                ][..],
+                &[][..],
+            ),
+        ] {
+            let s = schema(tool);
+            let props = s["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{tool}: {s}"));
+            for p in params {
+                assert!(props.contains_key(*p), "{tool} lost parameter {p}: {s}");
+            }
+            assert!(!props.contains_key("all") || tool == "inbox", "{tool}: {s}");
+            let mut req: Vec<&str> = s["required"]
+                .as_array()
+                .map(|a| a.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            req.sort();
+            assert_eq!(req, required, "{tool} required");
+        }
+
+        // Defaults: what an empty call gets, as before.
+        let inbox: InboxToolParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!((inbox.args.size, inbox.args.page), (50, 1));
+        assert!(inbox.enrich_context && !inbox.args.all && !inbox.args.include_muted);
+        let conv: ConversationsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(conv.size, 50);
+        let msgs: MessagesToolParams =
+            serde_json::from_value(serde_json::json!({"target": "c1"})).unwrap();
+        assert_eq!((msgs.args.size, msgs.args.page), (100, 1));
+        assert!(msgs.enrich_context);
+        let search: SearchToolParams =
+            serde_json::from_value(serde_json::json!({"query": "x"})).unwrap();
+        assert_eq!(search.args.size, 50);
+        let contacts: ContactsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(contacts.size, 100);
+        let channels: ChannelsArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(channels.size, 100);
+        let cal: ListArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(cal, ListArgs::default());
+        assert_eq!(cal.size, 200);
+        // The CLI spelling of the page size is accepted too.
+        let limit: ContactsArgs = serde_json::from_value(serde_json::json!({"limit": 7})).unwrap();
+        assert_eq!(limit.size, 7);
+    }
+
+    /// CLI-23: the write tools take the CLI's parameter structs. Every
+    /// parameter of the schemas published before (captured in
+    /// `testdata/write_tool_schemas_v1.json`) keeps its name, type, default
+    /// and required-ness, and no CLI-only field leaks into a tool.
+    #[test]
+    fn write_tool_schemas_match_the_published_ones() {
+        let before: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/write_tool_schemas_v1.json")).unwrap();
+        let server = VoidMcpServer::new();
+        let tools = server.tool_router.list_all();
+        for (tool, old) in before.as_object().unwrap() {
+            let t = tools.iter().find(|t| t.name == tool.as_str()).unwrap();
+            let s = serde_json::Value::Object((*t.input_schema).clone());
+            let props = s["properties"].as_object().unwrap();
+            let old_props = old["properties"].as_object().unwrap();
+            let mut names: Vec<&String> = props.keys().collect();
+            names.sort();
+            let mut old_names: Vec<&String> = old_props.keys().collect();
+            old_names.sort();
+            assert_eq!(names, old_names, "{tool} parameter names: {s}");
+            for (name, o) in old_props {
+                let n = &props[name];
+                assert_eq!(n["type"], o["type"], "{tool}.{name} type: {s}");
+                assert_eq!(n.get("default"), o.get("default"), "{tool}.{name} default");
+                assert_eq!(n.get("items"), o.get("items"), "{tool}.{name} items");
+            }
+            let mut req: Vec<&str> = s["required"]
+                .as_array()
+                .map(|a| a.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            req.sort();
+            let old_req: Vec<&str> = old["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(req, old_req, "{tool} required");
+        }
+    }
+
+    /// CLI-23: payloads an MCP client sent before the write tools shared the
+    /// CLI structs still deserialise to the same parameters.
+    #[test]
+    fn write_tool_payloads_still_deserialise() {
+        use serde_json::json;
+
+        let send: SendArgs = serde_json::from_value(json!({
+            "via": "gmail", "connection": "work", "to": "a@x.com",
+            "message": "hi", "subject": "S", "signature": true,
+            "signature_from": "me@x.com", "cc": "b@x.com, c@x.com", "bcc": "d@x.com",
+            "file": "/tmp/f.pdf", "at": "tomorrow 9:00"
+        }))
+        .unwrap();
+        assert_eq!(send.via, "gmail");
+        assert_eq!(send.connection.as_deref(), Some("work"));
+        assert_eq!(send.recipient.to.as_deref(), Some("a@x.com"));
+        assert_eq!(send.recipient.conversation, None);
+        assert_eq!(send.message, "hi");
+        assert_eq!(send.subject.as_deref(), Some("S"));
+        assert!(send.signature);
+        assert_eq!(send.signature_from.as_deref(), Some("me@x.com"));
+        // The comma-separated string reaches the service unchanged.
+        assert_eq!(
+            crate::output::join_list(&send.cc).as_deref(),
+            Some("b@x.com, c@x.com")
+        );
+        assert_eq!(
+            crate::output::join_list(&send.bcc).as_deref(),
+            Some("d@x.com")
+        );
+        assert_eq!(send.file.as_deref(), Some("/tmp/f.pdf"));
+        assert_eq!(send.at.as_deref(), Some("tomorrow 9:00"));
+        // Minimal payload: optional fields absent or null, defaults as before.
+        let send: SendArgs = serde_json::from_value(json!({
+            "via": "slack", "conversation": "c1", "message": "m", "cc": null
+        }))
+        .unwrap();
+        assert_eq!(send.recipient.conversation.as_deref(), Some("c1"));
+        assert!(!send.signature && send.cc.is_empty() && send.bcc.is_empty());
+        assert!(serde_json::from_value::<SendArgs>(json!({"via": "slack"})).is_err());
+
+        let reply: ReplyArgs = serde_json::from_value(json!({
+            "message_id": "m1", "message": "ok", "file": "f", "in_thread": true,
+            "signature": true, "signature_from": "s", "cc": "c@x", "bcc": "b@x",
+            "at": "14:00"
+        }))
+        .unwrap();
+        assert_eq!(
+            (reply.message_id.as_str(), reply.message.as_str()),
+            ("m1", "ok")
+        );
+        assert_eq!(reply.file.as_deref(), Some("f"));
+        assert!(reply.in_thread && reply.signature);
+        assert_eq!(reply.signature_from.as_deref(), Some("s"));
+        assert_eq!(
+            (reply.cc.clone(), reply.bcc.clone()),
+            (vec!["c@x".to_string()], vec!["b@x".to_string()])
+        );
+        assert_eq!(reply.at.as_deref(), Some("14:00"));
+        let reply: ReplyArgs =
+            serde_json::from_value(json!({"message_id": "m1", "message": "ok"})).unwrap();
+        assert!(!reply.in_thread && !reply.signature && reply.cc.is_empty());
+
+        let fwd: ForwardArgs = serde_json::from_value(json!({
+            "message_id": "m1", "to": "x@y", "comment": "fyi", "signature": true,
+            "signature_from": "s", "cc": "c@x", "bcc": "b@x"
+        }))
+        .unwrap();
+        assert_eq!((fwd.message_id.as_str(), fwd.to.as_str()), ("m1", "x@y"));
+        assert_eq!(fwd.comment.as_deref(), Some("fyi"));
+        assert!(fwd.signature);
+        assert_eq!(fwd.signature_from.as_deref(), Some("s"));
+        assert_eq!(fwd.cc, vec!["c@x".to_string()]);
+        assert_eq!(fwd.bcc, vec!["b@x".to_string()]);
+        // The CLI-only hidden `--connection` is not a tool parameter.
+        let fwd: ForwardArgs =
+            serde_json::from_value(json!({"message_id": "m1", "to": "x@y", "connection": "other"}))
+                .unwrap();
+        assert_eq!(fwd.connection, None);
+        assert!(!fwd.signature && fwd.cc.is_empty());
+
+        let edit: EditArgs = serde_json::from_value(
+            json!({"message_id": "m1", "message": "new", "connection": "slack"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                edit.message_id.as_str(),
+                edit.message.as_str(),
+                edit.connection.as_deref()
+            ),
+            ("m1", "new", Some("slack"))
+        );
+        let edit: EditArgs =
+            serde_json::from_value(json!({"message_id": "m1", "message": "new"})).unwrap();
+        assert_eq!(edit.connection, None);
+
+        let archive: ArchiveArgs = serde_json::from_value(
+            json!({"message_ids": ["a", "b"], "before": "2026-01-01", "connector": "gmail"}),
+        )
+        .unwrap();
+        assert_eq!(archive.message_ids, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(archive.before.as_deref(), Some("2026-01-01"));
+        assert_eq!(archive.connector.as_deref(), Some("gmail"));
+        let archive: ArchiveArgs = serde_json::from_value(json!({})).unwrap();
+        assert!(archive.message_ids.is_empty() && archive.before.is_none());
+
+        let mute: MuteArgs = serde_json::from_value(json!({
+            "targets": ["general"], "unmute": true, "connection": "work", "connector": "slack"
+        }))
+        .unwrap();
+        assert_eq!(mute.targets.targets, vec!["general".to_string()]);
+        assert!(mute.unmute);
+        assert_eq!(mute.targets.filter.connection.as_deref(), Some("work"));
+        assert_eq!(mute.targets.filter.connector.as_deref(), Some("slack"));
+        assert!(!mute.targets.all_matches && !mute.list && mute.command.is_none());
+        let mute: MuteArgs = serde_json::from_value(json!({"targets": []})).unwrap();
+        assert!(!mute.unmute);
+        assert!(serde_json::from_value::<MuteArgs>(json!({})).is_err());
+    }
+
+    /// CLI-23: the CLI parses to the same defaults the MCP tools use.
+    #[test]
+    fn cli_and_mcp_defaults_agree() {
+        use clap::Parser;
+        let cli = |args: &[&str]| {
+            crate::cli::Cli::try_parse_from(args)
+                .unwrap()
+                .command
+                .unwrap()
+        };
+        match cli(&["void", "inbox"]) {
+            crate::Command::Inbox(a) => {
+                let m: InboxToolParams = serde_json::from_value(serde_json::json!({})).unwrap();
+                assert_eq!((a.size, a.page), (m.args.size, m.args.page));
+            }
+            other => panic!("{other:?}"),
+        }
+        match cli(&["void", "messages", "c1"]) {
+            crate::Command::Messages(a) => assert_eq!(a.size, 100),
+            other => panic!("{other:?}"),
+        }
+        match cli(&["void", "contacts"]) {
+            crate::Command::Contacts(a) => assert_eq!(a.size, 100),
+            other => panic!("{other:?}"),
+        }
+        match cli(&["void", "conversations", "--all"]) {
+            crate::Command::Conversations(a) => assert_eq!(a.size, 50),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn tools_declare_safety_annotations() {
         let server = VoidMcpServer::new();
@@ -914,6 +959,21 @@ mod tests {
             .unwrap();
         assert_eq!(send["annotations"]["destructiveHint"], true);
         assert_eq!(send["annotations"]["readOnlyHint"], false);
+    }
+
+    #[test]
+    fn run_child_never_gets_the_remote_cache_as_store() {
+        use std::path::PathBuf;
+        let cache = PathBuf::from("/Users/me/.cache/void/host");
+        assert_eq!(child_store_arg(true, None, cache.clone()), None);
+        assert_eq!(
+            child_store_arg(true, Some("/srv/void".into()), cache.clone()),
+            Some(PathBuf::from("/srv/void"))
+        );
+        assert_eq!(
+            child_store_arg(false, None, "/local/store".into()),
+            Some(PathBuf::from("/local/store"))
+        );
     }
 
     #[test]

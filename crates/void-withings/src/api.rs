@@ -14,7 +14,9 @@ use std::time::Duration;
 use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+use void_core::http::{self, HttpError, RetryPolicy};
 
 use crate::auth::{self, TokenCache};
 use crate::envelope::decode_body;
@@ -30,7 +32,8 @@ const RATE_LIMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// Measurement types requested from `getmeas`, and how to render them.
 ///
-/// `(type, label, unit)` — see the Withings "Measure - Getmeas" reference.
+/// `(type, label, unit)` — see the `meastype` table of the Withings
+/// "Measure - Getmeas" reference (<https://developer.withings.com/openapi.yaml>).
 pub const MEAS_TYPES: &[(i64, &str, &str)] = &[
     (1, "Weight", "kg"),
     (4, "Height", "m"),
@@ -50,7 +53,9 @@ pub const MEAS_TYPES: &[(i64, &str, &str)] = &[
     (91, "Pulse wave velocity", "m/s"),
     (123, "VO2 max", "ml/min/kg"),
     (155, "Vascular age", "years"),
-    (168, "Visceral fat", ""),
+    (168, "Extracellular water", "kg"),
+    (169, "Intracellular water", "kg"),
+    (170, "Visceral fat", ""),
 ];
 
 /// Label and unit for a measurement type, when we know it.
@@ -61,11 +66,12 @@ pub fn meas_label(meas_type: i64) -> Option<(&'static str, &'static str)> {
         .map(|(_, label, unit)| (*label, *unit))
 }
 
-/// The `meastypes` parameter: every type we can render.
+/// The `meastypes` parameter: every type we render.
 pub fn fetch_meastypes() -> String {
     MEAS_TYPES
         .iter()
-        .map(|(t, _, _)| t.to_string())
+        .map(|(t, _, _)| *t)
+        .map(|t| t.to_string())
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -133,16 +139,6 @@ impl Measure {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-struct ActivityPage {
-    #[serde(default)]
-    activities: Vec<Activity>,
-    #[serde(default)]
-    more: Option<serde_json::Value>,
-    #[serde(default)]
-    offset: Option<i64>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct Activity {
     /// `YYYY-MM-DD` in the user's timezone.
@@ -175,16 +171,6 @@ pub struct Activity {
     pub hr_min: Option<i64>,
     #[serde(default)]
     pub hr_max: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct SleepPage {
-    #[serde(default)]
-    series: Vec<SleepSummary>,
-    #[serde(default)]
-    more: Option<serde_json::Value>,
-    #[serde(default)]
-    offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -243,16 +229,6 @@ impl SleepData {
             + self.deepsleepduration.unwrap_or(0)
             + self.remsleepduration.unwrap_or(0)
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct WorkoutPage {
-    #[serde(default)]
-    series: Vec<Workout>,
-    #[serde(default)]
-    more: Option<serde_json::Value>,
-    #[serde(default)]
-    offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -372,16 +348,6 @@ pub fn workout_label(category: i64) -> Option<&'static str> {
     })
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-struct HeartPage {
-    #[serde(default)]
-    series: Vec<HeartMeasure>,
-    #[serde(default)]
-    more: Option<serde_json::Value>,
-    #[serde(default)]
-    offset: Option<i64>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct HeartMeasure {
     #[serde(default)]
@@ -475,6 +441,19 @@ fn has_more(value: &Option<serde_json::Value>) -> bool {
     }
 }
 
+/// One page of a paginated list (`activities` for activity, `series` for
+/// the others), with Withings' `more` / `offset` continuation.
+#[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct Page<T> {
+    #[serde(default, alias = "activities")]
+    series: Vec<T>,
+    #[serde(default)]
+    more: Option<serde_json::Value>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
 pub struct WithingsClient {
     http: Client,
     client_id: String,
@@ -482,6 +461,19 @@ pub struct WithingsClient {
     token_path: PathBuf,
     api_base: String,
     token: Mutex<Option<TokenCache>>,
+    retry: RetryPolicy,
+    cancel: CancellationToken,
+    rate_limit_wait: Duration,
+}
+
+/// Retries for data calls. Every data action is a read sent as a `POST`
+/// form, so repeating one after a timeout is harmless. (The token refresh
+/// in `auth.rs` is not retried: Withings rotates the refresh token.)
+fn default_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        retry_non_idempotent: true,
+        ..RetryPolicy::default()
+    }
 }
 
 impl WithingsClient {
@@ -497,13 +489,24 @@ impl WithingsClient {
         api_base: &str,
     ) -> Self {
         Self {
-            http: Client::new(),
+            http: http::client_builder()
+                .build()
+                .expect("HTTP client (TLS backend) initialises"),
             client_id: client_id.to_string(),
             client_secret: client_secret.to_string(),
             token_path: token_path.to_path_buf(),
             api_base: api_base.trim_end_matches('/').to_string(),
             token: Mutex::new(None),
+            retry: default_retry_policy(),
+            cancel: CancellationToken::new(),
+            rate_limit_wait: RATE_LIMIT_WAIT,
         }
+    }
+
+    /// Replace the retry policy (tests use a fast one).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     pub fn token_path(&self) -> &Path {
@@ -670,15 +673,26 @@ impl WithingsClient {
         loop {
             tokio::time::sleep(REQUEST_PACE).await;
             let token = self.access_token().await?;
-            let raw = self
+            let req = self
                 .http
                 .post(&url)
                 .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-                .form(params)
-                .send()
-                .await?
-                .text()
-                .await?;
+                .form(params);
+            let resp = match http::send_with_retry(req, &self.retry, &self.cancel).await {
+                Ok(resp) => resp,
+                Err(HttpError::Transport(e)) => return Err(e.into()),
+                Err(e) => return Err(WithingsError::Decode(e.to_string())),
+            };
+            let raw = match http::ensure_success(resp).await {
+                Ok(resp) => resp.text().await?,
+                Err(HttpError::Transport(e)) => return Err(e.into()),
+                Err(e) => {
+                    return Err(WithingsError::Api {
+                        status: e.status().map_or(0, |s| i64::from(s.as_u16())),
+                        message: e.to_string(),
+                    })
+                }
+            };
 
             match crate::envelope::unwrap_body(&raw) {
                 Ok(_) => return Ok(raw),
@@ -696,11 +710,36 @@ impl WithingsClient {
                         attempt = rate_limit_attempt,
                         "Withings rate limited the request, waiting"
                     );
-                    tokio::time::sleep(RATE_LIMIT_WAIT).await;
+                    tokio::time::sleep(self.rate_limit_wait).await;
                 }
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Every item of a paginated list: `params` plus `offset` until Withings
+    /// says there is no more (or the offset stops moving).
+    async fn paged<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        params: Vec<(&str, String)>,
+    ) -> Result<Vec<T>, WithingsError> {
+        let mut all = Vec::new();
+        let mut offset: Option<i64> = None;
+        loop {
+            let mut page_params = params.clone();
+            if let Some(offset) = offset {
+                page_params.push(("offset", offset.to_string()));
+            }
+            let raw = self.post(path, &page_params).await?;
+            let mut page: Page<T> = decode_body(&raw)?;
+            all.append(&mut page.series);
+            match (has_more(&page.more), page.offset) {
+                (true, Some(next)) if Some(next) != offset => offset = Some(next),
+                _ => break,
+            }
+        }
+        Ok(all)
     }
 
     /// Measurement groups in a closed time range (the first, backfilling sync).
@@ -760,31 +799,16 @@ impl WithingsClient {
         start_ymd: &str,
         end_ymd: &str,
     ) -> Result<Vec<Activity>, WithingsError> {
-        let mut all = Vec::new();
-        let mut offset: Option<i64> = None;
-
-        loop {
-            let mut params = vec![
+        self.paged(
+            "v2/measure",
+            vec![
                 ("action", "getactivity".to_string()),
                 ("startdateymd", start_ymd.to_string()),
                 ("enddateymd", end_ymd.to_string()),
                 ("data_fields", ACTIVITY_FIELDS.to_string()),
-            ];
-            if let Some(offset) = offset {
-                params.push(("offset", offset.to_string()));
-            }
-
-            let raw = self.post("v2/measure", &params).await?;
-            let mut page: ActivityPage = decode_body(&raw)?;
-            all.append(&mut page.activities);
-
-            match (has_more(&page.more), page.offset) {
-                (true, Some(next)) if Some(next) != offset => offset = Some(next),
-                _ => break,
-            }
-        }
-
-        Ok(all)
+            ],
+        )
+        .await
     }
 
     /// Sleep summaries between two `YYYY-MM-DD` dates, inclusive.
@@ -793,31 +817,16 @@ impl WithingsClient {
         start_ymd: &str,
         end_ymd: &str,
     ) -> Result<Vec<SleepSummary>, WithingsError> {
-        let mut all = Vec::new();
-        let mut offset: Option<i64> = None;
-
-        loop {
-            let mut params = vec![
+        self.paged(
+            "v2/sleep",
+            vec![
                 ("action", "getsummary".to_string()),
                 ("startdateymd", start_ymd.to_string()),
                 ("enddateymd", end_ymd.to_string()),
                 ("data_fields", SLEEP_FIELDS.to_string()),
-            ];
-            if let Some(offset) = offset {
-                params.push(("offset", offset.to_string()));
-            }
-
-            let raw = self.post("v2/sleep", &params).await?;
-            let mut page: SleepPage = decode_body(&raw)?;
-            all.append(&mut page.series);
-
-            match (has_more(&page.more), page.offset) {
-                (true, Some(next)) if Some(next) != offset => offset = Some(next),
-                _ => break,
-            }
-        }
-
-        Ok(all)
+            ],
+        )
+        .await
     }
 
     /// Workout sessions between two `YYYY-MM-DD` dates, inclusive.
@@ -826,31 +835,16 @@ impl WithingsClient {
         start_ymd: &str,
         end_ymd: &str,
     ) -> Result<Vec<Workout>, WithingsError> {
-        let mut all = Vec::new();
-        let mut offset: Option<i64> = None;
-
-        loop {
-            let mut params = vec![
+        self.paged(
+            "v2/measure",
+            vec![
                 ("action", "getworkouts".to_string()),
                 ("startdateymd", start_ymd.to_string()),
                 ("enddateymd", end_ymd.to_string()),
                 ("data_fields", WORKOUT_FIELDS.to_string()),
-            ];
-            if let Some(offset) = offset {
-                params.push(("offset", offset.to_string()));
-            }
-
-            let raw = self.post("v2/measure", &params).await?;
-            let mut page: WorkoutPage = decode_body(&raw)?;
-            all.append(&mut page.series);
-
-            match (has_more(&page.more), page.offset) {
-                (true, Some(next)) if Some(next) != offset => offset = Some(next),
-                _ => break,
-            }
-        }
-
-        Ok(all)
+            ],
+        )
+        .await
     }
 
     /// Heart measurements (ECG recordings, blood pressure) in a time range.
@@ -861,30 +855,15 @@ impl WithingsClient {
         start: i64,
         end: i64,
     ) -> Result<Vec<HeartMeasure>, WithingsError> {
-        let mut all = Vec::new();
-        let mut offset: Option<i64> = None;
-
-        loop {
-            let mut params = vec![
+        self.paged(
+            "v2/heart",
+            vec![
                 ("action", "list".to_string()),
                 ("startdate", start.to_string()),
                 ("enddate", end.to_string()),
-            ];
-            if let Some(offset) = offset {
-                params.push(("offset", offset.to_string()));
-            }
-
-            let raw = self.post("v2/heart", &params).await?;
-            let mut page: HeartPage = decode_body(&raw)?;
-            all.append(&mut page.series);
-
-            match (has_more(&page.more), page.offset) {
-                (true, Some(next)) if Some(next) != offset => offset = Some(next),
-                _ => break,
-            }
-        }
-
-        Ok(all)
+            ],
+        )
+        .await
     }
 
     /// Devices linked to the account, with their battery level.
@@ -925,7 +904,70 @@ mod tests {
     }
 
     fn client(server: &MockServer, token_path: &Path) -> WithingsClient {
-        WithingsClient::with_api_base("cid", "secret", token_path, &server.uri())
+        WithingsClient::with_api_base("cid", "secret", token_path, &server.uri()).with_retry_policy(
+            RetryPolicy {
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+                ..default_retry_policy()
+            },
+        )
+    }
+
+    /// POLL-29: status 601 (Withings' rate limit) is retried a bounded
+    /// number of times, then surfaced.
+    #[tokio::test]
+    async fn rate_limit_601_retries_are_bounded() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = token_file(dir.path(), chrono::Utc::now().timestamp() + 3_600);
+        Mock::given(method("POST"))
+            .and(path("/v2/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status":601,"body":{}}"#))
+            .expect(u64::from(MAX_RATE_LIMIT_RETRIES) + 1)
+            .mount(&server)
+            .await;
+        let mut c = client(&server, &token_path);
+        c.rate_limit_wait = Duration::from_millis(1);
+        let err = c.devices().await.unwrap_err();
+        assert!(
+            matches!(err, WithingsError::Api { status: 601, .. }),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_http_failure_is_retried_and_a_final_error_page_is_truncated() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = token_file(dir.path(), chrono::Utc::now().timestamp() + 3_600);
+        Mock::given(method("POST"))
+            .and(path("/v2/user"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"status":0,"body":{"devices":[]}}"#),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/sleep"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("<p>".repeat(5_000)))
+            .mount(&server)
+            .await;
+
+        let c = client(&server, &token_path);
+        assert!(c.devices().await.unwrap().is_empty());
+        let err = c
+            .sleep_summaries("2026-01-01", "2026-01-02")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("500"), "{err}");
+        assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
     }
 
     #[test]
@@ -943,6 +985,12 @@ mod tests {
         assert_eq!(meas_label(1), Some(("Weight", "kg")));
         assert_eq!(meas_label(10), Some(("Systolic", "mmHg")));
         assert_eq!(meas_label(9999), None);
+        // POLL-20: per the Getmeas meastype table, 168 is extracellular
+        // water (kg), 169 intracellular water (kg), 170 visceral fat (no unit).
+        assert_eq!(meas_label(168), Some(("Extracellular water", "kg")));
+        assert_eq!(meas_label(169), Some(("Intracellular water", "kg")));
+        assert_eq!(meas_label(170), Some(("Visceral fat", "")));
+        assert!(fetch_meastypes().ends_with(",168,169,170"));
         assert!(fetch_meastypes().starts_with("1,4,5,6,8"));
     }
 

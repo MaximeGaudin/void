@@ -36,6 +36,9 @@ pub struct GmailMessage {
 #[serde(rename_all = "camelCase")]
 pub struct MessagePayload {
     pub mime_type: Option<String>,
+    /// Set when the whole message is a single attachment.
+    #[serde(default)]
+    pub filename: Option<String>,
     pub headers: Option<Vec<MessageHeader>>,
     pub body: Option<MessagePartBody>,
     pub parts: Option<Vec<MessagePart>>,
@@ -114,6 +117,18 @@ pub struct GmailThread {
 pub struct AttachmentResponse {
     pub data: Option<String>,
     pub size: Option<u64>,
+}
+
+impl AttachmentResponse {
+    /// The attachment's bytes (Gmail sends base64url, padding optional).
+    pub fn bytes(&self) -> Result<Vec<u8>, crate::error::GmailError> {
+        let data = self
+            .data
+            .as_deref()
+            .ok_or_else(|| crate::error::GmailError::Parse("attachment has no data".into()))?;
+        super::message::decode_base64url(data)
+            .map_err(|e| crate::error::GmailError::Parse(format!("invalid attachment data: {e}")))
+    }
 }
 
 #[derive(Debug, Deserialize)]

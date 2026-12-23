@@ -1,15 +1,17 @@
 //! Calendar event rows and connector-wide deletes.
 
-use rusqlite::{params, Connection};
+use rusqlite::params;
 use tracing::debug;
 
 use super::row;
+use super::Database;
 use crate::error::DbError;
 use crate::models::CalendarEvent;
 
-pub(super) fn upsert(conn: &Connection, event: &CalendarEvent) -> Result<(), DbError> {
-    debug!(event_id = %event.id, "upserting event");
-    conn.execute(
+impl Database {
+    pub fn upsert_event(&self, event: &CalendarEvent) -> Result<(), DbError> {
+        debug!(event_id = %event.id, "upserting event");
+        self.conn()?.execute(
         "INSERT INTO events (id, connection_id, connector, external_id, title, description, location, start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(connection_id, external_id) DO UPDATE SET
@@ -43,104 +45,136 @@ pub(super) fn upsert(conn: &Connection, event: &CalendarEvent) -> Result<(), DbE
             event.metadata.as_ref().map(|v| v.to_string()),
         ],
     )?;
-    Ok(())
-}
+        Ok(())
+    }
 
-pub(super) fn delete(
-    conn: &Connection,
-    connection_id: &str,
-    external_id: &str,
-) -> Result<bool, DbError> {
-    debug!(connection_id, external_id, "deleting event");
-    let deleted = conn.execute(
-        "DELETE FROM events WHERE connection_id = ?1 AND external_id = ?2",
-        params![connection_id, external_id],
-    )?;
-    Ok(deleted > 0)
-}
+    pub fn delete_event(&self, connection_id: &str, external_id: &str) -> Result<bool, DbError> {
+        debug!(connection_id, external_id, "deleting event");
+        let deleted = self.conn()?.execute(
+            "DELETE FROM events WHERE connection_id = ?1 AND external_id = ?2",
+            params![connection_id, external_id],
+        )?;
+        Ok(deleted > 0)
+    }
 
-/// Delete all data for a connector type. Returns (messages, conversations, events, sync_states).
-pub(super) fn clear_connector_data(
-    conn: &Connection,
-    connector_type: &str,
-) -> Result<(usize, usize, usize, usize), DbError> {
-    let connection_ids: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT connection_id FROM conversations WHERE connector = ?1
+    /// Delete all data (messages, conversations, events, sync_state) for a
+    /// connector type, in one transaction. Returns how many rows were deleted
+    /// from each table: (messages, conversations, events, sync_states).
+    pub fn clear_connector_data(
+        &self,
+        connector_type: &str,
+    ) -> Result<(usize, usize, usize, usize), DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let connection_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT connection_id FROM conversations WHERE connector = ?1
              UNION SELECT DISTINCT connection_id FROM messages WHERE connector = ?1
              UNION SELECT DISTINCT connection_id FROM events WHERE connector = ?1",
-        )?;
-        let rows = stmt.query_map(params![connector_type], |row| row.get(0))?;
-        rows.collect::<Result<_, _>>()?
-    };
+                )?;
+                let rows = stmt.query_map(params![connector_type], |row| row.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
 
-    let msgs = conn.execute(
-        "DELETE FROM messages WHERE connector = ?1",
-        params![connector_type],
-    )?;
-    let convs = conn.execute(
-        "DELETE FROM conversations WHERE connector = ?1",
-        params![connector_type],
-    )?;
-    let evts = conn.execute(
-        "DELETE FROM events WHERE connector = ?1",
-        params![connector_type],
-    )?;
+            let msgs = conn.execute(
+                "DELETE FROM messages WHERE connector = ?1",
+                params![connector_type],
+            )?;
+            let convs = conn.execute(
+                "DELETE FROM conversations WHERE connector = ?1",
+                params![connector_type],
+            )?;
+            let evts = conn.execute(
+                "DELETE FROM events WHERE connector = ?1",
+                params![connector_type],
+            )?;
 
-    let mut sync_deleted = 0usize;
-    for aid in &connection_ids {
-        sync_deleted += conn.execute(
-            "DELETE FROM sync_state WHERE connection_id = ?1",
-            params![aid],
-        )?;
+            let mut sync_deleted = 0usize;
+            for aid in &connection_ids {
+                sync_deleted += conn.execute(
+                    "DELETE FROM sync_state WHERE connection_id = ?1",
+                    params![aid],
+                )?;
+            }
+
+            Ok((msgs, convs, evts, sync_deleted))
+        })
     }
 
-    Ok((msgs, convs, evts, sync_deleted))
-}
+    pub fn list_events(
+        &self,
+        from: Option<i64>,
+        to: Option<i64>,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<CalendarEvent>, DbError> {
+        Ok(self
+            .list_events_paginated(from, to, connection_filter, connector_filter, limit, 0)?
+            .0)
+    }
 
-pub(super) fn list(
-    conn: &Connection,
-    from: Option<i64>,
-    to: Option<i64>,
-    connection_filter: Option<&str>,
-    connector_filter: Option<&str>,
-    limit: i64,
-) -> Result<Vec<CalendarEvent>, DbError> {
-    let mut sql = String::from(
-        "SELECT id, connection_id, connector, external_id, title, description, location, start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata FROM events WHERE 1=1",
+    /// One page of the events overlapping `[from, to)`, and the total number of
+    /// matching events, so a caller can tell the list was cut.
+    pub fn list_events_paginated(
+        &self,
+        from: Option<i64>,
+        to: Option<i64>,
+        connection_filter: Option<&str>,
+        connector_filter: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<CalendarEvent>, i64), DbError> {
+        let conn = self.conn()?;
+        let mut f = super::filter::Filter::new(); // Half-open overlap with [from, to): an event ending exactly at `from`
+                                                  // (a 23:00-00:00 meeting seen from the next day) or starting exactly at
+                                                  // `to` belongs to the neighbouring range, not this one. A zero-length
+                                                  // event (end <= start) counts as one second where it starts.
+        f.bind_opt(" AND MAX(end_at, start_at + 1) > ?", from)
+            .bind_opt(" AND start_at < ?", to)
+            .connection(&conn, "connection_id", connection_filter)?
+            .bind_opt(" AND connector = ?", connector_filter.map(str::to_owned));
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM events WHERE 1=1{}", f.sql()),
+            f.params().as_slice(),
+            |row| row.get(0),
+        )?;
+        let (tail, params) = f.page("start_at ASC", &limit, &offset);
+        let sql = format!(
+        "SELECT id, connection_id, connector, external_id, title, description, location, start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata FROM events WHERE 1=1{}{tail}",
+        f.sql()
     );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-    if let Some(f) = from {
-        sql.push_str(&format!(" AND end_at >= ?{}", param_values.len() + 1));
-        param_values.push(Box::new(f));
-    }
-    if let Some(t) = to {
-        sql.push_str(&format!(" AND start_at <= ?{}", param_values.len() + 1));
-        param_values.push(Box::new(t));
-    }
-    if let Some(acct) = connection_filter {
-        let pattern = format!("%{acct}%");
-        sql.push_str(&format!(
-            " AND connection_id LIKE ?{}",
-            param_values.len() + 1
-        ));
-        param_values.push(Box::new(pattern));
-    }
-    if let Some(conn_type) = connector_filter {
-        sql.push_str(&format!(" AND connector = ?{}", param_values.len() + 1));
-        param_values.push(Box::new(conn_type.to_string()));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params.as_slice(), row::row_to_event)?;
+        let events = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok((events, total))
     }
 
-    sql.push_str(&format!(
-        " ORDER BY start_at ASC LIMIT ?{}",
-        param_values.len() + 1
-    ));
-    param_values.push(Box::new(limit));
+    /// Number of calendar events, without loading them.
+    pub fn count_events(&self) -> Result<i64, DbError> {
+        Ok(self
+            .conn()?
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?)
+    }
 
-    let mut stmt = conn.prepare(&sql)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), row::row_to_event)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    /// Delete all data of one connection (messages, conversations, events,
+    /// snoozes, sync_state), in one transaction. Used when a connection is
+    /// removed from the config. Returns the number of deleted rows.
+    pub fn clear_connection_data(&self, connection_id: &str) -> Result<usize, DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let mut deleted = 0;
+            for table in [
+                "messages",
+                "snoozes",
+                "conversations",
+                "events",
+                "sync_state",
+            ] {
+                deleted += conn.execute(
+                    &format!("DELETE FROM {table} WHERE connection_id = ?1"),
+                    params![connection_id],
+                )?;
+            }
+            Ok(deleted)
+        })
+    }
 }

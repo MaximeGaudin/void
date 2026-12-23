@@ -3,7 +3,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{pick_connector_action, ConnectorAction};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{prompt, prompt_default};
 
 pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
@@ -13,32 +13,16 @@ pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
     eprintln!("Matching articles appear in your inbox (read-only, no auth needed).");
 
     let gn_type = ConnectorType::from_static(void_googlenews::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == gn_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("Google News", &existing, cfg);
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, gn_type, "Google News", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
     eprintln!("Enter keywords to watch (comma-separated).");
     eprintln!(
         "Each keyword triggers its own Google News search; matching articles land in your inbox."
     );
-    let kw_input = prompt("Keywords: ");
+    let kw_input = prompt("Keywords: ")?;
     let keywords: Vec<String> = kw_input
         .split(',')
         .map(|s| s.trim().to_lowercase())
@@ -48,14 +32,14 @@ pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
     eprintln!();
     eprintln!("Recency window — only ingest articles published within this window.");
     eprintln!("Examples: 24h, 7d. Leave empty for no limit.");
-    let when = prompt_default("Recency", "7d").trim().to_lowercase();
+    let when = prompt_default("Recency", "7d")?.trim().to_lowercase();
 
     eprintln!();
     eprintln!("Edition — UI language (hl) and country (gl), e.g. fr/FR or en/US.");
-    let language = prompt_default("Language", "fr").trim().to_lowercase();
-    let country = prompt_default("Country", "FR").trim().to_uppercase();
+    let language = prompt_default("Language", "fr")?.trim().to_lowercase();
+    let country = prompt_default("Country", "FR")?.trim().to_uppercase();
 
-    let connection_id = prompt_default("\nAccount name", "googlenews");
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "googlenews")?;
 
     let mut settings = empty_settings();
     settings_set_string_list(&mut settings, "keywords", &keywords);
@@ -70,7 +54,7 @@ pub(crate) fn setup_googlenews(cfg: &mut VoidConfig, add_only: bool) -> anyhow::
         settings,
     };
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     eprintln!("  ✓ Google News configured (no authentication needed).");
     Ok(())
 }

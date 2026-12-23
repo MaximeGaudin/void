@@ -97,11 +97,15 @@ Another:
 }
 ```
 
+Each command runs as a separate process that does not block other tool calls, and is killed after `timeout_secs` (tool parameter, default 120, at most 600) or when the client cancels the call; a killed command is reported as a tool error.
+
 Successful commands return the same JSON envelope printed by the CLI (`{ "data", "error" }` or paginated). Non-JSON stdout is wrapped as `{ "stdout": "..." }` with optional `stderr` when present. On success, informational stderr is omitted when stdout is already a JSON envelope (agents should not treat status lines as failures).
 
 Do **not** pass global CLI flags (`--store`, `--config`, `--verbose`/`-v`, `--no-context`, `--local-store`) inside `run` args — the server already injects `--store`/`--config`, and `no_context` is a tool parameter.
 
-**Blocked via `run`:** `void mcp` (recursion), `void setup` (interactive wizard), `void sync --daemon` (background daemon — start from a terminal), and every `void hook` subcommand except `list`, `show` and `log`. A hook spawns an agent process on future messages, so `hook create`, `delete`, `enable`, `disable`, `test` and `push` must be run from a terminal. The check scans every positional token, so a leading flag (`["-n", "10", "hook", "create"]`) does not get around it.
+**Blocked via `run`:** `void mcp` (recursion), `void setup` (interactive wizard), `void update` and `void remote update` (they replace a binary), every form of `void sync` except `void sync status` (a foreground `sync start` never returns; `start --daemon`, `stop`, `restart` and `clear`, and their old `--daemon`, `--stop`, `--restart`, `--clear` spellings, act on your daemon and data), and every `void hook` subcommand except `list`, `show` and `log`. A hook spawns an agent process on future messages, so `hook create`, `delete`, `enable`, `disable`, `test` and `push` must be run from a terminal. A new top-level command is refused until it is added to the allow-list. The arguments are parsed with the CLI's own definition before anything runs, so the check sees the command the child would run: no flag order gets around it, and free text that happens to be `hook`, `setup` or `mcp` (`["search", "hook"]`, `--message mcp`) is not mistaken for a subcommand.
+
+**Downloads by agents.** A download writes bytes chosen by whoever sent the message, so an agent (through `run`, or a hook agent with `VOID_HOOK` set) may only use `--out -` (stdout) or a **new** file under `<store>/downloads/` or the user's temporary directory (an existing directory there is fine for multi-file Slack downloads). Existing files, `..`, symlinks out of those directories, the directory holding `config.toml` and the hooks directory are refused. Before, an injected `["gmail","attachment",…,"--out","~/.config/void/hooks/x.toml"]` could plant a hook that runs any program, or overwrite `config.toml`.
 
 ## Named tools (convenience)
 
@@ -118,7 +122,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `contacts` | `void contacts` | List contacts |
 | `channels` | `void channels` | List channels/groups |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
-| `calendar` | `void calendar` | Events from local sync cache |
+| `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |
 | `health` | `void doctor` (connectivity subset) | Per-connection health checks (**live network I/O**, unlike the DB-only read tools) |
 
 ### Write tools
@@ -127,7 +131,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 |------|----------------|-------------|
 | `send` | `void send` | Send a message. Optional Gmail-only `cc` / `bcc` (comma-separated) and `signature` / `signature_from` (append the account HTML send-as signature) |
 | `reply` | `void reply` | Reply to a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` |
-| `edit` | `void slack edit` | Edit a Slack message you sent (`chat.update`). Accepts void message IDs (`{connection}-{ts}`) or Slack permalinks. Slack-only. |
+| `edit` | `void slack edit` | Edit a Slack message you sent (`chat.update`). Accepts void message IDs (`{connection}-{channel}-{ts}`) or Slack permalinks. Slack-only. |
 | `forward` | `void forward` | Forward a message. Same optional Gmail `cc` / `bcc` and `signature` / `signature_from` (signature sits between comment and quote) |
 | `archive` | `void archive` | Archive by IDs or bulk `--before` |
 | `mute` | `void mute` | Mute/unmute conversations |
@@ -143,7 +147,9 @@ An agent that reads your messages through MCP can be steered by their content (p
 - Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward` and `edit` (named tools and through `run`) to a list of recipients. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
 - When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless `[hooks] allow_send = true`. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
-In-process write tools (`send`, `reply`, `edit`, `forward`, `archive`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
+The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
+
+In-process write tools (`send`, `reply`, `edit`, `forward`, `archive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
 
 ## Architecture
 

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -13,18 +13,39 @@ use crate::connector::WhatsAppConnector;
 
 use super::path::endpoint_path;
 #[cfg(unix)]
-use super::path::{endpoint_is_live, remove_stale_endpoint};
+use super::path::{
+    endpoint_is_live, endpoint_may_be_pruned, own_uid, prepare_endpoint_dir, remove_stale_endpoint,
+};
 use super::protocol::{RpcRequest, RpcResponse};
 
-/// How often the running server checks that its socket file is still on disk.
+/// How often the running server checks that its socket file is still on disk,
+/// when the socket lives in the temporary directory (see
+/// `path::endpoint_may_be_pruned`).
 #[cfg(unix)]
 const DEFAULT_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What a connection id is served by.
+#[derive(Clone)]
+enum Handler {
+    /// The daemon's live WhatsApp connection: send, reply and media download.
+    WhatsApp(Arc<WhatsAppConnector>),
+    /// Any other connector: send and reply through the `Connector` trait, so
+    /// a CLI write can go through the daemon's single writer for every
+    /// connector, not only WhatsApp.
+    Generic(Arc<dyn void_core::connector::Connector>),
+}
+
 pub struct Server {
-    handlers: Arc<RwLock<HashMap<String, Arc<WhatsAppConnector>>>>,
+    handlers: Arc<RwLock<HashMap<String, Handler>>>,
     store_path: PathBuf,
+    /// Becomes `true` once the endpoint accepts connections.
+    listening: tokio::sync::watch::Sender<bool>,
     #[cfg(unix)]
     watchdog_interval: std::time::Duration,
+    /// Run the watchdog whatever the socket location (set by
+    /// [`Server::with_watchdog_interval`]).
+    #[cfg(unix)]
+    force_watchdog: bool,
 }
 
 /// RAII guard that removes the IPC endpoint when dropped, covering panics and
@@ -44,16 +65,21 @@ impl Server {
         Self {
             handlers: Arc::new(RwLock::new(HashMap::new())),
             store_path: store_path.to_path_buf(),
+            listening: tokio::sync::watch::channel(false).0,
             #[cfg(unix)]
             watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
+            #[cfg(unix)]
+            force_watchdog: false,
         }
     }
 
-    /// Override how often the socket-file watchdog runs (tests only need a
-    /// short interval; the daemon is fine with the 30 s default).
+    /// Run the socket-file watchdog at `interval`, wherever the socket is
+    /// (tests use a short interval; without this call the daemon runs it every
+    /// 30 s, and only for a socket the system may prune).
     #[cfg(unix)]
     pub fn with_watchdog_interval(mut self, interval: std::time::Duration) -> Self {
         self.watchdog_interval = interval;
+        self.force_watchdog = true;
         self
     }
 
@@ -61,7 +87,30 @@ impl Server {
         self.handlers
             .write()
             .await
-            .insert(connection_id.to_string(), connector);
+            .insert(connection_id.to_string(), Handler::WhatsApp(connector));
+    }
+
+    /// Serve `send` / `reply` / `forward` for any connector through the
+    /// daemon. Media download stays WhatsApp-only.
+    pub async fn register_connector(
+        &self,
+        connection_id: &str,
+        connector: Arc<dyn void_core::connector::Connector>,
+    ) {
+        self.handlers
+            .write()
+            .await
+            .insert(connection_id.to_string(), Handler::Generic(connector));
+    }
+
+    /// Resolves once the endpoint is bound, so a caller (or a test) can
+    /// connect without sleeping and hoping. Take it before moving the server
+    /// into its task.
+    pub fn listening(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut rx = self.listening.subscribe();
+        async move {
+            let _ = rx.wait_for(|bound| *bound).await;
+        }
     }
 
     pub async fn has_handlers(&self) -> bool {
@@ -80,8 +129,6 @@ impl Server {
 
         #[cfg(unix)]
         {
-            use tokio::net::UnixListener;
-
             // Only unlink an endpoint nobody is serving. Blindly removing it
             // would leave a live daemon bound to an unlinked inode: its socket
             // vanishes from disk and every `void send --via whatsapp` fails
@@ -92,11 +139,17 @@ impl Server {
                     endpoint.display()
                 );
             }
+            prepare_endpoint_dir(&endpoint)?;
             remove_stale_endpoint(&endpoint);
 
-            let mut listener = UnixListener::bind(&endpoint)?;
+            let mut listener = bind_owner_only(&endpoint)?;
             let _cleanup = EndpointCleanup(endpoint.clone());
+            let uid = own_uid();
+            // Only a socket in the temporary directory can be pruned from under
+            // us; one in the store directory needs no polling.
+            let watchdog = self.force_watchdog || endpoint_may_be_pruned(&endpoint);
             info!(endpoint = %endpoint.display(), "WhatsApp RPC server listening");
+            self.listening.send_replace(true);
 
             loop {
                 // `None` means the watchdog fired instead of a connection.
@@ -105,22 +158,28 @@ impl Server {
                         info!("WhatsApp RPC server shutting down");
                         break;
                     }
-                    _ = tokio::time::sleep(self.watchdog_interval) => None,
+                    _ = async {
+                        if watchdog {
+                            tokio::time::sleep(self.watchdog_interval).await
+                        } else {
+                            std::future::pending::<()>().await
+                        }
+                    } => None,
                     accept = listener.accept() => Some(accept),
                 };
 
                 match accepted {
-                    // The socket file can disappear under us — a stale `void
-                    // sync` cleaning up, a manual `rm`, or macOS pruning old
-                    // files from /tmp. Rebind so the daemon heals itself
-                    // instead of silently refusing writes forever.
+                    // The socket file can disappear under us when macOS
+                    // prunes old files from the temporary directory. Rebind so
+                    // the daemon heals itself instead of silently refusing
+                    // writes forever.
                     None => {
                         if !endpoint.exists() {
                             warn!(
                                 endpoint = %endpoint.display(),
                                 "WhatsApp RPC socket disappeared, rebinding"
                             );
-                            match UnixListener::bind(&endpoint) {
+                            match bind_owner_only(&endpoint) {
                                 Ok(rebound) => listener = rebound,
                                 Err(e) => {
                                     warn!("failed to rebind WhatsApp RPC socket: {e}");
@@ -129,6 +188,22 @@ impl Server {
                         }
                     }
                     Some(Ok((stream, _))) => {
+                        // Only this user may drive the daemon's WhatsApp
+                        // session, whatever the socket's permissions are.
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == uid => {}
+                            Ok(cred) => {
+                                warn!(
+                                    peer_uid = cred.uid(),
+                                    "refusing WhatsApp RPC connection from another user"
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!("cannot identify WhatsApp RPC peer, refusing: {e}");
+                                continue;
+                            }
+                        }
                         let handlers = Arc::clone(&handlers);
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(stream, handlers).await {
@@ -150,6 +225,7 @@ impl Server {
             let mut server = ServerOptions::new()
                 .first_pipe_instance(true)
                 .create(&endpoint)?;
+            self.listening.send_replace(true);
             loop {
                 let connect = tokio::select! {
                     _ = cancel.cancelled() => {
@@ -177,6 +253,16 @@ impl Server {
     }
 }
 
+/// Bind the socket and restrict it to its owner (0600) right away, instead
+/// of leaving it at whatever the process umask allows.
+#[cfg(unix)]
+fn bind_owner_only(endpoint: &Path) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = tokio::net::UnixListener::bind(endpoint)?;
+    std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 fn display_endpoint(endpoint: &Endpoint) -> String {
     #[cfg(unix)]
     {
@@ -198,19 +284,43 @@ type RpcStream = tokio::net::UnixStream;
 #[cfg(windows)]
 type RpcStream = tokio::net::windows::named_pipe::NamedPipeServer;
 
+/// How long a client has to send its request line once connected.
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Largest request line accepted. A request is one JSON line holding at most
+/// a text message body, far below this.
+const MAX_REQUEST_LINE: u64 = 1024 * 1024;
+
+/// Read one request line, bounded in time and size: a client that connects
+/// and never sends a newline must not park a task forever, and one that
+/// streams bytes without a newline must not grow a buffer without bound.
+async fn read_request_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    timeout: std::time::Duration,
+) -> anyhow::Result<String> {
+    let mut limited = BufReader::new(reader.take(MAX_REQUEST_LINE + 1));
+    let mut buf = Vec::new();
+    tokio::time::timeout(timeout, limited.read_until(b'\n', &mut buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("RPC client sent no request within {timeout:?}"))??;
+    if buf.len() as u64 > MAX_REQUEST_LINE {
+        anyhow::bail!("RPC request line exceeds {MAX_REQUEST_LINE} bytes");
+    }
+    Ok(String::from_utf8(buf)?)
+}
+
 async fn handle_connection(
     stream: RpcStream,
-    handlers: Arc<RwLock<HashMap<String, Arc<WhatsAppConnector>>>>,
+    handlers: Arc<RwLock<HashMap<String, Handler>>>,
 ) -> anyhow::Result<()> {
     // `tokio::io::split` works for any AsyncRead+AsyncWrite, including the
     // Windows `NamedPipeServer` (which has no `into_split`). The halves are used
     // in this same task, so the generic split is sufficient.
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
-    let line = match lines.next_line().await? {
-        Some(line) if !line.trim().is_empty() => line,
-        _ => anyhow::bail!("empty RPC request"),
-    };
+    let line = read_request_line(reader, REQUEST_READ_TIMEOUT).await?;
+    if line.trim().is_empty() {
+        anyhow::bail!("empty RPC request");
+    }
 
     let request = RpcRequest::decode_line(&line)?;
     let response = dispatch(&handlers, request).await;
@@ -219,27 +329,72 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn dispatch(
-    handlers: &RwLock<HashMap<String, Arc<WhatsAppConnector>>>,
-    request: RpcRequest,
-) -> RpcResponse {
-    let id = request.id;
+async fn dispatch(handlers: &RwLock<HashMap<String, Handler>>, request: RpcRequest) -> RpcResponse {
     let connection_id = request.connection_id.clone();
     let handler = handlers.read().await.get(&connection_id).cloned();
-    let Some(connector) = handler else {
-        return RpcResponse::error(
-            id,
-            format!("no WhatsApp connection registered for '{connection_id}'"),
-        );
+    let Some(handler) = handler else {
+        return RpcResponse::error(format!(
+            "no connection registered for '{connection_id}' in the sync daemon"
+        ));
     };
 
-    match connector.dispatch_rpc(request.method).await {
-        Ok(result) => RpcResponse::ok(id, result),
+    let result = match handler {
+        Handler::WhatsApp(connector) => connector.dispatch_rpc(request.method).await,
+        Handler::Generic(connector) => dispatch_generic(connector.as_ref(), request.method).await,
+    };
+    match result {
+        Ok(result) => RpcResponse::ok(result),
         Err(e) => {
             error!(connection_id = %connection_id, error = %e, "WhatsApp RPC handler failed");
-            RpcResponse::error(id, e.to_string())
+            RpcResponse::error(e.to_string())
         }
     }
+}
+
+async fn dispatch_generic(
+    connector: &dyn void_core::connector::Connector,
+    method: super::protocol::RpcMethod,
+) -> anyhow::Result<super::protocol::RpcResult> {
+    use super::protocol::{check_rpc_content, rpc_to_message_content, RpcMethod, RpcResult};
+    let message_id = match method {
+        RpcMethod::Send { to, content } => {
+            check_rpc_content(&content)?;
+            connector
+                .send_message(&to, rpc_to_message_content(content))
+                .await?
+        }
+        RpcMethod::Reply {
+            message_id,
+            content,
+            in_thread,
+        } => {
+            check_rpc_content(&content)?;
+            connector
+                .reply(&message_id, rpc_to_message_content(content), in_thread)
+                .await?
+        }
+        RpcMethod::Forward {
+            external_id,
+            conversation_external_id,
+            to,
+            email,
+        } => {
+            connector
+                .forward(
+                    &external_id,
+                    &conversation_external_id,
+                    &to,
+                    email.forward_options(),
+                )
+                .await?
+        }
+        RpcMethod::DownloadMedia { .. } | RpcMethod::DownloadMediaToFile { .. } => {
+            anyhow::bail!(
+                "media download through the daemon is only available for WhatsApp connections"
+            )
+        }
+    };
+    Ok(RpcResult::MessageId { message_id })
 }
 
 #[cfg(test)]
@@ -247,7 +402,9 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(unix)]
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
     use uuid::Uuid;
 
     use super::*;
@@ -266,16 +423,15 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let server_task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         let req = RpcRequest {
-            id: 42,
             connection_id: "test".into(),
             method: RpcMethod::Send {
                 to: "33612345678".into(),
-                content: RpcContent::Text { text: "hi".into() },
+                content: RpcContent::text("hi"),
             },
         };
 
@@ -283,7 +439,6 @@ mod tests {
         cancel.cancel();
         server_task.await.unwrap();
 
-        assert_eq!(resp.id, 42);
         match resp.body {
             RpcResponseBody::Error { error } => {
                 assert!(
@@ -311,15 +466,15 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let server_task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         let req = RpcRequest {
-            id: 1,
             connection_id: "missing".into(),
             method: RpcMethod::Send {
                 to: "336".into(),
-                content: RpcContent::Text { text: "x".into() },
+                content: RpcContent::text("x"),
             },
         };
         let resp = rpc_round_trip(&dir, req).await.unwrap();
@@ -377,8 +532,9 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         // Send a blank line; the server should close the connection with no
         // response (handle_connection bails on the empty request).
@@ -412,8 +568,9 @@ mod tests {
             .await;
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = running.listening();
         let task = tokio::spawn(async move { running.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         // A second sync process must not unlink the live daemon's socket.
         let intruder = Server::new(&dir);
@@ -438,11 +595,10 @@ mod tests {
         let endpoint = endpoint_path(&dir);
         assert!(endpoint.exists(), "live socket must survive the intruder");
         let req = RpcRequest {
-            id: 7,
             connection_id: "c".into(),
             method: RpcMethod::Send {
                 to: "336".into(),
-                content: RpcContent::Text { text: "x".into() },
+                content: RpcContent::text("x"),
             },
         };
         rpc_round_trip(&dir, req)
@@ -472,8 +628,9 @@ mod tests {
             .await;
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
+        let listening = server.listening();
         let task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        listening.await;
 
         let endpoint = endpoint_path(&dir);
         assert!(endpoint.exists());
@@ -486,11 +643,10 @@ mod tests {
         assert!(endpoint.exists(), "watchdog must rebind the deleted socket");
 
         let req = RpcRequest {
-            id: 8,
             connection_id: "c".into(),
             method: RpcMethod::Send {
                 to: "336".into(),
-                content: RpcContent::Text { text: "x".into() },
+                content: RpcContent::text("x"),
             },
         };
         rpc_round_trip(&dir, req)
@@ -503,26 +659,199 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn rpc_round_trip(dir: &Path, request: RpcRequest) -> anyhow::Result<RpcResponse> {
-        use tokio::net::UnixStream;
-        let path = endpoint_path(dir);
-        let mut stream = UnixStream::connect(&path).await?;
-        stream.write_all(request.encode_line()?.as_bytes()).await?;
-        stream.shutdown().await.ok();
-        let mut buf = String::new();
-        stream.read_to_string(&mut buf).await?;
-        RpcResponse::decode_line(&buf)
+    #[tokio::test]
+    async fn socket_is_owner_only_after_bind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("void-wa-rpc-mode-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = Server::new(&dir);
+        server
+            .register(
+                "c",
+                Arc::new(WhatsAppConnector::new(
+                    "c",
+                    dir.join("c.db").to_str().unwrap(),
+                )),
+            )
+            .await;
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let listening = server.listening();
+        let task = tokio::spawn(async move { server.run(cancel_bg).await.unwrap() });
+        listening.await;
+
+        let endpoint = endpoint_path(&dir);
+        let mode = std::fs::metadata(&endpoint).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "socket mode {mode:o}");
+        assert!(!endpoint.starts_with("/tmp/void-wa-"));
+
+        cancel.cancel();
+        task.await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[cfg(windows)]
+    #[tokio::test]
+    async fn silent_client_is_dropped_after_the_read_timeout() {
+        let (_client, server_side) = tokio::io::duplex(64);
+        let started = std::time::Instant::now();
+        let err = read_request_line(server_side, std::time::Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no request"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn oversized_request_line_is_refused() {
+        let (mut client, server_side) = tokio::io::duplex(1024 * 1024);
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..20 {
+                if client.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let err = read_request_line(server_side, std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn request_line_is_read_up_to_the_newline() {
+        let (mut client, server_side) = tokio::io::duplex(1024);
+        client.write_all(b"{\"a\":1}\n").await.unwrap();
+        let line = read_request_line(server_side, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(line.trim(), "{\"a\":1}");
+    }
+
     async fn rpc_round_trip(dir: &Path, request: RpcRequest) -> anyhow::Result<RpcResponse> {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        let pipe = endpoint_path(dir);
-        let mut client = ClientOptions::new().open(&pipe)?;
-        client.write_all(request.encode_line()?.as_bytes()).await?;
-        client.flush().await?;
-        let mut buf = String::new();
-        client.read_to_string(&mut buf).await?;
-        RpcResponse::decode_line(&buf)
+        crate::rpc::client::transport_round_trip(dir, request).await
+    }
+
+    struct EchoConnector;
+
+    #[async_trait::async_trait]
+    impl void_core::connector::Connector for EchoConnector {
+        fn connector_type(&self) -> void_core::models::ConnectorType {
+            void_core::models::ConnectorType::from_static("echo")
+        }
+        fn connection_id(&self) -> &str {
+            "echo"
+        }
+        async fn authenticate(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn start_sync(
+            &self,
+            _db: Arc<void_core::db::Database>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn health_check(&self) -> anyhow::Result<void_core::models::HealthStatus> {
+            anyhow::bail!("unused")
+        }
+        async fn send_message(
+            &self,
+            to: &str,
+            _content: void_core::models::MessageContent,
+        ) -> anyhow::Result<String> {
+            Ok(format!("sent-to-{to}"))
+        }
+        async fn reply(
+            &self,
+            message_id: &str,
+            _content: void_core::models::MessageContent,
+            in_thread: bool,
+        ) -> anyhow::Result<String> {
+            Ok(format!("reply-{message_id}-{in_thread}"))
+        }
+        async fn forward(
+            &self,
+            external_id: &str,
+            conversation_external_id: &str,
+            to: &str,
+            options: void_core::connector::ForwardOptions<'_>,
+        ) -> anyhow::Result<String> {
+            Ok(format!(
+                "fwd-{conversation_external_id}-{external_id}-{to}-{}",
+                options.comment.unwrap_or("")
+            ))
+        }
+    }
+
+    /// Any connector can be served through the daemon endpoint (WA-16).
+    #[tokio::test]
+    async fn generic_connector_handles_send_reply_forward_but_not_download() {
+        let handlers = RwLock::new(HashMap::new());
+        handlers.write().await.insert(
+            "echo".to_string(),
+            Handler::Generic(Arc::new(EchoConnector)),
+        );
+        let call = |method| {
+            dispatch(
+                &handlers,
+                RpcRequest {
+                    connection_id: "echo".into(),
+                    method,
+                },
+            )
+        };
+
+        let sent = call(RpcMethod::Send {
+            to: "bob".into(),
+            content: RpcContent::text("x"),
+        })
+        .await;
+        assert_eq!(
+            sent.body,
+            RpcResponseBody::Ok {
+                result: crate::rpc::RpcResult::MessageId {
+                    message_id: "sent-to-bob".into()
+                }
+            }
+        );
+        let replied = call(RpcMethod::Reply {
+            message_id: "m1".into(),
+            content: RpcContent::text("x"),
+            in_thread: true,
+        })
+        .await;
+        assert!(matches!(replied.body, RpcResponseBody::Ok { .. }));
+        let forwarded = call(RpcMethod::Forward {
+            external_id: "m1".into(),
+            conversation_external_id: "c1".into(),
+            to: "bob".into(),
+            email: crate::rpc::RpcEmailFields {
+                comment: Some("fyi".into()),
+                ..Default::default()
+            },
+        })
+        .await;
+        assert_eq!(
+            forwarded.body,
+            RpcResponseBody::Ok {
+                result: crate::rpc::RpcResult::MessageId {
+                    message_id: "fwd-c1-m1-bob-fyi".into()
+                }
+            }
+        );
+        let download = call(RpcMethod::DownloadMedia {
+            params: crate::rpc::RpcDownloadParams {
+                direct_path: String::new(),
+                media_key: String::new(),
+                file_sha256: String::new(),
+                file_enc_sha256: String::new(),
+                file_length: 0,
+                media_type: "image".into(),
+            },
+        })
+        .await;
+        assert!(matches!(download.body, RpcResponseBody::Error { .. }));
     }
 }

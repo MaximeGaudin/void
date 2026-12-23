@@ -1,13 +1,15 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
 
 use crate::api::{UnipileChat, UnipileClient, UnipileMessage};
+use crate::error::LinkedInError;
 
 use super::extract;
 use super::posts_sync;
@@ -15,10 +17,6 @@ use super::profiles::{build_message_metadata, ProfileCache};
 
 const CHAT_PAGE_LIMIT: u32 = 100;
 const MESSAGE_PAGE_LIMIT: u32 = 100;
-
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack:
-/// `SystemTime` survives macOS sleep where the monotonic clock pauses).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
 
 struct SyncCtx<'a> {
     client: &'a UnipileClient,
@@ -34,6 +32,13 @@ pub(super) fn backfill_cutoff_iso(backfill_days: u64) -> String {
     cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Poll Unipile every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`).
+///
+/// Until the first backfill succeeded, every poll retries it. After that, a
+/// poll after a gap (start-up, sleep, failures) is a catch-up with progress,
+/// any other one an incremental sync. A rejected API key ends the loop.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_sync(
     client: &UnipileClient,
     account_id: &str,
@@ -41,130 +46,164 @@ pub(super) async fn run_sync(
     connection_id: &str,
     poll_interval_secs: u64,
     backfill_days: u64,
+    full_comment_walk_secs: i64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let mut profile_cache = ProfileCache::default();
-    let needs_backfill = db.get_sync_state(connection_id, "backfill_done")?.is_none();
+    let profile_cache = tokio::sync::Mutex::new(ProfileCache::default());
+    let profile_cache = &profile_cache;
+    let spec = PollSpec::new(
+        format!("linkedin:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
+    )
+    .persist_in(Arc::clone(db), connection_id);
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        let mut profile_cache = profile_cache.lock().await;
+        poll_once(
+            client,
+            account_id,
+            db,
+            connection_id,
+            PostsWindow {
+                backfill_days,
+                full_comment_walk_secs,
+            },
+            &mut profile_cache,
+            &ctx,
+        )
+        .await
+        .map_err(|e| match e.downcast_ref::<LinkedInError>() {
+            Some(LinkedInError::Auth(_)) => fatal(e),
+            _ => e,
+        })?;
+        Ok(PollOutcome::Continue)
+    })
+    .await
+}
 
-    if needs_backfill {
+/// How far back posts are read, and how often an unchanged post is walked
+/// again (POLL-17).
+#[derive(Clone, Copy)]
+pub(super) struct PostsWindow {
+    pub backfill_days: u64,
+    pub full_comment_walk_secs: i64,
+}
+
+#[cfg(test)]
+impl PostsWindow {
+    /// `days` of posts, full walks at the default interval.
+    pub(super) fn days(backfill_days: u64) -> Self {
+        Self {
+            backfill_days,
+            full_comment_walk_secs: 6 * 3600,
+        }
+    }
+}
+
+async fn poll_once(
+    client: &UnipileClient,
+    account_id: &str,
+    db: &Arc<Database>,
+    connection_id: &str,
+    window: PostsWindow,
+    profile_cache: &mut ProfileCache,
+    ctx: &PollContext,
+) -> anyhow::Result<()> {
+    let backfill_days = window.backfill_days;
+    let cancel = &ctx.cancel;
+    if db.get_sync_state(connection_id, "backfill_done")?.is_none() {
         info!(
             connection_id,
             backfill_days,
             after = %backfill_cutoff_iso(backfill_days),
             "starting LinkedIn backfill via Unipile"
         );
-        if let Err(e) = backfill_all(
+        // History, not news: no `new_message` hook fires for it (CORE-04).
+        void_core::hooks::without_hooks(backfill_all(
             client,
             account_id,
             db,
             connection_id,
             backfill_days,
-            &mut profile_cache,
-            &cancel,
-        )
-        .await
-        {
-            warn!(connection_id, error = %e, "LinkedIn backfill failed");
-        } else {
+            profile_cache,
+            cancel,
+        ))
+        .await?;
+        if !cancel.is_cancelled() {
             db.set_sync_state(connection_id, "backfill_done", "1")?;
             info!(connection_id, "LinkedIn backfill complete");
+            void_core::status!("[linkedin:{connection_id}] listening for new messages");
         }
-    } else {
-        info!(
-            connection_id,
-            "LinkedIn backfill already complete, catching up missed messages"
-        );
-        if let Err(e) = catch_up_all(
+        return Ok(());
+    }
+
+    if ctx.catching_up {
+        catch_up_all(
             client,
             account_id,
             db,
             connection_id,
-            backfill_days,
-            &mut profile_cache,
-            &cancel,
+            window,
+            profile_cache,
+            cancel,
         )
         .await
-        {
-            warn!(connection_id, error = %e, "LinkedIn catch-up on start failed");
-        }
+    } else {
+        let after = effective_after_iso(db, connection_id, backfill_days);
+        sync_incremental(
+            client,
+            account_id,
+            db,
+            connection_id,
+            after.as_deref(),
+            window,
+            profile_cache,
+            cancel,
+        )
+        .await
     }
-
-    void_core::status!("[linkedin:{connection_id}] listening for new messages");
-
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval_secs));
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "LinkedIn sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                let after = effective_after_iso(db, connection_id, backfill_days);
-                let result = if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "LinkedIn sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[linkedin:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                    catch_up_all(
-                        client,
-                        account_id,
-                        db,
-                        connection_id,
-                        backfill_days,
-                        &mut profile_cache,
-                        &cancel,
-                    )
-                    .await
-                } else {
-                    sync_incremental(
-                        client,
-                        account_id,
-                        db,
-                        connection_id,
-                        after.as_deref(),
-                        backfill_days,
-                        &mut profile_cache,
-                        &cancel,
-                    )
-                    .await
-                };
-                if let Err(e) = result {
-                    warn!(connection_id, error = %e, "LinkedIn sync poll failed");
-                }
-                last_poll = SystemTime::now();
-            }
-        }
-    }
-
-    Ok(())
 }
 
-fn latest_after_iso(db: &Database, connection_id: &str) -> Option<String> {
-    db.latest_message_timestamp(connection_id, "linkedin")
-        .ok()
-        .flatten()
-        .and_then(|ts| {
-            chrono::DateTime::from_timestamp(ts, 0)
-                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        })
+/// sync_state key: Unipile `after` filter for the next chat walk.
+///
+/// Written only once a whole walk succeeded, as the walk's *start* time
+/// minus [`WATERMARK_OVERLAP`]. It used to be derived from the newest stored
+/// message, so a walk that failed or was cancelled after storing a newer
+/// message in one chat skipped the older unread messages of the chats it had
+/// not reached yet, for good.
+const CHATS_WATERMARK_KEY: &str = "linkedin_chats_after";
+
+/// Re-read this much before the previous walk's start: messages that landed
+/// while it ran. Dedup by external id makes the overlap harmless.
+const WATERMARK_OVERLAP_SECS: i64 = 5 * 60;
+
+fn to_iso(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// Never sync messages older than the configured backfill window.
+/// The `after` filter of the next walk: the stored watermark, never older
+/// than the configured backfill window.
 fn effective_after_iso(db: &Database, connection_id: &str, backfill_days: u64) -> Option<String> {
     let cutoff = backfill_cutoff_iso(backfill_days);
-    match latest_after_iso(db, connection_id) {
-        Some(latest) if latest.as_str() > cutoff.as_str() => Some(latest),
+    match db
+        .get_sync_state(connection_id, CHATS_WATERMARK_KEY)
+        .ok()
+        .flatten()
+    {
+        Some(mark) if mark.as_str() > cutoff.as_str() => Some(mark),
         _ => Some(cutoff),
     }
+}
+
+/// Record a complete walk that started at `started`.
+fn advance_watermark(
+    db: &Database,
+    connection_id: &str,
+    started: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    let mark = to_iso(started - chrono::Duration::seconds(WATERMARK_OVERLAP_SECS));
+    db.set_sync_state(connection_id, CHATS_WATERMARK_KEY, &mark)?;
+    Ok(())
 }
 
 async fn backfill_all(
@@ -211,10 +250,11 @@ async fn catch_up_all(
     account_id: &str,
     db: &Arc<Database>,
     connection_id: &str,
-    backfill_days: u64,
+    window: PostsWindow,
     profile_cache: &mut ProfileCache,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
+    let backfill_days = window.backfill_days;
     let after = effective_after_iso(db, connection_id, backfill_days)
         .unwrap_or_else(|| backfill_cutoff_iso(backfill_days));
     void_core::status!("[linkedin:{connection_id}] catch-up — syncing chats since {after}");
@@ -235,7 +275,7 @@ async fn catch_up_all(
         account_id,
         db,
         connection_id,
-        backfill_days,
+        window,
         profile_cache,
         cancel,
     )
@@ -243,12 +283,6 @@ async fn catch_up_all(
     {
         warn!(connection_id, error = %e, "LinkedIn post comments catch-up failed");
     }
-
-    db.set_sync_state(
-        connection_id,
-        "linkedin_last_poll",
-        &chrono::Utc::now().timestamp().to_string(),
-    )?;
 
     Ok(())
 }
@@ -276,6 +310,7 @@ async fn sync_chats_with_progress(params: ChatSyncParams<'_>) -> anyhow::Result<
         show_progress,
     } = params;
 
+    let started = chrono::Utc::now();
     let mut progress =
         show_progress.then(|| BackfillProgress::new(&format!("linkedin:{connection_id}"), "chats"));
     let mut chat_cursor: Option<String> = None;
@@ -293,8 +328,7 @@ async fn sync_chats_with_progress(params: ChatSyncParams<'_>) -> anyhow::Result<
                 Some(after),
                 CHAT_PAGE_LIMIT,
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
 
         for chat in &page.items {
             if cancel.is_cancelled() {
@@ -328,6 +362,9 @@ async fn sync_chats_with_progress(params: ChatSyncParams<'_>) -> anyhow::Result<
     if let Some(p) = progress {
         p.finish();
     }
+    if !cancel.is_cancelled() {
+        advance_watermark(db, connection_id, started)?;
+    }
     info!(
         connection_id,
         chats = chat_count,
@@ -344,53 +381,33 @@ async fn sync_incremental(
     db: &Arc<Database>,
     connection_id: &str,
     after: Option<&str>,
-    backfill_days: u64,
+    window: PostsWindow,
     profile_cache: &mut ProfileCache,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
-    let mut chat_cursor: Option<String> = None;
-
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-
-        let page = client
-            .list_chats(account_id, chat_cursor.as_deref(), after, CHAT_PAGE_LIMIT)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        for chat in &page.items {
-            if cancel.is_cancelled() {
-                break;
-            }
-            sync_chat_messages(
-                &mut SyncCtx {
-                    client,
-                    account_id,
-                    db,
-                    connection_id,
-                    profile_cache,
-                },
-                chat,
-                after,
-                cancel,
-            )
-            .await?;
-        }
-
-        chat_cursor = page.cursor;
-        if chat_cursor.is_none() {
-            break;
-        }
-    }
+    let backfill_days = window.backfill_days;
+    // The same chat walk as a catch-up, without the progress bar.
+    let after = after
+        .map(str::to_string)
+        .unwrap_or_else(|| backfill_cutoff_iso(backfill_days));
+    sync_chats_with_progress(ChatSyncParams {
+        client,
+        account_id,
+        db,
+        connection_id,
+        after: &after,
+        profile_cache,
+        cancel,
+        show_progress: false,
+    })
+    .await?;
 
     if let Err(e) = posts_sync::sync_posts_incremental(
         client,
         account_id,
         db,
         connection_id,
-        backfill_days,
+        window,
         profile_cache,
         cancel,
     )
@@ -398,12 +415,6 @@ async fn sync_incremental(
     {
         warn!(connection_id, error = %e, "LinkedIn post comments incremental sync failed");
     }
-
-    db.set_sync_state(
-        connection_id,
-        "linkedin_last_poll",
-        &chrono::Utc::now().timestamp().to_string(),
-    )?;
 
     Ok(())
 }
@@ -452,8 +463,7 @@ async fn sync_chat_messages(
         let page = ctx
             .client
             .list_chat_messages(&chat.id, msg_cursor.as_deref(), after, MESSAGE_PAGE_LIMIT)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
 
         for msg in page.items {
             if !msg.is_syncable() {
@@ -492,18 +502,18 @@ async fn ingest_message(
 ) -> anyhow::Result<()> {
     let msg_external_id = format!("linkedin_{}_{}", ctx.connection_id, msg.id);
 
-    if ctx.db.message_exists(ctx.connection_id, &msg_external_id)? {
-        if let Ok(Some(existing)) = ctx
-            .db
-            .find_message_by_external_id(ctx.connection_id, &msg_external_id)
-        {
-            if existing.sender_name.is_some() {
-                return Ok(());
-            }
-        } else {
+    // A stored message is rewritten only when its sender is still shown as
+    // the raw provider id (the profile lookup failed when it was stored).
+    let repair = match ctx
+        .db
+        .find_message_by_external_id(ctx.connection_id, &msg_external_id)?
+    {
+        Some(existing) if existing.sender_name.as_deref() != Some(existing.sender.as_str()) => {
             return Ok(());
         }
-    }
+        Some(_) => true,
+        None => false,
+    };
 
     let profile = ctx
         .profile_cache
@@ -511,6 +521,9 @@ async fn ingest_message(
         .await;
     let void_msg = message_to_void(msg, ctx.connection_id, conv_id, conv_external_id, &profile);
     ctx.db.upsert_message(&void_msg)?;
+    if repair {
+        return Ok(());
+    }
 
     let conv_name = chat
         .name
@@ -559,24 +572,227 @@ pub(super) fn message_to_void(
         .unwrap_or_else(|| "unknown".to_string());
 
     Message {
-        id: format!("{connection_id}-{}", msg.id),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "linkedin".to_string(),
-        external_id: format!("linkedin_{connection_id}_{}", msg.id),
         sender: sender_id,
         sender_name: Some(profile.display_name.clone()),
         sender_avatar_url: profile.avatar_url.clone(),
         body: extract::extract_text(msg),
         timestamp: extract::parse_timestamp(msg.timestamp.as_deref()),
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
         media_type: extract::extract_media_type(msg),
         metadata: build_message_metadata(msg, profile),
         context_id: Some(conv_external_id.to_string()),
-        context: None,
+        ..Message::new(
+            "linkedin",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-{}", msg.id),
+            format!("linkedin_{connection_id}_{}", msg.id),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod poll_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(crate) fn iso_ago(secs: i64) -> String {
+        to_iso(chrono::Utc::now() - chrono::Duration::seconds(secs))
+    }
+
+    pub(crate) fn client(server: &MockServer) -> UnipileClient {
+        UnipileClient::with_api_base(&format!("{}/api/v1", server.uri()), "k").with_retry_policy(
+            void_core::http::RetryPolicy {
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) async fn mount_chats(server: &MockServer, chats: &[&str]) {
+        let items: Vec<_> = chats
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "type": 0, "name": format!("Chat {id}")}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": items})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    pub(crate) fn messages(chat: &str, msgs: &[(&str, &str)]) -> ResponseTemplate {
+        let items: Vec<_> = msgs
+            .iter()
+            .map(|(id, ts)| {
+                serde_json::json!({"id": id, "chat_id": chat, "text": "hello",
+                                   "timestamp": ts, "sender_id": "ACo1", "is_sender": 0})
+            })
+            .collect();
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": items}))
+    }
+
+    /// POLL-29: a walk cancelled half-way does not move the watermark.
+    #[tokio::test]
+    async fn a_cancelled_walk_keeps_the_watermark() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[("a1", &iso_ago(60))]))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut cache = ProfileCache::default();
+        let after = effective_after_iso(&db, "li", 15);
+        sync_incremental(
+            &client(&server),
+            "acc",
+            &db,
+            "li",
+            after.as_deref(),
+            PostsWindow::days(15),
+            &mut cache,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .get_sync_state("li", CHATS_WATERMARK_KEY)
+            .unwrap()
+            .is_none());
+    }
+
+    /// CORE-04: the first backfill is stored without firing hooks; a message
+    /// seen by a later poll fires one.
+    #[tokio::test]
+    async fn the_backfill_is_stored_without_hooks() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A"]).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[("a1", &iso_ago(3_600))]))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages(
+                "A",
+                &[("a1", &iso_ago(3_600)), ("a2", &iso_ago(5))],
+            ))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let mut cache = ProfileCache::default();
+        let ctx = |catching_up| PollContext {
+            catching_up,
+            last_success: None,
+            cancel: CancellationToken::new(),
+        };
+        let c = client(&server);
+
+        poll_once(
+            &c,
+            "acc",
+            &db,
+            "li",
+            PostsWindow::days(15),
+            &mut cache,
+            &ctx(true),
+        )
+        .await
+        .unwrap();
+        assert!(db.message_exists("li", "linkedin_li_a1").unwrap());
+        assert!(runs.settled_runs().await.is_empty());
+
+        poll_once(
+            &c,
+            "acc",
+            &db,
+            "li",
+            PostsWindow::days(15),
+            &mut cache,
+            &ctx(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["li-a2".to_string()]);
+    }
+
+    /// POLL-04: chat B fails after chat A stored a newer message. The next
+    /// walk must still ask for B's older message (the cursor used to jump to
+    /// A's message and skip it for good).
+    #[tokio::test]
+    async fn a_chat_that_failed_is_caught_up_by_the_next_poll() {
+        let server = MockServer::start().await;
+        mount_chats(&server, &["A", "B"]).await;
+        let b_ts = iso_ago(600);
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/A/messages"))
+            .respond_with(messages("A", &[("a1", &iso_ago(60))]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/B/messages"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/chats/B/messages"))
+            .respond_with(messages("B", &[("b1", &b_ts)]))
+            .mount(&server)
+            .await;
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cancel = CancellationToken::new();
+        let mut cache = ProfileCache::default();
+        let c = client(&server);
+
+        let after = effective_after_iso(&db, "li", 15);
+        let first = sync_incremental(
+            &c,
+            "acc",
+            &db,
+            "li",
+            after.as_deref(),
+            PostsWindow::days(15),
+            &mut cache,
+            &cancel,
+        )
+        .await;
+        assert!(first.is_err(), "chat B failed");
+        assert!(db.message_exists("li", "linkedin_li_a1").unwrap());
+
+        let after = effective_after_iso(&db, "li", 15).unwrap();
+        assert!(
+            after.as_str() <= b_ts.as_str(),
+            "cursor {after} skips B's message {b_ts}"
+        );
+        sync_incremental(
+            &c,
+            "acc",
+            &db,
+            "li",
+            Some(&after),
+            PostsWindow::days(15),
+            &mut cache,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(db.message_exists("li", "linkedin_li_b1").unwrap());
+        assert!(
+            effective_after_iso(&db, "li", 15).unwrap() > after,
+            "watermark advanced"
+        );
     }
 }
 
@@ -635,21 +851,25 @@ mod tests {
     }
 
     #[test]
-    fn effective_after_never_older_than_cutoff() {
-        let cutoff = backfill_cutoff_iso(15);
-        let recent = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let old = (chrono::Utc::now() - chrono::Duration::days(400))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        assert!(recent.as_str() > cutoff.as_str());
-        assert!(old.as_str() < cutoff.as_str());
-        let pick = |latest: &str| {
-            if latest > cutoff.as_str() {
-                latest.to_string()
-            } else {
-                cutoff.clone()
-            }
+    fn effective_after_uses_the_watermark_but_never_the_cutoff_s_past() {
+        // The cutoff moves with the clock: check it against bounds taken
+        // just before and just after the call.
+        let is_cutoff = |db: &Database| {
+            let before = backfill_cutoff_iso(15);
+            let value = effective_after_iso(db, "li", 15).unwrap();
+            let after = backfill_cutoff_iso(15);
+            before <= value && value <= after
         };
-        assert_eq!(pick(&recent), recent);
-        assert_eq!(pick(&old), cutoff);
+        let db = Database::open_in_memory().unwrap();
+        assert!(is_cutoff(&db), "no watermark yet");
+
+        let old = to_iso(chrono::Utc::now() - chrono::Duration::days(400));
+        db.set_sync_state("li", CHATS_WATERMARK_KEY, &old).unwrap();
+        assert!(is_cutoff(&db), "a watermark older than the cutoff");
+
+        let started = chrono::Utc::now();
+        advance_watermark(&db, "li", started).unwrap();
+        let expected = to_iso(started - chrono::Duration::seconds(WATERMARK_OVERLAP_SECS));
+        assert_eq!(effective_after_iso(&db, "li", 15), Some(expected));
     }
 }

@@ -4,6 +4,18 @@ use tracing::debug;
 
 use super::types::*;
 use super::SlackApiClient;
+
+/// A transfer that receives nothing for this long is abandoned.
+const DOWNLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Deadline for a file transfer: 2 minutes plus one second per 256 KiB
+/// (about 2 Mbit/s), 30 minutes when the size is unknown.
+pub(crate) fn transfer_timeout(size: Option<u64>) -> std::time::Duration {
+    match size {
+        Some(bytes) => std::time::Duration::from_secs(120 + bytes / (256 * 1024)),
+        None => std::time::Duration::from_secs(30 * 60),
+    }
+}
 use crate::error::SlackError;
 
 impl SlackApiClient {
@@ -56,20 +68,22 @@ impl SlackApiClient {
     }
 
     /// Call apps.connections.open with an app-level token to get a WebSocket URL for Socket Mode.
+    ///
+    /// Goes through the retry helper (429, 5xx, transport errors): opening a
+    /// connection twice is harmless.
     pub async fn connections_open(
         &self,
         app_token: &str,
     ) -> Result<ConnectionsOpenResponse, SlackError> {
-        let resp = self
-            .http
-            .post(format!("{}/apps.connections.open", self.base_url))
-            .bearer_auth(app_token)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send()
-            .await?;
-
-        let slack_resp: SlackResponse<ConnectionsOpenResponse> = resp.json().await?;
-        slack_resp.into_result()
+        let url = format!("{}/apps.connections.open", self.base_url);
+        self.request_with_retry("apps.connections.open", true, || {
+            self.http
+                .post(&url)
+                .bearer_auth(app_token)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send()
+        })
+        .await
     }
 
     pub async fn chat_schedule_message(
@@ -138,19 +152,43 @@ impl SlackApiClient {
         Ok(result)
     }
 
-    /// Upload file bytes to a pre-signed URL (from files.getUploadURLExternal).
+    /// Upload a file to a pre-signed URL (from files.getUploadURLExternal).
     /// Slack requires multipart/form-data with the file in a field named "file".
+    ///
+    /// The file is streamed from disk (exactly `len` bytes), never held in
+    /// memory, and the request gets a deadline scaled to the size instead of
+    /// the client's 60 s.
     pub async fn post_file_to_url(
         &self,
         url: &str,
-        data: Vec<u8>,
+        file: tokio::fs::File,
+        len: u64,
         filename: &str,
     ) -> anyhow::Result<()> {
-        let part = reqwest::multipart::Part::bytes(data)
-            .file_name(filename.to_string())
-            .mime_str("application/octet-stream")?;
+        use tokio::io::AsyncReadExt;
+
+        let reader = file.take(len);
+        let chunks = futures_util::stream::try_unfold(reader, |mut r| async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = r.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            buf.truncate(n);
+            Ok(Some((buf, r)))
+        });
+        let part =
+            reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap_stream(chunks), len)
+                .file_name(filename.to_string())
+                .mime_str("application/octet-stream")?;
         let form = reqwest::multipart::Form::new().part("file", part);
-        let resp = self.http.post(url).multipart(form).send().await?;
+        let resp = self
+            .http
+            .post(url)
+            .timeout(transfer_timeout(Some(len)))
+            .multipart(form)
+            .send()
+            .await?;
         resp.error_for_status()?;
         Ok(())
     }
@@ -160,6 +198,7 @@ impl SlackApiClient {
         let resp = self
             .http
             .get(url)
+            .timeout(transfer_timeout(None))
             .bearer_auth(&self.user_token)
             .send()
             .await?;
@@ -167,7 +206,58 @@ impl SlackApiClient {
         if !status.is_success() {
             anyhow::bail!("Slack file download failed (HTTP {status}): {url}");
         }
-        Ok(resp.bytes().await?.to_vec())
+        Ok(resp.bytes().await?.into())
+    }
+
+    /// Stream a Slack file to `dest` (through a temporary file renamed on
+    /// success), without holding it in memory. Fails if more than
+    /// `max_bytes` arrive or the server stops sending for a minute.
+    pub(crate) async fn download_file_to(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        expected_size: Option<u64>,
+        max_bytes: u64,
+    ) -> anyhow::Result<u64> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut resp = self
+            .http
+            .get(url)
+            .timeout(transfer_timeout(expected_size))
+            .bearer_auth(&self.user_token)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("Slack file download failed (HTTP {status}): {url}");
+        }
+        let tmp = dest.with_extension("part");
+        let mut out = tokio::fs::File::create(&tmp).await?;
+        let mut written = 0u64;
+        let result: anyhow::Result<()> = async {
+            loop {
+                let chunk = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, resp.chunk())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("download stalled: {url}"))??;
+                let Some(chunk) = chunk else { break };
+                written += chunk.len() as u64;
+                if written > max_bytes {
+                    anyhow::bail!("file larger than {max_bytes} bytes: {url}");
+                }
+                out.write_all(&chunk).await?;
+            }
+            out.flush().await?;
+            Ok(())
+        }
+        .await;
+        drop(out);
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        tokio::fs::rename(&tmp, dest).await?;
+        Ok(written)
     }
 
     /// Finish an upload and share the file. Returns the files Slack confirms it

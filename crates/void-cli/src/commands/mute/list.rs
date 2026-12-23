@@ -55,6 +55,5 @@ pub(super) fn list_muted(
         }
     }
 
-    println!("{}", serde_json::json!({ "data": items, "error": null }));
-    Ok(())
+    crate::output::emit(items)
 }

@@ -22,6 +22,10 @@
 
 Override with the global `--config <path>` flag. Void keeps backward compatibility with existing Unix-style paths when those directories already exist, and automatically migrates legacy `[[accounts]]` sections to `[[connections]]` on load.
 
+The sync daemon follows `config.toml` while it runs (it looks at the file every 2 seconds): mute lists (`ignore_conversations`) apply in place, `retention_days` at the next daily prune, and a change to `[[connections]]` or `[sync]` (a connection added or removed by `void setup`, `void hn keywords add`, a new poll interval) restarts the connectors in-process within a few seconds. There is no need to run `void sync --restart` after editing the file. An edit that does not parse is reported in the daemon log and ignored; the daemon keeps the last good configuration. Unknown sections or keys, typos (`alow_send`), wrong types and out-of-range values are listed in the daemon log at start-up and on each reload, and by `void doctor`; void uses the default for each of them.
+
+Commands that change the config (`void mute`, `void hn/gn/reddit …`, `void setup`, the sync daemon when Slack rotates its token) edit only the keys they change: your comments, key order, commented-out examples and sections void does not know are kept. Writers take an advisory lock on `config.toml.lock` next to the file, and each one applies its own change to the file as it is on disk, so two writers do not undo each other. A config file that no longer parses is never overwritten; the command fails instead. The file is written owner-only (`0600`).
+
 ## Full example
 
 ```toml
@@ -35,9 +39,12 @@ hackernews_poll_interval_secs = 3600
 reddit_poll_interval_secs = 3600
 linkedin_poll_interval_secs = 1800
 linkedin_backfill_days = 15
+linkedin_full_comment_walk_hours = 6
 retention_days = 15
 github_poll_interval_secs = 120
 circleback_poll_interval_secs = 900
+googlenews_poll_interval_secs = 3600
+withings_poll_interval_secs = 3600
 
 [hooks]
 allow_send = false
@@ -115,7 +122,9 @@ ignore_conversations = ["facebook/react"]
 
 Polling intervals for connectors that poll (push-based connectors — WhatsApp, Telegram, Slack — receive events over persistent connections and don't poll).
 
-`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files. Saved messages are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
+An interval below 10 seconds (including `0`) is raised to 10 seconds, with a warning in the daemon log.
+
+`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output) and snoozes whose messages are gone. Saved messages are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
 
 | Field | Default |
 |-------|---------|
@@ -125,13 +134,21 @@ Polling intervals for connectors that poll (push-based connectors — WhatsApp, 
 | `reddit_poll_interval_secs` | 3600 |
 | `linkedin_poll_interval_secs` | 1800 |
 | `linkedin_backfill_days` | 15 |
+| `linkedin_full_comment_walk_hours` | 6 (a LinkedIn post whose comment count did not change is not re-read between two full walks; `0` re-reads every post on every poll) |
 | `retention_days` | 15 |
-| `github_poll_interval_secs` | 120 |
+| `github_poll_interval_secs` | 120 (GitHub's `X-Poll-Interval` wins when it is longer) |
 | `circleback_poll_interval_secs` | 900 |
+| `googlenews_poll_interval_secs` | 3600 |
+| `withings_poll_interval_secs` | 3600 |
+
+The poll-based connectors (LinkedIn, Reddit, GitHub, Circleback, Hacker News, Google News,
+Withings) have no push channel a local daemon can use without a public endpoint, so they poll.
+A failed poll is retried with a growing delay (up to 30 minutes, never shorter than the interval),
+and `void doctor` shows each connection's last successful poll and last error.
 
 ## `[hooks]`
 
-What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit` and `void telegram forward` (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` always works. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` always works. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 | Field | Default | Description |
 |-------|---------|-------------|
@@ -154,7 +171,7 @@ Each connection is one account on one service. Every connection has:
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `id` | yes | Unique name you choose — used by `--connection <id>` |
+| `id` | yes | Unique name you choose — used by `--connection <id>`. Letters, digits and `. _ @ + -` only, unique across all connections whatever their type. `void doctor` reports duplicates. (Calendar keeps its OAuth token in `{id}-calendar-token.json`; earlier versions used `{id}-token.json`, the Gmail file name, and the token is copied to the new name on first use) |
 | `type` | yes | One of `whatsapp`, `telegram`, `slack`, `gmail`, `calendar`, `hackernews`, `googlenews`, `linkedin`, `reddit`, `github`, `circleback`, `withings` |
 | `ignore_conversations` | no | List of conversations to auto-mute (see below) |
 
@@ -165,8 +182,8 @@ Per-type fields:
 | `whatsapp` | — | — |
 | `telegram` | — | `api_id`, `api_hash` (custom Telegram API credentials) |
 | `slack` | `app_token` (`xapp-…`), `user_token` (`xoxp-…`) | `app_id`, `config_refresh_token` |
-| `gmail` | — | `credentials_file` (custom Google OAuth client) |
-| `calendar` | — | `credentials_file`, `calendar_ids` (default: primary) |
+| `gmail` | — | `credentials_file` (custom Google OAuth client), `push` (`"imap_idle"` for instant new mail over IMAP IDLE, needs re-running `void setup`; default off, see [Gmail push](connectors.md#instant-new-mail-imap-idle-push-opt-in)), `push_poll_interval_secs` (API safety-net poll while push is connected, default 300) |
+| `calendar` | — | `credentials_file`, `calendar_ids` (default: primary), `push_url` + `push_listen` (opt-in push notifications for a daemon reachable from the internet: public `https://` URL Google calls, and the local `host:port` the reverse proxy forwards it to; push is on when `push_url` is set, which needs `push_listen`; see [Calendar push notifications](deployment.md#calendar-push-notifications-optional)) |
 | `hackernews` | — | `keywords` (default: `[]`), `min_score` (default: 0) |
 | `googlenews` | — | `keywords`, `when`, `language`, `country` |
 | `reddit` | `client_id`, `client_secret` | `refresh_token` (optional, enables commenting), `subreddits` (default: `[]`), `keywords` (default: `[]`), `min_score` (default: 0) |
@@ -174,12 +191,13 @@ Per-type fields:
 | `github` | `token`, `username` | — |
 | `circleback` | `api_key` | `backfill_days` (default: 365), `include_transcript` (default: `true`) |
 | `withings` | `client_id`, `client_secret` | `streams` (default: all of `measures`, `activity`, `sleep`, `workouts`, `heart`, `devices`), `backfill_days` (default: 365) |
+| `imessage` | — (macOS only) | `db_path` (default: `~/Library/Messages/chat.db`), `backfill_days` (history imported by the first sync, default: 15) |
 
 You can declare multiple connections of the same type (two Slack workspaces, several Gmail accounts, …) — give each a distinct `id`.
 
 ## `ignore_conversations`
 
-Any connection can include an `ignore_conversations` list. Matching conversations are auto-muted on every sync start (case-insensitive substring match on name or external ID). Useful for permanently silencing noisy groups or channels:
+Any connection can include an `ignore_conversations` list. Matching conversations are auto-muted (case-insensitive substring match on name or external ID). The sync daemon follows `config.toml`: a conversation that matches is muted the moment it is first stored, and an edit to the list (by hand or with `void mute`) is applied to existing conversations within a few seconds, without restarting the daemon. Useful for permanently silencing noisy groups or channels:
 
 ```toml
 [[connections]]
@@ -200,6 +218,6 @@ Everything lives locally under `store.path` — no external database, no Docker:
 | `whatsapp-<connection-id>.db` | WhatsApp session |
 | `telegram-<connection-id>.json` | Telegram session |
 | `<connection-id>-token.json` | OAuth2 token cache (Gmail, Calendar) |
-| `LOCK` | PID file while the sync daemon is running |
+| `LOCK` | Single-instance lock: the running sync daemon holds an OS advisory lock on it (and writes its PID in it). A file left behind by a crash is harmless |
 
 The config file lives at the platform config path (above), separate from the store.

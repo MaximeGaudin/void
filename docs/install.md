@@ -61,6 +61,14 @@ void --version
 void doctor
 ```
 
+To check that a downloaded archive was built by the official release workflow (needs the [GitHub CLI](https://cli.github.com)):
+
+```bash
+gh attestation verify void-linux-amd64.tar.gz --repo MaximeGaudin/void
+```
+
+`void update` verifies the archive against the release's `checksums.txt` and refuses to install when it is missing or does not match. See [SECURITY.md](../SECURITY.md#release-integrity).
+
 ## Build from source
 
 Requires a recent Rust toolchain (edition 2021).
@@ -83,6 +91,8 @@ cd void
 # Or specify a custom directory
 .\scripts\build-install.ps1 -InstallDir "$HOME\bin"
 ```
+
+If the sync daemon is running, the scripts stop it just before replacing the binary and start it again afterwards with the same options (`--config`, `--store`, `--connectors`, `--allow-broken`, `--verbose`), read from the daemon's command line; when that cannot be read, it is restarted with `void sync start --daemon`.
 
 Or plain cargo:
 

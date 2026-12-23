@@ -11,7 +11,10 @@ use tracing::{debug, error, info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
 
-use crate::connector::mapping::{map_conversation, parse_ts, CachedUser};
+use crate::api::{SlackConversation, SlackMessage};
+use crate::connector::mapping::{
+    assign_time_window_context, map_conversation, map_message_cached, TIME_WINDOW_SECS,
+};
 use crate::connector::SlackConnector;
 
 /// Wall-clock idle timeout for the WebSocket connection. We use `SystemTime`
@@ -22,7 +25,71 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// How often we check the wall clock to detect stale connections.
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Overall limit for the rotate + export + update manifest sequence.
+const EVENT_SUBSCRIPTION_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Pause before reopening the socket after a disconnect.
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+
+/// Socket connection timing (overridable in tests).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SocketTiming {
+    /// Limit for the WebSocket TCP + TLS + upgrade handshake.
+    pub connect_timeout: Duration,
+    /// First reconnect delay after a failure; doubles up to `backoff_max`.
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Default for SocketTiming {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(15),
+            backoff_base: Duration::from_secs(5),
+            backoff_max: Duration::from_secs(300),
+        }
+    }
+}
+
+impl SocketTiming {
+    /// Delay before the next attempt after `failures` consecutive failures.
+    pub(crate) fn backoff(&self, failures: u32) -> Duration {
+        let factor = 1u32 << failures.saturating_sub(1).min(16);
+        self.backoff_base
+            .saturating_mul(factor)
+            .min(self.backoff_max)
+    }
+}
+
+/// `apps.connections.open` errors that retrying cannot fix.
+pub(crate) fn is_fatal_socket_error(err: &crate::error::SlackError) -> bool {
+    const FATAL: &[&str] = &[
+        "invalid_auth",
+        "not_authed",
+        "not_allowed_token_type",
+        "account_inactive",
+        "token_revoked",
+        "token_expired",
+    ];
+    matches!(err, crate::error::SlackError::Api(msg) if FATAL.iter().any(|f| msg.contains(f)))
+}
+
+/// Work handed from the socket loop to the catch-up worker on disconnect.
+#[derive(Default)]
+struct ReconnectWork {
+    notify: tokio::sync::Notify,
+    /// Re-verify event subscriptions (set after an idle timeout).
+    repair: std::sync::atomic::AtomicBool,
+}
+
 impl SlackConnector {
+    /// Run Socket Mode until cancelled.
+    ///
+    /// After a disconnect the socket is reopened right away; the catch-up of
+    /// what was missed (history, saved items, event-subscription repair)
+    /// runs concurrently in a worker, so real-time delivery is never down
+    /// for the length of a workspace re-poll. Upserts are idempotent, so the
+    /// overlap between the catch-up and the live socket is harmless.
     pub(crate) async fn run_socket_mode(
         &self,
         db: &Database,
@@ -32,34 +99,145 @@ impl SlackConnector {
             return Ok(());
         }
 
-        let user_cache = self.prefetch_users().await.unwrap_or_default();
+        let stop = cancel.child_token();
+        let work = ReconnectWork::default();
+        let socket = async {
+            let result = self.socket_loop(db, &stop, &work).await;
+            stop.cancel();
+            result
+        };
+        let worker = self.reconnect_worker(db, &stop, &work);
+        let downloader = self.download_worker(db, &stop);
+        let (result, (), ()) = tokio::join!(socket, worker, downloader);
+        result
+    }
 
+    /// Catch-up worker: waits for a disconnect signal, then catches up.
+    /// Signals that arrive while it is busy are coalesced into one more run.
+    async fn reconnect_worker(
+        &self,
+        db: &Database,
+        stop: &CancellationToken,
+        work: &ReconnectWork,
+    ) {
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = work.notify.notified() => {}
+            }
+            let repair = work.repair.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let job = async {
+                if repair {
+                    self.repair_event_subscriptions().await;
+                }
+                if let Err(e) = self.catch_up(db).await {
+                    warn!(
+                        connection_id = %self.connection_id,
+                        error = %e,
+                        "catch-up after reconnect failed"
+                    );
+                }
+                if let Err(e) = self.sync_saved(db).await {
+                    warn!(
+                        connection_id = %self.connection_id,
+                        error = %e,
+                        "saved sync after reconnect failed"
+                    );
+                }
+            };
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = job => {}
+            }
+        }
+    }
+
+    /// Background file downloader: fetches attachments of stored messages
+    /// whenever a live message with files was stored.
+    async fn download_worker(&self, db: &Database, stop: &CancellationToken) {
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = self.downloads_wanted.notified() => {}
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = self.download_pending_files(db) => {}
+            }
+        }
+    }
+
+    async fn socket_loop(
+        &self,
+        db: &Database,
+        cancel: &CancellationToken,
+        work: &ReconnectWork,
+    ) -> anyhow::Result<()> {
+        // Warm the shared user directory (deduplicated with the catch-up).
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = self.users() => {}
+        }
+
+        let timing = self.socket_timing;
+        let mut failures = 0u32;
         loop {
             if cancel.is_cancelled() {
                 info!(connection_id = %self.connection_id, "Slack sync cancelled");
                 return Ok(());
             }
+            if failures > 0 {
+                let delay = timing.backoff(failures);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
 
-            let wss_url = match self.api.connections_open(&self.app_token).await {
+            let opened = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                r = self.api.connections_open(&self.app_token) => r,
+            };
+            let wss_url = match opened {
                 Ok(resp) => resp.url,
+                Err(e) if is_fatal_socket_error(&e) => {
+                    // Retrying cannot fix a rejected app token: let the sync
+                    // engine report it and apply its own backoff.
+                    return Err(anyhow::anyhow!(
+                        "Slack rejected the app token for Socket Mode ({e}). Run `void setup` to fix the Slack connection."
+                    ));
+                }
                 Err(e) => {
-                    error!(connection_id = %self.connection_id, error = %e, "failed to open Socket Mode connection");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    failures += 1;
+                    error!(connection_id = %self.connection_id, error = %e, failures, "failed to open Socket Mode connection");
                     continue;
                 }
             };
 
             info!(connection_id = %self.connection_id, "connecting to Slack Socket Mode");
 
-            let (ws_stream, _) = match tokio_tungstenite::connect_async(&wss_url).await {
-                Ok(conn) => conn,
-                Err(e) => {
-                    error!(connection_id = %self.connection_id, error = %e, "WebSocket connect failed");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+            let connect = tokio::time::timeout(
+                timing.connect_timeout,
+                tokio_tungstenite::connect_async(&wss_url),
+            );
+            let connected = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                r = connect => r,
+            };
+            let (ws_stream, _) = match connected {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(e)) => {
+                    failures += 1;
+                    error!(connection_id = %self.connection_id, error = %e, failures, "WebSocket connect failed");
+                    continue;
+                }
+                Err(_) => {
+                    failures += 1;
+                    error!(connection_id = %self.connection_id, timeout_secs = timing.connect_timeout.as_secs(), failures, "WebSocket connect timed out");
                     continue;
                 }
             };
-
+            failures = 0;
             void_core::status!("[slack:{}] Socket Mode connected", self.connection_id);
             let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -124,7 +302,7 @@ impl SlackConnector {
                                     }
                                     "events_api" => {
                                         if let Some(payload) = envelope.get("payload") {
-                                            self.handle_socket_event(payload, db, &user_cache).await;
+                                            self.handle_socket_event(payload, db).await;
                                         }
                                     }
                                     other => {
@@ -158,33 +336,19 @@ impl SlackConnector {
             }
 
             if idle_timeout_triggered {
-                self.repair_event_subscriptions().await;
+                work.repair.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            // Catch up concurrently; reconnect now.
+            work.notify.notify_one();
 
             void_core::status!(
-                "[slack:{}] catching up missed messages before reconnecting",
+                "[slack:{}] reconnecting Socket Mode (catching up missed messages in the background)",
                 self.connection_id
             );
-            if let Err(e) = self.catch_up(db).await {
-                warn!(
-                    connection_id = %self.connection_id,
-                    error = %e,
-                    "catch-up after reconnect failed"
-                );
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
             }
-            if let Err(e) = self.sync_saved(db).await {
-                warn!(
-                    connection_id = %self.connection_id,
-                    error = %e,
-                    "saved sync after reconnect failed"
-                );
-            }
-
-            void_core::status!(
-                "[slack:{}] reconnecting Socket Mode in 2s...",
-                self.connection_id
-            );
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
@@ -196,25 +360,38 @@ impl SlackConnector {
             "[slack:{}] re-verifying event subscriptions after stale connection",
             self.connection_id
         );
-        if let Err(e) = self.run_event_subscription_check().await {
+        self.check_event_subscriptions_bounded().await;
+    }
+
+    /// Run the event-subscription check with an overall time limit; a
+    /// failure or timeout is reported and sync continues.
+    pub(crate) async fn check_event_subscriptions_bounded(&self) {
+        let result = match tokio::time::timeout(
+            EVENT_SUBSCRIPTION_CHECK_TIMEOUT,
+            self.run_event_subscription_check(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!(
+                "timed out after {}s",
+                EVENT_SUBSCRIPTION_CHECK_TIMEOUT.as_secs()
+            )),
+        };
+        if let Err(e) = result {
             warn!(
                 connection_id = %self.connection_id,
                 error = %e,
-                "event subscription repair failed after stale connection"
+                "event subscription check failed (non-fatal, continuing sync)"
             );
             void_core::status!(
-                "[slack:{}] event subscription repair failed: {e}",
+                "[slack:{}] Warning: event subscription check failed: {e}",
                 self.connection_id
             );
         }
     }
 
-    async fn handle_socket_event(
-        &self,
-        payload: &serde_json::Value,
-        db: &Database,
-        user_cache: &HashMap<String, CachedUser>,
-    ) {
+    pub(crate) async fn handle_socket_event(&self, payload: &serde_json::Value, db: &Database) {
         let event = match payload.get("event") {
             Some(e) => e,
             None => {
@@ -227,6 +404,10 @@ impl SlackConnector {
         };
 
         let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if event_type == "user_change" || event_type == "team_join" {
+            self.apply_user_event(event);
+            return;
+        }
         if event_type != "message" {
             void_core::status!(
                 "[slack:{}] event type '{}' (not message, skipping)",
@@ -237,153 +418,124 @@ impl SlackConnector {
         }
 
         let subtype = event.get("subtype").and_then(|v| v.as_str());
+        let Some(channel_id) = event.get("channel").and_then(|v| v.as_str()) else {
+            return;
+        };
         match subtype {
-            None | Some("file_share") | Some("me_message") | Some("thread_broadcast") => {}
-            Some(st) => {
-                debug!(subtype = st, "ignoring message subtype");
-                return;
+            // An edit: the new version is in `event.message` (same `ts`).
+            // Upserting it updates body and metadata; the row is not new,
+            // so no hook fires again.
+            Some("message_changed") => {
+                if let Some(inner) = event.get("message") {
+                    let inner_subtype = inner.get("subtype").and_then(|v| v.as_str());
+                    if is_ingestable_subtype(inner_subtype) {
+                        self.store_live_message(inner, channel_id, db).await;
+                    }
+                }
+            }
+            Some("message_deleted") => {
+                if let Some(ts) = event.get("deleted_ts").and_then(|v| v.as_str()) {
+                    self.delete_live_message(db, channel_id, ts);
+                }
+            }
+            st if is_ingestable_subtype(st) => {
+                self.store_live_message(event, channel_id, db).await;
+            }
+            st => debug!(subtype = ?st, "ignoring message subtype"),
+        }
+    }
+
+    /// Remove a message deleted in Slack (only if it belongs to `channel_id`).
+    fn delete_live_message(&self, db: &Database, channel_id: &str, ts: &str) {
+        let conv_id = format!("{}-{}", self.connection_id, channel_id);
+        let external_id = super::ids::message_external_id(channel_id, ts);
+        // A row not yet migrated still carries the bare ts.
+        let found = db
+            .find_message_by_external_id(&self.connection_id, &external_id)
+            .and_then(|m| match m {
+                Some(m) => Ok(Some(m)),
+                None => db.find_message_by_external_id(&self.connection_id, ts),
+            });
+        match found {
+            Ok(Some(msg)) if msg.conversation_id == conv_id => {
+                match db.delete_message_by_external_id(&self.connection_id, &msg.external_id) {
+                    Ok(_) => void_core::status!(
+                        "[slack:{}] message {} deleted in {}",
+                        self.connection_id,
+                        ts,
+                        channel_id
+                    ),
+                    Err(e) => {
+                        warn!(connection_id = %self.connection_id, ts, error = %e, "failed to delete Slack message")
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(connection_id = %self.connection_id, ts, error = %e, "failed to look up deleted Slack message")
             }
         }
+    }
 
-        let channel_id = match event.get("channel").and_then(|v| v.as_str()) {
-            Some(c) => c,
-            None => return,
-        };
-        let ts = match event.get("ts").and_then(|v| v.as_str()) {
-            Some(t) => t,
-            None => return,
-        };
-        let user_id = event
-            .get("user")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        let text = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
-
-        let (file_summary, file_metadata, media_type) = if subtype == Some("file_share") {
-            let raw_files = event
-                .get("files")
-                .and_then(|f| f.as_array())
-                .cloned()
-                .unwrap_or_default();
-
-            let summary: Option<String> = if raw_files.is_empty() {
-                None
-            } else {
-                let descs: Vec<String> = raw_files
-                    .iter()
-                    .map(|f| {
-                        let name = f
-                            .get("name")
-                            .or_else(|| f.get("title"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("file");
-                        let icon = match f.get("mimetype").and_then(|v| v.as_str()) {
-                            Some(m) if m.starts_with("image/") => "🖼️",
-                            Some(m) if m.starts_with("video/") => "🎬",
-                            Some(m) if m.starts_with("audio/") => "🎵",
-                            _ => "📎",
-                        };
-                        format!("{icon} {name}")
-                    })
-                    .collect();
-                Some(descs.join(", ")).filter(|s| !s.is_empty())
-            };
-
-            let mtype = raw_files.first().and_then(|f| {
-                f.get("mimetype").and_then(|v| v.as_str()).map(|m| {
-                    if m.starts_with("image/") {
-                        "image"
-                    } else if m.starts_with("video/") {
-                        "video"
-                    } else if m.starts_with("audio/") {
-                        "audio"
-                    } else {
-                        "file"
-                    }
-                    .to_string()
-                })
-            });
-
-            let files_json: Vec<serde_json::Value> = raw_files
-                .iter()
-                .map(super::files::file_metadata_entry_from_event)
-                .collect();
-
-            (summary, Some(files_json), mtype)
-        } else {
-            (None, None, None)
+    /// Map a live `message` event through the same code as history, so a
+    /// message gets the same row whichever way it arrived.
+    pub(crate) async fn store_live_message(
+        &self,
+        event: &serde_json::Value,
+        channel_id: &str,
+        db: &Database,
+    ) {
+        let slack_msg: SlackMessage = match serde_json::from_value(event.clone()) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(connection_id = %self.connection_id, error = %e, "unparseable Slack message event");
+                return;
+            }
         };
 
-        if text.is_empty() && file_summary.is_none() {
-            return;
-        }
-
-        let cached = user_cache.get(user_id);
-        let sender_name = cached
-            .map(|u| u.name.clone())
-            .unwrap_or_else(|| user_id.to_string());
-        let sender_avatar_url = cached.and_then(|u| u.avatar_url.clone());
-
-        let conv_id = format!("{}-{}", self.connection_id, channel_id);
-
-        let conv = match self
-            .ensure_conversation_exists(db, channel_id, &conv_id, user_cache)
-            .await
-        {
+        let (conv, slack_conv) = match self.conversation_for_channel(db, channel_id).await {
             Ok(c) => c,
             Err(_) => return,
         };
 
-        let thread_ts = event.get("thread_ts").and_then(|v| v.as_str());
-        let context_id = thread_ts.map(|tts| format!("{}-thread-{tts}", self.connection_id));
+        // Only the people this message needs: its sender and, in a DM, the
+        // other participant (the conversation name).
+        let mut people = HashMap::new();
+        for uid in [slack_msg.user.as_deref(), slack_conv.user.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(u) = self.lookup_user(uid).await {
+                people.insert(uid.to_string(), u);
+            }
+        }
 
-        let body = match (&file_summary, text.is_empty()) {
-            (Some(files), true) => files.clone(),
-            (Some(files), false) => format!("{text}\n{files}"),
-            _ => text.to_string(),
+        let Some(message) = map_message_cached(
+            &slack_msg,
+            &slack_conv,
+            &conv.id,
+            &self.connection_id,
+            &people,
+        ) else {
+            return;
         };
+        let mut batch = [message];
+        self.assign_group_context(db, &conv.id, channel_id, &mut batch);
+        let [message] = batch;
 
-        let timestamp = parse_ts(ts).unwrap_or(0);
-
-        // Build full metadata so downstream consumers (CLI, hooks) always see
-        // `channel_name` / `channel_kind` regardless of whether the message
-        // arrived via real-time WebSocket or backfill. Files (when present)
-        // are merged into the same object.
-        let metadata = Some(build_socket_metadata(
-            &conv,
-            channel_id,
-            thread_ts,
-            file_metadata,
-        ));
-
-        let mut message = Message {
-            id: format!("{}-{}", self.connection_id, ts),
-            conversation_id: conv_id.clone(),
-            connection_id: self.connection_id.clone(),
-            connector: "slack".into(),
-            external_id: ts.to_string(),
-            sender: user_id.to_string(),
-            sender_name: Some(sender_name.clone()),
-            sender_avatar_url,
-            body: Some(body),
-            timestamp,
-            synced_at: None,
-            is_archived: false,
-            is_saved: false,
-            reply_to_id: thread_ts.map(|tts| format!("{}-{tts}", self.connection_id)),
-            media_type,
-            metadata,
-            context_id,
-            context: None,
-        };
-
-        self.download_message_files(std::slice::from_mut(&mut message))
-            .await;
-
-        match db.upsert_message(&message) {
+        // Store first; files are fetched by the background downloader, so
+        // a large attachment never stalls the socket read loop.
+        match self.upsert_slack_message(db, &message) {
             Ok(_) => {
+                if message
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.get("files").is_some())
+                {
+                    self.downloads_wanted.notify_one();
+                }
                 let conv_name = conv.name.clone().unwrap_or_else(|| channel_id.to_string());
-                let time = chrono::DateTime::from_timestamp(timestamp, 0)
+                let time = chrono::DateTime::from_timestamp(message.timestamp, 0)
                     .map(|utc| utc.with_timezone(&chrono::Local))
                     .map(|local| local.format("%Y-%m-%d %H:%M:%S %Z").to_string())
                     .unwrap_or_default();
@@ -399,7 +551,7 @@ impl SlackConnector {
                     self.connection_id,
                     time,
                     conv_name,
-                    sender_name,
+                    message.sender_name.as_deref().unwrap_or(&message.sender),
                     preview
                 );
             }
@@ -407,41 +559,53 @@ impl SlackConnector {
                 void_core::status!(
                     "[slack:{}] error storing message {}: {}",
                     self.connection_id,
-                    ts,
+                    message.external_id,
                     e
                 );
             }
         }
     }
 
-    /// Ensure the conversation row exists locally and return it.
-    ///
-    /// Callers need the local Conversation (name + kind) to build message
-    /// metadata, so we always read it back from the DB whether or not we had
-    /// to fetch from Slack first.
-    async fn ensure_conversation_exists(
+    /// The local conversation and the Slack flags needed to map its
+    /// messages. Flags come from the stored conversation metadata; a
+    /// conversation stored without them (or not stored yet) is fetched with
+    /// `conversations.info` once and stored with them.
+    pub(crate) async fn conversation_for_channel(
         &self,
         db: &Database,
         channel_id: &str,
-        conv_id: &str,
-        user_cache: &HashMap<String, CachedUser>,
-    ) -> anyhow::Result<Conversation> {
-        if let Some(existing) = db.get_conversation(conv_id)? {
-            return Ok(existing);
+    ) -> anyhow::Result<(Conversation, SlackConversation)> {
+        let conv_id = format!("{}-{}", self.connection_id, channel_id);
+        let existing = db.get_conversation(&conv_id)?;
+        if let Some(conv) = &existing {
+            if let Some(flags) = slack_flags_from_metadata(conv) {
+                return Ok((conv.clone(), flags));
+            }
         }
 
         debug!(
             channel_id,
-            "conversation not in DB, fetching via conversations.info"
+            "fetching conversation flags via conversations.info"
         );
         match self.api.conversations_info(channel_id).await {
             Ok(slack_conv) => {
-                let conversation = map_conversation(&slack_conv, &self.connection_id, user_cache);
+                // A DM is named after the other person.
+                let mut dm_user = HashMap::new();
+                if let Some(uid) = slack_conv.user.as_deref() {
+                    if let Some(u) = self.lookup_user(uid).await {
+                        dm_user.insert(uid.to_string(), u);
+                    }
+                }
+                let conversation = map_conversation(&slack_conv, &self.connection_id, &dm_user);
                 db.upsert_conversation(&conversation)?;
-                debug!(conv_id, "created conversation from Socket Mode event");
-                Ok(conversation)
+                Ok((conversation, slack_conv))
             }
             Err(e) => {
+                if let Some(conv) = existing {
+                    // Keep going with flags derived from the stored kind.
+                    let flags = slack_flags_from_kind(&conv, channel_id);
+                    return Ok((conv, flags));
+                }
                 void_core::status!(
                     "[slack:{}] failed to fetch conversation {}: {}",
                     self.connection_id,
@@ -452,36 +616,117 @@ impl SlackConnector {
             }
         }
     }
+
+    /// Give non-threaded messages the 1-hour group id they would get in a
+    /// history batch: stored messages keep theirs, and the first one joins
+    /// the group of the message stored just before it.
+    pub(crate) fn assign_group_context(
+        &self,
+        db: &Database,
+        conv_id: &str,
+        channel_id: &str,
+        messages: &mut [Message],
+    ) {
+        let seed = messages
+            .iter()
+            .find(|m| m.context_id.is_none())
+            .and_then(|first| preceding_group(db, conv_id, first));
+        assign_time_window_context(messages, &self.connection_id, channel_id, seed, |m| {
+            db.get_message(&m.id)
+                .ok()
+                .flatten()
+                .and_then(|stored| stored.context_id)
+                .filter(|c| c.contains("-group-"))
+        });
+    }
 }
 
-/// Build the metadata JSON attached to a message ingested via the WebSocket
-/// path. Always populates `channel_id`, `channel_name`, and `channel_kind`,
-/// merges `thread_ts` when the message is part of a thread, and embeds any
-/// file metadata when present.
-pub(crate) fn build_socket_metadata(
-    conv: &Conversation,
-    channel_id: &str,
-    thread_ts: Option<&str>,
-    files: Option<Vec<serde_json::Value>>,
-) -> serde_json::Value {
-    let channel_kind = match conv.kind {
-        ConversationKind::Dm => "dm",
-        ConversationKind::Group => "group_dm",
-        ConversationKind::Channel => "channel",
-        ConversationKind::Thread => "thread",
-        ConversationKind::SelfChat => "dm",
-    };
-    let channel_name = conv.name.as_deref().unwrap_or(channel_id);
-    let mut meta = serde_json::json!({
-        "channel_id": channel_id,
-        "channel_name": channel_name,
-        "channel_kind": channel_kind,
-    });
-    if let Some(tts) = thread_ts {
-        meta["thread_ts"] = serde_json::Value::String(tts.to_string());
+impl SlackConnector {
+    /// Store a Slack message (flagging the user's own). A `ts` is only
+    /// unique within a channel; the database keeps a message already stored
+    /// for another conversation instead of overwriting it (DB-03 guard).
+    pub(crate) fn upsert_slack_message(
+        &self,
+        db: &Database,
+        message: &Message,
+    ) -> anyhow::Result<bool> {
+        Ok(db.upsert_message(&self.flag_own(message))?)
     }
-    if let Some(f) = files {
-        meta["files"] = serde_json::Value::Array(f);
+
+    /// Mark a message sent by the authorizing user (`is_from_me`), so
+    /// `new_message` hooks skip the user's own messages.
+    pub(crate) fn flag_own(&self, message: &Message) -> Message {
+        let mut message = message.clone();
+        if self.self_user_id.get() == Some(&message.sender) {
+            let meta = message
+                .metadata
+                .get_or_insert_with(|| serde_json::json!({}));
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("is_from_me".into(), serde_json::Value::Bool(true));
+            }
+        }
+        message
     }
-    meta
+
+    /// Learn the authorizing user's id once (best effort).
+    pub(crate) async fn load_self_user_id(&self) {
+        if self.self_user_id.get().is_some() {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(15), self.api.auth_test()).await {
+            Ok(Ok(resp)) => {
+                if let Some(id) = resp.user_id {
+                    let _ = self.self_user_id.set(id);
+                }
+            }
+            Ok(Err(e)) => {
+                warn!(connection_id = %self.connection_id, error = %e, "auth.test failed; own messages are not flagged")
+            }
+            Err(_) => {
+                warn!(connection_id = %self.connection_id, "auth.test timed out; own messages are not flagged")
+            }
+        }
+    }
+}
+
+/// Message subtypes stored as messages (the rest are channel events).
+pub(crate) fn is_ingestable_subtype(subtype: Option<&str>) -> bool {
+    matches!(
+        subtype,
+        None | Some("file_share") | Some("me_message") | Some("thread_broadcast")
+    )
+}
+
+/// Group id and timestamp of the message stored just before `first` in
+/// the conversation, when that message is a grouped (non-thread) one less
+/// than an hour older.
+fn preceding_group(db: &Database, conv_id: &str, first: &Message) -> Option<(String, i64)> {
+    let since = first.timestamp - TIME_WINDOW_SECS;
+    let previous = db
+        .list_messages(conv_id, 10_000, Some(since), Some(first.timestamp))
+        .ok()?
+        .into_iter()
+        .rfind(|m| m.id != first.id && m.conversation_id == conv_id)?;
+    let group = previous.context_id.filter(|c| c.contains("-group-"))?;
+    Some((group, previous.timestamp))
+}
+
+fn slack_flags_from_metadata(conv: &Conversation) -> Option<SlackConversation> {
+    let flags = conv.metadata.as_ref()?.get("slack")?;
+    serde_json::from_value(flags.clone()).ok()
+}
+
+fn slack_flags_from_kind(conv: &Conversation, channel_id: &str) -> SlackConversation {
+    SlackConversation {
+        id: channel_id.to_string(),
+        name: conv.name.clone(),
+        is_channel: Some(conv.kind == ConversationKind::Channel),
+        is_group: Some(false),
+        is_im: Some(conv.kind == ConversationKind::Dm),
+        is_mpim: Some(conv.kind == ConversationKind::Group),
+        is_private: None,
+        user: None,
+        updated: None,
+        is_member: None,
+    }
 }

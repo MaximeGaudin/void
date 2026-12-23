@@ -1,39 +1,23 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tracing::debug;
 
+use crate::db::Database;
 use crate::error::DbError;
 use crate::models::Message;
 
-pub fn message_exists(
-    conn: &Connection,
-    connection_id: &str,
-    external_id: &str,
-) -> Result<bool, DbError> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM messages WHERE connection_id = ?1 AND external_id = ?2",
-            params![connection_id, external_id],
-            |_| Ok(()),
-        )
-        .is_ok())
-}
-
 /// Insert or update a message. Returns `true` if the row was newly inserted.
-pub fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
+///
+/// Newness comes from the write itself: the `INSERT ... DO NOTHING` changes one
+/// row only when no message with this `(connection_id, external_id)` exists, so
+/// a failed read can no longer pass an old message off as new (which fired
+/// hooks twice), and two processes storing the same message see `true` once.
+fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
     debug!(message_id = %msg.id, "upserting message");
-    let is_new = !message_exists(conn, &msg.connection_id, &msg.external_id)?;
     let now = chrono::Utc::now().timestamp();
-    conn.execute(
+    let inserted = conn.execute(
         "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-         ON CONFLICT(connection_id, external_id) DO UPDATE SET
-            body = excluded.body,
-            connector = excluded.connector,
-            sender_name = excluded.sender_name,
-            sender_avatar_url = COALESCE(excluded.sender_avatar_url, sender_avatar_url),
-            media_type = excluded.media_type,
-            metadata = excluded.metadata,
-            context_id = COALESCE(excluded.context_id, context_id)",
+         ON CONFLICT(connection_id, external_id) DO NOTHING",
         params![
             msg.id,
             msg.conversation_id,
@@ -54,5 +38,171 @@ pub fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             msg.context_id,
         ],
     )?;
-    Ok(is_new)
+    if inserted > 0 {
+        return Ok(true);
+    }
+    super::super::in_immediate_tx(conn, |conn| {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT metadata FROM messages WHERE connection_id = ?1 AND external_id = ?2",
+                params![msg.connection_id, msg.external_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let metadata = merge_local_metadata(
+            msg.metadata.as_ref(),
+            stored.and_then(|s| serde_json::from_str(&s).ok()).as_ref(),
+        )
+        .map(|v| v.to_string());
+        let updated = conn.execute(
+            "UPDATE messages SET
+                body = ?3,
+                connector = ?4,
+                sender_name = COALESCE(?5, sender_name),
+                sender_avatar_url = COALESCE(?6, sender_avatar_url),
+                media_type = ?7,
+                metadata = ?8,
+                context_id = COALESCE(?9, context_id)
+             WHERE connection_id = ?1 AND external_id = ?2 AND conversation_id = ?10",
+            params![
+                msg.connection_id,
+                msg.external_id,
+                msg.body,
+                msg.connector,
+                msg.sender_name,
+                msg.sender_avatar_url,
+                msg.media_type,
+                metadata,
+                msg.context_id,
+                msg.conversation_id,
+            ],
+        )?;
+        if updated == 0 {
+            // Same native id, other conversation: a connector whose ids are
+            // only unique per chat. Overwriting would put this message's text
+            // into the other conversation and lose that one's: keep it.
+            tracing::warn!(
+                message_id = %msg.id,
+                external_id = %msg.external_id,
+                conversation_id = %msg.conversation_id,
+                "message id already stored for another conversation, not overwriting it"
+            );
+        }
+        Ok(())
+    })?;
+    Ok(false)
+}
+
+/// Metadata keys written by void itself (file cache state), never by a
+/// connector's server data.
+const LOCAL_KEYS: &[&str] = &["local_path", "download_skipped"];
+
+/// The connector's fresh metadata, with void's local keys carried over from the
+/// stored metadata wherever the fresh value does not set them.
+///
+/// Server data (files, reactions, ...) is replaced as before, so removed items
+/// disappear. Objects are merged recursively; array elements are paired by their
+/// `id` field, or by position when neither side has ids.
+fn merge_local_metadata(
+    fresh: Option<&serde_json::Value>,
+    stored: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut out = fresh?.clone();
+    if let Some(stored) = stored {
+        carry_local_keys(&mut out, stored);
+    }
+    Some(out)
+}
+
+fn carry_local_keys(fresh: &mut serde_json::Value, stored: &serde_json::Value) {
+    use serde_json::Value;
+    match (fresh, stored) {
+        (Value::Object(new), Value::Object(old)) => {
+            for key in LOCAL_KEYS {
+                if !new.contains_key(*key) {
+                    if let Some(v) = old.get(*key) {
+                        new.insert((*key).to_string(), v.clone());
+                    }
+                }
+            }
+            for (key, value) in new.iter_mut() {
+                if let Some(old_value) = old.get(key) {
+                    carry_local_keys(value, old_value);
+                }
+            }
+        }
+        (Value::Array(new), Value::Array(old)) => {
+            let id_of = |v: &Value| v.get("id").and_then(Value::as_str).map(str::to_owned);
+            let has_ids = new.iter().chain(old.iter()).any(|v| id_of(v).is_some());
+            let same_len = new.len() == old.len();
+            for (i, item) in new.iter_mut().enumerate() {
+                let old_item = if has_ids {
+                    id_of(item).and_then(|id| old.iter().find(|o| id_of(o).as_deref() == Some(&id)))
+                } else if same_len {
+                    old.get(i)
+                } else {
+                    None
+                };
+                if let Some(old_item) = old_item {
+                    carry_local_keys(item, old_item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Database {
+    /// Insert or update a message. Returns `true` if the message was newly
+    /// inserted, in which case the attached hook runner fires.
+    pub fn upsert_message(&self, msg: &Message) -> Result<bool, DbError> {
+        let is_new = upsert_row(&*self.conn()?, msg)?;
+        if is_new {
+            self.fire_new_message_hooks([msg]);
+        }
+        Ok(is_new)
+    }
+
+    /// Insert or update many messages in one `BEGIN IMMEDIATE` transaction (one
+    /// commit instead of one per message). Returns, per message, whether it was
+    /// newly inserted. Hooks fire for new messages after the commit.
+    pub fn upsert_messages(&self, msgs: &[Message]) -> Result<Vec<bool>, DbError> {
+        let flags = super::super::in_immediate_tx(&*self.conn()?, |conn| {
+            msgs.iter()
+                .map(|m| upsert_row(conn, m))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        self.fire_new_message_hooks(
+            msgs.iter()
+                .zip(&flags)
+                .filter(|(_, new)| **new)
+                .map(|(m, _)| m),
+        );
+        Ok(flags)
+    }
+
+    fn fire_new_message_hooks<'a>(&self, msgs: impl IntoIterator<Item = &'a Message>) {
+        if let Ok(guard) = self.hook_runner.read() {
+            if let Some(ref runner) = *guard {
+                for msg in msgs {
+                    runner.on_new_message(msg);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if a message with this (connection_id, external_id) already exists.
+    pub fn message_exists(&self, connection_id: &str, external_id: &str) -> Result<bool, DbError> {
+        let guard = self.conn()?;
+        let conn: &Connection = &guard;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE connection_id = ?1 AND external_id = ?2",
+                params![connection_id, external_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
 }

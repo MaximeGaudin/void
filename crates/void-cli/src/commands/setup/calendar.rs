@@ -6,7 +6,7 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, pick_connector_action, ConnectorAction};
+use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
 use super::prompt::{confirm, confirm_default_yes, prompt, prompt_default};
 
 pub(crate) async fn setup_calendar(
@@ -21,25 +21,9 @@ pub(crate) async fn setup_calendar(
 
     let cal_type = ConnectorType::from_static(void_calendar::CONNECTOR_ID);
     let gmail_type = ConnectorType::from_static(void_gmail::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == cal_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("Google Calendar", &existing, cfg);
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, cal_type, "Google Calendar", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
 
@@ -54,12 +38,12 @@ pub(crate) async fn setup_calendar(
     let custom_creds = if let Some(ref existing_path) = existing_custom_creds {
         eprintln!("You have a custom credentials file configured: {existing_path}");
         eprintln!();
-        if confirm_default_yes("Reuse this credentials file?") {
+        if confirm_default_yes("Reuse this credentials file?")? {
             Some(existing_path.clone())
-        } else if confirm("Use built-in credentials instead?") {
+        } else if confirm("Use built-in credentials instead?")? {
             None
         } else {
-            let path = prompt("Path to Google Cloud credentials JSON: ");
+            let path = prompt("Path to Google Cloud credentials JSON: ")?;
             if path.is_empty() {
                 None
             } else {
@@ -74,14 +58,14 @@ pub(crate) async fn setup_calendar(
     eprintln!("Which calendars should Void sync?");
     eprintln!("Enter calendar IDs separated by commas.");
     eprintln!("Use \"primary\" for your main calendar.");
-    let cal_input = prompt_default("Calendar IDs", "primary");
+    let cal_input = prompt_default("Calendar IDs", "primary")?;
     let calendar_ids: Vec<String> = cal_input
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
 
-    let connection_id = prompt_default("Connection name", "calendar");
+    let connection_id = prompt_connection_id(cfg, &slot, "Connection name", "calendar")?;
 
     let mut settings = empty_settings();
     settings_set_opt_string(&mut settings, "credentials_file", custom_creds);
@@ -94,7 +78,7 @@ pub(crate) async fn setup_calendar(
         settings,
     };
 
-    if confirm_default_yes("Authenticate now? (opens browser for Google sign-in)") {
+    if confirm_default_yes("Authenticate now? (opens browser for Google sign-in)")? {
         match authenticate_connection(&connection, store_path).await {
             Ok(()) => eprintln!("  ✓ Calendar authenticated successfully."),
             Err(e) => {
@@ -106,6 +90,6 @@ pub(crate) async fn setup_calendar(
         eprintln!("  You can authenticate later with: void setup");
     }
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     Ok(())
 }

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -19,19 +19,12 @@ inventory::submit! {
         badge: "LI",
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
         reply_id_style: ReplyIdStyle::ConvMsg,
-        supports_scheduling: false,
-        uses_daemon_rpc: false,
-        prompt_token_reauth: false,
-        session_files,
         build,
         setup,
         parse_settings,
         show_config,
+        ..ConnectorPlugin::DEFAULTS
     }
-}
-
-fn session_files(_store: &Path, _connection_id: &str) -> Vec<PathBuf> {
-    vec![]
 }
 
 fn build(
@@ -39,6 +32,14 @@ fn build(
     _store_path: &Path,
     sync: &SyncConfig,
 ) -> anyhow::Result<Arc<dyn Connector>> {
+    Ok(Arc::new(build_linkedin(connection, sync)?))
+}
+
+/// The concrete LinkedIn connector (for `void download`).
+pub(crate) fn build_linkedin(
+    connection: &ConnectionConfig,
+    sync: &SyncConfig,
+) -> anyhow::Result<void_linkedin::connector::LinkedInConnector> {
     let api_key = settings_string(&connection.settings, "api_key").ok_or_else(|| {
         anyhow::anyhow!(
             "missing api_key for LinkedIn connection '{}'",
@@ -54,14 +55,15 @@ fn build(
             connection.id
         )
     })?;
-    Ok(Arc::new(void_linkedin::connector::LinkedInConnector::new(
+    Ok(void_linkedin::connector::LinkedInConnector::new(
         &connection.id,
         &api_key,
         &dsn,
         &account_id,
         sync.poll_interval_secs(void_linkedin::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS),
         sync.linkedin_backfill_days(),
-    )))
+    )
+    .with_full_comment_walk_hours(sync.linkedin_full_comment_walk_hours()))
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {

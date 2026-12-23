@@ -47,6 +47,49 @@ pub fn parse_jid(input: &str) -> anyhow::Result<Jid> {
     }
 }
 
+/// Servers a send can be addressed to.
+const SENDABLE_SERVERS: &[&str] = &["s.whatsapp.net", "lid", "g.us", "newsletter", "broadcast"];
+
+/// Turn a recipient given on the command line (or stored as a conversation
+/// id) into the JID to send to, or refuse it.
+///
+/// `parse_jid` takes its input as is, so `+33 6 12 34 56 78` became the JID
+/// `+33 6 12 34 56 78@s.whatsapp.net` and an unresolved `#Family` became
+/// `#Family@s.whatsapp.net`: sent to, and stored as a conversation that does
+/// not exist on WhatsApp.
+pub fn normalize_recipient(input: &str) -> anyhow::Result<Jid> {
+    let input = input.trim();
+    if let Some(name) = input.strip_prefix('#') {
+        anyhow::bail!("no WhatsApp conversation named '{name}'");
+    }
+    let (user, server) = match input.split_once('@') {
+        Some((user, server)) => (user.trim(), server.trim()),
+        None => (input, "s.whatsapp.net"),
+    };
+    if !SENDABLE_SERVERS.contains(&server) {
+        anyhow::bail!("invalid WhatsApp recipient '{input}': unknown server '{server}'");
+    }
+    if server == "s.whatsapp.net" {
+        // A phone number, with or without formatting. Anything else (letters,
+        // a name) is not an address.
+        let formatting_only = user
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '.' | '(' | ')'));
+        let digits = normalize_phone(user);
+        if !formatting_only || !(7..=15).contains(&digits.len()) {
+            anyhow::bail!(
+                "invalid WhatsApp recipient '{input}': expected a phone number with country \
+                 code (7 to 15 digits) or a JID"
+            );
+        }
+        return Ok(Jid::new(&digits, server));
+    }
+    if user.is_empty() {
+        anyhow::bail!("invalid WhatsApp recipient '{input}': empty user part");
+    }
+    Ok(Jid::new(user, server))
+}
+
 /// Normalize a phone number for WhatsApp JID: strip `+` and spaces.
 pub fn normalize_phone(phone: &str) -> String {
     phone.chars().filter(|c| c.is_ascii_digit()).collect()

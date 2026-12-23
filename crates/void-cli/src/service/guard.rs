@@ -13,6 +13,7 @@
 //!
 //! Gmail drafts are deliberately not guarded: a draft needs a human to send it.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use void_core::config::VoidConfig;
@@ -48,7 +49,16 @@ impl AgentContext {
     }
 
     fn from_parts(hook: Option<String>, mcp_env: Option<String>, mcp_server: bool) -> Self {
-        let hook = hook.filter(|h| !h.trim().is_empty());
+        // A *present* marker counts, even empty: `VOID_HOOK=` must not turn
+        // the guard off (fail closed).
+        let hook = hook.map(|h| {
+            let h = h.trim();
+            if h.is_empty() {
+                "(unnamed)".to_string()
+            } else {
+                h.to_string()
+            }
+        });
         let mcp = mcp_server || mcp_env.is_some_and(|v| !v.trim().is_empty());
         Self { hook, mcp }
     }
@@ -176,6 +186,13 @@ pub fn check_outbound_lists(
     check_recipients(cfg, &AgentContext::detect(), action, &recipients)
 }
 
+/// Guard an outbound `action` whose recipients cannot be listed (a calendar
+/// update notifies the event's existing guests): hook agents need the opt-in,
+/// and any allow-list that applies refuses it.
+pub fn check_unknown_recipients(cfg: &VoidConfig, action: &str) -> anyhow::Result<()> {
+    check_recipients(cfg, &AgentContext::detect(), action, &[])
+}
+
 /// In remote store mode the command is proxied over SSH before recipients
 /// can be resolved, and the agent marker does not travel with it. Refuse
 /// when a rule would need that resolution; allow otherwise.
@@ -194,6 +211,123 @@ pub fn check_before_proxy(
         );
     }
     Ok(())
+}
+
+/// Directory where agents may save downloads: `<store>/downloads`.
+pub fn agent_downloads_dir(store: &Path) -> PathBuf {
+    store.join("downloads")
+}
+
+/// Where an agent (hook or MCP) may write a download (`--out`).
+///
+/// A download writes bytes chosen by whoever sent the message. Left free, a
+/// prompt-injected agent could plant a hook file (which runs any program) or
+/// overwrite `config.toml`. Agents may therefore only stream to stdout or
+/// create a *new* file (or use an existing directory) under
+/// `<store>/downloads` or the user's temporary directory. `..` components and
+/// symlinked parents are resolved before the check. Paths inside `protected`
+/// (the config and hooks directories) are refused even under those roots.
+pub fn check_agent_download_target(
+    target: &str,
+    store: &Path,
+    protected: &[PathBuf],
+) -> anyhow::Result<()> {
+    if void_core::store::is_stdout_path(target) {
+        return Ok(());
+    }
+    let roots = [agent_downloads_dir(store), std::env::temp_dir()];
+    let refuse = |why: &str| {
+        anyhow::anyhow!(
+            "agents may not write `--out {target}`: {why}. Use `--out -` (stdout) or a new path \
+             under {} or {}",
+            roots[0].display(),
+            roots[1].display()
+        )
+    };
+
+    let path = Path::new(target);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if absolute
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(refuse("`..` is not allowed"));
+    }
+
+    let existing = std::fs::symlink_metadata(&absolute).ok();
+    if let Some(meta) = &existing {
+        if !meta.is_dir() {
+            return Err(refuse("the file already exists"));
+        }
+    }
+
+    let resolved = resolve_existing_prefix(&absolute)?;
+    let under = |root: &PathBuf| {
+        let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        resolved.starts_with(&real) || resolved.starts_with(root)
+    };
+    if protected.iter().any(under) {
+        return Err(refuse("the path is inside void's configuration"));
+    }
+    if !roots.iter().any(under) {
+        return Err(refuse("the path is outside the agent download directories"));
+    }
+    Ok(())
+}
+
+/// Canonicalize the longest existing ancestor of `path` (following
+/// symlinks) and re-append the components that do not exist yet.
+fn resolve_existing_prefix(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        match std::fs::canonicalize(&cur) {
+            Ok(real) => {
+                let mut out = real;
+                for part in missing.iter().rev() {
+                    out.push(part);
+                }
+                return Ok(out);
+            }
+            Err(_) => {
+                let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+                    return Ok(path.to_path_buf());
+                };
+                missing.push(name);
+                if !cur.pop() {
+                    return Ok(path.to_path_buf());
+                }
+            }
+        }
+    }
+}
+
+/// Apply [`check_agent_download_target`] when this process is driven by an
+/// agent; a human at a terminal may write anywhere.
+pub fn check_download_target(target: &str) -> anyhow::Result<()> {
+    let ctx = AgentContext::detect();
+    if ctx.hook.is_some() || ctx.mcp {
+        check_agent_download_target(
+            target,
+            &crate::context::store_path(),
+            &protected_dirs(&crate::context::client_config_path()),
+        )?;
+    }
+    Ok(())
+}
+
+/// Directories an agent download must never land in: the one holding
+/// `config.toml` and the hooks directory.
+pub fn protected_dirs(config_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![void_core::hooks::hooks_dir_for(config_path)];
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs
 }
 
 fn check_allow_list(
@@ -258,8 +392,14 @@ mod tests {
         assert!(!ctx.mcp);
 
         let ctx = AgentContext::from_parts(Some("  ".into()), Some("1".into()), false);
-        assert!(ctx.hook.is_none(), "blank marker is ignored");
+        assert!(
+            ctx.hook.is_some(),
+            "a blank marker still marks a hook agent"
+        );
         assert!(ctx.mcp);
+        assert!(AgentContext::from_parts(Some(String::new()), None, false)
+            .hook
+            .is_some());
 
         let ctx = AgentContext::from_parts(None, None, true);
         assert!(ctx.mcp);
@@ -388,6 +528,214 @@ mod tests {
         let mut r = vec![Recipient::new(["alice@example.com"])];
         r.extend(recipients_from_list(Some("alice@example.com,spy@evil.com")));
         assert!(check_recipients(&cfg, &hook_ctx(), "send", &r).is_err());
+    }
+
+    /// How each command relates to the send guard. Every leaf command of the
+    /// CLI must be listed, so a new command cannot ship without someone
+    /// deciding whether it sends on the user's behalf (CLI-22; the gap that
+    /// let `calendar create --attendees` through, CLI-02).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Outbound {
+        /// Sends agent-chosen content to someone: guarded.
+        Guarded,
+        /// Guarded when an option carries content (`--attendees`, `--comment`).
+        GuardedWithOption,
+        /// A draft: a human sends it.
+        Draft,
+        /// A remote write without agent-chosen content for a third party
+        /// (reaction, opening a DM, deleting an event, RSVP status).
+        RemoteNoPayload,
+        /// Local, read-only or configuration (downloads are confined
+        /// separately, see `check_agent_download_target`).
+        No,
+    }
+
+    const COMMANDS: &[(&str, Outbound)] = {
+        use Outbound::*;
+        &[
+            ("setup", No),
+            ("sync start", No),
+            ("sync stop", No),
+            ("sync restart", No),
+            ("sync status", No),
+            ("sync clear", No),
+            ("doctor", No),
+            ("inbox", No),
+            ("conversations", No),
+            ("messages", No),
+            ("contacts", No),
+            ("channels", No),
+            ("search", No),
+            ("send", Guarded),
+            ("reply", Guarded),
+            ("forward", Guarded),
+            ("download", No),
+            ("archive", RemoteNoPayload),
+            ("snooze list", No),
+            ("unsnooze", RemoteNoPayload),
+            ("mute list", No),
+            ("unmute", No),
+            ("gmail search", No),
+            ("gmail thread", No),
+            ("gmail url", No),
+            ("gmail labels", No),
+            ("gmail label", RemoteNoPayload),
+            ("gmail batch-modify", RemoteNoPayload),
+            ("gmail draft list", No),
+            ("gmail draft create", Draft),
+            ("gmail draft update", Draft),
+            ("gmail draft delete", Draft),
+            ("config get", No),
+            ("config set", No),
+            ("config add", No),
+            ("config remove", No),
+            ("config clear", No),
+            ("slack react", RemoteNoPayload),
+            ("slack edit", Guarded),
+            ("slack schedule", Guarded),
+            ("slack open", RemoteNoPayload),
+            ("slack saved", No),
+            ("calendar list", No),
+            ("calendar create", GuardedWithOption),
+            ("calendar search", No),
+            ("calendar calendars", No),
+            ("calendar update", Guarded),
+            ("calendar respond", GuardedWithOption),
+            ("calendar delete", RemoteNoPayload),
+            ("calendar availability", No),
+            ("hook list", No),
+            ("hook create", No),
+            ("hook show", No),
+            ("hook delete", No),
+            ("hook enable", No),
+            ("hook disable", No),
+            ("hook test", No),
+            ("hook push", No),
+            ("hook log", No),
+            ("remote status", No),
+            ("remote refresh", No),
+            ("remote update", No),
+            ("mcp", No),
+            ("update", No),
+        ]
+    };
+
+    fn leaf_commands(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
+        let subs: Vec<_> = cmd
+            .get_subcommands()
+            .filter(|c| c.get_name() != "help" && !c.is_hide_set())
+            .collect();
+        if subs.is_empty() {
+            out.push(prefix.trim().to_string());
+        }
+        for sub in subs {
+            leaf_commands(sub, &format!("{prefix} {}", sub.get_name()), out);
+        }
+    }
+
+    #[test]
+    fn every_command_is_classified_for_the_send_guard() {
+        use clap::CommandFactory;
+        let mut leaves = Vec::new();
+        for sub in crate::cli::Cli::command().get_subcommands() {
+            if sub.get_name() != "help" && !sub.is_hide_set() {
+                leaf_commands(sub, sub.get_name(), &mut leaves);
+            }
+        }
+        let known: Vec<&str> = COMMANDS.iter().map(|(c, _)| *c).collect();
+        let missing: Vec<&String> = leaves
+            .iter()
+            .filter(|l| !known.contains(&l.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "classify these commands in COMMANDS (do they send on the user's behalf?): {missing:?}"
+        );
+        let stale: Vec<&&str> = known
+            .iter()
+            .filter(|k| !leaves.iter().any(|l| l == *k))
+            .collect();
+        assert!(stale.is_empty(), "commands no longer exist: {stale:?}");
+        let guarded = COMMANDS
+            .iter()
+            .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
+            .count();
+        assert_eq!(
+            guarded, 8,
+            "update tests/agent_guardrails.rs for a new guarded command"
+        );
+    }
+
+    #[test]
+    fn agent_downloads_are_confined() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let downloads = agent_downloads_dir(&store);
+        std::fs::create_dir_all(&downloads).unwrap();
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(config_dir.join("hooks")).unwrap();
+        let protected = protected_dirs(&config_dir.join("config.toml"));
+        let check = |t: &str| check_agent_download_target(t, &store, &protected);
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+        // stdout, a new file in downloads (even in a new sub-directory), an
+        // existing directory and the temp dir are fine.
+        assert!(check("-").is_ok());
+        assert!(check(&s(&downloads.join("a.pdf"))).is_ok());
+        assert!(check(&s(&downloads.join("x/y/a.pdf"))).is_ok());
+        assert!(check(&s(&downloads)).is_ok());
+        let tmp = std::env::temp_dir().join(format!("void-guard-{}.bin", std::process::id()));
+        assert!(check(&s(&tmp)).is_ok());
+
+        // The hooks directory, config.toml, `..` escapes and overwrites are not.
+        let hook = config_dir.join("hooks").join("x.toml");
+        let err = check(&s(&hook)).unwrap_err();
+        assert!(err.to_string().contains("configuration"), "{err}");
+        assert!(check(&s(&config_dir.join("config.toml"))).is_err());
+        let escape = format!("{}/../../config/hooks/x.toml", s(&downloads));
+        assert!(check(&escape).is_err());
+        std::fs::write(downloads.join("old.pdf"), b"x").unwrap();
+        assert!(check(&s(&downloads.join("old.pdf"))).is_err());
+        let err = check("/usr/local/void-planted.toml").unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_downloads_follow_symlinked_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let downloads = agent_downloads_dir(&store);
+        std::fs::create_dir_all(&downloads).unwrap();
+        let hooks = dir.path().join("config").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::os::unix::fs::symlink(&hooks, downloads.join("link")).unwrap();
+        let target = downloads.join("link").join("x.toml");
+        let protected = protected_dirs(&dir.path().join("config").join("config.toml"));
+        assert!(
+            check_agent_download_target(&target.to_string_lossy(), &store, &protected).is_err()
+        );
+    }
+
+    #[test]
+    fn unknown_recipients_pass_only_without_allow_list() {
+        let ctx = hook_ctx();
+        assert!(check_recipients(&VoidConfig::default(), &ctx, "calendar update", &[]).is_err());
+        assert!(check_recipients(&cfg_with(true, &[], &[]), &ctx, "calendar update", &[]).is_ok());
+        assert!(check_recipients(
+            &cfg_with(true, &["a@x.com"], &[]),
+            &ctx,
+            "calendar update",
+            &[]
+        )
+        .is_err());
+        assert!(check_recipients(
+            &cfg_with(false, &[], &["a@x.com"]),
+            &mcp_ctx(),
+            "calendar update",
+            &[]
+        )
+        .is_err());
     }
 
     #[test]

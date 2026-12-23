@@ -17,9 +17,9 @@
 //! ```
 //!
 //! Integers are variable width: a byte below `0x81` is the value itself, `0x81`
-//! introduces a little-endian `i16`, and `0x82` a little-endian `i32`. The
-//! same encoding carries the version number and the string length, which is
-//! why a 600 byte string reads as `81 58 02`.
+//! introduces a little-endian 16-bit value, and `0x82` a 32-bit one. The same
+//! encoding carries the version number and the string length, which is why a
+//! 600 byte string reads as `81 58 02`. Lengths are read unsigned.
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -32,33 +32,35 @@ const TEXT_MARKER: &[u8] = &[0x84, 0x01, b'+'];
 const INT16_PREFIX: u8 = 0x81;
 const INT32_PREFIX: u8 = 0x82;
 
-/// Reads the variable-width integer at `*pos`, advancing it past the value.
-fn read_int(blob: &[u8], pos: &mut usize) -> Result<i64> {
+/// Reads the variable-width length at `*pos`, advancing it past the value.
+///
+/// Lengths are unsigned: reading the 16-bit form as `i16` turned every body
+/// of 32 768 to 65 535 bytes into a negative length and dropped it.
+fn read_len(blob: &[u8], pos: &mut usize) -> Result<usize> {
     let first = *blob
         .get(*pos)
-        .ok_or_else(|| anyhow!("typedstream ended while reading an integer"))?;
+        .ok_or_else(|| anyhow!("typedstream ended while reading a length"))?;
     *pos += 1;
 
-    match first {
+    let len = match first {
         INT16_PREFIX => {
             let bytes = blob
                 .get(*pos..*pos + 2)
-                .ok_or_else(|| anyhow!("typedstream ended inside a 16-bit integer"))?;
+                .ok_or_else(|| anyhow!("typedstream ended inside a 16-bit length"))?;
             *pos += 2;
-            Ok(i64::from(i16::from_le_bytes([bytes[0], bytes[1]])))
+            u64::from(u16::from_le_bytes([bytes[0], bytes[1]]))
         }
         INT32_PREFIX => {
             let bytes = blob
                 .get(*pos..*pos + 4)
-                .ok_or_else(|| anyhow!("typedstream ended inside a 32-bit integer"))?;
+                .ok_or_else(|| anyhow!("typedstream ended inside a 32-bit length"))?;
             *pos += 4;
-            Ok(i64::from(i32::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3],
-            ])))
+            u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
-        // Anything else is the value itself, as a signed byte.
-        other => Ok(i64::from(other as i8)),
-    }
+        // Anything else is the value itself.
+        other => u64::from(other),
+    };
+    usize::try_from(len).map_err(|_| anyhow!("typedstream length {len} does not fit in memory"))
 }
 
 /// Extract the plain text of an `NSAttributedString` from a `typedstream` blob.
@@ -81,11 +83,10 @@ pub fn decode_text(blob: &[u8]) -> Result<Option<String>> {
         .context("typedstream holds no char-string payload")?;
 
     let mut pos = marker + TEXT_MARKER.len();
-    let len = read_int(blob, &mut pos)?;
-    let len = usize::try_from(len).map_err(|_| anyhow!("negative string length in typedstream"))?;
+    let len = read_len(blob, &mut pos)?;
 
     let bytes = blob
-        .get(pos..pos + len)
+        .get(pos..pos.saturating_add(len))
         .ok_or_else(|| anyhow!("typedstream declares {len} bytes of text but holds fewer"))?;
 
     // Messages writes UTF-8 here. Fall back to a lossy read rather than

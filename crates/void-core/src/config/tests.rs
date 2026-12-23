@@ -67,8 +67,8 @@ calendar_ids = ["primary", "holidays"]
 "#;
     let config: VoidConfig = toml::from_str(toml).unwrap();
     assert_eq!(config.connections.len(), 4);
-    assert_eq!(config.sync.gmail_poll_interval_secs(), 15);
-    assert_eq!(config.sync.calendar_poll_interval_secs(), 120);
+    assert_eq!(config.sync.poll_interval_secs("gmail", 30), 15);
+    assert_eq!(config.sync.poll_interval_secs("calendar", 60), 120);
     assert_eq!(
         config.connections[0].connector_type,
         ConnectorType::from_static("whatsapp")
@@ -91,9 +91,9 @@ calendar_ids = ["primary", "holidays"]
 fn parse_empty_config() {
     let config: VoidConfig = toml::from_str("").unwrap();
     assert!(config.connections.is_empty());
-    assert_eq!(config.sync.gmail_poll_interval_secs(), 30);
-    assert_eq!(config.sync.calendar_poll_interval_secs(), 60);
-    assert_eq!(config.sync.hackernews_poll_interval_secs(), 3600);
+    assert_eq!(config.sync.poll_interval_secs("gmail", 30), 30);
+    assert_eq!(config.sync.poll_interval_secs("calendar", 60), 60);
+    assert_eq!(config.sync.poll_interval_secs("hackernews", 3600), 3600);
     assert_eq!(config.sync.retention_days(), 15);
 }
 
@@ -104,9 +104,46 @@ fn parse_defaults() {
     assert!(!config.store.path.is_empty());
     #[cfg(not(windows))]
     assert!(config.store.path.contains(".local/share/void"));
-    assert_eq!(config.sync.gmail_poll_interval_secs(), 30);
-    assert_eq!(config.sync.hackernews_poll_interval_secs(), 3600);
+    assert_eq!(config.sync.poll_interval_secs("gmail", 30), 30);
+    assert_eq!(config.sync.poll_interval_secs("hackernews", 3600), 3600);
     assert_eq!(config.sync.retention_days(), 15);
+}
+
+#[test]
+fn default_config_lists_every_sync_default() {
+    let cfg = VoidConfig::parse(&default_config()).unwrap();
+    for (key, value) in super::void_config::SYNC_DEFAULTS {
+        let got = cfg
+            .sync
+            .iter_values()
+            .find(|(k, _)| k.as_str() == *key)
+            .and_then(|(_, v)| v.as_integer());
+        assert_eq!(got, Some(*value as i64), "{key}");
+    }
+    assert_eq!(cfg.sync.retention_days(), 15);
+}
+
+#[test]
+fn poll_interval_is_never_below_the_minimum() {
+    let cfg: VoidConfig = toml::from_str(
+        r#"
+[sync]
+gmail_poll_interval_secs = 0
+github_poll_interval_secs = 1
+reddit_poll_interval_secs = -5
+hackernews_poll_interval_secs = 3600
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.sync.poll_interval_secs("gmail", 30), 10);
+    assert_eq!(cfg.sync.poll_interval_secs("github", 120), 10);
+    assert_eq!(
+        cfg.sync.poll_interval_secs("reddit", 3600),
+        3600,
+        "invalid -> default"
+    );
+    assert_eq!(cfg.sync.poll_interval_secs("hackernews", 3600), 3600);
+    assert_eq!(cfg.sync.poll_interval_secs("circleback", 0), 10);
 }
 
 #[test]
@@ -163,6 +200,7 @@ fn find_connection_returns_match() {
         sync: SyncConfig::default(),
         hooks: Default::default(),
         mcp: Default::default(),
+        loaded_from: Default::default(),
         connections: vec![
             ConnectionConfig {
                 id: "work-slack".into(),
@@ -193,6 +231,7 @@ fn find_connection_by_connector_returns_match() {
         sync: SyncConfig::default(),
         hooks: Default::default(),
         mcp: Default::default(),
+        loaded_from: Default::default(),
         connections: vec![ConnectionConfig {
             id: "gmail-1".into(),
             connector_type: ConnectorType::from_static("gmail"),
@@ -209,19 +248,43 @@ fn find_connection_by_connector_returns_match() {
 }
 
 #[test]
-fn redact_works() {
-    assert_eq!(redact_token("xoxp-12345678-rest"), "xoxp-123...");
+fn redact_token_shows_a_short_prefix_and_the_length() {
+    assert_eq!(redact_token("xoxp-1234567890-abcdef"), "xoxp…(22 chars)");
     assert_eq!(redact_token("short"), "***");
+    assert_eq!(redact_token(""), "***");
 }
 
 #[test]
-fn redact_token_exactly_eight_chars() {
-    assert_eq!(redact_token("12345678"), "***");
+fn redact_token_masks_short_secrets_entirely() {
+    // A 10-character client secret used to show 8 of its 10 characters.
+    assert_eq!(redact_token("s3cr3t-pwd"), "***");
+    assert_eq!(redact_token("123456789012345"), "***");
 }
 
 #[test]
-fn redact_token_nine_chars_shows_prefix() {
-    assert_eq!(redact_token("123456789"), "12345678...");
+fn redact_token_does_not_panic_on_non_ascii() {
+    assert_eq!(redact_token("Société Générale SA"), "Soci…(19 chars)");
+    assert_eq!(redact_token("éééééééééééééééééé"), "éééé…(18 chars)");
+}
+
+#[test]
+fn connection_debug_redacts_secrets_by_key_and_keeps_other_values() {
+    let mut settings = empty_settings();
+    settings_set_string(&mut settings, "user_token", "xoxp-0123456789-secret");
+    settings_set_string(&mut settings, "client_secret", "abc");
+    settings_set_string(&mut settings, "display_name", "Société Générale");
+    settings.insert("api_hash".into(), toml::Value::Integer(42));
+    let conn = ConnectionConfig {
+        id: "c".into(),
+        connector_type: ConnectorType::from_static("slack"),
+        ignore_conversations: vec![],
+        settings,
+    };
+    let debug = format!("{conn:?}");
+    assert!(!debug.contains("0123456789"), "{debug}");
+    assert!(!debug.contains("\"abc\""), "{debug}");
+    assert!(!debug.contains("42"), "{debug}");
+    assert!(debug.contains("Société Générale"), "{debug}");
 }
 
 #[test]
@@ -238,6 +301,7 @@ fn save_and_load_roundtrip() {
         sync: SyncConfig::default(),
         hooks: Default::default(),
         mcp: Default::default(),
+        loaded_from: Default::default(),
         connections: vec![ConnectionConfig {
             id: "wa".to_string(),
             connector_type: ConnectorType::from_static("whatsapp"),
@@ -330,6 +394,7 @@ fn migrate_slack_sidecar_token_into_config() {
         sync: SyncConfig::default(),
         hooks: Default::default(),
         mcp: Default::default(),
+        loaded_from: Default::default(),
         connections: vec![ConnectionConfig {
             id: "work-slack".into(),
             connector_type: ConnectorType::from_static("slack"),
@@ -410,8 +475,9 @@ min_score = 50
 #[test]
 fn sync_config_linkedin_defaults() {
     let sync = SyncConfig::default();
-    assert_eq!(sync.linkedin_poll_interval_secs(), 30 * 60);
+    assert_eq!(sync.poll_interval_secs("linkedin", 1800), 30 * 60);
     assert_eq!(sync.linkedin_backfill_days(), 15);
+    assert_eq!(sync.linkedin_full_comment_walk_hours(), 6);
 }
 
 #[test]
@@ -458,7 +524,7 @@ type = "hackernews"
 #[test]
 fn sync_config_reddit_default() {
     let sync = SyncConfig::default();
-    assert_eq!(sync.reddit_poll_interval_secs(), 3600);
+    assert_eq!(sync.poll_interval_secs("reddit", 3600), 3600);
 }
 
 #[test]
@@ -536,7 +602,8 @@ fn reddit_settings_debug_redacts_secrets() {
     let debug = format!("{config:?}");
     assert!(!debug.contains("super-secret-client-secret"));
     assert!(!debug.contains("super-secret-refresh-token"));
-    assert!(debug.contains("super-se..."));
+    assert!(!debug.contains("super-secret-client-id"));
+    assert!(debug.contains("\"***\""));
 }
 
 #[test]
@@ -597,6 +664,7 @@ fn add_and_remove_ignore_conversation() {
         sync: SyncConfig::default(),
         hooks: Default::default(),
         mcp: Default::default(),
+        loaded_from: Default::default(),
         connections: vec![ConnectionConfig {
             id: "work-slack".into(),
             connector_type: ConnectorType::from_static("slack"),
@@ -632,6 +700,16 @@ fn conversation_matches_ignore_patterns() {
         Some("Work Updates"),
         "C456",
         &["random".into()]
+    ));
+}
+
+#[test]
+fn blank_ignore_pattern_does_not_mute_everything() {
+    let patterns = vec!["".to_string(), "  ".to_string()];
+    assert!(!conversation_matches_ignore(
+        Some("general"),
+        "C123",
+        &patterns
     ));
 }
 
@@ -848,4 +926,143 @@ type = "definitely-not-a-connector"
         config.connections[0].connector_type.as_str(),
         "definitely-not-a-connector"
     );
+}
+
+// --- Format-preserving, locked writes (SURF-01 / CMD-14 / CORE-16) ---
+
+fn hn_config_with_comments() -> String {
+    format!(
+        "{}\n# My HN feed\n[[connections]]\nid = \"hn\"\ntype = \"hackernews\"\nkeywords = [\"rust\"]   # languages\n\n[future_section]\nsome_key = \"kept\"\n",
+        default_config()
+    )
+}
+
+#[test]
+fn save_keeps_comments_unknown_sections_and_unchanged_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = hn_config_with_comments();
+    std::fs::write(&path, &original).unwrap();
+
+    let mut cfg = VoidConfig::load(&path).unwrap();
+    assert!(cfg.add_ignore_conversation("hn", "C123".into()));
+    cfg.save(&path).unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("# Example connections (uncomment and fill in):"));
+    assert!(after.contains("# My HN feed"));
+    assert!(after.contains("keywords = [\"rust\"]   # languages"));
+    assert!(after.contains("[future_section]\nsome_key = \"kept\""));
+    assert!(after.contains("ignore_conversations = [\"C123\"]"));
+    // Nothing but the one change: removing that line gives the original back.
+    assert_eq!(
+        after.replace("ignore_conversations = [\"C123\"]\n", ""),
+        original
+    );
+}
+
+#[test]
+fn save_does_not_revert_a_change_made_by_another_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[[connections]]\nid = \"s\"\ntype = \"slack\"\nconfig_refresh_token = \"old\"\n",
+    )
+    .unwrap();
+
+    // `void mute` loads ...
+    let mut cli = VoidConfig::load(&path).unwrap();
+    // ... the daemon rotates the Slack token meanwhile ...
+    VoidConfig::update(&path, |cfg| {
+        cfg.set_slack_config_refresh_token("s", Some("new".into()));
+        Ok(())
+    })
+    .unwrap();
+    // ... and `void mute` saves its own change.
+    cli.add_ignore_conversation("s", "C1".into());
+    cli.save(&path).unwrap();
+
+    let got = VoidConfig::load(&path).unwrap();
+    let conn = got.find_connection("s").unwrap();
+    assert_eq!(
+        settings_str(&conn.settings, "config_refresh_token"),
+        Some("new")
+    );
+    assert_eq!(conn.ignore_conversations, ["C1"]);
+}
+
+#[test]
+fn concurrent_updates_lose_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "# shared\n[[connections]]\nid = \"a\"\ntype = \"x\"\n\n[[connections]]\nid = \"b\"\ntype = \"x\"\n",
+    )
+    .unwrap();
+
+    let workers: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|id| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for i in 0..100 {
+                    VoidConfig::update(&path, |cfg| {
+                        Ok(cfg.add_ignore_conversation(id, format!("{id}-{i}")))
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+
+    let cfg = VoidConfig::load(&path).unwrap();
+    for id in ["a", "b"] {
+        assert_eq!(
+            cfg.find_connection(id).unwrap().ignore_conversations.len(),
+            100
+        );
+    }
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .starts_with("# shared\n"));
+}
+
+#[test]
+fn save_refuses_to_overwrite_an_unparseable_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[[connections]\nbroken = ").unwrap();
+    let cfg = VoidConfig::default();
+    assert!(cfg.save(&path).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[[connections]\nbroken = "
+    );
+}
+
+#[test]
+fn update_creates_a_missing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sub").join("config.toml");
+    VoidConfig::update(&path, |cfg| {
+        cfg.store.path = "/srv/void".into();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(VoidConfig::load(&path).unwrap().store.path, "/srv/void");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_secure_ignores_a_stale_tmp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(dir.path().join("config.toml.tmp"), b"stale").unwrap();
+    write_secure(&path, b"fresh").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
 }

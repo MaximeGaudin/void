@@ -17,30 +17,42 @@ pub(crate) fn map_event(
     connection_id: &str,
     calendar_name: &str,
 ) -> Option<CalendarEvent> {
+    map_event_in(event, connection_id, calendar_name, &chrono::Local)
+}
+
+/// [`map_event`] with all-day dates resolved in `tz` (the local zone in
+/// production; fixed offsets in tests).
+pub(crate) fn map_event_in<Tz: chrono::TimeZone>(
+    event: &GoogleCalendarEvent,
+    connection_id: &str,
+    calendar_name: &str,
+    tz: &Tz,
+) -> Option<CalendarEvent> {
     let id = event.id.as_ref()?;
 
-    let (start_at, all_day) = if let Some(ref start) = event.start {
-        if let Some(ref dt) = start.date_time {
-            (parse_rfc3339(dt), false)
-        } else if let Some(ref d) = start.date {
-            (parse_date(d), true)
-        } else {
-            (0, false)
-        }
+    let start = event.start.as_ref();
+    let end = event.end.as_ref();
+    let all_day_start = start
+        .filter(|s| s.date_time.is_none())
+        .and_then(|s| s.date.as_deref());
+    let (start_at, end_at, all_day) = if let Some(day) = all_day_start {
+        let (s, e) = all_day_bounds(day, end.and_then(|e| e.date.as_deref()), tz);
+        (s, e, true)
     } else {
-        (0, false)
+        let start_at = start
+            .and_then(|s| s.date_time.as_deref())
+            .map(parse_rfc3339)
+            .unwrap_or(0);
+        let end_at = end
+            .and_then(|e| {
+                e.date_time
+                    .as_deref()
+                    .map(parse_rfc3339)
+                    .or_else(|| e.date.as_deref().map(parse_date))
+            })
+            .unwrap_or(start_at);
+        (start_at, end_at, false)
     };
-
-    let end_at = event
-        .end
-        .as_ref()
-        .and_then(|e| {
-            e.date_time
-                .as_deref()
-                .map(parse_rfc3339)
-                .or_else(|| e.date.as_deref().map(parse_date))
-        })
-        .unwrap_or(start_at);
 
     let meet_link = event
         .conference_data
@@ -95,6 +107,38 @@ pub(crate) fn parse_rfc3339(s: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.timestamp())
         .unwrap_or(0)
+}
+
+/// Stored bounds of an all-day event: Google's `start.date` (inclusive) and
+/// `end.date` (exclusive) as midnights in the user's time zone.
+///
+/// Day queries compare against local midnights with half-open bounds
+/// (`[day_start, day_end)`), so these exact midnights match exactly the days
+/// the event covers. Stored at UTC midnight, an 11 June birthday showed on
+/// 12 June in Paris and on 10 June in New York. Rows stored by 0.16 builds
+/// one second inside the day still match the same days.
+pub(crate) fn all_day_bounds<Tz: chrono::TimeZone>(
+    start: &str,
+    end: Option<&str>,
+    tz: &Tz,
+) -> (i64, i64) {
+    let Some(start_date) = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").ok() else {
+        return (0, 0);
+    };
+    let end_date = end
+        .and_then(|e| chrono::NaiveDate::parse_from_str(e, "%Y-%m-%d").ok())
+        .filter(|e| *e > start_date)
+        .unwrap_or(start_date + chrono::Duration::days(1));
+    let midnight = |d: chrono::NaiveDate| {
+        let naive = d.and_hms_opt(0, 0, 0).expect("midnight is a valid time");
+        naive
+            .and_local_timezone(tz.clone())
+            .earliest()
+            .map(|dt| dt.timestamp())
+            // Midnight skipped by a DST jump: fall back to UTC midnight.
+            .unwrap_or_else(|| naive.and_utc().timestamp())
+    };
+    (midnight(start_date), midnight(end_date))
 }
 
 pub(crate) fn parse_date(s: &str) -> i64 {

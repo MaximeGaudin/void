@@ -140,9 +140,9 @@ async fn list_history_consumes_two_pages() {
 
 // -- Error paths --
 
-/// `list_messages` goes straight to `.json()`, so an error body is a DECODE error.
+/// A non-2xx answer is an error carrying its status, whatever the body shape.
 #[tokio::test]
-async fn list_messages_401_surfaces_decode_error_not_panic() {
+async fn list_messages_401_with_non_object_body_keeps_status() {
     let server = MockServer::start().await;
     // A real Gmail 401 returns an error body whose `messages` (if present) is not
     // an array; here the top-level is an array, which cannot decode into the
@@ -160,13 +160,12 @@ async fn list_messages_401_surfaces_decode_error_not_panic() {
         .list_messages(10, None, None, None)
         .await
         .expect_err("expected error");
-    // Error body does not match MessageListResponse -> reqwest decode error.
-    assert!(matches!(err, GmailError::Http(_)), "got {err:?}");
+    assert_eq!(err.status(), Some(reqwest::StatusCode::UNAUTHORIZED));
 }
 
-/// `get_message` also decodes directly; 5xx with non-matching body -> decode error.
+/// A 5xx with a plain-text body keeps its status and shows the body.
 #[tokio::test]
-async fn get_message_5xx_surfaces_decode_error() {
+async fn get_message_5xx_keeps_status_and_body() {
     let server = MockServer::start().await;
     // Non-JSON / non-object body cannot decode into GmailMessage -> decode error.
     Mock::given(method("GET"))
@@ -177,7 +176,11 @@ async fn get_message_5xx_surfaces_decode_error() {
 
     let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let err = api.get_message("m1").await.expect_err("expected error");
-    assert!(matches!(err, GmailError::Http(_)), "got {err:?}");
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+    );
+    assert!(err.to_string().contains("Internal Server Error"), "{err}");
 }
 
 /// `list_labels` calls `.error_for_status()`, so HTTP status is preserved.
@@ -194,10 +197,11 @@ async fn list_labels_401_preserves_status() {
 
     let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let err = api.list_labels().await.expect_err("expected error");
-    match err {
-        GmailError::Http(e) => assert_eq!(e.status(), Some(reqwest::StatusCode::UNAUTHORIZED)),
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::UNAUTHORIZED),
+        "got {err:?}"
+    );
 }
 
 /// `get_thread` still surfaces a 5xx once retries are exhausted.
@@ -215,12 +219,11 @@ async fn get_thread_500_preserves_status_after_retries() {
 
     let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let err = api.get_thread("t1").await.expect_err("expected error");
-    match err {
-        GmailError::Http(e) => {
-            assert_eq!(e.status(), Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR))
-        }
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+        "got {err:?}"
+    );
 }
 
 /// `create_draft` still surfaces a 429 once retries are exhausted.
@@ -242,12 +245,11 @@ async fn create_draft_429_preserves_status_after_retries() {
         .create_draft("cmF3", None)
         .await
         .expect_err("expected error");
-    match err {
-        GmailError::Http(e) => {
-            assert_eq!(e.status(), Some(reqwest::StatusCode::TOO_MANY_REQUESTS))
-        }
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        "got {err:?}"
+    );
 }
 
 /// Malformed JSON (missing required `id` on a MessageRef) -> clean Err, no panic.
@@ -336,10 +338,11 @@ async fn resolve_signature_unknown_send_as_is_not_found() {
         .resolve_signature(Some("missing@example.com"))
         .await
         .expect_err("expected 404");
-    match err {
-        GmailError::Http(e) => assert_eq!(e.status(), Some(reqwest::StatusCode::NOT_FOUND)),
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::NOT_FOUND),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -374,13 +377,11 @@ async fn resolve_signature_other_forbidden_is_not_insufficient_scope() {
 
     let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let err = api.resolve_signature(None).await.expect_err("expected 403");
-    match err {
-        GmailError::Api(msg) => assert!(
-            msg.contains("disabled") || msg.contains("forbidden"),
-            "unexpected message: {msg}"
-        ),
-        other => panic!("expected Api error, got {other:?}"),
-    }
+    assert_eq!(err.status(), Some(reqwest::StatusCode::FORBIDDEN));
+    assert!(
+        err.to_string().contains("disabled"),
+        "unexpected message: {err}"
+    );
 }
 
 // -- Retry on transient failures --
@@ -485,10 +486,11 @@ async fn get_message_does_not_retry_404() {
 
     let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let err = api.get_message("gone").await.expect_err("expected error");
-    match err {
-        GmailError::Http(e) => assert_eq!(e.status(), Some(reqwest::StatusCode::NOT_FOUND)),
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::NOT_FOUND),
+        "got {err:?}"
+    );
     // Dropping the server verifies the `expect(1)`: a retry would make it 2.
 }
 
@@ -543,10 +545,11 @@ async fn get_message_does_not_retry_403_scope_error() {
 
     let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let err = api.get_message("scoped").await.expect_err("expected error");
-    match err {
-        GmailError::Http(e) => assert_eq!(e.status(), Some(reqwest::StatusCode::FORBIDDEN)),
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::FORBIDDEN),
+        "got {err:?}"
+    );
     // Dropping the server verifies the `expect(1)`: a retry would make it 2.
 }
 
@@ -592,10 +595,11 @@ async fn get_thread_403_rate_limit_preserves_status_and_body_after_retries() {
 
     let api = GmailApiClient::with_base_url("test-token", &server.uri());
     let err = api.get_thread("t403").await.expect_err("expected error");
-    match err {
-        GmailError::Http(e) => assert_eq!(e.status(), Some(reqwest::StatusCode::FORBIDDEN)),
-        other => panic!("expected Http error, got {other:?}"),
-    }
+    assert_eq!(
+        err.status(),
+        Some(reqwest::StatusCode::FORBIDDEN),
+        "got {err:?}"
+    );
 
     // `error_for_status` keeps the status but drops the payload, so the body is
     // asserted one level down, on what the retry loop actually returned.

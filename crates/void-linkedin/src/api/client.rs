@@ -1,8 +1,12 @@
 use std::path::Path;
 
+use std::time::Duration;
+
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use void_core::http::{self, HttpError, RetryPolicy};
 
 use super::types::{
     AccountResponse, ListResponse, SendMessageResponse, UnipileChat, UnipileChatAttendee,
@@ -23,29 +27,71 @@ pub fn normalize_api_base(dsn: &str) -> String {
     }
 }
 
+/// Whole-request limit for an attachment download (larger than the default).
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Clone)]
 pub struct UnipileClient {
     pub(in crate::api) base_url: String,
     pub(in crate::api) api_key: String,
     pub(in crate::api) http: Client,
+    retry: RetryPolicy,
+    cancel: CancellationToken,
 }
 
 impl UnipileClient {
     pub fn new(dsn: &str, api_key: &str) -> Self {
-        Self {
-            base_url: normalize_api_base(dsn),
-            api_key: api_key.to_string(),
-            http: Client::new(),
-        }
+        Self::with_api_base(&normalize_api_base(dsn), api_key)
     }
 
     /// Build a client against an explicit API base (for tests and wiremock).
     /// `base_url` must include `/api/v1`, e.g. `http://127.0.0.1:PORT/api/v1`.
+    ///
+    /// The client has a connect and a request timeout; GETs retry transient
+    /// failures, sends go out once (`void_core::http`).
     pub fn with_api_base(base_url: &str, api_key: &str) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
-            http: Client::new(),
+            http: http::client_builder()
+                .build()
+                .expect("HTTP client (TLS backend) initialises"),
+            retry: RetryPolicy::default(),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Replace the retry policy (tests use a fast one).
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// Send through `void_core::http` (retries only for idempotent methods).
+    pub(in crate::api) async fn send(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, LinkedInError> {
+        http::send_with_retry(req, &self.retry, &self.cancel)
+            .await
+            .map_err(|e| LinkedInError::Connection(e.to_string()))
+    }
+
+    /// `Ok(resp)` for a 2xx; `401` as [`LinkedInError::Auth`]; anything else
+    /// as `make(status-and-truncated-body)`.
+    async fn checked(
+        resp: reqwest::Response,
+        make: impl FnOnce(String) -> LinkedInError,
+    ) -> Result<reqwest::Response, LinkedInError> {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(LinkedInError::Auth(
+                "Invalid Unipile API key (401 Unauthorized)".into(),
+            ));
+        }
+        match http::ensure_success(resp).await {
+            Ok(resp) => Ok(resp),
+            Err(HttpError::Status { status, body }) => Err(make(format!("({status}): {body}"))),
+            Err(e) => Err(LinkedInError::Connection(e.to_string())),
         }
     }
 
@@ -72,24 +118,11 @@ impl UnipileClient {
             req = req.query(&[(key, value)]);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| LinkedInError::Connection(e.to_string()))?;
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(LinkedInError::Auth(
-                "Invalid Unipile API key (401 Unauthorized)".into(),
-            ));
-        }
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(LinkedInError::Connection(format!(
-                "GET {path} failed ({status}): {body}"
-            )));
-        }
+        let resp = self.send(req).await?;
+        let resp = Self::checked(resp, |detail| {
+            LinkedInError::Connection(format!("GET {path} failed {detail}"))
+        })
+        .await?;
 
         resp.json()
             .await
@@ -193,14 +226,14 @@ impl UnipileClient {
         }
 
         let resp = self
-            .http
-            .post(self.url(&format!("chats/{chat_id}/messages")))
-            .header("X-API-KEY", &self.api_key)
-            .header("accept", "application/json")
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| LinkedInError::Connection(e.to_string()))?;
+            .send(
+                self.http
+                    .post(self.url(&format!("chats/{chat_id}/messages")))
+                    .header("X-API-KEY", &self.api_key)
+                    .header("accept", "application/json")
+                    .multipart(form),
+            )
+            .await?;
 
         Self::parse_send_response(resp, "send message in chat").await
     }
@@ -232,14 +265,14 @@ impl UnipileClient {
         }
 
         let resp = self
-            .http
-            .post(self.url("chats"))
-            .header("X-API-KEY", &self.api_key)
-            .header("accept", "application/json")
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| LinkedInError::Connection(e.to_string()))?;
+            .send(
+                self.http
+                    .post(self.url("chats"))
+                    .header("X-API-KEY", &self.api_key)
+                    .header("accept", "application/json")
+                    .multipart(form),
+            )
+            .await?;
 
         Self::parse_send_response(resp, "start new chat").await
     }
@@ -250,22 +283,19 @@ impl UnipileClient {
         attachment_id: &str,
     ) -> Result<Vec<u8>, LinkedInError> {
         let resp = self
-            .http
-            .get(self.url(&format!(
-                "messages/{message_id}/attachments/{attachment_id}"
-            )))
-            .header("X-API-KEY", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| LinkedInError::Connection(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(LinkedInError::Media(format!(
-                "download attachment failed ({status}): {body}"
-            )));
-        }
+            .send(
+                self.http
+                    .get(self.url(&format!(
+                        "messages/{message_id}/attachments/{attachment_id}"
+                    )))
+                    .header("X-API-KEY", &self.api_key)
+                    .timeout(DOWNLOAD_TIMEOUT),
+            )
+            .await?;
+        let resp = Self::checked(resp, |detail| {
+            LinkedInError::Media(format!("download attachment failed {detail}"))
+        })
+        .await?;
 
         let content_type = resp
             .headers()
@@ -297,19 +327,10 @@ impl UnipileClient {
         resp: reqwest::Response,
         action: &str,
     ) -> Result<String, LinkedInError> {
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(LinkedInError::Auth(
-                "Invalid Unipile API key (401 Unauthorized)".into(),
-            ));
-        }
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(LinkedInError::Connection(format!(
-                "{action} failed ({status}): {body}"
-            )));
-        }
+        let resp = Self::checked(resp, |detail| {
+            LinkedInError::Connection(format!("{action} failed {detail}"))
+        })
+        .await?;
 
         let value: Value = resp
             .json()

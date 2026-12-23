@@ -6,10 +6,66 @@ use serde::{Deserialize, Serialize};
 use crate::config::expand_tilde;
 use crate::error::ConfigError;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use super::ssh::RemoteProxyTargets;
+
+/// After a failed refresh, how long the stale copy is used without trying
+/// again, so an unreachable server costs one connect timeout, not one per
+/// command.
+pub const FAILED_REFRESH_RETRY_SECS: u64 = 60;
+
+/// How long resolved [`RemoteProxyTargets`] are trusted before re-checking.
+pub const TARGETS_TTL_SECS: u64 = 24 * 3600;
+
+/// State of the local cache of a remote store (`<cache>/.meta.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheMeta {
     pub config_fetched_at: u64,
     pub database_fetched_at: u64,
+    /// Last failed config refresh (Unix seconds, `0` = none).
+    #[serde(default)]
+    pub config_failed_at: u64,
+    /// Last failed database refresh (Unix seconds, `0` = none).
+    #[serde(default)]
+    pub database_failed_at: u64,
+    /// Remote `$HOME`, `void` and config path, resolved once.
+    #[serde(default)]
+    pub targets: Option<CachedTargets>,
+}
+
+/// [`RemoteProxyTargets`] with the time and input they were resolved for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedTargets {
+    /// `remote_config_path` as configured (before `~` expansion).
+    pub for_config_path: String,
+    pub fetched_at: u64,
+    pub home: String,
+    pub config_path: String,
+    pub void_bin: String,
+    pub void_version: Option<String>,
+}
+
+impl CachedTargets {
+    pub fn new(for_config_path: &str, targets: &RemoteProxyTargets) -> Self {
+        Self {
+            for_config_path: for_config_path.to_string(),
+            fetched_at: now_secs(),
+            home: targets.home.clone(),
+            config_path: targets.config_path.clone(),
+            void_bin: targets.void_bin.clone(),
+            void_version: targets.void_version.clone(),
+        }
+    }
+
+    /// The targets, if resolved for `config_path` within [`TARGETS_TTL_SECS`].
+    pub fn fresh_for(&self, config_path: &str) -> Option<RemoteProxyTargets> {
+        (self.for_config_path == config_path && cache_is_fresh(self.fetched_at, TARGETS_TTL_SECS))
+            .then(|| RemoteProxyTargets {
+                home: self.home.clone(),
+                config_path: self.config_path.clone(),
+                void_bin: self.void_bin.clone(),
+                void_version: self.void_version.clone(),
+            })
+    }
 }
 
 impl CacheMeta {
@@ -19,12 +75,18 @@ impl CacheMeta {
         serde_json::from_str(&content).ok()
     }
 
+    /// Write atomically (several `void` processes may update it).
     pub fn save(&self, cache_dir: &Path) -> Result<(), ConfigError> {
-        std::fs::create_dir_all(cache_dir)?;
-        let path = cache_dir.join(".meta.json");
         let content = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, content)?;
+        crate::config::write_secure(&cache_dir.join(".meta.json"), content)?;
         Ok(())
+    }
+
+    /// Load, apply `change`, save.
+    pub fn update(cache_dir: &Path, change: impl FnOnce(&mut Self)) -> Result<(), ConfigError> {
+        let mut meta = Self::load(cache_dir).unwrap_or_default();
+        change(&mut meta);
+        meta.save(cache_dir)
     }
 }
 
@@ -40,10 +102,12 @@ pub fn invalidate_database_snapshot(cache_dir: &Path) -> Result<(), ConfigError>
         // No metadata yet: the next read already treats the snapshot as stale.
         return Ok(());
     };
-    if meta.database_fetched_at == 0 {
+    if meta.database_fetched_at == 0 && meta.database_failed_at == 0 {
         return Ok(());
     }
     meta.database_fetched_at = 0;
+    // A write just went through, so the server is reachable: retry now.
+    meta.database_failed_at = 0;
     meta.save(cache_dir)
 }
 
@@ -54,11 +118,22 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Whether something fetched at `fetched_at` is younger than `ttl_secs`.
+///
+/// A timestamp in the future (the clock was ahead when it was written and
+/// has been corrected since) is never fresh: otherwise the copy would count
+/// as fresh until the clock caught up.
 pub fn cache_is_fresh(fetched_at: u64, ttl_secs: u64) -> bool {
     if ttl_secs == 0 {
         return false;
     }
-    now_secs().saturating_sub(fetched_at) < ttl_secs
+    let now = now_secs();
+    fetched_at <= now && now - fetched_at < ttl_secs
+}
+
+/// Whether a refresh failed less than [`FAILED_REFRESH_RETRY_SECS`] ago.
+pub fn failed_recently(failed_at: u64) -> bool {
+    failed_at != 0 && cache_is_fresh(failed_at, FAILED_REFRESH_RETRY_SECS)
 }
 
 pub fn default_cache_dir(host: &str) -> PathBuf {

@@ -1,6 +1,7 @@
 //! Slack connector: struct, Connector trait impl, action methods.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use anyhow::Context;
@@ -13,12 +14,30 @@ use crate::error::SlackError;
 
 mod connector_trait;
 mod files;
+pub mod ids;
 mod mapping;
 mod socket_mode;
 mod sync;
+mod users;
 
 #[cfg(test)]
+mod coverage_tests;
+#[cfg(test)]
+mod download_tests;
+#[cfg(test)]
+mod mapping_tests;
+#[cfg(test)]
+mod saved_tests;
+#[cfg(test)]
+mod socket_tests;
+#[cfg(test)]
+mod sync_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod users_tests;
+
+pub use files::safe_file_name;
 
 #[allow(unused_imports)] // used by tests
 pub(crate) use mapping::{build_metadata, map_conversation, parse_ts};
@@ -31,6 +50,26 @@ pub struct SlackConnector {
     pub(crate) config_refresh_token: Mutex<Option<String>>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) store_path: PathBuf,
+    /// Base URL of the App Manifest / tooling API (overridden in tests).
+    pub(crate) manifest_base_url: String,
+    /// A rotated config refresh token that could not be written to
+    /// `config.toml` yet: memory holds the only valid copy, so it must not be
+    /// replaced by the (consumed) token on disk.
+    pub(crate) config_token_unsaved: AtomicBool,
+    /// Last error that makes event-subscription auto-repair impossible
+    /// (rejected refresh token), reported by `health_check`.
+    pub(crate) config_token_error: Mutex<Option<String>>,
+    /// The authorizing user's id (from `auth.test`), to flag own messages.
+    pub(crate) self_user_id: std::sync::OnceLock<String>,
+    /// Workspace users, shared by every sync path.
+    pub(crate) users: users::UserDirectory,
+    pub(crate) socket_timing: socket_mode::SocketTiming,
+    /// Wakes the background file downloader.
+    pub(crate) downloads_wanted: tokio::sync::Notify,
+    /// One download pass at a time (catch-up and the live downloader).
+    pub(crate) download_lock: tokio::sync::Mutex<()>,
+    /// Replaces `https://files.slack.com` in tests.
+    pub(crate) files_host_override: Option<String>,
 }
 
 fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
@@ -39,6 +78,12 @@ fn is_invalid_refresh_token_err(result: &anyhow::Result<()>) -> bool {
         .err()
         .is_some_and(|e| e.to_string().contains("invalid_refresh_token"))
 }
+
+/// Largest file the daemon caches locally (Slack's own per-file cap).
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Failed downloads of one file before it is marked `failed` and skipped.
+pub(crate) const MAX_DOWNLOAD_ATTEMPTS: u64 = 5;
 
 /// Slack's documented per-file upload cap is 1 GB.
 /// <https://slack.com/help/articles/201330736-Add-files-to-Slack>
@@ -76,7 +121,23 @@ impl SlackConnector {
             config_refresh_token: Mutex::new(config_refresh_token.map(|token| token.to_string())),
             config_path: config_path.map(Path::to_path_buf),
             store_path: store_path.to_path_buf(),
+            manifest_base_url: crate::manifest::SLACK_API_BASE.to_string(),
+            config_token_unsaved: AtomicBool::new(false),
+            config_token_error: Mutex::new(None),
+            users: users::UserDirectory::default(),
+            socket_timing: socket_mode::SocketTiming::default(),
+            self_user_id: std::sync::OnceLock::new(),
+            downloads_wanted: tokio::sync::Notify::new(),
+            download_lock: tokio::sync::Mutex::new(()),
+            files_host_override: None,
         })
+    }
+
+    /// Point the Web API client at a mock server.
+    #[cfg(test)]
+    pub(crate) fn with_api_base_url(mut self, base_url: &str) -> Self {
+        self.api = SlackApiClient::with_base_url(&self.api.user_token, base_url).unwrap();
+        self
     }
 
     pub(crate) async fn run_event_subscription_check(&self) -> anyhow::Result<()> {
@@ -85,10 +146,16 @@ impl SlackConnector {
         };
 
         self.reload_config_refresh_token_from_disk();
-        let result = self.try_event_subscription_check(app_id).await;
+        let mut result = self.try_event_subscription_check(app_id).await;
         if result.is_err() && is_invalid_refresh_token_err(&result) {
             self.reload_config_refresh_token_from_disk();
-            return self.try_event_subscription_check(app_id).await;
+            result = self.try_event_subscription_check(app_id).await;
+        }
+        if let Ok(mut err) = self.config_token_error.lock() {
+            *err = match &result {
+                Err(e) if is_invalid_refresh_token_err(&result) => Some(e.to_string()),
+                _ => None,
+            };
         }
         result
     }
@@ -103,30 +170,69 @@ impl SlackConnector {
             return Ok(());
         }
 
-        let used = token.clone();
-        let result =
-            crate::manifest::ensure_event_subscriptions(&mut token, app_id, &self.connection_id)
-                .await;
+        let mut rotated = false;
+        let result = crate::manifest::ensure_event_subscriptions_with_url(
+            &mut token,
+            app_id,
+            &self.connection_id,
+            &self.manifest_base_url,
+            &mut |new_token: &str| {
+                rotated = true;
+                self.store_rotated_config_token(new_token);
+            },
+        )
+        .await;
 
-        match &result {
-            Ok(()) if token.as_deref() != used.as_deref() => {
-                if let Some(new_token) = token {
-                    *self.config_refresh_token.lock().map_err(|_| {
-                        anyhow::anyhow!("Slack config refresh token lock poisoned")
-                    })? = Some(new_token.clone());
-                    self.persist_config_refresh_token(&new_token);
-                }
-            }
-            Err(_) => {
-                self.reload_config_refresh_token_from_disk();
-            }
-            _ => {}
+        // Slack consumed the old token only if rotation succeeded. When it did
+        // not, another process may have rotated it: pick up its copy.
+        if result.is_err() && !rotated {
+            self.reload_config_refresh_token_from_disk();
         }
 
         result
     }
 
+    /// Keep a freshly rotated refresh token in memory and write it to
+    /// `config.toml` right away. The old token is already invalid, so a lost
+    /// write would break auto-repair until `void setup` is run again.
+    fn store_rotated_config_token(&self, token: &str) {
+        if let Ok(mut guard) = self.config_refresh_token.lock() {
+            *guard = Some(token.to_string());
+        }
+        match self.persist_config_refresh_token(token) {
+            Ok(()) => self.config_token_unsaved.store(false, Ordering::SeqCst),
+            Err(e) => {
+                self.config_token_unsaved.store(true, Ordering::SeqCst);
+                tracing::warn!(
+                    connection_id = %self.connection_id,
+                    error = %e,
+                    "could not save rotated Slack config token"
+                );
+                void_core::status!(
+                    "[slack:{}] Warning: could not save the rotated config token to config.toml: {e}. \
+                     Keeping it in memory; event-subscription auto-repair stops after a restart until it is saved.",
+                    self.connection_id
+                );
+            }
+        }
+    }
+
     fn reload_config_refresh_token_from_disk(&self) {
+        if self.config_token_unsaved.load(Ordering::SeqCst) {
+            // Memory holds the only valid token: retry the write instead of
+            // replacing it with the consumed one from disk.
+            let pending = self
+                .config_refresh_token
+                .lock()
+                .ok()
+                .and_then(|t| t.clone());
+            if let Some(token) = pending {
+                if self.persist_config_refresh_token(&token).is_ok() {
+                    self.config_token_unsaved.store(false, Ordering::SeqCst);
+                }
+            }
+            return;
+        }
         let path = self.config_path.clone().unwrap_or_else(default_config_path);
         let Some(token) = Self::read_config_refresh_token(&path, &self.connection_id) else {
             return;
@@ -146,13 +252,26 @@ impl SlackConnector {
         Some(token)
     }
 
-    fn persist_config_refresh_token(&self, token: &str) {
+    fn persist_config_refresh_token(&self, token: &str) -> anyhow::Result<()> {
         let path = self.config_path.clone().unwrap_or_else(default_config_path);
-        if let Ok(mut cfg) = VoidConfig::load(&path) {
-            if cfg.set_slack_config_refresh_token(&self.connection_id, Some(token.to_string())) {
-                let _ = cfg.save(&path);
-            }
+        let mut cfg = VoidConfig::load(&path)
+            .with_context(|| format!("failed to load {}", path.display()))?;
+        if !cfg.set_slack_config_refresh_token(&self.connection_id, Some(token.to_string())) {
+            anyhow::bail!(
+                "connection '{}' not found in {}",
+                self.connection_id,
+                path.display()
+            );
         }
+        cfg.save(&path)
+            .with_context(|| format!("failed to save {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Why event-subscription auto-repair cannot run, if Slack rejected the
+    /// stored config refresh token on the last attempt.
+    pub(crate) fn config_token_error(&self) -> Option<String> {
+        self.config_token_error.lock().ok().and_then(|e| e.clone())
     }
 
     pub(crate) fn has_config_refresh_token(&self) -> bool {
@@ -163,8 +282,11 @@ impl SlackConnector {
             .unwrap_or(false)
     }
 
+    /// `ts` may be a bare Slack ts or a stored `<channel>:<ts>` external id.
     pub async fn react(&self, channel: &str, ts: &str, emoji: &str) -> anyhow::Result<()> {
-        self.api.reactions_add(channel, ts, emoji).await
+        self.api
+            .reactions_add(channel, ids::message_ts(ts), emoji)
+            .await
     }
 
     pub async fn edit_message(
@@ -173,7 +295,10 @@ impl SlackConnector {
         ts: &str,
         text: &str,
     ) -> anyhow::Result<String> {
-        let resp = self.api.chat_update(channel, ts, text).await?;
+        let resp = self
+            .api
+            .chat_update(channel, ids::message_ts(ts), text)
+            .await?;
         Ok(resp.ts.unwrap_or_default())
     }
 
@@ -198,7 +323,7 @@ impl SlackConnector {
 
     /// Resolve a target to a proper channel ID for file uploads.
     /// `files.completeUploadExternal` requires a channel/DM ID, not a user ID.
-    async fn resolve_channel_for_file(&self, to: &str) -> anyhow::Result<String> {
+    pub(crate) async fn resolve_channel_for_file(&self, to: &str) -> anyhow::Result<String> {
         if to.contains(',') {
             let users: Vec<&str> = to.split(',').map(|s| s.trim()).collect();
             self.open_conversation(&users).await
@@ -218,6 +343,11 @@ impl SlackConnector {
 
     /// Download all Slack files referenced in `metadata.files` for each message
     /// and add a `local_path` field pointing to the cached copy on disk.
+    ///
+    /// Files are streamed to disk. A file larger than [`MAX_DOWNLOAD_BYTES`]
+    /// is marked `too_large` without a request, and a file that failed
+    /// [`MAX_DOWNLOAD_ATTEMPTS`] times is marked `failed`, so neither is
+    /// retried after every catch-up.
     pub(crate) async fn download_message_files(&self, messages: &mut [void_core::models::Message]) {
         let dir = self.files_dir();
         for msg in messages.iter_mut() {
@@ -231,7 +361,11 @@ impl SlackConnector {
                 None => continue,
             };
             for file in files.iter_mut() {
-                let file_id = file.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+                let file_id = file
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
 
                 if let Some(reason) = files::skip_download_reason(file) {
                     tracing::debug!(
@@ -244,29 +378,37 @@ impl SlackConnector {
                 }
 
                 let url = match files::resolve_download_url(file) {
-                    Some(u) => u.to_string(),
+                    Some(u) => self.file_url(u),
                     None => continue,
                 };
                 let file_name = file.get("name").and_then(|v| v.as_str()).unwrap_or("file");
-                let local_name = format!("{file_id}_{file_name}");
-                let dest = dir.join(&local_name);
+                let Some(dest) = files::cache_destination(&dir, &file_id, file_name) else {
+                    files::mark_download_skipped(file, "unsafe_name");
+                    continue;
+                };
 
-                if dest.exists() {
+                if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
                     file["local_path"] =
                         serde_json::Value::String(dest.to_string_lossy().into_owned());
                     continue;
                 }
 
-                match self.api.download_file(&url).await {
-                    Ok(data) => {
-                        if let Err(e) = std::fs::create_dir_all(&dir) {
-                            tracing::warn!(error = %e, "failed to create files cache dir");
-                            continue;
-                        }
-                        if let Err(e) = std::fs::write(&dest, &data) {
-                            tracing::warn!(file_id, error = %e, "failed to write cached file");
-                            continue;
-                        }
+                let size = file.get("size").and_then(|v| v.as_u64());
+                if size.is_some_and(|s| s > MAX_DOWNLOAD_BYTES) {
+                    files::mark_download_skipped(file, "too_large");
+                    continue;
+                }
+
+                if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                    tracing::warn!(error = %e, "failed to create files cache dir");
+                    continue;
+                }
+                match self
+                    .api
+                    .download_file_to(&url, &dest, size, MAX_DOWNLOAD_BYTES)
+                    .await
+                {
+                    Ok(_) => {
                         file["local_path"] =
                             serde_json::Value::String(dest.to_string_lossy().into_owned());
                     }
@@ -279,12 +421,32 @@ impl SlackConnector {
                                 "Slack file no longer available for download"
                             );
                             files::mark_download_skipped(file, "not_found");
+                        } else if err_str.contains("file larger than") {
+                            files::mark_download_skipped(file, "too_large");
                         } else {
-                            tracing::warn!(file_id, error = %e, "failed to download Slack file");
+                            let attempts = file
+                                .get("download_attempts")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                + 1;
+                            file["download_attempts"] = serde_json::Value::from(attempts);
+                            if attempts >= MAX_DOWNLOAD_ATTEMPTS {
+                                files::mark_download_skipped(file, "failed");
+                            }
+                            tracing::warn!(file_id, attempts, error = %e, "failed to download Slack file");
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// The URL actually requested for a Slack-hosted file (tests point the
+    /// Slack file host at a mock server).
+    fn file_url(&self, url: &str) -> String {
+        match &self.files_host_override {
+            Some(base) => url.replacen("https://files.slack.com", base, 1),
+            None => url.to_string(),
         }
     }
 
@@ -327,20 +489,27 @@ impl SlackConnector {
             .len();
         check_upload_size(filename, len)?;
 
-        let data = tokio::fs::read(file_path)
+        // Open once and size the upload from the open handle; the body is
+        // streamed from it, so a 1 GB file is never read into memory.
+        let file = tokio::fs::File::open(file_path)
             .await
-            .with_context(|| format!("failed to read file {file_path}"))?;
-        // Re-check: the file may have been truncated or grown between the stat
-        // and the read, and `length` must match the bytes actually posted.
-        check_upload_size(filename, data.len() as u64)?;
+            .with_context(|| format!("failed to open file {file_path}"))?;
+        let len = file
+            .metadata()
+            .await
+            .with_context(|| format!("failed to stat file {file_path}"))?
+            .len();
+        // Re-check: the file may have changed since the first stat, and
+        // `length` must match the bytes actually posted.
+        check_upload_size(filename, len)?;
 
         let upload_info = self
             .api
-            .files_get_upload_url_external(filename, data.len() as u64)
+            .files_get_upload_url_external(filename, len)
             .await
             .context("files.getUploadURLExternal failed")?;
         self.api
-            .post_file_to_url(&upload_info.upload_url, data, filename)
+            .post_file_to_url(&upload_info.upload_url, file, len, filename)
             .await
             .context("file upload to URL failed")?;
         let completed = self

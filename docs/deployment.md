@@ -77,6 +77,46 @@ The CLI then routes every command appropriately, transparently:
 
 `void remote status` shows SSH connectivity, cache age, and daemon state; `void remote refresh` force-refreshes the snapshot. Setup details, the full `[store.remote]` option reference, and a starter server config: [Remote store](remote-store.md).
 
+## Calendar push notifications (optional)
+
+By default the daemon asks Google Calendar for changes every `calendar_poll_interval_secs` (60 s). A server reachable from the internet can instead let Google notify it of each change (`events.watch`), so a new or moved meeting reaches the store, and the hooks, within seconds. A laptop behind NAT cannot use this; keep polling there.
+
+What it takes, honestly:
+
+- **A domain name you control** pointing at the server, and **HTTPS with a certificate from a public CA** (Let's Encrypt is fine). Google only calls `https://` URLs and refuses self-signed or mismatched certificates; a bare IP address does not work.
+- **A reverse proxy** (Caddy, nginx, Traefik, ...) that terminates TLS on port 443 and forwards the path you chose to the daemon's local listener. The listener speaks plain HTTP and should only listen on `127.0.0.1`; never expose it directly.
+- **One URL and one local port per Calendar connection** (two connections cannot share a `push_listen`).
+- If Google refuses to open a channel for your URL (an error in `void sync` logs mentioning the address or domain), check the certificate first; older Google Cloud projects may also require the domain to be verified in the project's domain settings.
+
+Configure it on the server, in the Calendar connection:
+
+```toml
+[[connections]]
+id = "calendar"
+type = "calendar"
+calendar_ids = ["primary"]
+push_url = "https://void.example.com/google/calendar"   # what Google calls
+push_listen = "127.0.0.1:8787"                          # where the proxy forwards it
+```
+
+and in the proxy, e.g. Caddy:
+
+```
+void.example.com {
+    reverse_proxy /google/calendar 127.0.0.1:8787
+}
+```
+
+Restart the daemon. It then:
+
+- opens one notification channel per calendar, with a random id and a random secret token, kept in the store with its expiry (Google ends channels after about a week; the daemon renews each one six hours before, and stops the old one);
+- answers `200` only to a `POST` carrying the id and token of a live channel (anything else gets `403`/`405`) and then runs the usual incremental sync of that calendar; a burst of notifications is folded into one sync. Notifications carry no event data, only "something changed";
+- keeps polling as a fallback. Once Google has reached every channel (it sends a first message when a channel opens), the poll slows down to every 15 minutes (or your configured period if longer). If notifications stop arriving after that (proxy down, certificate expired), changes wait for that slower poll until the next channel renewal.
+
+`void doctor` (and the MCP `health` tool) shows how many channels Google has verified, which are due for renewal or expired (flagged while the daemon runs: renewal failed), and the next expiry.
+
+Removing `push_url` / `push_listen` turns push off; at the next start the daemon stops the channels it had opened. If the listener cannot bind its address, the daemon logs an error and polls as usual.
+
 ## Moving from local to remote
 
 Nothing about the data layout changes between modes — a server is just a machine in local mode that happens to never sleep.

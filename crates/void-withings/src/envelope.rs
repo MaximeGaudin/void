@@ -6,15 +6,23 @@ use serde::de::DeserializeOwned;
 
 use crate::error::WithingsError;
 
+/// The raw body as quoted in an error: at most a few hundred characters, so a
+/// large response does not end up whole in a log line.
+fn excerpt(raw: &str) -> String {
+    void_core::http::truncate_chars(raw.trim(), void_core::http::MAX_ERROR_BODY_CHARS)
+}
+
 /// Return the `body` of a successful response, or the API status as an error.
 pub fn unwrap_body(raw: &str) -> Result<serde_json::Value, WithingsError> {
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| WithingsError::Decode(format!("{e}: {raw}")))?;
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| WithingsError::Decode(format!("{e}: {}", excerpt(raw))))?;
 
     let status = value
         .get("status")
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| WithingsError::Decode(format!("response has no status field: {raw}")))?;
+        .ok_or_else(|| {
+            WithingsError::Decode(format!("response has no status field: {}", excerpt(raw)))
+        })?;
 
     if status != 0 {
         let message = value
@@ -34,7 +42,8 @@ pub fn unwrap_body(raw: &str) -> Result<serde_json::Value, WithingsError> {
 /// Unwrap the envelope and decode the body into `T`.
 pub fn decode_body<T: DeserializeOwned>(raw: &str) -> Result<T, WithingsError> {
     let body = unwrap_body(raw)?;
-    serde_json::from_value(body).map_err(|e| WithingsError::Decode(format!("{e}: {raw}")))
+    serde_json::from_value(body)
+        .map_err(|e| WithingsError::Decode(format!("{e}: {}", excerpt(raw))))
 }
 
 /// Plain-English hint for the status codes users actually hit.
@@ -80,6 +89,13 @@ mod tests {
     #[test]
     fn rejects_malformed_json() {
         assert!(unwrap_body("{not json").is_err());
+    }
+
+    #[test]
+    fn a_large_raw_body_is_truncated_in_the_error() {
+        let raw = format!("<html>{}</html>", "x".repeat(50_000));
+        let err = unwrap_body(&raw).unwrap_err().to_string();
+        assert!(err.len() < 1_000, "not truncated: {} chars", err.len());
     }
 
     #[test]

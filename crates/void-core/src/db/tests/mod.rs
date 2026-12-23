@@ -1,14 +1,23 @@
 use super::*;
 
 mod archive;
+mod connection_filter;
 mod contacts;
+mod context;
 mod crud;
 mod dedup;
 mod fixtures;
 mod hook_logs;
+mod lookup;
+mod migrations;
 mod mute;
+mod permissions;
 mod prune;
 mod rate_limit;
+mod read_paths;
+mod rename;
 mod saved;
 mod search;
 mod snooze;
+mod transactions;
+mod upsert;

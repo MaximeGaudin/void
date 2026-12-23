@@ -1,57 +1,115 @@
 use clap::Args;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use tracing::debug;
 
-use crate::service;
+use crate::commands::pagination;
+
 use crate::service::reads::{self, ConversationsQuery, InboxQuery};
 
-#[derive(Debug, Args)]
+/// `void inbox` parameters, also the MCP `inbox` tool's (one definition,
+/// so CLI and MCP defaults cannot drift).
+#[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 pub struct InboxArgs {
     /// Filter by connection (partial match on connection_id)
     #[arg(long)]
     pub connection: Option<String>,
-    #[arg(long, help = crate::output::CONNECTOR_FILTER_HELP)]
+    #[arg(long, help = crate::output::CONNECTOR_FILTER_HELP, value_parser = crate::output::connector_arg)]
+    #[schemars(description = "Filter by connector (slack, gmail, whatsapp, etc.)")]
     pub connector: Option<String>,
     /// Maximum number of results to return
-    #[arg(short = 'n', long, default_value = "50")]
+    #[arg(
+        short = 'n',
+        long = "limit",
+        alias = "size",
+        default_value_t = pagination::DEFAULT_LIMIT,
+        value_parser = pagination::limit_arg
+    )]
+    #[serde(default = "pagination::default_limit", alias = "limit")]
     pub size: i64,
     /// Page number (1-based)
-    #[arg(long, default_value = "1")]
+    #[arg(long, default_value = "1", value_parser = pagination::page_arg)]
+    #[serde(default = "pagination::default_page")]
     pub page: i64,
     /// Include archived messages
     #[arg(long)]
+    #[serde(default)]
     pub all: bool,
     /// Include messages from muted conversations
     #[arg(long)]
+    #[serde(default)]
     pub include_muted: bool,
+}
+
+/// `void conversations` parameters, also the MCP `conversations` tool's.
+#[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
+pub struct ConversationsArgs {
+    /// Filter by connection (partial match on connection_id)
+    #[arg(long)]
+    pub connection: Option<String>,
+    #[arg(long, help = crate::output::CONNECTOR_FILTER_HELP, value_parser = crate::output::connector_arg)]
+    #[schemars(description = "Filter by connector (slack, gmail, whatsapp, etc.)")]
+    pub connector: Option<String>,
+    /// Maximum number of results to return
+    #[arg(
+        short = 'n',
+        long = "limit",
+        alias = "size",
+        default_value_t = pagination::DEFAULT_LIMIT,
+        value_parser = pagination::limit_arg
+    )]
+    #[serde(default = "pagination::default_limit", alias = "limit")]
+    pub size: i64,
+    /// Page number (1-based)
+    #[arg(long, default_value = "1", value_parser = pagination::page_arg)]
+    #[serde(default = "pagination::default_page")]
+    pub page: i64,
+    /// Ignored (conversations are listed whether archived or not); kept so
+    /// `void conversations --all` still parses
+    #[arg(long, hide = true)]
+    #[serde(skip)]
+    pub all: bool,
+    /// Include muted conversations
+    #[arg(long)]
+    #[serde(default)]
+    pub include_muted: bool,
+}
+
+impl InboxArgs {
+    pub fn query(&self) -> InboxQuery<'_> {
+        InboxQuery {
+            connection: self.connection.as_deref(),
+            connector: self.connector.as_deref(),
+            size: self.size,
+            page: self.page,
+            all: self.all,
+            include_muted: self.include_muted,
+        }
+    }
+}
+
+impl ConversationsArgs {
+    pub fn query(&self) -> ConversationsQuery<'_> {
+        ConversationsQuery {
+            connection: self.connection.as_deref(),
+            connector: self.connector.as_deref(),
+            size: self.size,
+            page: self.page,
+            include_muted: self.include_muted,
+        }
+    }
 }
 
 pub fn run(args: &InboxArgs, enrich_context: bool) -> anyhow::Result<()> {
     debug!(connection = ?args.connection, connector = ?args.connector, size = args.size, page = args.page, all = args.all, "inbox");
     let db = crate::context::open_db()?;
-    let query = InboxQuery {
-        connection: args.connection.as_deref(),
-        connector: args.connector.as_deref(),
-        size: args.size,
-        page: args.page,
-        all: args.all,
-        include_muted: args.include_muted,
-    };
-    let value = reads::inbox(&db, &query, enrich_context)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    let value = reads::inbox(&db, &args.query(), enrich_context)?;
+    crate::output::emit_envelope(&value)
 }
 
-pub fn run_conversations(args: &InboxArgs) -> anyhow::Result<()> {
+pub fn run_conversations(args: &ConversationsArgs) -> anyhow::Result<()> {
     debug!(connection = ?args.connection, connector = ?args.connector, size = args.size, page = args.page, "inbox conversations");
     let db = crate::context::open_db()?;
-    let query = ConversationsQuery {
-        connection: args.connection.as_deref(),
-        connector: args.connector.as_deref(),
-        size: args.size,
-        page: args.page,
-        include_muted: args.include_muted,
-    };
-    let value = reads::conversations(&db, &query)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+    let value = reads::conversations(&db, &args.query())?;
+    crate::output::emit_envelope(&value)
 }

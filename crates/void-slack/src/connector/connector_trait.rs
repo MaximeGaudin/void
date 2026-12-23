@@ -37,18 +37,12 @@ impl Connector for SlackConnector {
         db: Arc<Database>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
-        if self.app_id.is_some() {
-            if let Err(e) = self.run_event_subscription_check().await {
-                warn!(
-                    connection_id = %self.connection_id,
-                    error = %e,
-                    "event subscription check failed (non-fatal, continuing sync)"
-                );
-                void_core::status!(
-                    "[slack:{}] Warning: event subscription check failed: {e}",
-                    self.connection_id
-                );
-            }
+        if let Err(e) = super::ids::migrate_message_identity(&db, &self.connection_id) {
+            warn!(connection_id = %self.connection_id, error = %e, "slack message id migration failed");
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            _ = self.load_self_user_id() => {}
         }
 
         let needs_backfill = db
@@ -56,13 +50,25 @@ impl Connector for SlackConnector {
             .is_none();
 
         // Start Socket Mode immediately alongside backfill/catch-up so that
-        // real-time messages arriving during backfill are not lost.
+        // real-time messages arriving during backfill are not lost. The
+        // event-subscription check runs first in that task, bounded in
+        // time, so a hung manifest call can never keep the socket down.
         let backfill_task = async {
+            if self.app_id.is_some() {
+                self.check_event_subscriptions_bounded().await;
+            }
             if needs_backfill {
                 match self.backfill(&db).await {
-                    Ok(()) => {
+                    Ok(0) => {
                         db.set_sync_state(&self.connection_id, "backfill_done", "1")
                             .ok();
+                    }
+                    Ok(failed) => {
+                        warn!(
+                            connection_id = %self.connection_id,
+                            failed,
+                            "Slack backfill incomplete, will retry on next start"
+                        )
                     }
                     Err(e) => {
                         warn!(connection_id = %self.connection_id, error = %e, "Slack backfill failed")
@@ -86,6 +92,15 @@ impl Connector for SlackConnector {
             }
         };
 
+        // Dropping the backfill on cancellation also interrupts any
+        // rate-limit sleep inside it.
+        let backfill_task = async {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = backfill_task => {}
+            }
+        };
+
         let (_, socket_result) = tokio::join!(backfill_task, self.run_socket_mode(&db, &cancel));
         socket_result
     }
@@ -105,6 +120,19 @@ impl Connector for SlackConnector {
                 });
             }
         };
+
+        if let Some(err) = self.config_token_error() {
+            return Ok(HealthStatus {
+                connection_id: self.connection_id.clone(),
+                connector_type: ConnectorType::from_static(CONNECTOR_ID),
+                ok: false,
+                message: format!(
+                    "Auth OK, but Slack rejected config_refresh_token ({err}); run void setup again to restore auto-repair"
+                ),
+                last_sync: None,
+                message_count: None,
+            });
+        }
 
         if self.app_id.is_some() && !self.has_config_refresh_token() {
             return Ok(HealthStatus {
@@ -138,7 +166,10 @@ impl Connector for SlackConnector {
     ) -> anyhow::Result<()> {
         info!(connection_id = %self.connection_id, ts = %external_id, channel = %conversation_external_id, "marking Slack message as read");
         self.api
-            .conversations_mark(conversation_external_id, external_id)
+            .conversations_mark(
+                conversation_external_id,
+                super::ids::message_ts(external_id),
+            )
             .await?;
         Ok(())
     }
@@ -174,11 +205,12 @@ impl Connector for SlackConnector {
     ) -> anyhow::Result<String> {
         info!(connection_id = %self.connection_id, message_id = %message_id, in_thread, "sending Slack reply");
 
-        let parts: Vec<&str> = message_id.splitn(2, ':').collect();
-        if parts.len() != 2 {
+        // `channel_id:ts`; the ts part may itself be a stored
+        // `channel_id:ts` external id.
+        let Some((channel_id, ts)) = message_id.split_once(':') else {
             anyhow::bail!("invalid message_id format, expected 'channel_id:ts'");
-        }
-        let (channel_id, ts) = (parts[0], parts[1]);
+        };
+        let ts = super::ids::message_ts(ts);
 
         match &content {
             MessageContent::File { path, caption, .. } => {
@@ -218,7 +250,10 @@ impl Connector for SlackConnector {
 
         let orig = self
             .api
-            .get_single_message(conversation_external_id, external_id)
+            .get_single_message(
+                conversation_external_id,
+                super::ids::message_ts(external_id),
+            )
             .await?
             .ok_or_else(|| anyhow::anyhow!("Original message not found (ts={external_id})"))?;
 

@@ -141,6 +141,47 @@ fn event_crud() {
 }
 
 #[test]
+fn event_ranges_are_half_open() {
+    let db = test_db();
+    let ev = |id: &str, start: i64, end: i64| CalendarEvent {
+        id: format!("c-{id}"),
+        connection_id: "c".into(),
+        connector: "calendar".into(),
+        external_id: id.into(),
+        title: id.into(),
+        description: None,
+        location: None,
+        start_at: start,
+        end_at: end,
+        all_day: false,
+        attendees: None,
+        status: None,
+        calendar_name: None,
+        meet_link: None,
+        metadata: None,
+    };
+    let midnight = 1_000_000;
+    let day = 86_400;
+    // 23:00-00:00 the day before, 00:00-01:00, a zero-length reminder at
+    // midnight, and an event starting exactly at the next midnight.
+    db.upsert_event(&ev("late", midnight - 3600, midnight))
+        .unwrap();
+    db.upsert_event(&ev("early", midnight, midnight + 3600))
+        .unwrap();
+    db.upsert_event(&ev("ping", midnight, midnight)).unwrap();
+    db.upsert_event(&ev("next", midnight + day, midnight + day + 60))
+        .unwrap();
+    let mut titles: Vec<String> = db
+        .list_events(Some(midnight), Some(midnight + day), None, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.title)
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["early", "ping"]);
+}
+
+#[test]
 fn sync_state_crud() {
     let db = test_db();
     db.set_sync_state("gmail-1", "history_id", "12345").unwrap();
@@ -282,20 +323,6 @@ fn find_slack_message_by_link_skips_other_connectors() {
         .find_slack_message_by_link("CX", "1776936528.857609")
         .unwrap();
     assert!(found.is_none());
-}
-
-#[test]
-fn find_slack_conversation_by_link_resolves_across_connections() {
-    let db = test_db();
-    let conv = make_conversation("weird-name-C1", "weird-name", "C08UDH5JE57");
-    db.upsert_conversation(&conv).unwrap();
-
-    let found = db
-        .find_slack_conversation_by_link("C08UDH5JE57")
-        .unwrap()
-        .expect("should resolve channel by its Slack external_id");
-    assert_eq!(found.id, "weird-name-C1");
-    assert_eq!(found.connection_id, "weird-name");
 }
 
 #[test]
@@ -481,7 +508,7 @@ fn schema_snapshot_matches_expected() {
 
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
 
-    // Expected object names at SCHEMA_VERSION = 15. Includes FTS5 shadow tables
+    // Expected object names at SCHEMA_VERSION = 16. Includes FTS5 shadow tables
     // (messages_fts_*) created automatically by the virtual table.
     let expected = [
         "conversations",
@@ -489,8 +516,11 @@ fn schema_snapshot_matches_expected() {
         "hook_logs",
         "idx_conversations_connector_ext",
         "idx_hook_logs_started",
+        "idx_messages_archived_ts",
+        "idx_messages_connection_ts",
         "idx_messages_connector_ext",
-        "idx_messages_context_id",
+        "idx_messages_context_ts",
+        "idx_messages_conv_ts",
         "idx_messages_is_saved",
         "idx_snoozes_due",
         "messages",
@@ -708,4 +738,24 @@ fn find_by_connector_external_id_ignores_connection_id() {
         .find_message_by_connector_external_id("gmail", "missing")
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn column_lists_match_the_row_mappers() {
+    use crate::db::row::{CONVERSATION_COLUMNS, MESSAGE_COLUMNS, MESSAGE_COLUMNS_M};
+    let db = test_db();
+    let conn = db.conn().unwrap();
+    let count = |sql: &str| conn.prepare(sql).unwrap().column_count();
+    assert_eq!(
+        count(&format!("SELECT {MESSAGE_COLUMNS} FROM messages")),
+        17
+    );
+    assert_eq!(
+        count(&format!("SELECT {MESSAGE_COLUMNS_M} FROM messages m")),
+        17
+    );
+    assert_eq!(
+        count(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations")),
+        10
+    );
 }

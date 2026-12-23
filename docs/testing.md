@@ -17,7 +17,7 @@ CI (`.github/workflows/ci.yml`) also runs, on every push and PR:
 - **check** matrix — clippy `-D warnings` + tests on ubuntu / windows / macOS, all `--locked`
 - **msrv** — `cargo check` on the declared MSRV (pinned in `Cargo.toml` `rust-version`); fails when a dependency raises the real floor, signalling a bump is needed
 - **deny** — `cargo deny check` (license allow-list + RUSTSEC advisories)
-- **coverage** — `cargo llvm-cov` → Codecov, non-blocking
+- **coverage** — `cargo llvm-cov`; fails when a crate drops below its line-coverage floor (`.github/scripts/coverage-floor.py`), then uploads to Codecov (best-effort)
 
 ## Layout
 
@@ -46,6 +46,29 @@ Tests are inline `#[cfg(test)] mod` modules next to the code (so they can reach 
 - **No `#[ignore]`**: a test that can't run is removed or `#[cfg]`-gated, not left ignored.
 
 ## Known coverage gaps
+
+Line coverage per crate (`cargo llvm-cov --workspace`, December 2026) and the floor CI enforces. Reproduce locally with `cargo llvm-cov --workspace --json --summary-only --output-path cov.json && python3 .github/scripts/coverage-floor.py cov.json`. Raise a floor when coverage goes up.
+
+| Crate | Lines | Covered | Floor |
+|---|---|---|---|
+| void-imessage | 409 | 40.8 % | 38 % |
+| void-telegram | 1,027 | 44.1 % | 41 % |
+| void-cli | 11,273 | 47.3 % | 44 % |
+| void-github | 546 | 50.2 % | 47 % |
+| void-calendar | 972 | 51.9 % | 49 % |
+| void-slack | 2,062 | 55.8 % | 52 % |
+| void-googlenews | 432 | 57.9 % | 55 % |
+| void-linkedin | 2,216 | 58.3 % | 55 % |
+| void-whatsapp | 2,468 | 63.0 % | 60 % |
+| void-hackernews | 427 | 63.7 % | 60 % |
+| void-core | 6,355 | 74.9 % | 71 % |
+| void-circleback | 808 | 75.5 % | 72 % |
+| void-reddit | 1,197 | 76.0 % | 73 % |
+| void-gmail | 3,390 | 76.6 % | 73 % |
+| void-withings | 2,383 | 76.6 % | 73 % |
+| **workspace** | 35,965 | 61.0 % | 58 % |
+
+The least covered code is what runs unattended: the sync daemon start-up and supervision (`void-cli/src/commands/sync/`), connector sync loops, and the remote-store paths.
 
 Honest list of what is *not* covered and why — good first contributions:
 

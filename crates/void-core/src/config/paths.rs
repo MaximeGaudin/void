@@ -75,15 +75,7 @@ pub fn default_config() -> String {
 path = "{}"
 
 [sync]
-gmail_poll_interval_secs = 30
-calendar_poll_interval_secs = 60
-hackernews_poll_interval_secs = 3600
-googlenews_poll_interval_secs = 3600
-reddit_poll_interval_secs = 3600
-linkedin_poll_interval_secs = 1800
-linkedin_backfill_days = 15
-github_poll_interval_secs = 120
-
+{}
 # Example connections (uncomment and fill in):
 #
 # [[connections]]
@@ -152,7 +144,11 @@ github_poll_interval_secs = 120
 # token = "ghp_..."
 # username = "your-github-handle"
 "#,
-        default_store_path_template()
+        default_store_path_template(),
+        super::void_config::SYNC_DEFAULTS
+            .iter()
+            .map(|(key, value)| format!("{key} = {value}\n"))
+            .collect::<String>()
     )
 }
 
@@ -167,11 +163,20 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
-/// Redact a token for display: show first 8 chars + "..."
+/// Shortest value [`redact_token`] shows a prefix of; shorter ones are fully masked.
+const REDACT_MIN_LEN: usize = 16;
+
+/// Redact a secret for display.
+///
+/// Values of 16 characters or more show their first 4 characters and their
+/// length (`xoxp…(57 chars)`), enough to tell two tokens apart; shorter
+/// values (passwords, short client secrets) are fully masked as `***`.
+/// Counts characters, not bytes, so non-ASCII input never panics.
 pub fn redact_token(token: &str) -> String {
-    if token.len() <= 8 {
-        "***".to_string()
-    } else {
-        format!("{}...", &token[..8])
+    let len = token.chars().count();
+    if len < REDACT_MIN_LEN {
+        return "***".to_string();
     }
+    let prefix: String = token.chars().take(4).collect();
+    format!("{prefix}…({len} chars)")
 }

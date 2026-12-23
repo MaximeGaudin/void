@@ -32,7 +32,7 @@ fn sync_config() -> void_core::config::SyncConfig {
 }
 
 pub fn build_gmail_connector(connection_filter: Option<&str>) -> anyhow::Result<GmailConnector> {
-    let cfg = crate::context::void_config();
+    let cfg = crate::context::config();
     let connection = find_connection(
         cfg,
         ConnectorType::from_static(void_gmail::CONNECTOR_ID),
@@ -46,7 +46,7 @@ pub fn build_gmail_connector(connection_filter: Option<&str>) -> anyhow::Result<
 pub fn build_calendar_connector(
     connection_filter: Option<&str>,
 ) -> anyhow::Result<(CalendarConnector, VoidConfig)> {
-    let cfg = crate::context::void_config();
+    let cfg = crate::context::config();
     let connection = find_connection(
         cfg,
         ConnectorType::from_static(void_calendar::CONNECTOR_ID),

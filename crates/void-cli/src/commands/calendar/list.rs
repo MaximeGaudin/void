@@ -1,24 +1,36 @@
-use super::args::CalendarArgs;
-use crate::service;
+use super::args::ListArgs;
 use crate::service::reads::{self, CalendarQuery};
 
-pub(super) fn run_list(args: &CalendarArgs) -> anyhow::Result<()> {
-    let db = crate::context::open_db()?;
-    let query = CalendarQuery {
-        day: args.day.as_deref(),
-        from: args.from.as_deref(),
-        to: args.to.as_deref(),
-        connection: args.connection.as_deref(),
-        connector: args.connector.as_deref(),
-    };
-    let value = reads::calendar_list(&db, &query)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+impl ListArgs {
+    pub fn query(&self) -> CalendarQuery<'_> {
+        CalendarQuery {
+            day: self.day.as_deref(),
+            from: self.from.as_deref(),
+            to: self.to.as_deref(),
+            week: self.week,
+            connection: self.connection.as_deref(),
+            connector: self.connector.as_deref(),
+            size: self.size,
+            page: self.page,
+        }
+    }
 }
 
-pub(super) fn run_week() -> anyhow::Result<()> {
-    let db = crate::context::open_db()?;
-    let value = reads::calendar_week(&db)?;
-    println!("{}", service::render(&value)?);
-    Ok(())
+/// `void calendar list` (and its former spellings).
+pub(super) async fn run_list(args: &ListArgs) -> anyhow::Result<()> {
+    let db = if args.refresh {
+        let db = crate::context::open_db_writable()?;
+        let cfg = crate::context::config();
+        let store_path = crate::context::store_path();
+        for warning in
+            reads::refresh_calendars(cfg, &store_path, &db, args.connection.as_deref()).await
+        {
+            eprintln!("Warning: {warning}");
+        }
+        db
+    } else {
+        crate::context::open_db()?
+    };
+    let value = reads::calendar_list(&db, &args.query())?;
+    crate::output::emit_envelope(&value)
 }

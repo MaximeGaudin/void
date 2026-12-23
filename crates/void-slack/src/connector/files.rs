@@ -19,21 +19,50 @@ pub(crate) fn file_metadata_entry(f: &SlackFile) -> serde_json::Value {
     })
 }
 
-/// Build a `metadata.files[]` entry from a raw Slack event file object.
-pub(crate) fn file_metadata_entry_from_event(f: &serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "id": f.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-        "name": f.get("name").and_then(|v| v.as_str()),
-        "title": f.get("title").and_then(|v| v.as_str()),
-        "mimetype": f.get("mimetype").and_then(|v| v.as_str()),
-        "filetype": f.get("filetype").and_then(|v| v.as_str()),
-        "size": f.get("size").and_then(|v| v.as_u64()),
-        "url_private": f.get("url_private").and_then(|v| v.as_str()),
-        "url_private_download": f.get("url_private_download").and_then(|v| v.as_str()),
-        "permalink": f.get("permalink").and_then(|v| v.as_str()),
-        "is_external": f.get("is_external").and_then(|v| v.as_bool()),
-        "external_type": f.get("external_type").and_then(|v| v.as_str()),
-    })
+/// Longest file name kept (bytes); longer names are cut on a char boundary.
+const MAX_FILE_NAME_BYTES: usize = 128;
+
+/// A file name safe to join under a directory: Slack file names are chosen
+/// by whoever uploaded the file and may contain `/`, `..` or an absolute
+/// path. Keeps only the last path component, replaces anything outside
+/// `[A-Za-z0-9._ -]` with `_`, caps the length and falls back to `"file"`.
+pub fn safe_file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut cleaned: String = last
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ' ' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.len() > MAX_FILE_NAME_BYTES {
+        let mut cut = MAX_FILE_NAME_BYTES;
+        while !cleaned.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        cleaned.truncate(cut);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Destination of a cached file inside `dir`, or `None` if it would not be
+/// directly inside it.
+pub(crate) fn cache_destination(
+    dir: &std::path::Path,
+    file_id: &str,
+    file_name: &str,
+) -> Option<std::path::PathBuf> {
+    let id = safe_file_name(file_id);
+    let dest = dir.join(format!("{id}_{}", safe_file_name(file_name)));
+    (dest.parent() == Some(dir)).then_some(dest)
 }
 
 pub(crate) fn mark_download_skipped(file: &mut serde_json::Value, reason: &str) {
@@ -143,6 +172,30 @@ pub(crate) fn skip_download_reason(file: &serde_json::Value) -> Option<&'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_file_name_strips_paths_and_odd_characters() {
+        assert_eq!(safe_file_name("../../etc/x"), "x");
+        assert_eq!(safe_file_name("a/b.png"), "b.png");
+        assert_eq!(safe_file_name("/etc/passwd"), "passwd");
+        assert_eq!(safe_file_name("..\\..\\win.ini"), "win.ini");
+        assert_eq!(safe_file_name(""), "file");
+        assert_eq!(safe_file_name(".."), "file");
+        assert_eq!(safe_file_name("dir/"), "file");
+        assert_eq!(safe_file_name("résumé v2.pdf"), "r_sum_ v2.pdf");
+        assert!(safe_file_name(&"a".repeat(500)).len() <= MAX_FILE_NAME_BYTES);
+    }
+
+    #[test]
+    fn cache_destination_stays_inside_the_directory() {
+        let dir = std::path::Path::new("/tmp/void-files/slack-x");
+        for name in ["../../etc/x", "a/b.png", "", "/abs/path.txt", ".."] {
+            let dest = cache_destination(dir, "F1", name).unwrap();
+            assert_eq!(dest.parent(), Some(dir), "{name}");
+        }
+        let dest = cache_destination(dir, "../F2", "x").unwrap();
+        assert_eq!(dest.parent(), Some(dir));
+    }
 
     #[test]
     fn prefers_url_private_download_over_private() {

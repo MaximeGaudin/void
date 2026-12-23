@@ -11,7 +11,8 @@ pub struct WhatsAppArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum WhatsAppCommand {
-    /// Download media from a WhatsApp message (requires active sync connection)
+    /// Download media (hidden alias of `void download`)
+    #[command(hide = true)]
     Download(DownloadArgs),
 }
 
@@ -33,21 +34,31 @@ pub async fn run(args: &WhatsAppArgs) -> anyhow::Result<()> {
     }
 }
 
+/// `void whatsapp download`: hidden alias of `void download`.
 async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
-    let cfg = crate::context::void_config();
+    crate::commands::download::run_for("whatsapp", &args.generic()).await
+}
 
-    let db = crate::context::open_db()?;
-
-    let msg = super::resolve::resolve_message(&db, &args.message_id)?;
-
-    if msg.connector != "whatsapp" {
-        anyhow::bail!(
-            "Message {} is from connector '{}', not whatsapp.",
-            args.message_id,
-            msg.connector
-        );
+impl DownloadArgs {
+    /// The `void download` command this hidden alias stands for.
+    pub fn generic(&self) -> crate::commands::download::DownloadArgs {
+        crate::commands::download::DownloadArgs {
+            message_id: self.message_id.clone(),
+            out: self.out.clone(),
+            index: None,
+            connection: self.connection.clone(),
+        }
     }
+}
 
+/// Download the media of a WhatsApp message, through the daemon when it
+/// runs (it holds the session), directly otherwise.
+pub(crate) async fn download(
+    msg: &void_core::models::Message,
+    out: &str,
+    connection: Option<&str>,
+) -> anyhow::Result<()> {
+    let cfg = crate::context::config();
     let meta = msg
         .metadata
         .as_ref()
@@ -70,45 +81,60 @@ async fn run_download(args: &DownloadArgs) -> anyhow::Result<()> {
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("No media_type in metadata."))?;
 
-    let connector = build_whatsapp_connector_for_cli(args.connection.as_deref(), cfg)?;
+    let connection = connection.unwrap_or(&msg.connection_id);
+    let connector = build_whatsapp_connector_for_cli(Some(connection), cfg)?;
     let store_path = crate::context::store_path();
-    let connection_id = connector.connection_id();
+    let connection_id = void_core::connector::Connector::connection_id(&connector);
 
     eprintln!(
         "Downloading {} ({} bytes) from WhatsApp...",
         media_type, file_length
     );
 
-    let data = if is_daemon_running(&store_path) {
-        void_whatsapp::rpc::download_media(
-            &store_path,
-            connection_id,
-            void_whatsapp::rpc::RpcDownloadParams {
-                direct_path: direct_path.to_string(),
-                media_key: media_key.to_string(),
-                file_sha256: file_sha256.to_string(),
-                file_enc_sha256: file_enc_sha256.to_string(),
-                file_length,
-                media_type: media_type.to_string(),
-            },
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?
+    let params = void_whatsapp::rpc::RpcDownloadParams {
+        direct_path: direct_path.to_string(),
+        media_key: media_key.to_string(),
+        file_sha256: file_sha256.to_string(),
+        file_enc_sha256: file_enc_sha256.to_string(),
+        file_length,
+        media_type: media_type.to_string(),
+    };
+
+    if void_core::store::is_stdout_path(out) {
+        // Bytes path: only stdout needs the media in memory.
+        let data = if is_daemon_running(&store_path) {
+            void_whatsapp::rpc::download_media(&store_path, connection_id, params)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        } else {
+            connector
+                .download_media(
+                    direct_path,
+                    media_key,
+                    file_sha256,
+                    file_enc_sha256,
+                    file_length,
+                    media_type,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        };
+        crate::commands::write_download(out, &data)?;
+        return crate::output::emit_download(out, data.len());
+    }
+
+    // A file: the media is streamed to disk (through a 0600 part file)
+    // instead of being held in memory, base64-encoded by the daemon.
+    let target = crate::commands::prepare_download_file(out)?;
+    let bytes = if is_daemon_running(&store_path) {
+        void_whatsapp::rpc::download_media_to_file(&store_path, connection_id, params, &target)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
     } else {
         connector
-            .download_media(
-                direct_path,
-                media_key,
-                file_sha256,
-                file_enc_sha256,
-                file_length,
-                media_type,
-            )
+            .download_media_to_file(&params, &target)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
     };
-
-    crate::commands::write_download(&args.out, &data)?;
-    eprintln!("Saved to {} ({} bytes).", args.out, data.len());
-    Ok(())
+    crate::output::emit_download(out, usize::try_from(bytes).unwrap_or(usize::MAX))
 }

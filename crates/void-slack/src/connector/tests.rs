@@ -6,6 +6,7 @@ use void_core::models::{Conversation, ConversationKind, Message};
 use super::*;
 use crate::api::{SlackConversation, SlackReaction};
 use crate::connector::mapping::CachedUser;
+use crate::connector::sync_tests::test_connector;
 
 #[test]
 fn map_conversation_dm() {
@@ -19,6 +20,7 @@ fn map_conversation_dm() {
         is_private: Some(true),
         user: Some("U456".into()),
         updated: None,
+        is_member: None,
     };
     let mut cache = HashMap::new();
     cache.insert(
@@ -47,6 +49,7 @@ fn map_conversation_channel() {
         is_private: Some(false),
         user: None,
         updated: None,
+        is_member: None,
     };
     let result = map_conversation(&conv, "work-slack", &HashMap::new());
     assert_eq!(result.kind, ConversationKind::Channel);
@@ -72,6 +75,7 @@ fn build_metadata_channel_no_reactions() {
         is_private: Some(false),
         user: None,
         updated: None,
+        is_member: None,
     };
     let meta = build_metadata(&conv, &[], &HashMap::new()).unwrap();
     assert_eq!(meta["channel_id"], "C789");
@@ -93,6 +97,7 @@ fn build_metadata_dm_with_reactions() {
         is_private: Some(true),
         user: Some("U456".into()),
         updated: None,
+        is_member: None,
     };
     let reactions = vec![
         SlackReaction {
@@ -138,6 +143,7 @@ fn build_metadata_private_channel() {
         is_private: Some(true),
         user: None,
         updated: None,
+        is_member: None,
     };
     let meta = build_metadata(&conv, &[], &HashMap::new()).unwrap();
     assert_eq!(meta["channel_kind"], "private_channel");
@@ -205,15 +211,7 @@ async fn backfill_stores_conversations_and_messages() {
         .mount(&server)
         .await;
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let db = void_core::db::Database::open_in_memory().unwrap();
     connector.backfill(&db).await.unwrap();
@@ -222,7 +220,7 @@ async fn backfill_stores_conversations_and_messages() {
     assert_eq!(conv.name.as_deref(), Some("general"));
 
     let msg = db
-        .get_message("test-slack-1741700000.000100")
+        .get_message("test-slack-C1-1741700000.000100")
         .unwrap()
         .unwrap();
     assert_eq!(msg.body.as_deref(), Some("Hello world"));
@@ -317,33 +315,25 @@ async fn backfill_fetches_thread_replies() {
         .mount(&server)
         .await;
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let db = void_core::db::Database::open_in_memory().unwrap();
     connector.backfill(&db).await.unwrap();
 
     // Both the parent and the replies should be persisted.
     assert!(
-        db.get_message("test-slack-1776932503.025469")
+        db.get_message("test-slack-C1-1776932503.025469")
             .unwrap()
             .is_some(),
         "parent should be stored"
     );
     let reply1 = db
-        .get_message("test-slack-1776936528.857609")
+        .get_message("test-slack-C1-1776936528.857609")
         .unwrap()
         .expect("thread reply must be fetched via conversations.replies");
     assert_eq!(reply1.body.as_deref(), Some("reply one"));
     assert!(db
-        .get_message("test-slack-1776937000.111111")
+        .get_message("test-slack-C1-1776937000.111111")
         .unwrap()
         .is_some());
 
@@ -352,7 +342,7 @@ async fn backfill_fetches_thread_replies() {
         .find_slack_message_by_link("C1", "1776936528.857609")
         .unwrap()
         .expect("link-based lookup should resolve the reply");
-    assert_eq!(msg.id, "test-slack-1776936528.857609");
+    assert_eq!(msg.id, "test-slack-C1-1776936528.857609");
 }
 
 #[tokio::test]
@@ -403,15 +393,7 @@ async fn backfill_skips_replies_fetch_when_no_thread_parents() {
         .mount(&server)
         .await;
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let db = void_core::db::Database::open_in_memory().unwrap();
     connector.backfill(&db).await.unwrap();
@@ -517,15 +499,7 @@ async fn backfill_saves_done_state() {
         .mount(&server)
         .await;
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let db = void_core::db::Database::open_in_memory().unwrap();
     connector.backfill(&db).await.unwrap();
@@ -586,22 +560,24 @@ async fn start_sync_runs_saved_sync_without_backfill_or_catch_up() {
     db.set_sync_state("test-slack", "backfill_done", "1")
         .unwrap();
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
+    run_start_sync_briefly(&connector, std::sync::Arc::new(db)).await;
+}
+
+/// Run `start_sync` for a moment, then cancel it (cancellation interrupts
+/// the catch-up, so it must not be cancelled up front).
+async fn run_start_sync_briefly(
+    connector: &SlackConnector,
+    db: std::sync::Arc<void_core::db::Database>,
+) {
     let cancel = tokio_util::sync::CancellationToken::new();
-    cancel.cancel();
-    connector
-        .start_sync(std::sync::Arc::new(db), cancel)
-        .await
-        .unwrap();
+    let stopper = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(connector.start_sync(db, cancel.clone()), stopper);
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -667,15 +643,7 @@ async fn backfill_paginates_conversations() {
         .mount(&server)
         .await;
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let db = void_core::db::Database::open_in_memory().unwrap();
     connector.backfill(&db).await.unwrap();
@@ -731,15 +699,7 @@ async fn backfill_syncs_all_channels() {
         .mount(&server)
         .await;
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let db = void_core::db::Database::open_in_memory().unwrap();
     connector.backfill(&db).await.unwrap();
@@ -801,15 +761,7 @@ async fn upload_file_calls_three_step_flow_and_returns_shared_id() {
     let file_path = temp_dir.join("test.txt");
     std::fs::write(&file_path, file_content).unwrap();
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let file_id = connector
         .upload_file(
@@ -902,11 +854,11 @@ async fn catch_up_fetches_messages_since_latest() {
     db.upsert_conversation(&existing_conv).unwrap();
 
     let existing_msg = Message {
-        id: "test-slack-1741700000.000100".into(),
+        id: "test-slack-C1-1741700000.000100".into(),
         conversation_id: "test-slack-C1".into(),
         connection_id: "test-slack".into(),
         connector: "slack".into(),
-        external_id: "1741700000.000100".into(),
+        external_id: "C1:1741700000.000100".into(),
         sender: "U1".into(),
         sender_name: Some("Alice".into()),
         sender_avatar_url: None,
@@ -923,20 +875,12 @@ async fn catch_up_fetches_messages_since_latest() {
     };
     db.upsert_message(&existing_msg).unwrap();
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     connector.catch_up(&db).await.unwrap();
 
     let new_msg = db
-        .get_message("test-slack-1741800000.000200")
+        .get_message("test-slack-C1-1741800000.000200")
         .unwrap()
         .unwrap();
     assert_eq!(new_msg.body.as_deref(), Some("Caught up message"));
@@ -1028,21 +972,13 @@ async fn sync_saved_fetches_missing_message_and_marks_saved() {
         .mount(&server)
         .await;
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let db = void_core::db::Database::open_in_memory().unwrap();
     connector.sync_saved(&db).await.unwrap();
 
     let msg = db
-        .get_message("test-slack-1741700000.000100")
+        .get_message("test-slack-C1-1741700000.000100")
         .unwrap()
         .expect("message should be ingested");
     assert_eq!(msg.body.as_deref(), Some("Saved item"));
@@ -1051,7 +987,7 @@ async fn sync_saved_fetches_missing_message_and_marks_saved() {
     let (rows, total) = db.list_saved_messages(None, None, 50, 0).unwrap();
     assert_eq!(total, 1);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, "test-slack-1741700000.000100");
+    assert_eq!(rows[0].id, "test-slack-C1-1741700000.000100");
 }
 
 #[tokio::test]
@@ -1157,28 +1093,20 @@ async fn sync_saved_skips_inaccessible_item_and_continues() {
         .mount(&server)
         .await;
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
     let db = void_core::db::Database::open_in_memory().unwrap();
     connector.sync_saved(&db).await.unwrap();
 
     let msg = db
-        .get_message("test-slack-1741700000.000100")
+        .get_message("test-slack-C1-1741700000.000100")
         .unwrap()
         .expect("accessible message should be ingested");
     assert_eq!(msg.body.as_deref(), Some("Accessible saved item"));
     assert!(msg.is_saved);
 
     assert!(
-        db.get_message("test-slack-1741700000.000200")
+        db.get_message("test-slack-C1-1741700000.000200")
             .unwrap()
             .is_none(),
         "inaccessible message should not be ingested"
@@ -1187,7 +1115,7 @@ async fn sync_saved_skips_inaccessible_item_and_continues() {
     let (rows, total) = db.list_saved_messages(None, None, 50, 0).unwrap();
     assert_eq!(total, 1);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, "test-slack-1741700000.000100");
+    assert_eq!(rows[0].id, "test-slack-C1-1741700000.000100");
 }
 
 #[tokio::test]
@@ -1256,11 +1184,11 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
     db.upsert_conversation(&existing_conv).unwrap();
 
     let existing_msg = Message {
-        id: "test-slack-1741700000.000100".into(),
+        id: "test-slack-C1-1741700000.000100".into(),
         conversation_id: "test-slack-C1".into(),
         connection_id: "test-slack".into(),
         connector: "slack".into(),
-        external_id: "1741700000.000100".into(),
+        external_id: "C1:1741700000.000100".into(),
         sender: "U1".into(),
         sender_name: Some("Alice".into()),
         sender_avatar_url: None,
@@ -1277,22 +1205,12 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
     };
     db.upsert_message(&existing_msg).unwrap();
 
-    let connector = SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", &server.uri()).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    };
+    let connector = test_connector(&server.uri());
 
-    let cancel = tokio_util::sync::CancellationToken::new();
-    cancel.cancel();
-    connector.start_sync(db.clone(), cancel).await.unwrap();
+    run_start_sync_briefly(&connector, db.clone()).await;
 
     let new_msg = db
-        .get_message("test-slack-1741800000.000200")
+        .get_message("test-slack-C1-1741800000.000200")
         .unwrap()
         .unwrap();
     assert_eq!(new_msg.body.as_deref(), Some("New message after restart"));
@@ -1300,103 +1218,9 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
 
 // ---- socket_mode metadata builder ----
 
-#[test]
-fn build_socket_metadata_channel_minimal() {
-    let conv = Conversation {
-        id: "slack-C1".into(),
-        connection_id: "slack".into(),
-        connector: "slack".into(),
-        external_id: "C1".into(),
-        name: Some("general".into()),
-        kind: ConversationKind::Channel,
-        last_message_at: None,
-        unread_count: 0,
-        is_muted: false,
-        metadata: None,
-    };
-    let meta = super::socket_mode::build_socket_metadata(&conv, "C1", None, None);
-    assert_eq!(meta["channel_id"], "C1");
-    assert_eq!(meta["channel_name"], "general");
-    assert_eq!(meta["channel_kind"], "channel");
-    assert!(meta.get("thread_ts").is_none());
-    assert!(meta.get("files").is_none());
-}
-
-#[test]
-fn build_socket_metadata_dm_with_thread() {
-    let conv = Conversation {
-        id: "slack-D1".into(),
-        connection_id: "slack".into(),
-        connector: "slack".into(),
-        external_id: "D1".into(),
-        name: Some("Alice".into()),
-        kind: ConversationKind::Dm,
-        last_message_at: None,
-        unread_count: 0,
-        is_muted: false,
-        metadata: None,
-    };
-    let meta =
-        super::socket_mode::build_socket_metadata(&conv, "D1", Some("1777282559.000100"), None);
-    assert_eq!(meta["channel_kind"], "dm");
-    assert_eq!(meta["channel_name"], "Alice");
-    assert_eq!(meta["thread_ts"], "1777282559.000100");
-}
-
-#[test]
-fn build_socket_metadata_group_with_files() {
-    let conv = Conversation {
-        id: "slack-G1".into(),
-        connection_id: "slack".into(),
-        connector: "slack".into(),
-        external_id: "G1".into(),
-        name: Some("Squad".into()),
-        kind: ConversationKind::Group,
-        last_message_at: None,
-        unread_count: 0,
-        is_muted: false,
-        metadata: None,
-    };
-    let files = vec![serde_json::json!({"id": "F1", "name": "report.pdf"})];
-    let meta = super::socket_mode::build_socket_metadata(&conv, "G1", None, Some(files));
-    assert_eq!(meta["channel_kind"], "group_dm");
-    assert_eq!(meta["files"][0]["name"], "report.pdf");
-}
-
-#[test]
-fn build_socket_metadata_falls_back_to_channel_id_when_unnamed() {
-    let conv = Conversation {
-        id: "slack-C2".into(),
-        connection_id: "slack".into(),
-        connector: "slack".into(),
-        external_id: "C2".into(),
-        name: None,
-        kind: ConversationKind::Channel,
-        last_message_at: None,
-        unread_count: 0,
-        is_muted: false,
-        metadata: None,
-    };
-    let meta = super::socket_mode::build_socket_metadata(&conv, "C2", None, None);
-    assert_eq!(meta["channel_name"], "C2");
-}
-
 // ── File send: server confirmation, not just "the call returned" ──────────
 
 use super::MAX_UPLOAD_BYTES;
-
-/// Build a connector pointed at a mock server, for file-upload tests.
-fn upload_test_connector(server_uri: &str) -> SlackConnector {
-    SlackConnector {
-        connection_id: "test-slack".to_string(),
-        api: crate::api::SlackApiClient::with_base_url("test-token", server_uri).unwrap(),
-        app_token: "xapp-test".to_string(),
-        app_id: None,
-        config_refresh_token: std::sync::Mutex::new(None),
-        config_path: None,
-        store_path: std::env::temp_dir(),
-    }
-}
 
 /// Write a throwaway file and return its path.
 fn temp_upload_file(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -1447,7 +1271,7 @@ async fn upload_file_fails_when_server_shares_no_file() {
         .await;
 
     let path = temp_upload_file("noshare", b"hello world");
-    let err = upload_test_connector(&server.uri())
+    let err = test_connector(&server.uri())
         .upload_file("C1", path.to_str().unwrap(), None, None)
         .await
         .expect_err("empty files array must not be reported as a successful send");
@@ -1497,7 +1321,7 @@ async fn upload_file_returns_id_confirmed_by_server() {
         .await;
 
     let path = temp_upload_file("confirmed", b"hello world");
-    let id = upload_test_connector(&server.uri())
+    let id = test_connector(&server.uri())
         .upload_file("C1", path.to_str().unwrap(), None, None)
         .await
         .unwrap();
@@ -1538,7 +1362,7 @@ async fn upload_file_rejects_empty_file_without_calling_slack() {
     let server = wiremock::MockServer::start().await;
 
     let path = temp_upload_file("empty", b"");
-    let err = upload_test_connector(&server.uri())
+    let err = test_connector(&server.uri())
         .upload_file("C1", path.to_str().unwrap(), None, None)
         .await
         .expect_err("an empty file must be rejected locally");
@@ -1599,7 +1423,7 @@ async fn upload_file_succeeds_when_shares_not_yet_populated() {
         .await;
 
     let path = temp_upload_file("asyncshare", b"hello world");
-    let id = upload_test_connector(&server.uri())
+    let id = test_connector(&server.uri())
         .upload_file("D123", path.to_str().unwrap(), None, None)
         .await
         .expect("an empty shares map is normal and must not fail the send");

@@ -6,8 +6,8 @@ use void_core::config::{
 };
 use void_core::models::ConnectorType;
 
-use super::auth::{pick_connector_action, ConnectorAction};
-use super::prompt::{confirm_default_yes, prompt, prompt_default};
+use super::auth::{begin_setup, finish_setup, prompt_connection_id};
+use super::prompt::{confirm_default_yes, prompt, prompt_default, prompt_secret};
 
 pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow::Result<()> {
     eprintln!("🔶  REDDIT");
@@ -23,56 +23,43 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
     );
 
     let reddit_type = ConnectorType::from_static(void_reddit::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == reddit_type)
-            .map(|(i, _)| i)
-            .collect();
-
-        let action = pick_connector_action("Reddit", &existing, cfg);
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
+    let Some(slot) = begin_setup(cfg, reddit_type, "Reddit", add_only)? else {
+        return Ok(());
+    };
 
     eprintln!();
-    let client_id = prompt("Reddit client ID: ");
+    let client_id = prompt("Reddit client ID: ")?;
     if client_id.trim().is_empty() {
-        anyhow::bail!("Reddit client ID is required");
+        eprintln!("  Skipped (no client ID provided).");
+        return Ok(());
     }
 
     eprintln!();
-    let client_secret = prompt("Reddit client secret: ");
+    let client_secret = prompt_secret("Reddit client secret: ")?;
     if client_secret.trim().is_empty() {
-        anyhow::bail!("Reddit client secret is required");
+        eprintln!("  Skipped (no client secret provided).");
+        return Ok(());
     }
 
     eprintln!();
     eprintln!("Enter subreddits to watch (comma-separated, without r/ prefix).");
     eprintln!("Example: rust, programming, startups");
-    let sub_input = prompt("Subreddits: ");
+    let sub_input = prompt("Subreddits: ")?;
     let subreddits: Vec<String> = sub_input
         .split(',')
         .map(|s| s.trim().trim_start_matches("r/").to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
     if subreddits.is_empty() {
-        anyhow::bail!("At least one subreddit is required");
+        eprintln!("  Skipped (no subreddit provided).");
+        return Ok(());
     }
 
     eprintln!();
     eprintln!("Enter keywords to watch (comma-separated).");
     eprintln!("Posts whose title contains any of these keywords will land in your inbox.");
     eprintln!("Leave empty to get all posts above the minimum score.");
-    let kw_input = prompt("Keywords: ");
+    let kw_input = prompt("Keywords: ")?;
     let keywords: Vec<String> = kw_input
         .split(',')
         .map(|s| s.trim().to_lowercase())
@@ -81,12 +68,12 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
 
     eprintln!();
     eprintln!("Minimum score (upvotes) for a post to appear in your inbox.");
-    let min_score_input = prompt_default("Minimum score", "50");
+    let min_score_input = prompt_default("Minimum score", "50")?;
     let min_score: u32 = min_score_input.parse().unwrap_or(50);
 
     let refresh_token = if confirm_default_yes(
         "Enable commenting? (opens browser for Reddit authorization; stores refresh token)",
-    ) {
+    )? {
         match oauth::obtain_refresh_token(&client_id, &client_secret).await {
             Ok(token) => {
                 eprintln!("  ✓ Reddit commenting authorized.");
@@ -102,7 +89,7 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
         None
     };
 
-    let connection_id = prompt_default("\nAccount name", "reddit");
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "reddit")?;
 
     let mut settings = empty_settings();
     settings_set_string(&mut settings, "client_id", client_id.trim());
@@ -119,7 +106,7 @@ pub(crate) async fn setup_reddit(cfg: &mut VoidConfig, add_only: bool) -> anyhow
         settings,
     };
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     eprintln!("  ✓ Reddit configured.");
     Ok(())
 }

@@ -1,9 +1,7 @@
-use sysinfo::{Pid, System};
 use void_core::config::VoidConfig;
 
-use super::lock::{parse_lock_pid, refresh_process_exists};
-
-/// Output sync daemon status and per-connector sync info as JSON to stdout.
+/// Output sync daemon status and per-connector sync info as JSON to stdout,
+/// in the standard envelope (`{"data": {"daemon", "connections", ...}}`).
 pub fn show_status() -> anyhow::Result<()> {
     let cfg = crate::context::config();
 
@@ -33,26 +31,20 @@ fn show_remote_status(cfg: &VoidConfig) -> anyhow::Result<()> {
         "remote": remote,
         "store_mode": "remote",
     });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    crate::output::emit(output)
 }
 
 fn show_local_status(cfg: &VoidConfig) -> anyhow::Result<()> {
     let store_path = crate::context::store_path();
-    let lock_path = store_path.join("LOCK");
     let log_path = store_path.join("void-sync.log");
 
-    let mut daemon = serde_json::json!({ "running": false, "location": "local" });
-    if lock_path.exists() {
-        let content = std::fs::read_to_string(&lock_path).unwrap_or_default();
-        if let Ok(pid) = parse_lock_pid(&content) {
-            let sys_pid = Pid::from_u32(pid);
-            let mut system = System::new_all()
-                .map_err(|e| anyhow::anyhow!("cannot read the process table: {e}"))?;
-            let alive = refresh_process_exists(&mut system, sys_pid);
-            daemon = serde_json::json!({ "running": alive, "pid": pid, "location": "local" });
-        }
-    }
+    let daemon = match void_core::sync::daemon_pid(&store_path) {
+        Some(pid) => serde_json::json!({ "running": true, "pid": pid, "location": "local" }),
+        None => serde_json::json!({
+            "running": void_core::sync::daemon_running(&store_path),
+            "location": "local",
+        }),
+    };
 
     let db = crate::context::open_db().ok();
     let connections = build_connection_status(cfg, db.as_ref());
@@ -70,8 +62,7 @@ fn show_local_status(cfg: &VoidConfig) -> anyhow::Result<()> {
         }
     }
 
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    crate::output::emit(output)
 }
 
 fn build_connection_status(
@@ -116,4 +107,33 @@ fn build_connection_status(
         connections.push(entry);
     }
     connections
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_status_carries_sync_state_and_last_message() {
+        let cfg = VoidConfig::parse(
+            "[[connections]]\nid = \"hn\"\ntype = \"hackernews\"\n\n[[connections]]\nid = \"gh\"\ntype = \"github\"\n",
+        )
+        .unwrap();
+        let db = void_core::db::Database::open_in_memory().unwrap();
+        db.set_sync_state("hn", "supervisor_status", "running since 2026-01-01")
+            .unwrap();
+
+        let rows = build_connection_status(&cfg, Some(&db));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "hn");
+        assert_eq!(rows[0]["connector"], "hackernews");
+        assert_eq!(
+            rows[0]["sync_state"]["supervisor_status"],
+            "running since 2026-01-01"
+        );
+        assert!(rows[1].get("sync_state").is_none());
+
+        // Without a database the configured connections are still listed.
+        assert_eq!(build_connection_status(&cfg, None).len(), 2);
+    }
 }

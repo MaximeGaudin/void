@@ -85,6 +85,12 @@ impl SeededStore {
         }
     }
 
+    /// The seeded database, to change rows before running a command.
+    #[allow(dead_code)] // not every test binary uses it
+    pub fn db(&self) -> Database {
+        Database::open(&Path::new(&self.store).join("void.db")).expect("open seeded db")
+    }
+
     pub fn cmd(&self) -> Command {
         let mut c = Command::cargo_bin("void").expect("void binary");
         c.arg("--store")

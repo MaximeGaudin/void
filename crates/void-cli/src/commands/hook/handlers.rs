@@ -25,7 +25,7 @@ fn local_hooks_ignored_message(
     Some(format!(
         "[warn] store.mode = \"remote\": {} local hook(s) in {} are ignored ({names}).\n       \
          The remote sync daemon only loads hooks from the remote host. \
-         Copy them with `void hook push`, then restart the remote daemon.",
+         Copy them with `void hook push`.",
         files.len(),
         local_dir.display()
     ))
@@ -49,56 +49,52 @@ pub(crate) fn cmd_push(dir: &std::path::Path, names: &[String]) -> anyhow::Resul
         eprintln!("Pushed {} -> {remote_dir}/", file.display());
     }
     eprintln!(
-        "The remote daemon loads hooks at startup only: restart it on the remote host \
-         (`void sync --stop && void sync --daemon`), then check `void hook list`."
+        "The remote daemon picks up hook changes within seconds (a daemon running an \
+         older void release must be restarted). Check with `void hook list`."
     );
     Ok(())
 }
 
-/// Hook files to push: every `*.toml` in `dir`, or those matching `names` by slug.
+/// Hook files to push: every `*.toml` in `dir`, or the files defining the
+/// hooks named in `names`.
 fn select_hook_files(
     dir: &std::path::Path,
     names: &[String],
 ) -> anyhow::Result<Vec<std::path::PathBuf>> {
-    let files = hooks::hook_files(dir);
     if names.is_empty() {
-        return Ok(files);
+        return Ok(hooks::hook_files(dir));
     }
     names
         .iter()
         .map(|name| {
-            let slug = hooks::slugify(name);
-            files
-                .iter()
-                .find(|f| f.file_stem().and_then(|s| s.to_str()) == Some(slug.as_str()))
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Hook '{name}' not found in {}", dir.display()))
+            hooks::find_hook_file(dir, name)
+                .map(|(path, _)| path)
+                .map_err(|_| anyhow::anyhow!("Hook '{name}' not found in {}", dir.display()))
         })
         .collect()
 }
 
 pub(crate) fn cmd_list(dir: &std::path::Path) -> anyhow::Result<()> {
-    let hooks = hooks::load_hooks(dir);
-    let output = serde_json::json!({ "data": hooks });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    crate::output::emit(hooks::load_hooks(dir))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_create(
     dir: &std::path::Path,
     name: &str,
-    trigger: &str,
+    trigger: super::TriggerKind,
     connector: Option<&str>,
     cron: Option<&str>,
     prompt: Option<&str>,
     prompt_file: Option<&str>,
     max_turns: usize,
+    timeout_secs: u64,
     agent: &str,
     active_days: Option<&str>,
     active_start: Option<&str>,
     active_end: Option<&str>,
     active_utc_offset: Option<i32>,
+    force: bool,
 ) -> anyhow::Result<()> {
     hooks::validate_agent(agent).map_err(|e| anyhow::anyhow!(e))?;
 
@@ -111,11 +107,11 @@ pub(crate) fn cmd_create(
 
     let resolved_connector = resolve_connector_filter(connector)?;
 
-    let trigger = match trigger.to_lowercase().as_str() {
-        "new_message" | "new-message" | "message" => Trigger::NewMessage {
+    let trigger = match trigger {
+        super::TriggerKind::NewMessage => Trigger::NewMessage {
             connector: resolved_connector,
         },
-        "schedule" | "cron" => {
+        super::TriggerKind::Schedule => {
             let cron_expr =
                 cron.ok_or_else(|| anyhow::anyhow!("--cron is required for schedule triggers"))?;
             std::str::FromStr::from_str(cron_expr)
@@ -125,10 +121,6 @@ pub(crate) fn cmd_create(
                 cron: cron_expr.to_string(),
             }
         }
-        other => anyhow::bail!(
-            "Unknown trigger type '{}'. Supported: new_message, schedule",
-            other
-        ),
     };
 
     let active_window = if let Some(days_str) = active_days {
@@ -148,18 +140,14 @@ pub(crate) fn cmd_create(
             anyhow::bail!("--active-days must contain at least one day");
         }
 
-        let start = active_start.unwrap_or("00:00").to_string();
-        let end = active_end.unwrap_or("23:59").to_string();
-
-        validate_time_format(&start)?;
-        validate_time_format(&end)?;
-
-        Some(ActiveWindow {
+        let window = ActiveWindow {
             days,
-            start,
-            end,
+            start: active_start.unwrap_or("00:00").to_string(),
+            end: active_end.unwrap_or("24:00").to_string(),
             utc_offset_hours: active_utc_offset,
-        })
+        };
+        window.validate().map_err(|e| anyhow::anyhow!(e))?;
+        Some(window)
     } else {
         None
     };
@@ -168,6 +156,8 @@ pub(crate) fn cmd_create(
         name: name.to_string(),
         enabled: true,
         max_turns,
+        timeout_secs,
+        max_message_age_secs: hooks::DEFAULT_MAX_MESSAGE_AGE_SECS,
         agent: agent.to_string(),
         extra_args: Vec::new(),
         active_window,
@@ -175,33 +165,25 @@ pub(crate) fn cmd_create(
         prompt: PromptConfig { text: prompt_text },
     };
 
-    hooks::save_hook(dir, &hook)?;
-    let slug = hooks::slugify(name);
-    eprintln!("Hook '{}' created: {}/{}.toml", name, dir.display(), slug);
-    Ok(())
-}
-
-fn validate_time_format(time: &str) -> anyhow::Result<()> {
-    let parts: Vec<&str> = time.split(':').collect();
-    if parts.len() != 2 {
-        anyhow::bail!("Invalid time format '{}'. Expected HH:MM", time);
-    }
-    let h: u32 = parts[0]
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid hour in '{}'", time))?;
-    let m: u32 = parts[1]
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid minute in '{}'", time))?;
-    if h > 23 || m > 59 {
-        anyhow::bail!("Time '{}' out of range (00:00 - 23:59)", time);
+    let path = hooks::create_hook(dir, &hook, force)?;
+    eprintln!("Hook '{}' created: {}", name, path.display());
+    if let Trigger::Schedule { cron } = &hook.trigger {
+        if let Some(next) = std::str::FromStr::from_str(cron)
+            .ok()
+            .and_then(|c: croner::Cron| hooks::next_cron_fire(&c, chrono::Utc::now()))
+        {
+            eprintln!(
+                "Next run: {} (cron is evaluated in this machine's local time)",
+                next.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M %:z")
+            );
+        }
     }
     Ok(())
 }
 
 pub(crate) fn cmd_show(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
-    let hook = hooks::find_hook(dir, name)?;
-    println!("{}", serde_json::to_string_pretty(&hook)?);
-    Ok(())
+    crate::output::emit(hooks::find_hook(dir, name)?)
 }
 
 pub(crate) fn cmd_delete(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
@@ -246,7 +228,7 @@ pub(crate) fn cmd_test(
         (Trigger::Schedule { .. }, _) => None,
     };
 
-    let prompt = hooks::expand_placeholders_public(&hook.prompt.text, msg.as_ref());
+    let prompt = hooks::expand_placeholders(&hook.prompt.text, msg.as_ref());
     eprintln!(
         "Executing hook '{}' (agent: {}, max_turns: {})...\n",
         hook.name, hook.agent, hook.max_turns
@@ -255,6 +237,7 @@ pub(crate) fn cmd_test(
     let exec_opts = hooks::HookExecOptions {
         extra_args: hook.extra_args.clone(),
         hook_name: hook.name.clone(),
+        timeout: hook.timeout(),
     };
     let exec = hooks::execute_hook_public(&hook.agent, &prompt, hook.max_turns, &exec_opts)?;
     if exec.success {
@@ -275,33 +258,21 @@ pub(crate) fn cmd_log(
     detail_id: Option<i64>,
 ) -> anyhow::Result<()> {
     let db = crate::context::open_db()?;
-    let mut logs = db.list_hook_logs(limit)?;
-
-    if let Some(filter) = hook_filter {
-        let filter_lower = filter.to_lowercase();
-        logs.retain(|l| l.hook_name.to_lowercase().contains(&filter_lower));
-    }
 
     if let Some(id) = detail_id {
-        let entry = logs.iter().find(|l| l.id == id);
-        return match entry {
-            Some(log) => print_log_detail(log),
-            None => {
-                anyhow::bail!(
-                    "Log entry #{id} not found. Run `void hook log` to list available entries."
-                );
-            }
+        return match db.get_hook_log(id)? {
+            Some(log) => print_log_detail(&log),
+            None => anyhow::bail!(
+                "Log entry #{id} not found. Run `void hook log` to list available entries."
+            ),
         };
     }
 
-    let output = serde_json::json!({ "data": logs });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    crate::output::emit(db.list_hook_logs_for(limit, hook_filter)?)
 }
 
 fn print_log_detail(log: &hooks::HookLog) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(log)?);
-    Ok(())
+    crate::output::emit(log)
 }
 
 #[cfg(test)]
@@ -317,8 +288,13 @@ mod tests {
     #[test]
     fn select_hook_files_all_or_by_name() {
         let dir = temp_hooks_dir();
-        std::fs::write(dir.join("slack-triage.toml"), "").unwrap();
-        std::fs::write(dir.join("digest.toml"), "").unwrap();
+        let write = |file: &str, name: &str| {
+            let hook = Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+            std::fs::write(dir.join(file), toml::to_string(&hook).unwrap()).unwrap();
+        };
+        write("slack-triage.toml", "slack-triage");
+        // Hand-named file: found by the name inside it.
+        write("my-digest.toml", "Morning digest");
         std::fs::write(dir.join("slack-triage.md"), "").unwrap();
 
         let all = select_hook_files(&dir, &[]).unwrap();
@@ -326,6 +302,8 @@ mod tests {
 
         let one = select_hook_files(&dir, &["Slack Triage".into()]).unwrap();
         assert_eq!(one, vec![dir.join("slack-triage.toml")]);
+        let digest = select_hook_files(&dir, &["morning digest".into()]).unwrap();
+        assert_eq!(digest, vec![dir.join("my-digest.toml")]);
 
         assert!(select_hook_files(&dir, &["missing".into()]).is_err());
         let _ = std::fs::remove_dir_all(&dir);

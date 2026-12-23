@@ -16,6 +16,7 @@ use tracing::info;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
+use void_core::poll::PollHealth;
 
 use crate::api::UnipileClient;
 use crate::error::LinkedInError;
@@ -28,7 +29,12 @@ pub struct LinkedInConnector {
     account_id: String,
     poll_interval_secs: u64,
     backfill_days: u64,
+    full_comment_walk_secs: i64,
+    health: PollHealth,
 }
+
+/// Default for [`LinkedInConnector::with_full_comment_walk_hours`].
+pub const DEFAULT_FULL_COMMENT_WALK_HOURS: u64 = 6;
 
 impl LinkedInConnector {
     pub fn new(
@@ -46,7 +52,19 @@ impl LinkedInConnector {
             account_id: account_id.to_string(),
             poll_interval_secs,
             backfill_days,
+            full_comment_walk_secs: hours_to_secs(DEFAULT_FULL_COMMENT_WALK_HOURS),
+            health: PollHealth::new(),
         }
+    }
+
+    /// Walk every post's comments at least once per `hours`, even when its
+    /// `comment_counter` did not change (`linkedin_full_comment_walk_hours`).
+    /// Unipile does not say whether that counter includes replies, so the
+    /// counter alone cannot be trusted to announce every new reply. `0`
+    /// walks every post on every poll.
+    pub fn with_full_comment_walk_hours(mut self, hours: u64) -> Self {
+        self.full_comment_walk_secs = hours_to_secs(hours);
+        self
     }
 
     fn client(&self) -> UnipileClient {
@@ -60,6 +78,10 @@ impl LinkedInConnector {
     ) -> Result<Vec<u8>, LinkedInError> {
         media::download_media(&self.client(), message_id, attachment_id).await
     }
+}
+
+fn hours_to_secs(hours: u64) -> i64 {
+    i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX)
 }
 
 #[async_trait]
@@ -98,36 +120,38 @@ impl Connector for LinkedInConnector {
             &self.config_id,
             self.poll_interval_secs,
             self.backfill_days,
+            self.full_comment_walk_secs,
+            self.health.clone(),
             cancel,
         )
         .await
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
-        match self.client().get_account(&self.account_id).await {
+        let (ok, message) = match self.client().get_account(&self.account_id).await {
             Ok(account) => {
                 let account_type = account.r#type.as_deref().unwrap_or("unknown");
-                Ok(HealthStatus {
-                    connection_id: self.config_id.clone(),
-                    connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                    ok: true,
-                    message: format!(
+                (
+                    true,
+                    format!(
                         "Unipile account {} connected ({account_type})",
                         self.account_id
                     ),
-                    last_sync: None,
-                    message_count: None,
-                })
+                )
             }
-            Err(e) => Ok(HealthStatus {
-                connection_id: self.config_id.clone(),
-                connector_type: ConnectorType::from_static(CONNECTOR_ID),
-                ok: false,
-                message: format!("Unipile health check failed: {e}"),
-                last_sync: None,
-                message_count: None,
-            }),
+            Err(e) => (false, format!("Unipile health check failed: {e}")),
+        };
+        let mut status = void_core::poll::health_status(
+            &self.config_id,
+            ConnectorType::from_static(CONNECTOR_ID),
+            &self.health,
+            &message,
+        );
+        if !ok {
+            status.ok = false;
+            status.message = message;
         }
+        Ok(status)
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
@@ -164,11 +188,12 @@ impl Connector for LinkedInConnector {
         let (conv_ext_id, msg_ext_id) = void_core::models::parse_reply_id(message_id)?;
         let text = content.text();
         let file = send::file_path_for_message_content(&content);
-        if file.is_some() {
-            anyhow::bail!("LinkedIn post comment replies do not support file attachments yet");
-        }
 
         if send::is_post_conversation(&conv_ext_id) {
+            // Only post comments lack attachments; a chat reply sends the file.
+            if file.is_some() {
+                anyhow::bail!("LinkedIn post comment replies do not support file attachments yet");
+            }
             let post_id = send::post_id_from_conv_external(&self.config_id, &conv_ext_id)?;
             let comment_id = send::comment_id_from_msg_external(&self.config_id, &msg_ext_id)?;
             let post = self

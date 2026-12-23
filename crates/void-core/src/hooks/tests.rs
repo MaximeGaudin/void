@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use crate::hooks::execute::extract_error_from_stream;
+use crate::hooks::execute::{extract_error_from_stream, extract_result_from_stream};
 use crate::hooks::hook_fs::{
     delete_hook, find_hook, load_hooks, save_hook, slugify, update_hook_enabled,
 };
@@ -31,6 +31,8 @@ fn hook_roundtrip() {
         name: "Test Hook".into(),
         enabled: true,
         max_turns: 5,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -57,6 +59,8 @@ fn schedule_hook_roundtrip() {
         name: "Daily Digest".into(),
         enabled: true,
         max_turns: 10,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -78,6 +82,8 @@ fn hook_extra_args_roundtrip() {
         name: "WithArgs".into(),
         enabled: true,
         max_turns: 3,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: vec![
             "--model".into(),
@@ -148,6 +154,8 @@ fn hook_extra_args_omitted_when_empty() {
         name: "Default".into(),
         enabled: true,
         max_turns: 1,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -279,6 +287,8 @@ fn save_and_load_hook() {
         name: "My Test Hook".into(),
         enabled: true,
         max_turns: 3,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -301,6 +311,8 @@ fn delete_hook_works() {
         name: "To Delete".into(),
         enabled: true,
         max_turns: 3,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -323,6 +335,8 @@ fn find_hook_works() {
         name: "Find Me".into(),
         enabled: true,
         max_turns: 2,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -344,6 +358,8 @@ fn active_window_roundtrip() {
         name: "Windowed Hook".into(),
         enabled: true,
         max_turns: 3,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: Some(ActiveWindow {
@@ -386,6 +402,8 @@ fn active_window_omitted_when_none() {
         name: "NoWindow".into(),
         enabled: true,
         max_turns: 1,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -399,34 +417,139 @@ fn active_window_omitted_when_none() {
     );
 }
 
-#[test]
-fn active_window_is_active_checks_time_range() {
-    let window = ActiveWindow {
-        days: vec![
-            Weekday::Mon,
-            Weekday::Tue,
-            Weekday::Wed,
-            Weekday::Thu,
-            Weekday::Fri,
-            Weekday::Sat,
-            Weekday::Sun,
-        ],
-        start: "00:00".into(),
-        end: "23:59".into(),
-        utc_offset_hours: None,
-    };
-    assert!(window.is_active_now(), "all-day window should be active");
+fn window(days: &[Weekday], start: &str, end: &str, offset: Option<i32>) -> ActiveWindow {
+    ActiveWindow {
+        days: days.to_vec(),
+        start: start.into(),
+        end: end.into(),
+        utc_offset_hours: offset,
+    }
+}
 
-    let window_never = ActiveWindow {
-        days: vec![],
-        start: "00:00".into(),
-        end: "23:59".into(),
-        utc_offset_hours: None,
-    };
-    assert!(
-        !window_never.is_active_now(),
-        "no-days window should never be active"
-    );
+/// `YYYY-MM-DD HH:MM:SS` in UTC.
+fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        .unwrap()
+        .and_utc()
+}
+
+#[test]
+fn active_window_cases() {
+    use Weekday::*;
+    let all = [Mon, Tue, Wed, Thu, Fri, Sat, Sun];
+    let weekdays = [Mon, Tue, Wed, Thu, Fri];
+    // 2026-12-21 is a Monday.
+    let cases: &[(ActiveWindow, &str, bool, &str)] = &[
+        (
+            window(&all, "00:00", "23:59", Some(0)),
+            "2026-12-21 23:59:30",
+            true,
+            "default end includes the last minute",
+        ),
+        (
+            window(&all, "00:00", "24:00", Some(0)),
+            "2026-12-21 23:59:59",
+            true,
+            "24:00 is midnight",
+        ),
+        (
+            window(&all, "08:00", "19:00", Some(0)),
+            "2026-12-21 19:00:00",
+            false,
+            "end is exclusive",
+        ),
+        (
+            window(&all, "08:00", "19:00", Some(0)),
+            "2026-12-21 07:59:59",
+            false,
+            "before start",
+        ),
+        (
+            window(&all, "08:00", "08:00", Some(0)),
+            "2026-12-21 03:00:00",
+            true,
+            "start == end is all day",
+        ),
+        (
+            window(&[], "00:00", "24:00", Some(0)),
+            "2026-12-21 12:00:00",
+            false,
+            "no day listed",
+        ),
+        // Overnight Mon-Fri 22:00 -> 06:00: Saturday 02:00 is Friday night...
+        (
+            window(&weekdays, "22:00", "06:00", Some(0)),
+            "2026-12-26 02:00:00",
+            true,
+            "Fri night tail",
+        ),
+        // ...and Monday 02:00 is Sunday night, which is not listed.
+        (
+            window(&weekdays, "22:00", "06:00", Some(0)),
+            "2026-12-21 02:00:00",
+            false,
+            "Sun night tail",
+        ),
+        (
+            window(&weekdays, "22:00", "06:00", Some(0)),
+            "2026-12-21 22:30:00",
+            true,
+            "Mon evening",
+        ),
+        (
+            window(&weekdays, "22:00", "06:00", Some(0)),
+            "2026-12-26 22:30:00",
+            false,
+            "Sat evening",
+        ),
+        // Offset: 07:30 UTC is 09:30 at UTC+2.
+        (
+            window(&all, "09:00", "10:00", Some(2)),
+            "2026-12-21 07:30:00",
+            true,
+            "offset applied",
+        ),
+        // Invalid windows fail closed.
+        (
+            window(&all, "8h", "24:00", Some(0)),
+            "2026-12-21 12:00:00",
+            false,
+            "bad start",
+        ),
+        (
+            window(&all, "00:00", "25:00", Some(0)),
+            "2026-12-21 12:00:00",
+            false,
+            "bad end",
+        ),
+        (
+            window(&all, "00:00", "24:00", Some(26)),
+            "2026-12-21 12:00:00",
+            false,
+            "bad offset",
+        ),
+    ];
+    for (w, instant, expected, why) in cases {
+        assert_eq!(
+            w.is_active_at(at(instant)),
+            *expected,
+            "{why}: {w:?} at {instant}"
+        );
+    }
+}
+
+#[test]
+fn active_window_validation() {
+    let ok = window(&[Weekday::Mon], "08:00", "24:00", Some(-5));
+    assert!(ok.validate().is_ok());
+    for bad in [
+        window(&[Weekday::Mon], "8h", "10:00", None),
+        window(&[Weekday::Mon], "08:00", "24:30", None),
+        window(&[Weekday::Mon], "08:00", "10:00", Some(26)),
+        window(&[], "08:00", "10:00", None),
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -444,6 +567,8 @@ fn update_hook_enabled_toggles() {
         name: "Toggle Test".into(),
         enabled: true,
         max_turns: 1,
+        timeout_secs: 600,
+        max_message_age_secs: 3600,
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
@@ -461,49 +586,7 @@ fn update_hook_enabled_toggles() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// ---- Area D(a): new_message trigger connector-filter matching ----
-
-/// Mirror of the predicate `HookRunner::on_new_message` uses to decide whether a
-/// `NewMessage` hook fires for a given message connector. A `None` connector
-/// filter matches everything; `Some(x)` matches only when the message connector
-/// equals `x`.
-fn new_message_hook_fires(trigger: &Trigger, msg_connector: &str) -> bool {
-    matches!(trigger, Trigger::NewMessage { connector }
-        if connector.is_none() || connector.as_deref() == Some(msg_connector))
-}
-
-#[test]
-fn trigger_no_connector_filter_matches_any_connector() {
-    let t = Trigger::NewMessage { connector: None };
-    assert!(new_message_hook_fires(&t, "gmail"));
-    assert!(new_message_hook_fires(&t, "slack"));
-    assert!(new_message_hook_fires(&t, "whatsapp"));
-}
-
-#[test]
-fn trigger_connector_filter_matches_same_connector() {
-    let t = Trigger::NewMessage {
-        connector: Some("gmail".into()),
-    };
-    assert!(new_message_hook_fires(&t, "gmail"));
-}
-
-#[test]
-fn trigger_connector_filter_rejects_other_connector() {
-    let t = Trigger::NewMessage {
-        connector: Some("gmail".into()),
-    };
-    assert!(!new_message_hook_fires(&t, "slack"));
-    assert!(!new_message_hook_fires(&t, "whatsapp"));
-}
-
-#[test]
-fn trigger_schedule_never_matches_new_message() {
-    let t = Trigger::Schedule {
-        cron: "0 9 * * *".into(),
-    };
-    assert!(!new_message_hook_fires(&t, "gmail"));
-}
+// Trigger matching is tested on the real runner in `runner/tests.rs`.
 
 #[test]
 fn trigger_new_message_connector_deserializes_from_toml() {
@@ -579,7 +662,7 @@ fn cron_invalid_expression_is_error_not_panic() {
 
 #[cfg(unix)]
 mod stub_agent {
-    use crate::hooks::execute::{execute_hook_blocking, HookExecOptions};
+    use crate::hooks::execute::{execute_hook_public as execute_hook_blocking, HookExecOptions};
     use crate::hooks::model::validate_agent;
 
     use std::io::Write;
@@ -697,8 +780,11 @@ mod stub_agent {
         assert!(out.success);
         let argv = out.result_summary;
         // Framework-managed flags, then the extra args appended verbatim.
-        assert!(argv.contains("-p PROMPTBODY"), "prompt flag: {argv}");
-        assert!(argv.contains("--verbose"), "verbose flag: {argv}");
+        assert!(argv.starts_with("-p --verbose"), "print flag: {argv}");
+        assert!(
+            !argv.contains("PROMPTBODY"),
+            "prompt kept out of argv: {argv}"
+        );
         assert!(
             argv.contains("--output-format stream-json"),
             "output-format: {argv}"
@@ -707,6 +793,32 @@ mod stub_agent {
         assert!(
             argv.contains("--model sonnet"),
             "extra args appended: {argv}"
+        );
+    }
+
+    #[test]
+    fn stub_receives_a_large_prompt_on_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        // Report how many bytes arrived on stdin and whether argv is small.
+        let stub = write_stub(
+            dir.path(),
+            "agent-stdin.sh",
+            "#!/bin/sh\nn=$(wc -c | tr -d ' ')\nprintf '{\"type\":\"result\",\"result\":\"%s %s\",\"is_error\":false}\\n' \"$n\" \"${#*}\"\nexit 0\n",
+        );
+        let prompt = "x".repeat(2 * 1024 * 1024);
+        let out = execute_hook_blocking(
+            stub.to_str().unwrap(),
+            &prompt,
+            1,
+            &HookExecOptions::default(),
+        )
+        .unwrap();
+        assert!(out.success, "{:?}", out.error);
+        let (stdin_len, argv_len) = out.result_summary.split_once(' ').unwrap();
+        assert_eq!(stdin_len, (2 * 1024 * 1024).to_string());
+        assert!(
+            argv_len.parse::<usize>().unwrap() < 200,
+            "argv length {argv_len}"
         );
     }
 
@@ -739,6 +851,122 @@ mod stub_agent {
                 .unwrap();
         assert_eq!(out.result_summary, "1");
         assert_eq!(crate::hooks::HOOK_ENV_VAR, "VOID_HOOK");
+    }
+
+    fn pid_alive(path: &std::path::Path) -> bool {
+        let pid: i32 = std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A stub that records its pid and a background child's pid, then hangs.
+    fn hanging_stub(dir: &std::path::Path) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\necho $$ > {d}/agent.pid\nsleep 60 &\necho $! > {d}/child.pid\nwait\n",
+            d = dir.display()
+        );
+        write_stub(dir, "agent-hang.sh", &script)
+    }
+
+    async fn wait_for_file(path: &std::path::Path) {
+        for _ in 0..200 {
+            if std::fs::read_to_string(path).is_ok_and(|s| !s.trim().is_empty()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{} never written", path.display());
+    }
+
+    #[tokio::test]
+    async fn hung_agent_is_killed_at_timeout_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = hanging_stub(dir.path());
+        let opts = HookExecOptions {
+            timeout: Some(std::time::Duration::from_secs(1)),
+            ..Default::default()
+        };
+
+        let started = std::time::Instant::now();
+        let out = crate::hooks::execute::execute_hook(
+            stub.to_str().unwrap(),
+            "p",
+            1,
+            &opts,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(!out.success);
+        assert!(out.error.unwrap().contains("timed out after 1s"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!pid_alive(&dir.path().join("agent.pid")), "agent killed");
+        assert!(
+            !pid_alive(&dir.path().join("child.pid")),
+            "agent's child killed"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_kills_running_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = hanging_stub(dir.path());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = {
+            let cancel = cancel.clone();
+            let stub = stub.clone();
+            tokio::spawn(async move {
+                crate::hooks::execute::execute_hook(
+                    stub.to_str().unwrap(),
+                    "p",
+                    1,
+                    &HookExecOptions::default(),
+                    &cancel,
+                )
+                .await
+            })
+        };
+        wait_for_file(&dir.path().join("child.pid")).await;
+        cancel.cancel();
+
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("execution ends promptly on cancel")
+            .unwrap()
+            .unwrap();
+        assert!(!out.success);
+        assert!(out.error.unwrap().contains("shutting down"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!pid_alive(&dir.path().join("agent.pid")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runner_shutdown_kills_agents_and_logs_them() {
+        use crate::hooks::model::{Hook, Trigger};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = hanging_stub(dir.path());
+        let mut hook = Hook::new("hang", Trigger::NewMessage { connector: None }, "p");
+        hook.agent = stub.to_str().unwrap().to_string();
+        hook.max_message_age_secs = 0;
+        let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+        let runner = Arc::new(crate::hooks::HookRunner::new(vec![hook]).with_db(Arc::clone(&db)));
+
+        runner.on_new_message(&super::placeholder_test_message("hi"));
+        wait_for_file(&dir.path().join("child.pid")).await;
+
+        assert!(runner.shutdown(std::time::Duration::from_secs(10)).await);
+        let logs = db.list_hook_logs(10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(!logs[0].success);
+        assert!(!pid_alive(&dir.path().join("agent.pid")));
     }
 
     #[test]
@@ -793,8 +1021,272 @@ fn validate_agent_rejects_relative_and_unknown() {
         "sh -c 'id'",
         "claude --dangerously-skip-permissions",
         "",
+        "cursor-agent",
+        "opencode",
     ] {
         let err = validate_agent(agent).unwrap_err();
         assert!(err.contains("unsupported hook agent"), "{agent}: {err}");
+    }
+}
+
+// ---- Hooks are addressed by the file they live in (CORE-10) ----
+
+fn write_hook_file(dir: &std::path::Path, file: &str, name: &str, enabled: bool) {
+    let mut hook = Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+    hook.enabled = enabled;
+    std::fs::write(dir.join(file), toml::to_string(&hook).unwrap()).unwrap();
+}
+
+#[test]
+fn disable_and_delete_act_on_a_hand_named_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write_hook_file(dir.path(), "custom.toml", "Email triage bot", true);
+
+    assert!(update_hook_enabled(dir.path(), "Email triage bot", false).unwrap());
+    let files = crate::hooks::hook_files(dir.path());
+    assert_eq!(
+        files,
+        vec![dir.path().join("custom.toml")],
+        "no second file"
+    );
+    assert!(!find_hook(dir.path(), "email-triage-bot").unwrap().enabled);
+
+    assert!(delete_hook(dir.path(), "Email triage bot").unwrap());
+    assert!(crate::hooks::hook_files(dir.path()).is_empty());
+    assert!(!delete_hook(dir.path(), "Email triage bot").unwrap());
+}
+
+#[test]
+fn create_refuses_duplicates_and_empty_names() {
+    use crate::hooks::create_hook;
+    let dir = tempfile::tempdir().unwrap();
+    let hook = |name: &str| Hook::new(name, Trigger::NewMessage { connector: None }, "p");
+
+    let path = create_hook(dir.path(), &hook("Slack triage"), false).unwrap();
+    assert_eq!(path, dir.path().join("slack-triage.toml"));
+    let err = create_hook(dir.path(), &hook("slack-triage"), false).unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(create_hook(dir.path(), &hook("!!!"), false).is_err());
+
+    // --force replaces the existing hook in its own file.
+    write_hook_file(dir.path(), "other.toml", "Digest", true);
+    let mut replaced = hook("digest");
+    replaced.max_turns = 9;
+    let path = create_hook(dir.path(), &replaced, true).unwrap();
+    assert_eq!(path, dir.path().join("other.toml"));
+    assert_eq!(find_hook(dir.path(), "digest").unwrap().max_turns, 9);
+    assert_eq!(crate::hooks::hook_files(dir.path()).len(), 2);
+}
+
+#[test]
+fn load_hooks_is_sorted_by_file_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write_hook_file(dir.path(), "b.toml", "second", true);
+    write_hook_file(dir.path(), "a.toml", "first", true);
+    let names: Vec<_> = load_hooks(dir.path()).into_iter().map(|h| h.name).collect();
+    assert_eq!(names, ["first", "second"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_files_are_written_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let hook = Hook::new("private", Trigger::NewMessage { connector: None }, "p");
+    let path = crate::hooks::create_hook(dir.path(), &hook, false).unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "mode {mode:o}");
+}
+
+// ---- Result parsing (CORE-18) ----
+
+#[test]
+fn summary_falls_back_to_the_last_assistant_text() {
+    let stream = [
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me look at the inbox first."}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"FINAL: archived 3 newsletters."}]}}"#,
+        r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#,
+    ]
+    .join("\n");
+    assert_eq!(
+        extract_result_from_stream(&stream),
+        "FINAL: archived 3 newsletters."
+    );
+}
+
+#[test]
+fn summary_prefers_the_result_record() {
+    let stream = [
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"thinking"}]}}"#,
+        r#"{"type":"result","result":"done","is_error":false}"#,
+    ]
+    .join("\n");
+    assert_eq!(extract_result_from_stream(&stream), "done");
+}
+
+#[cfg(unix)]
+#[test]
+fn is_error_result_with_exit_zero_is_a_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("agent.sh");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"result\":\"API overloaded\",\"is_error\":true}'\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = crate::hooks::execute_hook_public(
+        stub.to_str().unwrap(),
+        "p",
+        1,
+        &crate::hooks::HookExecOptions::default(),
+    )
+    .unwrap();
+    assert!(!out.success);
+    assert!(out.error.unwrap().contains("API overloaded"));
+}
+
+// ---- Per-agent command lines (CORE-11) ----
+
+#[test]
+fn agent_kind_is_chosen_by_bare_name_or_file_name() {
+    use crate::hooks::AgentKind;
+    assert_eq!(AgentKind::for_agent("claude"), AgentKind::Claude);
+    assert_eq!(AgentKind::for_agent("codex"), AgentKind::Codex);
+    assert_eq!(AgentKind::for_agent("gemini"), AgentKind::Gemini);
+    assert_eq!(
+        AgentKind::for_agent("/opt/homebrew/bin/codex"),
+        AgentKind::Codex
+    );
+    assert_eq!(
+        AgentKind::for_agent("/home/me/bin/my-wrapper.sh"),
+        AgentKind::Claude
+    );
+}
+
+#[test]
+fn agent_command_lines_match_each_cli() {
+    use crate::hooks::AgentKind;
+    let extra = vec!["--model".to_string(), "m".to_string()];
+    assert_eq!(
+        AgentKind::Claude.command_line(4, &extra),
+        [
+            "-p",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--max-turns",
+            "4",
+            "--model",
+            "m"
+        ]
+    );
+    // `-` (prompt on stdin) is positional: options go before it.
+    assert_eq!(
+        AgentKind::Codex.command_line(4, &extra),
+        [
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--model",
+            "m",
+            "-"
+        ]
+    );
+    assert_eq!(
+        AgentKind::Gemini.command_line(4, &extra),
+        ["--output-format", "json", "--model", "m"]
+    );
+}
+
+#[test]
+fn codex_output_is_parsed_from_json_lines() {
+    use crate::hooks::AgentKind;
+    let ok = concat!(
+        "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i0\",\"type\":\"reasoning\",\"text\":\"thinking\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"first\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i2\",\"type\":\"agent_message\",\"text\":\"final answer\"}}\n",
+        "{\"type\":\"turn.completed\",\"usage\":{}}\n",
+    );
+    assert_eq!(AgentKind::Codex.extract_result(ok), "final answer");
+    assert!(AgentKind::Codex.extract_error(ok).is_none());
+
+    let failed = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"quota exceeded\"}}\n";
+    assert_eq!(
+        AgentKind::Codex.extract_error(failed).unwrap(),
+        "turn.failed: quota exceeded"
+    );
+    let bare = "{\"type\":\"error\",\"message\":\"stream lost\"}\n";
+    assert_eq!(
+        AgentKind::Codex.extract_error(bare).unwrap(),
+        "error: stream lost"
+    );
+}
+
+#[test]
+fn gemini_output_is_parsed_from_one_json_object() {
+    use crate::hooks::AgentKind;
+    let ok = "{\n  \"response\": \"triaged 3 messages\",\n  \"stats\": {}\n}\n";
+    assert_eq!(AgentKind::Gemini.extract_result(ok), "triaged 3 messages");
+    assert!(AgentKind::Gemini.extract_error(ok).is_none());
+    let err =
+        "{\"response\":\"\",\"error\":{\"type\":\"ApiError\",\"message\":\"429 rate limited\"}}";
+    assert_eq!(
+        AgentKind::Gemini.extract_error(err).unwrap(),
+        "429 rate limited"
+    );
+    assert!(AgentKind::Gemini
+        .extract_error("{\"response\":\"x\",\"error\":null}")
+        .is_none());
+}
+
+/// A stub named like each supported CLI that refuses any argv other than the
+/// one that CLI's documentation accepts, and echoes the prompt it read on
+/// stdin in that CLI's output format.
+#[cfg(unix)]
+#[test]
+fn each_supported_agent_receives_flags_it_accepts() {
+    use crate::hooks::execute::{execute_hook_public, HookExecOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let cases = [
+        (
+            "claude",
+            "-p --verbose --output-format stream-json --max-turns 2",
+            r#"printf '{"type":"result","result":"%s","is_error":false}\n' "$prompt""#,
+        ),
+        (
+            "codex",
+            "exec --json --skip-git-repo-check -",
+            r#"printf '{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"%s"}}\n' "$prompt""#,
+        ),
+        (
+            "gemini",
+            "--output-format json",
+            r#"printf '{"response":"%s","stats":{}}\n' "$prompt""#,
+        ),
+    ];
+    for (name, expected_argv, reply) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$*\" != \"{expected_argv}\" ]; then echo \"unknown option: $*\" >&2; exit 2; fi\nprompt=$(cat)\n{reply}\n"
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = execute_hook_public(
+            path.to_str().unwrap(),
+            "hello from stdin",
+            2,
+            &HookExecOptions::default(),
+        )
+        .unwrap();
+        assert!(out.success, "{name}: {:?}", out.error);
+        assert_eq!(out.result_summary, "hello from stdin", "{name}");
     }
 }

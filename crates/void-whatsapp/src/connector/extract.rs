@@ -175,139 +175,186 @@ pub(crate) fn insert_download_fields(
     }
 }
 
+/// Fields every downloadable media message carries.
+struct MediaFields<'a> {
+    media_type: &'static str,
+    mimetype: &'a Option<String>,
+    file_length: Option<u64>,
+    direct_path: &'a Option<String>,
+    media_key: &'a Option<Vec<u8>>,
+    file_sha256: &'a Option<Vec<u8>>,
+    file_enc_sha256: &'a Option<Vec<u8>>,
+}
+
+/// Metadata for a media message: the common download fields, then the
+/// type-specific ones `extra` adds.
+fn media_metadata(
+    fields: MediaFields<'_>,
+    extra: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> serde_json::Value {
+    let mut meta = serde_json::Map::new();
+    if let Some(mime) = fields.mimetype {
+        meta.insert("mimetype".into(), serde_json::json!(mime));
+    }
+    if let Some(size) = fields.file_length {
+        meta.insert("file_size".into(), serde_json::json!(size));
+    }
+    if let Some(path) = fields.direct_path {
+        meta.insert("direct_path".into(), serde_json::json!(path));
+    }
+    meta.insert("media_type".into(), serde_json::json!(fields.media_type));
+    insert_download_fields(
+        &mut meta,
+        fields.media_key,
+        fields.file_sha256,
+        fields.file_enc_sha256,
+    );
+    extra(&mut meta);
+    serde_json::Value::Object(meta)
+}
+
+fn insert_opt<T: serde::Serialize>(
+    meta: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: &Option<T>,
+) {
+    if let Some(v) = value {
+        meta.insert(key.into(), serde_json::json!(v));
+    }
+}
+
+/// Metadata of a media message, including what `void whatsapp download`
+/// needs. Covers documents, images, videos, video notes, audio and stickers.
 pub(crate) fn extract_media_metadata(msg: &WaMessage) -> Option<serde_json::Value> {
     let base = msg.get_base_message();
 
     if let Some(ref doc) = base.document_message {
-        let mut meta = serde_json::Map::new();
-        if let Some(ref name) = doc.file_name {
-            meta.insert("file_name".into(), serde_json::json!(name));
-        }
-        if let Some(ref mime) = doc.mimetype {
-            meta.insert("mimetype".into(), serde_json::json!(mime));
-        }
-        if let Some(size) = doc.file_length {
-            meta.insert("file_size".into(), serde_json::json!(size));
-        }
-        if let Some(ref title) = doc.title {
-            meta.insert("title".into(), serde_json::json!(title));
-        }
-        if let Some(pages) = doc.page_count {
-            meta.insert("page_count".into(), serde_json::json!(pages));
-        }
-        if let Some(ref path) = doc.direct_path {
-            meta.insert("direct_path".into(), serde_json::json!(path));
-        }
-        meta.insert("media_type".into(), serde_json::json!("document"));
-        insert_download_fields(
-            &mut meta,
-            &doc.media_key,
-            &doc.file_sha256,
-            &doc.file_enc_sha256,
-        );
-        if !meta.is_empty() {
-            return Some(serde_json::Value::Object(meta));
-        }
+        return Some(media_metadata(
+            MediaFields {
+                media_type: "document",
+                mimetype: &doc.mimetype,
+                file_length: doc.file_length,
+                direct_path: &doc.direct_path,
+                media_key: &doc.media_key,
+                file_sha256: &doc.file_sha256,
+                file_enc_sha256: &doc.file_enc_sha256,
+            },
+            |meta| {
+                insert_opt(meta, "file_name", &doc.file_name);
+                insert_opt(meta, "title", &doc.title);
+                insert_opt(meta, "page_count", &doc.page_count);
+            },
+        ));
     }
 
     if let Some(ref img) = base.image_message {
-        let mut meta = serde_json::Map::new();
-        if let Some(ref mime) = img.mimetype {
-            meta.insert("mimetype".into(), serde_json::json!(mime));
-        }
-        if let Some(size) = img.file_length {
-            meta.insert("file_size".into(), serde_json::json!(size));
-        }
-        if let Some(w) = img.width {
-            meta.insert("width".into(), serde_json::json!(w));
-        }
-        if let Some(h) = img.height {
-            meta.insert("height".into(), serde_json::json!(h));
-        }
-        if let Some(ref path) = img.direct_path {
-            meta.insert("direct_path".into(), serde_json::json!(path));
-        }
-        meta.insert("media_type".into(), serde_json::json!("image"));
-        insert_download_fields(
-            &mut meta,
-            &img.media_key,
-            &img.file_sha256,
-            &img.file_enc_sha256,
-        );
-        if !meta.is_empty() {
-            return Some(serde_json::Value::Object(meta));
-        }
+        return Some(media_metadata(
+            MediaFields {
+                media_type: "image",
+                mimetype: &img.mimetype,
+                file_length: img.file_length,
+                direct_path: &img.direct_path,
+                media_key: &img.media_key,
+                file_sha256: &img.file_sha256,
+                file_enc_sha256: &img.file_enc_sha256,
+            },
+            |meta| {
+                insert_opt(meta, "width", &img.width);
+                insert_opt(meta, "height", &img.height);
+            },
+        ));
     }
 
-    if let Some(ref vid) = base.video_message {
-        let mut meta = serde_json::Map::new();
-        if let Some(ref mime) = vid.mimetype {
-            meta.insert("mimetype".into(), serde_json::json!(mime));
-        }
-        if let Some(size) = vid.file_length {
-            meta.insert("file_size".into(), serde_json::json!(size));
-        }
-        if let Some(secs) = vid.seconds {
-            meta.insert("duration_secs".into(), serde_json::json!(secs));
-        }
-        if let Some(w) = vid.width {
-            meta.insert("width".into(), serde_json::json!(w));
-        }
-        if let Some(h) = vid.height {
-            meta.insert("height".into(), serde_json::json!(h));
-        }
-        if let Some(ref path) = vid.direct_path {
-            meta.insert("direct_path".into(), serde_json::json!(path));
-        }
-        meta.insert("media_type".into(), serde_json::json!("video"));
-        insert_download_fields(
-            &mut meta,
-            &vid.media_key,
-            &vid.file_sha256,
-            &vid.file_enc_sha256,
-        );
-        if !meta.is_empty() {
-            return Some(serde_json::Value::Object(meta));
-        }
+    // A video note (`ptv_message`) is a video for download purposes.
+    if let Some(vid) = base.video_message.as_ref().or(base.ptv_message.as_ref()) {
+        return Some(media_metadata(
+            MediaFields {
+                media_type: "video",
+                mimetype: &vid.mimetype,
+                file_length: vid.file_length,
+                direct_path: &vid.direct_path,
+                media_key: &vid.media_key,
+                file_sha256: &vid.file_sha256,
+                file_enc_sha256: &vid.file_enc_sha256,
+            },
+            |meta| {
+                insert_opt(meta, "duration_secs", &vid.seconds);
+                insert_opt(meta, "width", &vid.width);
+                insert_opt(meta, "height", &vid.height);
+                if base.ptv_message.is_some() && base.video_message.is_none() {
+                    meta.insert("video_note".into(), serde_json::json!(true));
+                }
+            },
+        ));
     }
 
     if let Some(ref aud) = base.audio_message {
-        let mut meta = serde_json::Map::new();
-        if let Some(ref mime) = aud.mimetype {
-            meta.insert("mimetype".into(), serde_json::json!(mime));
-        }
-        if let Some(size) = aud.file_length {
-            meta.insert("file_size".into(), serde_json::json!(size));
-        }
-        if let Some(secs) = aud.seconds {
-            meta.insert("duration_secs".into(), serde_json::json!(secs));
-        }
-        if let Some(ptt) = aud.ptt {
-            meta.insert("voice_note".into(), serde_json::json!(ptt));
-        }
-        if let Some(ref path) = aud.direct_path {
-            meta.insert("direct_path".into(), serde_json::json!(path));
-        }
-        meta.insert("media_type".into(), serde_json::json!("audio"));
-        insert_download_fields(
-            &mut meta,
-            &aud.media_key,
-            &aud.file_sha256,
-            &aud.file_enc_sha256,
-        );
-        if !meta.is_empty() {
-            return Some(serde_json::Value::Object(meta));
-        }
+        return Some(media_metadata(
+            MediaFields {
+                media_type: "audio",
+                mimetype: &aud.mimetype,
+                file_length: aud.file_length,
+                direct_path: &aud.direct_path,
+                media_key: &aud.media_key,
+                file_sha256: &aud.file_sha256,
+                file_enc_sha256: &aud.file_enc_sha256,
+            },
+            |meta| {
+                insert_opt(meta, "duration_secs", &aud.seconds);
+                insert_opt(meta, "voice_note", &aud.ptt);
+            },
+        ));
+    }
+
+    if let Some(ref sticker) = base.sticker_message {
+        return Some(media_metadata(
+            MediaFields {
+                media_type: "sticker",
+                mimetype: &sticker.mimetype,
+                file_length: sticker.file_length,
+                direct_path: &sticker.direct_path,
+                media_key: &sticker.media_key,
+                file_sha256: &sticker.file_sha256,
+                file_enc_sha256: &sticker.file_enc_sha256,
+            },
+            |meta| {
+                insert_opt(meta, "width", &sticker.width);
+                insert_opt(meta, "height", &sticker.height);
+                insert_opt(meta, "animated", &sticker.is_animated);
+            },
+        ));
     }
 
     None
 }
 
+/// Id of the message `msg` quotes, if it is a reply.
+///
+/// Looks through ephemeral / view-once / device-sent wrappers and at every
+/// message kind that carries a `context_info`, not only extended text: a
+/// photo sent as a reply carries it on its `image_message`.
 pub(crate) fn extract_quoted_id(msg: &WaMessage) -> Option<String> {
-    if let Some(ref ext) = msg.extended_text_message {
-        if let Some(ref ctx) = ext.context_info {
-            return ctx.stanza_id.clone();
-        }
+    let base = msg.get_base_message();
+    macro_rules! context_of {
+        ($($field:ident),+ $(,)?) => {
+            None$(.or_else(|| base.$field.as_ref().and_then(|m| m.context_info.as_deref())))+
+        };
     }
-    None
+    let ctx: Option<&wa_rs_proto::whatsapp::ContextInfo> = context_of!(
+        extended_text_message,
+        image_message,
+        video_message,
+        ptv_message,
+        audio_message,
+        document_message,
+        sticker_message,
+        location_message,
+        live_location_message,
+        contact_message,
+        contacts_array_message,
+        poll_creation_message,
+        group_invite_message,
+    );
+    ctx.and_then(|c| c.stanza_id.clone())
+        .filter(|id| !id.is_empty())
 }

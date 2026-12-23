@@ -12,3 +12,15 @@ use serde_json::Value;
 pub fn render(value: &Value) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(value)?)
 }
+
+/// Print a JSON envelope on stdout and turn a non-null top-level `error`
+/// into a failure, so the command exits non-zero (a batch where some items
+/// failed, CLI-21).
+pub fn emit(value: &Value) -> anyhow::Result<()> {
+    println!("{}", render(value)?);
+    match value.get("error") {
+        Some(Value::String(e)) => anyhow::bail!("{e}"),
+        Some(Value::Null) | None => Ok(()),
+        Some(other) => anyhow::bail!("{other}"),
+    }
+}

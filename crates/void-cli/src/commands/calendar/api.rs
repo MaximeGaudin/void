@@ -2,17 +2,27 @@ use super::args::{
     AvailabilityArgs, CreateEventArgs, DeleteEventArgs, RespondEventArgs, SearchEventArgs,
     UpdateEventArgs,
 };
-use super::parsing::{normalize_datetime, parse_datetime_or_date};
+use super::parsing::normalize_datetime;
 use crate::commands::connector_factory::build_calendar_connector;
-use crate::output::OutputFormatter;
+use crate::commands::time_args;
+use crate::output::emit;
 
 pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
+    // Google e-mails the attendees an invitation carrying the description:
+    // an outbound message, guarded like `void send`.
+    if !args.attendees.is_empty() {
+        crate::service::guard::check_outbound_lists(
+            crate::context::config(),
+            "calendar create",
+            &[crate::output::join_list(&args.attendees).as_deref()],
+        )?;
+    }
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
-    let start = normalize_datetime(&args.start)?;
+    let start = normalize_datetime(&args.start, "--start")?;
     let end = match &args.end {
-        Some(e) => normalize_datetime(e)?,
+        Some(e) => normalize_datetime(e, "--end")?,
         None => {
             let dt = chrono::DateTime::parse_from_rfc3339(&start).map_err(|e| {
                 anyhow::anyhow!("internal error: normalized start time is not valid RFC 3339: {e}")
@@ -21,45 +31,43 @@ pub(super) async fn run_create(args: &CreateEventArgs) -> anyhow::Result<()> {
         }
     };
 
+    let attendees = crate::output::join_list(&args.attendees);
     let params = void_calendar::connector::CreateEventParams {
         title: &args.title,
         description: args.description.as_deref(),
         start: &start,
         end: &end,
         meet: args.meet,
-        attendees: args.attendees.as_deref(),
+        attendees: attendees.as_deref(),
         visibility: args.visibility.as_deref(),
         transparency: args.transparency.as_deref(),
     };
     let event = connector.create_event(&params, &db).await?;
 
-    let formatter = OutputFormatter::new();
-    formatter.print_events(&[event])
+    emit([event])
 }
 
 pub(super) async fn run_search(args: &SearchEventArgs) -> anyhow::Result<()> {
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
-    let time_min = args.from.as_deref().and_then(|d| {
-        chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
-            .ok()
-            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
-            .map(|ndt| ndt.and_utc().to_rfc3339())
-    });
-    let time_max = args.to.as_deref().and_then(|d| {
-        chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
-            .ok()
-            .and_then(|nd| nd.and_hms_opt(23, 59, 59))
-            .map(|ndt| ndt.and_utc().to_rfc3339())
-    });
+    // Whole local days: `--to` is inclusive.
+    let time_min = args
+        .from
+        .as_deref()
+        .map(|d| time_args::range_start(d, "--from").and_then(time_args::ts_to_local_rfc3339))
+        .transpose()?;
+    let time_max = args
+        .to
+        .as_deref()
+        .map(|d| time_args::range_end(d, "--to").and_then(time_args::ts_to_local_rfc3339))
+        .transpose()?;
 
     let events = connector
         .search_events(&args.query, time_min.as_deref(), time_max.as_deref(), &db)
         .await?;
 
-    let formatter = OutputFormatter::new();
-    formatter.print_events(&events)
+    emit(events)
 }
 
 pub(super) async fn run_calendars() -> anyhow::Result<()> {
@@ -76,19 +84,26 @@ pub(super) async fn run_calendars() -> anyhow::Result<()> {
             })
         })
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": items, "error": null }))?
-    );
-    Ok(())
+    emit(items)
 }
 
 pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
+    // The update notifies every existing guest (`sendUpdates=all`), whose
+    // addresses are not known here: no recipient can pass an allow-list.
+    crate::service::guard::check_unknown_recipients(crate::context::config(), "calendar update")?;
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
-    let start = args.start.as_deref().map(normalize_datetime).transpose()?;
-    let end = args.end.as_deref().map(normalize_datetime).transpose()?;
+    let start = args
+        .start
+        .as_deref()
+        .map(|s| normalize_datetime(s, "--start"))
+        .transpose()?;
+    let end = args
+        .end
+        .as_deref()
+        .map(|s| normalize_datetime(s, "--end"))
+        .transpose()?;
 
     let params = void_calendar::connector::UpdateEventParams {
         event_id: &args.event_id,
@@ -103,19 +118,17 @@ pub(super) async fn run_update(args: &UpdateEventArgs) -> anyhow::Result<()> {
     let event = connector.update_event(&params, &db).await?;
 
     eprintln!("Event updated.");
-    let formatter = OutputFormatter::new();
-    formatter.print_events(&[event])
+    emit([event])
 }
 
 pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
-    let valid = ["accepted", "declined", "tentative"];
-    if !valid.contains(&args.status.as_str()) {
-        anyhow::bail!(
-            "Invalid status \"{}\". Must be one of: accepted, declined, tentative.",
-            args.status
-        );
+    // Google mails the response, with its comment, to every guest.
+    if args.comment.is_some() {
+        crate::service::guard::check_unknown_recipients(
+            crate::context::config(),
+            "calendar respond",
+        )?;
     }
-
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
     let db = crate::context::open_db()?;
 
@@ -123,7 +136,7 @@ pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
         .respond_to_event(
             &args.event_id,
             args.email.as_deref(),
-            &args.status,
+            args.status.as_str(),
             args.comment.as_deref(),
             &db,
         )
@@ -131,10 +144,10 @@ pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
 
     eprintln!(
         "Responded \"{}\" to event \"{}\".",
-        args.status, event.title
+        args.status.as_str(),
+        event.title
     );
-    let formatter = OutputFormatter::new();
-    formatter.print_events(&[event])
+    emit([event])
 }
 
 pub(super) async fn run_delete(args: &DeleteEventArgs) -> anyhow::Result<()> {
@@ -143,7 +156,7 @@ pub(super) async fn run_delete(args: &DeleteEventArgs) -> anyhow::Result<()> {
     connector.delete_event(&args.event_id, Some("all")).await?;
 
     eprintln!("Event {} deleted.", args.event_id);
-    Ok(())
+    emit(serde_json::json!({ "id": args.event_id, "deleted": true }))
 }
 
 pub(super) async fn run_availability(args: &AvailabilityArgs) -> anyhow::Result<()> {
@@ -151,7 +164,7 @@ pub(super) async fn run_availability(args: &AvailabilityArgs) -> anyhow::Result<
 
     let emails: Vec<String> = args
         .attendees
-        .split(',')
+        .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
@@ -160,8 +173,8 @@ pub(super) async fn run_availability(args: &AvailabilityArgs) -> anyhow::Result<
         anyhow::bail!("At least one attendee email is required.");
     }
 
-    let time_min = parse_datetime_or_date(&args.from)?;
-    let time_max = parse_datetime_or_date(&args.to)?;
+    let time_min = normalize_datetime(&args.from, "--from")?;
+    let time_max = normalize_datetime(&args.to, "--to")?;
 
     let resp = connector
         .check_availability(&time_min, &time_max, &emails)
@@ -183,9 +196,5 @@ pub(super) async fn run_availability(args: &AvailabilityArgs) -> anyhow::Result<
             data.insert(email.clone(), serde_json::json!({ "busy": cal.busy }));
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "data": data, "error": null }))?
-    );
-    Ok(())
+    emit(data)
 }

@@ -20,11 +20,7 @@ impl CalendarConnector {
     ) -> anyhow::Result<CalendarEvent> {
         let api = self.get_client().await?;
 
-        let cal_id = self
-            .calendar_ids
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("primary");
+        let cal_id = self.default_calendar();
         info!(connection_id = %self.connection_id, title = %params.title, calendar_id = %cal_id, "creating Calendar event");
 
         let attendee_list = build_attendee_list(&self.connection_id, params.attendees);
@@ -40,31 +36,9 @@ impl CalendarConnector {
             .insert_event(cal_id, &request, conference_version, send_notif)
             .await?;
 
-        let event_id = resp.id.as_deref().unwrap_or("new");
-        debug!(connection_id = %self.connection_id, event_id = %event_id, "Calendar event created");
+        debug!(connection_id = %self.connection_id, event_id = ?resp.id, "Calendar event created");
 
-        let cal_event =
-            map_event(&resp, &self.connection_id, cal_id).unwrap_or_else(|| CalendarEvent {
-                id: format!(
-                    "{}-{}",
-                    self.connection_id,
-                    resp.id.as_deref().unwrap_or("new")
-                ),
-                connection_id: self.connection_id.clone(),
-                connector: "calendar".into(),
-                external_id: resp.id.clone().unwrap_or_default(),
-                title: params.title.to_string(),
-                description: params.description.map(|d| d.to_string()),
-                location: None,
-                start_at: 0,
-                end_at: 0,
-                all_day: false,
-                attendees: None,
-                status: Some("confirmed".into()),
-                calendar_name: Some(cal_id.into()),
-                meet_link: None,
-                metadata: None,
-            });
+        let cal_event = stored_event(&resp, &self.connection_id, cal_id)?;
 
         db.upsert_event(&cal_event)?;
         Ok(cal_event)
@@ -76,12 +50,9 @@ impl CalendarConnector {
         db: &Database,
     ) -> anyhow::Result<CalendarEvent> {
         let api = self.get_client().await?;
-        let cal_id = self
-            .calendar_ids
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("primary");
         let event_id = external_event_id(&self.connection_id, params.event_id);
+        let cal_id = self.calendar_of(db, event_id);
+        let cal_id = cal_id.as_str();
         info!(connection_id = %self.connection_id, event_id, "updating Calendar event");
 
         let update = update_request(params);
@@ -89,24 +60,7 @@ impl CalendarConnector {
         let resp = api
             .update_event(cal_id, event_id, &update, params.send_updates)
             .await?;
-        let cal_event =
-            map_event(&resp, &self.connection_id, cal_id).unwrap_or_else(|| CalendarEvent {
-                id: format!("{}-{}", self.connection_id, event_id),
-                connection_id: self.connection_id.clone(),
-                connector: "calendar".into(),
-                external_id: event_id.to_string(),
-                title: params.title.unwrap_or("(updated)").to_string(),
-                description: params.description.map(|s| s.to_string()),
-                location: None,
-                start_at: 0,
-                end_at: 0,
-                all_day: false,
-                attendees: None,
-                status: Some("confirmed".into()),
-                calendar_name: Some(cal_id.into()),
-                meet_link: None,
-                metadata: None,
-            });
+        let cal_event = stored_event(&resp, &self.connection_id, cal_id)?;
         db.upsert_event(&cal_event)?;
         Ok(cal_event)
     }
@@ -117,16 +71,54 @@ impl CalendarConnector {
         send_updates: Option<&str>,
     ) -> anyhow::Result<()> {
         let api = self.get_client().await?;
-        let cal_id = self
-            .calendar_ids
+        let event_id = external_event_id(&self.connection_id, event_id);
+        let store = self.open_store();
+        let cal_id = match &store {
+            Some(db) => self.calendar_of(db, event_id),
+            None => self.default_calendar().to_string(),
+        };
+        info!(connection_id = %self.connection_id, event_id, calendar_id = %cal_id, "deleting Calendar event");
+        api.delete_event(&cal_id, event_id, send_updates).await?;
+        // Drop the local row now instead of waiting for the next poll.
+        if let Some(db) = store {
+            db.delete_event(&self.connection_id, event_id)?;
+        }
+        Ok(())
+    }
+
+    /// The first configured calendar: where new events go.
+    fn default_calendar(&self) -> &str {
+        self.calendar_ids
             .first()
             .map(|s| s.as_str())
-            .unwrap_or("primary");
-        let event_id = external_event_id(&self.connection_id, event_id);
-        info!(connection_id = %self.connection_id, event_id, "deleting Calendar event");
-        api.delete_event(cal_id, event_id, send_updates)
-            .await
-            .map_err(Into::into)
+            .unwrap_or("primary")
+    }
+
+    /// The calendar a stored event was synced from (its `calendar_name`),
+    /// else the default calendar. Updating or deleting an event of a second
+    /// calendar through the first one answers 404.
+    pub(crate) fn calendar_of(&self, db: &Database, event_id: &str) -> String {
+        db.list_events(
+            None,
+            None,
+            Some(&self.connection_id),
+            Some(crate::CONNECTOR_ID),
+            i64::MAX,
+        )
+        .ok()
+        .and_then(|events| {
+            events
+                .into_iter()
+                .find(|e| e.connection_id == self.connection_id && e.external_id == event_id)
+        })
+        .and_then(|e| e.calendar_name)
+        .filter(|c| self.calendar_ids.iter().any(|id| id == c))
+        .unwrap_or_else(|| self.default_calendar().to_string())
+    }
+
+    fn open_store(&self) -> Option<Database> {
+        let path = self.store_path.join("void.db");
+        path.exists().then(|| Database::open(&path).ok()).flatten()
     }
 
     /// RSVP to an event as the calendar owner.
@@ -143,36 +135,26 @@ impl CalendarConnector {
         db: &Database,
     ) -> anyhow::Result<CalendarEvent> {
         let api = self.get_client().await?;
-        let cal_id = self
-            .calendar_ids
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("primary");
         let event_id = external_event_id(&self.connection_id, event_id);
+        let cal_id = self.calendar_of(db, event_id);
+        let cal_id = cal_id.as_str();
         info!(connection_id = %self.connection_id, event_id, status, "responding to Calendar event");
 
-        let (event, resp) =
+        let (_event, resp) =
             respond_with_client(&api, cal_id, event_id, email, status, comment).await?;
-        let cal_event =
-            map_event(&resp, &self.connection_id, cal_id).unwrap_or_else(|| CalendarEvent {
-                id: format!("{}-{}", self.connection_id, event_id),
-                connection_id: self.connection_id.clone(),
-                connector: "calendar".into(),
-                external_id: event_id.to_string(),
-                title: event.summary.unwrap_or_default(),
-                description: None,
-                location: None,
-                start_at: 0,
-                end_at: 0,
-                all_day: false,
-                attendees: None,
-                status: Some("confirmed".into()),
-                calendar_name: Some(cal_id.into()),
-                meet_link: None,
-                metadata: None,
-            });
+        let cal_event = stored_event(&resp, &self.connection_id, cal_id)?;
         db.upsert_event(&cal_event)?;
         Ok(cal_event)
+    }
+
+    /// Bring the local `events` table up to date before a read: one
+    /// `events.list?syncToken=` per configured calendar (bootstrapping any
+    /// calendar that has none). `void calendar` reads only the store, so a
+    /// caller that wants fresh data without waiting for the next background
+    /// poll calls this first. Errors leave the store as it was; the caller
+    /// can still read the (possibly stale) local data.
+    pub async fn refresh(&self, db: &Database) -> anyhow::Result<()> {
+        self.incremental_sync(db).await
     }
 
     pub async fn search_events(
@@ -217,6 +199,17 @@ impl CalendarConnector {
             .await
             .map_err(Into::into)
     }
+}
+
+/// Map Google's answer to a stored event. A 2xx answer without an event id
+/// is not a confirmation: report it instead of inventing a placeholder row.
+fn stored_event(
+    resp: &GoogleCalendarEvent,
+    connection_id: &str,
+    cal_id: &str,
+) -> anyhow::Result<CalendarEvent> {
+    map_event(resp, connection_id, cal_id)
+        .ok_or_else(|| anyhow::anyhow!("Google Calendar answered without an event id"))
 }
 
 /// Build the events.insert body. Optional fields left `None` are not sent.

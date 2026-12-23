@@ -1,9 +1,16 @@
+use std::path::Path;
+
 use clap::Args;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use tracing::info;
+use void_core::config::VoidConfig;
+use void_core::db::Database;
 
-use crate::service::writes::{self, ReplyParams};
+use crate::service::writes::{self, OutboundResult, ReplyParams};
 
-#[derive(Debug, Args)]
+/// `void reply` parameters, also the MCP `reply` tool's.
+#[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 pub struct ReplyArgs {
     /// Message ID to reply to
     pub message_id: String,
@@ -15,44 +22,63 @@ pub struct ReplyArgs {
     pub file: Option<String>,
     /// Reply in thread (Slack) or as quote (WhatsApp)
     #[arg(long)]
+    #[serde(default)]
     pub in_thread: bool,
     /// Append the account's Gmail signature (gmail only).
     /// Pass a body without an existing signature — re-appending doubles it.
     #[arg(long)]
+    #[serde(default)]
     pub signature: bool,
     /// Send-as alias whose signature to use (requires --signature; gmail only).
     #[arg(long, requires = "signature")]
     pub signature_from: Option<String>,
-    /// Cc recipient(s), comma-separated (gmail only)
-    #[arg(long)]
-    pub cc: Option<String>,
-    /// Bcc recipient(s), comma-separated (gmail only)
-    #[arg(long)]
-    pub bcc: Option<String>,
-    /// Schedule for later — "HH:MM", "YYYY-MM-DD HH:MM", or Unix timestamp (Slack only)
-    #[arg(long)]
+    /// Cc recipient(s), repeat or comma-separate (gmail only)
+    #[arg(long, value_delimiter = ',')]
+    #[serde(default, deserialize_with = "crate::output::de_list")]
+    #[schemars(with = "Option<String>", transform = crate::output::no_schema_default)]
+    pub cc: Vec<String>,
+    /// Bcc recipient(s), repeat or comma-separate (gmail only)
+    #[arg(long, value_delimiter = ',')]
+    #[serde(default, deserialize_with = "crate::output::de_list")]
+    #[schemars(with = "Option<String>", transform = crate::output::no_schema_default)]
+    pub bcc: Vec<String>,
+    /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"; Slack only)
+    #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: Option<String>,
+}
+
+impl ReplyArgs {
+    /// Reply (or schedule the reply): the one call behind `void reply` and
+    /// the MCP `reply` tool.
+    pub async fn execute(
+        &self,
+        db: &Database,
+        cfg: &VoidConfig,
+        store_path: &Path,
+    ) -> anyhow::Result<OutboundResult> {
+        let cc = crate::output::join_list(&self.cc);
+        let bcc = crate::output::join_list(&self.bcc);
+        let params = ReplyParams {
+            message_id: &self.message_id,
+            message: &self.message,
+            file: self.file.as_deref(),
+            in_thread: self.in_thread,
+            signature: self.signature,
+            signature_from: self.signature_from.as_deref(),
+            cc: cc.as_deref(),
+            bcc: bcc.as_deref(),
+            at: self.at.as_deref(),
+        };
+        writes::reply(db, cfg, store_path, params).await
+    }
 }
 
 pub async fn run(args: &ReplyArgs) -> anyhow::Result<()> {
     info!(message_id = %args.message_id, "reply");
-    let cfg = crate::context::void_config();
     let db = crate::context::open_db()?;
-    let store_path = crate::context::store_path();
-
-    let params = ReplyParams {
-        message_id: &args.message_id,
-        message: &args.message,
-        file: args.file.as_deref(),
-        in_thread: args.in_thread,
-        signature: args.signature,
-        signature_from: args.signature_from.as_deref(),
-        cc: args.cc.as_deref(),
-        bcc: args.bcc.as_deref(),
-        at: args.at.as_deref(),
-    };
-
-    let result = writes::reply(&db, cfg, &store_path, params).await?;
+    let result = args
+        .execute(&db, crate::context::config(), &crate::context::store_path())
+        .await?;
 
     if let Some(post_at) = result.scheduled_at {
         let dt = writes::format_scheduled_at(post_at);
@@ -60,7 +86,10 @@ pub async fn run(args: &ReplyArgs) -> anyhow::Result<()> {
     } else {
         eprintln!("Reply sent (id: {})", result.id);
     }
-    Ok(())
+    crate::output::emit(crate::output::outbound_data(
+        &result.id,
+        result.scheduled_at,
+    ))
 }
 
 #[cfg(test)]

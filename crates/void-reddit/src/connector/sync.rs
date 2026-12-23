@@ -1,11 +1,16 @@
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
+use void_core::poll::{run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
 use void_core::progress::BackfillProgress;
+
+/// sync_state key: time of the last complete poll (absent until the first).
+const LAST_SYNC_KEY: &str = "reddit_last_sync";
 
 use crate::api::{sanitize_subreddit, RedditClient, RedditComment, RedditPost};
 
@@ -13,95 +18,42 @@ const REDDIT_BASE: &str = "https://www.reddit.com";
 const POSTS_PER_SUBREDDIT: u32 = 100;
 const COMMENT_FETCH_DELAY: Duration = Duration::from_millis(1100);
 
-/// Wall-clock threshold to detect hibernation gaps (same rationale as Gmail/Slack/HN).
-const IDLE_THRESHOLD: Duration = Duration::from_secs(3 * 60);
+/// What one Reddit connection follows.
+pub(super) struct Subscriptions<'a> {
+    pub connection_id: &'a str,
+    pub subreddits: &'a [String],
+    pub keywords: &'a [String],
+    pub min_score: u32,
+    /// Comments are synced only with a user token (commenting enabled).
+    pub comment_sync_enabled: bool,
+}
 
-#[allow(clippy::too_many_arguments)]
+/// Poll Reddit every `poll_interval_secs` on the shared loop
+/// (`void_core::poll`).
 pub(super) async fn run_sync(
     db: &Arc<Database>,
-    connection_id: &str,
-    client_id: &str,
-    client_secret: &str,
-    refresh_token: Option<&str>,
-    subreddits: &[String],
-    keywords: &[String],
-    min_score: u32,
+    client: &RedditClient,
+    subs: &Subscriptions<'_>,
     poll_interval_secs: u64,
+    health: PollHealth,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let client = RedditClient::with_refresh_token(
-        client_id,
-        client_secret,
-        refresh_token.map(str::to_string),
-    );
-    let comment_sync_enabled = refresh_token.is_some();
-
-    for subreddit in subreddits {
-        ensure_subreddit_conversation(db, connection_id, subreddit)?;
-    }
-
-    info!(connection_id, "running initial Reddit sync");
-    if let Err(e) = poll_subreddits(
-        &client,
-        db,
-        connection_id,
-        subreddits,
-        keywords,
-        min_score,
-        comment_sync_enabled,
-        &cancel,
-        true,
+    let connection_id = subs.connection_id;
+    let spec = PollSpec::new(
+        format!("reddit:{connection_id}"),
+        Duration::from_secs(poll_interval_secs),
     )
-    .await
-    {
-        error!(connection_id, error = %e, "initial Reddit sync failed");
-    }
-
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs));
-    interval.tick().await;
-    let mut last_poll = SystemTime::now();
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                info!(connection_id, "Reddit sync cancelled");
-                break;
-            }
-            _ = interval.tick() => {
-                let elapsed = last_poll.elapsed().unwrap_or_default();
-                if elapsed > IDLE_THRESHOLD {
-                    warn!(
-                        connection_id,
-                        idle_secs = elapsed.as_secs(),
-                        "Reddit sync was idle, catching up"
-                    );
-                    void_core::status!(
-                        "[reddit:{connection_id}] sync idle for {}s, catching up",
-                        elapsed.as_secs(),
-                    );
-                } else {
-                    info!(connection_id, "polling Reddit");
-                }
-                if let Err(e) = poll_subreddits(
-                    &client,
-                    db,
-                    connection_id,
-                    subreddits,
-                    keywords,
-                    min_score,
-                    comment_sync_enabled,
-                    &cancel,
-                    elapsed > IDLE_THRESHOLD,
-                )
-                .await
-                {
-                    error!(connection_id, error = %e, "Reddit poll error");
-                }
-                last_poll = SystemTime::now();
-            }
+    .persist_in(Arc::clone(db), connection_id);
+    run_polling(spec, cancel, health, |ctx: PollContext| async move {
+        if ctx.catching_up {
+            info!(connection_id, "Reddit sync catching up");
+        } else {
+            info!(connection_id, "polling Reddit");
         }
-    }
-    Ok(())
+        poll_subreddits(client, db, subs, &ctx.cancel, ctx.catching_up).await?;
+        Ok(PollOutcome::Continue)
+    })
+    .await
 }
 
 fn ensure_subreddit_conversation(
@@ -127,18 +79,43 @@ fn ensure_subreddit_conversation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn poll_subreddits(
+/// One Reddit poll: store the matching hot posts (and comments) of every subreddit.
+///
+/// The first poll of a connection stores what is already there (history,
+/// not news): it runs inside `without_hooks` so no `new_message` hook fires
+/// for it (CORE-04).
+pub(super) async fn poll_subreddits(
     client: &RedditClient,
     db: &Arc<Database>,
-    connection_id: &str,
-    subreddits: &[String],
-    keywords: &[String],
-    min_score: u32,
-    comment_sync_enabled: bool,
+    subs: &Subscriptions<'_>,
     cancel: &CancellationToken,
     show_progress: bool,
 ) -> anyhow::Result<()> {
+    let first_run = db
+        .get_sync_state(subs.connection_id, LAST_SYNC_KEY)?
+        .is_none();
+    let poll = poll_subreddits_stored(client, db, subs, cancel, show_progress);
+    if first_run {
+        void_core::hooks::without_hooks(poll).await
+    } else {
+        poll.await
+    }
+}
+
+async fn poll_subreddits_stored(
+    client: &RedditClient,
+    db: &Arc<Database>,
+    subs: &Subscriptions<'_>,
+    cancel: &CancellationToken,
+    show_progress: bool,
+) -> anyhow::Result<()> {
+    let Subscriptions {
+        connection_id,
+        subreddits,
+        keywords,
+        min_score,
+        comment_sync_enabled,
+    } = *subs;
     if subreddits.is_empty() {
         warn!(connection_id, "no subreddits configured, skipping poll");
         return Ok(());
@@ -149,6 +126,8 @@ async fn poll_subreddits(
             .with_secondary("ingested")
     });
 
+    let (mut fetched, mut failed) = (0usize, 0usize);
+    let mut last_error: Option<anyhow::Error> = None;
     for subreddit in subreddits {
         if cancel.is_cancelled() {
             break;
@@ -157,14 +136,20 @@ async fn poll_subreddits(
         let sub = sanitize_subreddit(subreddit);
         let conv_id = format!("{connection_id}-{sub}");
 
+        fetched += 1;
         let posts = match client.subreddit_hot(&sub, POSTS_PER_SUBREDDIT).await {
             Ok(posts) => posts,
             Err(e) => {
                 warn!(subreddit = %sub, error = %e, "failed to fetch subreddit posts");
+                last_error = Some(e);
+                failed += 1;
                 continue;
             }
         };
 
+        let seen_key = format!("{SEEN_KEY_PREFIX}{sub}");
+        let previously_seen = load_ids(db, connection_id, &seen_key)?;
+        let mut seen = HashSet::new();
         for post in posts {
             if cancel.is_cancelled() {
                 break;
@@ -175,7 +160,10 @@ async fn poll_subreddits(
             }
 
             let external_id = format!("reddit_{connection_id}_{}", post.id);
-            let already_exists = db.message_exists(connection_id, &external_id)?;
+            // Stored by an earlier poll, even if retention deleted the row
+            // since: a long-lived "hot" post must not come back as new daily.
+            let already_exists = previously_seen.contains(&post.id)
+                || db.message_exists(connection_id, &external_id)?;
 
             if !already_exists {
                 if !matches_filters(&post, keywords, min_score) {
@@ -183,6 +171,9 @@ async fn poll_subreddits(
                 }
 
                 let msg = build_message(&post, connection_id, &conv_id, &sub);
+                // Re-asserted before every insert: the daily retention prune
+                // deletes a conversation left empty.
+                ensure_subreddit_conversation(db, connection_id, &sub)?;
                 db.upsert_message(&msg)?;
 
                 let when_str = chrono::DateTime::from_timestamp(msg.timestamp, 0)
@@ -197,14 +188,23 @@ async fn poll_subreddits(
                 }
             }
 
+            seen.insert(post.id.clone());
+
             if comment_sync_enabled
                 && (already_exists || matches_filters(&post, keywords, min_score))
             {
-                if let Err(e) = sync_post_comments(client, db, connection_id, &post, &sub).await {
-                    warn!(post_id = %post.id, error = %e, "failed to sync Reddit post comments");
+                match sync_post_comments(client, db, connection_id, &post, &sub).await {
+                    Ok(false) => {}
+                    Ok(true) => tokio::time::sleep(COMMENT_FETCH_DELAY).await,
+                    Err(e) => {
+                        warn!(post_id = %post.id, error = %e, "failed to sync Reddit post comments");
+                        tokio::time::sleep(COMMENT_FETCH_DELAY).await;
+                    }
                 }
-                tokio::time::sleep(COMMENT_FETCH_DELAY).await;
             }
+        }
+        if !cancel.is_cancelled() {
+            save_ids(db, connection_id, &seen_key, &seen)?;
         }
     }
 
@@ -212,10 +212,17 @@ async fn poll_subreddits(
         p.finish();
     }
 
+    // One failing subreddit is skipped; all of them failing is a failed poll.
+    if let Some(e) = last_error {
+        if failed == fetched {
+            return Err(e.context("every subreddit fetch failed"));
+        }
+    }
+
     if !cancel.is_cancelled() {
         db.set_sync_state(
             connection_id,
-            "reddit_last_sync",
+            LAST_SYNC_KEY,
             &chrono::Utc::now().timestamp().to_string(),
         )?;
     }
@@ -223,23 +230,68 @@ async fn poll_subreddits(
     Ok(())
 }
 
+/// Per-thread state: the comment count when the thread was last read, and
+/// the comment ids already stored.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ThreadState {
+    num_comments: Option<u32>,
+    seen: HashSet<String>,
+}
+
+impl ThreadState {
+    fn load(db: &Database, connection_id: &str, key: &str) -> anyhow::Result<Option<Self>> {
+        Ok(db.get_sync_state(connection_id, key)?.map(|raw| {
+            serde_json::from_str::<ThreadState>(&raw)
+                // Written before the comment count was kept: ids only.
+                .or_else(|_| {
+                    serde_json::from_str::<HashSet<String>>(&raw).map(|seen| ThreadState {
+                        num_comments: None,
+                        seen,
+                    })
+                })
+                .unwrap_or_default()
+        }))
+    }
+}
+
+/// Sync the comments of one post. Returns whether the comment tree was
+/// downloaded: an unchanged `num_comments` (from the listing) skips the
+/// request, the database writes and the pacing sleep.
 async fn sync_post_comments(
     client: &RedditClient,
     db: &Arc<Database>,
     connection_id: &str,
     post: &RedditPost,
     subreddit: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let thread_key = format!("{THREAD_KEY_PREFIX}{}", post.id);
+    let state = ThreadState::load(db, connection_id, &thread_key)?;
+    if let (Some(state), Some(count)) = (&state, post.num_comments) {
+        if state.num_comments == Some(count) {
+            return Ok(false);
+        }
+    }
+
     let (thread_conv, post_body_msg) =
         build_post_thread_conversation(post, connection_id, subreddit);
     db.upsert_conversation(&thread_conv)?;
-    db.upsert_message(&post_body_msg)?;
+    // The post body is stored once per thread: after retention deleted it,
+    // it must not come back as a new message. It repeats the post message of
+    // the subreddit, which already fired the hooks: stored quietly.
+    if state.is_none() {
+        void_core::hooks::without_hooks_sync(|| db.upsert_message(&post_body_msg))?;
+    }
+    let previously_seen = state.map(|s| s.seen).unwrap_or_default();
 
     let (_, comments) = client.get_post_comments(&post.id, "new", 200, 3).await?;
 
+    let mut seen = HashSet::new();
     for comment in comments {
+        seen.insert(comment.id.clone());
         let external_id = format!("reddit_{connection_id}_comment_{}", comment.id);
-        if db.message_exists(connection_id, &external_id)? {
+        if previously_seen.contains(&comment.id)
+            || db.message_exists(connection_id, &external_id)?
+        {
             continue;
         }
         let msg = build_comment_message(
@@ -251,7 +303,36 @@ async fn sync_post_comments(
         );
         db.upsert_message(&msg)?;
     }
+    let state = ThreadState {
+        num_comments: post.num_comments,
+        seen,
+    };
+    db.set_sync_state(connection_id, &thread_key, &serde_json::to_string(&state)?)?;
 
+    Ok(true)
+}
+
+/// sync_state key prefix: post ids of a subreddit stored by the last poll.
+const SEEN_KEY_PREFIX: &str = "reddit_seen_";
+/// sync_state key prefix: comment ids of a post thread already stored.
+const THREAD_KEY_PREFIX: &str = "reddit_thread_";
+
+fn load_ids(db: &Database, connection_id: &str, key: &str) -> anyhow::Result<HashSet<String>> {
+    Ok(db
+        .get_sync_state(connection_id, key)?
+        .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+        .unwrap_or_default())
+}
+
+fn save_ids(
+    db: &Database,
+    connection_id: &str,
+    key: &str,
+    ids: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let mut ids: Vec<&String> = ids.iter().collect();
+    ids.sort();
+    db.set_sync_state(connection_id, key, &serde_json::to_string(&ids)?)?;
     Ok(())
 }
 
@@ -321,29 +402,23 @@ pub(crate) fn build_post_body_message(
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
     Message {
-        id: conv_id.to_string(),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "reddit".to_string(),
-        external_id: format!("reddit_{connection_id}_postbody_{post_id}"),
         sender: author.to_string(),
         sender_name: Some(author.to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp,
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(serde_json::json!({
             "reddit_id": post_id,
             "subreddit": subreddit,
             "permalink": reddit_url,
             "source": "reddit_post_body",
         })),
-        context_id: None,
-        context: None,
+        ..Message::new(
+            "reddit",
+            connection_id,
+            conv_id,
+            conv_id,
+            format!("reddit_{connection_id}_postbody_{post_id}"),
+        )
     }
 }
 
@@ -363,21 +438,10 @@ pub(crate) fn build_comment_message(
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
     Message {
-        id: format!("{connection_id}-comment-{}", comment.id),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "reddit".to_string(),
-        external_id: format!("reddit_{connection_id}_comment_{}", comment.id),
         sender: author.to_string(),
         sender_name: Some(author.to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp,
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(serde_json::json!({
             "reddit_id": comment.id,
             "post_id": post_id,
@@ -387,8 +451,13 @@ pub(crate) fn build_comment_message(
             "depth": comment.depth,
             "source": "reddit_comment",
         })),
-        context_id: None,
-        context: None,
+        ..Message::new(
+            "reddit",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-comment-{}", comment.id),
+            format!("reddit_{connection_id}_comment_{}", comment.id),
+        )
     }
 }
 
@@ -448,24 +517,190 @@ pub(crate) fn build_message(
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
     Message {
-        id: format!("{connection_id}-{post_id}"),
-        conversation_id: conv_id.to_string(),
-        connection_id: connection_id.to_string(),
-        connector: "reddit".to_string(),
-        external_id: format!("reddit_{connection_id}_{post_id}"),
         sender: author.to_string(),
         sender_name: Some(author.to_string()),
-        sender_avatar_url: None,
         body: Some(body),
         timestamp,
-        synced_at: Some(chrono::Utc::now().timestamp()),
-        is_archived: false,
-        is_saved: false,
-        reply_to_id: None,
-        media_type: None,
         metadata: Some(metadata),
-        context_id: None,
-        context: None,
+        ..Message::new(
+            "reddit",
+            connection_id,
+            conv_id,
+            format!("{connection_id}-{post_id}"),
+            format!("reddit_{connection_id}_{post_id}"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) fn post_json(id: &str, title: &str, created: i64) -> serde_json::Value {
+        serde_json::json!({"kind": "t3", "data": {
+            "id": id, "title": title, "author": "alice", "score": 50,
+            "permalink": format!("/r/rust/comments/{id}/x/"), "num_comments": 0,
+            "created_utc": created as f64, "subreddit": "rust"
+        }})
+    }
+
+    pub(super) async fn reddit_server(posts: Vec<serde_json::Value>) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok", "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/r/rust/hot"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "children": posts }
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    pub(super) fn client(server: &MockServer) -> RedditClient {
+        RedditClient::with_bases("id", "secret", None, &server.uri(), &server.uri())
+    }
+
+    pub(super) fn subs(subreddits: &[String]) -> Subscriptions<'_> {
+        Subscriptions {
+            connection_id: "rd",
+            subreddits,
+            keywords: &[],
+            min_score: 0,
+            comment_sync_enabled: false,
+        }
+    }
+
+    /// CORE-04: the first poll stores the current hot posts without firing
+    /// hooks; a post that appears later fires one.
+    #[tokio::test]
+    async fn the_first_poll_is_stored_without_hooks() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let subreddits = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+        let now = chrono::Utc::now().timestamp();
+
+        let server = reddit_server(vec![post_json("p1", "Old", now)]).await;
+        poll_subreddits(&client(&server), &db, &subs(&subreddits), &cancel, false)
+            .await
+            .unwrap();
+        assert!(runs.settled_runs().await.is_empty());
+
+        let server = reddit_server(vec![
+            post_json("p1", "Old", now),
+            post_json("p2", "New", now),
+        ])
+        .await;
+        poll_subreddits(&client(&server), &db, &subs(&subreddits), &cancel, false)
+            .await
+            .unwrap();
+        assert_eq!(runs.settled_runs().await, vec!["rd-p2".to_string()]);
+    }
+
+    /// POLL-02: a hot post older than the retention window, and its
+    /// comments, are not inserted (and notified) again after the prune.
+    #[tokio::test]
+    async fn a_pruned_hot_post_and_its_comments_are_not_inserted_again() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let subreddits = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+        let old = chrono::Utc::now().timestamp() - 40 * 86_400;
+        let server = reddit_server(vec![post_json("p1", "Pinned", old)]).await;
+        Mock::given(method("GET"))
+            .and(path("/comments/p1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"data": {"children": [post_json("p1", "Pinned", old)]}},
+                {"data": {"children": [{"kind": "t1", "data": {
+                    "id": "c1", "author": "bob", "body": "hi", "created_utc": old as f64
+                }}]}}
+            ])))
+            .mount(&server)
+            .await;
+        let mut with_comments = subs(&subreddits);
+        with_comments.comment_sync_enabled = true;
+
+        poll_subreddits(&client(&server), &db, &with_comments, &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("rd", "reddit_rd_p1").unwrap());
+        assert!(db.message_exists("rd", "reddit_rd_comment_c1").unwrap());
+        assert!(db.message_exists("rd", "reddit_rd_postbody_p1").unwrap());
+
+        db.prune_messages_before(i64::MAX).unwrap();
+        poll_subreddits(&client(&server), &db, &with_comments, &cancel, false)
+            .await
+            .unwrap();
+        assert!(!db.message_exists("rd", "reddit_rd_p1").unwrap());
+        assert!(!db.message_exists("rd", "reddit_rd_comment_c1").unwrap());
+        assert!(!db.message_exists("rd", "reddit_rd_postbody_p1").unwrap());
+    }
+
+    /// POLL-15: the comment tree of a post whose comment count did not
+    /// change is not downloaded again, and its post-body row fires no hook.
+    #[tokio::test]
+    async fn comments_of_an_unchanged_post_are_not_fetched_again() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.set_sync_state("rd", LAST_SYNC_KEY, "1").unwrap();
+        let (runner, runs) = void_core::test_fixtures::hooks::counting_hook_runner();
+        db.set_hook_runner(runner);
+        let subreddits = vec!["rust".to_string()];
+        let now = chrono::Utc::now().timestamp();
+        let server = reddit_server(vec![post_json("p1", "Post", now)]).await;
+        Mock::given(method("GET"))
+            .and(path("/comments/p1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"data": {"children": [post_json("p1", "Post", now)]}},
+                {"data": {"children": []}}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut with_comments = subs(&subreddits);
+        with_comments.comment_sync_enabled = true;
+        let cancel = CancellationToken::new();
+
+        for _ in 0..2 {
+            poll_subreddits(&client(&server), &db, &with_comments, &cancel, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            runs.settled_runs().await,
+            vec!["rd-p1".to_string()],
+            "the post fires once, its post-body copy does not"
+        );
+    }
+
+    /// POLL-01: the retention prune deletes the empty subreddit conversation;
+    /// the next post must still be stored.
+    #[tokio::test]
+    async fn a_post_after_the_retention_prune_is_still_stored() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let subreddits = vec!["rust".to_string()];
+        let cancel = CancellationToken::new();
+        let now = chrono::Utc::now().timestamp();
+
+        let server = reddit_server(vec![post_json("p1", "First", now)]).await;
+        poll_subreddits(&client(&server), &db, &subs(&subreddits), &cancel, false)
+            .await
+            .unwrap();
+        db.prune_messages_before(i64::MAX).unwrap();
+
+        let server = reddit_server(vec![post_json("p2", "Second", now)]).await;
+        poll_subreddits(&client(&server), &db, &subs(&subreddits), &cancel, false)
+            .await
+            .unwrap();
+        assert!(db.message_exists("rd", "reddit_rd_p2").unwrap());
     }
 }
 

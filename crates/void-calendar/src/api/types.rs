@@ -41,6 +41,20 @@ pub struct GoogleCalendarEvent {
     pub visibility: Option<String>,
     #[serde(default)]
     pub transparency: Option<String>,
+    /// RRULE/EXDATE lines: set only on the master event of a recurring series.
+    #[serde(default)]
+    pub recurrence: Option<Vec<String>>,
+    /// On an instance of a recurring series: the id of its master event.
+    #[serde(default)]
+    pub recurring_event_id: Option<String>,
+}
+
+impl GoogleCalendarEvent {
+    /// Whether this is the master of a recurring series rather than one
+    /// occurrence. The store only holds occurrences.
+    pub fn is_recurring_master(&self) -> bool {
+        self.recurrence.as_ref().is_some_and(|r| !r.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,14 +64,27 @@ pub struct EventDateTime {
     pub date: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// One guest of an event, as Google returns it.
+///
+/// Every field Google sends is kept (`extra`: `displayName`, `optional`,
+/// `resource`, `additionalGuests`, `comment`, `organizer`, …) and sent back
+/// unchanged by an RSVP: a PATCH of `attendees` replaces the whole list, so a
+/// field that is not echoed would be dropped from other guests.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct EventAttendee {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    #[serde(rename = "responseStatus")]
+    #[serde(
+        rename = "responseStatus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub response_status: Option<String>,
     /// Set by Google on the attendee entry that is the authenticated user.
-    #[serde(rename = "self", default)]
+    #[serde(rename = "self", default, skip_serializing_if = "Option::is_none")]
     pub is_self: Option<bool>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,21 +165,11 @@ pub struct UpdateEventRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<EventDateTimeRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub attendees: Option<Vec<AttendeeResponseRequest>>,
+    pub attendees: Option<Vec<EventAttendee>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transparency: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttendeeResponseRequest {
-    pub email: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub response_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -185,4 +202,39 @@ pub struct CreateConferenceRequest {
 pub struct ConferenceSolutionKey {
     #[serde(rename = "type")]
     pub key_type: String,
+}
+
+// -- Push notification channels (`events.watch`) --
+
+/// Body of an `events.watch` request.
+#[derive(Debug, Serialize)]
+pub struct WatchRequest<'a> {
+    pub id: &'a str,
+    #[serde(rename = "type")]
+    pub kind: &'a str,
+    pub address: &'a str,
+    pub token: &'a str,
+}
+
+/// A notification channel as returned by `events.watch`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchChannel {
+    pub id: Option<String>,
+    pub resource_id: Option<String>,
+    /// Expiry in Unix milliseconds. Google documents it as a string holding
+    /// a number (`"1426325213000"`); a JSON number is accepted too.
+    #[serde(default, deserialize_with = "millis_string_or_number")]
+    pub expiration: Option<i64>,
+}
+
+fn millis_string_or_number<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<serde_json::Value>::deserialize(d)? {
+        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        _ => None,
+    })
 }

@@ -13,16 +13,11 @@ inventory::submit! {
         aliases: &["whatsapp", "wa"],
         menu_label: "WhatsApp",
         badge: "WA",
-        default_poll_interval_secs: None,
         reply_id_style: ReplyIdStyle::ConvMsg,
-        supports_scheduling: false,
-        uses_daemon_rpc: true,
-        prompt_token_reauth: false,
         session_files,
         build,
         setup,
-        parse_settings,
-        show_config,
+        ..ConnectorPlugin::DEFAULTS
     }
 }
 
@@ -62,12 +57,4 @@ fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::
         ctx.store_path,
         ctx.add_only,
     ))
-}
-
-fn parse_settings(_table: &toml::Table) -> anyhow::Result<()> {
-    Ok(())
-}
-
-fn show_config(_table: &toml::Table, _out: &mut dyn std::fmt::Write) -> std::fmt::Result {
-    Ok(())
 }

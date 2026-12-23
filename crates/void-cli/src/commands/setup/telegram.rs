@@ -3,8 +3,8 @@ use std::path::Path;
 use void_core::config::{empty_settings, ConnectionConfig, VoidConfig};
 use void_core::models::ConnectorType;
 
-use super::auth::{authenticate_connection, pick_connector_action, ConnectorAction};
-use super::prompt::{confirm_default_yes, prompt_default};
+use super::auth::{authenticate_connection, begin_setup, finish_setup, prompt_connection_id};
+use super::prompt::confirm_default_yes;
 
 pub(crate) async fn setup_telegram(
     cfg: &mut VoidConfig,
@@ -17,27 +17,11 @@ pub(crate) async fn setup_telegram(
     eprintln!("No credentials or API keys needed.");
 
     let tg_type = ConnectorType::from_static(void_telegram::CONNECTOR_ID);
-    if !add_only {
-        let existing: Vec<usize> = cfg
-            .connections
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.connector_type == tg_type)
-            .map(|(i, _)| i)
-            .collect();
+    let Some(slot) = begin_setup(cfg, tg_type, "Telegram", add_only)? else {
+        return Ok(());
+    };
 
-        let action = pick_connector_action("Telegram", &existing, cfg);
-        match action {
-            ConnectorAction::Skip => return Ok(()),
-            ConnectorAction::Keep => return Ok(()),
-            ConnectorAction::Replace(idx) => {
-                cfg.connections.remove(idx);
-            }
-            ConnectorAction::Add => {}
-        }
-    }
-
-    let connection_id = prompt_default("\nAccount name", "telegram");
+    let connection_id = prompt_connection_id(cfg, &slot, "\nAccount name", "telegram")?;
 
     let connection = ConnectionConfig {
         id: connection_id.clone(),
@@ -53,7 +37,7 @@ pub(crate) async fn setup_telegram(
     eprintln!("then scan the code.");
     eprintln!();
 
-    if confirm_default_yes("Pair now?") {
+    if confirm_default_yes("Pair now?")? {
         match authenticate_connection(&connection, store_path).await {
             Ok(()) => eprintln!("  ✓ Telegram paired successfully."),
             Err(e) => {
@@ -65,6 +49,6 @@ pub(crate) async fn setup_telegram(
         eprintln!("  You can pair later with: void setup");
     }
 
-    cfg.connections.push(connection);
+    finish_setup(cfg, slot, connection);
     Ok(())
 }
