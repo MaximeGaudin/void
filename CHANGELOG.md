@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Slack** — the edit of an old message that is not in void any more no longer brings it back to the inbox, with hooks, as a new message.
 - **Slack** — deleting a message that has replies removes it from void too.
 - **Slack** — the first reply to a message, sent while the daemon was stopped, is no longer missed. Edits, reactions and deletions of the two days before the last message read are picked up too.
+- **Slack** — a file that cannot be downloaded is given up after five attempts, also when its message is synced again in between.
 
 ## [1.6.0] - 2026-12-23
 

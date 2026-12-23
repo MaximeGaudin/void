@@ -192,3 +192,20 @@ fn concurrent_reactions_are_all_stored() {
     db.upsert_message(&resync).unwrap();
     assert_eq!(reaction(&db)["count"], 8, "read before the reactions");
 }
+
+/// CH-27: a message synced again keeps count of the failed downloads.
+#[test]
+fn a_resync_keeps_the_state_of_downloads() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "test-slack", "x"))
+        .unwrap();
+    let mut m = make_message("m", "c", "test-slack", "x", 1);
+    let state = serde_json::json!({"id": "F1", "download_attempts": 3,
+        "download_skipped": true, "download_skip_reason": "failed"});
+    m.metadata = Some(serde_json::json!({ "files": [state] }));
+    db.upsert_message(&m).unwrap();
+    m.metadata = Some(serde_json::json!({"files": [{"id": "F1"}]}));
+    db.upsert_message(&m).unwrap();
+    let stored = db.get_message("m").unwrap().unwrap().metadata.unwrap();
+    assert_eq!(stored["files"][0], state);
+}
