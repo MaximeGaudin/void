@@ -19,6 +19,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP, hooks** — a command run for an agent through the MCP `run` tool or from a container is stopped when it prints more than 64 MB. All of it was kept in memory, that of the sync daemon for a container.
 - **Send, reply, forward** — `--cc`, `--bcc`, `--signature`, `--signature-from` and `--subject` are an error on services that do not have them (`--subject` is for Gmail and ntfy), before anything is sent. They were ignored and the message left without them. The MCP tools do the same.
 - **MCP** — `mute` changes nothing when one of its targets matches no conversation, as `void mute` does; it muted the others.
+- **Sync** — checking the pictures of WhatsApp, Reddit and iMessage contacts takes one read of the messages, not one per contact.
+- **Slack, Telegram** — the text of messages is no longer written to the log of the daemon, as for WhatsApp. `-v` still shows the beginning of each message.
+- **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
+- **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).
+- **Messages** — the size of files is checked against the limit of the service before anything is sent, and the error gives the limit (#229).
+- **Gmail** — an attachment has the MIME type of its file name, not `application/octet-stream` (#229).
+- **Telegram** — an image over 10 MB is sent as a document, because Telegram refuses it as a photo (#229).
+- **Hooks** — a command that sends several messages counts for as many changes in `max_actions` (#229).
+- **LinkedIn** — your own direct messages and comments, sent from void, linkedin.com or your phone, no longer run `new_message` hooks (#226). They did, as void could not tell them from those of others.
+- **Search** — double quotes in a query make an exact phrase (`'"weekly report"'`); they were ignored (#231).
+- **Search** — accents no longer matter when the query is searched in the names of conversations (#231).
+- **MCP** — in remote store mode, a message archived through the `run` tool leaves the `inbox` tool at once. It could stay for 30 seconds.
+- **Setup** — "Edit config file" also keeps a `config.toml` that is a symbolic link.
+- **Send** — `--to "#name"` finds the conversation even when more than ten others have a name that contains it, and is an error when several conversations of the account have exactly that name: void sent to the most recent one without a word.
+- **Sync daemon** — stopping, or applying a change of `config.toml`, no longer waits ten seconds for the check of a service that does not answer.
+- **Sync** — `--allow-broken` also starts when every connection fails its check, for example at a boot without network, and syncs each one once it works.
+- **Snooze** — a snoozed Slack message that gets a first reply in a thread comes back, at once if the thread is in the inbox. Its snooze ended without it, and the message stayed archived.
+- **WhatsApp** — a muted contact whose two conversations are merged stays muted; the next start of the daemon showed it again. `void unmute` works on it too.
 
 ### Fixed
 
@@ -52,7 +70,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — a sync daemon that starts while `void hook test` prepares its container no longer removes it.
 - **Hooks** — stopping the daemon, or Ctrl+C on `void hook test`, also interrupts a run whose container is being prepared, and the run is logged as interrupted even when the container runtime is slow to answer.
 - **Hooks** — the value of a variable given to a container (`env`) is also hidden in the hook log when it has quotes or new lines, such as a JSON key, and in the daemon log when the agent puts it in the name of a host.
-- **WhatsApp** — messages edited or deleted for everyone after they were received are updated or deleted in the store too. A group message deleted by an admin is deleted once WhatsApp confirms that they are an admin.
 - **WhatsApp** — the text sent with a document (`--file` and `--message`) is no longer lost: it is the document's caption. With an audio file, which cannot have one, it follows as a second message.
 - **Sync** — when a send, reply, forward or reaction through the daemon fails, the error says why, as it does without the daemon.
 - **WhatsApp** — without the daemon, a second send, reply, reaction or download from the same `void mcp` no longer fails with "WhatsApp disconnected before connecting". The connection is closed after each one, so it cannot disturb a daemon started later.
@@ -83,13 +100,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Documentation** — the examples of `void send` for WhatsApp and Telegram used a name as recipient: WhatsApp refuses it, and Telegram takes it for a public username, maybe that of a stranger. They now use a number and `--to "#name"`, which sends to the conversation of that name.
 - **Connections** — the error for a `--connection` that does not exist names it, instead of saying that no connection of the service is configured.
 - **Doctor** — `void doctor` shows the last successful poll of each polled connection, and the error while polls fail, as the documentation said; the MCP tool `health` has them in `last_poll`.
-
-### Changed
-
-- **Sync** — checking the pictures of WhatsApp, Reddit and iMessage contacts takes one read of the messages, not one per contact.
-
-### Fixed
-
 - **Snooze** — a snoozed message older than `retention_days` is no longer deleted before it comes back. A Gmail mail older than 15 days was lost as soon as it was snoozed. It is kept until `retention_days` after its return.
 - **Snooze** — deleting a snoozed message on Slack or Telegram removes its snooze from `void snooze list`, and a message whose id changed can be unsnoozed.
 - **Setup** — renaming a connection keeps the pictures of its contacts and, for WhatsApp, which ids are the same person: such a contact could get a second conversation.
@@ -104,8 +114,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sync daemon** — lines logged while the log is copied to `<log>.1` are no longer lost.
 - **Remote store** — `void config get` and the like show a change made just before with `void config add`, `set`... They showed the former value for up to 5 minutes.
 - **Remote store** — `void --store <other> inbox` no longer makes the next commands read the other store, and an archive made while another command refreshes the snapshot shows at once.
-### Fixed
-
 - **LinkedIn** — with Unipile, a message or comment that was sent is no longer reported as failed when the answer cannot be read; a timeout or a server error now says that it may have been sent, so that it is not sent twice.
 - **LinkedIn** — without Unipile, downloading many old pictures stays within the limits of downloads.
 - **LinkedIn** — `void doctor` no longer reports a failure when a long first sync without Unipile reaches void's own hourly or daily limit.
@@ -128,13 +136,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **LinkedIn** — without Unipile, `void setup` refuses to re-authenticate a connection with another LinkedIn account, which mixed the messages of both in one connection. Add a connection with another name instead.
 - **LinkedIn** — without Unipile, after `linkedin_backfill_days` was raised, a new message in an old conversation no longer runs `new_message` hooks for the older messages read with it.
 - **Slack** — `void setup` asks for the user scope `files:read`, which Slack requires to download files. If your Slack app does not have it, add it and reinstall the app: see [Files](docs/connectors.md#files).
-
-### Changed
-
-- **Slack, Telegram** — the text of messages is no longer written to the log of the daemon, as for WhatsApp. `-v` still shows the beginning of each message.
-
-### Fixed
-
 - **Slack** — messages sent while the connection was down (sleep, network change, daemon started offline) are read once Slack is reachable again. The catch-up ran before the network was back, failed, and was not tried again.
 - **Slack** — when the daemon started without network, your own messages were taken for those of others until it was restarted, and hooks ran on them.
 - **Slack** — `void conversations` moves a channel up as soon as a message arrives, instead of at the next catch-up.
@@ -146,7 +147,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Slack** — old replies of a thread that is still active no longer come back to the inbox after `retention_days` deleted them, when nothing else was posted in the conversation since.
 - **Slack** — when one conversation can never be read, messages received while the daemon was stopped fire hooks again in the others. The first import then never counted as complete, and hooks do not run on it.
 - **WhatsApp, Telegram** — a command that sends, or that downloads WhatsApp media, while the daemon restarts its connections (after a change of `config.toml`) waits until they are up, 15 seconds at most, instead of opening the same session a second time, which could disconnect the daemon.
-- **Telegram** — messages deleted in a small group are removed from void also when the number of the group starts with 100.
+- **Telegram** — messages deleted in a small group are marked as deleted in void also when the number of the group starts with 100.
 - **Telegram** — a picture named `IMG_1234.JPG`, in capitals, is sent as a picture and no longer as a document.
 - **Telegram** — the profile picture of someone who removed it goes away.
 - **Telegram** — a message that Telegram sends again after a restart no longer counts twice as unread.
@@ -160,49 +161,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`void me`** — who you are on each connection: `ids` (Slack user id, WhatsApp phone and LID, mail addresses...), `name` and `avatar_url`, read from the store without any network call (#226). Also an MCP tool, `me`, and a hook permission (`--allow-command me`).
 - **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages with `is_from_me: true`. See docs/commands.md.
 - **Messages** — `edited_at` and `deleted_at`, `null` when it did not happen, in the JSON of every message (#233). See [Edited and deleted messages](docs/commands.md#edited-and-deleted-messages).
-
-### Changed
-
-- **Slack, Telegram, iMessage, LinkedIn** — a message deleted on its service is no longer removed from the store: it stays without its text, files and reactions, with `deleted_at` (#233). It is not in `void inbox` nor in `void search`. An edited message has `edited_at`.
-- **Hooks** — a `new_message` run that waits in the queue starts with the current text of its message, and does not start if the message was deleted (#233).
-
-### Fixed
-
 - **WhatsApp** — a message edited or deleted by its author is updated in void, in direct chats and groups, yours included (#233). A change is only accepted from the author, or from an admin of the group for a deletion. Not tried on a real account yet.
 - **WhatsApp** — a member of a group can no longer replace the stored text of someone else's message by sending one with the same id (#233).
 - **Slack, Telegram** — a deletion that arrives before its message is applied when the message arrives, and history read before an edit or a deletion does not bring the old text back (#233). Deleting the first message of a Slack thread is taken into account too.
-- **Search** — `void search` has filters that combine, and then needs no query: `--from`, `--from-me`, `--conversation`, `--since` / `--until`, `--has file|image|link`, `--file-name`, `--archived` / `--inbox`, `--kind`; also `--sort relevance|date` and `--prefix` (search as you type) (#231). The MCP tool `search` has them too. `--from-me` finds the messages of the connectors that mark yours. See docs/commands.md.
-- **Search** — each result says where the query was found (`matched`: `body`, `sender` or `conversation`) and has a `snippet` with the positions of the matches, in characters (#231).
 - **Slack** — `void slack emoji` lists the workspace's own emoji with the link to their image, aliases resolved, so that a client can show them in reactions and offer them (#237). `--search` and `--connection` filter, `--standard` lists the standard emoji under every name Slack gives them. The list is read from the store; `void sync` reads it from Slack once a day and when it changes. This needs the user scope `emoji:read`: without it, `void doctor` says how to add it and the rest works as before. See [Custom emoji](docs/connectors.md#custom-emoji).
 - **Gmail** — `void gmail draft send <draft-id>` sends a draft as it is in Gmail, with its thread, attachments and formatting, and Gmail removes it from the drafts (#235). `--if-unchanged <message-id>` refuses when the draft was changed since you read it. No new login is needed. For a hook it is a send: it needs `allow_send`, its recipients (To, Cc and Bcc) must be allowed, and a hook that lists `gmail draft` in `commands` does not get it; list `gmail draft send`. See docs/hooks.md.
 - **Messages** — `void messages <conversation> --order desc` starts with the last messages, and `--before`, `--after` and `--around <message-id>` page from a message, without duplicate or gap while messages arrive (#230). `pagination` has `has_more_before` and `has_more_after`. The default output keeps its order. Also in the MCP `messages` tool, where `target` is now optional.
 - **Threads** — `void messages --thread <message-id>` reads one Slack thread, Gmail thread or post with its comments, and says when it is incomplete (#230). `--live` first completes it from Slack or Gmail; what it adds is stored archived and runs no hook, and hook agents may not use it. The first message of a Slack thread has `reply_count` and `last_reply_at`. See docs/commands.md.
 - **Messages** — `void send` and `void reply` take a file from stdin, with `--file - --file-name photo.jpg` and optionally `--file-type image/jpeg`, on Slack, Gmail, WhatsApp, Telegram, LinkedIn and iMessage (#229). It works with a remote store, and no copy is left, on either machine. Agents of hooks and MCP clients cannot use it. See [Files](docs/commands.md#files).
 - **Messages** — `--file` can be repeated on `void send` and `void reply` (#229). Slack and Gmail put the files in one message; the other services get one message per file, the text with the first. The result then has `ids` and `messages`; when a message fails after others were sent, `status` is `partial` and the exit code is not 0. The MCP tools take a list in `file`.
-
-### Changed
-
-- **Messages** — the size of files is checked against the limit of the service before anything is sent, and the error gives the limit (#229).
-- **Gmail** — an attachment has the MIME type of its file name, not `application/octet-stream` (#229).
-- **Telegram** — an image over 10 MB is sent as a document, because Telegram refuses it as a photo (#229).
-- **Hooks** — a command that sends several messages counts for as many changes in `max_actions` (#229).
-
-### Fixed
-
 - **Messages** — `--file` on a service that cannot carry files, such as Reddit, is an error; the file was dropped without a word (#229).
-
-### Changed
-
-- **LinkedIn** — your own direct messages and comments, sent from void, linkedin.com or your phone, no longer run `new_message` hooks (#226). They did, as void could not tell them from those of others.
-- **Search** — double quotes in a query make an exact phrase (`'"weekly report"'`); they were ignored (#231).
-- **Search** — accents no longer matter when the query is searched in the names of conversations (#231).
-- **MCP** — in remote store mode, a message archived through the `run` tool leaves the `inbox` tool at once. It could stay for 30 seconds.
-- **Setup** — "Edit config file" also keeps a `config.toml` that is a symbolic link.
-- **Send** — `--to "#name"` finds the conversation even when more than ten others have a name that contains it, and is an error when several conversations of the account have exactly that name: void sent to the most recent one without a word.
-- **Sync daemon** — stopping, or applying a change of `config.toml`, no longer waits ten seconds for the check of a service that does not answer.
-- **Sync** — `--allow-broken` also starts when every connection fails its check, for example at a boot without network, and syncs each one once it works.
-- **Snooze** — a snoozed Slack message that gets a first reply in a thread comes back, at once if the thread is in the inbox. Its snooze ended without it, and the message stayed archived.
-- **WhatsApp** — a muted contact whose two conversations are merged stays muted; the next start of the daemon showed it again. `void unmute` works on it too.
 
 ## [1.6.0] - 2026-12-23
 
