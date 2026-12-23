@@ -113,7 +113,8 @@ impl Database {
                 // The remembered pictures go with the messages showing them.
                 sync_deleted += conn.execute(
                     "DELETE FROM sync_state
-                     WHERE connection_id IN (?1, ?1 || '/avatar', ?1 || '/pending-change')",
+                     WHERE connection_id IN (?1, ?1 || '/avatar', ?1 || '/pending-change',
+                                             ?1 || '/pending-receipt', ?1 || '/read-outbox')",
                     params![aid],
                 )?;
             }

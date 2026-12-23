@@ -92,6 +92,9 @@ pub struct UnipileMessage {
     pub seen: Option<bool>,
     #[serde(default, deserialize_with = "flexible::option_bool")]
     pub delivered: Option<bool>,
+    /// In a group: attendee id to when they saw it, or whether they did.
+    #[serde(default)]
+    pub seen_by: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "flexible::option_bool")]
     pub hidden: Option<bool>,
     #[serde(default, deserialize_with = "flexible::option_bool")]

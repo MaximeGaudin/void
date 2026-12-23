@@ -15,6 +15,7 @@ use super::changes;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
 use super::jid_alias;
 use super::reaction::own_reaction;
+use super::receipts;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 
 /// Returns true for system/protocol messages that have no user-visible content.
@@ -170,9 +171,12 @@ fn store_conversation_quiet(
             is_saved: false,
             reply_to_id,
             media_type,
-            metadata: with_edited_at(
-                with_from_me(media_metadata, from_me),
-                changes::is_new_version(wa_msg).then_some(*msg_ts),
+            metadata: receipts::with_delivery(
+                with_edited_at(
+                    with_from_me(media_metadata, from_me),
+                    changes::is_new_version(wa_msg).then_some(*msg_ts),
+                ),
+                receipts::of_history(db, connection_id, wmi, is_group, own_identity),
             ),
             context_id: Some(context_id),
             context: None,
@@ -370,9 +374,12 @@ pub(super) fn handle_message(
         is_saved: false,
         reply_to_id: extract_quoted_id(msg),
         media_type,
-        metadata: with_edited_at(
-            with_from_me(media_metadata, info.source.is_from_me),
-            edited.then_some(msg_ts),
+        metadata: receipts::with_delivery(
+            with_edited_at(
+                with_from_me(media_metadata, info.source.is_from_me),
+                edited.then_some(msg_ts),
+            ),
+            (info.source.is_from_me && !edited).then(|| receipts::sent(msg_ts, is_group)),
         ),
         context_id: Some(context_id),
         context: None,
@@ -608,7 +615,10 @@ fn store_sent_message_quiet(
         is_saved: false,
         reply_to_id: extract_quoted_id(msg),
         media_type: extract_media_type(msg),
-        metadata: with_from_me(extract_media_metadata(msg), true),
+        metadata: receipts::with_delivery(
+            with_from_me(extract_media_metadata(msg), true),
+            Some(receipts::sent(timestamp, chat_jid.ends_with("@g.us"))),
+        ),
         context_id: Some(context_id),
         context: None,
         is_from_me: Some(true),

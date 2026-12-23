@@ -21,6 +21,7 @@ use void_core::db::Database;
 use super::changes::{self, GroupAdmins};
 use super::lifecycle::TerminalReason;
 use super::presence::schedule_unavailable;
+use super::receipts;
 use super::self_chat::OwnIdentity;
 use super::sync::{handle_message, render_qr, store_conversation};
 
@@ -218,6 +219,18 @@ impl EventSink {
                         }
                     }
                     Err(e) => warn!("Failed to store history conversation: {e}"),
+                }
+            }
+            Event::Receipt(receipt) => {
+                let Some(db) = self.db.as_deref() else {
+                    return;
+                };
+                // In order with the messages: a read receipt says something
+                // about those delivered before it.
+                let _guard = self.live_gate.lock().await;
+                let own_identity = self.own_identity.lock().expect("mutex").clone();
+                if let Err(e) = receipts::apply(db, &self.config_id, receipt, &own_identity) {
+                    warn!(connection_id = %self.config_id, error = %e, "failed to store the status of a sent WhatsApp message");
                 }
             }
             Event::MuteUpdate(mute) => {

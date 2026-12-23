@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::delivery::{Delivery, DELIVERY};
 use super::serde_ts::{epoch_iso8601, epoch_iso8601_opt};
 
 /// Parse a connector reply ID of the form `{conversation_external_id}:{message_external_id}`.
@@ -32,37 +33,67 @@ pub(crate) fn is_deleted(metadata: &Value) -> bool {
     time_of(metadata, DELETED_AT).is_some()
 }
 
+pub(crate) fn delivery_of(metadata: &Value) -> Option<Delivery> {
+    Delivery::deserialize(metadata.get(DELIVERY)?).ok()
+}
+
 mod metadata_and_changes {
+    use std::borrow::Cow;
+
     use super::*;
     use serde::{Deserializer, Serializer};
 
     #[derive(Serialize)]
     struct Fields<'a> {
-        metadata: Option<&'a Value>,
+        metadata: Option<Cow<'a, Value>>,
         #[serde(with = "epoch_iso8601_opt")]
         edited_at: Option<i64>,
         #[serde(with = "epoch_iso8601_opt")]
         deleted_at: Option<i64>,
+        /// Not repeated in `metadata`: it can list a hundred people.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery: Option<&'a Value>,
     }
 
     #[derive(Deserialize)]
     struct Stored {
         #[serde(default)]
         metadata: Option<Value>,
+        #[serde(default)]
+        delivery: Option<Value>,
+    }
+
+    /// `metadata` without the delivery, `None` when nothing else is in it.
+    fn without_delivery(metadata: &Value) -> Option<Cow<'_, Value>> {
+        let Some(fields) = metadata.as_object().filter(|m| m.contains_key(DELIVERY)) else {
+            return Some(Cow::Borrowed(metadata));
+        };
+        let mut fields = fields.clone();
+        fields.remove(DELIVERY);
+        (!fields.is_empty()).then_some(Cow::Owned(Value::Object(fields)))
     }
 
     pub fn serialize<S: Serializer>(value: &Option<Value>, s: S) -> Result<S::Ok, S::Error> {
         let time = |key| value.as_ref().and_then(|m| time_of(m, key));
         Fields {
-            metadata: value.as_ref(),
+            metadata: value.as_ref().and_then(without_delivery),
             edited_at: time(EDITED_AT),
             deleted_at: time(DELETED_AT),
+            delivery: value.as_ref().and_then(|m| m.get(DELIVERY)),
         }
         .serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-        Stored::deserialize(d).map(|fields| fields.metadata)
+        let Stored { metadata, delivery } = Stored::deserialize(d)?;
+        let Some(delivery) = delivery else {
+            return Ok(metadata);
+        };
+        let mut metadata = metadata.unwrap_or_else(|| Value::Object(Default::default()));
+        if let Some(fields) = metadata.as_object_mut() {
+            fields.insert(DELIVERY.into(), delivery);
+        }
+        Ok(Some(metadata))
     }
 }
 
@@ -88,8 +119,8 @@ pub struct Message {
     pub is_saved: bool,
     pub reply_to_id: Option<String>,
     pub media_type: Option<String>,
-    /// Written as `metadata`, next to `edited_at` and `deleted_at` that are
-    /// read from it.
+    /// Written as `metadata`, next to `edited_at`, `deleted_at` and
+    /// `delivery` that are read from it.
     #[serde(flatten, with = "metadata_and_changes")]
     pub metadata: Option<serde_json::Value>,
     /// Groups related messages (thread, email chain, time-proximity window). Stored in DB.
@@ -114,6 +145,11 @@ impl Message {
     /// When the message was deleted on the service (epoch seconds), if it was.
     pub fn deleted_at(&self) -> Option<i64> {
         self.metadata.as_ref().and_then(|m| time_of(m, DELETED_AT))
+    }
+
+    /// What became of a message the user sent, when void knows.
+    pub fn delivery(&self) -> Option<Delivery> {
+        self.metadata.as_ref().and_then(delivery_of)
     }
 
     /// Whether the message was deleted on the service: only a tombstone is left.

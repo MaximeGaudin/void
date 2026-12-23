@@ -14,12 +14,15 @@ use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use void_core::db::Database;
-use void_core::models::{Conversation, ConversationKind, Message, DELETED_AT, EDITED_AT};
+use void_core::models::{
+    Conversation, ConversationKind, Delivery, DeliveryStatus, Message, DELETED_AT, DELIVERY,
+    EDITED_AT,
+};
 use void_core::poll;
 use void_core::reactions::ReactionChange;
 
 use super::contacts::{ContactBook, Contacts};
-use super::store::{self, AttachmentKind, ImessageRow, StoreError};
+use super::store::{self, AttachmentKind, ImessageRow, OutgoingState, StoreError};
 use crate::CONNECTOR_ID;
 
 /// Rows per batch. Each batch is read, stored and checkpointed on its own, so
@@ -376,6 +379,7 @@ async fn poll_once(
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             refresh_changed(&db, &id, &path, &contacts, now)?;
+            refresh_deliveries(&db, &id, &path)?;
             // Cosmetic: must not stop messages from being synced.
             if let Err(e) = drop_stored_decorations(&db, &id, &path, &contacts, &cancel) {
                 warn!(connection_id = %id, error = %e, "could not clean the attachments of stored messages");
@@ -740,6 +744,9 @@ fn build_message(
         metadata["retracted"] = true.into();
         metadata[DELETED_AT] = row.date_retracted_unix.into();
     }
+    if let Some(delivery) = delivery_of(&row.outgoing, row.date_unix).filter(|_| row.is_from_me) {
+        metadata[DELIVERY] = serde_json::json!(delivery);
+    }
     if let Some(reactions) = previous.and_then(|m| m.get("reactions")) {
         metadata["reactions"] = reactions.clone();
     }
@@ -904,6 +911,58 @@ fn refresh_changed(
         db.set_sync_state(connection_id, edit_watermark_key(), &newest.to_string())?;
     }
     Ok(refreshed)
+}
+
+/// The status of a message the user sent at `sent_at`. `None` while Messages
+/// is still sending it.
+fn delivery_of(state: &OutgoingState, sent_at: i64) -> Option<Delivery> {
+    let time = |at: i64| (at > 0).then_some(at);
+    let (status, at) = if state.date_read_unix > 0 {
+        (DeliveryStatus::Read, time(state.date_read_unix))
+    } else if state.is_delivered || state.date_delivered_unix > 0 {
+        (DeliveryStatus::Delivered, time(state.date_delivered_unix))
+    } else if state.error != 0 {
+        (DeliveryStatus::Failed, None)
+    } else if state.is_sent {
+        (DeliveryStatus::Sent, time(sent_at))
+    } else {
+        return None;
+    };
+    Some(Delivery::new(status, at))
+}
+
+/// Follow the status of the user's latest messages, which changes after they
+/// were stored. Nothing dates every change, and a receipt can arrive late with
+/// an old date: what is compared is a digest of all of them, so a pass where
+/// none changed does not look at the stored messages.
+fn refresh_deliveries(
+    db: &Database,
+    connection_id: &str,
+    db_path: &std::path::Path,
+) -> anyhow::Result<usize> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    const DIGEST_KEY: &str = "imessage_delivery_digest";
+
+    let Some(cursor) = load_cursor(db, connection_id)? else {
+        return Ok(0);
+    };
+    let outgoing = store::fetch_outgoing(&store::open_read_only(db_path)?, cursor)?;
+    let mut hasher = DefaultHasher::new();
+    outgoing.hash(&mut hasher);
+    let digest = hasher.finish().to_string();
+    if db.get_sync_state(connection_id, DIGEST_KEY)?.as_deref() == Some(digest.as_str()) {
+        return Ok(0);
+    }
+    let current: Vec<_> = outgoing
+        .iter()
+        .filter_map(|(guid, sent_at, state)| {
+            let delivery = delivery_of(state, *sent_at)?;
+            Some((external_id(connection_id, guid), delivery))
+        })
+        .collect();
+    let changed = db.update_deliveries(connection_id, &current)?;
+    db.set_sync_state(connection_id, DIGEST_KEY, &digest)?;
+    Ok(changed)
 }
 
 /// Write `row` again over the message already stored for it. Returns `false`

@@ -17,6 +17,7 @@ use void_core::models::{Conversation, ConversationKind, Message};
 use void_core::progress::BackfillProgress;
 
 use super::ids;
+use super::read_status;
 use super::sync::{build_void_message, conversation_kind, TgMessageFields};
 
 pub(crate) const BACKFILL_DONE_KEY: &str = "backfill_done";
@@ -35,6 +36,8 @@ pub(crate) struct DialogInfo<H> {
     pub kind: ConversationKind,
     /// Server-side unread count, when the dialog carries one.
     pub unread_count: Option<i64>,
+    /// The last of the user's messages the others read, when it says.
+    pub read_outbox_max_id: Option<i32>,
     pub handle: H,
 }
 
@@ -67,9 +70,11 @@ impl HistorySource for ClientHistory<'_> {
         let mut out = Vec::new();
         let mut dialogs = self.client.iter_dialogs();
         while let Some(dialog) = dialogs.next().await? {
-            let unread_count = match &dialog.raw {
-                grammers_tl_types::enums::Dialog::Dialog(d) => Some(d.unread_count as i64),
-                _ => None,
+            let (unread_count, read_outbox_max_id) = match &dialog.raw {
+                grammers_tl_types::enums::Dialog::Dialog(d) => {
+                    (Some(d.unread_count as i64), Some(d.read_outbox_max_id))
+                }
+                _ => (None, None),
             };
             let peer = dialog.peer().clone();
             out.push(DialogInfo {
@@ -77,6 +82,7 @@ impl HistorySource for ClientHistory<'_> {
                 name: peer.name().map(str::to_string),
                 kind: conversation_kind(&peer),
                 unread_count,
+                read_outbox_max_id,
                 handle: peer,
             });
         }
@@ -185,6 +191,10 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
         };
         db.upsert_conversation(&conv)?;
 
+        if let Some(max_id) = dialog.read_outbox_max_id {
+            read_status::read_up_to(db, connection_id, &dialog.chat_id, max_id, None)?;
+        }
+
         let limit = if rewalk {
             REWALK_MAX_MESSAGES_PER_DIALOG
         } else {
@@ -198,6 +208,8 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
                 continue;
             }
         };
+        // After the history was read: it can have moved meanwhile.
+        let read_up_to = read_status::position(db, connection_id, &dialog.chat_id)?;
         let mut newest: Option<i64> = None;
         let mut batch = Vec::with_capacity(messages.len());
         for fields in &messages {
@@ -206,7 +218,10 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
                 continue;
             }
             let external_id = ids::message_external_id(connection_id, &dialog.chat_id, fields.id);
-            let msg = build_void_message(fields, connection_id, &dialog.chat_id, &conv_id);
+            let mut msg = build_void_message(fields, connection_id, &dialog.chat_id, &conv_id);
+            if read_up_to.is_some() {
+                read_status::set(&mut msg, fields.id, dialog.kind, read_up_to);
+            }
             if db.message_exists(connection_id, &external_id)? {
                 if !rewalk || !holds_other_message(db, &msg)? {
                     continue;
@@ -279,6 +294,7 @@ mod tests {
                     name: Some(format!("chat {chat}")),
                     kind: ConversationKind::Group,
                     unread_count: Some(3),
+                    read_outbox_max_id: Some(2),
                     handle: i,
                 })
                 .collect())
@@ -298,6 +314,7 @@ mod tests {
                     .map(|id| TgMessageFields {
                         id: *id,
                         date: *id as i64,
+                        outgoing: id % 2 == 0,
                         text: Some(format!("m{id}")),
                         ..Default::default()
                     })
@@ -311,6 +328,27 @@ mod tests {
         db.get_message(&ids::message_row_id("tg", chat, id))
             .unwrap()
             .is_some()
+    }
+
+    #[tokio::test]
+    async fn the_position_of_a_dialog_says_what_was_read() {
+        let db = Database::open_in_memory().unwrap();
+        let mut src = FakeHistory {
+            dialogs: vec![("1".into(), Ok(vec![4, 3, 2, 1]))],
+            history_calls: 0,
+            last_request: None,
+        };
+        backfill_dialogs(&mut src, &db, "tg", None).await.unwrap();
+        let status = |id| {
+            let message = db.get_message(&ids::message_row_id("tg", "1", id));
+            message.unwrap().unwrap().delivery().map(|d| d.status)
+        };
+        use void_core::models::DeliveryStatus::*;
+        // Even ones are the user's; the others read up to 2.
+        assert_eq!(
+            [1, 2, 3, 4].map(status),
+            [None, Some(Read), None, Some(Sent)]
+        );
     }
 
     #[tokio::test]
