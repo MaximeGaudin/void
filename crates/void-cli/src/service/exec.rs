@@ -228,6 +228,7 @@ pub(crate) fn check_run_command(command: &crate::Command) -> anyhow::Result<()> 
         | Command::Contacts(_)
         | Command::Me
         | Command::Channels(_)
+        | Command::Members(_)
         | Command::Search(_)
         | Command::Send(_)
         | Command::Reply(_)

@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Database;
+use crate::mentions::{Member, MentionTarget};
 use crate::models::{ConnectorType, HealthStatus, Identity, Message, MessageContent};
 use crate::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use crate::reactions::{ReactionChange, ReactionRequest};
@@ -210,6 +211,28 @@ pub trait Connector: Send + Sync {
         anyhow::bail!("{} cannot send reactions", self.connector_type())
     }
 
+    /// Send a message that notifies `mentions`, people given by their ids.
+    /// The place of each is `@{<id>}` in the text. Only for a service whose
+    /// text alone cannot say a mention. Default: refused, so that no mention
+    /// is dropped.
+    async fn send_mentioning(
+        &self,
+        _target: &MentionTarget,
+        _content: MessageContent,
+        _mentions: &[String],
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("{} cannot send mentions", self.connector_type())
+    }
+
+    /// Who is in a conversation, asked to the service. Names and `is_me` are
+    /// completed by [`Database::complete_members`]. Default: refused.
+    async fn members(&self, _conversation_external_id: &str) -> anyhow::Result<Vec<Member>> {
+        anyhow::bail!(
+            "{} does not list the members of a conversation",
+            self.connector_type()
+        )
+    }
+
     /// Give a message the user sent a new text. Default: refused.
     async fn edit(&self, _request: &EditRequest) -> anyhow::Result<EditedMessage> {
         anyhow::bail!("{} cannot edit messages", self.connector_type())
@@ -310,6 +333,18 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(react.to_string(), "feed cannot send reactions");
+        let mention = feed
+            .send_mentioning(
+                &MentionTarget::New {
+                    recipient: "x".into(),
+                },
+                MessageContent::from_text("@{U1}"),
+                &["U1".into()],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mention.to_string(), "feed cannot send mentions");
+        assert!(feed.members("c").await.is_err());
         let edit = EditRequest {
             external_id: "m".into(),
             conversation_external_id: "c".into(),

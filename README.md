@@ -80,6 +80,8 @@ void send --via ntfy --message "Build done" --priority high    # push notificati
 
 # Threads, reactions, edits, scheduled messages
 void reply <id> --message "Agreed" --in-thread
+void members <conversation>            # who is there, with the IDs for --mention
+void reply <id> --message "@{U012AB3CD} your turn" --mention U012AB3CD
 void react <id> --emoji 🚀             # --remove takes it back; Slack, WhatsApp, Telegram, LinkedIn
 void edit <id> --message "Fixed typo"  # your own messages; Slack, WhatsApp, Telegram
 void delete <id>                      # for everyone

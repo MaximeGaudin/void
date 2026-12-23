@@ -2,6 +2,7 @@
 //! and send / reply / forward / react / edit / delete for every connector the daemon runs).
 
 use serde::{Deserialize, Serialize};
+use void_core::mentions::{Member, MentionTarget};
 use void_core::models::{AttachedFile, MessageContent};
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
@@ -37,6 +38,17 @@ pub enum RpcMethod {
     React {
         #[serde(flatten)]
         request: ReactionRequest,
+    },
+    /// Send or reply, notifying people. Not a field of `Send`: a daemon that
+    /// does not know it must refuse, not send without the mentions.
+    SendMentioning {
+        target: MentionTarget,
+        content: RpcContent,
+        mentions: Vec<String>,
+    },
+    /// Who is in a conversation.
+    Members {
+        conversation_external_id: String,
     },
     /// Give a message the user sent a new text.
     Edit {
@@ -181,6 +193,7 @@ pub enum RpcResponseBody {
 pub enum RpcResult {
     MessageId { message_id: String },
     Reacted { change: Option<ReactionChange> },
+    Members { members: Vec<Member> },
     Edited { edited: EditedMessage },
     Deleted,
     MediaBytes { data_base64: String },

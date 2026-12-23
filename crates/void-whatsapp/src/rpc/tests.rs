@@ -294,3 +294,54 @@ async fn client_react_names_an_outdated_daemon() {
     crate::rpc::path::remove_stale_endpoint(&endpoint);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// It hangs up on a send with mentions too: nothing goes out without them.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_outdated_daemon_refuses_mentions_and_members() {
+    let dir = std::env::temp_dir().join(format!("void-wa-rpc-old-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let endpoint = crate::rpc::path::endpoint_path(&dir);
+    crate::rpc::path::remove_stale_endpoint(&endpoint);
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    let old = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            stream.read_to_string(&mut request).await.unwrap();
+            requests.push(request);
+        }
+        requests
+    });
+
+    let target = void_core::mentions::MentionTarget::Reply {
+        message_id: "1@g.us:M1".into(),
+        in_thread: true,
+    };
+    let sent = crate::rpc::send_mentioning(
+        &dir,
+        "c",
+        target.clone(),
+        RpcContent::text("hi @{7@lid}"),
+        vec!["7@lid".into()],
+    );
+    let err = sent.await.unwrap_err().to_string();
+    assert!(err.contains("void sync --restart"), "{err}");
+    let err = crate::rpc::members(&dir, "c", "1@g.us").await.unwrap_err();
+    assert!(err.to_string().contains("void sync --restart"), "{err}");
+
+    let requests = old.await.unwrap();
+    // An older version reads the method first, and does not know this one.
+    assert!(requests[0].contains(r#""method":"send_mentioning""#));
+    assert_eq!(
+        RpcRequest::decode_line(&requests[0]).unwrap().method,
+        RpcMethod::SendMentioning {
+            target,
+            content: RpcContent::text("hi @{7@lid}"),
+            mentions: vec!["7@lid".into()],
+        }
+    );
+    crate::rpc::path::remove_stale_endpoint(&endpoint);
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -272,6 +272,7 @@ mod tests {
             context_id: None,
             context: None,
             is_from_me: None,
+            mentions: None,
         }
     }
 

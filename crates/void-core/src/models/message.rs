@@ -134,6 +134,11 @@ pub struct Message {
     /// from [`Identity`](super::Identity).
     #[serde(default)]
     pub is_from_me: Option<bool>,
+    /// Who the body mentions; `None` when void cannot tell. Worked out at
+    /// query time by
+    /// [`fill_mentions`](crate::db::Database::fill_mentions), never stored.
+    #[serde(default)]
+    pub mentions: Option<Vec<crate::mentions::Mention>>,
 }
 
 impl Message {
@@ -145,6 +150,16 @@ impl Message {
     /// When the message was deleted on the service (epoch seconds), if it was.
     pub fn deleted_at(&self) -> Option<i64> {
         self.metadata.as_ref().and_then(|m| time_of(m, DELETED_AT))
+    }
+
+    /// Whether the body mentions the user, or a group the user is in, once
+    /// the mentions are filled. `None` when void cannot tell.
+    pub fn mentions_me(&self) -> Option<bool> {
+        let mentions = self.mentions.as_ref()?;
+        if mentions.iter().any(|m| m.is_me == Some(true)) {
+            return Some(true);
+        }
+        mentions.iter().all(|m| m.is_me.is_some()).then_some(false)
     }
 
     /// What became of a message the user sent, when void knows.
@@ -198,6 +213,7 @@ impl Message {
             context_id: None,
             context: None,
             is_from_me: None,
+            mentions: None,
         }
     }
 }

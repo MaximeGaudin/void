@@ -42,6 +42,9 @@ pub struct FilterArgs {
     /// (e.g. "(?i)urgent|outage")
     #[arg(long = "match", value_name = "REGEX")]
     pub pattern: Option<String>,
+    /// Only messages that mention you, or a Slack user group you are in
+    #[arg(long)]
+    pub mentions_me: bool,
 }
 
 /// What the hook's agent may do through void (`[permissions]`). Without any,
@@ -70,6 +73,16 @@ pub struct PermissionArgs {
     /// Only let the agent send to this recipient or conversation. Repeatable
     #[arg(long, value_name = "RECIPIENT")]
     pub allow_recipient: Vec<String>,
+    /// Let the messages the agent sends notify everyone of a conversation
+    /// (`--mention-everyone`), which it may not by default
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub allow_mention_everyone: Option<bool>,
     /// Let the agent delete messages you sent (in the conversations of
     /// --allow-recipient only, when there are any)
     #[arg(

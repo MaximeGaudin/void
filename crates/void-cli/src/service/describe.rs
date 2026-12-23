@@ -46,6 +46,7 @@ pub fn path(command: &Command) -> &'static str {
         Command::Contacts(_) => "contacts",
         Command::Me => "me",
         Command::Channels(_) => "channels",
+        Command::Members(_) => "members",
         Command::Search(_) => "search",
         Command::Send(_) => "send",
         Command::Reply(_) => "reply",
@@ -167,6 +168,18 @@ pub fn known_command(name: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
+/// When a message is sent and whom it notifies.
+fn sending(
+    at: &Option<String>,
+    mentions: &crate::service::mentions::MentionArgs,
+) -> Option<String> {
+    let parts = [
+        at.as_ref().map(|at| format!("at {at}")),
+        mentions.describe(),
+    ];
+    join(&parts.into_iter().flatten().collect::<Vec<_>>())
+}
+
 fn config_request(command: &Command) -> Option<crate::commands::config::Request> {
     match command {
         Command::Config(a) => Some(a.request()),
@@ -249,7 +262,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                         .collect::<Vec<_>>(),
                 ),
                 subject: a.subject.clone(),
-                detail: a.at.as_ref().map(|at| format!("at {at}")),
+                detail: sending(&a.at, &a.mentions),
                 ..Default::default()
             },
         ),
@@ -258,7 +271,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             "reply",
             HookAction {
                 message_id: Some(a.message_id.clone()),
-                detail: a.at.as_ref().map(|at| format!("at {at}")),
+                detail: sending(&a.at, &a.mentions),
                 ..Default::default()
             },
         ),
@@ -398,7 +411,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 "send",
                 HookAction {
                     recipient: Some(s.channel.clone()),
-                    detail: Some(format!("at {}", s.at)),
+                    detail: sending(&Some(s.at.clone()), &s.mentions),
                     ..Default::default()
                 },
             ),
@@ -521,6 +534,7 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
         | Command::Contacts(_)
         | Command::Me
         | Command::Channels(_)
+        | Command::Members(_)
         | Command::Search(_)
         | Command::Download(_)
         | Command::Avatar(_)
@@ -581,6 +595,7 @@ mod tests {
         ("contacts", "contacts", &[]),
         ("me", "me", &[]),
         ("channels", "channels", &[]),
+        ("members c1", "members", &[]),
         ("search x", "search", &[]),
         ("send --via slack --to C1 --message x", "send", &["send"]),
         ("reply m1 --message x", "reply", &["reply"]),

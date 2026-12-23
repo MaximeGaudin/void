@@ -207,8 +207,8 @@ impl Filter {
             return Ok(line);
         }
         if let Some(id) = &change.message_id {
-            let message = db.get_message_exact(id)?;
-            let rows = reads::message_rows(db, message.as_slice())?;
+            let mut message = db.get_message_exact(id)?;
+            let rows = reads::message_rows(db, message.as_mut_slice(), false)?;
             line["message"] = json!(rows.first());
         } else if let Some(id) = &change.conversation_id {
             line["conversation"] = json!(db.get_conversation(id)?);

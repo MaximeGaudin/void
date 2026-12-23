@@ -27,6 +27,10 @@ pub struct MessageFilter {
     /// Regular expression searched in the subject and in the body.
     #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    /// Whether the message mentions the user, or a user group the user is in.
+    /// A message of which void cannot tell is rejected either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions_me: Option<bool>,
 }
 
 /// The filter that rejected a message, and why.
@@ -110,7 +114,10 @@ impl MessageFilter {
 
 impl MessageMatcher<'_> {
     /// The first filter that rejects `msg`, `None` when all accept it.
-    /// `conversation` is the message's conversation as stored.
+    /// `conversation` is the message's conversation as stored; the mentions
+    /// of `msg` are filled ([`Database::fill_mentions`]).
+    ///
+    /// [`Database::fill_mentions`]: crate::db::Database::fill_mentions
     pub fn rejection(
         &self,
         msg: &Message,
@@ -184,6 +191,15 @@ impl MessageMatcher<'_> {
                     "neither the subject nor the body matches the regex",
                 );
             }
+        }
+        if let Some(wanted) = f.mentions_me {
+            let reason = match msg.mentions_me() {
+                Some(said) if said == wanted => return None,
+                Some(true) => "the message mentions you",
+                Some(false) => "the message does not mention you",
+                None => "void cannot tell whether the message mentions you",
+            };
+            return reject("mentions_me", reason);
         }
         None
     }
@@ -265,6 +281,39 @@ mod tests {
     }
 
     #[test]
+    fn mentions_me_needs_an_answer() {
+        use crate::mentions::{Mention, MentionKind};
+        let mention = |is_me| Mention {
+            raw: Some("<@U1>".into()),
+            kind: MentionKind::User,
+            id: "U1".into(),
+            name: None,
+            is_me,
+        };
+        let accepts = |wanted, mentions: Option<Vec<Mention>>| {
+            let filter = MessageFilter {
+                mentions_me: Some(wanted),
+                ..Default::default()
+            };
+            let msg = Message { mentions, ..mail() };
+            let rejection = filter.compile().unwrap().rejection(&msg, None);
+            assert!(rejection.as_ref().is_none_or(|r| r.filter == "mentions_me"));
+            rejection.is_none()
+        };
+        let mine = vec![mention(None), mention(Some(true))];
+        assert!(accepts(true, Some(mine.clone())));
+        assert!(!accepts(false, Some(mine)));
+        for not_me in [vec![], vec![mention(Some(false))]] {
+            assert!(!accepts(true, Some(not_me.clone())));
+            assert!(accepts(false, Some(not_me)));
+        }
+        for unknown in [None, Some(vec![mention(None)])] {
+            assert!(!accepts(true, unknown.clone()));
+            assert!(!accepts(false, unknown));
+        }
+    }
+
+    #[test]
     fn no_filter_accepts_everything() {
         assert!(MessageFilter::default().is_empty());
         assert_eq!(rejected_by(&MessageFilter::default()), None);
@@ -278,6 +327,7 @@ mod tests {
             conversation: list(&["other", "ext-c1"]),
             kind: Some(vec![ConversationKind::Group, ConversationKind::Dm]),
             pattern: Some("(?i)urgent|outage".into()),
+            mentions_me: None,
         };
         assert_eq!(rejected_by(&f), None);
         f.conversation = list(&["c1"]);

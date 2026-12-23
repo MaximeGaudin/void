@@ -96,6 +96,7 @@ impl HookRunner {
             return;
         }
         self.refresh();
+        let msg = &self.with_mentions(msg, false);
         let now = self.clock.now();
         let names: Vec<String> = self
             .hooks()
@@ -114,6 +115,20 @@ impl HookRunner {
 
     fn current(&self, msg: &Message) -> Option<Message> {
         self.db.as_ref()?.get_message_exact(&msg.id).ok().flatten()
+    }
+
+    /// `msg` with who it mentions; with `resolve`, their names in the body.
+    fn with_mentions(&self, msg: &Message, resolve: bool) -> Message {
+        let mut msg = [msg.clone()];
+        if let Some(Err(e)) = self
+            .db
+            .as_ref()
+            .map(|db| db.fill_mentions(&mut msg, resolve))
+        {
+            warn!(message_id = %msg[0].id, error = %e, "cannot read who a message mentions");
+        }
+        let [msg] = msg;
+        msg
     }
 
     fn conversation_of(&self, msg: &Message) -> Option<Conversation> {
@@ -181,6 +196,7 @@ impl HookRunner {
         // The message may have been edited or deleted while it waited: the
         // agent must not answer a text that is no longer there.
         let msg = self.current(&item.msg).unwrap_or(item.msg);
+        let msg = self.with_mentions(&msg, false);
         if msg.is_deleted() {
             debug!(hook = %item.hook_name, message_id = %msg.id, "message deleted before its hook ran");
             return;
@@ -195,7 +211,8 @@ impl HookRunner {
             debug!(hook = %item.hook_name, message_id = %msg.id, "queued hook no longer applies");
             return;
         };
-        let prompt = expand_placeholders(&hook.prompt.text, Some(&msg));
+        let shown = self.with_mentions(&msg, true);
+        let prompt = expand_placeholders(&hook.prompt.text, Some(&shown));
         run_and_log(
             &hook,
             prompt,

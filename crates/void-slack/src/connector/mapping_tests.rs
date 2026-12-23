@@ -68,6 +68,7 @@ async fn socket_and_history_paths_store_identical_rows() {
             crate::connector::mapping::CachedUser {
                 name: "Alice".into(),
                 avatar_url: None,
+                handle: None,
             },
         );
         let mut batch = vec![

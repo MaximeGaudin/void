@@ -5,6 +5,7 @@ use tracing::{debug, info, warn};
 
 use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::mentions::{clean_name, Member};
 use void_core::models::*;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
@@ -242,6 +243,10 @@ impl Connector for SlackConnector {
         }
     }
 
+    async fn members(&self, conversation_external_id: &str) -> anyhow::Result<Vec<Member>> {
+        self.list_members(conversation_external_id).await
+    }
+
     async fn fetch_thread(
         &self,
         db: &Database,
@@ -331,13 +336,13 @@ impl Connector for SlackConnector {
                 .await
                 .ok()
                 .and_then(|r| r.user)
-                .map(|u| u.real_name.unwrap_or(u.name))
+                .and_then(|u| clean_name(&u.real_name.unwrap_or(u.name)))
                 .unwrap_or_else(|| user_id.clone())
         } else {
             "someone".into()
         };
 
-        let orig_text = orig.text.as_deref().unwrap_or("");
+        let orig_text = self.text_to_quote(orig.text.as_deref().unwrap_or("")).await;
 
         let mut forwarded = String::new();
         if let Some(c) = comment {

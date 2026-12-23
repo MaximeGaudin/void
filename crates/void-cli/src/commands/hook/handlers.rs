@@ -142,6 +142,7 @@ pub(super) fn permissions(
         p.answer_invitations = Some(args.allow_invitation_answer.clone());
     }
     p.allow_send = args.allow_send.or(p.allow_send);
+    p.allow_mention_everyone = args.allow_mention_everyone.or(p.allow_mention_everyone);
     p.allow_delete = args.allow_delete.or(p.allow_delete);
     p.max_actions = args.max_actions.or(p.max_actions);
     if p.allow_send == Some(true) && p.allowed_recipients.is_none() {
@@ -161,6 +162,7 @@ pub(super) fn message_filter(args: &super::FilterArgs) -> anyhow::Result<Message
         conversation: list(&args.conversation),
         kind: list(&args.kind),
         pattern: args.pattern.clone(),
+        mentions_me: args.mentions_me.then_some(true),
     };
     filter.validate().map_err(|e| anyhow::anyhow!(e))?;
     Ok(filter)
@@ -230,7 +232,7 @@ pub(crate) fn cmd_create(
             filter,
         },
         super::TriggerKind::Schedule if !filter.is_empty() => anyhow::bail!(
-            "--connection, --from, --conversation, --kind and --match only apply to new_message triggers"
+            "--connection, --from, --conversation, --kind, --match and --mentions-me only apply to new_message triggers"
         ),
         super::TriggerKind::Schedule => {
             let cron_expr =
@@ -325,10 +327,16 @@ pub(crate) async fn cmd_test(
         (Trigger::NewMessage { .. }, Some(mid)) => {
             let db = crate::context::open_db()?;
             let msg = super::super::resolve::resolve_message(&db, mid)?;
+            let with_mentions = |resolve| -> anyhow::Result<_> {
+                let mut msg = [msg.clone()];
+                db.fill_mentions(&mut msg, resolve)?;
+                let [msg] = msg;
+                Ok(msg)
+            };
             let conversation = db.get_conversation(&msg.conversation_id)?;
             match hook
                 .trigger
-                .message_rejection(&msg, conversation.as_ref())
+                .message_rejection(&with_mentions(false)?, conversation.as_ref())
                 .map_err(|e| anyhow::anyhow!("Hook '{}' never runs: {e}", hook.name))?
             {
                 Some(rejection) => {
@@ -341,7 +349,7 @@ pub(crate) async fn cmd_test(
                 }
                 None => eprintln!("Message {} matches hook '{}'.", msg.id, hook.name),
             }
-            Some(msg)
+            Some(with_mentions(true)?)
         }
         (Trigger::NewMessage { .. }, None) => {
             anyhow::bail!(

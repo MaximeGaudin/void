@@ -6,7 +6,7 @@ use wa_rs::proto_helpers::MessageExt;
 use wa_rs::types::message::MessageInfo;
 use wa_rs_proto::whatsapp::{Conversation as WaConversation, Message as WaMessage};
 
-use void_core::db::Database;
+use void_core::db::{Database, MessageChange};
 use void_core::models::*;
 use void_core::reactions::ReactionChange;
 
@@ -14,6 +14,7 @@ use super::avatars;
 use super::changes;
 use super::extract::{extract_media_metadata, extract_media_type, extract_quoted_id, extract_text};
 use super::jid_alias;
+use super::mentions;
 use super::reaction::own_reaction;
 use super::receipts;
 use super::self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
@@ -126,11 +127,13 @@ fn store_conversation_quiet(
 
         let body = extract_text(wa_msg);
         let media_type = extract_media_type(wa_msg);
-        let media_metadata = extract_media_metadata(wa_msg);
+        let mut metadata = extract_media_metadata(wa_msg);
 
         if body.is_none() && media_type.is_none() {
             continue;
         }
+
+        mentions::store(db, connection_id, wa_msg, body.as_deref(), &mut metadata);
 
         let from_me = wmi.key.from_me.unwrap_or(false);
         let sender_jid = if from_me {
@@ -173,7 +176,7 @@ fn store_conversation_quiet(
             media_type,
             metadata: receipts::with_delivery(
                 with_edited_at(
-                    with_from_me(media_metadata, from_me),
+                    with_from_me(metadata, from_me),
                     changes::is_new_version(wa_msg).then_some(*msg_ts),
                 ),
                 receipts::of_history(db, connection_id, wmi, is_group, own_identity),
@@ -181,6 +184,7 @@ fn store_conversation_quiet(
             context_id: Some(context_id),
             context: None,
             is_from_me: Some(from_me),
+            mentions: None,
         };
         db.upsert_message(&message)?;
         total_stored += 1;
@@ -322,7 +326,14 @@ pub(super) fn handle_message(
         if let (true, true, Some(body)) =
             (edited, stored.conversation_id == conv_id, extract_text(msg))
         {
-            db.mark_message_edited(&stored.id, &body, msg_ts)?;
+            db.change_stored_message(
+                &stored.id,
+                &MessageChange::Edited {
+                    mentions: Some(mentions::read(db, connection_id, msg, &body)),
+                    body,
+                    at: msg_ts,
+                },
+            )?;
             return Ok(None);
         }
     }
@@ -344,13 +355,14 @@ pub(super) fn handle_message(
 
     let body = extract_text(msg);
     let media_type = extract_media_type(msg);
-    let media_metadata = extract_media_metadata(msg);
+    let mut metadata = extract_media_metadata(msg);
 
     if body.is_none() && media_type.is_none() {
         debug!(msg_id = %info.id, "skipping message with no extractable content");
         return Ok(None);
     }
 
+    mentions::store(db, connection_id, msg, body.as_deref(), &mut metadata);
     let context_id = context_id_for(db, connection_id, &conv_id, &chat_jid, msg_ts);
 
     let sender_avatar_url = avatars::cached_url(db, connection_id, &sender_jid);
@@ -376,7 +388,7 @@ pub(super) fn handle_message(
         media_type,
         metadata: receipts::with_delivery(
             with_edited_at(
-                with_from_me(media_metadata, info.source.is_from_me),
+                with_from_me(metadata, info.source.is_from_me),
                 edited.then_some(msg_ts),
             ),
             (info.source.is_from_me && !edited).then(|| receipts::sent(msg_ts, is_group)),
@@ -384,6 +396,7 @@ pub(super) fn handle_message(
         context_id: Some(context_id),
         context: None,
         is_from_me: Some(info.source.is_from_me),
+        mentions: None,
     };
     db.upsert_message(&message)?;
 
@@ -599,6 +612,9 @@ fn store_sent_message_quiet(
     let sender = own_identity.own_sender(connection_id);
     let context_id = context_id_for(db, connection_id, &conv_id, chat_jid, timestamp);
     let sender_avatar_url = avatars::cached_url(db, connection_id, &sender);
+    let body = extract_text(msg);
+    let mut metadata = extract_media_metadata(msg);
+    mentions::store(db, connection_id, msg, body.as_deref(), &mut metadata);
     let message = void_core::models::Message {
         id: format!("wa_{connection_id}_{msg_id}"),
         conversation_id: conv_id,
@@ -608,7 +624,7 @@ fn store_sent_message_quiet(
         sender,
         sender_name: None,
         sender_avatar_url,
-        body: extract_text(msg),
+        body,
         timestamp,
         synced_at: None,
         is_archived: false,
@@ -616,12 +632,13 @@ fn store_sent_message_quiet(
         reply_to_id: extract_quoted_id(msg),
         media_type: extract_media_type(msg),
         metadata: receipts::with_delivery(
-            with_from_me(extract_media_metadata(msg), true),
+            with_from_me(metadata, true),
             Some(receipts::sent(timestamp, chat_jid.ends_with("@g.us"))),
         ),
         context_id: Some(context_id),
         context: None,
         is_from_me: Some(true),
+        mentions: None,
     };
     db.upsert_message(&message)?;
     debug!(msg_id = %msg_id, chat = %chat_jid, "stored sent WA message");
