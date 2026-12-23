@@ -247,7 +247,7 @@ Not told: the name and picture of a sender, `is_from_me` when void works it out 
 | `--connector`, `--connection`, `--conversation <id>` | Only these |
 | `--full` | Add `message` (as in `void message`), `conversation` or `status`. It is the state *now*, not at the time of the change; `null` when it is gone |
 
-The watch only reads, and holds no lock. It ends when its reader closes the pipe. With a [remote store](remote-store.md) it follows the store of the server. It is not available to [hooks](hooks.md#permissions) nor through [MCP](mcp.md).
+The watch only reads, and holds no lock. It ends when its reader closes the pipe. On Windows, stop it before `void sync clear`, which cannot delete a database that is open. With a [remote store](remote-store.md) it follows the store of the server. It is not available to [hooks](hooks.md#permissions) nor through [MCP](mcp.md).
 
 ## Acting
 
