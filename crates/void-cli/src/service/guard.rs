@@ -324,20 +324,17 @@ impl Recipient {
     }
 }
 
-/// `Alice <alice@x.com>` also matches `alice@x.com`.
+/// `Alice <alice@x.com>` also matches `alice@x.com`, the address Gmail's
+/// headers are then given: same parser.
 fn expand_alias(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return vec![];
     }
     let mut out = vec![trimmed.to_string()];
-    if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
-        if start < end {
-            let inner = trimmed[start + 1..end].trim();
-            if !inner.is_empty() {
-                out.push(inner.to_string());
-            }
-        }
+    let address = void_gmail::connector::mailbox_address(trimmed);
+    if !address.is_empty() && address != trimmed {
+        out.push(address.to_string());
     }
     out
 }

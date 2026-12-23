@@ -40,7 +40,7 @@ fn needs_quoting(name: &str) -> bool {
     name.chars().any(|c| {
         matches!(
             c,
-            '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.'
+            '(' | ')' | '<' | '>' | '[' | ']' | ':' | ';' | '@' | '\\' | ',' | '.' | '"'
         )
     })
 }
@@ -125,13 +125,17 @@ fn push_threading_headers(
 
 /// Splits a comma-separated RFC 5322 address list at top-level commas,
 /// treating commas inside a double-quoted display name as part of that name
-/// (e.g. `"Le Fèvre, Zoé" <j@x.com>, Bob <b@x.com>`).
+/// (e.g. `"Le Fèvre, Zoé" <j@x.com>, Bob <b@x.com>`). A `\"` inside quotes
+/// does not end them.
 pub(super) fn split_address_list(value: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
+    let mut escaped = false;
     let mut start = 0;
     for (i, c) in value.char_indices() {
         match c {
+            _ if escaped => escaped = false,
+            '\\' if in_quotes => escaped = true,
             '"' => in_quotes = !in_quotes,
             ',' if !in_quotes => {
                 let part = value[start..i].trim();
@@ -150,32 +154,64 @@ pub(super) fn split_address_list(value: &str) -> Vec<&str> {
     parts
 }
 
-/// RFC 2047-encodes the display-name portion of a single `"Name" <addr>` or
-/// `Name <addr>` address entry, leaving the `<addr>` untouched. A bare address
-/// with no display name, or a name that is already all-ASCII, passes through
+/// The display name and the address of one `Name <address>` entry: the
+/// address is between the last `<` and the `>` that ends the entry, and all
+/// that precedes it is the name. `None` for a bare address.
+///
+/// Both the headers void writes and the recipients the agent allow-lists
+/// check come from here: whatever a name looks like
+/// (`"É <victim@z.com>" <x@y.com>`), mail goes to the address checked.
+fn split_mailbox(entry: &str) -> Option<(&str, &str)> {
+    let (name, address) = entry.trim().strip_suffix('>')?.rsplit_once('<')?;
+    Some((name.trim(), address.trim()))
+}
+
+/// The address of an entry given to a compose function: what is between the
+/// brackets, or the whole entry.
+pub fn mailbox_address(entry: &str) -> &str {
+    split_mailbox(entry).map_or(entry.trim(), |(_, address)| address)
+}
+
+/// The text of a quoted string, `None` when `name` is not exactly one.
+fn unquote(name: &str) -> Option<String> {
+    let inner = name.strip_prefix('"')?.strip_suffix('"')?;
+    let mut text = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return None,
+            '\\' => text.push(chars.next()?),
+            c => text.push(c),
+        }
+    }
+    Some(text)
+}
+
+/// One address entry as written in a header. The display name is RFC
+/// 2047-encoded when it is not ASCII, and quoted when it needs to be, so it
+/// can never be read as another address. A bare address passes through
 /// unchanged. Header values are otherwise limited to US-ASCII (RFC 2822), so a
 /// raw non-ASCII display name written straight into a header is only valid
 /// UTF-8 by convention: a strict receiver may reinterpret those bytes as
 /// Latin-1, mangling accented names (e.g. "Maître" -> "MaÃ®tre").
 fn encode_address_entry(entry: &str) -> String {
     let entry = entry.trim();
-    match entry.find('<') {
-        Some(lt) => {
-            let raw_name = entry[..lt].trim();
-            let name = raw_name.trim_matches('"');
-            let addr_and_rest = &entry[lt..];
-            if name.is_empty() {
-                addr_and_rest.to_string()
-            } else if !name.is_ascii() {
+    match split_mailbox(entry) {
+        Some(("", address)) => format!("<{address}>"),
+        Some((name, address)) => {
+            let quoted = unquote(name);
+            let text = quoted.as_deref().unwrap_or(name);
+            let name = if !text.is_ascii() {
                 // An encoded-word cannot sit inside quotes; it stands alone.
-                format!("{} {addr_and_rest}", encode_rfc2047(name))
-            } else if needs_quoting(name) && !raw_name.starts_with('"') {
+                encode_rfc2047(text)
+            } else if quoted.is_none() && needs_quoting(name) {
                 // `J. Doe <j@x>` would not parse as one mailbox unquoted.
                 let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
-                format!("\"{escaped}\" {addr_and_rest}")
+                format!("\"{escaped}\"")
             } else {
-                entry.to_string()
-            }
+                name.to_string()
+            };
+            format!("{name} <{address}>")
         }
         // A bare internationalised address (EAI): encoding it as a display
         // name would leave the header without any address. Gmail accepts
