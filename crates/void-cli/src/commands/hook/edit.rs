@@ -5,8 +5,8 @@ use std::path::Path;
 use clap::Args;
 use void_core::hooks::{self, ActiveWindow, Hook, MessageFilter, Trigger};
 
-use super::handlers::{message_filter, parse_days, read_prompt};
-use super::{FilterArgs, TriggerKind};
+use super::handlers::{message_filter, parse_days, permissions, read_prompt};
+use super::{FilterArgs, PermissionArgs, TriggerKind};
 use crate::output::resolve_connector_filter;
 
 #[derive(Debug, Clone, Default, PartialEq, Args)]
@@ -76,6 +76,11 @@ pub struct EditArgs {
     /// Remove the active window: the hook may fire at any time
     #[arg(long, conflicts_with_all = ["active_days", "active_start", "active_end", "active_utc_offset"])]
     pub clear_active_window: bool,
+    #[command(flatten)]
+    pub permissions: PermissionArgs,
+    /// Remove all permissions; those also given are then set
+    #[arg(long)]
+    pub clear_permissions: bool,
 }
 
 pub(super) fn cmd_edit(dir: &Path, args: &EditArgs) -> anyhow::Result<()> {
@@ -102,7 +107,7 @@ pub(super) fn cmd_edit(dir: &Path, args: &EditArgs) -> anyhow::Result<()> {
         }
     }
     super::handlers::print_next_run(&edited);
-    crate::output::emit(edited)
+    super::handlers::emit_hook(edited)
 }
 
 /// `hook` with the changes of `args`, checked as a whole.
@@ -127,6 +132,12 @@ fn apply(mut hook: Hook, args: &EditArgs) -> anyhow::Result<Hook> {
         hook.extra_args = args.extra_arg.clone();
     }
     apply_window(&mut hook, args)?;
+    if args.clear_permissions {
+        hook.permissions = Default::default();
+    }
+    if args.permissions != PermissionArgs::default() {
+        hook.permissions = permissions(&hook.permissions, &args.permissions)?;
+    }
     hook.validate().map_err(|e| anyhow::anyhow!(e))?;
     Ok(hook)
 }

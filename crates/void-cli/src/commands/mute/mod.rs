@@ -139,8 +139,10 @@ fn run_action(action: MuteAction<'_>) -> anyhow::Result<()> {
     let (targets, unmute) = match action {
         MuteAction::List(filter) => {
             let connector = resolve_connector_filter(filter.connector.as_deref())?;
+            // Not `cfg`, read from disk: the config in use leaves out the
+            // connections a hook may not see.
             return list::list_muted(
-                &cfg,
+                crate::context::config(),
                 &db,
                 filter.connection.as_deref(),
                 connector.as_deref(),

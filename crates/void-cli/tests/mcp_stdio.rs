@@ -20,6 +20,14 @@ struct Mcp {
     dir: TempDir,
 }
 
+/// A hook file without permissions: void refuses everything to an agent whose
+/// hook it cannot find.
+fn write_hook(config: &std::path::Path, name: &str) {
+    let hook = void_core::hooks::Hook::new(name, void_core::hooks::Trigger::new_message(None), "p");
+    let dir = void_core::hooks::hooks_dir_for(config);
+    void_core::hooks::create_hook(&dir, &hook, true).expect("write hook");
+}
+
 impl Mcp {
     fn start(config_body: &str, hook: Option<&str>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -37,6 +45,7 @@ impl Mcp {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("void"));
         cmd.env_remove("VOID_HOOK")
             .env_remove("VOID_HOOK_RUN")
+            .env_remove("VOID_HOOK_CONFIG")
             .env_remove("VOID_MCP")
             .arg("--store")
             .arg(&store)
@@ -47,6 +56,7 @@ impl Mcp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(h) = hook {
+            write_hook(&config, h);
             cmd.env("VOID_HOOK", h).env("VOID_HOOK_RUN", "run-1");
         }
         let mut child = cmd.spawn().expect("spawn void mcp");
@@ -295,4 +305,44 @@ fn a_hook_run_journals_what_it_does_through_mcp() {
         ],
         "{rows:?}"
     );
+}
+
+#[test]
+fn permissions_apply_to_mcp_tools_and_follow_the_hook_file() {
+    let mut mcp = Mcp::start("", Some("triage"));
+    let set = |mcp: &Mcp, permissions: &str| {
+        let hooks = mcp.dir.path().join("hooks");
+        let mut hook = void_core::hooks::find_hook(&hooks, "triage").unwrap();
+        hook.permissions = toml::from_str(permissions).unwrap();
+        void_core::hooks::replace_hook(&hooks, "triage", &hook).unwrap();
+    };
+    assert_eq!(error_of(&mcp.call("contacts", json!({}))), "");
+
+    set(&mcp, "commands = [\"inbox\"]");
+    assert_eq!(error_of(&mcp.call("inbox", json!({}))), "");
+    let read = json!({});
+    for (tool, args) in [
+        ("contacts", read.clone()),
+        ("conversations", read.clone()),
+        ("channels", read.clone()),
+        ("calendar", read.clone()),
+        ("slack_saved", read.clone()),
+        ("health", read.clone()),
+        ("messages", json!({ "target": "c1" })),
+        ("search", json!({ "query": "x" })),
+        ("archive", json!({ "message_ids": ["m1"] })),
+        ("unarchive", json!({ "message_ids": ["m1"] })),
+        ("mute", json!({ "targets": ["c1"] })),
+        ("run", json!({ "args": ["message", "m1"] })),
+    ] {
+        let envelope = mcp.call(tool, args);
+        let error = error_of(&envelope);
+        assert!(error.contains("lacks the permission"), "{tool}: {envelope}");
+        assert!(error.contains("'triage'"), "{tool}: {envelope}");
+    }
+
+    // A hook that disappears loses everything.
+    std::fs::remove_file(mcp.dir.path().join("hooks").join("triage.toml")).unwrap();
+    let error = error_of(&mcp.call("inbox", json!({})));
+    assert!(error.contains("no such hook"), "{error}");
 }

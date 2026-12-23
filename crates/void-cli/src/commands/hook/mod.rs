@@ -42,6 +42,36 @@ pub struct FilterArgs {
     pub pattern: Option<String>,
 }
 
+/// What the hook's agent may do through void (`[permissions]`). Without any,
+/// it may run every command but those that administer void.
+#[derive(Debug, Clone, Default, PartialEq, Args)]
+pub struct PermissionArgs {
+    /// Only let the agent run this command, or group of commands: "archive",
+    /// "gmail draft create", "gmail draft". Repeatable
+    #[arg(long, value_name = "COMMAND")]
+    pub allow_command: Vec<String>,
+    /// Only let the agent read and change this connection (account), by its
+    /// id. Repeatable
+    #[arg(long, value_name = "CONNECTION")]
+    pub allow_connection: Vec<String>,
+    /// Let the agent send, to --allow-recipient only; `--allow-send=false`
+    /// forbids it whatever config.toml says
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub allow_send: Option<bool>,
+    /// Only let the agent send to this recipient or conversation. Repeatable
+    #[arg(long, value_name = "RECIPIENT")]
+    pub allow_recipient: Vec<String>,
+    /// Changes the agent may make in one run (0 = none)
+    #[arg(long, value_name = "N")]
+    pub max_actions: Option<u32>,
+}
+
 #[derive(Debug, Args)]
 pub struct HookArgs {
     #[command(subcommand)]
@@ -107,13 +137,15 @@ pub enum HookCommand {
         /// Active window: UTC offset in hours (e.g. 2 for UTC+2, -5 for UTC-5). Defaults to local time.
         #[arg(long, allow_negative_numbers = true)]
         active_utc_offset: Option<i32>,
+        #[command(flatten)]
+        permissions: PermissionArgs,
         /// Replace an existing hook with the same name
         #[arg(long)]
         force: bool,
     },
     /// Change some fields of a hook; the others are kept
     Edit(Box<EditArgs>),
-    /// Show a hook's full configuration
+    /// Show a hook's full configuration, and what its agent may do
     Show {
         /// Hook name (or slug)
         name: String,
@@ -205,6 +237,7 @@ pub async fn run(args: &HookArgs) -> anyhow::Result<()> {
             active_start,
             active_end,
             active_utc_offset,
+            permissions,
             force,
         } => cmd_create(
             &dir,
@@ -224,6 +257,7 @@ pub async fn run(args: &HookArgs) -> anyhow::Result<()> {
             active_start.as_deref(),
             active_end.as_deref(),
             *active_utc_offset,
+            permissions,
             *force,
         ),
         HookCommand::Edit(args) => edit::cmd_edit(&dir, args),

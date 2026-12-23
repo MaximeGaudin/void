@@ -131,6 +131,23 @@ pub fn path(command: &Command) -> &'static str {
     }
 }
 
+/// `name`, with single spaces, when it is a command of `void --help` or a
+/// group of commands (`gmail draft`).
+pub fn known_command(name: &str) -> Option<String> {
+    use clap::CommandFactory;
+
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let words = words.strip_prefix(&["void"]).unwrap_or(&words);
+    let root = crate::cli::Cli::command();
+    let mut current = &root;
+    for word in words {
+        current = current
+            .get_subcommands()
+            .find(|c| c.get_name() == *word && !c.is_hide_set())?;
+    }
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 fn config_request(command: &Command) -> Option<crate::commands::config::Request> {
     match command {
         Command::Config(a) => Some(a.request()),
@@ -621,6 +638,30 @@ mod tests {
         ] {
             let actions = format!("{:?}", changes(&parse(line)));
             assert!(!actions.contains("SECRET"), "{line}: {actions}");
+        }
+    }
+
+    #[test]
+    fn known_commands_are_those_of_the_help() {
+        let known = known_command;
+        assert_eq!(
+            known("gmail  draft create").as_deref(),
+            Some("gmail draft create")
+        );
+        assert_eq!(known("void inbox").as_deref(), Some("inbox"));
+        assert_eq!(known("gmail draft").as_deref(), Some("gmail draft"));
+        for unknown in [
+            "",
+            "void",
+            "inbx",
+            "gmail drafts",
+            "gmail draft crate",
+            "inbox x",
+        ] {
+            assert_eq!(known(unknown), None, "{unknown}");
+        }
+        for leaf in crate::service::guard::leaf_commands() {
+            assert!(known(&leaf).is_some(), "{leaf}");
         }
     }
 

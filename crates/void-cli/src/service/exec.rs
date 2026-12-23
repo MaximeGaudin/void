@@ -5,8 +5,6 @@ use tokio::process::Command;
 
 use serde::Serialize;
 
-use crate::service::journal::Recorder;
-
 #[derive(Debug, Serialize)]
 pub struct ExecResult {
     pub exit_code: i32,
@@ -34,14 +32,11 @@ pub async fn run_subcommand(params: &ExecParams<'_>) -> anyhow::Result<ExecResul
     // The child records what it does in the hook journal; a command refused
     // here never reaches it.
     if let Some(command) = parse_run_args(params.args)? {
-        let checked = check_run(&command, params.args);
-        if checked.is_err() {
-            Recorder::begin(&command, || {
-                Ok(crate::context::current()?.open_database_writable()?)
-            })
-            .finish(&checked);
+        if let Err(refusal) = check_run(&command, params.args) {
+            let open = || Ok(crate::context::current()?.open_database_writable()?);
+            crate::service::journal::refused(Some(&command), open, &refusal);
+            return Err(refusal);
         }
-        checked?;
     }
 
     let exe = std::env::current_exe()

@@ -25,7 +25,7 @@ fn find_connection<'a>(
         .connections
         .iter()
         .find(|a| a.connector_type == connector_type && filter.is_none_or(|n| a.id == n))
-        .ok_or_else(|| anyhow::anyhow!("{}", not_found_msg))?;
+        .ok_or_else(|| crate::service::guard::not_found(not_found_msg.to_string()))?;
     crate::service::journal::connection(&connection.id);
     Ok(connection)
 }

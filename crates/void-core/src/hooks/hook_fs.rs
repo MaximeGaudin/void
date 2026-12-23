@@ -59,6 +59,9 @@ pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
                     for key in unknown_trigger_keys(&content, &hook) {
                         warn!(path = %path.display(), "unknown key `{key}` in [trigger] is ignored");
                     }
+                    for key in unknown_top_level_keys(&content) {
+                        warn!(path = %path.display(), "unknown key `{key}` is ignored");
+                    }
                     let slug = slugify(&hook.name);
                     if let Some((other, _)) = loaded.iter().find(|(_, h)| slugify(&h.name) == slug)
                     {
@@ -76,6 +79,29 @@ pub fn load_hook_files(dir: &Path) -> Vec<(PathBuf, Hook)> {
         }
     }
     loaded
+}
+
+/// Keys and sections a hook file does not have: a misspelled `[permissions]`
+/// would otherwise go unnoticed.
+fn unknown_top_level_keys(content: &str) -> Vec<String> {
+    const KNOWN: &[&str] = &[
+        "name",
+        "enabled",
+        "max_turns",
+        "timeout_secs",
+        "max_message_age_secs",
+        "agent",
+        "extra_args",
+        "active_window",
+        "permissions",
+        "trigger",
+        "prompt",
+    ];
+    let keys = content.parse::<toml::Table>().unwrap_or_default();
+    keys.into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| !KNOWN.contains(&key.as_str()))
+        .collect()
 }
 
 /// Keys of `[trigger]` that `hook` did not take from its file: a misspelled
@@ -287,6 +313,19 @@ mod tests {
         let unknown =
             |content: &str| unknown_trigger_keys(content, &toml::from_str(content).unwrap());
         assert_eq!(unknown(&file("form = [\"a\"]")), ["form"]);
+        let hook = file("") + "[permission]\ncommands = [\"inbox\"]\n";
+        assert_eq!(unknown_top_level_keys(&hook), ["permission"]);
+        let mut full = Hook::new("h", super::super::Trigger::new_message(None), "p");
+        full.permissions.max_actions = Some(1);
+        full.extra_args = vec!["x".into()];
+        full.active_window = Some(super::super::ActiveWindow {
+            days: vec![super::super::Weekday::Mon],
+            start: "08:00".into(),
+            end: "09:00".into(),
+            utc_offset_hours: None,
+        });
+        let full = toml::to_string(&full).unwrap();
+        assert!(unknown_top_level_keys(&full).is_empty(), "{full}");
         assert!(unknown(&file("from = [\"a\"]\nmatch = \"x\"\nkind = [\"dm\"]")).is_empty());
     }
 }

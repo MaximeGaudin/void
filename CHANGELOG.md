@@ -17,9 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hooks** — void records what each hook run changes, and what it is refused: `void hook log --id <id>` lists the `actions` (message, connection, recipient, outcome, never the text), `void hook log` counts them. Works for commands and for `void mcp` (#183). Database schema v19: update the server and the client together in remote store mode. See docs/hooks.md.
 - **Hooks** — a run shows in `void hook log` as soon as it starts, with a `status`: `running`, `success`, `failed`, `timeout` or `interrupted`. `void hook test` runs are logged too, with the trigger `test` (#183).
 - **Hooks** — `[hooks] log_retention_days` drops the prompt and raw output of old runs and keeps their summary and actions four times longer (#183).
+- **Hooks** — `[permissions]` in a hook limits what its agent may do through void, commands and MCP tools alike: `commands`, `connections`, `allow_send`, `allowed_recipients` and `max_actions` per run, or `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient` and `--max-actions` on `create` and `edit`. One hook can now send to the recipients it lists without opening sending to all of them. `void hook show` prints the effective permissions and `void doctor` points out enabled hooks that have none (#186). See docs/hooks.md.
 
 ### Changed
 
+- **Hooks** — agents started by a hook can no longer run `void setup`, `update`, `sync`, `config`, `hook` and `remote`, except their read-only forms (`sync status`, `config get`, `hook list`, `show` and `log`, `remote status`), nor use another `--config` than the daemon's. void also refuses everything to an agent whose hook it cannot find (#186).
+- **Hooks** — an explicit `[hooks] allow_send = false` now forbids sending to every hook, including those that allow it themselves; leave it out to let hooks decide (#186).
 - **Hooks** — `void hook log` lists the newest execution first (it was last) and leaves out `input_prompt` and `raw_output`: add `--full` to get them, or use `--id`. `--before <id>` gives the next page (#183).
 - **Doctor** — the "has not run while new messages kept arriving" check only counts messages the hook should have run for: not your own, nor those of muted conversations, nor old messages of a history import.
 

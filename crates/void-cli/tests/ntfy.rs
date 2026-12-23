@@ -30,7 +30,17 @@ impl Env {
             server.uri()
         );
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
-        Self { dir, server }
+        let env = Self { dir, server };
+        env.set_permissions("");
+        env
+    }
+
+    /// The hook `triage`, with these `[permissions]`.
+    fn set_permissions(&self, toml: &str) {
+        use void_core::hooks::{create_hook, Hook, Trigger};
+        let mut hook = Hook::new("triage", Trigger::new_message(None), "p");
+        hook.permissions = toml::from_str(toml).unwrap();
+        create_hook(&self.dir.path().join("hooks"), &hook, true).unwrap();
     }
 
     fn void(&self, hook: bool, args: &[&str]) -> std::process::Output {
@@ -174,4 +184,23 @@ async fn config_get_redacts_the_topic() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("default_priority"), "{stdout}");
     assert!(!stdout.contains("0123456789"), "{stdout}");
+}
+
+/// The hook's own list is enough, and its topic is not printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_may_be_allowed_its_topic_alone() {
+    let env = Env::new("").await;
+    env.set_permissions(&format!(
+        "allow_send = true\nallowed_recipients = [\"{TOPIC}\"]"
+    ));
+    let (ok, stderr) = env.send(true, &["--to", "other"]);
+    assert!(!ok && stderr.contains("hook 'triage'"), "{stderr}");
+    let (ok, stderr) = env.send(true, &[]);
+    assert!(ok, "{stderr}");
+    assert_eq!(env.published().await.len(), 1);
+    for args in [&["hook", "show", "triage"][..], &["hook", "list"]] {
+        let out = env.void(true, args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(TOPIC));
+    }
 }

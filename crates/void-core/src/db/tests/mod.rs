@@ -17,6 +17,7 @@ mod rate_limit;
 mod read_paths;
 mod rename;
 mod saved;
+mod scope;
 mod search;
 mod snooze;
 mod transactions;

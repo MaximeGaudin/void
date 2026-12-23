@@ -91,7 +91,7 @@ impl Database {
 
         let value = serde_json::to_string(&bucket).expect("bucket serializes");
         tx.execute(
-            "INSERT INTO sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)
+            "INSERT INTO main.sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)
          ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value",
             params![connection_id, key, value],
         )?;

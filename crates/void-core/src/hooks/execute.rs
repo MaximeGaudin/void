@@ -17,6 +17,11 @@ pub const HOOK_ENV_VAR: &str = "VOID_HOOK";
 /// Informative only: an agent with a shell can unset it.
 pub const HOOK_RUN_ENV_VAR: &str = "VOID_HOOK_RUN";
 
+/// Environment variable holding the path of the config file in use, set next
+/// to [`HOOK_ENV_VAR`]. It is where the agent's void commands find the hook
+/// and the `[hooks]` settings; they refuse another `--config`.
+pub const HOOK_CONFIG_ENV_VAR: &str = "VOID_HOOK_CONFIG";
+
 #[derive(Debug, Clone)]
 pub struct HookExecResult {
     pub input_prompt: String,
@@ -47,6 +52,8 @@ pub struct HookExecOptions {
     pub hook_name: String,
     /// Run ID exported to the agent as [`HOOK_RUN_ENV_VAR`]; not set when empty.
     pub run_id: String,
+    /// Config file exported as [`HOOK_CONFIG_ENV_VAR`]; not set when `None`.
+    pub config: Option<std::path::PathBuf>,
     /// Wall-clock limit for the agent process. `None` waits forever. On
     /// expiry the agent (and every process it started) is killed and the run
     /// is reported as failed.
@@ -121,6 +128,10 @@ pub(crate) async fn execute_hook(
     } else {
         cmd.env(HOOK_RUN_ENV_VAR, &opts.run_id);
     }
+    match &opts.config {
+        Some(path) => cmd.env(HOOK_CONFIG_ENV_VAR, path),
+        None => cmd.env_remove(HOOK_CONFIG_ENV_VAR),
+    };
 
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());

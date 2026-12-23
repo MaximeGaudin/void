@@ -35,7 +35,10 @@ fn bulk_archive_before_in_tx(
     let filter = f.sql().to_owned();
     let batch = f.param(new_batch_id());
     conn.execute(
-        &format!("UPDATE messages SET is_archived = 1, archive_batch = {batch} WHERE 1=1{filter}"),
+        &format!(
+            "UPDATE main.messages SET is_archived = 1, archive_batch = {batch}
+             WHERE id IN (SELECT id FROM messages WHERE 1=1{filter})"
+        ),
         f.params().as_slice(),
     )?;
 
@@ -75,8 +78,9 @@ fn archive_with_context_in_tx(conn: &Connection, id: &str) -> Result<Vec<Message
     // unarchiving it then restores what this call archived.
     conn.execute(
         &format!(
-            "UPDATE messages SET is_archived = 1, archive_batch = ?2
-             WHERE ({where_clause} AND is_archived = 0) OR id = ?3"
+            "UPDATE main.messages SET is_archived = 1, archive_batch = ?2
+             WHERE id = ?3
+                OR id IN (SELECT id FROM messages WHERE {where_clause} AND is_archived = 0)"
         ),
         params![param, new_batch_id(), msg.id],
     )?;
@@ -116,12 +120,15 @@ fn unarchive_with_context_in_tx(conn: &Connection, id: &str) -> Result<Vec<Messa
         .query_map(args, row::row_to_message)?
         .collect::<Result<_, _>>()?;
     conn.execute(
-        &format!("UPDATE messages SET is_archived = 0 WHERE {restored}"),
+        &format!(
+            "UPDATE main.messages SET is_archived = 0
+             WHERE id IN (SELECT id FROM messages WHERE {restored})"
+        ),
         args,
     )?;
     // Back in the inbox: the snooze that hid the group is over.
     conn.execute(
-        "DELETE FROM snoozes WHERE group_key = ?1 AND resurfaced_at IS NULL",
+        "DELETE FROM main.snoozes WHERE group_key = ?1 AND resurfaced_at IS NULL",
         params![Snooze::group_key_for(&msg.id, msg.context_id.as_deref())],
     )?;
     debug!(message_id = %id, count = messages.len(), "unarchived message");
@@ -187,7 +194,7 @@ impl Database {
         debug!(message_id = %id, "updating message metadata");
         let json = serde_json::to_string(metadata).map_err(|e| DbError::Other(e.to_string()))?;
         let updated = conn.execute(
-            "UPDATE messages SET metadata = ?2 WHERE id = ?1",
+            "UPDATE main.messages SET metadata = ?2 WHERE id = ?1",
             params![id, json],
         )?;
         Ok(updated > 0)

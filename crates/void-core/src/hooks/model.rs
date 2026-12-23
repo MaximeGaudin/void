@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::{Conversation, Message};
 
 use super::filter::{MessageFilter, Rejection};
+use super::permissions::HookPermissions;
 
 /// How a run stands, as stored in `hook_logs.status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +306,9 @@ pub struct Hook {
     /// If absent, the hook can fire at any time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_window: Option<ActiveWindow>,
+    /// What the agent may do through void; empty restricts nothing.
+    #[serde(default, skip_serializing_if = "HookPermissions::is_empty")]
+    pub permissions: HookPermissions,
     pub trigger: Trigger,
     pub prompt: PromptConfig,
 }
@@ -402,6 +406,7 @@ impl Hook {
             agent: default_agent(),
             extra_args: Vec::new(),
             active_window: None,
+            permissions: HookPermissions::default(),
             trigger,
             prompt: PromptConfig {
                 text: prompt.into(),
@@ -410,9 +415,11 @@ impl Hook {
     }
 
     /// Problems that stop this hook from running as written: an agent that
-    /// cannot be spawned, an invalid active window, filter or cron expression.
+    /// cannot be spawned, invalid permissions, active window, filter or cron
+    /// expression.
     pub fn validate(&self) -> Result<(), String> {
         validate_agent(&self.agent)?;
+        self.permissions.validate()?;
         if let Some(window) = &self.active_window {
             window.validate()?;
         }

@@ -27,6 +27,8 @@ pub struct ResolvedContext {
     client_config_path: PathBuf,
     store_override: Option<PathBuf>,
     remote: Option<RemoteHandle>,
+    /// Connections every database opened here is restricted to.
+    scope: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +86,7 @@ impl ResolvedContext {
                 client_config_path,
                 store_override,
                 remote: None,
+                scope: None,
             });
         }
 
@@ -102,6 +105,7 @@ impl ResolvedContext {
                     client_config_path,
                     store_override,
                     remote: None,
+                    scope: None,
                 })
             }
             StoreMode::Remote => {
@@ -228,9 +232,27 @@ impl ResolvedContext {
                     client_config_path,
                     store_override,
                     remote: Some(remote),
+                    scope: None,
                 })
             }
         }
+    }
+
+    /// Keep only the connections `allowed` (ids, ignoring case): the others
+    /// disappear from [`Self::config`] and from the databases opened here.
+    pub fn restrict_connections(&mut self, allowed: &[String]) {
+        let listed = |id: &str| allowed.iter().any(|a| a.trim().eq_ignore_ascii_case(id));
+        self.config.connections.retain(|c| listed(&c.id));
+        // Also as written: the store may hold rows of a removed connection.
+        let ids = self.config.connections.iter().map(|c| c.id.clone());
+        self.scope = Some(ids.chain(allowed.iter().cloned()).collect());
+    }
+
+    fn scoped(&self, db: Database) -> Result<Database, crate::error::DbError> {
+        if let Some(ids) = &self.scope {
+            db.restrict_to_connections(ids)?;
+        }
+        Ok(db)
     }
 
     pub fn mode(&self) -> StoreMode {
@@ -272,9 +294,9 @@ impl ResolvedContext {
 
     pub fn open_database(&self) -> Result<Database, crate::error::DbError> {
         if self.is_remote() {
-            Database::open_readonly(&self.db_path())
+            self.scoped(Database::open_readonly(&self.db_path())?)
         } else {
-            Database::open(&self.db_path())
+            self.scoped(Database::open(&self.db_path())?)
         }
     }
 
@@ -285,7 +307,7 @@ impl ResolvedContext {
                     .into(),
             ))
         } else {
-            Database::open(&self.db_path())
+            self.scoped(Database::open(&self.db_path())?)
         }
     }
 

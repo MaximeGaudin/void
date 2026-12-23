@@ -49,12 +49,14 @@ impl std::fmt::Debug for LoadedSnapshot {
 /// Hook agents read untrusted inbound messages, so a prompt injection could
 /// make them send data to an attacker. Sending (`void send` / `reply` /
 /// `forward`, Slack schedule and edit) is refused for them unless
-/// `allow_send = true`.
+/// `allow_send = true`, here or in the hook.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HooksConfig {
-    /// Let hook-spawned agents send, reply and forward. Default `false`.
-    #[serde(default)]
-    pub allow_send: bool,
+    /// `true` lets every hook's agent send, reply and forward; `false`
+    /// forbids it to all of them. Absent, only hooks whose own `[permissions]`
+    /// allow it, to the recipients they list, may send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_send: Option<bool>,
     /// When `allow_send = true` and non-empty, hook agents may only send to
     /// these recipients or conversations (email, phone, channel, conversation
     /// id). Empty means any recipient.

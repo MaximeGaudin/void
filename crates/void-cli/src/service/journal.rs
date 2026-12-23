@@ -9,8 +9,12 @@
 //! ID resolves to, the ID of a new draft…) through [`message`], [`object`]…,
 //! which do nothing outside a hook run.
 //!
+//! [`Recorder::begin`] is also where the hook's permissions are checked, since
+//! every command and tool goes through it: what it refuses never runs.
+//!
 //! The journal never changes the outcome of a command: when it cannot be
-//! written, a warning is printed and the command goes on.
+//! written, a warning is printed and the command goes on (unless the hook has
+//! a `max_actions`, which is counted from it).
 
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +23,8 @@ use void_core::db::Database;
 use void_core::hooks::{ActionOutcome, HookAction, HOOK_RUN_ENV_VAR};
 use void_core::models::Message;
 
-use crate::service::{describe, guard};
+use crate::service::describe;
+use crate::service::guard::{self, AgentContext};
 use crate::Command;
 
 /// Longest text stored in one column.
@@ -39,6 +44,7 @@ tokio::task_local! {
 }
 
 /// Records one command.
+#[derive(Default)]
 pub struct Recorder {
     draft: Shared,
     /// `None` outside a hook run, or when the store cannot be written.
@@ -61,34 +67,96 @@ pub fn run_id() -> Option<String> {
 }
 
 impl Recorder {
-    /// Start recording `command`; `open` gives the store of the config in use.
-    pub fn begin(command: &Command, open: impl FnOnce() -> anyhow::Result<Database>) -> Self {
-        let now = chrono::Utc::now().timestamp();
-        let mut draft = Draft::default();
-        let journal = run_id().and_then(|run_id| {
-            draft.actions = describe::changes(command);
-            for action in &mut draft.actions {
-                action.created_at = now;
-                shorten(action);
-            }
-            let begun = open().and_then(|db| {
-                let ids = match draft.actions.as_slice() {
-                    [] => Vec::new(),
-                    actions => db.begin_hook_actions(&run_id, actions)?,
-                };
-                Ok(Journal {
-                    db,
-                    run_id,
-                    path: describe::path(command),
-                    ids,
-                })
-            });
-            begun.map_err(warn).ok()
-        });
-        Self {
-            draft: Arc::new(Mutex::new(draft)),
-            journal,
+    /// Check that the agent may run `command` (`None`: `void` alone) and start
+    /// recording it; `open` gives the store of the config in use. An error
+    /// is a refusal, already recorded.
+    pub fn begin(
+        command: Option<&Command>,
+        open: impl FnOnce() -> anyhow::Result<Database>,
+    ) -> anyhow::Result<Self> {
+        let ctx = AgentContext::detect();
+        if let Err(refusal) = guard::check_command(&ctx, command) {
+            refused(command, open, &refusal);
+            return Err(refusal);
         }
+        let actions = command.map(describe::changes).unwrap_or_default();
+        let limit = ctx.hook.as_ref().and_then(|hook| {
+            let max = hook.permissions.as_ref().ok()?.max_actions?;
+            (!actions.is_empty()).then_some((hook.name.as_str(), max))
+        });
+        let Some((hook, max)) = limit else {
+            return Ok(Self::new(command, actions, open, |db, run_id, actions| {
+                Ok(db.begin_hook_actions(run_id, actions)?)
+            })
+            .unwrap_or_else(|e| {
+                warn(e);
+                Self::default()
+            }));
+        };
+
+        // The limit is counted from the journal: no journal, no action.
+        let counted = Self::new(command, actions, open, |db, run_id, actions| {
+            if let Some(ids) = db.begin_limited_hook_actions(run_id, hook, max, actions)? {
+                return Ok(ids);
+            }
+            let why = format!(
+                "refused: the hook '{hook}' may make {max} change(s) per run (`max_actions` in \
+                 its [permissions])"
+            );
+            let refused = actions.iter().map(|a| HookAction {
+                outcome: ActionOutcome::Refused,
+                error: Some(why.clone()),
+                ..a.clone()
+            });
+            db.begin_hook_actions(run_id, &refused.collect::<Vec<_>>())?;
+            Err(guard::refusal(why))
+        });
+        match counted {
+            Ok(recorder) if recorder.journal.is_some() => Ok(recorder),
+            Ok(_) => Err(guard::refusal(format!(
+                "refused: the changes of the hook '{hook}' cannot be counted for its \
+                 `max_actions` ({HOOK_RUN_ENV_VAR} is not set)"
+            ))),
+            Err(e) if guard::is_refusal(&e) => Err(e),
+            Err(e) => Err(guard::refusal(format!(
+                "refused: the changes of the hook '{hook}' cannot be counted for its \
+                 `max_actions`: {e}"
+            ))),
+        }
+    }
+
+    /// A recorder whose rows `insert` adds; without a journal outside a run.
+    fn new(
+        command: Option<&Command>,
+        mut actions: Vec<HookAction>,
+        open: impl FnOnce() -> anyhow::Result<Database>,
+        insert: impl FnOnce(&Database, &str, &[HookAction]) -> anyhow::Result<Vec<i64>>,
+    ) -> anyhow::Result<Self> {
+        let Some(run_id) = run_id() else {
+            return Ok(Self::default());
+        };
+        let now = chrono::Utc::now().timestamp();
+        for action in &mut actions {
+            action.created_at = now;
+            shorten(action);
+        }
+        let db = open()?;
+        let ids = match actions.as_slice() {
+            [] => Vec::new(),
+            actions => insert(&db, &run_id, actions)?,
+        };
+        Ok(Self {
+            draft: Arc::new(Mutex::new(Draft {
+                actions,
+                more: Vec::new(),
+            })),
+            journal: Some(Journal {
+                db,
+                run_id,
+                path: command.map_or("status", describe::path),
+                ids,
+            }),
+        })
     }
 
     /// Run `fut`, whose notes go to this recorder.
@@ -148,10 +216,26 @@ pub async fn recorded<T>(
     open: impl FnOnce() -> anyhow::Result<Database>,
     fut: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
-    let recorder = Recorder::begin(command, open);
+    let recorder = Recorder::begin(Some(command), open)?;
     let result = recorder.track(fut).await;
     recorder.finish(&result);
     result
+}
+
+/// Record that `command` was refused before it could begin.
+pub fn refused(
+    command: Option<&Command>,
+    open: impl FnOnce() -> anyhow::Result<Database>,
+    refusal: &anyhow::Error,
+) {
+    let actions = command.map(describe::changes).unwrap_or_default();
+    let recorder = Recorder::new(command, actions, open, |db, run_id, actions| {
+        Ok(db.begin_hook_actions(run_id, actions)?)
+    });
+    match recorder {
+        Ok(recorder) => recorder.finish::<()>(&Err(guard::refusal(format!("{refusal:#}")))),
+        Err(e) => warn(e),
+    }
 }
 
 fn warn(e: anyhow::Error) {

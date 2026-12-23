@@ -1,5 +1,8 @@
 use crate::output::resolve_connector_filter;
-use void_core::hooks::{self, ActiveWindow, Hook, MessageFilter, PromptConfig, Trigger, Weekday};
+use crate::service::{describe, guard};
+use void_core::hooks::{
+    self, ActiveWindow, Hook, HookPermissions, MessageFilter, PromptConfig, Trigger, Weekday,
+};
 
 /// Remote mode: the daemon on the remote host never reads this machine's
 /// hooks. Say so on stderr, since `hook list` shows the remote set.
@@ -80,7 +83,68 @@ fn select_hook_files(
 }
 
 pub(crate) fn cmd_list(dir: &std::path::Path) -> anyhow::Result<()> {
-    crate::output::emit(hooks::load_hooks(dir))
+    let hooks = hooks::load_hooks(dir).into_iter().map(shown);
+    crate::output::emit(hooks.collect::<Vec<_>>())
+}
+
+/// `hook` as it may be printed: ntfy topics are secrets.
+fn shown(mut hook: Hook) -> Hook {
+    let recipients = hook.permissions.allowed_recipients.take();
+    hook.permissions.allowed_recipients =
+        recipients.map(|r| guard::redact_topics(crate::context::config(), r));
+    hook
+}
+
+/// Print `hook`, with what its agent may do all settings combined.
+pub(super) fn emit_hook(hook: Hook) -> anyhow::Result<()> {
+    let effective = guard::effective_permissions(crate::context::config(), &hook);
+    let mut value = serde_json::to_value(shown(hook))?;
+    value["effective_permissions"] = effective;
+    crate::output::emit(value)
+}
+
+/// `current` changed by the permission options given, checked.
+pub(super) fn permissions(
+    current: &HookPermissions,
+    args: &super::PermissionArgs,
+) -> anyhow::Result<HookPermissions> {
+    let mut p = current.clone();
+    if !args.allow_command.is_empty() {
+        let known = args.allow_command.iter().map(|name| {
+            let path = describe::known_command(name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown command '{name}': give a command of `void --help`, such as \
+                     \"gmail draft create\", or a group, such as \"gmail draft\""
+                )
+            })?;
+            if guard::never_for_hooks(&path) && path.contains(' ')
+                || path == "setup"
+                || path == "update"
+            {
+                anyhow::bail!("`void {path}` is never allowed to a hook's agent");
+            }
+            Ok(path)
+        });
+        p.commands = Some(known.collect::<anyhow::Result<_>>()?);
+    }
+    if !args.allow_connection.is_empty() {
+        let connections = &crate::context::config().connections;
+        for id in &args.allow_connection {
+            if !connections.iter().any(|c| c.id.eq_ignore_ascii_case(id)) {
+                eprintln!("[warn] no connection '{id}' in config.toml");
+            }
+        }
+        p.connections = Some(args.allow_connection.clone());
+    }
+    if !args.allow_recipient.is_empty() {
+        p.allowed_recipients = Some(args.allow_recipient.clone());
+    }
+    p.allow_send = args.allow_send.or(p.allow_send);
+    p.max_actions = args.max_actions.or(p.max_actions);
+    if p.allow_send == Some(true) && p.allowed_recipients.is_none() {
+        anyhow::bail!("--allow-send needs --allow-recipient: name who the agent may write to");
+    }
+    Ok(p)
 }
 
 /// The filters given on the command line, checked.
@@ -146,6 +210,7 @@ pub(crate) fn cmd_create(
     active_start: Option<&str>,
     active_end: Option<&str>,
     active_utc_offset: Option<i32>,
+    permission_args: &super::PermissionArgs,
     force: bool,
 ) -> anyhow::Result<()> {
     let prompt_text = read_prompt(prompt, prompt_file)?
@@ -192,6 +257,7 @@ pub(crate) fn cmd_create(
         agent: agent.to_string(),
         extra_args: extra_args.to_vec(),
         active_window,
+        permissions: permissions(&HookPermissions::default(), permission_args)?,
         trigger,
         prompt: PromptConfig { text: prompt_text },
     };
@@ -221,7 +287,7 @@ pub(super) fn print_next_run(hook: &Hook) {
 }
 
 pub(crate) fn cmd_show(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
-    crate::output::emit(hooks::find_hook(dir, name)?)
+    emit_hook(hooks::find_hook(dir, name)?)
 }
 
 pub(crate) fn cmd_delete(dir: &std::path::Path, name: &str) -> anyhow::Result<()> {
@@ -305,7 +371,9 @@ pub(crate) async fn cmd_test(
         hooks::TriggerKind::Test,
         msg.as_ref().map(|m| m.id.as_str()),
         db.as_ref(),
-        &hooks::AgentExecutor,
+        &hooks::AgentExecutor {
+            config: std::path::absolute(crate::context::client_config_path()).ok(),
+        },
         &cancel,
     )
     .await;

@@ -6,6 +6,7 @@ mod hook_fs;
 mod journal;
 mod log_queries;
 mod model;
+mod permissions;
 mod placeholders;
 mod runner;
 mod suppress;
@@ -15,7 +16,9 @@ mod tests;
 
 pub use agents::AgentKind;
 pub use cron::{next_cron_fire, next_cron_fire_in};
-pub use execute::{HookExecOptions, HookExecResult, HOOK_ENV_VAR, HOOK_RUN_ENV_VAR};
+pub use execute::{
+    HookExecOptions, HookExecResult, HOOK_CONFIG_ENV_VAR, HOOK_ENV_VAR, HOOK_RUN_ENV_VAR,
+};
 pub use filter::{MessageFilter, MessageMatcher, Rejection};
 pub use hook_fs::{
     create_hook, delete_hook, find_hook, find_hook_file, hook_files, hooks_dir, hooks_dir_for,
@@ -28,6 +31,7 @@ pub use model::{
     PromptConfig, RunStatus, Trigger, Weekday, DEFAULT_MAX_MESSAGE_AGE_SECS, DEFAULT_TIMEOUT_SECS,
     SUPPORTED_AGENTS,
 };
+pub use permissions::HookPermissions;
 pub use placeholders::expand_placeholders;
 pub use runner::{
     run_recorded, AgentExecutor, Clock, HookExecutor, HookRunner, SystemClock, TriggerKind,

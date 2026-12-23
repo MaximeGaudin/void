@@ -15,6 +15,7 @@ mod mute_sync;
 mod rate_limit;
 mod row;
 mod schema;
+mod scope;
 mod search;
 mod snooze;
 

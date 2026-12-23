@@ -15,6 +15,14 @@ struct Env {
     config: std::path::PathBuf,
 }
 
+/// A hook file without permissions: void refuses everything to an agent whose
+/// hook it cannot find.
+fn write_hook(config: &std::path::Path, name: &str) {
+    let hook = void_core::hooks::Hook::new(name, void_core::hooks::Trigger::new_message(None), "p");
+    let dir = void_core::hooks::hooks_dir_for(config);
+    void_core::hooks::create_hook(&dir, &hook, true).expect("write hook");
+}
+
 fn env_with_config(toml: &str) -> Env {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = dir.path().join("store");
@@ -22,6 +30,9 @@ fn env_with_config(toml: &str) -> Env {
     let config = dir.path().join("config.toml");
     let store_line = format!("[store]\npath = {:?}\n\n", store.to_string_lossy());
     std::fs::write(&config, format!("{store_line}{toml}")).expect("write config");
+    for hook in ["email-triage", "h"] {
+        write_hook(&config, hook);
+    }
     Env {
         _dir: dir,
         store,
@@ -31,7 +42,9 @@ fn env_with_config(toml: &str) -> Env {
 
 fn run(env: &Env, hook: Option<&str>, args: &[&str]) -> (bool, String) {
     let mut cmd = Command::cargo_bin("void").expect("void binary");
-    cmd.env_remove("VOID_HOOK").env_remove("VOID_MCP");
+    cmd.env_remove("VOID_HOOK")
+        .env_remove("VOID_HOOK_CONFIG")
+        .env_remove("VOID_MCP");
     if let Some(h) = hook {
         cmd.env("VOID_HOOK", h);
     }
@@ -243,5 +256,32 @@ fn empty_hook_marker_still_blocks_sending() {
     let env = env_with_config("");
     let (ok, stderr) = run(&env, Some(""), SEND);
     assert!(!ok);
-    assert!(stderr.contains(GUARD_MSG), "{stderr}");
+    assert!(stderr.contains("'(unnamed)'"), "{stderr}");
+    assert!(stderr.contains("no such hook"), "{stderr}");
+}
+
+#[test]
+fn a_hook_may_not_switch_to_another_config() {
+    let env = env_with_config("");
+    let other = env_with_config("[hooks]\nallow_send = true\n");
+    let agent = |config: Option<&std::path::Path>| {
+        let mut cmd = Command::cargo_bin("void").expect("void binary");
+        cmd.env("VOID_HOOK", "h")
+            .env("VOID_HOOK_CONFIG", &env.config)
+            .args(["sync", "status"]);
+        if let Some(path) = config {
+            cmd.arg("--config").arg(path);
+        }
+        cmd.output().expect("run void")
+    };
+    let out = agent(Some(&other.config));
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("another config file"), "{stderr}");
+    assert!(agent(Some(&env.config)).status.success());
+    // Without --config, the agent gets the daemon's.
+    let out = agent(None);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\\\\", "\\");
+    assert!(!stdout.contains("\"running\": true"), "{stdout}");
 }

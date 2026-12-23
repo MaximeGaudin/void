@@ -130,6 +130,49 @@ impl Database {
         })
     }
 
+    /// [`Self::begin_hook_actions`] for a hook limited to `max` actions per
+    /// run: `None`, adding nothing, when these would exceed it. Refused
+    /// actions do not count. Counting and adding are one transaction, so
+    /// commands running at the same time cannot share the last action.
+    ///
+    /// `run_id` must be a run of `hook` in progress: without it there is
+    /// nothing to count from.
+    pub fn begin_limited_hook_actions(
+        &self,
+        run_id: &str,
+        hook: &str,
+        max: u32,
+        actions: &[HookAction],
+    ) -> Result<Option<Vec<i64>>, DbError> {
+        crate::db::in_immediate_tx(&*self.conn()?, |conn| {
+            let in_progress: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM hook_logs
+                 WHERE run_id = ?1 AND hook_name = ?2 AND status = 'running')",
+                [run_id, hook],
+                |r| r.get(0),
+            )?;
+            if !in_progress {
+                return Err(DbError::Other(format!(
+                    "no run of the hook '{hook}' with this ID is in progress"
+                )));
+            }
+            let taken: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM hook_actions
+                 WHERE run_id = ?1 AND parent_id IS NULL AND outcome != 'refused'",
+                [run_id],
+                |r| r.get(0),
+            )?;
+            if taken + actions.len() as i64 > i64::from(max) {
+                return Ok(None);
+            }
+            actions
+                .iter()
+                .map(|a| insert(conn, run_id, a.parent_id, a))
+                .collect::<Result<_, _>>()
+                .map(Some)
+        })
+    }
+
     /// Complete the rows `ids` with `actions` (same order), and add `more`:
     /// each with the index of the action it comes with, if any.
     pub fn finish_hook_actions(

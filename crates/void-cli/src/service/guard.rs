@@ -6,10 +6,19 @@
 //! reply, forward, Slack schedule / edit) calls into this module first:
 //!
 //! - **Hook agents** (`VOID_HOOK` set by the hook executor) are refused unless
-//!   `[hooks] allow_send = true`. A non-empty `[hooks] allowed_recipients`
-//!   then restricts who they may write to.
+//!   `[hooks] allow_send = true`, or their own hook allows it for the
+//!   recipients it lists. A non-empty `[hooks] allowed_recipients` then
+//!   restricts who they may write to.
 //! - **MCP** (`void mcp`, and subprocesses of its `run` tool via `VOID_MCP`)
 //!   keeps its current behavior unless `[mcp] allowed_recipients` is set.
+//!
+//! The `[permissions]` of a hook are enforced here too: [`check_command`] runs
+//! before every command and MCP tool (`journal::Recorder::begin`), and the
+//! connections apply to the configuration and the databases themselves
+//! (`context`), so what is outside them does not exist for the agent.
+//!
+//! Every check takes an [`AgentContext`]: the daemon can build one from a
+//! [`Hook`] it knows instead of reading the environment.
 //!
 //! Gmail drafts are deliberately not guarded: a draft needs a human to send it.
 
@@ -17,7 +26,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use void_core::config::VoidConfig;
-use void_core::hooks::HOOK_ENV_VAR;
+use void_core::hooks::{self, Hook, HookPermissions, HOOK_CONFIG_ENV_VAR, HOOK_ENV_VAR};
+
+use crate::service::describe;
+use crate::Command;
 
 /// Set on subprocesses of the MCP `run` tool so they apply `[mcp]` rules.
 pub const MCP_ENV_VAR: &str = "VOID_MCP";
@@ -29,38 +41,216 @@ pub fn mark_mcp_server() {
     MCP_SERVER.store(true, Ordering::Relaxed);
 }
 
+/// The hook an agent works for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookAgent {
+    pub name: String,
+    /// `Err` says why the hook could not be read: everything is then refused.
+    pub permissions: Result<HookPermissions, String>,
+}
+
+impl From<&Hook> for HookAgent {
+    fn from(hook: &Hook) -> Self {
+        Self {
+            name: hook.name.clone(),
+            permissions: Ok(hook.permissions.clone()),
+        }
+    }
+}
+
+impl HookAgent {
+    /// The hook `name` of the directory `dir`, as it is now.
+    fn load(name: &str, dir: &Path) -> Self {
+        let slug = hooks::slugify(name);
+        let mut found = hooks::load_hooks(dir)
+            .into_iter()
+            .filter(|h| hooks::slugify(&h.name) == slug)
+            .map(|h| h.permissions);
+        let permissions = match found.next() {
+            None => Err(format!("no such hook in {}", dir.display())),
+            Some(first) if found.all(|other| other == first) => Ok(first),
+            Some(_) => Err(format!(
+                "several files define it with different permissions in {}",
+                dir.display()
+            )),
+        };
+        Self {
+            name: name.to_string(),
+            permissions,
+        }
+    }
+
+    /// Connections the agent is limited to, `None` for all of them.
+    pub fn connections(&self) -> Option<&[String]> {
+        match &self.permissions {
+            Ok(p) => p.connections.as_deref(),
+            Err(_) => Some(&[]),
+        }
+    }
+}
+
 /// Who is driving this process, as far as the guardrails are concerned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentContext {
-    /// Hook name when spawned (directly or transitively) by a hook agent.
-    pub hook: Option<String>,
+    /// The hook, when spawned (directly or transitively) by its agent.
+    pub hook: Option<HookAgent>,
     /// True for the MCP server and its `run` subprocesses.
     pub mcp: bool,
 }
 
 impl AgentContext {
-    /// Read the context from the environment and the MCP server flag.
+    /// Read the context from the environment and the MCP server flag; the
+    /// hook's permissions come from the hooks directory of the config in use.
     pub fn detect() -> Self {
-        Self::from_parts(
-            std::env::var(HOOK_ENV_VAR).ok(),
-            std::env::var(MCP_ENV_VAR).ok(),
-            MCP_SERVER.load(Ordering::Relaxed),
-        )
+        Self::detect_with(crate::context::hooks_dir)
     }
 
-    fn from_parts(hook: Option<String>, mcp_env: Option<String>, mcp_server: bool) -> Self {
-        // A *present* marker counts, even empty: `VOID_HOOK=` must not turn
-        // the guard off (fail closed).
-        let hook = hook.map(|h| {
-            let h = h.trim();
-            if h.is_empty() {
-                "(unnamed)".to_string()
-            } else {
-                h.to_string()
-            }
-        });
-        let mcp = mcp_server || mcp_env.is_some_and(|v| !v.trim().is_empty());
-        Self { hook, mcp }
+    /// [`Self::detect`] before the application context exists.
+    pub fn detect_with(hooks_dir: impl FnOnce() -> PathBuf) -> Self {
+        Self {
+            hook: hook_marker(std::env::var_os(HOOK_ENV_VAR))
+                .map(|name| HookAgent::load(&name, &hooks_dir())),
+            mcp: MCP_SERVER.load(Ordering::Relaxed)
+                || std::env::var(MCP_ENV_VAR).is_ok_and(|v| !v.trim().is_empty()),
+        }
+    }
+}
+
+/// The hook name in `VOID_HOOK`. A *present* marker counts, even empty:
+/// `VOID_HOOK=` must not turn the guard off (fail closed).
+fn hook_marker(value: Option<std::ffi::OsString>) -> Option<String> {
+    let name = value?.to_string_lossy().trim().to_string();
+    Some(if name.is_empty() {
+        "(unnamed)".to_string()
+    } else {
+        name
+    })
+}
+
+/// The `--config` to use. For a hook's agent it is the daemon's, named in
+/// `VOID_HOOK_CONFIG`: another file could hold a hook of the same name with
+/// wider permissions, and an agent can write files (downloads).
+pub fn hook_config(given: Option<&str>) -> anyhow::Result<Option<String>> {
+    let daemon = std::env::var_os(HOOK_ENV_VAR).and(std::env::var_os(HOOK_CONFIG_ENV_VAR));
+    let Some(daemon) = daemon else {
+        return Ok(given.map(String::from));
+    };
+    if let Some(given) = given {
+        let path = void_core::config::resolve_config_path(Some(Path::new(given)));
+        let same = std::fs::canonicalize(&path).ok() == std::fs::canonicalize(&daemon).ok();
+        if !same {
+            refuse!("a hook's agent may not use another config file (`--config {given}`)");
+        }
+    }
+    Ok(Some(daemon.to_string_lossy().into_owned()))
+}
+
+/// Commands no hook agent may run, whatever its permissions: they act on void
+/// itself. Their read-only forms (`sync status`, `config get`, `hook list`,
+/// `hook show`, `hook log`, `remote status`) are left to the permissions.
+pub fn never_for_hooks(path: &str) -> bool {
+    match path.split_once(' ').unwrap_or((path, "")) {
+        ("setup" | "update", _) => true,
+        ("sync" | "remote", form) => form != "status",
+        ("config", form) => form != "get",
+        ("hook", form) => !matches!(form, "list" | "show" | "log"),
+        _ => false,
+    }
+}
+
+/// Whether the agent of `ctx` may run `command` (`None`: `void` alone, its
+/// overview). Called before every command and MCP tool.
+pub fn check_command(ctx: &AgentContext, command: Option<&Command>) -> anyhow::Result<()> {
+    let Some(HookAgent { name, permissions }) = &ctx.hook else {
+        return Ok(());
+    };
+    let path = command.map_or("", describe::path);
+    let shown = format!("void {path}");
+    let shown = shown.trim_end();
+    let permissions = match permissions {
+        Ok(p) => p,
+        Err(e) => {
+            refuse!("`{shown}` refused: cannot read the permissions of the hook '{name}': {e}")
+        }
+    };
+    if never_for_hooks(path) {
+        refuse!(
+            "`{shown}` is never allowed to the agent of a hook (hook '{name}'): run it from a terminal"
+        );
+    }
+    // Every tool of the MCP server is checked on its own.
+    if path != "mcp" && !permissions.allows_command(path) {
+        refuse!(
+            "`{shown}` refused: the hook '{name}' lacks the permission. \
+             \"{path}\" is not in `commands` of its [permissions]"
+        );
+    }
+    let Some(command) = command else {
+        return Ok(());
+    };
+    // What the scoped configuration and databases do not cover.
+    let legacy_mute = matches!(command, Command::Mute(a) if a.migrate_legacy);
+    if permissions.connections.is_some() && (matches!(path, "doctor" | "hook log") || legacy_mute) {
+        refuse!(
+            "`{shown}` refused: it covers every connection, and the hook '{name}' is limited by \
+             `connections` in its [permissions]"
+        );
+    }
+    let all_matches = |a: &crate::commands::mute::TargetArgs| a.all_matches;
+    let uncounted = match command {
+        Command::Archive(a) => a.before.is_some(),
+        Command::Mute(a) => all_matches(&a.targets) || legacy_mute,
+        Command::Unmute(a) => all_matches(&a.targets),
+        _ => false,
+    };
+    if permissions.max_actions.is_some() && uncounted {
+        refuse!(
+            "`{shown}` refused: this form changes an unknown number of items, and the hook \
+             '{name}' is limited by `max_actions` in its [permissions]. Name each item instead"
+        );
+    }
+    Ok(())
+}
+
+/// In remote store mode a command that is not read from the local snapshot
+/// runs on the server, which does not know the hook: refuse when a
+/// permission would have to be checked there.
+pub fn check_hook_before_proxy(ctx: &AgentContext, command: &Command) -> anyhow::Result<()> {
+    let Some(HookAgent {
+        name,
+        permissions: Ok(p),
+    }) = &ctx.hook
+    else {
+        return Ok(());
+    };
+    let changes = !describe::changes(command).is_empty();
+    let key = if p.connections.is_some() {
+        "connections"
+    } else if p.max_actions.is_some() && changes {
+        "max_actions"
+    } else {
+        return Ok(());
+    };
+    refuse!(
+        "`void {}` refused: `{key}` in the [permissions] of the hook '{name}' cannot be checked in \
+         remote store mode; run the agent on the host that holds the store.",
+        describe::path(command)
+    )
+}
+
+/// An error for a connection or a message that was not found. When the agent
+/// is limited to some connections, that is a refusal, and it says so.
+pub fn not_found(message: String) -> anyhow::Error {
+    // Unit tests have no application context, nor a hook.
+    let ctx = std::env::var_os(HOOK_ENV_VAR).map(|_| AgentContext::detect());
+    let hook = ctx.and_then(|c| c.hook);
+    match hook.as_ref().and_then(|h| Some((h, h.connections()?))) {
+        Some((hook, ids)) => refusal(format!(
+            "{message} (the hook '{}' may only use the connections: {})",
+            hook.name,
+            ids.join(", ")
+        )),
+        None => anyhow::anyhow!(message),
     }
 }
 
@@ -199,17 +389,33 @@ pub fn ensure_agent_may_send(
     ctx: &AgentContext,
     action: &str,
 ) -> anyhow::Result<()> {
-    if let Some(hook) = &ctx.hook {
-        if !cfg.hooks.allow_send {
-            refuse!(
-                "`void {action}` is disabled for agents started by a hook (hook '{hook}', {HOOK_ENV_VAR} is set). \
-                 Inbound messages can carry prompt injection, so hook agents cannot send by default. \
-                 Create a draft instead with `void gmail draft create`, or opt in with `[hooks] allow_send = true` \
-                 (and ideally `[hooks] allowed_recipients = [...]`) in config.toml."
-            );
+    let Some(HookAgent { name, permissions }) = &ctx.hook else {
+        return Ok(());
+    };
+    let own = permissions.as_ref().ok();
+    let lists_recipients = own.is_some_and(|p| p.allowed_recipients.is_some());
+    let why = match (cfg.hooks.allow_send, own.and_then(|p| p.allow_send)) {
+        _ if own.is_none() => "its permissions cannot be read",
+        (_, Some(false)) => "`allow_send = false` in its [permissions]",
+        (Some(true), _) => return Ok(()),
+        (None, Some(true)) if lists_recipients => return Ok(()),
+        (None, Some(true)) => {
+            "`allow_send = true` in its [permissions] needs `allowed_recipients` next to it"
         }
-    }
-    Ok(())
+        (Some(false), Some(true)) => {
+            "`[hooks] allow_send = false` in config.toml forbids it to every hook; remove that \
+             line to let hooks decide for the recipients they list"
+        }
+        (Some(false) | None, None) => {
+            "Inbound messages can carry prompt injection, so hook agents cannot send by default"
+        }
+    };
+    refuse!(
+        "`void {action}` is disabled for agents started by a hook (hook '{name}', {HOOK_ENV_VAR} is set): {why}. \
+         Create a draft instead with `void gmail draft create`, or opt in: for this hook with \
+         `allow_send = true` and `allowed_recipients = [...]` in its [permissions], or for all of \
+         them with `[hooks] allow_send = true` (and ideally `[hooks] allowed_recipients = [...]`) in config.toml."
+    )
 }
 
 /// Check every recipient of an outbound `action` against the allow-lists that
@@ -228,6 +434,10 @@ pub fn check_recipients(
             action,
             recipients,
         )?;
+    }
+    if let Some((name, own)) = own_recipients(ctx) {
+        let key = format!("`allowed_recipients` in the [permissions] of the hook '{name}'");
+        check_listed(own, &key, action, recipients)?;
     }
     if ctx.mcp {
         check_allow_list(
@@ -270,7 +480,8 @@ pub fn check_before_proxy(
     action: &str,
 ) -> anyhow::Result<()> {
     ensure_agent_may_send(cfg, ctx, action)?;
-    let hook_list = ctx.hook.is_some() && !cfg.hooks.allowed_recipients.is_empty();
+    let hook_list = own_recipients(ctx).is_some()
+        || ctx.hook.is_some() && !cfg.hooks.allowed_recipients.is_empty();
     let mcp_list = ctx.mcp && !cfg.mcp.allowed_recipients.is_empty();
     if hook_list || mcp_list {
         refuse!(
@@ -398,6 +609,58 @@ pub fn protected_dirs(config_path: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// What `hook`'s agent may do once its permissions and the `[hooks]` settings
+/// are combined, for `void hook show`. `null` is "any".
+pub fn effective_permissions(cfg: &VoidConfig, hook: &Hook) -> serde_json::Value {
+    let ctx = AgentContext {
+        hook: Some(hook.into()),
+        mcp: false,
+    };
+    let global = &cfg.hooks.allowed_recipients;
+    let recipients = match &hook.permissions.allowed_recipients {
+        None if global.is_empty() => None,
+        None => Some(global.clone()),
+        Some(own) => {
+            let listed = |r: &String| {
+                let same = |g: &String| g.trim().eq_ignore_ascii_case(r.trim());
+                global.is_empty() || global.iter().any(same)
+            };
+            Some(own.iter().filter(|r| listed(r)).cloned().collect())
+        }
+    };
+    serde_json::json!({
+        "commands": hook.permissions.commands,
+        "connections": hook.permissions.connections,
+        "allow_send": ensure_agent_may_send(cfg, &ctx, "send").is_ok(),
+        "allowed_recipients": recipients.map(|r: Vec<String>| redact_topics(cfg, r)),
+        "max_actions": hook.permissions.max_actions,
+    })
+}
+
+/// Hide the ntfy topics of the configuration in a list of recipients: a
+/// topic works like a password.
+pub fn redact_topics(cfg: &VoidConfig, recipients: Vec<String>) -> Vec<String> {
+    let is_topic = |r: &str| {
+        cfg.connections.iter().any(|c| {
+            c.connector_type.as_str() == void_ntfy::CONNECTOR_ID
+                && c.settings.get("topic").and_then(|t| t.as_str()) == Some(r)
+        })
+    };
+    let redact = |r: String| match is_topic(r.trim()) {
+        true => void_core::config::redact_token(&r),
+        false => r,
+    };
+    recipients.into_iter().map(redact).collect()
+}
+
+/// The hook's name and its own list of recipients, when it has one.
+fn own_recipients(ctx: &AgentContext) -> Option<(&str, &[String])> {
+    let hook = ctx.hook.as_ref()?;
+    let own = hook.permissions.as_ref().ok()?;
+    Some((&hook.name, own.allowed_recipients.as_deref()?))
+}
+
+/// Check a list of config.toml, where empty means anyone.
 fn check_allow_list(
     allowed: &[String],
     key: &str,
@@ -407,6 +670,15 @@ fn check_allow_list(
     if allowed.is_empty() {
         return Ok(());
     }
+    check_listed(allowed, key, action, recipients)
+}
+
+fn check_listed(
+    allowed: &[String],
+    key: &str,
+    action: &str,
+    recipients: &[Recipient],
+) -> anyhow::Result<()> {
     if recipients.is_empty() {
         refuse!("`void {action}` refused: no recipient to check against {key}");
     }
@@ -414,7 +686,7 @@ fn check_allow_list(
         if !allowed.iter().any(|a| r.matches(a)) {
             refuse!(
                 "`void {action}` refused: recipient '{}' is not in {key}. \
-                 Create a draft instead with `void gmail draft create`, or add it to {key} in config.toml.",
+                 Create a draft instead with `void gmail draft create`, or add it to {key}.",
                 r.display()
             );
         }
@@ -449,9 +721,16 @@ pub(crate) fn leaf_commands() -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn agent(permissions: HookPermissions) -> Option<HookAgent> {
+        Some(HookAgent {
+            name: "triage".into(),
+            permissions: Ok(permissions),
+        })
+    }
+
     fn hook_ctx() -> AgentContext {
         AgentContext {
-            hook: Some("triage".into()),
+            hook: agent(HookPermissions::default()),
             mcp: false,
         }
     }
@@ -465,35 +744,17 @@ mod tests {
 
     fn cfg_with(allow_send: bool, hook_list: &[&str], mcp_list: &[&str]) -> VoidConfig {
         let mut cfg = VoidConfig::default();
-        cfg.hooks.allow_send = allow_send;
+        cfg.hooks.allow_send = Some(allow_send);
         cfg.hooks.allowed_recipients = hook_list.iter().map(|s| s.to_string()).collect();
         cfg.mcp.allowed_recipients = mcp_list.iter().map(|s| s.to_string()).collect();
         cfg
     }
 
     #[test]
-    fn context_detects_hook_marker_and_mcp() {
-        let ctx = AgentContext::from_parts(Some("triage".into()), None, false);
-        assert_eq!(ctx.hook.as_deref(), Some("triage"));
-        assert!(!ctx.mcp);
-
-        let ctx = AgentContext::from_parts(Some("  ".into()), Some("1".into()), false);
-        assert!(
-            ctx.hook.is_some(),
-            "a blank marker still marks a hook agent"
-        );
-        assert!(ctx.mcp);
-        assert!(AgentContext::from_parts(Some(String::new()), None, false)
-            .hook
-            .is_some());
-
-        let ctx = AgentContext::from_parts(None, None, true);
-        assert!(ctx.mcp);
-
-        assert_eq!(
-            AgentContext::from_parts(None, None, false),
-            AgentContext::default()
-        );
+    fn an_empty_marker_still_marks_a_hook() {
+        assert_eq!(hook_marker(None), None);
+        assert_eq!(hook_marker(Some(" triage ".into())).unwrap(), "triage");
+        assert_eq!(hook_marker(Some("  ".into())).unwrap(), "(unnamed)");
     }
 
     #[test]
@@ -599,7 +860,7 @@ mod tests {
     #[test]
     fn hook_inside_mcp_applies_both_rules() {
         let ctx = AgentContext {
-            hook: Some("triage".into()),
+            hook: agent(HookPermissions::default()),
             mcp: true,
         };
         // Hook not opted in: blocked even though MCP has no list.
@@ -846,5 +1107,180 @@ mod tests {
         assert!(!is_refusal(
             &std::io::Error::from(std::io::ErrorKind::NotFound).into()
         ));
+    }
+
+    fn permissions(toml: &str) -> HookPermissions {
+        toml::from_str(toml).unwrap()
+    }
+
+    fn ctx_with(toml: &str) -> AgentContext {
+        AgentContext {
+            hook: agent(permissions(toml)),
+            mcp: false,
+        }
+    }
+
+    fn command(line: &str) -> Command {
+        use clap::Parser;
+        let argv = std::iter::once("void").chain(line.split(' '));
+        crate::cli::Cli::try_parse_from(argv)
+            .unwrap()
+            .command
+            .unwrap()
+    }
+
+    fn refused(ctx: &AgentContext, line: &str) -> Option<String> {
+        let err = check_command(ctx, Some(&command(line))).err()?;
+        assert!(is_refusal(&err));
+        Some(err.to_string())
+    }
+
+    #[test]
+    fn commands_are_limited_to_the_list() {
+        let ctx = ctx_with("commands = [\"inbox\", \"gmail draft\"]");
+        assert_eq!(refused(&ctx, "inbox"), None);
+        assert_eq!(refused(&ctx, "gmail drafts"), None);
+        assert_eq!(refused(&ctx, "mcp"), None);
+        let err = refused(&ctx, "archive m1").unwrap();
+        assert!(
+            err.contains("'triage'") && err.contains("\"archive\""),
+            "{err}"
+        );
+        assert!(check_command(&ctx, None).is_err());
+        // The former spelling is the same command.
+        assert!(refused(&ctx, "gmail forward m1 --to a@x.com").is_some());
+        assert!(check_command(&hook_ctx(), None).is_ok());
+        assert_eq!(refused(&AgentContext::default(), "setup"), None);
+    }
+
+    #[test]
+    fn administration_is_never_for_hooks() {
+        let listed = ctx_with("commands = [\"hook\", \"config\", \"sync\", \"setup\"]");
+        for ctx in [&hook_ctx(), &listed] {
+            for line in [
+                "setup",
+                "sync start",
+                "sync stop",
+                "sync clear",
+                "config set hn min_score 3",
+                "hn keywords add rust",
+                "hook edit h --allow-send=true",
+                "hook create --name h --trigger new_message --prompt p",
+                "hook test h",
+            ] {
+                assert!(refused(ctx, line).unwrap().contains("never"), "{line}");
+            }
+            for line in ["sync status", "config get hn", "hook list", "hook log"] {
+                assert_eq!(refused(ctx, line), None, "{line}");
+            }
+        }
+        for line in ["update", "remote update", "remote refresh"] {
+            assert!(refused(&hook_ctx(), line).is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_hook_may_do_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = |name: &str| AgentContext {
+            hook: Some(HookAgent::load(name, dir.path())),
+            mcp: false,
+        };
+        let err = refused(&ctx("triage"), "inbox").unwrap();
+        assert!(err.contains("no such hook"), "{err}");
+        assert_eq!(ctx("triage").hook.unwrap().connections(), Some(&[][..]));
+        let mut open = VoidConfig::default();
+        open.hooks.allow_send = Some(true);
+        assert!(ensure_agent_may_send(&open, &ctx("triage"), "send").is_err());
+
+        let mut hook = Hook::new("Triage", hooks::Trigger::new_message(None), "p");
+        hooks::create_hook(dir.path(), &hook, false).unwrap();
+        assert_eq!(refused(&ctx("Triage"), "inbox"), None);
+        // A second file with the same name and other permissions.
+        hook.permissions.max_actions = Some(1);
+        std::fs::write(dir.path().join("b.toml"), toml::to_string(&hook).unwrap()).unwrap();
+        let err = refused(&ctx("Triage"), "inbox").unwrap();
+        assert!(err.contains("several files"), "{err}");
+    }
+
+    #[test]
+    fn what_cannot_be_limited_is_refused() {
+        let connections = ctx_with("connections = [\"me@example.com\"]");
+        for line in ["doctor", "hook log", "mute --migrate-legacy"] {
+            assert!(refused(&connections, line).is_some(), "{line}");
+        }
+        assert_eq!(refused(&connections, "archive --before 2024-01-01"), None);
+        let max = ctx_with("max_actions = 5");
+        for line in [
+            "archive --before 2024-01-01",
+            "mute a --all-matches",
+            "unmute a --all-matches",
+        ] {
+            assert!(refused(&max, line).unwrap().contains("max_actions"));
+        }
+        assert_eq!(refused(&max, "archive m1"), None);
+        assert_eq!(refused(&max, "doctor"), None);
+    }
+
+    /// `[hooks] allow_send` (absent, true, false) against the hook's own.
+    #[test]
+    fn a_hook_sends_to_its_own_recipients_unless_config_forbids_it() {
+        let own = "allow_send = true\nallowed_recipients = [\"receipts@example.com\"]";
+        let to = |r: &str| [Recipient::new([r])];
+        let check = |global: Option<bool>, list: &[&str], own: &str, r: &str| {
+            let mut cfg = VoidConfig::default();
+            cfg.hooks.allow_send = global;
+            cfg.hooks.allowed_recipients = list.iter().map(|s| s.to_string()).collect();
+            check_recipients(&cfg, &ctx_with(own), "forward", &to(r)).is_ok()
+        };
+        let receipts = "receipts@example.com";
+        assert!(check(None, &[], own, receipts));
+        assert!(!check(None, &[], own, "spy@example.com"));
+        assert!(!check(Some(false), &[], own, receipts), "an explicit no");
+        assert!(!check(None, &[], "allow_send = true", receipts), "no list");
+        assert!(!check(
+            None,
+            &[],
+            "allowed_recipients = [\"receipts@example.com\"]",
+            receipts
+        ));
+        // Narrowing what config.toml opens, and never past its list.
+        assert!(check(Some(true), &[], "", "anyone@example.com"));
+        assert!(!check(Some(true), &[], "allow_send = false", receipts));
+        assert!(!check(Some(true), &[], own, "spy@example.com"));
+        assert!(!check(Some(true), &["me@example.com"], own, receipts));
+        assert!(!check(None, &["me@example.com"], own, receipts));
+        assert!(!check(Some(true), &[], "allowed_recipients = []", receipts));
+    }
+
+    #[test]
+    fn effective_permissions_combine_both_levels() {
+        let mut hook = Hook::new("h", hooks::Trigger::new_message(None), "p");
+        let mut cfg = VoidConfig::default();
+        cfg.hooks.allowed_recipients = vec!["Me@example.com".into()];
+        let shown = effective_permissions(&cfg, &hook);
+        assert_eq!(shown["allow_send"], false);
+        assert_eq!(shown["commands"], serde_json::Value::Null);
+        assert_eq!(shown["allowed_recipients"][0], "Me@example.com");
+        hook.permissions = permissions(
+            "allow_send = true\nallowed_recipients = [\"me@example.com\", \"b@example.com\"]",
+        );
+        let shown = effective_permissions(&cfg, &hook);
+        assert_eq!(shown["allow_send"], true);
+        assert_eq!(
+            shown["allowed_recipients"],
+            serde_json::json!(["me@example.com"])
+        );
+    }
+
+    #[test]
+    fn a_proxied_command_is_refused_when_a_permission_needs_the_store() {
+        let check = |toml: &str, line: &str| {
+            check_hook_before_proxy(&ctx_with(toml), &command(line)).is_ok()
+        };
+        assert!(check("commands = [\"archive\"]", "archive m1"));
+        assert!(!check("connections = [\"a\"]", "gmail search x"));
+        assert!(!check("max_actions = 3", "archive m1"));
+        assert!(check("max_actions = 3", "gmail search x"));
     }
 }

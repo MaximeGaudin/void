@@ -3,6 +3,7 @@ use void_core::links::SlackLink;
 use void_core::models::Message;
 
 use crate::output::resolve_connector_filter;
+use crate::service::guard::not_found;
 
 /// Resolve a user-supplied identifier to a message.
 ///
@@ -17,18 +18,17 @@ pub fn resolve_message(db: &Database, input: &str) -> anyhow::Result<Message> {
         return db
             .find_slack_message_by_link(&link.channel_id, &link.message_ts)?
             .ok_or_else(|| {
-                anyhow::anyhow!(
+                not_found(format!(
                     "Message not found for Slack link (channel: {}, ts: {})",
-                    link.channel_id,
-                    link.message_ts
-                )
+                    link.channel_id, link.message_ts
+                ))
             });
     }
 
     if let Some(msg) = db.get_message(input)? {
         return Ok(msg);
     }
-    legacy_slack_message(db, input)?.ok_or_else(|| anyhow::anyhow!("Message not found: {input}"))
+    legacy_slack_message(db, input)?.ok_or_else(|| not_found(format!("Message not found: {input}")))
 }
 
 /// A Slack message addressed by its pre-SLK-14 id `<connection>-<ts>`.

@@ -252,3 +252,45 @@ fn retention_drops_the_output_first_then_the_run() {
     assert_eq!(db.hook_actions("old").unwrap().len(), 1);
     assert!(db.hook_actions("ancient").unwrap().is_empty());
 }
+
+/// Two commands at the same moment cannot both take the last action.
+#[test]
+fn the_action_limit_holds_under_concurrency() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    let db = crate::db::Database::open(&path).unwrap();
+    start(&db, "r1", "schedule", 100);
+    let refused = action("send", ActionOutcome::Refused, 1);
+    db.begin_hook_actions("r1", &[refused]).unwrap();
+
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let db = crate::db::Database::open(&path).unwrap();
+                let one = [action("archive", ActionOutcome::Pending, 1)];
+                let taken = (0..5).filter(|_| {
+                    let begun = db.begin_limited_hook_actions("r1", "triage", 7, &one);
+                    begun.unwrap().is_some()
+                });
+                taken.count()
+            })
+        })
+        .collect();
+    let taken: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+    assert_eq!(taken, 7);
+
+    let two = [
+        action("archive", ActionOutcome::Pending, 1),
+        action("archive", ActionOutcome::Pending, 1),
+    ];
+    let begin =
+        |run: &str, hook: &str, max: u32| db.begin_limited_hook_actions(run, hook, max, &two);
+    assert_eq!(begin("r1", "triage", 8).unwrap(), None, "all or nothing");
+    assert!(begin("r1", "triage", 9).unwrap().is_some());
+    assert!(begin("unknown", "triage", 9).is_err());
+    assert!(begin("r1", "other", 9).is_err());
+    db.finish_hook_run("r1", 1, &exec(RunStatus::Success))
+        .unwrap();
+    assert!(begin("r1", "triage", 100).is_err(), "the run is over");
+}

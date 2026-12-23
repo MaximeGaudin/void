@@ -759,7 +759,14 @@ type = "gmail"
             mcp: true,
         };
         let hook = AgentContext {
-            hook: Some("triage".into()),
+            hook: Some(
+                (&void_core::hooks::Hook::new(
+                    "triage",
+                    void_core::hooks::Trigger::new_message(None),
+                    "p",
+                ))
+                    .into(),
+            ),
             mcp: false,
         };
         let user = AgentContext {

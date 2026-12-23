@@ -97,6 +97,13 @@ impl SeededStore {
         self._dir.path()
     }
 
+    /// Add sections to the config file.
+    #[allow(dead_code)]
+    pub fn append_config(&self, toml: &str) {
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        std::fs::write(&self.config, format!("{config}\n{toml}")).unwrap();
+    }
+
     /// Break the store: remove a table behind void's back.
     #[allow(dead_code)]
     pub fn drop_table(&self, table: &str) {
@@ -119,7 +126,9 @@ impl SeededStore {
 
     pub fn cmd(&self) -> Command {
         let mut c = Command::cargo_bin("void").expect("void binary");
-        c.env_remove("VOID_HOOK").env_remove("VOID_HOOK_RUN");
+        c.env_remove("VOID_HOOK")
+            .env_remove("VOID_HOOK_RUN")
+            .env_remove("VOID_HOOK_CONFIG");
         c.arg("--store")
             .arg(&self.store)
             .arg("--config")

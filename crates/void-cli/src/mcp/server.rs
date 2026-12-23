@@ -145,14 +145,28 @@ fn child_store_arg(
     }
 }
 
-/// Run a write tool as `command`, recorded in the hook's journal like the
-/// command itself.
+/// Run a tool as `command`: checked against the hook's permissions and
+/// recorded in its journal like the command itself.
 async fn recorded<T>(
     command: &Command,
     fut: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     let open = || Ok(crate::context::current()?.open_database_writable()?);
     crate::service::journal::recorded(command, open, fut).await
+}
+
+/// [`recorded`] for a tool that reads, given as the command line it stands for.
+async fn read_as(
+    command_line: &[&str],
+    fut: impl std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+) -> CallToolResult {
+    use clap::Parser;
+    let argv = std::iter::once(&"void").chain(command_line);
+    let parsed = crate::cli::Cli::try_parse_from(argv).map(|cli| cli.command);
+    match parsed {
+        Ok(Some(command)) => service_result(recorded(&command, fut).await),
+        _ => tool_err(format!("internal error: no command {command_line:?}")),
+    }
 }
 
 fn open_db() -> Result<void_core::db::Database, CallToolResult> {
@@ -234,11 +248,10 @@ impl VoidMcpServer {
     async fn inbox(&self, params: Parameters<InboxToolParams>) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
         let p = params.0;
-        Ok(service_result(reads::inbox(
-            &db,
-            &p.args.query(),
-            p.enrich_context,
-        )))
+        Ok(read_as(&["inbox"], async {
+            reads::inbox(&db, &p.args.query(), p.enrich_context)
+        })
+        .await)
     }
 
     #[tool(
@@ -250,7 +263,10 @@ impl VoidMcpServer {
         params: Parameters<ConversationsArgs>,
     ) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
-        Ok(service_result(reads::conversations(&db, &params.0.query())))
+        Ok(read_as(&["conversations"], async {
+            reads::conversations(&db, &params.0.query())
+        })
+        .await)
     }
 
     #[tool(
@@ -263,11 +279,10 @@ impl VoidMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
         let p = params.0;
-        Ok(service_result(reads::messages(
-            &db,
-            &p.args.query(),
-            p.enrich_context,
-        )))
+        Ok(read_as(&["messages", "-"], async {
+            reads::messages(&db, &p.args.query(), p.enrich_context)
+        })
+        .await)
     }
 
     #[tool(
@@ -280,11 +295,10 @@ impl VoidMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
         let p = params.0;
-        Ok(service_result(reads::search(
-            &db,
-            &p.args.query(),
-            p.enrich_context,
-        )))
+        Ok(read_as(&["search", "-"], async {
+            reads::search(&db, &p.args.query(), p.enrich_context)
+        })
+        .await)
     }
 
     #[tool(
@@ -293,7 +307,10 @@ impl VoidMcpServer {
     )]
     async fn contacts(&self, params: Parameters<ContactsArgs>) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
-        Ok(service_result(reads::contacts(&db, &params.0.query())))
+        Ok(read_as(&["contacts"], async {
+            reads::contacts(&db, &params.0.query())
+        })
+        .await)
     }
 
     #[tool(
@@ -302,7 +319,10 @@ impl VoidMcpServer {
     )]
     async fn channels(&self, params: Parameters<ChannelsArgs>) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
-        Ok(service_result(reads::channels(&db, &params.0.query())))
+        Ok(read_as(&["channels"], async {
+            reads::channels(&db, &params.0.query())
+        })
+        .await)
     }
 
     #[tool(
@@ -311,30 +331,30 @@ impl VoidMcpServer {
     )]
     async fn calendar(&self, params: Parameters<ListArgs>) -> Result<CallToolResult, McpError> {
         let p = params.0;
-        let db = if p.refresh {
-            let ctx = tool_try!(live());
-            if ctx.is_remote() {
-                return Ok(tool_err(
-                    "calendar refresh requires local store mode; the remote daemon keeps the calendar in sync",
-                ));
-            }
-            let db = tool_try!(ctx.open_database_writable().map_err(tool_err));
-            for warning in reads::refresh_calendars(
-                ctx.config(),
-                &ctx.store_path(),
-                &db,
-                p.connection.as_deref(),
-            )
-            .await
-            {
-                tracing::warn!("{warning}");
-            }
-            db
-        } else {
-            tool_try!(open_db())
+        let ctx = tool_try!(live());
+        let list = async {
+            let db = if p.refresh {
+                if ctx.is_remote() {
+                    anyhow::bail!(
+                        "calendar refresh requires local store mode; the remote daemon keeps the calendar in sync"
+                    );
+                }
+                let db = ctx.open_database_writable()?;
+                let store_path = ctx.store_path();
+                let connection = p.connection.as_deref();
+                for warning in
+                    reads::refresh_calendars(ctx.config(), &store_path, &db, connection).await
+                {
+                    tracing::warn!("{warning}");
+                }
+                db
+            } else {
+                ctx.open_database()?
+            };
+            // `week` honours the connection filters too (CLI-12).
+            reads::calendar_list(&db, &p.query())
         };
-        // `week` honours the connection filters too (CLI-12).
-        Ok(service_result(reads::calendar_list(&db, &p.query())))
+        Ok(read_as(&["calendar", "list"], list).await)
     }
 
     #[tool(
@@ -349,8 +369,11 @@ impl VoidMcpServer {
         let cfg = ctx.config();
         let store_path = ctx.store_path();
         let db = open_db().ok();
-        let statuses = health::check_connections(cfg, &store_path, db.as_ref()).await;
-        Ok(tool_ok(statuses))
+        Ok(read_as(&["doctor"], async {
+            let statuses = health::check_connections(cfg, &store_path, db.as_ref()).await;
+            Ok(crate::output::json_wrap(statuses))
+        })
+        .await)
     }
 
     #[tool(
@@ -363,14 +386,17 @@ impl VoidMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let db = tool_try!(open_db());
         let p = params.0;
-        Ok(service_result(reads::slack_saved(
-            &db,
-            &SlackSavedQuery {
-                connection: p.connection.as_deref(),
-                size: p.size,
-                page: p.page,
-            },
-        )))
+        Ok(read_as(&["slack", "saved"], async {
+            reads::slack_saved(
+                &db,
+                &SlackSavedQuery {
+                    connection: p.connection.as_deref(),
+                    size: p.size,
+                    page: p.page,
+                },
+            )
+        })
+        .await)
     }
 
     #[tool(

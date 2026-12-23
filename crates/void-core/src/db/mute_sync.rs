@@ -65,7 +65,7 @@ fn update_conversation_mute(
         is_muted, "updating conversation mute state"
     );
     let updated = conn.execute(
-        "UPDATE conversations SET is_muted = ?2 WHERE id = ?1",
+        "UPDATE main.conversations SET is_muted = ?2 WHERE id = ?1",
         params![conversation_id, is_muted as i32],
     )?;
     Ok(updated > 0)
@@ -155,7 +155,7 @@ impl Database {
             let mut removed = 0;
             for key in keys.iter().filter(|k| !keep(k)) {
                 removed += conn.execute(
-                    "DELETE FROM sync_state WHERE connection_id = ?1 AND key = ?2",
+                    "DELETE FROM main.sync_state WHERE connection_id = ?1 AND key = ?2",
                     params![connection_id, key],
                 )?;
             }
@@ -171,7 +171,7 @@ impl Database {
     ) -> Result<(), DbError> {
         debug!(connection_id, key, "setting sync state");
         self.conn()?.execute(
-            "INSERT INTO sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)
+            "INSERT INTO main.sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)
          ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value",
             params![connection_id, key, value],
         )?;

@@ -47,7 +47,7 @@ googlenews_poll_interval_secs = 3600
 withings_poll_interval_secs = 3600
 
 [hooks]
-allow_send = false
+# allow_send = false   # absent: hooks decide for the recipients they list
 allowed_recipients = []
 log_retention_days = 0
 
@@ -154,12 +154,12 @@ and `void doctor` shows each connection's last successful poll and last error.
 
 ## `[hooks]`
 
-What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` always works. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void slack forward`, `void slack schedule`, `void slack edit`, `void telegram forward`, `void calendar create --attendees`, `void calendar update` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` works. A hook can narrow these settings, and send to the recipients it lists, with its own [`[permissions]`](hooks.md#permissions). See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `allow_send` | `false` | Let hook agents send, reply and forward |
-| `allowed_recipients` | `[]` | With `allow_send = true`: when non-empty, every recipient (including `cc` / `bcc`) must be on this list. Entries match an email address, phone number, Slack channel or user ID, or a void or connector-side conversation ID, case-insensitively, or an ntfy topic, exactly. Empty allows any recipient |
+| `allow_send` | absent | `true`: every hook's agent may send, reply and forward. `false`: none may, whatever its hook says. Absent: only those whose hook allows it, to the recipients it lists |
+| `allowed_recipients` | `[]` | When non-empty, every recipient (including `cc` / `bcc`) must be on this list. Entries match an email address, phone number, Slack channel or user ID, or a void or connector-side conversation ID, case-insensitively, or an ntfy topic, exactly. Empty allows any recipient |
 | `log_retention_days` | `0` | Drop the prompt and the raw output of hook runs after this many days, and keep the rest (summary, error, actions) four times longer. `0`: whole runs are deleted after `[sync] retention_days` |
 
 ## `[mcp]`

@@ -738,7 +738,11 @@ fn connection_for_send<'c>(
     cfg.connections
         .iter()
         .find(|a| a.connector_type.as_str() == connector_type && explicit.is_none_or(|n| a.id == n))
-        .ok_or_else(|| anyhow::anyhow!("No {connector_type} connection found in config.toml"))
+        .ok_or_else(|| {
+            guard::not_found(format!(
+                "No {connector_type} connection found in config.toml"
+            ))
+        })
 }
 
 fn conversation_for_send(
@@ -748,7 +752,7 @@ fn conversation_for_send(
 ) -> anyhow::Result<void_core::models::Conversation> {
     let conv = db
         .get_conversation(conv_id)?
-        .ok_or_else(|| anyhow::anyhow!("Conversation not found: {conv_id}"))?;
+        .ok_or_else(|| guard::not_found(format!("Conversation not found: {conv_id}")))?;
     if conv.connector != connector_type {
         anyhow::bail!(
             "Conversation {conv_id} belongs to connector {}, not {connector_type}",

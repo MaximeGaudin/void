@@ -21,7 +21,7 @@ use tracing::{info, warn};
 use void_core::config::{ConnectionConfig, VoidConfig};
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::hooks::HookRunner;
+use void_core::hooks::{AgentExecutor, HookRunner};
 use void_core::sync::{supervise, Backoff, FileLock, SyncEngine};
 use void_whatsapp::connector::WhatsAppConnector;
 use void_whatsapp::rpc::Server as WhatsAppRpcServer;
@@ -88,7 +88,11 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     // Always attach a runner: it follows the hooks directory, so hooks
     // created, edited or disabled later apply without a restart.
     let hooks_dir = crate::context::hooks_dir();
-    let runner = HookRunner::from_dir(&hooks_dir).with_db(Arc::clone(&db));
+    let runner = HookRunner::from_dir(&hooks_dir)
+        .with_db(Arc::clone(&db))
+        .with_executor(Arc::new(AgentExecutor {
+            config: std::path::absolute(crate::context::client_config_path()).ok(),
+        }));
     let enabled = runner.hooks().iter().filter(|h| h.enabled).count();
     eprintln!("Loaded {enabled} hook(s) from {}", hooks_dir.display());
 

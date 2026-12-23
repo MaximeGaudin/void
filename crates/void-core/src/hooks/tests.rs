@@ -36,6 +36,7 @@ fn hook_roundtrip() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(Some("gmail")),
         prompt: PromptConfig {
             text: "Hello {message_id}".into(),
@@ -62,6 +63,7 @@ fn schedule_hook_roundtrip() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::Schedule {
             cron: "0 9 * * 1-5".into(),
         },
@@ -89,6 +91,7 @@ fn hook_extra_args_roundtrip() {
             "--dangerously-skip-permissions".into(),
         ],
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -157,6 +160,7 @@ fn hook_extra_args_omitted_when_empty() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -290,6 +294,7 @@ fn save_and_load_hook() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "test".into(),
@@ -314,6 +319,7 @@ fn delete_hook_works() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "test".into(),
@@ -338,6 +344,7 @@ fn find_hook_works() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig {
             text: "prompt".into(),
@@ -372,6 +379,7 @@ fn active_window_roundtrip() {
             end: "21:00".into(),
             utc_offset_hours: Some(2),
         }),
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -405,6 +413,7 @@ fn active_window_omitted_when_none() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };
@@ -570,6 +579,7 @@ fn update_hook_enabled_toggles() {
         agent: "claude".into(),
         extra_args: Vec::new(),
         active_window: None,
+        permissions: Default::default(),
         trigger: Trigger::new_message(None),
         prompt: PromptConfig { text: "x".into() },
     };

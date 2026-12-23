@@ -12,7 +12,7 @@ impl Database {
     pub fn upsert_event(&self, event: &CalendarEvent) -> Result<(), DbError> {
         debug!(event_id = %event.id, "upserting event");
         self.conn()?.execute(
-        "INSERT INTO events (id, connection_id, connector, external_id, title, description, location, start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata)
+        "INSERT INTO main.events (id, connection_id, connector, external_id, title, description, location, start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(connection_id, external_id) DO UPDATE SET
             title = excluded.title,
@@ -51,7 +51,7 @@ impl Database {
     pub fn delete_event(&self, connection_id: &str, external_id: &str) -> Result<bool, DbError> {
         debug!(connection_id, external_id, "deleting event");
         let deleted = self.conn()?.execute(
-            "DELETE FROM events WHERE connection_id = ?1 AND external_id = ?2",
+            "DELETE FROM main.events WHERE connection_id = ?1 AND external_id = ?2",
             params![connection_id, external_id],
         )?;
         Ok(deleted > 0)
@@ -67,7 +67,7 @@ impl Database {
         prefix: &str,
     ) -> Result<usize, DbError> {
         Ok(self.conn()?.execute(
-            "DELETE FROM events WHERE connection_id = ?1 AND calendar_name = ?2
+            "DELETE FROM main.events WHERE connection_id = ?1 AND calendar_name = ?2
              AND substr(external_id, 1, length(?3)) = ?3",
             params![connection_id, calendar_name, prefix],
         )?)

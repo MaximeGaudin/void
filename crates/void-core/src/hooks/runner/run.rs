@@ -122,6 +122,7 @@ mod tests {
             agent: agent.into(),
             extra_args: Vec::new(),
             active_window: None,
+            permissions: Default::default(),
             trigger: Trigger::new_message(None),
             prompt: PromptConfig { text: "p".into() },
         }
@@ -136,7 +137,7 @@ mod tests {
             TriggerKind::NewMessage,
             Some("m1"),
             Some(&db),
-            &super::super::AgentExecutor,
+            &super::super::AgentExecutor::default(),
             &CancellationToken::new(),
         )
         .await;

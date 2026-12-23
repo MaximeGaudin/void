@@ -263,25 +263,24 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let refresh = refresh_policy_for_cli(&cli);
+    let config = crate::service::guard::hook_config(cli.config.as_deref())?;
     context::init(
-        cli.config.as_deref(),
+        config.as_deref(),
         cli.store.as_deref(),
         refresh,
         cli.local_store,
     )?;
 
-    // What a hook's agent does is recorded in the journal of its run.
-    let recorder = cli.command.as_ref().map(|command| {
-        crate::service::journal::Recorder::begin(command, context::open_db_writable)
-    });
-    let result = dispatch(cli, recorder.as_ref());
-    if let Some(recorder) = recorder {
-        recorder.finish(&result);
-    }
+    // What a hook's agent does is checked against the hook's permissions and
+    // recorded in the journal of its run.
+    let recorder =
+        crate::service::journal::Recorder::begin(cli.command.as_ref(), context::open_db_writable)?;
+    let result = dispatch(cli, &recorder);
+    recorder.finish(&result);
     result
 }
 
-fn dispatch(cli: Cli, recorder: Option<&crate::service::journal::Recorder>) -> anyhow::Result<()> {
+fn dispatch(cli: Cli, recorder: &crate::service::journal::Recorder) -> anyhow::Result<()> {
     if let Some(Command::Sync(ref sync)) = cli.command {
         use commands::sync::SyncMode;
         let args = &sync.to_args();
@@ -315,14 +314,12 @@ fn dispatch(cli: Cli, recorder: Option<&crate::service::journal::Recorder>) -> a
                     commands::hook::warn_local_hooks_ignored(&context::hooks_dir());
                 }
                 // The agent marker does not travel over SSH: apply the
-                // send guardrails here, before proxying.
+                // guardrails here, before proxying.
+                let agent = crate::service::guard::AgentContext::detect();
                 if let Some(action) = outbound_action(cmd) {
-                    crate::service::guard::check_before_proxy(
-                        context::config(),
-                        &crate::service::guard::AgentContext::detect(),
-                        action,
-                    )?;
+                    crate::service::guard::check_before_proxy(context::config(), &agent, action)?;
                 }
+                crate::service::guard::check_hook_before_proxy(&agent, cmd)?;
                 // Local times are resolved on the client, whose time zone
                 // the remote host may not share.
                 let times = client_resolved_times(cmd)?;
@@ -336,11 +333,7 @@ fn dispatch(cli: Cli, recorder: Option<&crate::service::journal::Recorder>) -> a
         }
     }
 
-    let runtime = runtime()?;
-    match recorder {
-        Some(recorder) => runtime.block_on(recorder.track(async_main(cli))),
-        None => runtime.block_on(async_main(cli)),
-    }
+    runtime()?.block_on(recorder.track(async_main(cli)))
 }
 
 /// Void waits on the network nearly all the time: one thread per core, the
