@@ -18,7 +18,10 @@ use crate::auth;
 
 pub(crate) use sync::display_body;
 
-pub use push::{PushSettings, DEFAULT_PUSH_POLL_SECS, PUSH_IMAP_IDLE};
+pub use push::{
+    load_push_status, PushPhase, PushSettings, PushStatus, DEFAULT_PUSH_POLL_SECS, PUSH_IMAP_IDLE,
+    PUSH_STATUS_KEY,
+};
 
 pub use compose::{
     append_gmail_signature, apply_signature_to_forward, build_forward_body, compose_rfc2822,

@@ -337,7 +337,8 @@ impl VoidMcpServer {
         let ctx = tool_try!(live());
         let cfg = ctx.config();
         let store_path = ctx.store_path();
-        let statuses = health::check_connections(cfg, &store_path).await;
+        let db = open_db().ok();
+        let statuses = health::check_connections(cfg, &store_path, db.as_ref()).await;
         Ok(tool_ok(statuses))
     }
 

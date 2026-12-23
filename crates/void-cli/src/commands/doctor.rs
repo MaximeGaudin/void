@@ -150,6 +150,7 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
         }
 
         let mut failed_connections = Vec::new();
+        let daemon_running = void_core::sync::daemon_running(&store_path);
         for (conn_config, outcome) in cfg.connections.iter().zip(outcomes) {
             let outcome = outcome.unwrap_or_else(|| Err("ERROR (check panicked)".into()));
             match outcome {
@@ -164,6 +165,17 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                     );
                     failed_connections.push(conn_config.clone());
                 }
+            }
+            // Gmail IMAP IDLE / Calendar channels, as the daemon saved them.
+            if let Some(push) = crate::service::health::push_health(
+                conn_config,
+                db.as_ref(),
+                daemon_running,
+                chrono::Utc::now().timestamp(),
+            ) {
+                let mark = if push.problem { "[!!] " } else { "" };
+                eprintln!("         {mark}push: {}", push.text);
+                issues += usize::from(push.problem);
             }
         }
 

@@ -100,6 +100,53 @@ impl PushConfig {
     }
 }
 
+/// The push channels a connection has stored, for `void doctor` (which
+/// runs outside the daemon and reads them from the store).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushChannelsSummary {
+    /// Stored channels (one per calendar).
+    pub total: usize,
+    /// Channels Google has reached at least once.
+    pub verified: usize,
+    /// Channels past their expiry (Google no longer sends on them).
+    pub expired: usize,
+    /// Live channels the daemon is due to renew (within the renewal margin).
+    pub expiring: usize,
+    /// Earliest expiry of a live channel, Unix milliseconds.
+    pub next_expiry_ms: Option<i64>,
+}
+
+/// Summarise the channels stored for `connection_id` at `now_ms`.
+pub fn push_channels_summary(
+    db: &Database,
+    connection_id: &str,
+    now_ms: i64,
+) -> anyhow::Result<PushChannelsSummary> {
+    let mut out = PushChannelsSummary::default();
+    for (conn, key, value) in db.list_sync_states()? {
+        if conn != connection_id || !key.starts_with("push_channel:") {
+            continue;
+        }
+        let Ok(channel) = serde_json::from_str::<StoredChannel>(&value) else {
+            continue; // empty = none
+        };
+        out.total += 1;
+        out.verified += usize::from(channel.verified);
+        if channel.expiration <= now_ms {
+            out.expired += 1;
+            continue;
+        }
+        if channel.expiration - now_ms < RENEW_MARGIN_SECS * 1000 {
+            out.expiring += 1;
+        }
+        out.next_expiry_ms = Some(
+            out.next_expiry_ms
+                .map_or(channel.expiration, |e| e.min(channel.expiration)),
+        );
+    }
+    Ok(out)
+}
+
 /// One notification channel, as stored in `sync_state`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct StoredChannel {

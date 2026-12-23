@@ -25,9 +25,82 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use serde::{Deserialize, Serialize};
+use void_core::db::Database;
+
 use crate::auth;
 
 use super::GmailConnector;
+
+/// `sync_state` key (per connection id) of the last [`PushStatus`], written
+/// by the daemon's push task so `void doctor` (another process) can show it.
+pub const PUSH_STATUS_KEY: &str = "push_status";
+
+/// Where the push task stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushPhase {
+    /// The first sync has not told us the account address yet.
+    WaitingForSync,
+    /// IMAP IDLE is accepted by Gmail: new mail is pushed.
+    Connected,
+    /// The connection failed or dropped; reconnecting with backoff.
+    Disconnected,
+    /// The OAuth token lacks the mail scope: `void setup` must be re-run.
+    MissingScope,
+    /// The daemon stopped the push task.
+    Stopped,
+}
+
+/// The push task's state, as persisted under [`PUSH_STATUS_KEY`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushStatus {
+    pub phase: PushPhase,
+    /// When the task entered this phase, Unix seconds.
+    pub since: i64,
+    /// Last connection error, for [`PushPhase::Disconnected`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Saves the push task's [`PushStatus`] on each change of phase (or of
+/// error): one row write per reconnect at most.
+struct StatusWriter<'a> {
+    db: &'a Database,
+    connection_id: &'a str,
+    last: Option<(PushPhase, Option<String>)>,
+}
+
+impl StatusWriter<'_> {
+    fn save(&mut self, phase: PushPhase, error: Option<String>) {
+        let key = (phase, error);
+        if self.last.as_ref() == Some(&key) {
+            return;
+        }
+        let status = PushStatus {
+            phase,
+            since: chrono::Utc::now().timestamp(),
+            error: key.1.clone(),
+        };
+        self.last = Some(key);
+        let saved = serde_json::to_string(&status)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| {
+                self.db
+                    .set_sync_state(self.connection_id, PUSH_STATUS_KEY, &json)
+                    .map_err(anyhow::Error::from)
+            });
+        if let Err(e) = saved {
+            warn!(connection_id = %self.connection_id, "could not save Gmail push status: {e:#}");
+        }
+    }
+}
+
+/// The last push status the daemon saved for `connection_id`, if any.
+pub fn load_push_status(db: &Database, connection_id: &str) -> Option<PushStatus> {
+    let json = db.get_sync_state(connection_id, PUSH_STATUS_KEY).ok()??;
+    serde_json::from_str(&json).ok()
+}
 
 /// Value of the `push` connection setting that enables IMAP IDLE.
 pub const PUSH_IMAP_IDLE: &str = "imap_idle";
@@ -147,8 +220,18 @@ impl GmailConnector {
     /// The push task: runs IMAP sessions until `cancel`, reconnecting with
     /// exponential backoff. Every reconnect that reaches IDLE wakes the sync
     /// loop once (catch-up of what happened while disconnected).
-    pub(crate) async fn run_push(&self, settings: &PushSettings, cancel: &CancellationToken) {
+    pub(crate) async fn run_push(
+        &self,
+        settings: &PushSettings,
+        db: &Database,
+        cancel: &CancellationToken,
+    ) {
         let state = &self.push_state;
+        let mut status = StatusWriter {
+            db,
+            connection_id: &self.config_id,
+            last: None,
+        };
         let mut backoff = settings.backoff_min;
         let mut connected_before = false;
         let mut scope_warned = false;
@@ -158,16 +241,23 @@ impl GmailConnector {
             // needs no LOGOUT.
             let end = tokio::select! {
                 _ = cancel.cancelled() => SessionEnd::Cancelled,
-                end = self.push_session(settings, &mut connected_before, &mut reached_idle) => end,
+                end = self.push_session(settings, &mut status, &mut connected_before, &mut reached_idle) => end,
             };
             state.healthy.store(false, Ordering::Relaxed);
             if reached_idle {
                 backoff = settings.backoff_min;
             }
             let wait = match end {
-                SessionEnd::Cancelled => return,
-                SessionEnd::NotReady => NOT_READY_WAIT.min(settings.backoff_max),
+                SessionEnd::Cancelled => {
+                    status.save(PushPhase::Stopped, None);
+                    return;
+                }
+                SessionEnd::NotReady => {
+                    status.save(PushPhase::WaitingForSync, None);
+                    NOT_READY_WAIT.min(settings.backoff_max)
+                }
                 SessionEnd::MissingScope => {
+                    status.save(PushPhase::MissingScope, None);
                     state.missing_scope.store(true, Ordering::Relaxed);
                     if !scope_warned {
                         scope_warned = true;
@@ -186,6 +276,7 @@ impl GmailConnector {
                     NO_SCOPE_RECHECK
                 }
                 SessionEnd::Failed(e) => {
+                    status.save(PushPhase::Disconnected, Some(format!("{e:#}")));
                     warn!(
                         connection_id = %self.config_id,
                         retry_in_secs = backoff.as_secs_f32(),
@@ -197,7 +288,10 @@ impl GmailConnector {
                 }
             };
             tokio::select! {
-                _ = cancel.cancelled() => return,
+                _ = cancel.cancelled() => {
+                    status.save(PushPhase::Stopped, None);
+                    return;
+                }
                 _ = tokio::time::sleep(wait) => {}
             }
         }
@@ -206,6 +300,7 @@ impl GmailConnector {
     async fn push_session(
         &self,
         settings: &PushSettings,
+        status: &mut StatusWriter<'_>,
         connected_before: &mut bool,
         reached_idle: &mut bool,
     ) -> SessionEnd {
@@ -241,6 +336,7 @@ impl GmailConnector {
             if !*reached_idle {
                 *reached_idle = true;
                 self.push_state.healthy.store(true, Ordering::Relaxed);
+                status.save(PushPhase::Connected, None);
                 if *connected_before {
                     info!(connection_id = %self.config_id, "Gmail IMAP IDLE reconnected, catching up");
                     self.push_state.wake.notify_one();

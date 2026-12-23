@@ -73,6 +73,8 @@ With `push = "imap_idle"` on a Gmail connection, `void sync` keeps an IMAP conne
 - **Polling stays as a safety net.** While the IDLE connection is up, the API poll slows down to `push_poll_interval_secs` (default 300 s, never faster than `gmail_poll_interval_secs`). When the connection drops (network change, sleep, Gmail closing it), the normal poll period applies again, the daemon reconnects with backoff (2 s doubling up to 5 min) and runs one catch-up sync once IDLE is back.
 - IDLE is re-issued every 25 minutes, as the IMAP standard asks. A machine sleep is noticed on wake-up and the connection rebuilt.
 
+`void doctor` (and the MCP `health` tool) shows the push state the daemon saved: IMAP IDLE connected since when, disconnected and reconnecting (with the last error; flagged after 15 minutes), missing scope (flagged: re-run `void setup`), or off.
+
 To turn push off, remove the `push` line (or set `push = "off"`); the extra permission can be revoked at <https://myaccount.google.com/permissions>, after which you re-run `void setup` without push.
 
 Gmail API calls from the CLI and the sync daemon share a per-account token bucket in the local store, counted in Gmail quota units (4,800 per minute, 80 % of Google's 6,000 per user; a full message read costs 60, a history poll 2) so they do not stampede after a quota error.

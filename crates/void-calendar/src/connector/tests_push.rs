@@ -418,3 +418,49 @@ async fn notification_with_a_bad_token_is_refused_and_syncs_nothing() {
     assert!(!stored(&c, &db, "primary").verified);
     cancel.cancel();
 }
+
+// G2 follow-up: `void doctor` summarises the stored channels.
+#[test]
+fn channel_summary_counts_verified_expiring_and_expired() {
+    use super::push::push_channels_summary;
+    let db = Database::open_in_memory().unwrap();
+    let now = in_days_ms(0);
+    let put = |cal: &str, expiration: i64, verified: bool| {
+        let channel = StoredChannel {
+            id: format!("id-{cal}"),
+            token: "t".into(),
+            resource_id: "r".into(),
+            expiration,
+            address: "https://void.example.com/cal".into(),
+            verified,
+        };
+        db.set_sync_state(
+            "cal",
+            &format!("push_channel:{cal}"),
+            &serde_json::to_string(&channel).unwrap(),
+        )
+        .unwrap();
+    };
+    assert_eq!(push_channels_summary(&db, "cal", now).unwrap().total, 0);
+    put("a", in_days_ms(5), true);
+    put("b", now + 3600 * 1000, false); // due for renewal
+    put("c", now - 1000, true); // expired
+    db.set_sync_state("cal", "push_channel:d", "").unwrap(); // stopped
+    put_other(&db);
+    let s = push_channels_summary(&db, "cal", now).unwrap();
+    assert_eq!(
+        (s.total, s.verified, s.expiring, s.expired),
+        (3, 2, 1, 1),
+        "{s:?}"
+    );
+    assert_eq!(s.next_expiry_ms, Some(now + 3600 * 1000));
+}
+
+fn put_other(db: &Database) {
+    db.set_sync_state(
+        "other",
+        "push_channel:a",
+        r#"{"id":"x","token":"t","resource_id":"r","expiration":1,"address":"a"}"#,
+    )
+    .unwrap();
+}

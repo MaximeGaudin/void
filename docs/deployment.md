@@ -113,6 +113,8 @@ Restart the daemon. It then:
 - answers `200` only to a `POST` carrying the id and token of a live channel (anything else gets `403`/`405`) and then runs the usual incremental sync of that calendar; a burst of notifications is folded into one sync. Notifications carry no event data, only "something changed";
 - keeps polling as a fallback. Once Google has reached every channel (it sends a first message when a channel opens), the poll slows down to every 15 minutes (or your configured period if longer). If notifications stop arriving after that (proxy down, certificate expired), changes wait for that slower poll until the next channel renewal.
 
+`void doctor` (and the MCP `health` tool) shows how many channels Google has verified, which are due for renewal or expired (flagged while the daemon runs: renewal failed), and the next expiry.
+
 Removing `push_url` / `push_listen` turns push off; at the next start the daemon stops the channels it had opened. If the listener cannot bind its address, the daemon logs an error and polls as usual.
 
 ## Moving from local to remote

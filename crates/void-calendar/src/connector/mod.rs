@@ -15,7 +15,7 @@ mod tests;
 pub const SCOPES: &str = "https://www.googleapis.com/auth/calendar.readonly \
                           https://www.googleapis.com/auth/calendar.events";
 
-pub use push::PushConfig;
+pub use push::{push_channels_summary, PushChannelsSummary, PushConfig};
 pub use types::{CalendarConnector, CreateEventParams, UpdateEventParams};
 
 /// The OAuth token file of a Calendar connection. It used to be

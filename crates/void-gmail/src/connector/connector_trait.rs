@@ -73,7 +73,7 @@ impl Connector for GmailConnector {
         // it through `push_state`; both stop on `cancel`.
         let push = async {
             if let Some(settings) = &self.push {
-                self.run_push(settings, &cancel).await;
+                self.run_push(settings, &db, &cancel).await;
             }
         };
         let (_, result) = tokio::join!(push, self.poll_loop(&db, &cancel));

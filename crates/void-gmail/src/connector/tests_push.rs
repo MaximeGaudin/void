@@ -190,7 +190,13 @@ fn store() -> &'static std::path::Path {
 
 /// Run `start_sync` in the background; returns the cancel token.
 fn spawn_sync(connector: Arc<GmailConnector>) -> tokio_util::sync::CancellationToken {
-    let db = Arc::new(Database::open_in_memory().unwrap());
+    spawn_sync_in(connector, Arc::new(Database::open_in_memory().unwrap()))
+}
+
+fn spawn_sync_in(
+    connector: Arc<GmailConnector>,
+    db: Arc<Database>,
+) -> tokio_util::sync::CancellationToken {
     let cancel = tokio_util::sync::CancellationToken::new();
     let stop = cancel.clone();
     tokio::spawn(async move { connector.start_sync(db, stop).await });
@@ -335,4 +341,71 @@ fn setup_asks_for_the_mail_scope_only_with_push() {
         .with_push(Some(PushSettings::imap_idle(None)));
     assert!(push.setup_scopes().contains(crate::auth::MAIL_SCOPE));
     assert!(push.setup_scopes().contains("gmail.modify"));
+}
+
+/// Polls the push status saved in `db` until it is `phase`.
+async fn wait_for_phase(db: &Database, phase: super::PushPhase) -> super::PushStatus {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = super::load_push_status(db, "gmail") {
+            if status.phase == phase {
+                return status;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "push status never reached {phase:?}: {:?}",
+            super::load_push_status(db, "gmail")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// G1 follow-up: the push state is saved for `void doctor`, which runs in
+// another process.
+#[tokio::test]
+async fn push_status_is_saved_for_doctor() {
+    let api = gmail_api(FULL_SCOPES).await;
+    let mut imap = FakeImap::start().await;
+    let connector = Arc::new(
+        GmailConnector::new("gmail", None, store(), 3600)
+            .with_api_base_url(&api.uri())
+            .with_push(Some(push_settings(imap.port, &api))),
+    );
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let cancel = spawn_sync_in(connector, db.clone());
+    imap.wait_idle(1).await;
+    let connected = wait_for_phase(&db, super::PushPhase::Connected).await;
+    assert!(connected.error.is_none());
+    assert!(connected.since > 0);
+
+    imap.actions.send(Action::Drop).unwrap();
+    imap.wait_idle(2).await;
+    wait_for_phase(&db, super::PushPhase::Connected).await;
+
+    cancel.cancel();
+    wait_for_phase(&db, super::PushPhase::Stopped).await;
+}
+
+#[tokio::test]
+async fn missing_scope_is_saved_for_doctor() {
+    // Same thread-local subscriber as the log test above: both reach the
+    // same `warn!` callsite, and tracing caches a callsite's interest from
+    // the first dispatcher that sees it.
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(LogBuf::default)
+            .finish(),
+    );
+    let api = gmail_api("https://www.googleapis.com/auth/gmail.modify").await;
+    let imap = FakeImap::start().await;
+    let connector = Arc::new(
+        GmailConnector::new("gmail", None, store(), 3600)
+            .with_api_base_url(&api.uri())
+            .with_push(Some(push_settings(imap.port, &api))),
+    );
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let cancel = spawn_sync_in(connector, db.clone());
+    wait_for_phase(&db, super::PushPhase::MissingScope).await;
+    cancel.cancel();
 }
