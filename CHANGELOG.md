@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Snooze** — a snoozed message older than `retention_days` is no longer deleted before it comes back. A Gmail mail older than 15 days was lost as soon as it was snoozed. It is kept until `retention_days` after its return.
+
 ## [1.6.0] - 2026-12-23
 
 ### Changed

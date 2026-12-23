@@ -130,7 +130,7 @@ Polling intervals for connectors that poll (push-based connectors — WhatsApp, 
 
 An interval below 10 seconds (including `0`) is raised to 10 seconds, with a warning in the daemon log.
 
-`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output, see [`log_retention_days`](#hooks)) and snoozes whose messages are gone. Saved messages, mail still in the Gmail inbox and unanswered LinkedIn message requests and invitations are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
+`retention_days` is how long a message stays in the local database. On each sync start, and once a day after that, void deletes messages older than this and removes their cached files, along with hook logs (which hold the triggering message and the agent output, see [`log_retention_days`](#hooks)) and snoozes whose messages are gone. Saved messages, snoozed ones (until `retention_days` after they are back in the inbox), mail still in the Gmail inbox and unanswered LinkedIn message requests and invitations are kept. `0` disables the cutoff. The database file shrinks on the next sync start.
 
 | Field | Default |
 |-------|---------|
