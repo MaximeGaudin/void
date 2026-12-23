@@ -154,6 +154,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Send** — `--to "#name"` finds the conversation even when more than ten others have a name that contains it, and is an error when several conversations of the account have exactly that name: void sent to the most recent one without a word.
 - **Sync daemon** — stopping, or applying a change of `config.toml`, no longer waits ten seconds for the check of a service that does not answer.
 - **Sync** — `--allow-broken` also starts when every connection fails its check, for example at a boot without network, and syncs each one once it works.
+- **Snooze** — a snoozed Slack message that gets a first reply in a thread comes back, at once if the thread is in the inbox. Its snooze ended without it, and the message stayed archived.
 
 ## [1.6.0] - 2026-12-23
 

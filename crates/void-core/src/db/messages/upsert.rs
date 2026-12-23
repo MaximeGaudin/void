@@ -54,14 +54,12 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
         }
         return Ok(true);
     }
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT metadata FROM messages WHERE connection_id = ?1 AND external_id = ?2",
-            params![msg.connection_id, msg.external_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
+    let (id, context, stored): (String, Option<String>, Option<String>) = conn.query_row(
+        "SELECT id, context_id, metadata FROM messages
+         WHERE connection_id = ?1 AND external_id = ?2",
+        params![msg.connection_id, msg.external_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
     let stored: Option<serde_json::Value> = stored.and_then(|s| serde_json::from_str(&s).ok());
     let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
     reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
@@ -89,6 +87,11 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
             msg.conversation_id,
         ],
     )?;
+    if let Some(to) = msg.context_id.as_deref().filter(|_| updated > 0) {
+        if context.as_deref() != Some(to) {
+            super::super::snooze::follow_context(conn, &id, context.as_deref(), to)?;
+        }
+    }
     if updated == 0 {
         // Same native id, other conversation: a connector whose ids are
         // only unique per chat. Overwriting would put this message's text

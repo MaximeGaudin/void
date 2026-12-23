@@ -21,6 +21,57 @@ const SNOOZE_COLUMNS: &str = "group_key, message_id, conversation_id, connection
 /// `?1` is the context id (may be NULL), `?2` the message id.
 const GROUP_CLAUSE: &str = "((?1 IS NOT NULL AND context_id = ?1) OR (?1 IS NULL AND id = ?2))";
 
+/// The message `id` left the context group `from` for `to`: a Slack message
+/// leaves its one-hour group for a thread at the first reply. When the former
+/// group is snoozed the message was hidden with it, and nothing would bring it
+/// back: snooze its new group until the same time. The former snooze stays for
+/// the messages it still covers. An active snooze of the new group is kept.
+pub(super) fn follow_context(
+    conn: &Connection,
+    id: &str,
+    from: Option<&str>,
+    to: &str,
+) -> Result<(), DbError> {
+    let old_key = Snooze::group_key_for(id, from);
+    let new_key = Snooze::group_key_for(id, Some(to));
+    let snoozed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM snoozes WHERE group_key = ?1 AND resurfaced_at IS NULL)",
+        params![old_key],
+        |row| row.get(0),
+    )?;
+    if !snoozed {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM snoozes WHERE group_key = ?1 AND resurfaced_at IS NOT NULL",
+        params![new_key],
+    )?;
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO snoozes ({SNOOZE_COLUMNS})
+             SELECT ?2, ?3, conversation_id, connection_id, connector, ?4,
+                    snoozed_at, snoozed_until, NULL
+             FROM snoozes WHERE group_key = ?1"
+        ),
+        params![old_key, new_key, id, to],
+    )?;
+    let left: Option<String> = conn
+        .query_row(
+            "SELECT id FROM messages WHERE context_id = ?1 ORDER BY timestamp DESC, id DESC LIMIT 1",
+            params![from],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match left {
+        Some(other) => conn.execute(
+            "UPDATE snoozes SET message_id = ?2 WHERE group_key = ?1 AND message_id = ?3",
+            params![old_key, other, id],
+        )?,
+        None => conn.execute("DELETE FROM snoozes WHERE group_key = ?1", params![old_key])?,
+    };
+    Ok(())
+}
+
 /// Why a snooze ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeReason {
