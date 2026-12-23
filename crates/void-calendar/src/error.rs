@@ -30,4 +30,19 @@ impl CalendarError {
             _ => None,
         }
     }
+
+    /// Whether Google refused the request itself: the same one later gets the
+    /// same answer.
+    pub(crate) fn is_final(&self) -> bool {
+        use reqwest::StatusCode;
+        match self {
+            Self::Status { status, message } => {
+                status.is_client_error()
+                    && *status != StatusCode::UNAUTHORIZED
+                    && *status != StatusCode::TOO_MANY_REQUESTS
+                    && !void_gmail::error::is_retryable_quota_body(message)
+            }
+            _ => false,
+        }
+    }
 }

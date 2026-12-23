@@ -1,4 +1,4 @@
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use void_core::db::Database;
 use void_core::models::CalendarEvent;
@@ -81,7 +81,10 @@ impl CalendarConnector {
         api.delete_event(&cal_id, event_id, send_updates).await?;
         // Drop the local row now instead of waiting for the next poll.
         if let Some(db) = store {
-            db.delete_event(&self.connection_id, &cal_id, event_id)?;
+            // The event is deleted: a failure here leaves the row to that poll.
+            if let Err(e) = self.remove_event(&api, &db, &cal_id, event_id).await {
+                warn!(connection_id = %self.connection_id, event_id, "deleted event still in the store: {e}");
+            }
         }
         Ok(())
     }

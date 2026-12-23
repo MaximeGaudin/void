@@ -1386,7 +1386,12 @@ async fn a_failed_body_download_is_retried_only_when_it_may_work() {
 // GP-11: a thread whose labels could not be checked is checked again.
 #[tokio::test]
 async fn a_failed_thread_check_keeps_the_cursor_only_when_it_may_work() {
-    for (status, cursor) in [(503, "100"), (403, "200")] {
+    // R2-GS-5: 403 is also how Gmail says that the quota is spent.
+    for (status, reason, cursor) in [
+        (503, "backendError", "100"),
+        (403, "forbidden", "200"),
+        (403, "rateLimitExceeded", "100"),
+    ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/gmail/v1/users/me/history"))
@@ -1398,14 +1403,14 @@ async fn a_failed_thread_check_keeps_the_cursor_only_when_it_may_work() {
             .await;
         Mock::given(method("GET"))
             .and(path("/gmail/v1/users/me/threads/t1"))
-            .respond_with(google_error(status, "forbidden", "no"))
+            .respond_with(google_error(status, reason, "no"))
             .mount(&server)
             .await;
         let db = Database::open_in_memory().unwrap();
         db.set_sync_state("gmail", "history_id", "100").unwrap();
         let _ = connector(&server, no_store()).incremental_sync(&db).await;
         let stored = db.get_sync_state("gmail", "history_id").unwrap();
-        assert_eq!(stored.as_deref(), Some(cursor), "{status}");
+        assert_eq!(stored.as_deref(), Some(cursor), "{status} {reason}");
     }
 }
 

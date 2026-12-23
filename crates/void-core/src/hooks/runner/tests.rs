@@ -627,3 +627,28 @@ async fn a_waiting_schedule_sees_the_changes_to_its_hook() {
     assert_eq!(calls, [("edited".to_string(), "new prompt".to_string())]);
     cancel.cancel();
 }
+
+/// Two connectors that store a message at the same time both look for hook
+/// changes: the second one waits for the first to have read them.
+#[test]
+fn a_concurrent_refresh_does_not_leave_the_former_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = |turns: usize| {
+        let mut hook = Hook::new("h", Trigger::new_message(None), "p");
+        hook.max_turns = turns;
+        crate::hooks::save_hook(dir.path(), &hook).unwrap();
+    };
+    save(1);
+    let runner = Arc::new(HookRunner::from_dir(dir.path()));
+    for turns in 2..200 {
+        save(turns);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    runner.refresh();
+                    assert_eq!(runner.hooks()[0].max_turns, turns);
+                });
+            }
+        });
+    }
+}

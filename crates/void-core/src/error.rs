@@ -38,8 +38,16 @@ impl From<toml::de::Error> for ConfigError {
 }
 
 /// The position and the reason of a TOML parse error, without the lines it
-/// quotes: the faulty line of `config.toml` can hold a token.
+/// quotes: the faulty line of `config.toml` can hold a token. Nor the value of
+/// a wrong type, which the reason quotes.
 pub(crate) fn describe_toml_error(displayed: &str, message: &str) -> String {
+    let message = match (message.find("string \""), message.rfind("\", expected ")) {
+        (Some(start), Some(end)) if start < end => {
+            let (before, after) = (&message[..start], &message[end + 1..]);
+            &format!("{before}string{after}")
+        }
+        _ => message,
+    };
     match displayed.lines().next() {
         Some(position) if position.contains(" at line ") => format!("{position}: {message}"),
         _ => format!("TOML parse error: {message}"),
@@ -62,6 +70,23 @@ pub enum HookError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_of_the_wrong_type_is_not_quoted() {
+        for toml in [
+            "[mcp]\nallowed_recipients = \"secret-topic\"",
+            "[mcp]\nallowed_recipients = \"secret\\\", expected topic\"",
+        ] {
+            let e = toml::from_str::<crate::config::VoidConfig>(toml).unwrap_err();
+            assert!(e.message().contains("secret"));
+            let text = ConfigError::from(e).to_string();
+            assert!(
+                !text.contains("secret") && !text.contains("topic"),
+                "{text}"
+            );
+            assert!(text.contains("invalid type: string, expected"), "{text}");
+        }
+    }
 
     #[test]
     fn a_toml_error_does_not_quote_the_file() {

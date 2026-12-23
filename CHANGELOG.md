@@ -24,15 +24,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Security** — a network error while checking the Gmail push permission no longer writes the Google access token to the log and to the status that `void doctor` and the MCP `health` tool show. If you use Gmail push and share your logs, delete the old ones.
 - **Security** — an error in `config.toml` is reported by line, column and reason: it quoted the faulty line, which can hold a token.
+- **Security** — an error in a hook file, or a text where `config.toml` expects something else, no longer quotes the value: `allowed_recipients` can hold the topic of an ntfy connection, which works like a password. The log and `void doctor` showed it.
 - **Gmail** — mail that arrives while the computer sleeps, while `void sync` restarts, or just before the hourly inbox refresh now fires `new_message` hooks (still subject to `max_message_age_secs`).
 - **Gmail** — a long email whose text could not be downloaded at first (server error, network) is now downloaded at the next poll, instead of keeping its short preview as its text for good.
 - **Gmail** — a network failure while reading the changes no longer delays a new email, or the archive of a thread, until the next hourly refresh.
+- **Gmail** — an email that could not be read because Google's quota was spent is read at the next poll, instead of waiting for the hourly refresh, which starts no hook.
 - **GitHub** — the first notification received after connecting an account with an empty inbox now fires `new_message` hooks.
 - **GitHub** — a review request no longer appears twice after GitHub returned only part of the list.
 - **GitHub** — archived notifications are marked as done on GitHub even when others cannot be (repository deleted, or an organization the token lost access to).
 - **Calendar** — a calendar that was deleted or is no longer shared with you no longer stops the sync and the search of the calendars listed after it in `calendar_ids`.
 - **Calendar** — a change made during the first sync of a calendar, or while it is rebuilt after a long stop, is no longer missed.
-- **Calendar** — a meeting present in two of your calendars and removed from one of them no longer disappears when void shows it for the other.
+- **Calendar** — a meeting present in two of your calendars and removed from one of them no longer disappears while the other still has it.
 - **Withings** — the history of body measurements no longer fires `new_message` hooks when the first sync failed, for example offline.
 - **Circleback** — a meeting older than two weeks whose import failed during the first sync is tried again for two days, instead of staying without its transcript.
 - **Hacker News** — with a short `retention_days`, a story still on the front page no longer comes back as new every day.
@@ -40,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Agent guardrails** — an address accepted by `allowed_recipients` is the only one written in the header of the Gmail message. `<other@y.com> <allowed@x.com>` was accepted, with both addresses in it.
 - **Agent guardrails** — a Gmail reply of an agent is checked against the addresses it goes to (`Reply-To`, or the recipients of a message you sent), and refused when one is not on `allowed_recipients`. Only the sender was checked, so a mail with a forged `From` and another `Reply-To` could get a reply out. The hook journal shows these addresses.
 - **Hooks** — the void commands of an agent use the store of the daemon that started it, also when it runs with `--store`; they used the one of the config file, so their changes were refused or missing from the log. Another `--store`, and `--local-store`, are refused: they put changes out of sight of the hook log and of the recipient list.
+- **Hooks** — a command refused because it names another `--store` or `--config` is in the hook log, like the other refused commands.
+- **Hooks** — messages that arrive at the same moment, just after a hook was disabled or edited, no longer start the hook as it was before.
 - **Hooks** — processes that an agent leaves in the background are killed when it exits. They could go on using void after the run was logged as finished.
 - **Hooks** — a hook whose name starts or ends with a space can use `max_actions` and `answer_invitations`: every change was refused.
 - **Hooks** — a change to a hook file in the seconds before a scheduled run no longer makes void skip that run, for any hook. A scheduled run that waits for others to end uses the hook as it is when it starts: disabled or edited meanwhile, it ran as before.

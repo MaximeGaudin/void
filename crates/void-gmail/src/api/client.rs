@@ -751,7 +751,7 @@ pub(crate) async fn ensure_success(
     let message = if crate::error::is_insufficient_scope_body(&body) {
         body
     } else {
-        crate::error::google_error_message(&body)
+        crate::error::google_status_message(status, &body)
     };
     Err(GmailError::Status { status, message })
 }
