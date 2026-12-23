@@ -1000,7 +1000,8 @@ impl Walk<'_> {
                 }
             } else {
                 Rest {
-                    before: now_ms(),
+                    // The clock of this computer may be late.
+                    before: now_ms().max(conversation.last_activity_at + 1000),
                     since: oldest.max(seen.saturating_sub(OVERLAP_MS)),
                     history,
                     news: !first,
@@ -1960,6 +1961,20 @@ pub(super) mod tests {
         walk(&client(&server, 4), &db).poll(15).await.unwrap();
         let after = server.received_requests().await.unwrap().len();
         assert_eq!(after - before, 1);
+    }
+
+    /// The clock of the computer is a little late on LinkedIn's: the message is
+    /// listed, and must be asked for, not only marked as read.
+    #[tokio::test]
+    async fn a_message_from_the_future_is_read() {
+        let server = MockServer::start().await;
+        let last = days_ago(0) + 30_000;
+        mount_long_conversation(&server, 1, last).await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        walk(&client(&server, 100), &db).poll(15).await.unwrap();
+        let stored = db.list_messages("li-2-c", i64::MAX, None, None).unwrap();
+        assert_eq!(stored.len(), 1);
     }
 
     /// The window was made larger, and Bob writes in an old conversation before

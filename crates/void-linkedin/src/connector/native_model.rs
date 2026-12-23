@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::sync::{Notify, OnceCell};
-use void_core::db::{ChangeKind, Database, NewChange};
+use void_core::db::{ChangeKind, Database, NewChange, Requested};
 use void_core::models::Message;
 use void_core::test_fixtures::hooks::{counting_hook_runner, CountingExecutor};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -25,7 +25,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use super::native::{Memory, NativeLinkedInConnector, DAY_MS, HOUR_MS};
 use crate::clock::simulated;
 use crate::error::LinkedInError;
-use crate::voyager::{Limits, Session, VoyagerClient};
+use crate::voyager::{Limits, Me, Session, VoyagerClient};
 
 /// Run each time. Those that found a defect are listed on their own.
 const SEEDS: std::ops::Range<u64> = 0..24;
@@ -65,6 +65,9 @@ struct Sent {
     at: i64,
     own: bool,
     readable: bool,
+    /// It left the window before void could read it: only a larger one brings
+    /// it, as history.
+    too_late: bool,
 }
 
 /// A conversation, as LinkedIn has it.
@@ -164,6 +167,7 @@ impl World {
             at,
             own,
             readable,
+            too_late: false,
         });
         if own {
             conv.opened = true;
@@ -258,13 +262,19 @@ impl World {
         let wait = self.rng.percent(50);
         let hold = wait.then_some(now + self.rng.below(7200));
         let requested = self.db.request_change(&change, hold, now).unwrap();
-        self.log(format!("the user {name} {id} in void: {requested:?}"));
+        let how = match &requested {
+            Requested::Claimed(_) => "at once",
+            Requested::Waiting(_) => "later on LinkedIn",
+            Requested::NothingToDo => "not sent yet",
+            Requested::Overtaken => "overtaken",
+        };
+        self.log(format!("the user {name} {id} in void, {how}"));
         let conv = &mut self.convs[i];
         conv.wanted = !archive;
         if let Some(last) = last {
             conv.handled_up_to = conv.handled_up_to.max(last * 1000 + 999);
         }
-        if let void_core::db::Requested::Claimed(change) = requested {
+        if let Requested::Claimed(change) = requested {
             conv.archived = archive;
             self.db.change_done(&change).unwrap();
         }
@@ -403,6 +413,7 @@ impl World {
 
     fn list(&mut self, variables: &BTreeMap<String, String>) -> Value {
         let category = variables["category"].as_str();
+        self.log(format!("void lists {category} from {:?}", variables.get("nextCursor")));
         let mut all: Vec<_> = self
             .convs
             .iter()
@@ -438,6 +449,7 @@ impl World {
     fn messages(&mut self, variables: &BTreeMap<String, String>) -> Option<Value> {
         let id = tail(&variables["conversationUrn"]).to_string();
         *self.asked.entry(id.clone()).or_default() += 1;
+        self.log(format!("void reads {id} from {:?}", variables.get("prevCursor")));
         let conv = self.convs.iter().find(|c| c.id == id).unwrap();
         if conv.fails_until > self.now() {
             return None;
@@ -487,6 +499,7 @@ impl World {
                     && !self.shown.contains(message)
                     && sent.at > self.convs[i].handled_up_to
                     && sent.at > imported
+                    && !sent.too_late
                 {
                     self.shown.insert(message.clone());
                     self.problem(format!("{message} was archived before anyone saw it"));
@@ -607,6 +620,8 @@ struct Story {
     runs: Arc<CountingExecutor>,
     connector: NativeLinkedInConnector,
     client: VoyagerClient,
+    /// What the daemon knows until it stops.
+    me: OnceCell<Me>,
     memory: Memory,
     backfill_days: i64,
     failures: u32,
@@ -676,6 +691,7 @@ impl Story {
             dir,
             db,
             runs,
+            me: OnceCell::new(),
             memory: Memory::default(),
             backfill_days,
             failures: 0,
@@ -692,6 +708,7 @@ impl Story {
         self.backfill_days = backfill_days;
         self.client = client(&self.server, &cookies, limits);
         self.connector = connector(&cookies, backfill_days);
+        self.me = OnceCell::new();
         self.memory = Memory::default();
         self.failures = 0;
         lock(&self.world).log(format!("void starts, for {backfill_days} days"));
@@ -704,12 +721,19 @@ impl Story {
             let mut world = lock(&self.world);
             world.log("poll");
             world.moved.clear();
-            world.inbox()
+            let inbox = world.inbox();
+            let oldest = world.now() - self.backfill_days * DAY_MS;
+            for conv in &mut world.convs {
+                let stored = inbox.get(&conv.id);
+                for m in conv.messages.iter_mut().filter(|m| m.at < oldest + HOUR_MS) {
+                    m.too_late |= stored.is_none_or(|s| !s.contains_key(&m.id));
+                }
+            }
+            inbox
         };
-        let me = OnceCell::new();
         let poll = self
             .connector
-            .poll_once(&self.client, &self.db, &me, &self.memory);
+            .poll_once(&self.client, &self.db, &self.me, &self.memory);
         let result = tokio::select! {
             result = poll => Some(result),
             () = self.stop.notified() => None,
@@ -815,6 +839,11 @@ impl Story {
         let mut world = lock(&self.world);
         world.check_stable();
         world.check_hooks(&ran, self.imported);
+        if !world.problems.is_empty() {
+            for (_, key, value) in self.db.list_sync_states().unwrap() {
+                world.log(format!("{key} = {value}"));
+            }
+        }
         drop(world);
         let Self { world, server, .. } = self;
         drop(server);
@@ -855,7 +884,7 @@ impl World {
                 let expected = match (m.own, m.at) {
                     (true, _) => 0..=0,
                     (_, at) if at < START => 0..=0,
-                    (_, at) if at > imported && stored.unwrap() => 1..=1,
+                    (_, at) if at > imported && !m.too_late && stored.unwrap() => 1..=1,
                     _ => 0..=1,
                 };
                 if !expected.contains(&ran) {
