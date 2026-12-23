@@ -1,6 +1,7 @@
 mod proxy_files;
 mod remote;
 mod remote_hooks;
+mod stdin_frames;
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,8 @@ pub use remote::{
     RemoteProxyTargets, SshTarget, COMMAND_NOT_FOUND, FAILED_REFRESH_RETRY_SECS,
     REMOTE_PATH_PREFIX, SSH_CONNECT_TIMEOUT_SECS, TARGETS_TTL_SECS,
 };
+
+pub use stdin_frames::{FrameReader, STDIN_FRAMED_FLAG};
 
 use remote::{shell_quote, void_not_found};
 
@@ -380,13 +383,18 @@ impl ResolvedContext {
     /// [`plan_proxy_file_transfer`]). The command's stdin, stdout and stderr
     /// are the caller's own, streamed live and binary-safe, so `--out -`
     /// downloads and `--prompt-file -` work and long commands show progress.
+    /// With [`STDIN_FRAMED_FLAG`] among `args`, stdin is sent in frames.
     ///
     /// SSH sessions: one for the command (staging setup and cleanup run in
     /// the same shell line), plus one per uploaded file and one to pull a
     /// download back. The remote `$HOME` and `void` version are resolved once
     /// and cached in the cache directory.
     pub fn proxy_command(&self, args: &[String]) -> Result<i32, ConfigError> {
-        self.proxy_command_with(args, ProxyStdio::inherit())
+        let mut io = ProxyStdio::inherit();
+        if args.iter().any(|a| a == STDIN_FRAMED_FLAG) {
+            io.framed_stdin = Some(Box::new(std::io::stdin()));
+        }
+        self.proxy_command_with(args, io)
     }
 
     fn proxy_command_with(&self, args: &[String], io: ProxyStdio) -> Result<i32, ConfigError> {
@@ -412,9 +420,14 @@ impl ResolvedContext {
 
         let script =
             proxy_files::proxied_command_script(&targets.config_path, &store_path, &transfer);
-        let status = remote
-            .ssh
-            .run_remote_with_stdio(&script, io.stdin, io.stdout, io.stderr)?;
+        let status = match io.framed_stdin {
+            Some(input) => remote
+                .ssh
+                .run_remote_with_frames(&script, input, io.stdout, io.stderr)?,
+            None => remote
+                .ssh
+                .run_remote_with_stdio(&script, io.stdin, io.stdout, io.stderr)?,
+        };
         // The remote run may have written to the store, even on a non-zero
         // exit (partial batch). Drop the snapshot's freshness so the next
         // local read (`inbox`, `messages`…) sees the write.
@@ -622,6 +635,8 @@ struct ProxyStdio {
     stdin: std::process::Stdio,
     stdout: std::process::Stdio,
     stderr: std::process::Stdio,
+    /// Sent in frames instead of `stdin` (see [`stdin_frames`]).
+    framed_stdin: Option<Box<dyn std::io::Read + Send>>,
 }
 
 impl ProxyStdio {
@@ -630,6 +645,7 @@ impl ProxyStdio {
             stdin: std::process::Stdio::inherit(),
             stdout: std::process::Stdio::inherit(),
             stderr: std::process::Stdio::inherit(),
+            framed_stdin: None,
         }
     }
 }

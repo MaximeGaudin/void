@@ -19,6 +19,7 @@ pub mod ids;
 mod mapping;
 mod socket_mode;
 mod sync;
+pub mod threads;
 mod users;
 
 #[cfg(test)]
@@ -39,6 +40,8 @@ mod socket_tests;
 mod sync_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod thread_tests;
 #[cfg(test)]
 mod users_tests;
 
@@ -98,7 +101,14 @@ pub(crate) const MAX_DOWNLOAD_ATTEMPTS: u64 = 5;
 
 /// Slack's documented per-file upload cap is 1 GB.
 /// <https://slack.com/help/articles/201330736-Add-files-to-Slack>
-pub(crate) const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Most files Slack takes in one message.
+pub const MAX_FILES_PER_MESSAGE: usize = 10;
+
+fn name_of(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+}
 
 /// Reject a file locally when Slack is guaranteed to refuse it, so no bytes
 /// leave the machine and no upload ticket is left dangling server-side.
@@ -468,12 +478,7 @@ impl SlackConnector {
         self.api.download_file(url).await
     }
 
-    /// Upload a file and share it in `channel`.
-    ///
-    /// Returns the file id **Slack confirms it shared**. An `ok: true` with an
-    /// empty `files` array means nothing was acknowledged, so it fails rather
-    /// than reporting a false success. If Slack includes the message `ts` in
-    /// `shares` on the immediate reply, it is logged at debug level.
+    /// Upload one file and share it in `channel`; see [`Self::upload_files`].
     pub async fn upload_file(
         &self,
         channel: &str,
@@ -481,28 +486,79 @@ impl SlackConnector {
         caption: Option<&str>,
         thread_ts: Option<&str>,
     ) -> anyhow::Result<String> {
-        let filename = Path::new(file_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file");
-
-        // Check the size from metadata first: an oversized file is rejected
-        // without reading a gigabyte into memory, and without calling Slack.
-        let len = tokio::fs::metadata(file_path)
+        self.upload_files(channel, &[Path::new(file_path)], caption, thread_ts)
             .await
-            .with_context(|| format!("failed to stat file {file_path}"))?
-            .len();
-        check_upload_size(filename, len)?;
+    }
 
+    /// Upload files and share them in `channel`, all in one message. Nothing
+    /// is shared before every one of them is uploaded.
+    ///
+    /// Returns the id of the first file **Slack confirms it shared**. An
+    /// `ok: true` with files missing from the `files` array means they were not
+    /// acknowledged, so it fails rather than reporting a false success. If
+    /// Slack includes the message `ts` in `shares` on the immediate reply, it
+    /// is logged at debug level.
+    pub async fn upload_files(
+        &self,
+        channel: &str,
+        paths: &[&Path],
+        caption: Option<&str>,
+        thread_ts: Option<&str>,
+    ) -> anyhow::Result<String> {
+        // Check the sizes from metadata first: an oversized file is rejected
+        // without reading a gigabyte into memory, and without calling Slack.
+        for path in paths {
+            let len = tokio::fs::metadata(path)
+                .await
+                .with_context(|| format!("failed to stat file {}", path.display()))?
+                .len();
+            check_upload_size(name_of(path), len)?;
+        }
+        let mut uploaded = Vec::with_capacity(paths.len());
+        for path in paths {
+            uploaded.push((self.upload_unshared(path).await?, name_of(path)));
+        }
+        let files: Vec<(&str, &str)> = uploaded.iter().map(|(id, n)| (id.as_str(), *n)).collect();
+        let completed = self
+            .api
+            .files_complete_upload_external(&files, Some(channel), caption, thread_ts)
+            .await
+            .context("files.completeUploadExternal failed")?;
+
+        // Slack must acknowledge the files. An `ok: true` with an empty `files`
+        // array means it acknowledged nothing, so it is not a send.
+        //
+        // Deliberately NOT checked here: whether `files[0].shares` names
+        // `channel`. Slack applies the share asynchronously, so the immediate
+        // reply carries `shares: {}` even for a send that lands correctly
+        // (measured on a live workspace); requiring it would fail every send.
+        let (count, asked) = (completed.files.len(), files.len());
+        let Some(shared) = completed.files.first().filter(|_| count >= asked) else {
+            let names: Vec<&str> = files.iter().map(|(_, name)| *name).collect();
+            anyhow::bail!(
+                "Slack did not confirm sharing {} in {channel}: \
+                 files.completeUploadExternal returned {count} file(s) out of {asked}",
+                names.join(", ")
+            );
+        };
+        if let Some(ts) = shared.share_ts_in(channel) {
+            debug!(file_id = %shared.id, ts, channel, "slack: file share confirmed");
+        }
+        Ok(shared.id.clone())
+    }
+
+    /// Upload a file that nobody sees yet, and return its id.
+    async fn upload_unshared(&self, path: &Path) -> anyhow::Result<String> {
+        let filename = name_of(path);
         // Open once and size the upload from the open handle; the body is
         // streamed from it, so a 1 GB file is never read into memory.
-        let file = tokio::fs::File::open(file_path)
+        let file = tokio::fs::File::open(path)
             .await
-            .with_context(|| format!("failed to open file {file_path}"))?;
+            .with_context(|| format!("failed to open file {}", path.display()))?;
         let len = file
             .metadata()
             .await
-            .with_context(|| format!("failed to stat file {file_path}"))?
+            .with_context(|| format!("failed to stat file {}", path.display()))?
             .len();
         // Re-check: the file may have changed since the first stat, and
         // `length` must match the bytes actually posted.
@@ -517,34 +573,6 @@ impl SlackConnector {
             .post_file_to_url(&upload_info.upload_url, file, len, filename)
             .await
             .context("file upload to URL failed")?;
-        let completed = self
-            .api
-            .files_complete_upload_external(
-                &upload_info.file_id,
-                filename,
-                Some(channel),
-                caption,
-                thread_ts,
-            )
-            .await
-            .context("files.completeUploadExternal failed")?;
-
-        // Slack must acknowledge the file. An `ok: true` with an empty `files`
-        // array means it acknowledged nothing, so it is not a send.
-        //
-        // Deliberately NOT checked here: whether `files[0].shares` names
-        // `channel`. Slack applies the share asynchronously, so the immediate
-        // reply carries `shares: {}` even for a send that lands correctly
-        // (measured on a live workspace); requiring it would fail every send.
-        let shared = completed.files.first().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Slack did not confirm sharing {filename} in {channel}: \
-                 files.completeUploadExternal returned no file"
-            )
-        })?;
-        if let Some(ts) = shared.share_ts_in(channel) {
-            debug!(file_id = %shared.id, ts, channel, "slack: file share confirmed");
-        }
-        Ok(shared.id.clone())
+        Ok(upload_info.file_id)
     }
 }

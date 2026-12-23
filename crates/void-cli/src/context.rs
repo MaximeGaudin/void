@@ -206,14 +206,8 @@ pub fn run_remote_update() -> anyhow::Result<i32> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-pub fn proxy_current_command() -> anyhow::Result<()> {
-    proxy_current_command_with(|args| args.to_vec())
-}
-
-/// Like [`proxy_current_command`], rewriting the forwarded args first.
-pub fn proxy_current_command_with(
-    rewrite: impl FnOnce(&[String]) -> Vec<String>,
-) -> anyhow::Result<()> {
+/// Run this command on the remote host, with its args changed by `rewrite`.
+pub fn proxy_current_command(rewrite: impl FnOnce(&[String]) -> Vec<String>) -> anyhow::Result<()> {
     let raw_args = rewrite(&collect_proxy_args());
     let code = get()
         .proxy_command(&raw_args)
@@ -261,7 +255,6 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
     match command {
         Command::Inbox(_)
         | Command::Conversations(_)
-        | Command::Messages(_)
         | Command::Message(_)
         | Command::Contacts(_)
         | Command::Me
@@ -272,6 +265,8 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         | Command::Remote(_)
         | Command::Mcp(_)
         | Command::Update(_) => true,
+        // `--live` stores what it reads: in remote mode the server does it.
+        Command::Messages(args) => !args.live,
         Command::Calendar(args) => calendar_reads_local_cache(args),
         Command::Config(args) => args.request().is_read_only(),
         Command::Hn(args) => args.request().is_read_only(),

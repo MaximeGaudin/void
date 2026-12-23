@@ -75,6 +75,9 @@ pub(crate) fn map_message_cached(
     if let (Some(meta), Some(tts)) = (metadata.as_mut(), msg.thread_ts.as_deref()) {
         meta["thread_ts"] = serde_json::Value::String(tts.to_string());
     }
+    if let Some(meta) = metadata.as_mut() {
+        super::threads::set_reply_state(meta, msg);
+    }
     let edited_at = msg.edited.as_ref().and_then(|e| parse_ts(e.ts.as_deref()?));
     if let (Some(meta), Some(at)) = (metadata.as_mut(), edited_at) {
         meta[EDITED_AT] = at.into();
@@ -144,7 +147,7 @@ pub(crate) fn map_message_cached(
     let context_id = msg
         .thread_ts
         .as_ref()
-        .map(|thread_ts| format!("{connection_id}-thread-{thread_ts}"));
+        .map(|thread_ts| super::ids::thread_context_id(connection_id, thread_ts));
 
     Some(Message {
         id: super::ids::message_row_id(connection_id, &conv.id, &msg.ts),

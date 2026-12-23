@@ -70,7 +70,7 @@ mod metadata_and_changes {
         };
         let mut fields = fields.clone();
         fields.remove(DELIVERY);
-        (!fields.is_empty()).then(|| Cow::Owned(Value::Object(fields)))
+        (!fields.is_empty()).then_some(Cow::Owned(Value::Object(fields)))
     }
 
     pub fn serialize<S: Serializer>(value: &Option<Value>, s: S) -> Result<S::Ok, S::Error> {

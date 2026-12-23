@@ -14,6 +14,7 @@ mod lookup;
 mod message_changes;
 mod migrations;
 mod mute;
+mod page;
 mod permissions;
 mod prune;
 mod rate_limit;

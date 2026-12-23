@@ -194,7 +194,6 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
         if let Some(max_id) = dialog.read_outbox_max_id {
             read_status::read_up_to(db, connection_id, &dialog.chat_id, max_id, None)?;
         }
-        let read_up_to = read_status::position(db, connection_id, &dialog.chat_id)?;
 
         let limit = if rewalk {
             REWALK_MAX_MESSAGES_PER_DIALOG
@@ -209,6 +208,8 @@ pub(crate) async fn backfill_dialogs<S: HistorySource>(
                 continue;
             }
         };
+        // After the history was read: it can have moved meanwhile.
+        let read_up_to = read_status::position(db, connection_id, &dialog.chat_id)?;
         let mut newest: Option<i64> = None;
         let mut batch = Vec::with_capacity(messages.len());
         for fields in &messages {

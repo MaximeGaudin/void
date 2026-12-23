@@ -35,7 +35,7 @@ pub use compose::{
     compose_rfc2822_ex, compose_rfc2822_with_attachment, compose_rfc2822_with_attachments,
     encode_rfc2047, html_to_markdown, looks_like_html, looks_like_html_for_compose,
     parse_email_address, parse_email_name, ComposeRecipients, ComposeSignature, DraftRecipients,
-    OutgoingAttachment,
+    OutgoingAttachment, MAX_ATTACHMENTS_BYTES,
 };
 
 pub struct GmailConnector {

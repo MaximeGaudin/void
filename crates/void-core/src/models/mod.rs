@@ -14,7 +14,7 @@ pub use connector::ConnectorType;
 pub use contact::{Contact, SyncState};
 pub use conversation::{Conversation, ConversationKind};
 pub use delivery::{Delivery, DeliveryStatus, Reader, DELIVERY, MAX_READERS};
-pub use health::{HealthStatus, MessageContent};
+pub use health::{AttachedFile, HealthStatus, MessageContent};
 pub use identity::Identity;
 pub(crate) use message::{delivery_of, is_deleted};
 pub use message::{parse_reply_id, Message, DELETED_AT, EDITED_AT};

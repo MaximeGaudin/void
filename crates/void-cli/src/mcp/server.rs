@@ -271,19 +271,35 @@ impl VoidMcpServer {
     }
 
     #[tool(
-        description = "Show messages in a conversation or for a connector",
+        description = "Show messages in a conversation or for a connector. order=desc starts with the newest; before / after / around page from a message id; thread reads the whole thread of a message, and live first completes it from Slack or Gmail",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn messages(
         &self,
         params: Parameters<MessagesToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let db = tool_try!(open_db());
+        let ctx = tool_try!(live());
         let p = params.0;
-        Ok(read_as(&["messages", "-"], async {
-            reads::messages(&db, &p.args.query(), p.enrich_context)
-        })
-        .await)
+        let args = &p.args;
+        let list = async {
+            let db = if args.live {
+                if ctx.is_remote() {
+                    anyhow::bail!(
+                        "live requires local store mode: use the `run` tool, whose \
+                         `void messages --thread <id> --live` runs on the server"
+                    );
+                }
+                ctx.open_database_writable()?
+            } else {
+                ctx.open_database()?
+            };
+            args.execute(&db, ctx.config(), &ctx.store_path(), p.enrich_context)
+                .await
+        };
+        // The arguments themselves: `live` has a rule of its own for hooks.
+        Ok(service_result(
+            recorded(&Command::Messages(args.clone()), list).await,
+        ))
     }
 
     #[tool(
@@ -745,7 +761,7 @@ mod tests {
                     "include_muted",
                     "enrich_context",
                 ][..],
-                &[][..],
+                &[] as &[&str],
             ),
             (
                 "conversations",
@@ -754,8 +770,22 @@ mod tests {
             ),
             (
                 "messages",
-                &["target", "since", "until", "size", "page", "enrich_context"][..],
-                &["target"][..],
+                &[
+                    "target",
+                    "since",
+                    "until",
+                    "size",
+                    "page",
+                    "order",
+                    "before",
+                    "after",
+                    "around",
+                    "thread",
+                    "live",
+                    "enrich_context",
+                ][..],
+                // Or one of the message ids: checked when the tool runs.
+                &[][..],
             ),
             (
                 "search",
@@ -935,7 +965,7 @@ mod tests {
             crate::output::join_list(&send.bcc).as_deref(),
             Some("d@x.com")
         );
-        assert_eq!(send.file.as_deref(), Some("/tmp/f.pdf"));
+        assert_eq!(send.files.file, ["/tmp/f.pdf"]);
         assert_eq!(send.at.as_deref(), Some("tomorrow 9:00"));
         // Minimal payload: optional fields absent or null, defaults as before.
         let send: SendArgs = serde_json::from_value(json!({
@@ -956,7 +986,7 @@ mod tests {
             (reply.message_id.as_str(), reply.message.as_str()),
             ("m1", "ok")
         );
-        assert_eq!(reply.file.as_deref(), Some("f"));
+        assert_eq!(reply.files.file, ["f"]);
         assert!(reply.in_thread && reply.signature);
         assert_eq!(reply.signature_from.as_deref(), Some("s"));
         assert_eq!(

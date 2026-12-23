@@ -192,6 +192,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
             ..rest
         }]
     };
+    // One per message sent, see `service::attach`.
+    let several =
+        |count: usize, action: &str, rest: HookAction| vec![one(action, rest); count].concat();
     let each_message = |action: &str, ids: &[String], detail: Option<String>| {
         ids.iter()
             .map(|id| HookAction {
@@ -228,7 +231,9 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
     };
 
     match command {
-        Command::Send(a) => one(
+        Command::Send(a) => several(
+            a.files
+                .max_messages(crate::connectors::by_alias_or_id(&a.via).and_then(|p| p.files)),
             "send",
             HookAction {
                 conversation_id: a.recipient.conversation.clone(),
@@ -244,7 +249,8 @@ pub fn changes(command: &Command) -> Vec<HookAction> {
                 ..Default::default()
             },
         ),
-        Command::Reply(a) => one(
+        Command::Reply(a) => several(
+            a.files.max_messages(None),
             "reply",
             HookAction {
                 message_id: Some(a.message_id.clone()),

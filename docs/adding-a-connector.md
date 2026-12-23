@@ -81,6 +81,7 @@ inventory::submit! {
         default_poll_interval_secs: Some(3600),  // or None
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
         supports_scheduling: false,
+        files: None, // or Some(FileLimits { .. }) when messages can carry files
         supports_reactions: false, // true when `Connector::react` is implemented
         session_files,
         build,
