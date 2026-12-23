@@ -861,7 +861,18 @@ async fn archive_by_ids(
 
         let remote_error = match connectors.get(cfg, store_path, &msg) {
             Ok(conn) => {
-                sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived).await?
+                let error =
+                    sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived)
+                        .await?;
+                let messages = if archived.is_empty() {
+                    std::slice::from_ref(&msg)
+                } else {
+                    &archived
+                };
+                match conn.archived_for_good(db, messages).await {
+                    Err(e) if error.is_none() => Some(format!("remote archive failed: {e:#}")),
+                    _ => error,
+                }
             }
             Err(e) => Some(e),
         };
@@ -942,8 +953,12 @@ pub async fn unarchive(
 
         let restored = db.unarchive_message_with_context(&msg.id)?;
         journal::along_with(index, &restored);
+        let mut void_only = false;
         let remote_error = match connectors.get(cfg, store_path, &msg) {
-            Ok(conn) => sync_remote_unarchive(db, conn.as_ref(), &msg, &restored).await?,
+            Ok(conn) => {
+                void_only = conn.remote_archive_is_final();
+                sync_remote_unarchive(db, conn.as_ref(), &msg, &restored).await?
+            }
             Err(e) => Some(e),
         };
 
@@ -952,8 +967,14 @@ pub async fn unarchive(
             "is_archived": false,
             // Zero means it was not archived.
             "unarchived_count": restored.len(),
-            "remote_synced": remote_error.is_none(),
+            "remote_synced": remote_error.is_none() && !void_only,
         });
+        if void_only {
+            row["note"] = json!(format!(
+                "restored in void only: {} cannot undo an archive",
+                msg.connector
+            ));
+        }
         if let Some(e) = remote_error {
             row["remote_error"] = json!(e);
         }

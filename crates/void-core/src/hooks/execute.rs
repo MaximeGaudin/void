@@ -81,7 +81,7 @@ fn spawn_error(agent: &str, e: std::io::Error) -> anyhow::Error {
 }
 
 /// Run an agent synchronously, outside any runtime (tests).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn execute_hook_public(
     agent: &str,
     prompt: &str,

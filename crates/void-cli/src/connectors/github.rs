@@ -10,6 +10,8 @@ use void_core::connector::Connector;
 use super::{ConnectorPlugin, SetupCtx};
 use crate::ui::say;
 
+use void_github::reasons::{parse_reasons, DEFAULT_REASONS};
+
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 120;
 
 inventory::submit! {
@@ -55,12 +57,33 @@ fn build(
         anyhow::anyhow!("missing username for GitHub connection '{}'", connection.id)
     })?;
     let poll_secs = sync.poll_interval_secs(void_github::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS);
-    Ok(Arc::new(void_github::connector::GitHubConnector::new(
-        &connection.id,
-        token,
-        username,
-        poll_secs,
-    )))
+    let connector =
+        void_github::connector::GitHubConnector::new(&connection.id, token, username, poll_secs)
+            .with_reasons(reasons(&connection.settings)?)
+            .with_archive_marks_done(archive_marks_done(&connection.settings)?);
+    Ok(Arc::new(connector))
+}
+
+/// The `reasons` setting. Unlike an absent one, an empty list syncs no
+/// notification (review requests only).
+fn reasons(table: &toml::Table) -> anyhow::Result<Vec<&'static str>> {
+    let Some(value) = table.get("reasons") else {
+        return Ok(DEFAULT_REASONS.to_vec());
+    };
+    let values: Option<Vec<&str>> = value
+        .as_array()
+        .and_then(|list| list.iter().map(|v| v.as_str()).collect());
+    parse_reasons(values.ok_or_else(|| anyhow::anyhow!("reasons must be a list of strings"))?)
+}
+
+/// The `archive_marks_done` setting, on by default.
+fn archive_marks_done(table: &toml::Table) -> anyhow::Result<bool> {
+    match table.get("archive_marks_done") {
+        None => Ok(true),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("archive_marks_done must be true or false")),
+    }
 }
 
 fn setup(ctx: SetupCtx<'_>) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + '_>> {
@@ -77,6 +100,8 @@ fn parse_settings(table: &toml::Table) -> anyhow::Result<()> {
     if settings_str(table, "username").is_none() {
         anyhow::bail!("missing username");
     }
+    reasons(table)?;
+    archive_marks_done(table)?;
     Ok(())
 }
 
@@ -87,5 +112,33 @@ fn show_config(table: &toml::Table, out: &mut dyn std::fmt::Write) -> std::fmt::
     if let Some(username) = settings_str(table, "username") {
         writeln!(out, "    username: {username}")?;
     }
+    if let Ok(reasons) = reasons(table) {
+        writeln!(out, "    reasons:  {}", reasons.join(", "))?;
+    }
+    if let Ok(on) = archive_marks_done(table) {
+        writeln!(out, "    archive_marks_done: {on}")?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(reasons: &str) -> anyhow::Result<()> {
+        let toml = format!("token = \"t\"\nusername = \"u\"\n{reasons}");
+        parse_settings(&toml::from_str(&toml).unwrap())
+    }
+
+    #[test]
+    fn bad_settings_are_refused_when_the_config_loads() {
+        check("").unwrap();
+        check("reasons = []").unwrap();
+        check("reasons = [\"assign\"]").unwrap();
+        for bad in ["[\"asign\"]", "\"assign\"", "[\"assign\", 1]"] {
+            check(&format!("reasons = {bad}")).unwrap_err();
+        }
+        check("archive_marks_done = false").unwrap();
+        check("archive_marks_done = \"no\"").unwrap_err();
+    }
 }

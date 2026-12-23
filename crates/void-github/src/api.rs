@@ -35,6 +35,8 @@ pub struct GhNotification {
     pub id: String,
     pub reason: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub unread: Option<bool>,
     pub subject: GhSubject,
     pub repository: Option<GhRepository>,
 }
@@ -70,6 +72,30 @@ struct GhSearchResponse {
      github_pat_..., are not supported by GitHub's notifications API)"
 )]
 pub struct NotificationsDenied;
+
+/// `403` with `X-GitHub-SSO: required`: the organization wants the token
+/// authorized first.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "this organization uses SSO and the GitHub token is not authorized for it: open {url} \
+     to authorize it (the link expires after an hour)"
+)]
+pub struct SsoRequired {
+    pub url: String,
+}
+
+/// What to tell the user when GitHub left SSO organizations out of the
+/// notifications ([`GitHubClient::check_notifications_access`]).
+pub fn sso_warning(unauthorized_orgs: &[String]) -> Option<String> {
+    let n = unauthorized_orgs.len();
+    (n > 0).then(|| {
+        format!(
+            "results are incomplete: this token is not authorized for {n} organization{} using \
+             SSO. Open https://github.com/settings/tokens, then Configure SSO > Authorize",
+            if n == 1 { "" } else { "s" }
+        )
+    })
+}
 
 pub struct GitHubClient {
     http: Client,
@@ -134,6 +160,12 @@ impl GitHubClient {
     }
 
     async fn checked(resp: Response, what: &str) -> anyhow::Result<Response> {
+        if resp.status() == StatusCode::FORBIDDEN {
+            if let Some(url) = sso_authorization_url(&resp) {
+                let err = SsoRequired { url: url.into() };
+                return Err(anyhow::Error::new(err).context(format!("GitHub {what} failed")));
+            }
+        }
         let rate_limit = rate_limit_note(&resp);
         match http::ensure_success(resp).await {
             Ok(resp) => Ok(resp),
@@ -153,15 +185,19 @@ impl GitHubClient {
     }
 
     /// Check that the token can read notifications, which `/user` does not
-    /// tell: a fine-grained token passes there and gets a 403 here.
-    pub async fn check_notifications_access(&self) -> anyhow::Result<()> {
+    /// tell: a fine-grained token passes there and gets a 403 here. Returns a
+    /// warning ([`sso_warning`]) when GitHub leaves organizations out.
+    pub async fn check_notifications_access(&self) -> anyhow::Result<Option<String>> {
         let url = format!("{}/notifications?per_page=1", self.base_url);
         let resp = self.get_raw(&url, None).await?;
-        if resp.status() == StatusCode::FORBIDDEN && !is_rate_limited(&resp) {
+        if resp.status() == StatusCode::FORBIDDEN
+            && !is_rate_limited(&resp)
+            && sso_authorization_url(&resp).is_none()
+        {
             return Err(NotificationsDenied.into());
         }
-        Self::checked(resp, "notifications").await?;
-        Ok(())
+        let resp = Self::checked(resp, "notifications").await?;
+        Ok(sso_warning(&sso_unauthorized_orgs(&resp)))
     }
 
     pub async fn review_requested_prs(&self) -> anyhow::Result<Vec<GhSearchIssue>> {
@@ -238,6 +274,9 @@ impl GitHubClient {
                 }
             }
             let resp = Self::checked(resp, "notifications").await?;
+            if page == 1 {
+                out.unauthorized_orgs = sso_unauthorized_orgs(&resp);
+            }
             let next = self.next_page(&resp)?;
             out.items.extend(resp.json::<Vec<GhNotification>>().await?);
             let Some(next) = next else { break };
@@ -250,6 +289,81 @@ impl GitHubClient {
         }
 
         Ok(out)
+    }
+
+    /// Participating notifications updated after `since` (Unix seconds): those
+    /// marked as done, or those still in the GitHub inbox, read or not.
+    pub async fn all_notifications(
+        &self,
+        since: i64,
+        done: bool,
+    ) -> anyhow::Result<Vec<GhNotification>> {
+        let since = chrono::DateTime::from_timestamp(since, 0)
+            .unwrap_or_default()
+            .format("%Y-%m-%dT%H:%M:%SZ");
+        self.list_notifications(format!(
+            "{}/notifications?all=true&is_done={done}&participating=true&per_page=50&since={since}",
+            self.base_url
+        ))
+        .await
+    }
+
+    /// Every page from `url`, at most [`MAX_LIST_PAGES`].
+    async fn list_notifications(&self, url: String) -> anyhow::Result<Vec<GhNotification>> {
+        let mut items = Vec::new();
+        let mut next = Some(url);
+        for _ in 0..MAX_LIST_PAGES {
+            let Some(url) = next else { break };
+            let resp = self.get(&url, "notifications").await?;
+            next = self.next_page(&resp)?;
+            items.extend(resp.json::<Vec<GhNotification>>().await?);
+        }
+        Ok(items)
+    }
+
+    /// A notification thread, `None` when it no longer exists.
+    pub async fn notification_thread(&self, id: &str) -> anyhow::Result<Option<GhNotification>> {
+        let url = format!("{}/notifications/threads/{id}", self.base_url);
+        let resp = self.get_raw(&url, None).await?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(
+            Self::checked(resp, "notification thread")
+                .await?
+                .json()
+                .await?,
+        ))
+    }
+
+    /// The notification of a pull request still in the GitHub inbox.
+    pub async fn pull_request_notification(
+        &self,
+        repo: &str,
+        number: &str,
+    ) -> anyhow::Result<Option<GhNotification>> {
+        let subject = format!("/pulls/{number}");
+        let url = format!(
+            "{}/repos/{repo}/notifications?all=true&is_done=false&participating=true&per_page=100",
+            self.base_url
+        );
+        Ok(self.list_notifications(url).await?.into_iter().find(|n| {
+            n.subject
+                .url
+                .as_deref()
+                .is_some_and(|u| u.ends_with(&subject))
+        }))
+    }
+
+    /// Mark a thread as done. One that no longer exists counts as done.
+    pub async fn mark_thread_done(&self, id: &str) -> anyhow::Result<()> {
+        let url = format!("{}/notifications/threads/{id}", self.base_url);
+        let req = self.auth_request(reqwest::Method::DELETE, &url);
+        let resp = http::send_with_retry(req, &self.retry, &self.cancel).await?;
+        if resp.status() != StatusCode::NOT_FOUND {
+            Self::checked(resp, "mark as done").await?;
+        }
+        Ok(())
     }
 
     /// The `Link: rel="next"` address of a response. The token is sent with
@@ -272,6 +386,9 @@ impl GitHubClient {
 /// Pages of 50 notifications read by a first sync.
 pub(crate) const MAX_FIRST_SYNC_PAGES: u32 = 10;
 
+/// Pages read when looking for the state of known notifications.
+const MAX_LIST_PAGES: u32 = 10;
+
 /// Pages of 100 the search API serves at most.
 const MAX_SEARCH_PAGES: u32 = 10;
 
@@ -284,6 +401,8 @@ pub struct NotificationsPage {
     /// `true` when a first sync stopped at its page cap: the notifications
     /// older than the last item were not read.
     pub truncated: bool,
+    /// Ids of the SSO organizations GitHub left out of `items`, sorted.
+    pub unauthorized_orgs: Vec<String>,
     /// `Last-Modified` of the first page, for the next conditional request.
     pub last_modified: Option<String>,
     /// `X-Poll-Interval`: the shortest poll interval GitHub asks for.
@@ -292,6 +411,23 @@ pub struct NotificationsPage {
 
 fn header_str<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
     resp.headers().get(name)?.to_str().ok()
+}
+
+/// Organizations of `X-GitHub-SSO: partial-results; organizations=1,2`.
+fn sso_unauthorized_orgs(resp: &Response) -> Vec<String> {
+    let mut orgs: Vec<String> = header_str(resp, "x-github-sso")
+        .and_then(|v| v.strip_prefix("partial-results"))
+        .and_then(|v| v.split_once("organizations="))
+        .map(|(_, ids)| ids.split(',').map(|id| id.trim().to_string()).collect())
+        .unwrap_or_default();
+    orgs.sort();
+    orgs
+}
+
+/// The address of `X-GitHub-SSO: required; url=...`.
+fn sso_authorization_url(resp: &Response) -> Option<&str> {
+    let value = header_str(resp, "x-github-sso")?.strip_prefix("required")?;
+    Some(value.split_once("url=")?.1.trim())
 }
 
 /// The target of `rel="next"` in the `Link` headers.
@@ -388,6 +524,43 @@ mod tests {
         let err = client.check_notifications_access().await.unwrap_err();
         assert!(err.is::<NotificationsDenied>(), "{err:#}");
         assert!(err.to_string().contains("classic token"));
+    }
+
+    /// #169: GitHub answers 200 and leaves the organization out.
+    #[tokio::test]
+    async fn sso_partial_results_are_a_warning() {
+        let server = MockServer::start().await;
+        Mock::given(path("/notifications"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-github-sso", "partial-results; organizations=22,11")
+                    .set_body_json(serde_json::json!([])),
+            )
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        let warning = client.check_notifications_access().await.unwrap().unwrap();
+        assert!(warning.contains("2 organizations using SSO"), "{warning}");
+        let page = client.notifications_since(None, None).await.unwrap();
+        assert_eq!(page.unauthorized_orgs, ["11", "22"]);
+    }
+
+    #[tokio::test]
+    async fn a_token_sso_requires_to_authorize_gets_the_address() {
+        let server = MockServer::start().await;
+        let url = "https://github.com/orgs/o/sso?authorization_request=abc";
+        Mock::given(path("/notifications"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-github-sso", format!("required; url={url}")),
+            )
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        let checked = client.check_notifications_access().await.unwrap_err();
+        assert!(format!("{checked:#}").contains(url), "{checked:#}");
+        let polled = client.notifications(None).await.unwrap_err();
+        assert!(format!("{polled:#}").contains(url), "{polled:#}");
     }
 
     #[tokio::test]

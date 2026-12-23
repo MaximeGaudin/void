@@ -81,6 +81,8 @@ struct Setting {
     connector: &'static str,
     key: &'static str,
     kind: Kind,
+    /// Values the connector uses while the list is not set.
+    default_list: &'static [&'static str],
     /// The list may not be emptied (the connector needs one entry).
     non_empty: bool,
     /// Only from a terminal: an agent (MCP, hook) may not change it. Push
@@ -93,6 +95,7 @@ const fn list(connector: &'static str, key: &'static str, f: fn(&str) -> String)
         connector,
         key,
         kind: Kind::List(f),
+        default_list: &[],
         non_empty: false,
         terminal_only: false,
     }
@@ -103,6 +106,7 @@ const fn number(connector: &'static str, key: &'static str, default: Option<u32>
         connector,
         key,
         kind: Kind::Number(default, 0),
+        default_list: &[],
         non_empty: false,
         terminal_only: false,
     }
@@ -117,6 +121,7 @@ const fn text(
         connector,
         key,
         kind: Kind::Text(f),
+        default_list: &[],
         non_empty: false,
         terminal_only: false,
     }
@@ -136,6 +141,10 @@ const SETTINGS: &[Setting] = &[
     list("reddit", "keywords", lowercase),
     number("reddit", "min_score", Some(0)),
     text("github", "username", non_empty_text),
+    Setting {
+        default_list: void_github::reasons::DEFAULT_REASONS,
+        ..list("github", "reasons", lowercase)
+    },
     number("circleback", "backfill_days", None),
     list("withings", "streams", lowercase),
     number("withings", "backfill_days", None),
@@ -275,12 +284,20 @@ pub fn find_connection<'a>(
     }
 }
 
+/// The items of a list setting, or its defaults while it is not set.
+fn list_items(conn: &ConnectionConfig, setting: &Setting) -> Vec<String> {
+    match conn.settings.get(setting.key).and_then(|v| v.as_array()) {
+        Some(items) => items
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
+        None => setting.default_list.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
 fn current_value(conn: &ConnectionConfig, setting: &Setting) -> Value {
     match (&setting.kind, conn.settings.get(setting.key)) {
-        (Kind::List(_), v) => json!(v
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>())
-            .unwrap_or_default()),
+        (Kind::List(_), _) => json!(list_items(conn, setting)),
         (Kind::Number(default, _), v) => match v.and_then(|v| v.as_integer()) {
             Some(n) => json!(n),
             None => json!(default),
@@ -332,17 +349,12 @@ fn apply(conn: &mut ConnectionConfig, key: &str, edit: &Edit) -> anyhow::Result<
     let connector = conn.connector_type.as_str().to_string();
     let s = setting(&connector, key)?;
     let new: toml::Value = match (&s.kind, edit) {
+        (Kind::List(_), Edit::Clear) if !s.default_list.is_empty() => {
+            conn.settings.remove(key);
+            return Ok(current_value(conn, s));
+        }
         (Kind::List(normalise), _) => {
-            let mut items: Vec<String> = conn
-                .settings
-                .get(key)
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut items = list_items(conn, s);
             let given = |values: &[String]| -> Vec<String> {
                 split_values(values)
                     .map(normalise)
@@ -612,6 +624,27 @@ subreddits = ["rust"]
             get(&cfg, "hn", Some("keywords")).unwrap(),
             json!(["Rust", "ai"])
         );
+    }
+
+    /// #170: a list with defaults is edited from them, and cleared to them.
+    #[test]
+    fn github_reasons_start_from_the_defaults() {
+        let (_dir, path) = config_file();
+        let github =
+            "\n[[connections]]\nid = \"gh\"\ntype = \"github\"\ntoken = \"t\"\nusername = \"u\"\n";
+        std::fs::write(&path, format!("{CONFIG}{github}")).unwrap();
+        let change = |e| edit(&path, "gh", "reasons", e);
+        let defaults = json!(void_github::reasons::DEFAULT_REASONS);
+
+        let removed = change(Edit::Remove(vec!["comment".into()])).unwrap();
+        assert_eq!(
+            removed,
+            json!(["mention", "team_mention", "assign", "author"])
+        );
+        change(Edit::Add(vec!["nope".into()])).unwrap_err();
+        assert_eq!(get(&load(&path), "gh", Some("reasons")).unwrap(), removed);
+        assert_eq!(change(Edit::Clear).unwrap(), defaults);
+        assert_eq!(get(&load(&path), "gh", Some("reasons")).unwrap(), defaults);
     }
 
     #[test]
