@@ -296,3 +296,52 @@ fn react_is_proxied_to_the_server() {
     let log = r.ssh_log();
     assert!(log.contains("react") && log.contains("👍"), "{log}");
 }
+
+/// The server's store is followed live, over one connection that `ssh` holds
+/// alone. Nothing is written, so `proxy_writes = false` does not matter.
+#[test]
+fn watch_follows_the_server_store() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let r = Remote::new(None);
+    let config = std::fs::read_to_string(&r.client_config).unwrap();
+    std::fs::write(
+        &r.client_config,
+        config.replace("[store.remote]\n", "[store.remote]\nproxy_writes = false\n"),
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        r.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("void"))
+        .env("PATH", path)
+        .env("HOME", r.dir.path())
+        .env_remove("VOID_HOOK")
+        .arg("--config")
+        .arg(&r.client_config)
+        .args(["watch", "--full", "--type", "message.archived"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next =
+        || -> serde_json::Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    assert_eq!(next()["type"], "ping");
+    r.server_db().mark_message_archived("m1").unwrap();
+    let line = next();
+    assert_eq!(line["message_id"], "m1");
+    assert_eq!(line["message"]["body"], "PANGOLIN on the server");
+    let log = r.ssh_log();
+    assert!(log.contains("exec void") && log.contains("watch"), "{log}");
+
+    // The client leaves: the server's process ends by itself.
+    drop(lines);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "still running");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

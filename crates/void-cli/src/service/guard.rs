@@ -152,11 +152,11 @@ pub fn hook_config(given: Option<&str>) -> anyhow::Result<Option<String>> {
 }
 
 /// Commands no hook agent may run, whatever its permissions: they act on void
-/// itself. Their read-only forms (`sync status`, `config get`, `hook list`,
+/// itself, or never end (`watch`: the run would last until its time limit). Their read-only forms (`sync status`, `config get`, `hook list`,
 /// `hook show`, `hook log`, `remote status`) are left to the permissions.
 pub fn never_for_hooks(path: &str) -> bool {
     match path.split_once(' ').unwrap_or((path, "")) {
-        ("setup" | "update", _) => true,
+        ("setup" | "update" | "watch", _) => true,
         ("sync" | "remote", form) => form != "status",
         ("config", form) => form != "get",
         ("hook", form) => !matches!(form, "list" | "show" | "log"),
@@ -1073,6 +1073,7 @@ mod tests {
             ("conversations", No),
             ("messages", No),
             ("message", No),
+            ("watch", No),
             ("contacts", No),
             ("me", No),
             ("channels", No),
@@ -1370,6 +1371,12 @@ mod tests {
             }
             for line in ["sync status", "config get hn", "hook list", "hook log"] {
                 assert_eq!(refused(ctx, line), None, "{line}");
+            }
+        }
+        // Not even when listed, whichever connections it asks for.
+        for ctx in [&hook_ctx(), &ctx_with("commands = [\"watch\"]")] {
+            for line in ["watch", "watch --full --connection a"] {
+                assert!(refused(ctx, line).unwrap().contains("never"), "{line}");
             }
         }
         for line in ["update", "remote update", "remote refresh"] {

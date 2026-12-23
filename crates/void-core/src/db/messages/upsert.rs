@@ -45,11 +45,15 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
     let is_from_me = identity::resolve(conn, msg)?;
     let mut metadata = msg.metadata.clone();
     reactions::drop_empty(&mut metadata);
-    let inserted = conn.execute(
+    // Cached: preparing a write compiles its triggers too, which costs more
+    // than running it.
+    let inserted = conn
+        .prepare_cached(
         "INSERT INTO messages (id, conversation_id, connection_id, connector, external_id, sender, sender_name, sender_avatar_url, body, timestamp, synced_at, is_archived, is_saved, reply_to_id, media_type, metadata, context_id, is_from_me)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(connection_id, external_id) DO NOTHING",
-        params![
+        )?
+        .execute(params![
             msg.id,
             msg.conversation_id,
             msg.connection_id,
@@ -68,8 +72,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             metadata.map(|v| v.to_string()),
             msg.context_id,
             is_from_me,
-        ],
-    )?;
+        ])?;
     if inserted > 0 {
         let changed = message_changes::apply_waiting(conn, msg)?.or_else(|| tombstone.clone());
         if !changed.as_ref().unwrap_or(msg).is_archived {
@@ -113,8 +116,9 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
     let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
     reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
     let metadata = metadata.map(|v| v.to_string());
-    let updated = conn.execute(
-        "UPDATE messages SET
+    let updated = conn
+        .prepare_cached(
+            "UPDATE messages SET
             body = ?3,
             connector = ?4,
             sender_name = COALESCE(?5, sender_name),
@@ -124,7 +128,8 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             context_id = COALESCE(?9, context_id),
             is_from_me = COALESCE(?11, is_from_me, ?12)
          WHERE connection_id = ?1 AND external_id = ?2 AND conversation_id = ?10",
-        params![
+        )?
+        .execute(params![
             msg.connection_id,
             msg.external_id,
             msg.body,
@@ -137,8 +142,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             msg.conversation_id,
             said,
             is_from_me,
-        ],
-    )?;
+        ])?;
     if updated == 0 {
         // Same native id, other conversation: a connector whose ids are
         // only unique per chat. Overwriting would put this message's text

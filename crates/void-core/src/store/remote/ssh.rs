@@ -184,6 +184,22 @@ impl SshTarget {
             .map_err(|e| ConfigError::Remote(format!("ssh failed: {e}")))
     }
 
+    /// Run `remote_command` without input, its output on this process's own
+    /// streams. On Unix `ssh` replaces this process and nothing returns but an
+    /// error.
+    pub fn stream(&self, remote_command: &str) -> Result<i32, ConfigError> {
+        let mut cmd = self.command(remote_command);
+        cmd.stdin(Stdio::null());
+        #[cfg(unix)]
+        let error = std::os::unix::process::CommandExt::exec(&mut cmd);
+        #[cfg(not(unix))]
+        let error = match cmd.status() {
+            Ok(status) => return Ok(status.code().unwrap_or(1)),
+            Err(e) => e,
+        };
+        Err(ConfigError::Remote(format!("ssh failed: {error}")))
+    }
+
     /// Run `remote_command` with its stdout streamed into `out` (created or
     /// truncated), so a large payload never sits in memory. Returns the exit
     /// status and the captured stderr.

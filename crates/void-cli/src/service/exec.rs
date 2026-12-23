@@ -217,6 +217,9 @@ pub(crate) fn check_run_command(command: &crate::Command) -> anyhow::Result<()> 
                  tool — hooks must be created, changed, tested or pushed from a terminal"
             ),
         },
+        Command::Watch(_) => anyhow::bail!(
+            "`void watch` never ends — run it in a terminal, or read the inbox again instead"
+        ),
         Command::Doctor(_)
         | Command::Inbox(_)
         | Command::Conversations(_)
@@ -270,6 +273,12 @@ mod tests {
     #[test]
     fn validate_rejects_setup() {
         assert!(validate_run_args(&["setup".into()]).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_watch() {
+        let err = validate_run_args(&["watch".into(), "--since".into(), "1".into()]).unwrap_err();
+        assert!(err.to_string().contains("never ends"), "{err}");
     }
 
     #[test]

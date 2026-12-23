@@ -257,16 +257,22 @@ pub fn messages_by_id(
     if enrich_context {
         db.enrich_with_context(&mut found)?;
     }
-    let mut rows = with_snooze_fields(db, &found)?;
-    for (row, msg) in rows.iter_mut().zip(&found) {
-        let conv = db.get_conversation(&msg.conversation_id)?;
-        row["conversation_name"] = json!(conv.and_then(|c| c.name));
-    }
+    let mut rows = message_rows(db, &found)?;
     // Ascending positions: each insert puts the row back at its argument's.
     for (i, row) in failed {
         rows.insert(i, row);
     }
     Ok(batch_envelope(rows))
+}
+
+/// Messages as `void message` shows them.
+pub fn message_rows(db: &Database, messages: &[Message]) -> anyhow::Result<Vec<Value>> {
+    let mut rows = with_snooze_fields(db, messages)?;
+    for (row, msg) in rows.iter_mut().zip(messages) {
+        let conv = db.get_conversation(&msg.conversation_id)?;
+        row["conversation_name"] = json!(conv.and_then(|c| c.name));
+    }
+    Ok(rows)
 }
 
 impl SearchQuery<'_> {

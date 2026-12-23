@@ -4,6 +4,7 @@
 //! `Database` construction and the public type.
 
 mod avatars;
+mod changes;
 mod conversations;
 mod directory;
 mod events;
@@ -32,6 +33,7 @@ use tracing::{debug, info};
 use crate::error::DbError;
 
 pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
+pub use changes::{Change, Changes, CHANGE_TYPES, RESET};
 pub use identity::{ConnectionIdentity, Unattributed, IDENTITY_KEY};
 pub use message_changes::{ChangeAuthor, ChangeOutcome, ChangeTarget, MessageChange};
 pub use messages::PruneResult;

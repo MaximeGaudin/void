@@ -116,6 +116,7 @@ impl Database {
                      WHERE connection_id IN (?1, ?1 || '/avatar', ?1 || '/pending-change')",
                     params![aid],
                 )?;
+                super::changes::log_reset(conn, Some(aid))?;
             }
 
             Ok((msgs, convs, evts, sync_deleted))
@@ -203,6 +204,7 @@ impl Database {
                  WHERE substr(connection_id, 1, length(?1) + 1) = ?1 || '/'",
                 params![connection_id],
             )?;
+            super::changes::log_reset(conn, Some(connection_id))?;
             Ok(deleted)
         })
     }

@@ -124,6 +124,7 @@ impl SeededStore {
         )
     }
 
+    #[allow(dead_code)]
     pub fn cmd(&self) -> Command {
         let mut c = Command::cargo_bin("void").expect("void binary");
         c.env_remove("VOID_HOOK")
