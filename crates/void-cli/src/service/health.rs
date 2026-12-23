@@ -20,6 +20,90 @@ pub struct ConnectionHealth {
     /// Push state of a Gmail or Calendar connection (see [`push_health`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push: Option<String>,
+    /// See [`waiting_changes`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_changes: Option<WaitingChanges>,
+}
+
+/// Changes of a connection that its service has not made: archives, answers to
+/// invitations.
+#[derive(Debug, Default, Serialize)]
+pub struct WaitingChanges {
+    /// `void sync` will make them.
+    pub waiting: usize,
+    /// When the next one is tried at the earliest, if that is known.
+    pub next_retry_at: Option<serde_json::Value>,
+    /// Why the oldest one waits.
+    pub reason: Option<String>,
+    /// Refused by the service, not tried again.
+    pub given_up: Vec<GivenUpChange>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GivenUpChange {
+    pub conversation_id: String,
+    pub conversation: Option<String>,
+    /// `archive`, `unarchive`, `accept` or `ignore`.
+    pub change: &'static str,
+    pub error: Option<String>,
+    pub given_up_at: serde_json::Value,
+}
+
+/// `None` when there are none.
+pub fn waiting_changes(db: &Database, connection_id: &str) -> Option<WaitingChanges> {
+    use crate::service::writes::local_time;
+    let changes = db.remote_changes(connection_id).ok()?;
+    if changes.is_empty() {
+        return None;
+    }
+    let mut out = WaitingChanges::default();
+    let mut next = None;
+    for change in changes {
+        let Some(given_up_at) = change.given_up_at else {
+            out.waiting += 1;
+            out.reason = out.reason.or(change.error);
+            next = next.into_iter().chain(change.retry_at).min();
+            continue;
+        };
+        let conversation = db.get_conversation(&change.conversation_id).ok().flatten();
+        out.given_up.push(GivenUpChange {
+            conversation_id: change.conversation_id,
+            conversation: conversation.and_then(|c| c.name),
+            change: change.kind.as_str(),
+            error: change.error,
+            given_up_at: local_time(given_up_at),
+        });
+    }
+    out.next_retry_at = next.map(local_time);
+    Some(out)
+}
+
+impl WaitingChanges {
+    /// Lines for `void doctor`.
+    pub fn lines(&self, connection_id: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.waiting > 0 {
+            let next = self.next_retry_at.as_ref().and_then(|at| at.as_str());
+            let next = next.map(|at| format!(", not before {at}"));
+            let reason = self.reason.as_deref().map(|r| format!(" (last try: {r})"));
+            lines.push(format!(
+                "[--] {connection_id}: {} change(s) to make on the service, `void sync` does it{}{}",
+                self.waiting,
+                next.unwrap_or_default(),
+                reason.unwrap_or_default()
+            ));
+        }
+        for change in &self.given_up {
+            let name = change.conversation.as_deref();
+            lines.push(format!(
+                "[WARN] {connection_id}: {} not done on the service: {} ({})",
+                change.change,
+                name.unwrap_or(&change.conversation_id),
+                change.error.as_deref().unwrap_or("refused"),
+            ));
+        }
+        lines
+    }
 }
 
 pub async fn check_connections(
@@ -51,6 +135,7 @@ pub async fn check_connections(
                 chrono::Utc::now().timestamp(),
             )
             .map(|p| p.text),
+            remote_changes: db.and_then(|db| waiting_changes(db, &conn_config.id)),
         });
     }
     results

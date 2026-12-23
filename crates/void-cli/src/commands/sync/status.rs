@@ -1,5 +1,7 @@
 use void_core::config::VoidConfig;
 
+use crate::service::health::waiting_changes;
+
 /// Output sync daemon status and per-connector sync info as JSON to stdout,
 /// in the standard envelope (`{"data": {"daemon", "connections", ...}}`).
 pub fn show_status() -> anyhow::Result<()> {
@@ -103,6 +105,10 @@ fn build_connection_status(
         }
         if !sync_state.is_empty() {
             entry["sync_state"] = serde_json::Value::Object(sync_state);
+        }
+        // Archives and answers that the service has not taken yet.
+        if let Some(changes) = db.and_then(|db| waiting_changes(db, conn_id)) {
+            entry["remote_changes"] = serde_json::json!(changes);
         }
         connections.push(entry);
     }

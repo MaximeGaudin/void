@@ -179,6 +179,7 @@ pub fn sidecar_files(cookies_file: &Path) -> Vec<PathBuf> {
         "shape.posts.json",
         "shape.comments.json",
         "shape.invitations.json",
+        "limits.lock",
     ]
     .iter()
     .map(|suffix| sidecar(cookies_file, suffix))

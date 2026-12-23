@@ -1,3 +1,4 @@
+mod changes;
 mod extract;
 pub mod invitations;
 mod media;
@@ -23,7 +24,9 @@ use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus, MessageContent};
 use void_core::poll::PollHealth;
+use void_core::remote_changes::ApplyChange;
 
+use self::changes::UnipileAnswers;
 use crate::api::UnipileClient;
 use crate::error::LinkedInError;
 use crate::CONNECTOR_ID;
@@ -77,19 +80,12 @@ impl LinkedInConnector {
         UnipileClient::new(&self.dsn, &self.api_key)
     }
 
-    /// Accept or ignore a received invitation; `secret` is what LinkedIn gave
-    /// with it. Never retried.
-    pub async fn answer_invitation(
-        &self,
-        id: &str,
-        secret: &str,
-        answer: invitations::Answer,
-    ) -> anyhow::Result<()> {
-        let accept = answer == invitations::Answer::Accept;
-        self.client()
-            .answer_invitation(&self.account_id, id, secret, accept)
-            .await
-            .map_err(invitations::answer_error)
+    /// How to answer an invitation.
+    pub fn changes(&self) -> Box<dyn ApplyChange> {
+        Box::new(UnipileAnswers {
+            client: self.client(),
+            account_id: self.account_id.clone(),
+        })
     }
 
     pub async fn download_media(

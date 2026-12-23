@@ -11,6 +11,7 @@ const SCOPED_TABLES: &[&str] = &[
     "messages",
     "events",
     "snoozes",
+    "remote_changes",
     "sync_state",
 ];
 

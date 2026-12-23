@@ -174,13 +174,13 @@ Conversation ids differ from Unipile's: a connection that changes mode keeps its
 - **Message requests** — unanswered requests are kept whatever their age, and `retention_days` does not delete them. Their conversation and their messages have `message_request: true` in `metadata` until they are answered. The ones older than `linkedin_backfill_days` are looked for after the first sync, in the focused and "Other" lists; a request answered on linkedin.com loses the mark within a week.
 - **History** — the first sync reads the last `linkedin_backfill_days` (15 by default), and the sync log then says how many conversations were left out. Raise the setting at any time to read the missing period: the session is kept, and no hook runs for it. Raise `retention_days` too, for all connectors, or older messages are deleted again. This takes hours on a large mailbox: it only uses half of the hourly and daily requests, so that new messages keep coming.
 - **Invitations** — see [below](#linkedin-invitations).
-- **Archive** — `void archive` archives the whole conversation on LinkedIn too; `void unarchive` and a snooze that ends put it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated, the result has a `remote_error`: run the same command again. Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
+- **Archive** — `void archive` archives the whole conversation on LinkedIn too; `void unarchive` and a snooze that ends put it back in the inbox. Post comments, and `void archive --before`, are archived in void only. When LinkedIn cannot be updated now, `void sync` does it later: see [Changes that wait](#linkedin-changes-that-wait). Conversations archived on LinkedIn are stored as archived, so they stay out of `void inbox`.
 
 Limits, which cannot be raised in the configuration:
 
 - one request at a time, 5 to 12 seconds apart;
 - at most 40 requests per hour and 250 per day; a long first sync stops there and resumes later;
-- at most 20 messages, downloads, archived conversations or answered invitations per hour and 80 per day, counted apart so that a long sync does not hold back a reply;
+- at most 20 messages, downloads, archived conversations or answered invitations per hour and 80 per day, counted apart so that a long sync does not hold back a reply. Archiving, unarchiving and answering invitations only use half of it (10 per hour, 40 per day), so that you can still reply after a cleanup;
 - one poll of the focused inbox every 15 minutes at most (30 by default, plus a random delay), a single request when nothing is new; "Other" conversations, post comments and invitations every 2 hours, archived ones once a day;
 - if LinkedIn limits a request, a pause of 2 hours, doubled each time in a row up to 48;
 - if LinkedIn refuses the session, no request until you re-authenticate.
@@ -191,13 +191,28 @@ LinkedIn changes this API without notice, so void checks every response against 
 
 Not supported: quoting the message replied to, reactions, adding a first-level comment, message requests that LinkedIn filtered as spam, sending or withdrawing invitations, and invitations to follow a page or a newsletter or to attend an event.
 
+### LinkedIn changes that wait
+
+With and without Unipile, `void archive`, `unarchive`, `snooze`, `unsnooze`, the end of a snooze and the answer to an invitation always apply in void at once. When LinkedIn cannot take the change (limits reached, pause, session to renew, network or server error), void keeps it in the store and `void sync` makes it later. There is nothing to run again.
+
+- The result has `remote_synced: false`, `remote_pending: true`, `remote_retry_at` when the time is known, and a `note` that says why. The exit code is 0. `remote_error` only appears for a change that will not be tried again.
+- Only `void sync` makes the changes that wait, after it reads the inbox: the change comes at the first poll after `remote_retry_at`. Without a running daemon, they wait for the next `void sync`.
+- They follow the same limits as the commands. After a failure, void waits 5 minutes, then longer each time, up to 1 hour for the connection and 6 hours for the same change.
+- One change at most waits for a conversation: the last one you asked for. An archive taken back before it was sent makes no request.
+- A new message cancels the archive that waits: the conversation stays in the inbox on LinkedIn too.
+- When the session is refused, the changes wait until you re-authenticate.
+- When LinkedIn refuses a change for good (conversation deleted, invitation withdrawn), void gives it up and goes on with the others.
+- `void sync status` (`remote_changes`) and `void doctor` show how many wait, and those given up in the last 30 days.
+
+Messages and replies never wait: `void send` and `void reply` fail when LinkedIn cannot take them, and nothing is sent later.
+
 ### LinkedIn invitations
 
 With and without Unipile, each invitation to connect you received is a conversation with one message: the name of its author, their headline and profile address in `metadata`, their picture (not given by Unipile), the note when there is one, and the date. `metadata.source` is `linkedin_invitation`, on the conversation and on the message.
 
 - All the pending ones are read, whatever `linkedin_backfill_days` says, every 2 hours. `retention_days` does not delete them while they are pending.
 - The message says who asks: headline, mutual connections (their number and the one LinkedIn names; not with Unipile), profile address, then the note. LinkedIn does not give the company there.
-- `void linkedin invitations list` shows them, `accept <id>` and `ignore <id>` answer. void sends an answer once: when LinkedIn does not confirm it, void says so and you check on linkedin.com.
+- `void linkedin invitations list` shows them, `accept <id>` and `ignore <id>` answer. When LinkedIn cannot take the answer now, `void sync` gives it later (see [Changes that wait](#linkedin-changes-that-wait)); until then, the other answer replaces it.
 - `void archive` only takes the invitation out of the void inbox. It stays pending on LinkedIn and in the list.
 - One that was answered or withdrawn elsewhere leaves the inbox at the next listing. Nothing leaves it when the list could not be read completely.
 - The first import runs no hook. Later, a new invitation triggers the `new_message` hooks. `--conversation "linkedin_*_invitation_*"` selects them; a hook on LinkedIn without a filter runs for them too.

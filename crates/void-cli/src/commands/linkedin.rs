@@ -3,7 +3,10 @@ use serde_json::{json, Value};
 use tracing::debug;
 use void_core::db::Database;
 use void_core::models::Conversation;
+use void_core::remote_changes::{self, unix_now, Applied};
 use void_linkedin::connector::invitations::{self, Answer};
+
+use crate::service::writes::RemoteUpdate;
 
 #[derive(Debug, Args)]
 pub struct LinkedInArgs {
@@ -103,7 +106,7 @@ fn shown_invitation(invitation: &Conversation) -> Value {
     })
 }
 
-/// The pending invitation `id` stands for: void's id, the connector's, the
+/// The invitation to answer that `id` stands for: void's id, the connector's, the
 /// one of its message, or LinkedIn's number.
 fn find_invitation(
     db: &Database,
@@ -114,7 +117,7 @@ fn find_invitation(
         .iter()
         .find_map(|suffix| id.strip_suffix(suffix))
         .unwrap_or(id);
-    let mut found = invitations::pending(db, connection)?;
+    let mut found = invitations::answerable(db, connection)?;
     found.retain(|c| {
         let number = c.metadata.as_ref().map(|m| &m["invitation_id"]);
         c.id == wanted || c.external_id == wanted || number.is_some_and(|n| n == wanted)
@@ -164,23 +167,30 @@ async fn answer_invitation(args: &AnswerInvitationArgs, answer: Answer) -> anyho
                 invitation.connection_id
             )
         })?;
-    let number = shown["invitation_id"].as_str().unwrap_or_default();
     let secret = invitations::secret(&db, &invitation)?.ok_or_else(|| {
         anyhow::anyhow!("LinkedIn did not give what an answer needs: answer it on linkedin.com")
     })?;
-    if crate::connectors::linkedin::is_browser_mode(&connection.settings) {
-        let store_path = crate::context::store_path();
-        crate::connectors::linkedin::build_native(connection, &store_path, &cfg.sync)
-            .answer_invitation(number, &secret, answer)
-            .await?;
+    let store_path = crate::context::store_path();
+    let service = if crate::connectors::linkedin::is_browser_mode(&connection.settings) {
+        crate::connectors::linkedin::build_native(connection, &store_path, &cfg.sync).changes()
     } else {
-        crate::connectors::linkedin::build_linkedin(connection, &cfg.sync)?
-            .answer_invitation(number, &secret, answer)
-            .await?;
+        crate::connectors::linkedin::build_linkedin(connection, &cfg.sync)?.changes()
+    };
+    let change = invitations::answer_change(&invitation, &secret, answer);
+    let applied = remote_changes::request(&db, service.as_ref(), &change, &unix_now).await?;
+    if let Applied::Refused(error) = applied {
+        anyhow::bail!(error);
     }
     let (id, name) = (invitation.id.clone(), invitation.name.clone());
     invitations::end(&db, invitation, Some(answer))?;
-    crate::output::emit(json!({"id": id, "name": name, "answer": answer.as_str()}))
+    let mut remote = RemoteUpdate::default();
+    remote.add(applied);
+    if let Some(reason) = remote.waiting_note(&store_path) {
+        journal::waiting(reason);
+    }
+    let mut row = json!({"id": id, "name": name, "answer": answer.as_str()});
+    remote.describe(&mut row, &store_path);
+    crate::output::emit(row)
 }
 
 /// `void linkedin download`: hidden alias of `void download`.

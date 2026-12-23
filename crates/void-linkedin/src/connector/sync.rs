@@ -5,12 +5,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::{Conversation, ConversationKind, Message};
-use void_core::poll::{fatal, run_polling, PollContext, PollHealth, PollOutcome, PollSpec};
+use void_core::poll::{
+    fatal, run_polling, FatalPollError, PollContext, PollHealth, PollOutcome, PollSpec,
+};
 use void_core::progress::BackfillProgress;
+use void_core::remote_changes::{drain, unix_now};
 
 use crate::api::{UnipileChat, UnipileClient, UnipileMessage};
 use crate::error::LinkedInError;
+use crate::voyager::random_up_to;
 
+use super::changes::UnipileAnswers;
 use super::extract;
 use super::native::API_WARNING_KEY;
 use super::posts_sync;
@@ -61,7 +66,7 @@ pub(super) async fn run_sync(
     .persist_in(Arc::clone(db), connection_id);
     run_polling(spec, cancel, health, |ctx: PollContext| async move {
         let mut profile_cache = profile_cache.lock().await;
-        poll_once(
+        let result = poll_once(
             client,
             account_id,
             db,
@@ -77,10 +82,32 @@ pub(super) async fn run_sync(
         .map_err(|e| match e.downcast_ref::<LinkedInError>() {
             Some(LinkedInError::Auth(_)) => fatal(e),
             _ => e,
-        })?;
+        });
+        if !result.as_ref().is_err_and(|e| e.is::<FatalPollError>()) {
+            make_waiting_changes(client, account_id, db, connection_id).await;
+        }
+        result?;
         Ok(PollOutcome::Continue)
     })
     .await
+}
+
+/// Answers to invitations that could not be given at once.
+async fn make_waiting_changes(
+    client: &UnipileClient,
+    account_id: &str,
+    db: &Database,
+    connection_id: &str,
+) {
+    let service = UnipileAnswers {
+        client: client.clone(),
+        account_id: account_id.to_string(),
+    };
+    // As without Unipile, which has no limits of its own.
+    let spacing = Duration::from_secs(5) + random_up_to(Duration::from_secs(7));
+    if let Err(e) = drain(db, connection_id, &service, spacing, &unix_now).await {
+        warn!(connection_id, error = %e, "waiting changes not made");
+    }
 }
 
 /// How far back posts are read, and how often an unchanged post is walked

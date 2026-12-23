@@ -274,10 +274,13 @@ impl VoyagerClient {
     /// Move a conversation to the archived list, or back to the inbox.
     /// `linkedingo` stars conversations with the same request.
     ///
-    /// Doing it twice changes nothing, so an uncertain answer is a plain
-    /// connection error, not [`LinkedInError::Unconfirmed`].
+    /// Doing it twice changes nothing: unlike a message, one that is
+    /// [`LinkedInError::Unconfirmed`] can be asked for again.
     pub async fn set_archived(&self, id: &str, archived: bool) -> Result<(), LinkedInError> {
         let mut state = self.state.lock().await;
+        // Before the request for `me`, which has its own limits.
+        let now = chrono::Utc::now().timestamp_millis();
+        state.limiter.check(now, Use::Change)?;
         let own_id = match state.session.member_id.clone() {
             Some(id) => id,
             None => self.me_locked(&mut state).await?.id().to_string(),
@@ -297,13 +300,8 @@ impl VoyagerClient {
             .post(format!("{}{CONVERSATIONS}?action={action}", self.base_url))
             .header("content-type", "text/plain;charset=UTF-8")
             .body(payload.to_string());
-        match self.deliver(&mut state, Use::Send, request).await {
-            Ok(_) => Ok(()),
-            Err(LinkedInError::Unconfirmed(e) | LinkedInError::Rejected(e)) => Err(
-                LinkedInError::Connection(format!("the conversation was not moved: {e}")),
-            ),
-            Err(e) => Err(e),
-        }
+        self.deliver(&mut state, Use::Change, request).await?;
+        Ok(())
     }
 
     /// Reply publicly to a comment of a post. `thread` is [`Post::thread`],
@@ -511,7 +509,7 @@ impl VoyagerClient {
             .await
     }
 
-    /// `action`: `accept` or `ignore`. Never retried.
+    /// `action`: `accept` or `ignore`.
     pub async fn answer_invitation(
         &self,
         id: &str,
@@ -534,7 +532,7 @@ impl VoyagerClient {
             .header("content-type", "application/json; charset=UTF-8")
             .body(payload.to_string());
         let mut state = self.state.lock().await;
-        self.deliver(&mut state, Use::Send, request).await?;
+        self.deliver(&mut state, Use::Change, request).await?;
         Ok(())
     }
 
@@ -1207,7 +1205,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_archive_does_not_speak_of_a_message() {
+    async fn every_answer_to_an_archive_is_classified() {
         for status in [400, 403, 429, 500] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
@@ -1220,7 +1218,8 @@ mod tests {
             let err = c.set_archived("2-c", true).await.unwrap_err();
             let expected = match status {
                 429 => matches!(err, LinkedInError::Throttled),
-                _ => matches!(err, LinkedInError::Connection(_)),
+                500 => matches!(err, LinkedInError::Unconfirmed(_)),
+                _ => matches!(err, LinkedInError::Rejected(_)),
             };
             assert!(expected, "{status}: {err:?}");
             assert_eq!(c.check_limits().await.is_err(), status == 429, "{status}");

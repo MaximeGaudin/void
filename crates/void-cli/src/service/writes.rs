@@ -7,8 +7,9 @@ use serde_json::{json, Value};
 use void_core::config::VoidConfig;
 use void_core::connector::Connector;
 use void_core::db::Database;
-use void_core::models::MessageContent;
+use void_core::models::{Conversation, MessageContent};
 use void_core::reactions::{ReactionChange, ReactionRequest};
+use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange};
 use void_core::sync::is_daemon_running;
 
 use tracing::{debug, warn};
@@ -953,9 +954,9 @@ async fn archive_by_ids(
         // An explicit archive ends any snooze (and its resurfaced flag).
         db.delete_snooze_for_message(&msg)?;
 
-        let remote_error = match connectors.get(cfg, store_path, &msg) {
+        let remote = match connectors.get(cfg, store_path, &msg) {
             Ok(conn) => {
-                let error =
+                let mut remote =
                     sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived)
                         .await?;
                 let messages = if archived.is_empty() {
@@ -963,12 +964,13 @@ async fn archive_by_ids(
                 } else {
                     &archived
                 };
-                match conn.archived_for_good(db, messages).await {
-                    Err(e) if error.is_none() => Some(format!("remote archive failed: {e:#}")),
-                    _ => error,
+                if let Err(e) = conn.archived_for_good(db, messages).await {
+                    let error = format!("remote archive failed: {e:#}");
+                    remote.error.get_or_insert(error);
                 }
+                remote
             }
-            Err(e) => Some(e),
+            Err(e) => RemoteUpdate::failed(e),
         };
 
         if archived.is_empty() {
@@ -987,11 +989,8 @@ async fn archive_by_ids(
             // Rows newly archived by this call: the message plus its context
             // siblings. Zero means it was already archived.
             "archived_count": archived.len(),
-            "remote_synced": remote_error.is_none(),
         });
-        if let Some(e) = remote_error {
-            row["remote_error"] = json!(e);
-        }
+        remote.describe(&mut row, store_path);
         results.push(row);
     }
 
@@ -1048,12 +1047,12 @@ pub async fn unarchive(
         let restored = db.unarchive_message_with_context(&msg.id)?;
         journal::along_with(index, &restored);
         let mut void_only = false;
-        let remote_error = match connectors.get(cfg, store_path, &msg) {
+        let remote = match connectors.get(cfg, store_path, &msg) {
             Ok(conn) => {
                 void_only = conn.remote_archive_is_final();
                 sync_remote_unarchive(db, conn.as_ref(), &msg, &restored).await?
             }
-            Err(e) => Some(e),
+            Err(e) => RemoteUpdate::failed(e),
         };
 
         let mut row = json!({
@@ -1061,16 +1060,14 @@ pub async fn unarchive(
             "is_archived": false,
             // Zero means it was not archived.
             "unarchived_count": restored.len(),
-            "remote_synced": remote_error.is_none() && !void_only,
         });
+        remote.describe(&mut row, store_path);
         if void_only {
+            row["remote_synced"] = json!(false);
             row["note"] = json!(format!(
                 "restored in void only: {} cannot undo an archive",
                 msg.connector
             ));
-        }
-        if let Some(e) = remote_error {
-            row["remote_error"] = json!(e);
         }
         results.push(row);
     }
@@ -1189,11 +1186,11 @@ pub async fn snooze(
         // soon as a message of its group is unarchived.
         let archived = db.mark_message_archived_with_context(&msg.id)?;
         journal::along_with(index, &archived);
-        let remote_error = match connectors.get(cfg, store_path, &msg) {
+        let remote = match connectors.get(cfg, store_path, &msg) {
             Ok(conn) => {
                 sync_remote_archive(db, conn.as_ref(), &msg, &conv.external_id, &archived).await?
             }
-            Err(e) => Some(e),
+            Err(e) => RemoteUpdate::failed(e),
         };
         let snooze = db.snooze_message(&msg, now, until_ts)?;
 
@@ -1202,11 +1199,8 @@ pub async fn snooze(
             "is_snoozed": true,
             "snoozed_until": iso8601(snooze.snoozed_until),
             "archived_count": archived.len(),
-            "remote_synced": remote_error.is_none(),
         });
-        if let Some(e) = remote_error {
-            row["remote_error"] = json!(e);
-        }
+        remote.describe(&mut row, store_path);
         results.push(row);
     }
 
@@ -1252,21 +1246,19 @@ pub async fn unsnooze(
             continue;
         };
 
-        let remote_error = match (
+        let remote = match (
             connectors.get(cfg, store_path, &msg),
             db.get_conversation(&snooze.conversation_id)?,
         ) {
             (Ok(conn), Some(conv)) => {
-                match conn.unarchive(&msg.external_id, &conv.external_id).await {
-                    Ok(()) => None,
-                    Err(e) => {
-                        warn!(message_id = %msg.id, error = %e, "remote unarchive failed");
-                        Some(format!("remote unarchive failed: {e}"))
-                    }
-                }
+                let mut remote = RemoteUpdate::default();
+                remote
+                    .unarchive(db, conn.as_ref(), &msg.external_id, &conv)
+                    .await?;
+                remote.context("remote unarchive failed: ")
             }
-            (Err(e), _) => Some(e),
-            (Ok(_), None) => Some("conversation not found".to_string()),
+            (Err(e), _) => RemoteUpdate::failed(e),
+            (Ok(_), None) => RemoteUpdate::failed("conversation not found".into()),
         };
         let unarchived = db.cancel_snooze(&snooze)?;
 
@@ -1274,11 +1266,8 @@ pub async fn unsnooze(
             "message_id": message_id,
             "is_snoozed": false,
             "unarchived_count": unarchived,
-            "remote_synced": remote_error.is_none(),
         });
-        if let Some(e) = remote_error {
-            row["remote_error"] = json!(e);
-        }
+        remote.describe(&mut row, store_path);
         results.push(row);
     }
 
@@ -1309,84 +1298,199 @@ pub fn list_snoozes(db: &Database) -> anyhow::Result<Value> {
     Ok(json!({ "data": data, "error": null }))
 }
 
+/// How a change went on the remote service.
+#[derive(Debug, Default)]
+pub(crate) struct RemoteUpdate {
+    /// Why it was not made and will not be.
+    error: Option<String>,
+    /// Why it waits, and until when at least when that is known.
+    waiting: Option<(Option<i64>, String)>,
+    /// A new message came before the archive.
+    overtaken: bool,
+}
+
+impl RemoteUpdate {
+    fn failed(error: String) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+
+    fn add_error(&mut self, error: String) {
+        match &mut self.error {
+            Some(errors) => {
+                errors.push_str("; ");
+                errors.push_str(&error);
+            }
+            None => self.error = Some(error),
+        }
+    }
+
+    fn context(mut self, prefix: &str) -> Self {
+        self.error = self.error.map(|e| format!("{prefix}{e}"));
+        self
+    }
+
+    pub(crate) fn add(&mut self, applied: Applied) {
+        match applied {
+            Applied::Done => {}
+            Applied::Overtaken => self.overtaken = true,
+            Applied::Waiting { retry_at, reason } => self.waiting = Some((retry_at, reason)),
+            Applied::Refused(error) => self.add_error(error),
+        }
+    }
+
+    async fn unarchive(
+        &mut self,
+        db: &Database,
+        conn: &dyn Connector,
+        message: &str,
+        conv: &Conversation,
+    ) -> anyhow::Result<()> {
+        if let Some(service) = conn.deferrable(&conv.external_id) {
+            let change = conversation_change(conv, ChangeKind::Unarchive);
+            self.add(remote_changes::request(db, service.as_ref(), &change, &unix_now).await?);
+        } else if let Err(e) = conn.unarchive(message, &conv.external_id).await {
+            warn!(conversation = %conv.external_id, error = %e, "remote unarchive failed");
+            self.add_error(e.to_string());
+        }
+        Ok(())
+    }
+
+    /// Why the change waits, for the user: `void sync` makes it later.
+    pub(crate) fn waiting_note(&self, store_path: &Path) -> Option<String> {
+        let (_, reason) = self.waiting.as_ref()?;
+        let missing = if is_daemon_running(store_path) {
+            ""
+        } else {
+            ", but it is not running: start it with `void sync --daemon`"
+        };
+        Some(format!(
+            "{reason}; `void sync` makes the change later{missing}"
+        ))
+    }
+
+    /// Add `remote_synced` to a result, and what goes with it.
+    pub(crate) fn describe(&self, row: &mut Value, store_path: &Path) {
+        let synced = self.error.is_none() && self.waiting.is_none() && !self.overtaken;
+        row["remote_synced"] = json!(synced);
+        if let Some(error) = &self.error {
+            row["remote_error"] = json!(error);
+        }
+        if let Some((retry_at, _)) = &self.waiting {
+            row["remote_pending"] = json!(true);
+            if let Some(at) = retry_at {
+                row["remote_retry_at"] = local_time(*at);
+            }
+            row["note"] = json!(self.waiting_note(store_path));
+        } else if self.overtaken {
+            row["note"] =
+                json!("a new message arrived: the conversation stays in the inbox of the service");
+        }
+    }
+}
+
+/// RFC 3339 in the local time zone.
+pub(crate) fn local_time(ts: i64) -> Value {
+    chrono::DateTime::from_timestamp(ts, 0).map_or_else(
+        || json!(ts),
+        |at| {
+            let local = at.with_timezone(&chrono::Local);
+            json!(local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+        },
+    )
+}
+
+fn conversation_change(conv: &Conversation, kind: ChangeKind) -> NewChange {
+    NewChange {
+        conversation_id: conv.id.clone(),
+        connection_id: conv.connection_id.clone(),
+        external_id: conv.external_id.clone(),
+        kind,
+        data: None,
+        archived_up_to: 0,
+        from_inbox: false,
+    }
+}
+
 /// Push an archive to the remote service for every row that was just archived,
 /// grouped by conversation so connectors with a bulk endpoint issue one call per
-/// conversation instead of one per message. Returns the remote error, if
-/// any call failed.
+/// conversation instead of one per message.
 async fn sync_remote_archive(
     db: &Database,
     conn: &dyn Connector,
     msg: &void_core::models::Message,
     conv_external_id: &str,
     archived: &[void_core::models::Message],
-) -> anyhow::Result<Option<String>> {
-    if archived.is_empty() {
-        // Nothing newly archived: still push the resolved message so remote
-        // state converges even when the local row was already archived.
-        return Ok(conn
-            .archive(&msg.external_id, conv_external_id)
-            .await
-            .err()
-            .map(|e| format!("remote archive failed: {e}")));
-    }
-
-    let mut conv_ext_cache: HashMap<String, String> = HashMap::new();
-    let mut by_conversation: HashMap<String, Vec<&str>> = HashMap::new();
-    for archived_msg in archived {
-        // Prefer each sibling's own conversation external id when available.
-        let peer_conv_ext = match conv_ext_cache.get(&archived_msg.conversation_id) {
-            Some(ext) => ext.clone(),
-            None => {
-                let ext = db
-                    .get_conversation(&archived_msg.conversation_id)?
-                    .map(|c| c.external_id)
-                    .unwrap_or_else(|| conv_external_id.to_string());
-                conv_ext_cache.insert(archived_msg.conversation_id.clone(), ext.clone());
-                ext
-            }
-        };
+) -> anyhow::Result<RemoteUpdate> {
+    // Nothing newly archived: still push the resolved message so remote
+    // state converges even when the local row was already archived.
+    let nothing_new = archived.is_empty();
+    let messages = if nothing_new {
+        std::slice::from_ref(msg)
+    } else {
+        archived
+    };
+    let mut by_conversation: HashMap<&str, Vec<&void_core::models::Message>> = HashMap::new();
+    for m in messages {
         by_conversation
-            .entry(peer_conv_ext)
+            .entry(m.conversation_id.as_str())
             .or_default()
-            .push(archived_msg.external_id.as_str());
+            .push(m);
     }
 
-    let mut errors = Vec::new();
-    for (peer_conv_ext, external_ids) in &by_conversation {
-        if let Err(e) = conn.archive_batch(external_ids, peer_conv_ext).await {
-            warn!(conversation = %peer_conv_ext, error = %e, "remote archive failed");
-            errors.push(e.to_string());
+    let mut remote = RemoteUpdate::default();
+    for (conversation_id, messages) in by_conversation {
+        // Prefer each sibling's own conversation external id when available.
+        let conv = db.get_conversation(conversation_id)?;
+        let external_id = conv
+            .as_ref()
+            .map_or(conv_external_id, |c| c.external_id.as_str());
+        if let Some((conv, service)) = conv.as_ref().zip(conn.deferrable(external_id)) {
+            let change = NewChange {
+                archived_up_to: messages.iter().map(|m| m.timestamp).max().unwrap_or(0),
+                from_inbox: !nothing_new,
+                ..conversation_change(conv, ChangeKind::Archive)
+            };
+            remote.add(remote_changes::request(db, service.as_ref(), &change, &unix_now).await?);
+            continue;
+        }
+        let ids: Vec<&str> = messages.iter().map(|m| m.external_id.as_str()).collect();
+        let result = match ids.as_slice() {
+            [id] if nothing_new => conn.archive(id, external_id).await,
+            ids => conn.archive_batch(ids, external_id).await,
+        };
+        if let Err(e) = result {
+            warn!(conversation = %external_id, error = %e, "remote archive failed");
+            remote.add_error(e.to_string());
         }
     }
-    Ok((!errors.is_empty()).then(|| format!("remote archive failed: {}", errors.join("; "))))
+    Ok(remote.context("remote archive failed: "))
 }
 
 /// Put the conversations of `restored` back in the inbox on the remote service,
 /// one call each. When nothing was restored, `msg`'s own is still pushed, so
-/// that running `unarchive` again repairs a failed remote update. Returns the
-/// remote error, if any call failed.
+/// that running `unarchive` again repairs a failed remote update.
 async fn sync_remote_unarchive(
     db: &Database,
     conn: &dyn Connector,
     msg: &void_core::models::Message,
     restored: &[void_core::models::Message],
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<RemoteUpdate> {
     let mut conversations = std::collections::HashSet::new();
-    let mut errors = Vec::new();
+    let mut remote = RemoteUpdate::default();
     for m in std::iter::once(msg).chain(restored) {
         if !conversations.insert(&m.conversation_id) {
             continue;
         }
         let Some(conv) = db.get_conversation(&m.conversation_id)? else {
-            errors.push("conversation not found".to_string());
+            remote.add_error("conversation not found".to_string());
             continue;
         };
-        if let Err(e) = conn.unarchive(&m.external_id, &conv.external_id).await {
-            warn!(conversation = %conv.external_id, error = %e, "remote unarchive failed");
-            errors.push(e.to_string());
-        }
+        remote.unarchive(db, conn, &m.external_id, &conv).await?;
     }
-    Ok((!errors.is_empty()).then(|| format!("remote unarchive failed: {}", errors.join("; "))))
+    Ok(remote.context("remote unarchive failed: "))
 }
 
 /// `--at` schedules a plain Slack text message: refuse the options it would
@@ -1465,7 +1569,7 @@ fn cleanup_cached_files(msg: &void_core::models::Message) {
 mod tests {
     use super::*;
     use void_core::config::VoidConfig;
-    use void_core::models::{Conversation, ConversationKind};
+    use void_core::models::ConversationKind;
 
     use std::sync::Mutex;
     use void_core::db::Database as CoreDatabase;
@@ -1664,7 +1768,8 @@ mod tests {
 
         let error = sync_remote_archive(&db, &conn, &archived[0], "C111", &archived)
             .await
-            .expect("sync");
+            .expect("sync")
+            .error;
 
         assert_eq!(error, None);
         assert!(conn.singles.lock().unwrap().is_empty());
@@ -1692,7 +1797,8 @@ mod tests {
 
         let error = sync_remote_archive(&db, &conn, &msg, "C111", &[])
             .await
-            .expect("sync");
+            .expect("sync")
+            .error;
 
         assert_eq!(error, None);
         assert!(conn.batches.lock().unwrap().is_empty());
@@ -1715,13 +1821,13 @@ mod tests {
 
         let conn = RecordingConnector::new();
         let error = sync_remote_unarchive(&db, &conn, &rows[0], &rows).await;
-        assert_eq!(error.unwrap(), None);
+        assert_eq!(error.unwrap().error, None);
         assert_eq!(*conn.unarchived.lock().unwrap(), ["C111", "C222"]);
 
         // Nothing restored: the remote is still told, to repair a past failure.
         let conn = RecordingConnector::new();
         let error = sync_remote_unarchive(&db, &conn, &rows[0], &[]).await;
-        assert_eq!(error.unwrap(), None);
+        assert_eq!(error.unwrap().error, None);
         assert_eq!(*conn.unarchived.lock().unwrap(), ["C111"]);
 
         let conn = RecordingConnector {
@@ -1730,7 +1836,7 @@ mod tests {
         };
         let error = sync_remote_unarchive(&db, &conn, &rows[0], &rows).await;
         assert_eq!(
-            error.unwrap().as_deref(),
+            error.unwrap().error.as_deref(),
             Some("remote unarchive failed: offline")
         );
         assert_eq!(*conn.unarchived.lock().unwrap(), ["C222"]);

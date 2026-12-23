@@ -231,6 +231,9 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                 }
                 issues += usize::from(push.problem);
             }
+            if let Some(db) = &db {
+                report_waiting_changes(db, &conn_config.id);
+            }
         }
 
         if !failed_connections.is_empty() {
@@ -326,6 +329,15 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
     finish(args.non_interactive, issues)
 }
 
+/// Archives and answers that a service has not made: not an issue, void did
+/// what it could.
+fn report_waiting_changes(db: &Database, connection_id: &str) {
+    let changes = crate::service::health::waiting_changes(db, connection_id);
+    for line in changes.iter().flat_map(|c| c.lines(connection_id)) {
+        say!("         {line}");
+    }
+}
+
 async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Result<()> {
     say!("[OK] Store mode: remote");
     say!(
@@ -399,6 +411,9 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
                 say!("[OK] Conversations: {conv_count}");
             } else {
                 eprintln!("  Conversations: {conv_count}");
+            }
+            for connection in &crate::context::config().connections {
+                report_waiting_changes(&db, &connection.id);
             }
             Some(db)
         }

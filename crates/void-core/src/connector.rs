@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use crate::db::Database;
 use crate::models::{ConnectorType, HealthStatus, Message, MessageContent};
 use crate::reactions::{ReactionChange, ReactionRequest};
+use crate::remote_changes::ApplyChange;
 
 /// Options for [`Connector::forward`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -75,6 +76,15 @@ pub trait Connector: Send + Sync {
         _conversation_external_id: &str,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// For a service whose limits can refuse a change that may as well be made
+    /// later: how to change `conversation_external_id` there. Its archive and
+    /// unarchive then go through [`crate::remote_changes::request`], and
+    /// [`Connector::archive`], [`Connector::archive_batch`] and
+    /// [`Connector::unarchive`] are not called for it. `None`: they are.
+    fn deferrable(&self, _conversation_external_id: &str) -> Option<Box<dyn ApplyChange>> {
+        None
     }
 
     /// Archive a message on the remote service (e.g., remove from inbox).

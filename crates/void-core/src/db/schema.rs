@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 19;
+pub const SCHEMA_VERSION: i32 = 20;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -36,6 +36,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v17,
     migrate_v18,
     migrate_v19,
+    migrate_v20,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -488,6 +489,35 @@ fn migrate_v19(conn: &Connection) -> Result<(), DbError> {
         CREATE INDEX idx_hook_actions_run ON hook_actions(run_id);
 
         INSERT INTO schema_version (version) VALUES (19);
+    ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v20(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v20: changes waiting for their service");
+    conn.execute_batch(
+        "
+        CREATE TABLE remote_changes (
+            conversation_id TEXT PRIMARY KEY,
+            connection_id   TEXT NOT NULL,
+            external_id     TEXT NOT NULL,
+            kind            TEXT NOT NULL,
+            data            TEXT,
+            queued_at       INTEGER NOT NULL,
+            retry_at        INTEGER,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            error           TEXT,
+            given_up_at     INTEGER,
+            rev             TEXT NOT NULL,
+            undoable        INTEGER NOT NULL DEFAULT 0,
+            claim           TEXT,
+            claimed_until   INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_remote_changes_connection
+            ON remote_changes(connection_id, queued_at);
+
+        INSERT INTO schema_version (version) VALUES (20);
     ",
     )?;
     Ok(())

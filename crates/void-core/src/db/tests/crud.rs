@@ -427,6 +427,7 @@ fn migrate_whatsapp_jid_connections_merges_jid_rows_into_config_name() {
             ALTER TABLE messages DROP COLUMN is_saved;
             ALTER TABLE messages DROP COLUMN archive_batch;
             DROP TABLE hook_actions;
+            DROP TABLE remote_changes;
             DROP INDEX idx_hook_logs_run;
             ALTER TABLE hook_logs DROP COLUMN run_id;
             ALTER TABLE hook_logs DROP COLUMN status;
@@ -514,7 +515,7 @@ fn schema_snapshot_matches_expected() {
 
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
 
-    // Expected object names at SCHEMA_VERSION = 19. Includes FTS5 shadow tables
+    // Expected object names at SCHEMA_VERSION = 20. Includes FTS5 shadow tables
     // (messages_fts_*) created automatically by the virtual table.
     let expected = [
         "avatars",
@@ -532,6 +533,7 @@ fn schema_snapshot_matches_expected() {
         "idx_messages_context_ts",
         "idx_messages_conv_ts",
         "idx_messages_is_saved",
+        "idx_remote_changes_connection",
         "idx_snoozes_due",
         "messages",
         "messages_ad",
@@ -542,6 +544,7 @@ fn schema_snapshot_matches_expected() {
         "messages_fts_data",
         "messages_fts_docsize",
         "messages_fts_idx",
+        "remote_changes",
         "schema_version",
         "snoozes",
         "sync_state",

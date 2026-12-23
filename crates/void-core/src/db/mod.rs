@@ -13,6 +13,7 @@ mod message_identity;
 mod messages;
 mod mute_sync;
 mod rate_limit;
+mod remote_changes;
 mod row;
 mod schema;
 mod scope;
@@ -29,6 +30,7 @@ use crate::error::DbError;
 
 pub use avatars::{AVATAR_SCHEME, MAX_AVATAR_BYTES};
 pub use messages::PruneResult;
+pub use remote_changes::{ChangeKind, NewChange, RemoteChange, Requested};
 pub use schema::SCHEMA_VERSION;
 pub use search::fts5_escape;
 pub use snooze::WakeReason;

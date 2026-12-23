@@ -12,7 +12,14 @@ use crate::reactions;
 /// row only when no message with this `(connection_id, external_id)` exists, so
 /// a failed read can no longer pass an old message off as new (which fired
 /// hooks twice), and two processes storing the same message see `true` once.
+///
+/// A new message in the inbox cancels the archive its conversation is waiting
+/// for, in the same transaction.
 fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
+    super::super::in_immediate_tx(conn, |conn| upsert_row_in_tx(conn, msg))
+}
+
+fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
     debug!(message_id = %msg.id, "upserting message");
     let now = chrono::Utc::now().timestamp();
     let mut metadata = msg.metadata.clone();
@@ -42,57 +49,57 @@ fn upsert_row(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
         ],
     )?;
     if inserted > 0 {
+        if !msg.is_archived {
+            super::super::remote_changes::cancel_archive(conn, &msg.conversation_id, now)?;
+        }
         return Ok(true);
     }
-    super::super::in_immediate_tx(conn, |conn| {
-        let stored: Option<String> = conn
-            .query_row(
-                "SELECT metadata FROM messages WHERE connection_id = ?1 AND external_id = ?2",
-                params![msg.connection_id, msg.external_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        let stored: Option<serde_json::Value> = stored.and_then(|s| serde_json::from_str(&s).ok());
-        let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
-        reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
-        let metadata = metadata.map(|v| v.to_string());
-        let updated = conn.execute(
-            "UPDATE messages SET
-                body = ?3,
-                connector = ?4,
-                sender_name = COALESCE(?5, sender_name),
-                sender_avatar_url = COALESCE(?6, sender_avatar_url),
-                media_type = ?7,
-                metadata = ?8,
-                context_id = COALESCE(?9, context_id)
-             WHERE connection_id = ?1 AND external_id = ?2 AND conversation_id = ?10",
-            params![
-                msg.connection_id,
-                msg.external_id,
-                msg.body,
-                msg.connector,
-                msg.sender_name,
-                msg.sender_avatar_url,
-                msg.media_type,
-                metadata,
-                msg.context_id,
-                msg.conversation_id,
-            ],
-        )?;
-        if updated == 0 {
-            // Same native id, other conversation: a connector whose ids are
-            // only unique per chat. Overwriting would put this message's text
-            // into the other conversation and lose that one's: keep it.
-            tracing::warn!(
-                message_id = %msg.id,
-                external_id = %msg.external_id,
-                conversation_id = %msg.conversation_id,
-                "message id already stored for another conversation, not overwriting it"
-            );
-        }
-        Ok(())
-    })?;
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT metadata FROM messages WHERE connection_id = ?1 AND external_id = ?2",
+            params![msg.connection_id, msg.external_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let stored: Option<serde_json::Value> = stored.and_then(|s| serde_json::from_str(&s).ok());
+    let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
+    reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
+    let metadata = metadata.map(|v| v.to_string());
+    let updated = conn.execute(
+        "UPDATE messages SET
+            body = ?3,
+            connector = ?4,
+            sender_name = COALESCE(?5, sender_name),
+            sender_avatar_url = COALESCE(?6, sender_avatar_url),
+            media_type = ?7,
+            metadata = ?8,
+            context_id = COALESCE(?9, context_id)
+         WHERE connection_id = ?1 AND external_id = ?2 AND conversation_id = ?10",
+        params![
+            msg.connection_id,
+            msg.external_id,
+            msg.body,
+            msg.connector,
+            msg.sender_name,
+            msg.sender_avatar_url,
+            msg.media_type,
+            metadata,
+            msg.context_id,
+            msg.conversation_id,
+        ],
+    )?;
+    if updated == 0 {
+        // Same native id, other conversation: a connector whose ids are
+        // only unique per chat. Overwriting would put this message's text
+        // into the other conversation and lose that one's: keep it.
+        tracing::warn!(
+            message_id = %msg.id,
+            external_id = %msg.external_id,
+            conversation_id = %msg.conversation_id,
+            "message id already stored for another conversation, not overwriting it"
+        );
+    }
     Ok(false)
 }
 

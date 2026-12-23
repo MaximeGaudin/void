@@ -129,6 +129,8 @@ One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--messag
 | `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `void snooze list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
 
+`void archive`, `unarchive`, `snooze` and `unsnooze` say for each id whether the service was updated too: `remote_synced`, with `remote_error` when it was not and will not be. On LinkedIn, a change that cannot be made now has `remote_pending: true` instead, with `remote_retry_at` when it is known and a `note`: it is not an error, `void sync` makes it later. See [LinkedIn changes that wait](connectors.md#linkedin-changes-that-wait).
+
 `void mute --unmute`, `void mute --list` and `void snooze --list` still work (hidden former spellings).
 | `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
 | `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
@@ -244,6 +246,8 @@ All Slack subcommands accept `--connection <id>`.
 | `void linkedin invitations accept <id>` | Accept one, by its `id` or `invitation_id` in the list, or by its message in `void inbox`. `--connection` |
 | `void linkedin invitations ignore <id>` | Ignore one, on LinkedIn too. It cannot be undone. `void archive` only takes it out of the inbox |
 
+Both answers have `remote_synced`, and `remote_pending`, `remote_retry_at` and `note` when LinkedIn gets the answer later: see [LinkedIn changes that wait](connectors.md#linkedin-changes-that-wait).
+
 Media and attachments are saved with `void download <id> --out <path>` and messages forwarded with `void forward <id> --to <recipient>`, for every connector.
 
 The former connector-specific spellings still work as hidden aliases: `void gmail forward`, `void slack forward`, `void telegram forward` (same as `void forward`; `--connection` may only name the message's own connection), and `void slack download [--file-index N]`, `void whatsapp download`, `void telegram download`, `void linkedin download` (same as `void download`), `void gmail attachment <id> <attachment-id> --out <path>`.
@@ -310,7 +314,7 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 |---------|-------------|
 | `void setup` | Interactive wizard — add, configure, and rename connections. Move with the arrow keys, answer with Enter, leave a step with Esc |
 | `void sync start` | Run sync in the foreground (Ctrl+C to stop); `void sync` alone does the same. `--daemon` to start the background daemon, `--connectors <list>` to sync only some connectors (repeat or comma-separate), `--allow-broken` to keep syncing when a connector fails |
-| `void sync status` | Show daemon status and per-connector sync info |
+| `void sync status` | Show daemon status and per-connector sync info. `remote_changes` of a LinkedIn connection counts the changes that [wait](connectors.md#linkedin-changes-that-wait) and lists those given up |
 | `void sync stop` | Stop the daemon that is running. When launchd or systemd starts another one, says so with its PID and exits 0 |
 | `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`). Under launchd or systemd, the supervisor starts it again |
 | `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram) |
