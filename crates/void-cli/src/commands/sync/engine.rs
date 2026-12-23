@@ -409,7 +409,7 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
             first.problems.len()
         );
     }
-    if first.connectors.len() == first.unhealthy.len() {
+    if first.connectors.is_empty() {
         anyhow::bail!("No connectors to sync (check your config and --connectors filter).");
     }
 
