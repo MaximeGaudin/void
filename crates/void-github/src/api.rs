@@ -60,6 +60,15 @@ struct GhSearchResponse {
     items: Vec<GhSearchIssue>,
 }
 
+/// The token is valid but GitHub refuses it on the notifications API.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "this GitHub token cannot read notifications: create a classic token (ghp_...) with the \
+     `notifications` scope at https://github.com/settings/tokens (fine-grained tokens, \
+     github_pat_..., are not supported by GitHub's notifications API)"
+)]
+pub struct NotificationsDenied;
+
 pub struct GitHubClient {
     http: Client,
     base_url: String,
@@ -139,6 +148,18 @@ impl GitHubClient {
     pub async fn current_user(&self) -> anyhow::Result<GhUser> {
         let url = format!("{}/user", self.base_url);
         Ok(self.get(&url, "/user").await?.json().await?)
+    }
+
+    /// Check that the token can read notifications, which `/user` does not
+    /// tell: a fine-grained token passes there and gets a 403 here.
+    pub async fn check_notifications_access(&self) -> anyhow::Result<()> {
+        let url = format!("{}/notifications?per_page=1", self.base_url);
+        let resp = self.get_raw(&url, None).await?;
+        if resp.status() == StatusCode::FORBIDDEN && !is_rate_limited(&resp) {
+            return Err(NotificationsDenied.into());
+        }
+        Self::checked(resp, "notifications").await?;
+        Ok(())
     }
 
     pub async fn review_requested_prs(&self) -> anyhow::Result<Vec<GhSearchIssue>> {
@@ -245,6 +266,12 @@ fn header_str<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
     resp.headers().get(name)?.to_str().ok()
 }
 
+/// GitHub also answers 403 to a rate-limited request.
+fn is_rate_limited(resp: &Response) -> bool {
+    header_str(resp, "x-ratelimit-remaining") == Some("0")
+        || resp.headers().contains_key(reqwest::header::RETRY_AFTER)
+}
+
 /// " (rate limit exhausted, resets at …)" when the response says so.
 fn rate_limit_note(resp: &Response) -> String {
     if header_str(resp, "x-ratelimit-remaining") != Some("0") {
@@ -300,6 +327,40 @@ mod tests {
 
         let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
         assert_eq!(client.current_user().await.unwrap().login, "octo");
+    }
+
+    /// #164: `/user` accepts a fine-grained token, notifications do not.
+    #[tokio::test]
+    async fn a_token_without_notifications_access_is_refused_with_advice() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "message": "Resource not accessible by personal access token"
+            })))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        let err = client.check_notifications_access().await.unwrap_err();
+        assert!(err.is::<NotificationsDenied>(), "{err:#}");
+        assert!(err.to_string().contains("classic token"));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_notifications_check_does_not_blame_the_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/notifications"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .set_body_string("API rate limit exceeded"),
+            )
+            .mount(&server)
+            .await;
+        let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
+        let err = client.check_notifications_access().await.unwrap_err();
+        assert!(!err.is::<NotificationsDenied>(), "{err:#}");
     }
 
     #[tokio::test]

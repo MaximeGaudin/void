@@ -18,12 +18,28 @@ inventory::submit! {
         menu_label: "GitHub",
         badge: "GH",
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
+        reauth_prompt: Some(reauth_prompt),
         build,
         setup,
         parse_settings,
         show_config,
         ..ConnectorPlugin::DEFAULTS
     }
+}
+
+/// GitHub has no OAuth flow in void: ask for the token again. The stored one
+/// is kept on an empty answer and never echoed.
+fn reauth_prompt(connection: &mut ConnectionConfig) -> anyhow::Result<()> {
+    use crate::commands::setup::prompt::prompt_secret_keep;
+
+    eprintln!("  Create a classic token (ghp_...) with the `notifications` scope, plus `repo`");
+    eprintln!("  for private repositories: https://github.com/settings/tokens");
+    let current = settings_string(&connection.settings, "token").unwrap_or_default();
+    let token = prompt_secret_keep("GitHub Personal Access Token", &current)?;
+    if !token.trim().is_empty() {
+        void_core::config::settings_set_string(&mut connection.settings, "token", token.trim());
+    }
+    Ok(())
 }
 
 fn build(
