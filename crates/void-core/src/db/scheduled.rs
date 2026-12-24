@@ -675,10 +675,12 @@ impl Database {
         })
     }
 
-    /// What the service holds now, for a message it holds.
+    /// What the service holds now, for a message it holds. `row` is what was
+    /// read before the service was asked: nothing changes when the service
+    /// holds the message under another id since then.
     pub fn refresh_service_scheduled(
         &self,
-        id: &str,
+        row: &ScheduledMessage,
         content: &ScheduledContent,
         send_at: i64,
     ) -> Result<(), DbError> {
@@ -686,24 +688,27 @@ impl Database {
             let updated = conn.execute(
                 "UPDATE main.scheduled_messages SET send_at = ?2, status = 'waiting', error = NULL,
                     claim = NULL, finished_at = NULL
-                 WHERE id = ?1 AND held_by = 'service' AND status IN ('waiting', 'unknown')",
-                params![id, send_at],
+                 WHERE id = ?1 AND held_by = 'service' AND service_id IS ?3
+                    AND status IN ('waiting', 'unknown')",
+                params![row.id, send_at, row.service_id],
             )?;
             if updated > 0 {
-                put_content(conn, id, content)?;
+                put_content(conn, &row.id, content)?;
             }
             Ok(())
         })
     }
 
-    /// The service no longer has this message, whose time has not come.
-    pub fn service_lost_scheduled(&self, id: &str, now: i64) -> Result<(), DbError> {
+    /// The service no longer has this message, whose time has not come. `row`
+    /// as for [`Database::refresh_service_scheduled`].
+    pub fn service_lost_scheduled(&self, row: &ScheduledMessage, now: i64) -> Result<(), DbError> {
         in_immediate_tx(&*self.conn()?, |conn| {
             conn.execute(
                 "UPDATE main.scheduled_messages SET status = 'cancelled', finished_at = ?2,
                     error = 'the service no longer has it: it was cancelled or sent from there'
-                 WHERE id = ?1 AND held_by = 'service' AND status = 'waiting'",
-                params![id, now],
+                 WHERE id = ?1 AND held_by = 'service' AND service_id IS ?3
+                    AND status = 'waiting'",
+                params![row.id, now, row.service_id],
             )?;
             Ok(())
         })

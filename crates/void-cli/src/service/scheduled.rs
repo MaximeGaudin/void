@@ -538,10 +538,10 @@ async fn refresh(
                     true => content.with_text(&m.text),
                     false => content.clone(),
                 };
-                db.refresh_service_scheduled(&row.id, &content, m.send_at)?;
+                db.refresh_service_scheduled(row, &content, m.send_at)?;
             }
             // Around its time, it has just left.
-            None if row.send_at > now + 60 => db.service_lost_scheduled(&row.id, now)?,
+            None if row.send_at > now + 60 => db.service_lost_scheduled(row, now)?,
             None => {}
         }
     }

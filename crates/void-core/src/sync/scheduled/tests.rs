@@ -851,6 +851,30 @@ async fn a_late_answer_of_the_service_does_not_send_a_cancelled_message() {
     }
 }
 
+/// `void scheduled list` asks the service, and the message is edited, which
+/// gives it another id there, before the answer is written.
+#[tokio::test]
+async fn an_old_answer_of_the_service_does_not_undo_an_edit() {
+    let w = World::new();
+    held(&w, "Q1");
+    let before = w.row("Q1");
+    let edited = change(&w, &failing(vec![]), "Q1", Some("new")).await;
+    assert!(matches!(edited, HeldChange::Done(_)));
+    let after = w.row("Q1");
+    assert_ne!(before.service_id, after.service_id);
+
+    w.db.service_lost_scheduled(&before, T0).unwrap();
+    assert_eq!(w.status("Q1"), ScheduledStatus::Waiting);
+    let old = before.content.as_ref().unwrap();
+    w.db.refresh_service_scheduled(&before, old, before.send_at)
+        .unwrap();
+    assert_eq!(w.row("Q1").content.unwrap().text(), "new");
+
+    // An answer about the message as it is now counts.
+    w.db.service_lost_scheduled(&after, T0).unwrap();
+    assert_eq!(w.status("Q1"), ScheduledStatus::Cancelled);
+}
+
 #[tokio::test]
 async fn rows_follow_their_connection() {
     let w = World::new();
