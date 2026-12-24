@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use grammers_mtsender::InvocationError;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 use void_core::db::Database;
@@ -152,9 +153,23 @@ impl<'a> GapWatch<'a> {
     }
 }
 
+/// Whether a chat cannot be read, now or later: the user left it, for example.
+/// Unlike a flood wait or the network.
+fn is_unreadable(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<InvocationError>() {
+        Some(InvocationError::Rpc(e)) => {
+            (400..500).contains(&e.code) && e.code != 401 && e.code != 420
+        }
+        Some(_) => false,
+        // Telegram did not say how to reach it: nothing was asked.
+        None => true,
+    }
+}
+
 /// Read the chats with messages after `from` of which void stored none dated
-/// between `from` and `to`. Stops at the first refusal (a long flood wait).
-/// Returns the number of messages stored.
+/// between `from` and `to`. Stops at the first failure (a long flood wait),
+/// but goes on without a chat that cannot be read. Returns the number of
+/// messages stored.
 pub(crate) async fn fill_gap<S: HistorySource>(
     source: &mut S,
     db: &Database,
@@ -200,7 +215,14 @@ pub(crate) async fn fill_gap<S: HistorySource>(
         if read > 0 {
             tokio::time::sleep(limits.spacing).await;
         }
-        let messages = source.recent_messages(dialog, limit, Some(from)).await?;
+        let messages = match source.recent_messages(dialog, limit, Some(from)).await {
+            Err(e) if is_unreadable(&e) => {
+                warn!(connection_id, conversation = %conv_id, error = %e, "cannot read what this Telegram chat missed");
+                read += 1;
+                continue;
+            }
+            messages => messages?,
+        };
         read += messages.len().max(1);
         if messages.len() == limit {
             warn!(connection_id, conversation = %conv_id, limit, "more Telegram messages were missed than are read again");
@@ -304,6 +326,16 @@ mod tests {
             since: Option<i64>,
         ) -> anyhow::Result<Vec<TgMessageFields>> {
             self.1.push(dialog.chat_id.clone());
+            // Stands for an error code.
+            if let [code @ ..=-400] = self.0[dialog.handle].1[1..] {
+                return Err(InvocationError::Rpc(grammers_mtsender::RpcError {
+                    code: -code,
+                    name: "REFUSED".into(),
+                    value: None,
+                    caused_by: None,
+                })
+                .into());
+            }
             let ids = self.0[dialog.handle].1.iter();
             let recent = ids.filter(|id| since.is_none_or(|s| i64::from(**id) >= s));
             Ok(recent.take(limit).map(|id| fields(*id)).collect())
@@ -465,5 +497,20 @@ mod tests {
         let _ = tokio::time::timeout(RETRY_AFTER * 7, pass).await;
         assert!(has(&db, "1", 200));
         assert!(!watch.is_open());
+    }
+
+    /// R4-CH-2: a chat the user was removed from must not keep the others from
+    /// being read, for ever. A flood wait is about all of them.
+    #[tokio::test]
+    async fn a_chat_that_cannot_be_read_does_not_stop_the_others() {
+        for (code, read) in [(-400, true), (-403, true), (-420, false), (-500, false)] {
+            let db = store(&[]);
+            let chats = vec![("1", vec![200, code]), ("2", vec![150, 90])];
+            let mut chats = Chats(chats, vec![]);
+            let gap = (100, 300);
+            let done = fill_gap(&mut chats, &db, "tg", gap, None, limits(10, 100)).await;
+            assert_eq!(done.is_ok(), read, "{code}");
+            assert_eq!(has(&db, "2", 150), read, "{code}");
+        }
     }
 }
