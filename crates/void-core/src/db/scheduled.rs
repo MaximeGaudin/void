@@ -203,7 +203,7 @@ pub enum ScheduledEnd {
     Back {
         error: Option<String>,
     },
-    /// The service no longer has it: void holds it, still claimed; with `now`,
+    /// The service no longer has it: void holds it, claimed again; with `now`,
     /// to leave at once.
     TakenOver {
         now: bool,
@@ -587,8 +587,9 @@ impl Database {
                     let send_at = if *leaves_now { now } else { row.send_at };
                     conn.execute(
                         "UPDATE main.scheduled_messages SET held_by = 'void', service_id = NULL,
-                            send_at = ?2 WHERE id = ?1",
-                        params![id, send_at],
+                            send_at = ?2, status = 'sending', claimed_until = ?3, error = NULL,
+                            finished_at = NULL WHERE id = ?1",
+                        params![id, send_at, now + CLAIM_SECS],
                     )?;
                 }
                 ScheduledEnd::HeldByService { service_id } => {

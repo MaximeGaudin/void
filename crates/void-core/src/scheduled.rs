@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::connector::Connector;
-use crate::db::{Claim, ClaimFor, Database, HeldBy, ScheduledEnd, ScheduledMessage};
+use crate::db::{
+    Claim, ClaimFor, Database, HeldBy, ScheduledEnd, ScheduledMessage, ScheduledStatus,
+};
 use crate::models::{AttachedFile, Message, MessageContent};
 
 /// What is stored of a message. A field this version does not know makes the
@@ -508,6 +510,10 @@ pub async fn send_now(
         }
         let end = ScheduledEnd::TakenOver { now: true };
         message = db.finish_scheduled(&message, &end, clock())?;
+        // The answer took longer than the claim, and the user cancelled it.
+        if message.status != ScheduledStatus::Sending {
+            return Ok(SentNow::Not(Some(Box::new(message))));
+        }
     }
     let sent = deliver(db, conn, store, &message, max_late, &clock).await?;
     Ok(SentNow::Tried(Box::new(sent)))

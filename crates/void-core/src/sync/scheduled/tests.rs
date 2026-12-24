@@ -36,7 +36,11 @@ struct Stub {
     /// Failures of the next operations on messages the service holds.
     op_errors: Mutex<Vec<Option<SendFailure>>>,
     edits_in_place: bool,
+    /// What happens elsewhere before the service answers.
+    meanwhile: Mutex<Option<Meanwhile>>,
 }
+
+type Meanwhile = Box<dyn FnOnce() + Send>;
 
 #[derive(Debug, thiserror::Error)]
 #[error("stub: {0:?}")]
@@ -109,6 +113,9 @@ impl Connector for Stub {
     }
     async fn scheduling(&self, op: &ScheduleOp) -> anyhow::Result<ScheduleReply> {
         self.ops.lock().unwrap().push(op.clone());
+        if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
+            meanwhile();
+        }
         if matches!(op, ScheduleOp::Edit { .. }) && !self.edits_in_place {
             return Ok(ScheduleReply::NotSupported);
         }
@@ -812,6 +819,36 @@ async fn send_now_takes_a_message_back_from_the_service_first() {
         [ScheduleOp::Delete { .. }]
     ));
     assert_eq!(stub.sent(), ["hello"]);
+}
+
+/// The service answers once the claim has ended, for example after a sleep of
+/// the machine.
+#[tokio::test]
+async fn a_late_answer_of_the_service_does_not_send_a_cancelled_message() {
+    for cancelled in [true, false] {
+        let w = World::new();
+        held(&w, "Q1");
+        let stub = failing(vec![]);
+        let db = Arc::clone(&w.db);
+        *stub.meanwhile.lock().unwrap() = Some(Box::new(move || {
+            let later = crate::remote_changes::unix_now() + HOUR;
+            db.sweep_scheduled(None, HOUR, later).unwrap();
+            if cancelled {
+                let done = db.cancel_scheduled("Q1", later).unwrap();
+                assert!(matches!(done, Transition::Done(_)));
+            }
+        }));
+        let sent = send_now(&w.db, stub.as_ref(), w.store.path(), "Q1", "cli-x", HOUR);
+        let sent = sent.await.unwrap();
+        if cancelled {
+            assert!(matches!(sent, SentNow::Not(Some(_))));
+            assert_eq!(w.status("Q1"), ScheduledStatus::Cancelled);
+            assert!(stub.sent().is_empty());
+        } else {
+            assert_eq!(w.status("Q1"), ScheduledStatus::Sent);
+            assert_eq!(stub.sent(), ["hello"]);
+        }
+    }
 }
 
 #[tokio::test]
