@@ -40,6 +40,8 @@ struct Stub {
     edits_in_place: bool,
     /// What happens elsewhere before the service answers.
     meanwhile: Mutex<Option<Meanwhile>>,
+    /// Before which of its answers, counted from 0.
+    meanwhile_at: usize,
 }
 
 type Meanwhile = Box<dyn FnOnce() + Send>;
@@ -120,9 +122,12 @@ impl Connector for Stub {
         }
     }
     async fn scheduling(&self, op: &ScheduleOp) -> anyhow::Result<ScheduleReply> {
+        let nth = self.ops.lock().unwrap().len();
         self.ops.lock().unwrap().push(op.clone());
-        if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
-            meanwhile();
+        if nth == self.meanwhile_at {
+            if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
+                meanwhile();
+            }
         }
         if matches!(op, ScheduleOp::Edit { .. }) && !self.edits_in_place {
             return Ok(ScheduleReply::NotSupported);
@@ -871,6 +876,37 @@ async fn a_late_answer_of_the_service_does_not_send_a_cancelled_message() {
             assert_eq!(w.status("Q1"), ScheduledStatus::Sent);
             assert_eq!(stub.sent(), ["hello"]);
         }
+    }
+}
+
+/// R5-3: an edit asks the service to change, to delete, then to schedule. The
+/// claim ends and the user cancels before the answer to one of the last two.
+#[tokio::test]
+async fn an_edit_does_not_bring_back_a_cancelled_message() {
+    for cancelled_at in [1, 2] {
+        let w = World::new();
+        held(&w, "Q1");
+        let db = Arc::clone(&w.db);
+        let meanwhile: Meanwhile = Box::new(move || {
+            let later = crate::remote_changes::unix_now() + HOUR;
+            db.sweep_scheduled(None, HOUR, later).unwrap();
+            let done = db.cancel_scheduled("Q1", later).unwrap();
+            assert!(matches!(done, Transition::Done(_)));
+        });
+        let stub = Arc::new(Stub {
+            id: "w".into(),
+            meanwhile: Mutex::new(Some(meanwhile)),
+            meanwhile_at: cancelled_at,
+            ..Default::default()
+        });
+        let edited = change(&w, &stub, "Q1", Some("new")).await;
+        assert!(matches!(edited, HeldChange::Not(Some(_))), "{edited:?}");
+        assert_eq!(w.status("Q1"), ScheduledStatus::Cancelled);
+        let last = stub.ops.lock().unwrap().last().cloned().unwrap();
+        let ScheduleOp::Delete { service_id, .. } = last else {
+            panic!("the service still holds it: {last:?}");
+        };
+        assert_eq!(service_id, ["Q1", "Q2"][cancelled_at - 1]);
     }
 }
 

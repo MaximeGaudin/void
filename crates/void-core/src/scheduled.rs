@@ -643,6 +643,10 @@ pub async fn edit_held<'a>(
         db.finish_scheduled(&message, &not_taken_back(&e), clock())?;
         return Ok(HeldChange::StillHeld(e));
     }
+    // The answer took longer than the claim, and the user cancelled it.
+    if !db.may_send_scheduled(&message, clock())? {
+        return Ok(HeldChange::Not(db.get_scheduled(id)?.map(Box::new)));
+    }
     let again = ScheduleOp::Schedule {
         target: message.target.clone(),
         reply: message.reply_to.is_some().then_some(message.in_thread),
@@ -651,8 +655,18 @@ pub async fn edit_held<'a>(
     };
     let error = match call(again).await {
         Ok(ScheduleReply::Scheduled { service_id, .. }) => {
-            let end = ScheduledEnd::HeldByService { service_id };
+            let end = ScheduledEnd::HeldByService {
+                service_id: service_id.clone(),
+            };
             let row = db.finish_scheduled(&message, &end, clock())?;
+            if row.status == ScheduledStatus::Cancelled {
+                let mut new = message;
+                new.service_id = Some(service_id);
+                return Ok(match call(delete_op(&new)).await {
+                    Ok(_) => HeldChange::Not(Some(Box::new(row))),
+                    Err(e) => HeldChange::StillHeld(e),
+                });
+            }
             return Ok(HeldChange::Done(Box::new(row)));
         }
         Ok(_) => OpError {
