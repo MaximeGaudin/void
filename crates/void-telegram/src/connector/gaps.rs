@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use grammers_mtsender::InvocationError;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::Conversation;
@@ -63,6 +63,8 @@ pub(crate) struct GapWatch<'a> {
     last: AtomicI64,
     saved: AtomicI64,
     found: Notify,
+    /// Whether the import of this run has ended.
+    imported: watch::Sender<bool>,
 }
 
 impl<'a> GapWatch<'a> {
@@ -76,6 +78,7 @@ impl<'a> GapWatch<'a> {
             last: AtomicI64::new(last.unwrap_or(now)),
             saved: AtomicI64::new(0),
             found: Notify::new(),
+            imported: watch::Sender::new(false),
         };
         if state(PENDING_KEY).is_some() {
             watch.found.notify_one();
@@ -121,10 +124,28 @@ impl<'a> GapWatch<'a> {
         Some((from.parse().ok()?, to.parse().ok()?))
     }
 
+    /// The import of this run has ended, complete or not.
+    pub(crate) fn import_ended(&self) {
+        self.imported.send_replace(true);
+    }
+
+    /// The first import reads the recent history itself: a gap is what it did
+    /// not read. One that was over before only checks what is read.
+    async fn after_first_import(&self) {
+        let done = self
+            .db
+            .get_sync_state(self.connection_id, BACKFILL_DONE_KEY);
+        if !matches!(done, Ok(Some(_))) {
+            // The sender lives as long as `self`.
+            let _ = self.imported.subscribe().wait_for(|ended| *ended).await;
+        }
+    }
+
     /// Fill each gap found, for as long as the sync runs.
     pub(crate) async fn fill<S: HistorySource>(&self, source: &mut S, cutoff: Option<i64>) {
         loop {
             self.found.notified().await;
+            self.after_first_import().await;
             tokio::time::sleep(SETTLE).await;
             while let Some(gap) = self.pending() {
                 let id = self.connection_id;
@@ -178,13 +199,6 @@ pub(crate) async fn fill_gap<S: HistorySource>(
     cutoff: Option<i64>,
     limits: Limits,
 ) -> anyhow::Result<usize> {
-    // The first import, which is not over, reads the recent history itself.
-    if db
-        .get_sync_state(connection_id, BACKFILL_DONE_KEY)?
-        .is_none()
-    {
-        return Ok(0);
-    }
     let from = cutoff.map_or(from, |cutoff| from.max(cutoff));
     let (mut read, mut stored) = (0usize, 0usize);
     for dialog in &source.dialogs().await? {
@@ -512,5 +526,28 @@ mod tests {
             assert_eq!(done.is_ok(), read, "{code}");
             assert_eq!(has(&db, "2", 150), read, "{code}");
         }
+    }
+
+    /// R4-CH-3: the gap was forgotten while the first import was under way, and
+    /// the store said to have every message.
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_found_during_the_first_import_is_checked_after_it() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_sync_state("tg", PENDING_KEY, "100 300").unwrap();
+        let watch = GapWatch::start(&db, "tg", 400);
+        let mut chats = Chats(vec![("1", vec![200, 90])], vec![]);
+        let story = async {
+            tokio::time::sleep(SETTLE * 10).await;
+            assert!(watch.is_open(), "the import is not over");
+            // A chat failed: the import is not complete.
+            watch.import_ended();
+            tokio::time::sleep(SETTLE * 2).await;
+            assert!(!watch.is_open());
+        };
+        tokio::select! {
+            () = watch.fill(&mut chats, None) => unreachable!(),
+            () = story => {}
+        }
+        assert!(has(&db, "1", 200));
     }
 }
