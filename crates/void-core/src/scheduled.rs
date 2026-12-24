@@ -394,6 +394,10 @@ pub async fn deliver(
             let why = format!("its file {} is no longer in the store", file.name());
             return Ok(db.finish_scheduled(message, &ScheduledEnd::Failed(why), clock())?);
         }
+        if !db.may_send_scheduled(message, clock())? {
+            let row = db.get_scheduled(&message.id)?;
+            return row.ok_or_else(|| anyhow::anyhow!("scheduled message {} is gone", message.id));
+        }
         let outgoing = Outgoing {
             target: &message.target,
             reply: message.reply_to.is_some().then_some(OutgoingReply {

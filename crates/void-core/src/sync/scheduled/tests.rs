@@ -24,6 +24,8 @@ enum Answer {
     /// Never answers.
     Stuck,
     Panic,
+    /// The claim of message `a` ends, and the user cancels it, meanwhile.
+    Cancelled(Arc<Database>),
 }
 
 #[derive(Default)]
@@ -102,6 +104,12 @@ impl Connector for Stub {
             Answer::Lost => anyhow::bail!("connection reset"),
             Answer::Stuck => std::future::pending().await,
             Answer::Panic => panic!("a bug"),
+            Answer::Cancelled(db) => {
+                db.sweep_scheduled(None, HOUR, T0 + HOUR)?;
+                let done = db.cancel_scheduled("a", T0 + HOUR)?;
+                assert!(matches!(done, Transition::Done(_)));
+                Ok("id1".into())
+            }
             _ => Ok(format!("id{}", self.sent.lock().unwrap().len())),
         }
     }
@@ -520,6 +528,20 @@ async fn each_part_leaves_once_and_the_files_go_with_the_last() {
     w.db.cancel_scheduled("sch_1", T0).unwrap();
     wait(HOUR as u64 + 10).await;
     assert!(!dir.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_other_parts_do_not_leave_once_it_is_cancelled() {
+    let w = World::new();
+    let stub = Stub::new(vec![Answer::Cancelled(Arc::clone(&w.db))]);
+    let part = |text: &str| ScheduledContent::text_only(text).parts.remove(0);
+    w.add_with("a", T0 + 5, |m| {
+        m.content.parts = vec![part("one"), part("two")];
+    });
+    let (_cancel, _daemon) = w.daemon(&stub);
+    wait(60).await;
+    assert_eq!(stub.sent(), ["one"]);
+    assert_eq!(w.status("a"), ScheduledStatus::Cancelled);
 }
 
 #[tokio::test(start_paused = true)]

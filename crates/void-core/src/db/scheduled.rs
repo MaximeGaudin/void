@@ -514,6 +514,25 @@ impl Database {
         Ok(())
     }
 
+    /// Before a part leaves: whether the message is still this sender's to
+    /// send. It is not once it was cancelled, which is possible when the claim
+    /// ended meanwhile (the machine slept).
+    pub fn may_send_scheduled(
+        &self,
+        message: &ScheduledMessage,
+        now: i64,
+    ) -> Result<bool, DbError> {
+        durable_tx(&*self.conn()?, |conn| {
+            let updated = conn.execute(
+                "UPDATE main.scheduled_messages
+                 SET status = 'sending', claimed_until = ?3, error = NULL, finished_at = NULL
+                 WHERE id = ?1 AND claim = ?2 AND status IN ('sending', 'unknown')",
+                params![message.id, message.claim, now + CLAIM_SECS],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
     /// One more part of a claimed message left.
     pub fn scheduled_part_sent(
         &self,
