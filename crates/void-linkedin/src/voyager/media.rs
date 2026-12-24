@@ -97,6 +97,12 @@ impl VoyagerClient {
         Err(LinkedInError::Media("too many redirects".into()))
     }
 
+    /// Whether [`Self::download`] asks LinkedIn itself for this link, within
+    /// the limits, and not a media server.
+    pub fn asks_linkedin(&self, url: &str) -> bool {
+        parse(url).is_ok_and(|url| self.access(&url) == Some(Access::Session))
+    }
+
     /// Cookies only ever go to linkedin.com, over https.
     fn access(&self, url: &Url) -> Option<Access> {
         if parse(&self.base_url).is_ok_and(|base| base.origin() == url.origin()) {
@@ -333,6 +339,32 @@ mod tests {
             assert!(matches!(get(p).await, Err(LinkedInError::Media(_))), "{p}");
         }
         assert!(matches!(get("/ended").await, Err(LinkedInError::Auth(_))));
+    }
+
+    /// The link of a picture is on a media server: asking LinkedIn for a new
+    /// one is then the first request that counts.
+    #[tokio::test]
+    async fn a_message_read_again_is_counted_once() {
+        let server = MockServer::start().await;
+        let messages = json!({"data": {"messengerMessagesByAnchorTimestamp": {"elements": []}}});
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(messages))
+            .mount(&server)
+            .await;
+        let limits = Limits {
+            min_gap: Duration::ZERO,
+            jitter: Duration::ZERO,
+            sends_per_hour: 1,
+            ..Limits::default()
+        };
+        let session = Session::parse("li_at=a; JSESSIONID=b").ok().unwrap();
+        let c = VoyagerClient::new(&server.uri(), session, limits, None).unwrap();
+        assert!(!c.asks_linkedin("https://media.licdn.com/dms/image/x"));
+        assert!(c.asks_linkedin("https://www.linkedin.com/dms/prv/x"));
+        c.message("urn:c", "m", 1, false).await.unwrap();
+        let second = c.message("urn:c", "m", 1, false).await;
+        assert!(matches!(second, Err(LinkedInError::Paused { .. })));
+        c.message("urn:c", "m", 1, true).await.unwrap();
     }
 
     fn pdf() -> OutgoingFile {

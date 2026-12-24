@@ -52,6 +52,17 @@ impl Database {
         Ok(())
     }
 
+    /// Record activity in a conversation at `at` (Unix seconds). An older
+    /// date than the one known changes nothing.
+    pub fn touch_conversation(&self, id: &str, at: i64) -> Result<(), DbError> {
+        self.conn()?.execute(
+            "UPDATE main.conversations SET last_message_at = ?2
+             WHERE id = ?1 AND COALESCE(last_message_at, 0) < ?2",
+            params![id, at],
+        )?;
+        Ok(())
+    }
+
     pub fn list_conversations(
         &self,
         connection_filter: Option<&str>,
@@ -90,24 +101,6 @@ impl Database {
         Ok((rows, total))
     }
 
-    pub fn find_conversation_by_name(
-        &self,
-        name: &str,
-        connector: &str,
-    ) -> Result<Option<Conversation>, DbError> {
-        self.conn()?
-            .query_row(
-                &format!(
-                    "SELECT {CONVERSATION_COLUMNS}
-                 FROM conversations WHERE name = ?1 AND connector = ?2 LIMIT 1"
-                ),
-                params![name, connector],
-                row::row_to_conversation,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
     pub fn find_conversations_by_name_contains(
         &self,
         name_substring: &str,
@@ -124,6 +117,22 @@ impl Database {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(f.params().as_slice(), row::row_to_conversation)?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Conversations of a connector with exactly this name, the most recently
+    /// active first.
+    pub fn find_conversations_named(
+        &self,
+        name: &str,
+        connector: &str,
+    ) -> Result<Vec<Conversation>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM conversations
+             WHERE name = ?1 AND connector = ?2 ORDER BY last_message_at DESC, id"
+        ))?;
+        let rows = stmt.query_map(params![name, connector], row::row_to_conversation)?;
         rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
@@ -179,17 +188,17 @@ impl Database {
     }
 
     /// Merge conversation `from` into `into`: move every message (and
-    /// snooze), fold its unread count and last activity into `into`, then
-    /// delete `from`. One transaction. Returns whether anything was merged
+    /// snooze), fold its unread count, last activity and mute into `into`,
+    /// then delete `from`. One transaction. Returns whether anything was merged
     /// (a no-op when either conversation does not exist).
     pub fn merge_conversation(&self, from: &str, into: &str) -> Result<bool, DbError> {
         let conn = self.conn()?;
-        if from == into || get(&conn, from)?.is_none() {
-            return Ok(false);
-        }
-        let Some(target) = get(&conn, into)? else {
+        let (Some(former), Some(kept)) = (get(&conn, from)?, get(&conn, into)?) else {
             return Ok(false);
         };
+        if from == into {
+            return Ok(false);
+        }
         super::in_immediate_tx(&conn, |conn| {
             conn.execute(
                 "UPDATE messages SET conversation_id = ?2 WHERE conversation_id = ?1",
@@ -205,6 +214,7 @@ impl Database {
             )?;
             conn.execute(
                 "UPDATE conversations SET
+                    is_muted = MAX(is_muted, (SELECT is_muted FROM conversations WHERE id = ?1)),
                     last_message_at = MAX(COALESCE(last_message_at, 0),
                         COALESCE((SELECT last_message_at FROM conversations WHERE id = ?1), 0))
                  WHERE id = ?2",
@@ -212,7 +222,16 @@ impl Database {
             )?;
             super::read_state::merged(conn, from, into)?;
             conn.execute("DELETE FROM conversations WHERE id = ?1", params![from])?;
-            super::changes::log_reset(conn, Some(&target.connection_id))?;
+            // `ignore_conversations` in config.toml still names `from`.
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (connection_id, key, value) VALUES (?1, ?2, ?3)",
+                params![
+                    super::mute_sync::merged_namespace(&kept.connection_id),
+                    kept.external_id,
+                    former.external_id
+                ],
+            )?;
+            super::changes::log_reset(conn, Some(&kept.connection_id))?;
             Ok(true)
         })
     }

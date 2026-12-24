@@ -21,6 +21,61 @@ const SNOOZE_COLUMNS: &str = "group_key, message_id, conversation_id, connection
 /// `?1` is the context id (may be NULL), `?2` the message id.
 const GROUP_CLAUSE: &str = "((?1 IS NOT NULL AND context_id = ?1) OR (?1 IS NULL AND id = ?2))";
 
+/// The message `id` left the context group `from` for `to`: a Slack message
+/// leaves its one-hour group for a thread at the first reply. When the former
+/// group is snoozed the message was hidden with it, and nothing would bring it
+/// back: snooze its new group until the same time. The former snooze stays for
+/// the messages it still covers, if one is not deleted. An active snooze of the new group is kept.
+pub(super) fn follow_context(
+    conn: &Connection,
+    id: &str,
+    from: Option<&str>,
+    to: &str,
+) -> Result<(), DbError> {
+    let old_key = Snooze::group_key_for(id, from);
+    let new_key = Snooze::group_key_for(id, Some(to));
+    let snoozed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM snoozes WHERE group_key = ?1 AND resurfaced_at IS NULL)",
+        params![old_key],
+        |row| row.get(0),
+    )?;
+    if !snoozed {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM snoozes WHERE group_key = ?1 AND resurfaced_at IS NOT NULL",
+        params![new_key],
+    )?;
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO snoozes ({SNOOZE_COLUMNS})
+             SELECT ?2, ?3, conversation_id, connection_id, connector, ?4,
+                    snoozed_at, snoozed_until, NULL
+             FROM snoozes WHERE group_key = ?1"
+        ),
+        params![old_key, new_key, id, to],
+    )?;
+    let left: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT id FROM messages WHERE context_id = ?1 AND {}
+                 ORDER BY timestamp DESC, id DESC LIMIT 1",
+                super::row::not_deleted("messages")
+            ),
+            params![from],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match left {
+        Some(other) => conn.execute(
+            "UPDATE snoozes SET message_id = ?2 WHERE group_key = ?1 AND message_id = ?3",
+            params![old_key, other, id],
+        )?,
+        None => conn.execute("DELETE FROM snoozes WHERE group_key = ?1", params![old_key])?,
+    };
+    Ok(())
+}
+
 /// Why a snooze ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeReason {
@@ -62,6 +117,42 @@ fn list_active(conn: &Connection) -> Result<Vec<Snooze>, DbError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+fn insert_snooze(
+    conn: &Connection,
+    msg: &Message,
+    snoozed_at: i64,
+    snoozed_until: i64,
+) -> Result<Snooze, DbError> {
+    let snooze = Snooze {
+        group_key: Snooze::group_key_for(&msg.id, msg.context_id.as_deref()),
+        message_id: msg.id.clone(),
+        conversation_id: msg.conversation_id.clone(),
+        connection_id: msg.connection_id.clone(),
+        connector: msg.connector.clone(),
+        context_id: msg.context_id.clone(),
+        snoozed_at,
+        snoozed_until,
+        resurfaced_at: None,
+    };
+    conn.execute(
+    &format!(
+        "INSERT OR REPLACE INTO main.snoozes ({SNOOZE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"
+    ),
+    params![
+        snooze.group_key,
+        snooze.message_id,
+        snooze.conversation_id,
+        snooze.connection_id,
+        snooze.connector,
+        snooze.context_id,
+        snooze.snoozed_at,
+        snooze.snoozed_until,
+    ],
+)?;
+    debug!(group_key = %snooze.group_key, snoozed_until, "snoozed");
+    Ok(snooze)
+}
+
 impl Database {
     /// Insert or replace the snooze of `msg`'s group.
     pub fn snooze_message(
@@ -70,36 +161,23 @@ impl Database {
         snoozed_at: i64,
         snoozed_until: i64,
     ) -> Result<Snooze, DbError> {
-        let guard = self.conn()?;
-        let conn: &Connection = &guard;
-        let snooze = Snooze {
-            group_key: Snooze::group_key_for(&msg.id, msg.context_id.as_deref()),
-            message_id: msg.id.clone(),
-            conversation_id: msg.conversation_id.clone(),
-            connection_id: msg.connection_id.clone(),
-            connector: msg.connector.clone(),
-            context_id: msg.context_id.clone(),
-            snoozed_at,
-            snoozed_until,
-            resurfaced_at: None,
-        };
-        conn.execute(
-        &format!(
-            "INSERT OR REPLACE INTO main.snoozes ({SNOOZE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"
-        ),
-        params![
-            snooze.group_key,
-            snooze.message_id,
-            snooze.conversation_id,
-            snooze.connection_id,
-            snooze.connector,
-            snooze.context_id,
-            snooze.snoozed_at,
-            snooze.snoozed_until,
-        ],
-    )?;
-        debug!(group_key = %snooze.group_key, snoozed_until, "snoozed");
-        Ok(snooze)
+        insert_snooze(&*self.conn()?, msg, snoozed_at, snoozed_until)
+    }
+
+    /// Archive `msg` with its context group and record its snooze, both or
+    /// neither. Returns the newly archived messages, like
+    /// [`Self::mark_message_archived_with_context`].
+    pub fn archive_until(
+        &self,
+        msg: &Message,
+        snoozed_at: i64,
+        snoozed_until: i64,
+    ) -> Result<(Vec<Message>, Snooze), DbError> {
+        super::in_immediate_tx(&*self.conn()?, |conn| {
+            let archived = super::messages::archive_with_context_in_tx(conn, &msg.id)?;
+            let snooze = insert_snooze(conn, msg, snoozed_at, snoozed_until)?;
+            Ok((archived, snooze))
+        })
     }
 
     pub fn snooze_for_message(&self, msg: &Message) -> Result<Option<Snooze>, DbError> {

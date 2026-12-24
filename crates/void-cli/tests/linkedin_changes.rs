@@ -84,7 +84,7 @@ fn a_change_that_waits_is_not_an_error() {
         let wait = at.timestamp() - chrono::Utc::now().timestamp();
         assert!((3_500..=3_602).contains(&wait), "{row}");
         let note = row["note"].as_str().unwrap();
-        assert!(note.contains("void sync --daemon"), "{note}");
+        assert!(note.contains("void sync start --daemon"), "{note}");
     }
 
     // Taken back before it was sent: nothing is left to do.
@@ -104,7 +104,7 @@ fn a_change_that_waits_is_not_an_error() {
     sb.db()
         .change_done(
             &sb.db()
-                .claim_next_change("li", i64::MAX / 2)
+                .claim_next_change("li", true, i64::MAX / 2)
                 .unwrap()
                 .unwrap(),
         )
@@ -242,7 +242,7 @@ fn status_and_doctor_count_what_waits_and_name_what_was_given_up() {
     data(&sb, &["archive", "li-m1", "li-m2", "li-m3"]);
     let db = sb.db();
     let later = chrono::Utc::now().timestamp() + 4_000;
-    let first = db.claim_next_change("li", later).unwrap().unwrap();
+    let first = db.claim_next_change("li", true, later).unwrap().unwrap();
     db.change_given_up(&first, "HTTP 404", later).unwrap();
 
     let status = data(&sb, &["sync", "status"]);
@@ -257,11 +257,19 @@ fn status_and_doctor_count_what_waits_and_name_what_was_given_up() {
     let other = all.iter().find(|c| c["id"] == "other").unwrap();
     assert!(other.get("remote_changes").is_none(), "{other}");
 
+    let failing = json!({"last_success": "2026-12-01T10:00:00Z", "consecutive_failures": 3,
+        "last_error_at": "2026-12-02T10:00:00Z", "last_error": "HTTP 503"});
+    db.set_sync_state("li", "poll_status", &failing.to_string())
+        .unwrap();
     let doctor = command(&sb).arg("doctor").output().unwrap();
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&doctor.stdout),
         String::from_utf8_lossy(&doctor.stderr)
+    );
+    assert!(
+        text.contains("last successful poll: 2026-12-0") && text.contains("HTTP 503"),
+        "{text}"
     );
     assert!(
         text.contains("Bob 1") && text.contains("HTTP 404"),

@@ -11,6 +11,13 @@ pub enum SlackError {
     #[error("Rate limited after {0} retries: {1}")]
     RateLimited(u32, String),
 
+    #[error(
+        "Slack answered with a web page instead of the file: the token cannot read files. \
+         Add the user scope files:read to the Slack app, reinstall the app in the workspace, \
+         and give the new user token to `void setup` if it changed"
+    )]
+    NoFileAccess,
+
     #[error("{0}")]
     Other(String),
 }

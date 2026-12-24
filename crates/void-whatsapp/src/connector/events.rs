@@ -9,8 +9,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 use wa_rs::client::Client;
 use wa_rs::types::events::Event;
@@ -50,11 +52,24 @@ pub(crate) struct EventSink {
     group_admins: GroupAdmins,
     /// What waited for void to connect has all come: events are of now.
     live: AtomicBool,
+    streams: std::sync::Mutex<Streams>,
+}
+
+/// What tells that WhatsApp has not sent everything after all.
+#[derive(Default)]
+struct Streams {
+    lost: u64,
+    /// When it last said that messages waited for void.
+    announced: Option<Instant>,
 }
 
 /// Time given to the messages received while void was offline to be stored,
 /// once WhatsApp said that it sent the last one.
-const OFFLINE_STORE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+const OFFLINE_STORE_DELAY: Duration = Duration::from_secs(5);
+
+/// Each event has its own task: the beginning of a sync may be handled this
+/// long after its end.
+const EVENT_SKEW: Duration = Duration::from_secs(1);
 
 impl EventSink {
     pub(crate) fn new(
@@ -75,6 +90,7 @@ impl EventSink {
             live_gate: tokio::sync::Mutex::new(()),
             group_admins: GroupAdmins::default(),
             live: AtomicBool::new(false),
+            streams: Default::default(),
         }
     }
 
@@ -102,18 +118,11 @@ impl EventSink {
                 // wa-rs marks available just before Connected; override it.
                 schedule_unavailable(Arc::clone(&client));
             }
-            Event::Disconnected(_) => {
-                if let Some(db) = self.db.as_deref() {
-                    void_core::sync::missed_something(db, &self.config_id);
-                }
-            }
-            Event::OfflineSyncCompleted(_) => {
-                // The messages of that sync are stored by tasks of their own.
-                tokio::time::sleep(OFFLINE_STORE_DELAY).await;
-                let stored = self.live_gate.lock().await;
-                drop(stored);
-                if let Some(db) = self.db.as_deref().filter(|_| client.is_connected()) {
-                    void_core::sync::caught_up(db, &self.config_id);
+            Event::Disconnected(_)
+            | Event::OfflineSyncPreview(_)
+            | Event::OfflineSyncCompleted(_) => {
+                if !self.follow_stream(&event).await {
+                    return;
                 }
             }
             Event::SelfPushNameUpdated(_) => {
@@ -140,6 +149,45 @@ impl EventSink {
                 let _ = tx.send(event);
             }
         }
+    }
+
+    fn streams(&self) -> std::sync::MutexGuard<'_, Streams> {
+        self.streams.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Say whether the store has every message. After some errors wa-rs opens
+    /// a new stream without [`Event::Disconnected`]: only the beginning of its
+    /// offline sync tells. Returns whether the event is about the stream that
+    /// is open.
+    async fn follow_stream(&self, event: &Event) -> bool {
+        let Some(db) = self.db.as_deref() else {
+            return true;
+        };
+        match event {
+            Event::Disconnected(_) => self.streams().lost += 1,
+            Event::OfflineSyncPreview(_) => {
+                self.live.store(false, Ordering::Relaxed);
+                self.streams().announced = Some(Instant::now());
+            }
+            Event::OfflineSyncCompleted(_) => {
+                let (lost, ended) = (self.streams().lost, Instant::now());
+                let as_of = chrono::Utc::now().timestamp();
+                // The messages of that sync are stored by tasks of their own.
+                tokio::time::sleep(OFFLINE_STORE_DELAY).await;
+                let stored = self.live_gate.lock().await;
+                drop(stored);
+                let streams = self.streams();
+                let is_same = streams.lost == lost
+                    && streams.announced.is_none_or(|at| at <= ended + EVENT_SKEW);
+                if is_same {
+                    void_core::sync::caught_up(db, &self.config_id, as_of);
+                }
+                return is_same;
+            }
+            _ => return true,
+        }
+        void_core::sync::missed_something(db, &self.config_id);
+        true
     }
 
     /// Whether `msg` deletes a message its sender did not write: allowed to
@@ -308,4 +356,77 @@ fn is_connection_state(event: &Event) -> bool {
             | Event::TemporaryBan(_)
             | Event::ConnectFailure(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use wa_rs::types::events::{Disconnected, OfflineSyncCompleted, OfflineSyncPreview};
+
+    use super::*;
+
+    fn preview() -> Event {
+        Event::OfflineSyncPreview(OfflineSyncPreview {
+            total: 1,
+            app_data_changes: 0,
+            messages: 1,
+            notifications: 0,
+            receipts: 0,
+        })
+    }
+
+    /// The events of `story`, each after a number of milliseconds, handled as
+    /// wa-rs does: by a task each. Then whether the store has every message.
+    async fn knows_everything(story: Vec<(u64, Event)>) -> bool {
+        let (known, live) = after(story).await;
+        // R5-6: a receipt that waited is not taken for one of now.
+        assert_eq!(live, known);
+        known
+    }
+
+    async fn after(story: Vec<(u64, Event)>) -> (bool, bool) {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Some(Arc::clone(&db));
+        let sink = EventSink::new("c", store, Default::default(), Default::default(), None);
+        let sink = Arc::new(sink);
+        let mut tasks = Vec::new();
+        for (after, event) in story {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            let sink = Arc::clone(&sink);
+            tasks.push(tokio::spawn(async move {
+                if sink.follow_stream(&event).await {
+                    sink.store(&event, false).await;
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let at = db.get_sync_state("c", "caught_up_at").unwrap();
+        let known = at.is_some_and(|at| !at.is_empty());
+        (known, sink.live.load(Ordering::Relaxed))
+    }
+
+    /// R4-CH-7: what an earlier stream had read says nothing of the next one.
+    #[tokio::test(start_paused = true)]
+    async fn caught_up_is_about_the_stream_that_is_open() {
+        let done = || Event::OfflineSyncCompleted(OfflineSyncCompleted { count: 1 });
+        let lost = || Event::Disconnected(Disconnected);
+
+        assert!(knows_everything(vec![(0, preview()), (10, done())]).await);
+        // The beginning handled just after the end.
+        assert!(knows_everything(vec![(0, done()), (10, preview())]).await);
+        assert!(!knows_everything(vec![(0, done()), (9_000, lost())]).await);
+        // A new stream without a word about the end of the former one.
+        assert!(!knows_everything(vec![(0, done()), (9_000, preview())]).await);
+        assert!(!knows_everything(vec![(0, done()), (3_000, preview())]).await);
+        // Lost, and open again, while the messages were being stored.
+        assert!(!knows_everything(vec![(0, done()), (1_000, lost())]).await);
+        let again = vec![
+            (0, done()),
+            (1_000, lost()),
+            (1_000, preview()),
+            (9_000, done()),
+        ];
+        assert!(knows_everything(again).await);
+    }
 }

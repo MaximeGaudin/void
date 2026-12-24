@@ -502,6 +502,34 @@ fn build_applescript_escapes_recipient_and_body_end_to_end() {
 }
 
 #[test]
+fn an_attachment_path_is_absolute_and_names_an_existing_file() {
+    let file = |path: &std::path::Path| MessageContent::File {
+        more_files: Vec::new(),
+        path: path.to_path_buf(),
+        caption: None,
+        mime_type: None,
+        subject: None,
+        append_signature: false,
+        signature_from: None,
+        cc: None,
+        bcc: None,
+    };
+    // Tests run in the crate's directory.
+    let resolved = super::send::with_absolute_path(&file("Cargo.toml".as_ref())).unwrap();
+    let MessageContent::File { path, .. } = &resolved else {
+        panic!("still a file");
+    };
+    assert!(path.is_absolute() && path.ends_with("Cargo.toml"));
+
+    let missing = super::send::with_absolute_path(&file("no-such-file.pdf".as_ref())).unwrap_err();
+    assert!(missing.to_string().contains("no-such-file.pdf"));
+    assert!(
+        super::send::with_absolute_path(&file("src".as_ref())).is_err(),
+        "a directory"
+    );
+}
+
+#[test]
 fn only_apple_script_errors_that_prove_it_mean_not_sent() {
     use super::send::proven;
     use void_core::scheduled::{common_failure, SendFailure};

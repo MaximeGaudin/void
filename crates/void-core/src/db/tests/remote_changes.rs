@@ -98,7 +98,7 @@ fn a_wish_changed_while_the_former_is_sent_is_kept() {
         let meanwhile = db.request_change(&new(ChangeKind::Unarchive), None, now());
         assert!(matches!(meanwhile, Ok(Requested::Waiting(_))));
         // Not together with the archive.
-        assert!(db.claim_next_change("li", now()).unwrap().is_none());
+        assert!(db.claim_next_change("li", true, now()).unwrap().is_none());
 
         match outcome {
             "done" => db.change_done(&sending),
@@ -106,7 +106,7 @@ fn a_wish_changed_while_the_former_is_sent_is_kept() {
             _ => db.change_given_up(&sending, "e", now()),
         }
         .unwrap();
-        let next = db.claim_next_change("li", now()).unwrap().unwrap();
+        let next = db.claim_next_change("li", true, now()).unwrap().unwrap();
         assert_eq!(next.kind, ChangeKind::Unarchive, "{outcome}");
         assert_eq!((next.attempts, next.error), (0, None), "{outcome}");
         // What the first says late changes nothing.
@@ -125,14 +125,14 @@ fn two_processes_do_not_send_the_same_change() {
     );
     queued(&a, ChangeKind::Archive);
     let now = now();
-    let sending = a.claim_next_change("li", now).unwrap().unwrap();
-    assert!(b.claim_next_change("li", now).unwrap().is_none());
+    let sending = a.claim_next_change("li", true, now).unwrap().unwrap();
+    assert!(b.claim_next_change("li", true, now).unwrap().is_none());
     let same = b.request_change(&new(ChangeKind::Archive), None, now);
     assert!(matches!(same, Ok(Requested::Waiting(_))));
 
     // Killed while sending: it is sent again, and can no longer be undone.
     let later = now + 601;
-    let again = b.claim_next_change("li", later).unwrap().unwrap();
+    let again = b.claim_next_change("li", true, later).unwrap().unwrap();
     a.change_done(&sending).unwrap();
     assert!(stored(&b).is_some(), "the claim is no longer its own");
     b.change_waits(&again, Some(later), 1, "e", false).unwrap();
@@ -172,7 +172,7 @@ fn a_new_message_during_the_archive_takes_it_back() {
     let sending = claimed(&db, ChangeKind::Archive);
     db.upsert_message(&message("li-2", 200)).unwrap();
     db.change_done(&sending).unwrap();
-    let next = db.claim_next_change("li", now()).unwrap().unwrap();
+    let next = db.claim_next_change("li", true, now()).unwrap().unwrap();
     assert_eq!(next.kind, ChangeKind::Unarchive);
 }
 
@@ -201,7 +201,7 @@ fn changes_are_stored_through_a_restricted_database() {
     let db = seeded();
     db.restrict_to_connections(&["li".to_string()]).unwrap();
     queued(&db, ChangeKind::Archive);
-    let change = db.claim_next_change("li", now()).unwrap().unwrap();
+    let change = db.claim_next_change("li", true, now()).unwrap().unwrap();
     db.change_given_up(&change, "HTTP 404", now()).unwrap();
     assert!(!db.remote_changes("li").unwrap()[0].is_waiting());
     db.delay_changes("li", now()).unwrap();
@@ -285,8 +285,8 @@ fn a_reaction_and_an_archive_wait_side_by_side() {
     assert_eq!(stored(&db), Some(Archive), "of the conversation");
 
     // Each ends alone, whatever happens to the others.
-    let archive = db.claim_next_change("li", now()).unwrap().unwrap();
-    let first = db.claim_next_change("li", now()).unwrap().unwrap();
+    let archive = db.claim_next_change("li", true, now()).unwrap().unwrap();
+    let first = db.claim_next_change("li", true, now()).unwrap().unwrap();
     assert_eq!(first.reaction.as_ref().unwrap().emoji, "👍");
     db.change_done(&first).unwrap();
     assert_eq!(all_kinds(&db), [Archive, React]);
@@ -342,7 +342,7 @@ fn a_reaction_that_may_have_left_is_taken_back_with_a_request() {
     assert!(matches!(meanwhile, Ok(Requested::Waiting(_))));
     db.change_done(&sending).unwrap();
     assert!(!shown(&db), "the last wish");
-    let next = db.claim_next_change("li", now()).unwrap().unwrap();
+    let next = db.claim_next_change("li", true, now()).unwrap().unwrap();
     assert_eq!(next.kind, ChangeKind::Unreact);
 }
 
@@ -357,7 +357,7 @@ fn a_refused_reaction_no_longer_shows() {
     }
     // The service may have taken the first request, and refuse the second.
     wait(&db, &react(&db, ChangeKind::React), true);
-    let again = db.claim_next_change("li", now()).unwrap().unwrap();
+    let again = db.claim_next_change("li", true, now()).unwrap().unwrap();
     db.change_given_up(&again, "HTTP 400", now()).unwrap();
     assert!(shown(&db));
 }
@@ -379,7 +379,7 @@ fn a_listing_does_not_hide_what_the_service_does_not_have_yet() {
     wait(&db, &change, false);
     store(listed(false), later);
     assert!(shown(&db), "it waits");
-    let change = db.claim_next_change("li", now()).unwrap().unwrap();
+    let change = db.claim_next_change("li", true, now()).unwrap().unwrap();
     db.change_done(&change).unwrap();
     store(listed(false), now() - 5);
     assert!(shown(&db), "read before it was made");
@@ -403,7 +403,7 @@ fn reactions_follow_their_connection() {
     let db = seeded();
     wait(&db, &react(&db, ChangeKind::React), false);
     db.rename_connection("li", "pro").unwrap();
-    let change = db.claim_next_change("pro", now()).unwrap().unwrap();
+    let change = db.claim_next_change("pro", true, now()).unwrap().unwrap();
     assert_eq!(change.external_id, "linkedin_pro_1");
     assert_eq!(change.reaction.unwrap().message_id, "pro-1");
 }

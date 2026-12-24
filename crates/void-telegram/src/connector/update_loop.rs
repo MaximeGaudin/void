@@ -20,6 +20,16 @@ pub(crate) trait UpdateSource {
 
     /// Persist the update state (pts/qts/seq...) so a restart resumes here.
     fn persist_state(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// Whether it is a message sent a while ago, which arrives only now.
+    fn is_late(update: &Self::Update) -> bool;
+}
+
+/// A message older than this was missed, not live.
+const LATE_SECS: i64 = 30;
+
+fn is_late_at(sent: i64, now: i64) -> bool {
+    now - sent > LATE_SECS
 }
 
 impl UpdateSource for grammers_client::client::UpdateStream {
@@ -35,6 +45,12 @@ impl UpdateSource for grammers_client::client::UpdateStream {
         if let Err(e) = self.sync_update_state().await {
             warn!(error = %e, "failed to persist telegram update state");
         }
+    }
+
+    fn is_late(update: &Self::Update) -> bool {
+        use grammers_client::update::Update;
+        let now = chrono::Utc::now().timestamp();
+        matches!(update, Update::NewMessage(m) if is_late_at(m.date().as_second(), now))
     }
 }
 
@@ -226,6 +242,11 @@ pub(crate) mod tests {
                     None => std::future::pending().await,
                 }
             }
+        }
+
+        /// Odd ones are.
+        fn is_late(update: &u32) -> bool {
+            update % 2 == 1
         }
 
         fn persist_state(&mut self) -> impl Future<Output = ()> + Send {

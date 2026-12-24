@@ -43,7 +43,7 @@ Tests are inline `#[cfg(test)] mod` modules next to the code (so they can reach 
 - **Stub agent** (hooks): a shell script written to a tempdir emitting canned Claude-style stream-json, gated `#[cfg(unix)]`.
 - **Fake `ssh`/`scp`** (remote store): scripts on a prepended `PATH`, gated `#[cfg(unix)]`, serialized on a mutex since `PATH` is process-global.
 - **HTTP connectors**: `wiremock::MockServer` via each client's `with_base_url(...)` test constructor (including Hacker News `HnClient::with_base_url`). For a 429 retry test, set `Retry-After: 0` so retries exhaust without sleeping.
-- **No `#[ignore]`**: a test that can't run is removed or `#[cfg]`-gated, not left ignored.
+- **`#[ignore]` only for what a plain `cargo test` must not start**, with the reason in the attribute: tests that need Docker (CI runs them on Linux) or a real LinkedIn session, and helper processes that another test starts. A test that can't run is removed or `#[cfg]`-gated.
 
 ## Known coverage gaps
 

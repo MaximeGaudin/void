@@ -89,14 +89,17 @@ impl RetryState {
 /// A due snooze is first moved back to the inbox on the service (Gmail: the
 /// `INBOX` label). If that call fails the snooze stays active and is retried
 /// on the next pass: unarchiving only locally would be undone by the next
-/// Gmail inbox reconcile. An interrupted snooze is already back in the inbox
+/// Gmail inbox reconcile. For the same reason, the due snoozes of a connection
+/// for which `idle` answers `true` (configured, but not synced now) wait until
+/// it is synced again; without a connector, those of any other connection come
+/// back locally. An interrupted snooze is already back in the inbox
 /// on the service, so only the local state changes.
 pub async fn wake_snoozes(
     db: &Database,
     connectors: &[Arc<dyn Connector>],
     now: i64,
 ) -> anyhow::Result<Vec<WokenSnooze>> {
-    wake_snoozes_with_retry(db, connectors, now, &mut RetryState::default()).await
+    wake_snoozes_with_retry(db, connectors, &|_| false, now, &mut RetryState::default()).await
 }
 
 /// [`wake_snoozes`] with back-off for snoozes whose remote unarchive fails:
@@ -105,6 +108,7 @@ pub async fn wake_snoozes(
 pub async fn wake_snoozes_with_retry(
     db: &Database,
     connectors: &[Arc<dyn Connector>],
+    idle: &(dyn Fn(&str) -> bool + Send + Sync),
     now: i64,
     retry: &mut RetryState,
 ) -> anyhow::Result<Vec<WokenSnooze>> {
@@ -116,6 +120,10 @@ pub async fn wake_snoozes_with_retry(
         .retain(|key, _| to_wake.iter().any(|(s, _)| s.group_key == *key));
     for (snooze, reason) in to_wake {
         if reason == WakeReason::Due {
+            if idle(&snooze.connection_id) {
+                debug!(group_key = %snooze.group_key, "snooze due, waiting for its connection");
+                continue;
+            }
             if retry.not_before(&snooze.group_key).is_some_and(|t| t > now) {
                 continue;
             }
@@ -199,13 +207,19 @@ async fn unarchive_remote(
 }
 
 /// When the next pass is needed: the earliest due time (or retry time) of
-/// an active snooze, at most [`WAKE_INTERVAL`] from `now`.
-fn next_deadline(db: &Database, now: i64, retry: &RetryState) -> i64 {
+/// an active snooze whose connection is synced, at most [`WAKE_INTERVAL`] from `now`.
+fn next_deadline(
+    db: &Database,
+    idle: &(dyn Fn(&str) -> bool + Send + Sync),
+    now: i64,
+    retry: &RetryState,
+) -> i64 {
     let fallback = now + WAKE_INTERVAL.as_secs() as i64;
     let earliest = db
         .list_active_snoozes()
         .unwrap_or_default()
         .iter()
+        .filter(|s| !idle(&s.connection_id))
         .map(|s| {
             retry
                 .not_before(&s.group_key)
@@ -223,17 +237,18 @@ fn next_deadline(db: &Database, now: i64, retry: &RetryState) -> i64 {
 pub(crate) async fn run_wake_loop(
     db: Arc<Database>,
     connectors: Vec<Arc<dyn Connector>>,
+    idle: impl Fn(&str) -> bool + Send + Sync,
     cancel: CancellationToken,
     now: impl Fn() -> i64,
 ) {
     let mut retry = RetryState::default();
     loop {
         let t = now();
-        if let Err(e) = wake_snoozes_with_retry(&db, &connectors, t, &mut retry).await {
+        if let Err(e) = wake_snoozes_with_retry(&db, &connectors, &idle, t, &mut retry).await {
             warn!(error = %e, "snooze wake-up pass failed");
         }
         let t = now();
-        let deadline = next_deadline(&db, t, &retry);
+        let deadline = next_deadline(&db, &idle, t, &retry);
         // At least one second, so a due time in the past cannot spin.
         let sleep = Duration::from_secs((deadline - t).max(1) as u64);
         debug!(seconds = sleep.as_secs(), "next snooze check");
@@ -431,7 +446,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snooze_without_running_connector_wakes_locally() {
+    async fn snooze_of_a_removed_connection_wakes_locally() {
         let db = Database::open_in_memory().unwrap();
         seed(&db);
         let woken = wake_snoozes(&db, &[], 5_000).await.unwrap();
@@ -482,6 +497,7 @@ mod loop_tests {
         let task = tokio::spawn(run_wake_loop(
             Arc::clone(&db),
             Vec::new(),
+            |_| false,
             cancel.clone(),
             clock(),
         ));
@@ -494,6 +510,36 @@ mod loop_tests {
         task.await.unwrap();
     }
 
+    /// Woken here only, a Gmail thread would be archived again by the first
+    /// sync of the connection, with its snooze spent.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_snooze_waits_for_a_connection_that_is_not_synced() {
+        let db = setup();
+        snooze(&db, "m1", "t1", T0 + 10);
+        let idle = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_wake_loop(
+            Arc::clone(&db),
+            Vec::new(),
+            {
+                let idle = Arc::clone(&idle);
+                move |id| id == "test-slack" && idle.load(Ordering::SeqCst)
+            },
+            cancel.clone(),
+            clock(),
+        ));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(archived(&db, "m1"));
+        assert_eq!(db.list_active_snoozes().unwrap().len(), 1);
+
+        idle.store(false, Ordering::SeqCst);
+        notify_snooze_activity();
+        tokio::time::sleep(COALESCE + Duration::from_millis(10)).await;
+        assert!(!archived(&db, "m1"));
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn activity_notification_rechecks_immediately() {
         let db = setup();
@@ -502,6 +548,7 @@ mod loop_tests {
         let task = tokio::spawn(run_wake_loop(
             Arc::clone(&db),
             Vec::new(),
+            |_| false,
             cancel.clone(),
             clock(),
         ));
@@ -568,6 +615,7 @@ mod loop_tests {
         let task = tokio::spawn(run_wake_loop(
             Arc::clone(&db),
             vec![Arc::clone(&conn) as Arc<dyn Connector>],
+            |_| false,
             cancel.clone(),
             clock(),
         ));

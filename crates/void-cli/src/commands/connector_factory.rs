@@ -25,9 +25,19 @@ fn find_connection<'a>(
         .connections
         .iter()
         .find(|a| a.connector_type == connector_type && filter.is_none_or(|n| a.id == n))
-        .ok_or_else(|| crate::service::guard::not_found(not_found_msg.to_string()))?;
+        .ok_or_else(|| {
+            crate::service::guard::not_found(match filter {
+                Some(id) => no_connection_named(connector_type.as_str(), id),
+                None => not_found_msg.to_string(),
+            })
+        })?;
     crate::service::journal::connection(&connection.id);
     Ok(connection)
+}
+
+/// The error for a `--connection` that names nothing of that service.
+pub(crate) fn no_connection_named(connector_type: &str, id: &str) -> String {
+    format!("No {connector_type} connection named '{id}' in config.toml")
 }
 
 fn sync_config() -> void_core::config::SyncConfig {

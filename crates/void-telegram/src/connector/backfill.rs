@@ -35,6 +35,8 @@ pub(crate) struct DialogInfo<H> {
     pub chat_id: String,
     pub name: Option<String>,
     pub kind: ConversationKind,
+    /// Id and date of the last message.
+    pub top: Option<(i32, i64)>,
     /// What is read of it, when the dialog says so.
     pub read: Option<DialogRead>,
     /// The last of the user's messages the others read, when it says.
@@ -80,6 +82,10 @@ impl HistorySource for ClientHistory<'_> {
                 chat_id: peer.id().to_string(),
                 name: peer.name().map(str::to_string),
                 kind: conversation_kind(&peer),
+                top: dialog
+                    .last_message
+                    .as_ref()
+                    .map(|m| (m.id(), m.date().as_second())),
                 read: DialogRead::of(&dialog.raw),
                 read_outbox_max_id,
                 handle: peer,
@@ -300,6 +306,7 @@ mod tests {
                     chat_id: chat.clone(),
                     name: Some(format!("chat {chat}")),
                     kind: ConversationKind::Group,
+                    top: None,
                     read: Some(DialogRead {
                         up_to: 9,
                         unread: 3,

@@ -1,8 +1,15 @@
+use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{Local, TimeZone};
+use tokio::task::JoinSet;
 use void_core::config::{settings_str, ConnectionConfig, VoidConfig};
+use void_core::connector::Connector;
 use void_core::db::Database;
+use void_core::models::HealthStatus;
+use void_core::poll::PollStatus;
 
 use serde::Serialize;
 
@@ -23,9 +30,36 @@ pub struct ConnectionHealth {
     /// See [`waiting_changes`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_changes: Option<WaitingChanges>,
+    /// See [`last_poll`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_poll: Option<PollStatus>,
     /// Messages to send later, and those that did not leave.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<super::scheduled::ScheduledSummary>,
+}
+
+/// How the polls of a connection go, as the daemon saved it. `None` for a
+/// service that is not polled, or was not yet.
+pub fn last_poll(db: &Database, connection_id: &str) -> Option<PollStatus> {
+    void_core::poll::load_poll_status(db, connection_id)
+}
+
+/// `status` in one line, for `void doctor`.
+pub fn poll_line(status: &PollStatus) -> String {
+    use crate::service::writes::local_time;
+    let time = |at: Option<chrono::DateTime<chrono::Utc>>| {
+        at.and_then(|at| local_time(at.timestamp()).as_str().map(str::to_string))
+            .unwrap_or_else(|| "never".into())
+    };
+    let success = time(status.last_success);
+    match &status.last_error {
+        Some(error) if status.consecutive_failures > 0 => format!(
+            "last successful poll: {success}; {} failed since, the last one at {}: {error}",
+            status.consecutive_failures,
+            time(status.last_error_at)
+        ),
+        _ => format!("last successful poll: {success}"),
+    }
 }
 
 /// Changes of a connection that its service has not made: archives, read marks,
@@ -109,6 +143,71 @@ impl WaitingChanges {
     }
 }
 
+/// Upper bound for one connection's health check.
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Result of one connection's check.
+pub struct Outcome {
+    pub ok: bool,
+    /// How the plain output says it.
+    pub word: &'static str,
+    pub message: String,
+    /// Shown below, not counted as a problem.
+    pub warning: Option<String>,
+}
+
+impl Outcome {
+    pub fn bad(word: &'static str, message: impl std::fmt::Display) -> Self {
+        Self {
+            ok: false,
+            word,
+            message: message.to_string(),
+            warning: None,
+        }
+    }
+}
+
+/// Start the check of every connection, each with its own time limit, so that
+/// one slow or unreachable service does not add up with the others. Yields
+/// the position of the connection and its outcome.
+pub fn start_checks(cfg: &VoidConfig, store_path: &Path) -> JoinSet<(usize, Outcome)> {
+    let mut checks = JoinSet::new();
+    for (idx, conn_config) in cfg.connections.iter().enumerate() {
+        let built = connector_factory::build_connector(conn_config, store_path);
+        checks.spawn(async move { (idx, check(built).await) });
+    }
+    checks
+}
+
+/// Whether one connection works now.
+pub async fn is_healthy(conn_config: &ConnectionConfig, store_path: &Path) -> bool {
+    let built = connector_factory::build_connector(conn_config, store_path);
+    check(built).await.ok
+}
+
+async fn check(built: anyhow::Result<Arc<dyn Connector>>) -> Outcome {
+    match built {
+        Err(e) => Outcome::bad("ERROR BUILDING", e),
+        Ok(connector) => within(HEALTH_CHECK_TIMEOUT, connector.health_check()).await,
+    }
+}
+
+async fn within(
+    limit: Duration,
+    check: impl Future<Output = anyhow::Result<HealthStatus>>,
+) -> Outcome {
+    match tokio::time::timeout(limit, check).await {
+        Err(_) => Outcome::bad("ERROR", format!("no answer within {}s", limit.as_secs())),
+        Ok(Err(e)) => Outcome::bad("ERROR", e),
+        Ok(Ok(status)) => Outcome {
+            ok: status.ok,
+            word: if status.ok { "OK" } else { "FAILED" },
+            message: status.message,
+            warning: status.warning,
+        },
+    }
+}
+
 /// Why the custom emoji of a Slack connection cannot be read, as the daemon
 /// saved it. The rest of the connection works.
 pub fn emoji_warning(db: &Database, connection_id: &str) -> Option<String> {
@@ -161,40 +260,38 @@ pub async fn check_connections(
     store_path: &Path,
     db: Option<&Database>,
 ) -> Vec<ConnectionHealth> {
+    let mut outcomes: Vec<Option<Outcome>> = cfg.connections.iter().map(|_| None).collect();
+    let mut checks = start_checks(cfg, store_path);
+    while let Some(joined) = checks.join_next().await {
+        if let Ok((idx, outcome)) = joined {
+            outcomes[idx] = Some(outcome);
+        }
+    }
     let daemon_running = void_core::sync::daemon_running(store_path);
+    let now = chrono::Utc::now().timestamp();
     let scheduled = db.map(|db| super::scheduled::current(db, cfg));
     let scheduled = scheduled.unwrap_or_default();
-    let mut results = Vec::new();
-    for conn_config in &cfg.connections {
-        let (ok, message, warning) =
-            match connector_factory::build_connector(conn_config, store_path) {
-                Ok(connector) => match connector.health_check().await {
-                    Ok(status) => (status.ok, status.message, status.warning),
-                    Err(e) => (false, e.to_string(), None),
-                },
-                Err(e) => (false, format!("ERROR BUILDING: {e}"), None),
-            };
-        results.push(ConnectionHealth {
-            connection_id: conn_config.id.clone(),
-            connector_type: conn_config.connector_type.to_string(),
-            ok,
-            message,
-            warning: warning.or_else(|| {
-                let warnings = db.map(|db| slack_warnings(db, &conn_config.id));
+    let health = |(conn, outcome): (&ConnectionConfig, Option<Outcome>)| {
+        let outcome = outcome.unwrap_or_else(|| Outcome::bad("ERROR", "check panicked"));
+        ConnectionHealth {
+            connection_id: conn.id.clone(),
+            connector_type: conn.connector_type.to_string(),
+            ok: outcome.ok,
+            message: match outcome.word {
+                "ERROR BUILDING" => format!("ERROR BUILDING: {}", outcome.message),
+                _ => outcome.message,
+            },
+            warning: outcome.warning.or_else(|| {
+                let warnings = db.map(|db| slack_warnings(db, &conn.id));
                 warnings.filter(|w| !w.is_empty()).map(|w| w.join("\n"))
             }),
-            push: push_health(
-                conn_config,
-                db,
-                daemon_running,
-                chrono::Utc::now().timestamp(),
-            )
-            .map(|p| p.text),
-            remote_changes: db.and_then(|db| waiting_changes(db, &conn_config.id)),
-            scheduled: super::scheduled::summary(&scheduled, &conn_config.id),
-        });
-    }
-    results
+            push: push_health(conn, db, daemon_running, now).map(|p| p.text),
+            remote_changes: db.and_then(|db| waiting_changes(db, &conn.id)),
+            last_poll: db.and_then(|db| last_poll(db, &conn.id)),
+            scheduled: super::scheduled::summary(&scheduled, &conn.id),
+        }
+    };
+    cfg.connections.iter().zip(outcomes).map(health).collect()
 }
 
 /// Push health of one connection, for `void doctor` and the MCP `health`
@@ -336,8 +433,31 @@ mod tests {
     use super::*;
     use void_gmail::connector::{PushPhase, PushStatus};
 
+    #[tokio::test]
+    async fn a_service_that_never_answers_is_given_up() {
+        let outcome = within(Duration::from_millis(10), std::future::pending()).await;
+        assert!(!outcome.ok);
+        assert!(outcome.message.starts_with("no answer within"));
+    }
+
     fn connection(toml_text: &str) -> ConnectionConfig {
         toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn poll_line_tells_the_error_while_polls_fail_only() {
+        let mut status = PollStatus {
+            last_success: chrono::DateTime::from_timestamp(1_800_000_000, 0),
+            last_error: Some("HTTP 503".into()),
+            ..Default::default()
+        };
+        assert!(!poll_line(&status).contains("503"), "since then it worked");
+        status.consecutive_failures = 2;
+        let line = poll_line(&status);
+        assert!(line.contains("2 failed since"), "{line}");
+        assert!(line.ends_with("HTTP 503"), "{line}");
+        status.last_success = None;
+        assert!(poll_line(&status).starts_with("last successful poll: never"));
     }
 
     #[test]

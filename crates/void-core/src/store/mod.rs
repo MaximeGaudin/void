@@ -11,10 +11,10 @@ use crate::config::{default_config, expand_tilde, resolve_config_path, StoreMode
 use crate::db::Database;
 use crate::error::ConfigError;
 
-pub use proxy_files::{is_stdout_path, plan_proxy_file_transfer};
+pub use proxy_files::{is_staged_download, is_stdout_path, plan_proxy_file_transfer};
 pub use remote::{
     cache_is_fresh, default_cache_dir, expand_remote_home, failed_recently,
-    invalidate_database_snapshot, now_secs, refresh_database_snapshot, CacheMeta, CachedTargets,
+    invalidate_cached_copies, now_secs, refresh_database_snapshot, CacheMeta, CachedTargets,
     RemoteProxyTargets, SshTarget, COMMAND_NOT_FOUND, FAILED_REFRESH_RETRY_SECS,
     REMOTE_PATH_PREFIX, SSH_CONNECT_TIMEOUT_SECS, TARGETS_TTL_SECS,
 };
@@ -126,7 +126,12 @@ impl ResolvedContext {
                 let mut meta = CacheMeta::load(&cache_dir).unwrap_or_default();
 
                 let cached_config_path = cache_dir.join("config.toml");
+                let config_source = remote_settings.remote_config_path.as_str();
+                // A copy of another file is of no use, even offline.
+                let mut config_cached = cached_config_path.exists()
+                    && remote::is_copy_of(&meta.config_source, config_source);
                 let config_due = force
+                    || !config_cached
                     || !cache_is_fresh(
                         meta.config_fetched_at,
                         remote_settings.cache.config_ttl_secs,
@@ -134,22 +139,20 @@ impl ResolvedContext {
                 // After a failed attempt, use the stale copy for a while
                 // instead of paying the connect timeout on every command.
                 let config_backoff =
-                    !force && cached_config_path.exists() && failed_recently(meta.config_failed_at);
+                    !force && config_cached && failed_recently(meta.config_failed_at);
                 if !proxy_only && config_due && !config_backoff {
-                    match refresh_remote_config(
-                        &ssh,
-                        &remote_settings.remote_config_path,
-                        &cache_dir,
-                    ) {
+                    let started = now_secs();
+                    match refresh_remote_config(&ssh, config_source, &cache_dir) {
                         Ok(()) => {
-                            meta.config_fetched_at = now_secs();
-                            meta.config_failed_at = 0;
-                            meta.save(&cache_dir)?;
+                            config_cached = true;
+                            meta = CacheMeta::update(&cache_dir, |m| {
+                                m.config_fetched(config_source, started);
+                            })?;
                             info!(cache = %cache_dir.display(), "refreshed remote config cache");
                         }
-                        Err(e) if cached_config_path.exists() => {
-                            meta.config_failed_at = now_secs();
-                            let _ = meta.save(&cache_dir);
+                        Err(e) if config_cached => {
+                            let _ =
+                                CacheMeta::update(&cache_dir, |m| m.config_failed_at = now_secs());
                             warn!(
                                 cache = %cache_dir.display(),
                                 error = %e,
@@ -160,7 +163,7 @@ impl ResolvedContext {
                     }
                 }
 
-                let mut config = if cached_config_path.exists() {
+                let mut config = if config_cached {
                     let remote_content = std::fs::read_to_string(&cached_config_path)?;
                     VoidConfig::parse(&remote_content)?
                 } else if proxy_only {
@@ -188,8 +191,10 @@ impl ResolvedContext {
                 config.store.mode = StoreMode::Local;
                 config.store.remote = None;
 
-                let snapshot_exists = cache_dir.join("void.db").exists();
+                let snapshot_exists = cache_dir.join("void.db").exists()
+                    && remote::is_copy_of(&meta.database_source, &remote_store_path);
                 let database_due = force
+                    || !snapshot_exists
                     || !cache_is_fresh(
                         meta.database_fetched_at,
                         remote_settings.cache.database_ttl_secs,
@@ -197,19 +202,21 @@ impl ResolvedContext {
                 let database_backoff =
                     !force && snapshot_exists && failed_recently(meta.database_failed_at);
                 if !proxy_only && database_due && !database_backoff {
+                    let started = now_secs();
                     match refresh_remote_database(&ssh, &remote_store_path, &cache_dir) {
                         Ok(()) => {
-                            meta.database_fetched_at = now_secs();
-                            meta.database_failed_at = 0;
-                            meta.save(&cache_dir)?;
+                            meta = CacheMeta::update(&cache_dir, |m| {
+                                m.database_fetched(&remote_store_path, started);
+                            })?;
                             debug!(
                                 cache = %cache_dir.display(),
                                 "refreshed remote database snapshot"
                             );
                         }
                         Err(e) if snapshot_exists => {
-                            meta.database_failed_at = now_secs();
-                            let _ = meta.save(&cache_dir);
+                            let _ = CacheMeta::update(&cache_dir, |m| {
+                                m.database_failed_at = now_secs();
+                            });
                             warn!(
                                 cache = %cache_dir.display(),
                                 error = %e,
@@ -264,6 +271,19 @@ impl ResolvedContext {
 
     pub fn is_remote(&self) -> bool {
         self.mode == StoreMode::Remote
+    }
+
+    /// Whether a proxied command made the cached copies stale since this
+    /// context was loaded: it may have written to the store or the config.
+    pub fn copies_invalidated(&self) -> bool {
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        CacheMeta::load(&remote.cache_dir).is_some_and(|now| {
+            now.invalidated_at != remote.meta.invalidated_at
+                || now.config_fetched_at == 0
+                || now.database_fetched_at == 0
+        })
     }
 
     pub fn config(&self) -> &VoidConfig {
@@ -435,13 +455,13 @@ impl ResolvedContext {
                 .run_remote_with_stdio(&script, io.stdin, io.stdout, io.stderr)?,
         };
         // The remote run may have written to the store, even on a non-zero
-        // exit (partial batch). Drop the snapshot's freshness so the next
-        // local read (`inbox`, `messages`…) sees the write.
-        if let Err(e) = invalidate_database_snapshot(&remote.cache_dir) {
+        // exit (partial batch), or to the config. Drop the freshness of both
+        // copies so the next local read (`inbox`, `config get`…) sees it.
+        if let Err(e) = invalidate_cached_copies(&remote.cache_dir) {
             warn!(
                 cache = %remote.cache_dir.display(),
                 error = %e,
-                "failed to invalidate remote database snapshot after proxied command"
+                "failed to invalidate the cached remote copies after a proxied command"
             );
         }
         let exit_code = status.code().unwrap_or(1);
@@ -497,7 +517,7 @@ impl ResolvedContext {
         if self.is_remote() {
             Err(ConfigError::Remote(
                 "sync runs on the remote host when store.mode = \"remote\". \
-                 Use `ssh <host> void sync --daemon` on the server, or `void remote status`."
+                 Use `ssh <host> void sync start --daemon` on the server, or `void remote status`."
                     .into(),
             ))
         } else {
@@ -597,7 +617,7 @@ fn refresh_remote_database(
 /// say so instead of letting the next command report "no connections".
 fn created_config_notice(path: &Path, explicit: bool) -> String {
     let created = format!(
-        "Created default config at {}\nEdit it to add your connections, then run `void sync --daemon`.",
+        "Created default config at {}\nEdit it to add your connections, then run `void sync start --daemon`.",
         path.display()
     );
     if explicit {

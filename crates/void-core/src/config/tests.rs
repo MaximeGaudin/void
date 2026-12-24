@@ -225,29 +225,6 @@ fn find_connection_returns_match() {
 }
 
 #[test]
-fn find_connection_by_connector_returns_match() {
-    let config = VoidConfig {
-        store: StoreConfig::default(),
-        sync: SyncConfig::default(),
-        hooks: Default::default(),
-        mcp: Default::default(),
-        loaded_from: Default::default(),
-        connections: vec![ConnectionConfig {
-            id: "gmail-1".into(),
-            connector_type: ConnectorType::from_static("gmail"),
-            ignore_conversations: vec![],
-            settings: test_gmail_settings(Some("creds.json")),
-        }],
-    };
-    assert!(config.find_connection_by_connector("gmail").is_some());
-    assert_eq!(
-        config.find_connection_by_connector("gmail").unwrap().id,
-        "gmail-1"
-    );
-    assert!(config.find_connection_by_connector("unknown").is_none());
-}
-
-#[test]
 fn redact_token_shows_a_short_prefix_and_the_length() {
     assert_eq!(redact_token("xoxp-1234567890-abcdef"), "xoxp…(22 chars)");
     assert_eq!(redact_token("short"), "***");

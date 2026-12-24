@@ -283,7 +283,7 @@ async fn client_react_names_an_outdated_daemon() {
     });
 
     let err = react(&dir, "c", reaction()).await.unwrap_err();
-    assert!(err.to_string().contains("void sync --restart"), "{err}");
+    assert!(err.to_string().contains("void sync restart"), "{err}");
     let request = RpcRequest::decode_line(&old.await.unwrap()).unwrap();
     assert_eq!(
         request.method,
@@ -382,9 +382,9 @@ async fn an_outdated_daemon_refuses_mentions_and_members() {
         vec!["7@lid".into()],
     );
     let err = sent.await.unwrap_err().to_string();
-    assert!(err.contains("void sync --restart"), "{err}");
+    assert!(err.contains("void sync restart"), "{err}");
     let err = crate::rpc::members(&dir, "c", "1@g.us").await.unwrap_err();
-    assert!(err.to_string().contains("void sync --restart"), "{err}");
+    assert!(err.to_string().contains("void sync restart"), "{err}");
 
     let requests = old.await.unwrap();
     // An older version reads the method first, and does not know this one.

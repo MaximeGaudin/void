@@ -39,12 +39,14 @@ pub use push::{
     PUSH_STATUS_KEY,
 };
 
+pub use connector_trait::ReplyTarget;
+
 pub use compose::{
     append_gmail_signature, apply_signature_to_forward, build_forward_body, compose_rfc2822,
     compose_rfc2822_ex, compose_rfc2822_with_attachment, compose_rfc2822_with_attachments,
     encode_rfc2047, html_to_markdown, looks_like_html, looks_like_html_for_compose,
-    parse_email_address, parse_email_name, ComposeRecipients, ComposeSignature, DraftRecipients,
-    OutgoingAttachment, MAX_ATTACHMENTS_BYTES,
+    mailbox_address, parse_email_address, parse_email_name, ComposeRecipients, ComposeSignature,
+    DraftRecipients, OutgoingAttachment, MAX_ATTACHMENTS_BYTES,
 };
 
 pub struct GmailConnector {
@@ -61,9 +63,7 @@ pub struct GmailConnector {
     http: reqwest::Client,
     /// The store backing the shared rate limiter, opened once.
     limiter_store: std::sync::OnceLock<Option<std::sync::Arc<void_core::db::Database>>>,
-    /// The current access token, so a poll does not re-read the token file
-    /// until it is about to expire.
-    token: std::sync::Mutex<Option<auth::TokenCache>>,
+    token: auth::AccessToken,
     /// Opt-in IMAP IDLE push trigger (`push = "imap_idle"`); `None` = poll only.
     push: Option<PushSettings>,
     /// What the push task shares with the sync loop.
@@ -92,7 +92,7 @@ impl GmailConnector {
             account: std::sync::Mutex::new(None),
             http: crate::api::build_http_client(),
             limiter_store: std::sync::OnceLock::new(),
-            token: std::sync::Mutex::new(None),
+            token: auth::AccessToken::default(),
             push: None,
             push_state: push::PushState::default(),
             #[cfg(test)]

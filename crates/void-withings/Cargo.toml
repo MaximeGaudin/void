@@ -19,7 +19,6 @@ tokio-util = { workspace = true }
 reqwest = { workspace = true }
 chrono = { workspace = true }
 urlencoding = { workspace = true }
-url = { workspace = true }
 open = { workspace = true }
 
 # `flock` is the Unix half of the refresh lock; Windows uses an exclusive open.

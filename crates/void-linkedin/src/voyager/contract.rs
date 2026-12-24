@@ -363,6 +363,11 @@ pub(super) struct PageSpec {
     /// Whether a change of it must pause every request: without the inbox or
     /// its messages nothing works, while comments can be missing alone.
     pub essential: bool,
+    /// Whether the cursor of the request was kept for long: a refusal is then
+    /// about it, and not reported as a change of the API.
+    pub old_cursor: bool,
+    /// Whether a page of which nothing can be read may be about its content.
+    pub may_be_odd: bool,
 }
 
 pub(super) const CONVERSATIONS: PageSpec = PageSpec {
@@ -372,12 +377,19 @@ pub(super) const CONVERSATIONS: PageSpec = PageSpec {
     fields: CONVERSATION,
     ordered_by: Some("lastActivityAt"),
     essential: true,
+    old_cursor: false,
+    may_be_odd: false,
 };
 /// The same list, read past the recent conversations.
 pub(super) const OLDER_CONVERSATIONS: PageSpec = PageSpec {
     name: "older_conversations",
     essential: false,
     ..CONVERSATIONS
+};
+/// The same, from where an earlier poll stopped.
+pub(super) const RESUMED_CONVERSATIONS: PageSpec = PageSpec {
+    old_cursor: true,
+    ..OLDER_CONVERSATIONS
 };
 pub(super) const OTHER_CONVERSATIONS: PageSpec = PageSpec {
     name: "other_conversations",
@@ -397,6 +409,8 @@ pub(super) const POSTS: PageSpec = PageSpec {
     fields: POST,
     ordered_by: None,
     essential: false,
+    old_cursor: false,
+    may_be_odd: false,
 };
 /// Same.
 pub(super) const INVITATIONS: PageSpec = PageSpec {
@@ -406,6 +420,8 @@ pub(super) const INVITATIONS: PageSpec = PageSpec {
     fields: INVITATION,
     ordered_by: None,
     essential: false,
+    old_cursor: false,
+    may_be_odd: false,
 };
 pub(super) const COMMENTS: PageSpec = PageSpec {
     name: "comments",
@@ -414,6 +430,8 @@ pub(super) const COMMENTS: PageSpec = PageSpec {
     fields: COMMENT,
     ordered_by: None,
     essential: false,
+    old_cursor: false,
+    may_be_odd: false,
 };
 pub(super) const MESSAGES_BEFORE: PageSpec = PageSpec {
     name: "messages",
@@ -422,6 +440,8 @@ pub(super) const MESSAGES_BEFORE: PageSpec = PageSpec {
     fields: MESSAGE,
     ordered_by: None,
     essential: true,
+    old_cursor: false,
+    may_be_odd: true,
 };
 pub(super) const MESSAGES_PREVIOUS: PageSpec = PageSpec {
     name: "previous_messages",
@@ -430,6 +450,8 @@ pub(super) const MESSAGES_PREVIOUS: PageSpec = PageSpec {
     fields: MESSAGE,
     ordered_by: None,
     essential: true,
+    old_cursor: false,
+    may_be_odd: true,
 };
 
 pub(super) enum Page<T> {

@@ -181,3 +181,94 @@ async fn upload_streams_the_file_bytes() {
         "multipart body must carry the whole file"
     );
 }
+
+const SIGN_IN: &str = "<!DOCTYPE html><html><title>Sign in</title></html>";
+
+fn page() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(SIGN_IN, "text/html; charset=utf-8")
+}
+
+/// CL-8: without the scope `files:read` Slack answers with its sign-in page.
+/// It is not saved, does not use up the attempts, and is asked for only once
+/// per pass.
+#[tokio::test]
+async fn a_sign_in_page_is_not_the_file() {
+    let server = MockServer::start().await;
+    Mock::given(path("/files-pri/T-F1/big.bin"))
+        .respond_with(page())
+        .expect(2)
+        .mount(&server)
+        .await;
+    let store = tempfile::tempdir().unwrap();
+    let c = connector(&server, store.path());
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    for ts in ["1741700001.000100", "1741700002.000100"] {
+        c.handle_socket_event(&file_event(ts, 10), &db).await;
+    }
+    c.download_pending_files(&db).await;
+    let entry = file_entry(&db, "1741700001.000100");
+    for key in ["local_path", "download_attempts", "download_skipped"] {
+        assert!(entry.get(key).is_none(), "{key}: {entry}");
+    }
+    let err = c.download_file(&entry).await.unwrap_err().to_string();
+    assert!(err.contains("files:read"), "{err}");
+}
+
+/// CL-8: a web page someone shared is a file like another.
+#[tokio::test]
+async fn a_shared_web_page_is_downloaded() {
+    let server = MockServer::start().await;
+    Mock::given(path("/files-pri/T-F1/big.bin"))
+        .respond_with(page())
+        .mount(&server)
+        .await;
+    let store = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("mimetype", "text/html"),
+        // R2-CH-5: a snippet.
+        ("filetype", "html"),
+        ("name", "Page.HTML"),
+    ] {
+        let mut file = serde_json::json!({"mimetype": "text/plain",
+            "url_private": "https://files.slack.com/files-pri/T-F1/big.bin"});
+        file[key] = value.into();
+        let data = connector(&server, store.path()).download_file(&file).await;
+        assert_eq!(data.unwrap(), SIGN_IN.as_bytes(), "{key}");
+    }
+}
+
+/// CL-8: sign-in pages saved by earlier versions are forgotten, once.
+#[tokio::test]
+async fn saved_sign_in_pages_are_downloaded_again() {
+    let server = MockServer::start().await;
+    let store = tempfile::tempdir().unwrap();
+    let c = connector(&server, store.path());
+    let db = Database::open_in_memory().unwrap();
+    seed_message(&db, "C1", "1741700000.000100");
+    std::fs::create_dir_all(c.files_dir()).unwrap();
+    let size = SIGN_IN.len() as u64;
+    for (ts, name, content, size) in [
+        ("1741700001.000100", "F1_big.bin", SIGN_IN, 10),
+        ("1741700002.000100", "F2_big.bin", "data", 10),
+        // R2-CH-6: someone shared this page, without the extension.
+        ("1741700003.000100", "F3_page", SIGN_IN, size),
+    ] {
+        c.handle_socket_event(&file_event(ts, size), &db).await;
+        let path = c.files_dir().join(name);
+        std::fs::write(&path, content).unwrap();
+        db.edit_message_metadata(&format!("test-slack-C1-{ts}"), |m| {
+            m["files"][0]["local_path"] = path.to_str().into();
+        })
+        .unwrap();
+    }
+    assert_eq!(c.drop_saved_sign_in_pages(&db).unwrap(), 1);
+    assert!(file_entry(&db, "1741700001.000100")
+        .get("local_path")
+        .is_none());
+    assert!(!c.files_dir().join("F1_big.bin").exists());
+    assert!(file_entry(&db, "1741700002.000100")["local_path"].is_string());
+    assert!(file_entry(&db, "1741700003.000100")["local_path"].is_string());
+    assert!(c.files_dir().join("F3_page").exists());
+    assert_eq!(c.drop_saved_sign_in_pages(&db).unwrap(), 0);
+}

@@ -464,3 +464,60 @@ async fn a_file_on_stdin_is_sent_by_the_server_without_a_copy_left() {
     );
     assert_eq!(left(), [""; 0]);
 }
+
+/// An archive made through the `run` tool shows in the `inbox` tool at once,
+/// although `void mcp` keeps its context between two calls.
+#[test]
+fn mcp_reads_see_what_its_run_tool_wrote() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let r = Remote::new(None);
+    let path = format!(
+        "{}:{}",
+        r.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut mcp = std::process::Command::new(assert_cmd::cargo::cargo_bin("void"))
+        .env("PATH", path)
+        .env("HOME", r.dir.path())
+        .env_remove("VOID_HOOK")
+        .env_remove("VOID_MCP")
+        .arg("--config")
+        .arg(&r.client_config)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut lines = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let mut request = |id: u64, method: &str, params: serde_json::Value| -> String {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{request}").unwrap();
+        let answer = format!("\"id\":{id}");
+        lines
+            .by_ref()
+            .map(|line| line.expect("void mcp answers"))
+            .find(|line| line.contains(&answer))
+            .expect("void mcp answers")
+    };
+    request(
+        1,
+        "initialize",
+        serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    let inbox = serde_json::json!({"name": "inbox", "arguments": {}});
+    let before = request(2, "tools/call", inbox.clone());
+    assert!(before.contains("PANGOLIN"), "{before}");
+    let archive = serde_json::json!({"name": "run", "arguments": {"args": ["archive", "m1"]}});
+    let archived = request(3, "tools/call", archive);
+    assert!(archived.contains("archived_count"), "{archived}");
+    let after = request(4, "tools/call", inbox);
+    assert!(!after.contains("PANGOLIN"), "{after}");
+    drop(stdin);
+    mcp.wait().unwrap();
+}

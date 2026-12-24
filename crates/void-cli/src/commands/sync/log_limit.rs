@@ -1,12 +1,13 @@
 //! Keep the daemon's log from filling the disk.
 //!
-//! The daemon writes to stderr, which `void sync --daemon` or a service
+//! The daemon writes to stderr, which `void sync start --daemon` or a service
 //! manager points at a file. That file is inherited and stays open, so it
 //! cannot be renamed away: past the limit it is copied to `<log>.1`, replacing
 //! the previous copy, then emptied in place.
 
 #[cfg(unix)]
 mod imp {
+    use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
@@ -34,10 +35,25 @@ mod imp {
         let mut copy = path.clone().into_os_string();
         copy.push(".1");
         let copy = PathBuf::from(copy);
-        std::fs::copy(&path, &copy)?;
+        let mut source = std::fs::File::open(&path)?;
+        let mut target = std::fs::File::create(&copy)?;
         void_core::config::restrict_file(&copy)?;
+        copy_all(&mut source, &mut target)?;
         file.set_len(0)?;
         Ok(Some(copy))
+    }
+
+    /// Copy `source` to its end, also what other threads append during the
+    /// copy: 20 MB take long enough for a few lines. Only one written between
+    /// the last read and the emptying can still be lost.
+    pub(crate) fn copy_all(source: &mut impl Read, target: &mut impl Write) -> std::io::Result<()> {
+        // A bounded number of passes, whatever the pace of the log.
+        for _ in 0..100 {
+            if std::io::copy(source, target)? == 0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -115,6 +131,23 @@ mod tests {
         // The descriptor still open goes on at the start of the emptied file.
         log.write_all(b"next").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"next");
+    }
+
+    #[test]
+    fn lines_written_during_the_copy_are_in_it() {
+        /// A file that grows each time its end is reached.
+        struct Growing(Vec<&'static [u8]>);
+        impl std::io::Read for Growing {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let part = self.0.pop().unwrap_or_default();
+                buf[..part.len()].copy_from_slice(part);
+                Ok(part.len())
+            }
+        }
+        let mut copy = Vec::new();
+        let mut log = Growing(vec![b"last\n", b"", b"late\n", b"", b"first\n"]);
+        imp::copy_all(&mut log, &mut copy).unwrap();
+        assert_eq!(copy, b"first\nlate\nlast\n");
     }
 
     #[test]

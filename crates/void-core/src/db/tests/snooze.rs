@@ -146,3 +146,113 @@ fn snoozes_for_messages_keys_by_group() {
     assert_eq!(map.len(), 1);
     assert!(map.contains_key("ctx:t1"));
 }
+
+#[test]
+fn archive_until_archives_nothing_when_the_snooze_cannot_be_recorded() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "acc", "c"))
+        .unwrap();
+    db.upsert_message(&make_message("m", "c", "acc", "hello", 50))
+        .unwrap();
+    let msg = db.get_message("m").unwrap().unwrap();
+    let run = |sql: &str| db.conn().unwrap().execute_batch(sql).unwrap();
+    run("CREATE TRIGGER full BEFORE INSERT ON snoozes BEGIN SELECT RAISE(ABORT, 'full'); END");
+    assert!(db.archive_until(&msg, 1, 1_000).is_err());
+    assert!(!db.get_message("m").unwrap().unwrap().is_archived);
+
+    run("DROP TRIGGER full");
+    let (archived, snooze) = db.archive_until(&msg, 1, 1_000).unwrap();
+    assert_eq!((archived.len(), snooze.snoozed_until), (1, 1_000));
+    assert!(db.get_message("m").unwrap().unwrap().is_archived);
+    assert_eq!(db.list_active_snoozes().unwrap(), [snooze]);
+}
+
+/// The first reply to a Slack message moves it from its one-hour group to a
+/// thread: its snooze ended on a group without it, and it stayed archived.
+#[test]
+fn a_snooze_follows_a_message_that_changes_group() {
+    // The snoozed message moves, then the one archived with it.
+    for moved in ["m2", "m1"] {
+        let db = test_db();
+        db.upsert_conversation(&make_conversation("c1", "test-slack", "C1"))
+            .unwrap();
+        let message =
+            |id: &str, at, ctx| in_context(make_message(id, "c1", "test-slack", id, at), ctx);
+        let old = message("old", 900, "hour");
+        db.upsert_message(&old).unwrap();
+        db.mark_message_archived("old").unwrap();
+        for (id, at) in [("m1", 1_000), ("m2", 1_100)] {
+            db.upsert_message(&message(id, at, "hour")).unwrap();
+        }
+        let m2 = db.get_message_exact("m2").unwrap().unwrap();
+        db.archive_until(&m2, 2_000, 5_000).unwrap();
+
+        db.upsert_message(&message(moved, 1_050, "thread")).unwrap();
+        let m2 = db.get_message_exact("m2").unwrap().unwrap();
+        assert!(db.snooze_for_message(&m2).unwrap().unwrap().is_active());
+        assert!(db.snoozes_to_wake(4_999).unwrap().is_empty(), "{moved}");
+
+        let due = db.snoozes_to_wake(5_000).unwrap();
+        assert_eq!(due.len(), 2, "the thread and what is left of the group");
+        for (snooze, _) in due {
+            assert!(db.get_message_exact(&snooze.message_id).unwrap().is_some());
+            db.resurface_snooze(&snooze, 5_000).unwrap();
+        }
+        assert!(!archived(&db, "m1") && !archived(&db, "m2"), "{moved}");
+    }
+}
+
+/// A snooze that a deleted message alone would keep is over.
+#[test]
+fn a_group_left_with_deleted_messages_only_loses_its_snooze() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c1", "test-slack", "C1"))
+        .unwrap();
+    let message = |id: &str, ctx| in_context(make_message(id, "c1", "test-slack", id, 1_000), ctx);
+    for id in ["m1", "m2"] {
+        db.upsert_message(&message(id, "hour")).unwrap();
+    }
+    db.archive_until(&message("m2", "hour"), 2_000, 5_000)
+        .unwrap();
+    db.mark_message_deleted("m1", 3_000).unwrap();
+    db.upsert_message(&message("m2", "thread")).unwrap();
+    let left = db.list_active_snoozes().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].group_key, "ctx:thread");
+}
+
+/// A reply in the thread the snoozed message started wakes it.
+#[test]
+fn a_reply_in_the_new_thread_interrupts_the_snooze() {
+    let db = test_db();
+    seed_snoozed_thread(&db);
+    let thread = |id: &str, at| in_context(make_message(id, "c1", "test-slack", id, at), "t2");
+    db.upsert_message(&thread("reply", 3_000)).unwrap();
+    assert!(db.snoozes_to_wake(3_000).unwrap().is_empty());
+    db.upsert_message(&thread("m2", 1_100)).unwrap();
+    let woken = db.snoozes_to_wake(3_000).unwrap();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].1, WakeReason::Interrupted);
+    db.resurface_snooze(&woken[0].0, 3_000).unwrap();
+    assert!(!archived(&db, "m2"));
+    // The other message of the group is still snoozed.
+    assert!(archived(&db, "m1"));
+    let left = db.list_active_snoozes().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].message_id, "m1");
+}
+
+#[test]
+fn a_message_alone_takes_its_snooze_to_its_first_group() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c1", "test-slack", "C1"))
+        .unwrap();
+    let solo = make_message("solo", "c1", "test-slack", "x", 1_000);
+    db.upsert_message(&solo).unwrap();
+    db.archive_until(&solo, 1_500, 2_000).unwrap();
+    db.upsert_message(&in_context(solo, "t1")).unwrap();
+    let active = db.list_active_snoozes().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].group_key, "ctx:t1");
+    assert_eq!(db.resurface_snooze(&active[0], 2_000).unwrap(), 1);
+}

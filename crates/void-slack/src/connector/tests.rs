@@ -523,10 +523,10 @@ async fn backfill_saves_done_state() {
 }
 
 #[tokio::test]
-async fn start_sync_runs_saved_sync_without_backfill_or_catch_up() {
-    // backfill_done is set and the DB has no messages, so catch-up exits early.
-    // start_sync must still run saved-sync (users.list + search.messages) but must
-    // not hit backfill/catch-up endpoints (conversations.list/history).
+async fn start_sync_catches_up_with_an_empty_store() {
+    // backfill_done is set and the DB has no messages (a quiet workspace, or all
+    // past retention): what arrived meanwhile is still to be read, and
+    // saved-sync still runs (users.list + search.messages).
     let server = wiremock::MockServer::start().await;
 
     let users = serde_json::json!({"ok": true, "members": []});
@@ -552,17 +552,12 @@ async fn start_sync_runs_saved_sync_without_backfill_or_catch_up() {
 
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/conversations.list"))
-        .respond_with(wiremock::ResponseTemplate::new(200))
-        .expect(0)
-        .named("conversations.list (backfill/catch-up)")
-        .mount(&server)
-        .await;
-
-    wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .and(wiremock::matchers::path("/conversations.history"))
-        .respond_with(wiremock::ResponseTemplate::new(200))
-        .expect(0)
-        .named("conversations.history (catch-up)")
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "channels": []})),
+        )
+        .expect(1)
+        .named("conversations.list (catch-up)")
         .mount(&server)
         .await;
 
@@ -570,8 +565,10 @@ async fn start_sync_runs_saved_sync_without_backfill_or_catch_up() {
     db.set_sync_state("test-slack", "backfill_done", "1")
         .unwrap();
 
-    let connector = test_connector(&server.uri());
+    let mut connector = test_connector(&server.uri());
 
+    // These tests have no socket to wait for.
+    connector.socket_timing.socket_wait = std::time::Duration::ZERO;
     run_start_sync_briefly(&connector, std::sync::Arc::new(db)).await;
 }
 
@@ -1221,8 +1218,10 @@ async fn start_sync_runs_catch_up_when_backfill_done() {
     };
     db.upsert_message(&existing_msg).unwrap();
 
-    let connector = test_connector(&server.uri());
+    let mut connector = test_connector(&server.uri());
 
+    // These tests have no socket to wait for.
+    connector.socket_timing.socket_wait = std::time::Duration::ZERO;
     run_start_sync_briefly(&connector, db.clone()).await;
 
     let new_msg = db

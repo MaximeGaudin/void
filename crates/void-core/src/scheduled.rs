@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::connector::Connector;
-use crate::db::{Claim, ClaimFor, Database, HeldBy, ScheduledEnd, ScheduledMessage};
+use crate::db::{
+    Claim, ClaimFor, Database, HeldBy, ScheduledEnd, ScheduledMessage, ScheduledStatus,
+};
 use crate::models::{AttachedFile, Message, MessageContent};
 
 /// What is stored of a message. A field this version does not know makes the
@@ -392,6 +394,10 @@ pub async fn deliver(
             let why = format!("its file {} is no longer in the store", file.name());
             return Ok(db.finish_scheduled(message, &ScheduledEnd::Failed(why), clock())?);
         }
+        if !db.may_send_scheduled(message, clock())? {
+            let row = db.get_scheduled(&message.id)?;
+            return row.ok_or_else(|| anyhow::anyhow!("scheduled message {} is gone", message.id));
+        }
         let outgoing = Outgoing {
             target: &message.target,
             reply: message.reply_to.is_some().then_some(OutgoingReply {
@@ -508,6 +514,10 @@ pub async fn send_now(
         }
         let end = ScheduledEnd::TakenOver { now: true };
         message = db.finish_scheduled(&message, &end, clock())?;
+        // The answer took longer than the claim, and the user cancelled it.
+        if message.status != ScheduledStatus::Sending {
+            return Ok(SentNow::Not(Some(Box::new(message))));
+        }
     }
     let sent = deliver(db, conn, store, &message, max_late, &clock).await?;
     Ok(SentNow::Tried(Box::new(sent)))
@@ -633,6 +643,10 @@ pub async fn edit_held<'a>(
         db.finish_scheduled(&message, &not_taken_back(&e), clock())?;
         return Ok(HeldChange::StillHeld(e));
     }
+    // The answer took longer than the claim, and the user cancelled it.
+    if !db.may_send_scheduled(&message, clock())? {
+        return Ok(HeldChange::Not(db.get_scheduled(id)?.map(Box::new)));
+    }
     let again = ScheduleOp::Schedule {
         target: message.target.clone(),
         reply: message.reply_to.is_some().then_some(message.in_thread),
@@ -641,8 +655,18 @@ pub async fn edit_held<'a>(
     };
     let error = match call(again).await {
         Ok(ScheduleReply::Scheduled { service_id, .. }) => {
-            let end = ScheduledEnd::HeldByService { service_id };
+            let end = ScheduledEnd::HeldByService {
+                service_id: service_id.clone(),
+            };
             let row = db.finish_scheduled(&message, &end, clock())?;
+            if row.status == ScheduledStatus::Cancelled {
+                let mut new = message;
+                new.service_id = Some(service_id);
+                return Ok(match call(delete_op(&new)).await {
+                    Ok(_) => HeldChange::Not(Some(Box::new(row))),
+                    Err(e) => HeldChange::StillHeld(e),
+                });
+            }
             return Ok(HeldChange::Done(Box::new(row)));
         }
         Ok(_) => OpError {

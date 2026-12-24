@@ -92,8 +92,8 @@ async fn a_reply_goes_to_the_address_that_was_checked() {
     .await;
     let gmail = connector(&server.uri());
     // Not `From`, which the store has: where the reply really goes.
-    let address = gmail.reply_address("m1").await.unwrap();
-    assert_eq!(address.as_deref(), Some("list@example.com"));
+    let target = gmail.reply_target("m1").await.unwrap();
+    assert_eq!(target.header(), "list@example.com");
 
     let sent = gmail.send_scheduled(message("m1", Some("checked@example.com")));
     assert_eq!(sent.await.unwrap(), "r1");

@@ -18,7 +18,7 @@ void --store /path/to/store --config /path/to/config.toml mcp
 
 **Important:** stdout is reserved for the JSON-RPC stream. Do not wrap `void mcp` in scripts that print to stdout.
 
-Ensure `void sync --daemon` is running so the local SQLite cache stays current.
+Ensure `void sync start --daemon` is running so the local SQLite cache stays current.
 
 ## Client configuration
 
@@ -71,7 +71,7 @@ Calendar, LinkedIn, GitHub, HN, Google News, Reddit, …) into one local inbox.
 - Confirm with the user before sending external messages or deleting anything.
 - For commands without a named tool, use `run` with a CLI args array
   (e.g. `["calendar","create",...]`, `["hook","list"]`).
-- Reads come from a local cache kept fresh by `void sync --daemon`.
+- Reads come from a local cache kept fresh by `void sync start --daemon`.
 
 Start by calling `inbox` and summarize what needs attention.
 Optional focus: prioritize anything related to <connector or topic>.
@@ -98,9 +98,9 @@ Another:
 }
 ```
 
-Each command runs as a separate process that does not block other tool calls, and is killed after `timeout_secs` (tool parameter, default 120, at most 600) or when the client cancels the call; a killed command is reported as a tool error.
+Each command runs as a separate process that does not block other tool calls, and is killed after `timeout_secs` (tool parameter, default 120, at most 600), when it prints more than 64 MB or when the client cancels the call; a killed command is reported as a tool error.
 
-Successful commands return the same JSON envelope printed by the CLI (`{ "data", "error" }` or paginated). Non-JSON stdout is wrapped as `{ "stdout": "..." }` with optional `stderr` when present. On success, informational stderr is omitted when stdout is already a JSON envelope (agents should not treat status lines as failures).
+Successful commands return the same JSON envelope printed by the CLI (`{ "data", "error" }` or paginated). So does a batch where some items failed (`archive`, `snooze`, `message`, `download`…): `error` is set and `data` still has a row for each item. Non-JSON stdout is wrapped as `{ "stdout": "..." }` with optional `stderr` when present. On success, informational stderr is omitted when stdout is already a JSON envelope (agents should not treat status lines as failures).
 
 Do **not** pass global CLI flags (`--store`, `--config`, `--verbose`/`-v`, `--no-context`, `--local-store`) inside `run` args — the server already injects `--store`/`--config`, and `no_context` is a tool parameter.
 
@@ -129,7 +129,7 @@ These call the shared service layer in-process (faster, typed schemas). Prefer *
 | `members` | `void members` | Who is in a conversation (`conversation`, its ID). **Live network I/O**, local store only: with a remote store, use `run`. See [Members](commands.md#members) |
 | `slack_saved` | `void slack saved` | Slack Later / saved-for-later messages |
 | `calendar` | `void calendar list` | Events from local sync cache (`size` default 200, `page`; `pagination.has_more` when more are left; `refresh: true` asks Google Calendar for changes first) |
-| `health` | `void doctor` (connectivity subset) | Per-connection health checks (**live network I/O**, unlike the DB-only read tools) |
+| `health` | `void doctor` (connectivity subset) | Per-connection health checks, with how the last polls of the daemon went in `last_poll` (**live network I/O**, unlike the DB-only read tools) |
 
 In `inbox`, `messages`, `search` and `slack_saved`, names take the place of [mentions](commands.md#mentions) in `body`, unlike with the commands. `resolve_mentions: false` keeps the text of the service. Through `run`, add `--resolve-mentions`.
 
@@ -155,16 +155,18 @@ In `inbox`, `messages`, `search` and `slack_saved`, names take the place of [men
 
 `cc` / `bcc` and `signature` / `signature_from` on `send` / `reply` / `forward` match the CLI `--cc` / `--bcc` and `--signature` / `--signature-from` flags (Gmail only). Signature requires a prior interactive grant of `gmail.settings.basic` (run one terminal command with `--signature`); the MCP server will not open a browser. Pass a body/comment without an existing signature — append is not idempotent.
 
+`send`, `reply` and `forward` answer with the fields of the command (`id`, `status`, `scheduled_at`) and `message_id`, which equals `id`. `edit` answers with `id`, the ID it was given, and Slack's `ts`; its `message_id` is the `ts` too.
+
 ### Tool annotations and send guardrails
 
 Every tool declares MCP [tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool-annotations) so clients can decide what needs confirmation: read tools are `readOnlyHint: true`; `send`, `reply`, `react`, `forward`, `edit`, `delete`, `read`, `archive`, `mute` and `run` (it can run any subcommand) are `destructiveHint: true`; `unarchive` and `unread` change the inbox but destroy nothing (`readOnlyHint: false`, `destructiveHint: false`). Configure your client to ask before calling destructive tools.
 
 An agent that reads your messages through MCP can be steered by their content (prompt injection). Two guardrails limit what it can send:
 
-- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit`, `delete` (named tools and through `run`), `gmail draft send` and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. People in `mention` must be on it too; `mention_everyone` has no list of its own, since it reaches the members of a conversation that is on it. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
+- Set `[mcp] allowed_recipients` in `config.toml` to restrict `send`, `reply`, `forward`, `edit`, `delete` (named tools and through `run`), `gmail draft send`, `scheduled edit` / `cancel` / `send` and `linkedin invitations accept` / `ignore` (through `run`) to a list of recipients. People in `mention` must be on it too; `mention_everyone` has no list of its own, since it reaches the members of a conversation that is on it. Empty, the default, allows any recipient. See [`[mcp]`](configuration.md#mcp).
 - When `void mcp` runs under a [hook](hooks.md) agent (`VOID_HOOK` set), sending is refused unless the hook or `[hooks]` allows it, a deletion unless the hook has `allow_delete`, `scheduled cancel` unless the hook lists it, `mention_everyone` unless it has `allow_mention_everyone`, an answer to a LinkedIn invitation follows [`answer_invitations`](hooks.md#sorting-linkedin-invitations) of the hook, and every tool, named or through `run`, applies the hook's [permissions](hooks.md#permissions) (`health` counts as `doctor`). See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
-The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
+The server reads `config.toml` again when it changes (and, in remote store mode, re-checks the snapshot at most every 30 seconds, and after each write made through `run`), so a new `[mcp] allowed_recipients`, a new connection or a fresher remote snapshot applies to the next tool call without restarting the MCP client. An edit that does not parse is ignored and the last good configuration stays in force.
 
 In-process write tools (`send`, `reply`, `react`, `edit`, `delete`, `forward`, `read`, `unread`, `archive`, `unarchive`, `mute`) require **local store mode**. Use **`run`** instead when on a remote client — it follows the same SSH proxy path as the CLI.
 

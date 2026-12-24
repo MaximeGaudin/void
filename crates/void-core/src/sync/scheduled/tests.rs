@@ -24,6 +24,8 @@ enum Answer {
     /// Never answers.
     Stuck,
     Panic,
+    /// The claim of message `a` ends, and the user cancels it, meanwhile.
+    Cancelled(Arc<Database>),
 }
 
 #[derive(Default)]
@@ -36,7 +38,13 @@ struct Stub {
     /// Failures of the next operations on messages the service holds.
     op_errors: Mutex<Vec<Option<SendFailure>>>,
     edits_in_place: bool,
+    /// What happens elsewhere before the service answers.
+    meanwhile: Mutex<Option<Meanwhile>>,
+    /// Before which of its answers, counted from 0.
+    meanwhile_at: usize,
 }
+
+type Meanwhile = Box<dyn FnOnce() + Send>;
 
 #[derive(Debug, thiserror::Error)]
 #[error("stub: {0:?}")]
@@ -66,7 +74,7 @@ impl Connector for Stub {
         &self.id
     }
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
-        caught_up(&db, &self.id);
+        caught_up(&db, &self.id, T0);
         cancel.cancelled().await;
         Ok(())
     }
@@ -98,6 +106,12 @@ impl Connector for Stub {
             Answer::Lost => anyhow::bail!("connection reset"),
             Answer::Stuck => std::future::pending().await,
             Answer::Panic => panic!("a bug"),
+            Answer::Cancelled(db) => {
+                db.sweep_scheduled(None, HOUR, T0 + HOUR)?;
+                let done = db.cancel_scheduled("a", T0 + HOUR)?;
+                assert!(matches!(done, Transition::Done(_)));
+                Ok("id1".into())
+            }
             _ => Ok(format!("id{}", self.sent.lock().unwrap().len())),
         }
     }
@@ -108,7 +122,13 @@ impl Connector for Stub {
         }
     }
     async fn scheduling(&self, op: &ScheduleOp) -> anyhow::Result<ScheduleReply> {
+        let nth = self.ops.lock().unwrap().len();
         self.ops.lock().unwrap().push(op.clone());
+        if nth == self.meanwhile_at {
+            if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
+                meanwhile();
+            }
+        }
         if matches!(op, ScheduleOp::Edit { .. }) && !self.edits_in_place {
             return Ok(ScheduleReply::NotSupported);
         }
@@ -132,6 +152,7 @@ struct World {
     db: Arc<Database>,
     store: tempfile::TempDir,
     started: tokio::time::Instant,
+    unhealthy: Unhealthy,
 }
 
 impl World {
@@ -140,6 +161,7 @@ impl World {
             db: Arc::new(Database::open_in_memory().unwrap()),
             store: tempfile::tempdir().unwrap(),
             started: tokio::time::Instant::now(),
+            unhealthy: Unhealthy::default(),
         }
     }
 
@@ -153,6 +175,8 @@ impl World {
             store: self.store.path().to_path_buf(),
             max_late: HOUR,
             clock: move || T0 + started.elapsed().as_secs() as i64,
+            unhealthy: Arc::clone(&self.unhealthy),
+            last_look: LastLook::default(),
         };
         (cancel.clone(), sender.start(cancel))
     }
@@ -283,6 +307,22 @@ async fn waits_for_the_connection() {
     assert_eq!(stub.sent(), ["hello"]);
 }
 
+/// The service would refuse everything, which would be final.
+#[tokio::test(start_paused = true)]
+async fn waits_for_a_connection_that_failed_its_health_check() {
+    let w = World::new();
+    let stub = Stub::new(vec![]);
+    lock(&w.unhealthy).insert("w".into());
+    let (_cancel, _daemon) = w.daemon(&stub);
+    w.add("a", T0 + 10);
+    wait(600).await;
+    let row = w.row("a");
+    assert_eq!((row.status, row.attempts), (ScheduledStatus::Waiting, 0));
+    lock(&w.unhealthy).clear();
+    wait(10).await;
+    assert_eq!(w.status("a"), ScheduledStatus::Sent);
+}
+
 #[tokio::test(start_paused = true)]
 async fn offline_for_too_long_is_missed() {
     let w = World::new();
@@ -383,6 +423,7 @@ async fn one_of_cancel_edit_and_two_senders_wins() {
         db: Arc::new(Database::open(&path).unwrap()),
         store: tempfile::tempdir().unwrap(),
         started: tokio::time::Instant::now(),
+        unhealthy: Unhealthy::default(),
     };
     for round in 0..20 {
         let id = format!("m{round}");
@@ -495,6 +536,20 @@ async fn each_part_leaves_once_and_the_files_go_with_the_last() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_other_parts_do_not_leave_once_it_is_cancelled() {
+    let w = World::new();
+    let stub = Stub::new(vec![Answer::Cancelled(Arc::clone(&w.db))]);
+    let part = |text: &str| ScheduledContent::text_only(text).parts.remove(0);
+    w.add_with("a", T0 + 5, |m| {
+        m.content.parts = vec![part("one"), part("two")];
+    });
+    let (_cancel, _daemon) = w.daemon(&stub);
+    wait(60).await;
+    assert_eq!(stub.sent(), ["one"]);
+    assert_eq!(w.status("a"), ScheduledStatus::Cancelled);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_lost_file_or_an_unknown_field_is_refused() {
     let w = World::new();
     let stub = Stub::new(vec![]);
@@ -527,7 +582,7 @@ async fn unless_reply_cancels_only_for_a_later_message_of_someone_else() {
     let w = World::new();
     let stub = Stub::new(vec![]);
     let (_cancel, _daemon) = w.daemon(&stub);
-    caught_up(&w.db, "w");
+    caught_up(&w.db, "w", T0);
     w.message("before", T0 - 1, Some(false));
     w.message("mine", T0 + 1, Some(true));
     w.message("nobody", T0 + 1, None);
@@ -555,7 +610,7 @@ async fn unless_reply_waits_until_the_connection_caught_up() {
     assert_eq!(w.status("a"), ScheduledStatus::Waiting);
     // The reply was among what the connection missed.
     w.message("theirs", T0 + 5, Some(false));
-    caught_up(&w.db, "w");
+    caught_up(&w.db, "w", T0);
     wait(5).await;
     assert_eq!(w.status("a"), ScheduledStatus::Cancelled);
     assert!(stub.sent().is_empty());
@@ -589,16 +644,17 @@ fn a_sleep_of_the_machine_asks_for_a_new_catch_up() {
     let db = Database::open_in_memory().unwrap();
     let known = |now| knows_replies(&db, "w", now).unwrap();
     assert!(!known(T0));
-    db.set_sync_state("w", CAUGHT_UP_KEY, &T0.to_string())
-        .unwrap();
+    caught_up(&db, "w", T0);
     assert!(known(T0 + 10));
     db.set_sync_state(DAEMON, RESUMED_KEY, &(T0 + 100).to_string())
         .unwrap();
     assert!(!known(T0 + 110));
     // It had time to notice that its connection was lost.
     assert!(known(T0 + 100 + RESUMED_SECS));
-    db.set_sync_state("w", CAUGHT_UP_KEY, &(T0 + 105).to_string())
-        .unwrap();
+    // R5-1: a pass that started before the sleep ends after it.
+    caught_up(&db, "w", T0 + 50);
+    assert!(!known(T0 + 110));
+    caught_up(&db, "w", T0 + 105);
     assert!(known(T0 + 110));
     missed_something(&db, "w");
     assert!(!known(T0 + 1000));
@@ -615,6 +671,8 @@ async fn a_clock_that_jumps_is_followed() {
         connectors: vec![Arc::clone(&stub) as Arc<dyn Connector>],
         store: w.store.path().to_path_buf(),
         max_late: HOUR,
+        unhealthy: Unhealthy::default(),
+        last_look: LastLook::default(),
         clock: move || T0 + started.elapsed().as_secs() as i64 + by.load(Ordering::SeqCst),
     };
     w.add("soon", T0 + 5000);
@@ -629,6 +687,41 @@ async fn a_clock_that_jumps_is_followed() {
     assert_eq!(w.status("missed"), ScheduledStatus::Missed);
     let resumed = w.db.get_sync_state(DAEMON, RESUMED_KEY).unwrap();
     assert!(resumed.is_some());
+}
+
+/// The loop of the connection wakes before the one of the sweeps: it must not
+/// take what the store had before the sleep for all there is.
+#[tokio::test(start_paused = true)]
+async fn unless_reply_waits_for_a_catch_up_after_a_sleep() {
+    // The time awake stands still during the sleep, or not (Windows).
+    for stands_still in [true, false] {
+        let w = World::new();
+        let stub = Stub::new(vec![]);
+        let jump = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (started, by) = (tokio::time::Instant::now(), Arc::clone(&jump));
+        let sender = Sender {
+            db: Arc::clone(&w.db),
+            connectors: vec![Arc::clone(&stub) as Arc<dyn Connector>],
+            store: w.store.path().to_path_buf(),
+            max_late: HOUR,
+            unhealthy: Unhealthy::default(),
+            last_look: LastLook::default(),
+            clock: move || T0 + started.elapsed().as_secs() as i64 + by.load(Ordering::SeqCst),
+        };
+        // The connection looks at 62 s, the sweeps at 60 s and 65 s.
+        w.add("alarm", T0 + 62);
+        w.add_with("a", T0 + 500, |m| m.unless_reply = true);
+        let _daemon = sender.start(CancellationToken::new());
+        caught_up(&w.db, "w", T0);
+        wait(61).await;
+        match stands_still {
+            true => jump.store(1000, Ordering::SeqCst),
+            false => tokio::time::advance(Duration::from_secs(1000)).await,
+        }
+        wait(20).await;
+        assert_eq!(w.status("alarm"), ScheduledStatus::Sent);
+        assert_eq!(w.status("a"), ScheduledStatus::Waiting, "{stands_still}");
+    }
 }
 
 fn held(w: &World, id: &str) {
@@ -754,6 +847,99 @@ async fn send_now_takes_a_message_back_from_the_service_first() {
         [ScheduleOp::Delete { .. }]
     ));
     assert_eq!(stub.sent(), ["hello"]);
+}
+
+/// The service answers once the claim has ended, for example after a sleep of
+/// the machine.
+#[tokio::test]
+async fn a_late_answer_of_the_service_does_not_send_a_cancelled_message() {
+    for cancelled in [true, false] {
+        let w = World::new();
+        held(&w, "Q1");
+        let stub = failing(vec![]);
+        let db = Arc::clone(&w.db);
+        *stub.meanwhile.lock().unwrap() = Some(Box::new(move || {
+            let later = crate::remote_changes::unix_now() + HOUR;
+            db.sweep_scheduled(None, HOUR, later).unwrap();
+            if cancelled {
+                let done = db.cancel_scheduled("Q1", later).unwrap();
+                assert!(matches!(done, Transition::Done(_)));
+            }
+        }));
+        let sent = send_now(&w.db, stub.as_ref(), w.store.path(), "Q1", "cli-x", HOUR);
+        let sent = sent.await.unwrap();
+        if cancelled {
+            assert!(matches!(sent, SentNow::Not(Some(_))));
+            assert_eq!(w.status("Q1"), ScheduledStatus::Cancelled);
+            assert!(stub.sent().is_empty());
+        } else {
+            assert_eq!(w.status("Q1"), ScheduledStatus::Sent);
+            assert_eq!(stub.sent(), ["hello"]);
+        }
+    }
+}
+
+/// R5-3: an edit asks the service to change, to delete, then to schedule. The
+/// claim ends and the user cancels before the answer to one of the last two.
+#[tokio::test]
+async fn an_edit_does_not_bring_back_a_cancelled_message() {
+    for cancelled_at in [1, 2] {
+        let w = World::new();
+        held(&w, "Q1");
+        let db = Arc::clone(&w.db);
+        let meanwhile: Meanwhile = Box::new(move || {
+            let later = crate::remote_changes::unix_now() + HOUR;
+            db.sweep_scheduled(None, HOUR, later).unwrap();
+            let done = db.cancel_scheduled("Q1", later).unwrap();
+            assert!(matches!(done, Transition::Done(_)));
+        });
+        let stub = Arc::new(Stub {
+            id: "w".into(),
+            meanwhile: Mutex::new(Some(meanwhile)),
+            meanwhile_at: cancelled_at,
+            ..Default::default()
+        });
+        let edited = change(&w, &stub, "Q1", Some("new")).await;
+        assert!(matches!(edited, HeldChange::Not(Some(_))), "{edited:?}");
+        assert_eq!(w.status("Q1"), ScheduledStatus::Cancelled);
+        let last = stub.ops.lock().unwrap().last().cloned().unwrap();
+        let ScheduleOp::Delete { service_id, .. } = last else {
+            panic!("the service still holds it: {last:?}");
+        };
+        assert_eq!(service_id, ["Q1", "Q2"][cancelled_at - 1]);
+    }
+}
+
+/// `void scheduled list` asks the service, and the message is edited, which
+/// may give it another id there, before the answer is written.
+#[tokio::test]
+async fn an_old_answer_of_the_service_does_not_undo_an_edit() {
+    // R5-4: Telegram edits in place, and keeps the id.
+    for edits_in_place in [false, true] {
+        let w = World::new();
+        held(&w, "Q1");
+        let before = w.row("Q1");
+        let stub = Arc::new(Stub {
+            id: "w".into(),
+            edits_in_place,
+            ..Default::default()
+        });
+        let edited = change(&w, &stub, "Q1", Some("new")).await;
+        assert!(matches!(edited, HeldChange::Done(_)));
+        let after = w.row("Q1");
+        assert_eq!(before.service_id == after.service_id, edits_in_place);
+
+        w.db.service_lost_scheduled(&before, T0).unwrap();
+        assert_eq!(w.status("Q1"), ScheduledStatus::Waiting);
+        let old = before.content.as_ref().unwrap();
+        w.db.refresh_service_scheduled(&before, old, before.send_at)
+            .unwrap();
+        assert_eq!(w.row("Q1").content.unwrap().text(), "new");
+
+        // An answer about the message as it is now counts.
+        w.db.service_lost_scheduled(&after, T0).unwrap();
+        assert_eq!(w.status("Q1"), ScheduledStatus::Cancelled);
+    }
 }
 
 #[tokio::test]

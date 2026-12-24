@@ -116,6 +116,23 @@ end tell"#
     }
 }
 
+/// `content` with the path of its file made absolute. Messages resolves a
+/// relative path against its own directory, not the caller's, and a file it
+/// cannot find gives no usable error.
+pub(crate) fn with_absolute_path(content: &MessageContent) -> Result<MessageContent> {
+    let mut content = content.clone();
+    if let MessageContent::File { path, .. } = &mut content {
+        *path = std::path::absolute(&*path)
+            .with_context(|| format!("resolving the attachment path {}", path.display()))?;
+        let metadata = std::fs::metadata(&*path)
+            .with_context(|| format!("cannot read the attachment {}", path.display()))?;
+        if !metadata.is_file() {
+            anyhow::bail!("the attachment {} is not a file", path.display());
+        }
+    }
+    Ok(content)
+}
+
 /// Builds the AppleScript snippet to send text or a file to an iMessage / SMS
 /// recipient: a handle, a 1:1 chat GUID or a group chat GUID.
 pub fn build_applescript(to: &str, content: &MessageContent) -> Result<String> {
@@ -358,6 +375,7 @@ pub async fn send_and_confirm(
     content: &MessageContent,
     timeout: Duration,
 ) -> Result<String> {
+    let content = &with_absolute_path(content).map_err(not_sent)?;
     let script = build_applescript(to, content).map_err(not_sent)?;
     let target = parse_target(to);
     let expected = expected_rows(content);

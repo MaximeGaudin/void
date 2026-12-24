@@ -187,13 +187,20 @@ fn caught_up_needs_the_socket_before_the_reading() {
         at.is_some_and(|at| !at.is_empty())
     };
     let state = CaughtUp::default();
-    state.read_all(&db, "s");
-    assert!(!known());
-    assert!(state.connected(), "read again");
-    assert!(!known());
-    state.read_all(&db, "s");
+    let before = state.session();
+    state.connected();
+    state.read_all(&db, "s", before, 1);
+    assert!(!known(), "the socket came up during the reading");
+    let first = state.session();
+    state.read_all(&db, "s", first, 1);
     assert!(known());
     state.disconnected(&db, "s");
     assert!(!known());
-    assert!(!state.connected(), "the reconnection reads anyway");
+    state.read_all(&db, "s", first, 1);
+    assert!(!known(), "the socket is down");
+    state.connected();
+    state.read_all(&db, "s", first, 1);
+    assert!(!known(), "it was down during the reading");
+    state.read_all(&db, "s", state.session(), 1);
+    assert!(known());
 }

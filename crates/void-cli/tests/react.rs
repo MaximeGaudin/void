@@ -50,7 +50,7 @@ impl Connector for Stub {
             "slack" => ReactionChange::Named {
                 name: void_core::emoji::to_name(&emoji)?,
                 user: "UME".into(),
-                is_from_me: true,
+                is_from_me: Some(true),
                 added: !request.remove,
                 changed: true,
             },

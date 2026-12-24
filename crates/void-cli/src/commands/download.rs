@@ -79,10 +79,28 @@ pub async fn run(args: &DownloadArgs) -> anyhow::Result<()> {
 }
 
 /// Write each `(name, bytes)` as `<dir>/<i>_<safe name>`; report every file.
+/// The command fails when one of them could not be downloaded.
 pub(crate) fn save_numbered(
     dir: &str,
     files: Vec<(String, anyhow::Result<Vec<u8>>)>,
 ) -> anyhow::Result<()> {
+    if void_core::store::is_stdout_path(dir) {
+        anyhow::bail!(
+            "the message has {} files: pass --index N to write one to stdout, or a directory",
+            files.len()
+        );
+    }
+    if void_core::store::is_staged_download(dir) {
+        // For a client of this store, which pulls back one file. Without this
+        // its user reads that files were saved, in a folder of this machine.
+        anyhow::bail!(
+            "in remote store mode a message with several files is downloaded one file at a \
+             time: pass --index N, from 0 to {}",
+            files.len().saturating_sub(1)
+        );
+    }
+    // Before the directory is created, which an agent may not do anywhere.
+    crate::service::guard::check_download_target(dir)?;
     std::fs::create_dir_all(dir)?;
     let mut saved = Vec::new();
     for (i, (name, data)) in files.into_iter().enumerate() {
@@ -99,7 +117,7 @@ pub(crate) fn save_numbered(
             }
         }
     }
-    crate::output::emit(saved)
+    crate::output::emit_envelope(&crate::service::writes::batch_envelope(saved))
 }
 
 /// Gmail attachments listed in the message metadata (`filename`,
@@ -186,9 +204,47 @@ async fn download_imessage(msg: &Message, args: &DownloadArgs) -> anyhow::Result
 
 #[cfg(test)]
 mod tests {
-    use super::message_for;
+    use super::{message_for, save_numbered};
     use void_core::db::Database;
     use void_core::test_fixtures::{make_conversation_named, make_message};
+
+    #[test]
+    fn a_file_that_fails_fails_the_command_and_the_others_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let out = out.to_str().unwrap();
+        let good = || ("a.txt".to_string(), Ok(b"x".to_vec()));
+        save_numbered(out, vec![good(), good()]).unwrap();
+        let failed = ("b.txt".to_string(), Err(anyhow::anyhow!("expired")));
+        let err = save_numbered(out, vec![failed, good()]).unwrap_err();
+        assert_eq!(err.to_string(), "1 of 2 item(s) failed");
+        assert!(std::path::Path::new(out).join("1_a.txt").exists());
+    }
+
+    #[test]
+    fn several_files_do_not_fit_stdout() {
+        for out in ["-", "/dev/stdout"] {
+            let err = save_numbered(out, Vec::new()).unwrap_err().to_string();
+            assert!(err.contains("--index"), "{err}");
+        }
+        assert!(!std::path::Path::new("-").exists());
+    }
+
+    /// A client of a remote store pulls back one file: say so before any other
+    /// file is reported as saved.
+    #[test]
+    fn several_files_are_refused_to_a_remote_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        // As the client writes it, with `/` on every system.
+        let root = dir.path().display();
+        let out = format!("{root}/staging/0b9a3c1e-7f0e-4d8e-9a53-2f1f6f0f7c11-photos");
+        let file = || ("a.txt".to_string(), Ok(b"x".to_vec()));
+        let result = save_numbered(&out, vec![file(), file()]);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("--index N, from 0 to 1"), "{error}");
+        assert!(!staging.exists());
+    }
 
     #[test]
     fn message_for_checks_the_connector() {

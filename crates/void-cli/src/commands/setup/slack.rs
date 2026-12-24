@@ -73,6 +73,7 @@ pub(crate) async fn setup_slack(
     say!("    channels:write      — Mark public channels as read or unread");
     say!("    chat:write          — Send messages as you");
     say!("    emoji:read          — List the workspace's own emoji");
+    say!("    files:read          — Download shared files");
     say!("    files:write         — Upload and share files");
     say!("    groups:history      — View messages in private channels");
     say!("    groups:read         — View basic info about private channels");

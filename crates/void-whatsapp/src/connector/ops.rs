@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tracing::{debug, info, warn};
@@ -15,12 +16,13 @@ use void_core::scheduled::not_sent;
 use wa_rs::client::Client;
 use wa_rs::send::{RevokeType, SendOptions};
 use wa_rs::Jid;
-use wa_rs_proto::whatsapp::ContextInfo;
+use wa_rs_proto::whatsapp::Message as WaMessage;
 
 use super::delivery::{confirm_stream_past_write, precheck, with_send_timeout};
-use super::media::{download_media_with_client, upload_and_build_media_message};
+use super::media::{download_media_with_client, text_after_file, upload_and_build_media_message};
 use super::mentions;
 use super::own_messages::{check_chat, check_delete, check_edit};
+use super::quote::quote_context;
 use super::reaction::{build_reaction, own_reaction, reaction_emoji};
 use super::read_state::{receipts, receipts_setting, tick_for};
 use super::self_chat::OwnIdentity;
@@ -135,6 +137,9 @@ impl WhatsAppConnector {
                     data_base64: STANDARD.encode(data),
                 })
             }
+            RpcMethod::DownloadMessage { .. } => {
+                anyhow::bail!("a WhatsApp file is downloaded with the keys of its message")
+            }
             RpcMethod::DownloadMediaToFile { params, path } => {
                 let out = std::path::PathBuf::from(&path);
                 if !out.is_absolute() {
@@ -225,9 +230,16 @@ impl WhatsAppConnector {
             .await
             .map_err(not_sent)?;
 
-        let context_info = quote.map(|id| ContextInfo {
-            stanza_id: Some(id),
-            ..Default::default()
+        let db = self.store_db.lock().expect("mutex").clone();
+        let context_info = quote.map(|id| {
+            quote_context(
+                db.as_deref(),
+                &self.config_id,
+                &identity,
+                &chat_jid,
+                &jid,
+                id,
+            )
         });
         let (content, context_info) = if mentioned.is_empty() {
             (content, context_info)
@@ -257,23 +269,45 @@ impl WhatsAppConnector {
             .map_err(not_sent)?,
             _ => build_wa_message(&content, context_info).map_err(not_sent)?,
         };
+        let text_after = match &content {
+            MessageContent::File { path, caption, .. } => text_after_file(path, caption.as_deref()),
+            MessageContent::Text { .. } => None,
+        };
 
-        // The timeout covers the stanza write; the media upload above has its
-        // own size-proportional deadline.
-        let msg_id = with_send_timeout(
-            &self.config_id,
-            client.send_message_with_options(jid, msg.clone(), SendOptions::default()),
-        )
-        .await?;
-        confirm_stream_past_write(&client, &self.config_id, &msg_id).await?;
-        debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp message sent via sync");
         let sent_to = if self_chat {
             SentTo::SelfChat(target)
         } else {
             SentTo::Chat(&chat_jid)
         };
-        self.record_sent(&client, sent_to, &msg_id, &msg).await;
+        let msg_id = self.deliver(&client, jid.clone(), msg, sent_to).await?;
+        if let Some(text) = text_after {
+            let msg = build_wa_message(&MessageContent::from_text(&text), None)?;
+            self.deliver(&client, jid, msg, sent_to)
+                .await
+                .context("the audio file was sent, but not the text that goes with it")?;
+        }
         super::presence::schedule_unavailable(Arc::clone(&client));
+        Ok(msg_id)
+    }
+
+    /// Write one message, make sure the server read it, and store it.
+    async fn deliver(
+        &self,
+        client: &Client,
+        jid: Jid,
+        msg: WaMessage,
+        sent_to: SentTo<'_>,
+    ) -> anyhow::Result<String> {
+        // The timeout covers the stanza write; a media upload has its own
+        // size-proportional deadline.
+        let msg_id = with_send_timeout(
+            &self.config_id,
+            client.send_message_with_options(jid, msg.clone(), SendOptions::default()),
+        )
+        .await?;
+        confirm_stream_past_write(client, &self.config_id, &msg_id).await?;
+        debug!(connection_id = %self.config_id, message_id = %msg_id, "WhatsApp message sent via sync");
+        self.record_sent(client, sent_to, &msg_id, &msg).await;
         Ok(msg_id)
     }
 

@@ -16,11 +16,10 @@ use void_core::db::{Database, ReadPlace};
 use void_core::models::{Conversation, Message};
 use void_core::read_state::ReadRequest;
 use void_core::remote_changes::{self, unix_now, Applied, ChangeKind, NewChange};
-use void_core::sync::is_daemon_running;
 
 use super::journal;
 use super::writes::{
-    connection_of_message, conversation_change, via_daemon_or_direct, Batch, RemoteUpdate,
+    connection_of_message, conversation_change, via_daemon_or_direct, Batch, Daemon, RemoteUpdate,
 };
 use crate::commands::connector_factory;
 use crate::commands::resolve::resolve_message;
@@ -201,7 +200,7 @@ impl<'a> Target<'a> {
             return Ok(Sent::Deferrable(applied.await?));
         }
         let warning = via_daemon_or_direct(
-            is_daemon_running(store_path),
+            Daemon::for_connection(store_path, connection),
             || {
                 let request = request.clone();
                 void_whatsapp::rpc::mark_read(store_path, &connection.id, request, self.unread)

@@ -10,7 +10,7 @@ Configure and run sync as usual:
 
 ```bash
 void setup
-void sync --daemon
+void sync start --daemon
 ```
 
 A starter server config lives at [`scripts/server-config.toml.example`](../scripts/server-config.toml.example).
@@ -57,9 +57,9 @@ All `[store.remote]` options:
   - A snapshot whose schema is older than the local `void` is refused with a message asking to update the server (`void remote update`)
   - `void messages --thread <id> --live` stores what it reads from the service, so it runs on the server. Every other form of `void messages` reads the snapshot
 - **`void members`** asks the service, so it runs on the server
-- **Write commands** (`send`, `reply`, `react`, `edit`, `delete`, `read`, `archive`, …) are proxied to the server via SSH. Every proxied command marks the local snapshot stale, so the next read re-fetches it: `void archive <ids>` followed by `void inbox` no longer lists the archived items
+- **Write commands** (`send`, `reply`, `react`, `edit`, `delete`, `read`, `archive`, …) are proxied to the server via SSH. Every proxied command marks the local snapshot and config stale, so the next read re-fetches them: `void archive <ids>` followed by `void inbox` no longer lists the archived items, and `void config get` shows what `void config add` added
 - **`void watch`** — runs on the server, on its live store, and its lines come back over one SSH session, even with `proxy_writes = false`. When you stop it or the connection closes, the process on the server ends too; if the network vanishes without a word, it ends when the server's SSH gives the connection up. A change shows in the watch before it is in the snapshot: use `--full` to get the message with the line instead of reading it with `void message`. See [Watching for changes](commands.md#watching-for-changes)
-- **Hooks** — hooks run in the remote sync daemon and are read from the server's config directory; `void hook ...` commands are proxied. Hook files in the client's `~/.config/void/hooks/` are ignored (a warning says so); copy them with `void hook push`, then restart the remote daemon. See [Hooks](hooks.md#remote-store-mode)
+- **Hooks** — hooks run in the remote sync daemon and are read from the server's config directory; `void hook ...` commands are proxied. Hook files in the client's `~/.config/void/hooks/` are ignored (a warning says so); copy them with `void hook push`, which the remote daemon follows without a restart. See [Hooks](hooks.md#remote-store-mode)
 - **File from stdin** — with `void send` or `void reply` and `--file -`, your stdin goes through SSH to the command on the server. The server keeps its copy (owner-only, in `<store>/outgoing/`) only while it sends. When the connection drops before the end of the file, nothing is sent.
 - **File attachments** — `--file` / `--prompt-file` (spaced or `--file=<path>` form) on proxied commands is uploaded to the remote store over SSH before the command runs (owner-only, original filename kept) and removed when the command ends; download commands (`download`, `gmail attachment`, `whatsapp download`, `telegram download`, `linkedin download`, `slack download`) write to a remote temp path and the result is pulled back to your local `--out` path. A message with several files is downloaded one file at a time in remote mode (`--index N`)
 - **Input and output** — a proxied command runs with your terminal's stdin, stdout and stderr: output streams as it is produced (binary-safe, so `--out -` works), and `--prompt-file -` reads your stdin

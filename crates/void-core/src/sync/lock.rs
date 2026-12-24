@@ -5,7 +5,7 @@
 //! `process::exit`), so there is no stale-lock detection, no PID-reuse
 //! guessing and no process-table scan: "is a daemon running?" is "is the lock
 //! held?", answered in microseconds. The file also holds `pid=<pid>` for
-//! display and for `void sync --stop`.
+//! display and for `void sync stop`.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -74,7 +74,7 @@ impl FileLock {
                         .unwrap_or_else(|| "unknown pid".into());
                     anyhow::bail!(
                         "another sync instance is running ({holder}, lock file: {}). \
-                         Stop it with `void sync --stop` first.",
+                         Stop it with `void sync stop` first.",
                         path.display()
                     );
                 }

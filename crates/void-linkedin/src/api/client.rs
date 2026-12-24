@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use void_core::http::{self, HttpError, RetryPolicy};
 
 use super::types::{
-    AccountResponse, ListResponse, SendMessageResponse, UnipileChat, UnipileChatAttendee,
-    UnipileInvitation, UnipileMessage, UnipileUserProfile,
+    AccountResponse, ListResponse, UnipileChat, UnipileChatAttendee, UnipileInvitation,
+    UnipileMessage, UnipileUserProfile,
 };
 use crate::error::LinkedInError;
 
@@ -30,13 +30,23 @@ pub fn normalize_api_base(dsn: &str) -> String {
 /// Whole-request limit for an attachment download (larger than the default).
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UnipileClient {
     pub(in crate::api) base_url: String,
     pub(in crate::api) api_key: String,
     pub(in crate::api) http: Client,
     retry: RetryPolicy,
     cancel: CancellationToken,
+}
+
+// Manual `Debug` so the API key is never dumped by `{:?}`.
+impl std::fmt::Debug for UnipileClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnipileClient")
+            .field("base_url", &self.base_url)
+            .field("api_key", &void_core::config::redact_token(&self.api_key))
+            .finish_non_exhaustive()
+    }
 }
 
 impl UnipileClient {
@@ -77,20 +87,32 @@ impl UnipileClient {
             .map_err(|e| LinkedInError::Connection(e.to_string()))
     }
 
-    /// Send what others will see, once. [`LinkedInError::Connection`]: Unipile
-    /// was not reached; [`LinkedInError::Unconfirmed`]: it may have been.
-    pub(in crate::api) async fn send_once(
+    /// Send a request that others will see the effect of, once. Only what
+    /// certainly had no effect is a plain failure.
+    pub(in crate::api) async fn deliver(
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, LinkedInError> {
-        http::send_with_retry(req, &self.retry, &self.cancel)
+        let resp = http::send_with_retry(req, &self.retry, &self.cancel)
             .await
-            .map_err(|e| match &e {
-                HttpError::Transport(t) if t.is_connect() || t.is_builder() => {
+            .map_err(|e| match e {
+                HttpError::Transport(e) if e.is_connect() || e.is_builder() => {
                     LinkedInError::Connection(e.to_string())
                 }
-                _ => LinkedInError::Unconfirmed(e.to_string()),
-            })
+                e => LinkedInError::Unconfirmed(e.to_string()),
+            })?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(LinkedInError::Throttled);
+        }
+        let uncertain = resp.status().is_server_error();
+        Self::checked(resp, |detail| {
+            if uncertain {
+                LinkedInError::Unconfirmed(detail)
+            } else {
+                LinkedInError::Rejected(detail)
+            }
+        })
+        .await
     }
 
     /// `Ok(resp)` for a 2xx; `401` as [`LinkedInError::Auth`]; anything else
@@ -315,22 +337,7 @@ impl UnipileClient {
         let request = request
             .header("X-API-KEY", &self.api_key)
             .header("accept", "application/json");
-        let resp = self
-            .send(request)
-            .await
-            .map_err(|e| LinkedInError::Unconfirmed(e.to_string()))?;
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(LinkedInError::Throttled);
-        }
-        let uncertain = resp.status().is_server_error();
-        Self::checked(resp, |detail| {
-            if uncertain {
-                LinkedInError::Unconfirmed(detail)
-            } else {
-                LinkedInError::Rejected(detail)
-            }
-        })
-        .await?;
+        self.deliver(request).await?;
         Ok(())
     }
 
@@ -362,7 +369,7 @@ impl UnipileClient {
         }
 
         let resp = self
-            .send_once(
+            .deliver(
                 self.http
                     .post(self.url(&format!("chats/{chat_id}/messages")))
                     .header("X-API-KEY", &self.api_key)
@@ -371,7 +378,7 @@ impl UnipileClient {
             )
             .await?;
 
-        Self::parse_send_response(resp, "send message in chat").await
+        Ok(Self::sent_id(resp).await)
     }
 
     pub async fn start_new_chat(
@@ -401,7 +408,7 @@ impl UnipileClient {
         }
 
         let resp = self
-            .send_once(
+            .deliver(
                 self.http
                     .post(self.url("chats"))
                     .header("X-API-KEY", &self.api_key)
@@ -410,7 +417,7 @@ impl UnipileClient {
             )
             .await?;
 
-        Self::parse_send_response(resp, "start new chat").await
+        Ok(Self::sent_id(resp).await)
     }
 
     pub async fn download_attachment(
@@ -459,40 +466,13 @@ impl UnipileClient {
         Ok(bytes.to_vec())
     }
 
-    pub(super) async fn parse_send_response(
-        resp: reqwest::Response,
-        action: &str,
-    ) -> Result<String, LinkedInError> {
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(LinkedInError::Throttled);
-        }
-        let uncertain = resp.status().is_server_error();
-        let resp = Self::checked(resp, |detail| {
-            let detail = format!("{action} failed {detail}");
-            if uncertain {
-                LinkedInError::Unconfirmed(detail)
-            } else {
-                LinkedInError::Rejected(detail)
-            }
-        })
-        .await?;
-
-        let value: Value = resp
-            .json()
-            .await
-            .map_err(|e| LinkedInError::Decode(e.to_string()))?;
-
-        if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
-            return Ok(id.to_string());
-        }
-        if let Some(id) = value.get("message_id").and_then(|v| v.as_str()) {
-            return Ok(id.to_string());
-        }
-
-        let parsed: SendMessageResponse = serde_json::from_value(value.clone())
-            .map_err(|e| LinkedInError::Decode(e.to_string()))?;
-        parsed
-            .id
-            .ok_or_else(|| LinkedInError::Decode(format!("no message id in response: {value}")))
+    /// The id of what was just sent, or a made-up one when the response cannot
+    /// be read: from there on it was sent, and an error would have it sent again.
+    pub(super) async fn sent_id(resp: reqwest::Response) -> String {
+        let value: Value = resp.json().await.unwrap_or_default();
+        ["id", "message_id"]
+            .into_iter()
+            .find_map(|key| value[key].as_str())
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string)
     }
 }

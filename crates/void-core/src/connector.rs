@@ -198,6 +198,19 @@ pub trait Connector: Send + Sync {
         anyhow::bail!("Forward is not supported for {}", self.connector_type())
     }
 
+    /// The bytes of the media of a message, for a service where only the
+    /// connection that syncs may read it. Default: refused.
+    async fn download_media(
+        &self,
+        _external_id: &str,
+        _conversation_external_id: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!(
+            "{} files are not downloaded through the sync daemon",
+            self.connector_type()
+        )
+    }
+
     /// Read the thread that holds `message` from the service and store in `db`
     /// the messages that are missing there. They are history: stored archived,
     /// without hooks. Default: refused.
@@ -318,12 +331,6 @@ pub trait Connector: Send + Sync {
     /// [`SendFailure::Unknown`] must be certain.
     fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
         common_failure(error)
-    }
-
-    /// Whom a reply to `message_id` reaches, for a service that reads it from
-    /// the message and not from the conversation (Gmail). Default: `None`.
-    async fn reply_address(&self, _message_id: &str) -> anyhow::Result<Option<String>> {
-        Ok(None)
     }
 
     /// Schedule a message on the service itself, or change one it holds.

@@ -87,6 +87,14 @@ pub enum RpcMethod {
         params: RpcDownloadParams,
         path: String,
     },
+    /// Download the media of a stored message (any connector but WhatsApp):
+    /// into `path` (absolute) on the daemon side, or into the answer.
+    DownloadMessage {
+        external_id: String,
+        conversation_external_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

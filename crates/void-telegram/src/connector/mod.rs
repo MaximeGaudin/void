@@ -2,10 +2,12 @@ mod avatars;
 mod backfill;
 mod connector_trait;
 mod extract;
+mod gaps;
 mod ids;
 mod media;
 mod members;
 mod own_messages;
+mod people;
 mod reactions;
 mod read_state;
 mod read_status;
@@ -138,7 +140,7 @@ impl TelegramConnector {
         LiveGuard(&self.live)
     }
 
-    pub async fn download_media(
+    pub(crate) async fn download_by_id(
         &self,
         message_id: i32,
         chat_id: i64,

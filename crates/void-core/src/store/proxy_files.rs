@@ -288,6 +288,15 @@ fn staging_path(staging_dir: &str, local_path: &Path) -> String {
     format!("{staging_dir}/{}-{basename}", Uuid::new_v4())
 }
 
+/// Whether `out` is where a client asked for the download it will pull back,
+/// one file (see [`staging_path`]).
+pub fn is_staged_download(out: &str) -> bool {
+    let mut parts = out.rsplit('/');
+    let name = parts.next().unwrap_or_default();
+    let id = name.get(..36).filter(|_| name[36..].starts_with('-'));
+    parts.next() == Some("staging") && id.is_some_and(|id| Uuid::parse_str(id).is_ok())
+}
+
 fn take_flag_value(args: &[String], flag_index: usize) -> Option<&str> {
     let value_index = flag_index + 1;
     // A lone `-` is a value (stdout), not a flag.
@@ -404,6 +413,9 @@ mod tests {
             .collect();
         let plan = plan_proxy_file_transfer("/store", &args).unwrap();
         let download = plan.download.expect("staged download");
+        assert!(is_staged_download(&download.remote_path));
+        assert!(!is_staged_download("/store/staging/photo.jpg"));
+        assert!(!is_staged_download("/tmp/photo.jpg"));
         assert_eq!(download.local_out, PathBuf::from("/tmp/photo.jpg"));
         assert!(download.remote_path.starts_with("/store/staging/"));
         assert_eq!(plan.args[3], format!("--out={}", download.remote_path));

@@ -50,7 +50,10 @@ fn bulk_archive_before_in_tx(
     Ok(messages)
 }
 
-fn archive_with_context_in_tx(conn: &Connection, id: &str) -> Result<Vec<Message>, DbError> {
+pub(in crate::db) fn archive_with_context_in_tx(
+    conn: &Connection,
+    id: &str,
+) -> Result<Vec<Message>, DbError> {
     let Some(msg) = super::read::get_exact(conn, id)? else {
         return Ok(Vec::new());
     };

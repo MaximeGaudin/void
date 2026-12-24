@@ -2,13 +2,14 @@
 //! daemon beside the connectors. The rules are in [`crate::scheduled`].
 
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
+use super::engine::{lock, Unhealthy};
 use super::shutdown::{run_with_grace, IN_FLIGHT_GRACE};
 use crate::connector::Connector;
 use crate::db::{Claim, ClaimFor, Database, ScheduledEnd, ScheduledMessage, ScheduledStatus};
@@ -18,7 +19,7 @@ use crate::scheduled;
 /// slept, or its clock changed), and so are the rows of the commands.
 const POLL: Duration = Duration::from_secs(5);
 
-/// `sync_state` key: when the connection had last read everything it missed.
+/// `sync_state` key: when the last reading of everything missed started.
 /// Absent while it has not since it started. Only used by `--unless-reply`.
 const CAUGHT_UP_KEY: &str = "caught_up_at";
 /// A connection that survived a sleep of the machine shows it within this
@@ -26,6 +27,8 @@ const CAUGHT_UP_KEY: &str = "caught_up_at";
 const RESUMED_SECS: i64 = 300;
 /// `sync_state` key of the daemon: when it noticed that the machine had slept.
 const RESUMED_KEY: &str = "resumed_at";
+/// The clock went this much further than the loops slept: so did the machine.
+const SLEPT_SECS: i64 = 30;
 const DAEMON: &str = "/daemon";
 
 const SWEEP_FILES_EVERY: i64 = 3600;
@@ -38,11 +41,11 @@ pub fn daemon_owner() -> &'static str {
     &OWNER
 }
 
-/// The connection has read everything it missed: what the store does not have
-/// was not written yet. See [`missed_something`].
-pub fn caught_up(db: &Database, connection_id: &str) {
-    let now = chrono::Utc::now().timestamp().to_string();
-    if let Err(e) = db.set_sync_state(connection_id, CAUGHT_UP_KEY, &now) {
+/// The connection has read everything written until `as_of`, when the reading
+/// started (unix seconds). The machine may have slept before it ended: see
+/// [`knows_replies`]. See also [`missed_something`].
+pub fn caught_up(db: &Database, connection_id: &str, as_of: i64) {
+    if let Err(e) = db.set_sync_state(connection_id, CAUGHT_UP_KEY, &as_of.to_string()) {
         warn!(connection_id, error = %e, "cannot record that the connection caught up");
     }
 }
@@ -76,7 +79,13 @@ pub(super) struct Sender<C> {
     /// Seconds.
     pub max_late: i64,
     pub clock: C,
+    /// Nothing is sent on these: a failure would be taken for a refusal.
+    pub unhealthy: Unhealthy,
+    pub last_look: LastLook,
 }
+
+/// The clock, and the time awake, when one of the loops last read them.
+pub(super) type LastLook = Mutex<Option<(i64, tokio::time::Instant)>>;
 
 impl<C: Fn() -> i64 + Clone + Send + Sync + 'static> Sender<C> {
     /// Start, before the connectors do: what they say from then on counts.
@@ -130,6 +139,24 @@ impl<C: Fn() -> i64 + Clone + Send + Sync + 'static> Sender<C> {
             .map_or(POLL, |secs| Duration::from_secs(secs).min(POLL))
     }
 
+    /// The time. After a sleep of the machine, whichever loop wakes first
+    /// records it before anything else is decided: see [`knows_replies`].
+    fn look_at_the_clock(&self) -> anyhow::Result<i64> {
+        let mut last = self.last_look.lock().unwrap_or_else(|e| e.into_inner());
+        let now = (self.clock)();
+        if let Some((wall, awake)) = *last {
+            let lived = i64::try_from(awake.elapsed().as_secs()).unwrap_or(i64::MAX);
+            // On Windows the time awake includes the sleep, but the loops look
+            // at least every `POLL`.
+            if (now - wall - lived).abs() > SLEPT_SECS || lived > SLEPT_SECS {
+                self.db
+                    .set_sync_state(DAEMON, RESUMED_KEY, &now.to_string())?;
+            }
+        }
+        *last = Some((now, tokio::time::Instant::now()));
+        Ok(now)
+    }
+
     /// Send the next message of a connection whose time has come. Whether
     /// another one may be sent at once.
     async fn send_next(
@@ -138,9 +165,10 @@ impl<C: Fn() -> i64 + Clone + Send + Sync + 'static> Sender<C> {
         cancel: &CancellationToken,
     ) -> anyhow::Result<bool> {
         let id = conn.connection_id();
-        let now = (self.clock)();
+        let now = self.look_at_the_clock()?;
         // Past the limit they are missed, connected or not: `run_sweeps` says so.
-        if cancel.is_cancelled() || !conn.ready_to_send() {
+        let broken = lock(&self.unhealthy).contains(id);
+        if cancel.is_cancelled() || broken || !conn.ready_to_send() {
             return Ok(false);
         }
         // Those that wait to know the replies do not hold back the others.
@@ -208,20 +236,11 @@ impl<C: Fn() -> i64 + Clone + Send + Sync + 'static> Sender<C> {
     /// Everything that depends on the time only.
     async fn run_sweeps(&self, cancel: &CancellationToken) {
         let mut files_at = i64::MIN;
-        let (mut wall, mut awake) = ((self.clock)(), tokio::time::Instant::now());
         loop {
-            let now = (self.clock)();
-            // The clock went further than the time this loop slept.
-            let lived = i64::try_from(awake.elapsed().as_secs()).unwrap_or(i64::MAX);
-            if (now - wall - lived).abs() > 30 {
-                if let Err(e) = self
-                    .db
-                    .set_sync_state(DAEMON, RESUMED_KEY, &now.to_string())
-                {
-                    warn!(error = %e, "cannot record that the machine slept");
-                }
-            }
-            (wall, awake) = (now, tokio::time::Instant::now());
+            let now = self.look_at_the_clock().unwrap_or_else(|e| {
+                warn!(error = %e, "cannot record that the machine slept");
+                (self.clock)()
+            });
             match self
                 .db
                 .sweep_scheduled(Some(daemon_owner()), self.max_late, now)

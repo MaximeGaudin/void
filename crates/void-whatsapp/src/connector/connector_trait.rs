@@ -36,8 +36,8 @@ impl Connector for WhatsAppConnector {
         // wa-rs keeps "run the initial full sync" in memory only.)
         let db = self.store_for_connection();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-        let bot_future = self.host(db, Some(tx)).await?.run().await?;
-        self.await_ready(bot_future, &mut rx, true).await
+        let mut bot_task = self.host(db, Some(tx)).await?.run().await?;
+        self.await_ready(&mut bot_task, &mut rx, true).await
     }
 
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
@@ -52,13 +52,7 @@ impl Connector for WhatsAppConnector {
         };
         let host = host?;
 
-        super::presence::spawn_unavailable_refresher(Arc::clone(&self.client), cancel.clone());
-        super::avatars::spawn_refresher(
-            Arc::clone(&self.client),
-            db,
-            self.config_id.clone(),
-            cancel.clone(),
-        );
+        let _refreshers = self.spawn_refreshers(db, &cancel);
 
         // Starting asks WhatsApp for its current version: a stop must not
         // wait for that. An interrupted start leaves an unusable client.
@@ -129,8 +123,10 @@ impl Connector for WhatsAppConnector {
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
-        self.ensure_connected().await.map_err(not_sent)?;
-        self.send_via_sync(to, content).await
+        let connection = self.connect().await.map_err(not_sent)?;
+        let sent = self.send_via_sync(to, content).await;
+        connection.close().await;
+        sent
     }
 
     /// Reply to a WhatsApp message. `message_id` format: `chat_jid:wa_msg_id`.
@@ -141,8 +137,10 @@ impl Connector for WhatsAppConnector {
         content: MessageContent,
         in_thread: bool,
     ) -> anyhow::Result<String> {
-        self.ensure_connected().await.map_err(not_sent)?;
-        self.reply_via_sync(message_id, content, in_thread).await
+        let connection = self.connect().await.map_err(not_sent)?;
+        let sent = self.reply_via_sync(message_id, content, in_thread).await;
+        connection.close().await;
+        sent
     }
 
     async fn send_mentioning(
@@ -152,37 +150,50 @@ impl Connector for WhatsAppConnector {
         mentioned: &[String],
     ) -> anyhow::Result<String> {
         super::mentions::check_all(&content, mentioned)?;
-        self.ensure_connected().await.map_err(not_sent)?;
-        self.send_mentioning_via_sync(target, content, mentioned)
-            .await
+        let connection = self.connect().await.map_err(not_sent)?;
+        let done = self
+            .send_mentioning_via_sync(target, content, mentioned)
+            .await;
+        connection.close().await;
+        done
     }
 
     async fn members(&self, conversation_external_id: &str) -> anyhow::Result<Vec<Member>> {
-        self.ensure_connected().await?;
-        self.members_via_sync(conversation_external_id).await
+        let connection = self.connect().await?;
+        let done = self.members_via_sync(conversation_external_id).await;
+        connection.close().await;
+        done
     }
 
     async fn react(&self, request: &ReactionRequest) -> anyhow::Result<Option<ReactionChange>> {
         super::reaction::reaction_emoji(request)?;
-        self.ensure_connected().await?;
-        Ok(Some(self.react_via_sync(request).await?))
+        let connection = self.connect().await?;
+        let change = self.react_via_sync(request).await;
+        connection.close().await;
+        change.map(Some)
     }
 
     async fn mark_read(&self, request: &ReadRequest) -> anyhow::Result<Option<String>> {
-        self.ensure_connected().await?;
-        self.mark_read_via_sync(request).await
+        let connection = self.connect().await?;
+        let done = self.mark_read_via_sync(request).await;
+        connection.close().await;
+        done
     }
 
     async fn edit(&self, request: &EditRequest) -> anyhow::Result<EditedMessage> {
         super::own_messages::check_edit(request, chrono::Utc::now().timestamp())?;
-        self.ensure_connected().await?;
-        self.edit_via_sync(request).await
+        let connection = self.connect().await?;
+        let done = self.edit_via_sync(request).await;
+        connection.close().await;
+        done
     }
 
     async fn delete(&self, request: &DeleteRequest) -> anyhow::Result<()> {
         super::own_messages::check_delete(request, chrono::Utc::now().timestamp())?;
-        self.ensure_connected().await?;
-        self.delete_via_sync(request).await
+        let connection = self.connect().await?;
+        let done = self.delete_via_sync(request).await;
+        connection.close().await;
+        done
     }
 
     /// The daemon must not open a second connection beside its own.

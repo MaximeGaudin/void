@@ -79,7 +79,7 @@ async fn call_content(store_path: &Path, request: RpcRequest) -> anyhow::Result<
             anyhow::anyhow!(
                 "the sync daemon hung up without an answer. If it runs an older version of void, \
                  it cannot send several files in one message, and nothing was sent: restart it \
-                 with `void sync --restart`"
+                 with `void sync restart`"
             )
         } else {
             e
@@ -266,7 +266,7 @@ async fn call_recent(
         }
         anyhow::anyhow!(
             "the sync daemon cannot {what}: it runs an older version of void. \
-             Restart it with `void sync --restart`."
+             Restart it with `void sync restart`."
         )
     })
 }
@@ -317,6 +317,73 @@ pub async fn download_media_to_file(
     }
 }
 
+/// Longest the daemon may take to download a message: Telegram files are up to
+/// 4 GB, and its connector gives up after half an hour.
+const DOWNLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(32 * 60);
+
+/// The media of a stored message, through the daemon's connection.
+pub async fn download_message(
+    store_path: &Path,
+    connection_id: &str,
+    external_id: &str,
+    conversation_external_id: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let ids = (external_id, conversation_external_id);
+    match call_download(store_path, connection_id, ids, None).await? {
+        RpcResult::MediaBytes { data_base64 } => STANDARD
+            .decode(data_base64)
+            .map_err(|e| anyhow::anyhow!("invalid base64 in RPC media response: {e}")),
+        other => anyhow::bail!("unexpected RPC result for download: {other:?}"),
+    }
+}
+
+/// Same, written by the daemon to `out`. Returns the number of bytes.
+pub async fn download_message_to_file(
+    store_path: &Path,
+    connection_id: &str,
+    external_id: &str,
+    conversation_external_id: &str,
+    out: &Path,
+) -> anyhow::Result<u64> {
+    let ids = (external_id, conversation_external_id);
+    let out = std::path::absolute(out)?;
+    match call_download(store_path, connection_id, ids, Some(&out)).await? {
+        RpcResult::FileWritten { bytes, .. } => Ok(bytes),
+        other => anyhow::bail!("unexpected RPC result for download: {other:?}"),
+    }
+}
+
+async fn call_download(
+    store_path: &Path,
+    connection_id: &str,
+    (external_id, conversation_external_id): (&str, &str),
+    out: Option<&Path>,
+) -> anyhow::Result<RpcResult> {
+    let request = RpcRequest {
+        connection_id: connection_id.to_string(),
+        method: RpcMethod::DownloadMessage {
+            external_id: external_id.to_string(),
+            conversation_external_id: conversation_external_id.to_string(),
+            path: out.map(|p| p.to_string_lossy().into_owned()),
+        },
+    };
+    let answer = call_with_deadline(store_path, request, DOWNLOAD_DEADLINE).await;
+    answer.map_err(|e| {
+        // A daemon hangs up on a method it does not know.
+        let hung_up = e
+            .downcast_ref::<serde_json::Error>()
+            .is_some_and(serde_json::Error::is_eof);
+        if hung_up {
+            anyhow::anyhow!(
+                "the sync daemon cannot download this file: it runs an older version of void. \
+                 Restart it with `void sync restart`."
+            )
+        } else {
+            e
+        }
+    })
+}
+
 async fn call(store_path: &Path, request: RpcRequest) -> anyhow::Result<RpcResult> {
     call_with_deadline(store_path, request, RPC_DEADLINE).await
 }
@@ -331,7 +398,7 @@ pub(crate) async fn call_with_deadline(
         .map_err(|_| {
             anyhow::anyhow!(
                 "the sync daemon did not answer within {}s. \
-                 Delivery is unknown; check `void sync --status` and the daemon log.",
+                 Delivery is unknown; check `void sync status` and the daemon log.",
                 deadline.as_secs()
             )
         })??;

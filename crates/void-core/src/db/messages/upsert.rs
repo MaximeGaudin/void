@@ -127,7 +127,10 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             return Ok(NOT_NEW);
         }
     }
-    let stored = stored.and_then(|s| s.metadata);
+    let (id, context, stored) = match stored {
+        Some(s) => (s.id, s.context_id, s.metadata),
+        None => (msg.id.clone(), None, None),
+    };
     let mut metadata = merge_local_metadata(msg.metadata.as_ref(), stored.as_ref());
     reactions::merge_on_upsert(&mut metadata, stored.as_ref(), msg.synced_at);
     delivery::merge_on_upsert(&mut metadata, stored.as_ref());
@@ -159,6 +162,11 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             said,
             is_from_me,
         ])?;
+    if let Some(to) = msg.context_id.as_deref().filter(|_| updated > 0) {
+        if context.as_deref() != Some(to) {
+            super::super::snooze::follow_context(conn, &id, context.as_deref(), to)?;
+        }
+    }
     if updated == 0 {
         // Same native id, other conversation: a connector whose ids are
         // only unique per chat. Overwriting would put this message's text
@@ -175,7 +183,13 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
 
 /// Metadata keys written by void itself (file cache state, replies of a thread
 /// that void does not store), never by a connector's server data.
-const LOCAL_KEYS: &[&str] = &["local_path", "download_skipped", "replies_not_stored"];
+const LOCAL_KEYS: &[&str] = &[
+    "local_path",
+    "download_skipped",
+    "download_skip_reason",
+    "download_attempts",
+    "replies_not_stored",
+];
 
 /// The connector's fresh metadata, with void's local keys carried over from the
 /// stored metadata wherever the fresh value does not set them.

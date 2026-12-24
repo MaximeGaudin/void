@@ -18,6 +18,13 @@ const RECHECK_WINDOW_DAYS: i64 = 14;
 
 const STATE_LAST_POLL: &str = "last_poll_at";
 
+/// `<created>:<deadline>`: the oldest meeting that failed to import. Later
+/// polls look back to it, until the deadline.
+const STATE_RETRY: &str = "retry_from";
+/// How long a failed meeting is retried: one that always fails must not make
+/// every poll read the whole history.
+const RETRY_SECS: i64 = 2 * 86_400;
+
 /// What one Circleback connection imports.
 pub(super) struct Import<'a> {
     pub connection_id: &'a str,
@@ -111,6 +118,19 @@ async fn sync_once_stored(
         (None, Some(last)) => Some(last - RECHECK_WINDOW_DAYS * 86_400),
         (None, None) => None,
     };
+    let retry: Option<(i64, i64)> = db
+        .get_sync_state(connection_id, STATE_RETRY)?
+        .and_then(|v| {
+            let (from, deadline) = v.split_once(':')?;
+            Some((from.parse().ok()?, deadline.parse().ok()?))
+        });
+    let horizon = match retry {
+        Some((from, deadline)) if now < deadline => horizon
+            .map(|h| h.min(from))
+            .map(|h| backfill_cutoff.map_or(h, |cut| h.max(cut))),
+        _ => horizon,
+    };
+    let mut oldest_failed: Option<i64> = None;
 
     let mut progress = show_progress.then(|| {
         BackfillProgress::new(&format!("circleback:{connection_id}"), "meetings")
@@ -156,7 +176,8 @@ async fn sync_once_stored(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    warn!(connection_id, meeting = %meeting.id, error = %e, "failed to import meeting")
+                    warn!(connection_id, meeting = %meeting.id, error = %e, "failed to import meeting");
+                    oldest_failed = Some(oldest_failed.map_or(created, |t| t.min(created)));
                 }
             }
         }
@@ -180,6 +201,15 @@ async fn sync_once_stored(
                 .find_map(|prefix| key.strip_prefix(prefix))
                 .is_none_or(|id| listed.contains(id))
         })?;
+        match oldest_failed {
+            Some(from) => {
+                let deadline = retry.map_or(now + RETRY_SECS, |(_, deadline)| deadline);
+                db.set_sync_state(connection_id, STATE_RETRY, &format!("{from}:{deadline}"))?;
+            }
+            None => {
+                db.retain_sync_state(connection_id, |key| key != STATE_RETRY)?;
+            }
+        }
         db.set_sync_state(connection_id, STATE_LAST_POLL, &now.to_string())?;
     }
     info!(
@@ -632,6 +662,52 @@ pub(crate) mod poll_tests {
         .await
         .unwrap();
         assert!(db.message_exists("cb", "circleback_cb_m2_notes").unwrap());
+    }
+
+    /// GP-13: a meeting older than the re-check window, whose transcript
+    /// failed during the first sync, is imported by a later one, but not
+    /// retried for ever.
+    #[tokio::test]
+    async fn a_failed_import_of_an_old_meeting_is_retried_for_a_while() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let older = (chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339();
+        let transcripts = |answer: ResponseTemplate| {
+            let (db, older) = (db.clone(), older.clone());
+            async move {
+                let server = MockServer::start().await;
+                mount_meetings(&server, vec![meeting_json("m1", &older, "v1")]).await;
+                Mock::given(path("/meeting/m1/transcript"))
+                    .respond_with(answer)
+                    .mount(&server)
+                    .await;
+                let cancel = CancellationToken::new();
+                sync_once(&client(&server), &db, &IMPORT, &cancel, false)
+                    .await
+                    .unwrap();
+                let requests = server.received_requests().await.unwrap();
+                requests
+                    .iter()
+                    .any(|r| r.url.path().ends_with("/transcript"))
+            }
+        };
+        let turns = serde_json::json!([{"speaker": "Ada", "text": "One", "timestamp": 1.0}]);
+        let ok = ResponseTemplate::new(200).set_body_json(turns);
+
+        assert!(transcripts(ResponseTemplate::new(400)).await);
+        assert!(!db.message_exists("cb", "circleback_cb_m1_tc0").unwrap());
+        let retry = db.get_sync_state("cb", STATE_RETRY).unwrap().unwrap();
+
+        // Past the deadline, the old meeting is left alone.
+        let (from, _) = retry.split_once(':').unwrap();
+        db.set_sync_state("cb", STATE_RETRY, &format!("{from}:1"))
+            .unwrap();
+        assert!(!transcripts(ok.clone()).await);
+        assert_eq!(db.get_sync_state("cb", STATE_RETRY).unwrap(), None);
+
+        db.set_sync_state("cb", STATE_RETRY, &retry).unwrap();
+        assert!(transcripts(ok).await);
+        assert!(db.message_exists("cb", "circleback_cb_m1_tc0").unwrap());
+        assert_eq!(db.get_sync_state("cb", STATE_RETRY).unwrap(), None);
     }
 
     /// POLL-05: a meeting with a three-turn transcript fires one hook (the

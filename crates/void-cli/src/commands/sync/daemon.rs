@@ -19,9 +19,9 @@ const SUPERVISOR_RESTART: Duration = Duration::from_secs(15);
 const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// Environment variable naming the file the daemon child writes once it is
-/// up (lock taken, connections checked). Internal to `sync --daemon`.
+/// up (lock taken, connections checked). Internal to `sync start --daemon`.
 const READY_FILE_ENV: &str = "VOID_DAEMON_READY_FILE";
-/// How long `sync --daemon` waits for the child to come up: health checks
+/// How long `sync start --daemon` waits for the child to come up: health checks
 /// can involve several network round trips.
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 const READY_POLL: Duration = Duration::from_millis(100);
@@ -179,7 +179,7 @@ const SYSTEMD: &str = "systemd";
 const UNKNOWN_SUPERVISOR: &str = "its supervisor";
 
 /// What may start the daemon `pid` again when it exits. `None` for the
-/// detached child of `void sync --daemon`, which nothing restarts.
+/// detached child of `void sync start --daemon`, which nothing restarts.
 fn supervisor_of(pid: u32) -> Option<&'static str> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let Ok(mut system) = System::new() else {
@@ -281,7 +281,7 @@ pub fn daemonize(args: &super::SyncArgs, verbose: bool) -> anyhow::Result<()> {
             .map(|pid| format!("pid {pid}"))
             .unwrap_or_else(|| "unknown pid".into());
         anyhow::bail!(
-            "Sync daemon already running ({pid}).\nUse --restart to stop it and start a new one, or `void sync --stop` to stop it."
+            "Sync daemon already running ({pid}).\nUse `void sync restart --daemon` to stop it and start a new one, or `void sync stop` to stop it."
         );
     }
 
@@ -399,7 +399,7 @@ fn log_tail(log_path: &Path, from: u64, lines: usize) -> String {
 }
 
 /// Called by the daemon child once it is running: lets the parent `void
-/// sync --daemon` report success (CLI-08). No-op for a foreground sync.
+/// sync start --daemon` report success (CLI-08). No-op for a foreground sync.
 pub(super) fn signal_ready() {
     if let Some(path) = std::env::var_os(READY_FILE_ENV) {
         if let Err(e) = std::fs::write(&path, std::process::id().to_string()) {
@@ -570,6 +570,11 @@ mod tests {
         std::thread::sleep(Duration::from_secs(60));
     }
 
+    /// Only waited for in full when something is wrong: a busy machine can
+    /// take more than 20 seconds to start a process.
+    #[cfg(unix)]
+    const SLOW_MACHINE: Duration = Duration::from_secs(60);
+
     #[cfg(unix)]
     fn fake_daemon(store: &Path, stubborn: bool) -> std::process::Child {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
@@ -584,7 +589,7 @@ mod tests {
         }
         let child = cmd.spawn().unwrap();
         let up = || (daemon_pid(store) == Some(child.id())).then_some(());
-        wait_for(Duration::from_secs(20), up).expect("fake daemon up");
+        wait_for(SLOW_MACHINE, up).expect("fake daemon up");
         child
     }
 
@@ -607,8 +612,7 @@ mod tests {
                 fake_daemon(&store, true)
             })
         };
-        let long = Duration::from_secs(20);
-        let stopped = stop(&store, &limits(long, long)).unwrap();
+        let stopped = stop(&store, &limits(SLOW_MACHINE, SLOW_MACHINE)).unwrap();
         let mut new = supervisor.join().unwrap();
         // The new daemon ignores SIGTERM: it was not signalled at all.
         assert_eq!(new.try_wait().unwrap(), None);

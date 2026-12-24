@@ -72,9 +72,10 @@ pub(crate) fn apply_diff(
     base: &toml::Table,
     new: &toml::Table,
 ) -> Result<String, ConfigError> {
-    let mut doc: DocumentMut = current
-        .parse()
-        .map_err(|e: toml_edit::TomlError| ConfigError::Other(format!("config.toml: {e}")))?;
+    let mut doc: DocumentMut = current.parse().map_err(|e: toml_edit::TomlError| {
+        let reason = crate::error::describe_toml_error(&e.to_string(), e.message());
+        ConfigError::Other(format!("config.toml: {reason}"))
+    })?;
     apply_table(doc.as_table_mut(), base, new, false);
     Ok(doc.to_string())
 }

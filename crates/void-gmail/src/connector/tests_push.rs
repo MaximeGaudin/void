@@ -409,3 +409,27 @@ async fn missing_scope_is_saved_for_doctor() {
     wait_for_phase(&db, super::PushPhase::MissingScope).await;
     cancel.cancel();
 }
+
+/// The token is in the address `tokeninfo` is asked at, and the error is
+/// saved for `void doctor` and the MCP `health` tool, which an agent reads.
+#[tokio::test]
+async fn a_failed_scope_check_does_not_save_the_token() {
+    let api = gmail_api(FULL_SCOPES).await;
+    let imap = FakeImap::start().await;
+    let mut settings = push_settings(imap.port, &api);
+    settings.tokeninfo_url = format!("{}/unavailable", api.uri());
+    let connector = Arc::new(
+        GmailConnector::new("gmail", None, store(), 3600)
+            .with_api_base_url(&api.uri())
+            .with_push(Some(settings)),
+    );
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let cancel = spawn_sync_in(connector, db.clone());
+    let error = wait_for_phase(&db, super::PushPhase::Disconnected)
+        .await
+        .error
+        .unwrap();
+    assert!(error.contains("404"), "{error}");
+    assert!(!error.contains("access_token"), "{error}");
+    cancel.cancel();
+}

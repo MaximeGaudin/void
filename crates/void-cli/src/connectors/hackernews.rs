@@ -23,13 +23,17 @@ inventory::submit! {
     }
 }
 
+/// Score a story needs while `min_score` is not set. (`void setup` suggests
+/// 100 and writes what it is given.)
+pub(crate) const DEFAULT_MIN_SCORE: u32 = 0;
+
 fn build(
     connection: &ConnectionConfig,
     _store_path: &Path,
     sync: &SyncConfig,
 ) -> anyhow::Result<Arc<dyn Connector>> {
     let keywords = settings_string_list(&connection.settings, "keywords");
-    let min_score = settings_u32(&connection.settings, "min_score").unwrap_or(0);
+    let min_score = settings_u32(&connection.settings, "min_score").unwrap_or(DEFAULT_MIN_SCORE);
     let poll_secs =
         sync.poll_interval_secs(void_hackernews::CONNECTOR_ID, DEFAULT_POLL_INTERVAL_SECS);
     Ok(Arc::new(
@@ -56,7 +60,7 @@ fn show_config(table: &toml::Table, out: &mut dyn std::fmt::Write) -> std::fmt::
     } else {
         writeln!(out, "    keywords:  {}", keywords.join(", "))?;
     }
-    let min_score = settings_u32(table, "min_score").unwrap_or(0);
+    let min_score = settings_u32(table, "min_score").unwrap_or(DEFAULT_MIN_SCORE);
     writeln!(out, "    min_score: {min_score}")?;
     Ok(())
 }

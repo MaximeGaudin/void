@@ -25,4 +25,5 @@ qr2term = "0.3"
 base64 = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }

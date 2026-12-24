@@ -391,3 +391,20 @@ async fn admins_are_asked_for_once_and_a_failure_is_a_no() {
     assert!(!check(EVE, Ok(vec![BOB.into()])).await);
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
+
+/// R3-CH-8: WhatsApp names the chat of my notes by my LID or by my number.
+#[tokio::test]
+async fn a_note_to_self_is_deleted_under_either_name_of_the_chat() {
+    let me = identity();
+    let (lid, phone) = (me.lid_jid.unwrap(), me.phone_jid.unwrap());
+    for (written, deleted) in [(&lid, &phone), (&phone, &lid)] {
+        let live = Live::new();
+        live.receive(("N1", written, ME), from_phone(text_msg("note")))
+            .await;
+        let conversation = get(&live.db, "N1").conversation_id;
+        assert_eq!(conversation, format!("wa_c_{lid}"));
+        live.receive(("D1", deleted, ME), from_phone(revoke("N1")))
+            .await;
+        assert!(get(&live.db, "N1").is_deleted(), "{written} {deleted}");
+    }
+}

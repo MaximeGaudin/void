@@ -100,6 +100,11 @@ impl WebSocketTransportFactory {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn to(url: &str) -> Self {
+        Self { url: url.into() }
+    }
+
     async fn open(
         &self,
     ) -> anyhow::Result<(WebSocketTransport, async_channel::Receiver<TransportEvent>)> {

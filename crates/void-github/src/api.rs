@@ -61,6 +61,9 @@ pub struct GhSearchIssue {
 
 #[derive(Debug, Clone, Deserialize)]
 struct GhSearchResponse {
+    /// GitHub gave up before the end of the search: `items` is a part.
+    #[serde(default)]
+    incomplete_results: bool,
     items: Vec<GhSearchIssue>,
 }
 
@@ -200,8 +203,11 @@ impl GitHubClient {
         Ok(sso_warning(&sso_unauthorized_orgs(&resp)))
     }
 
-    pub async fn review_requested_prs(&self) -> anyhow::Result<Vec<GhSearchIssue>> {
+    /// Open pull requests waiting for the user's review, and whether the list
+    /// is complete.
+    pub async fn review_requested_prs(&self) -> anyhow::Result<(Vec<GhSearchIssue>, bool)> {
         let mut page = 1;
+        let mut complete = true;
         let mut all = Vec::new();
 
         loop {
@@ -211,6 +217,7 @@ impl GitHubClient {
             );
             let resp = self.get(&url, "search").await?;
             let body: GhSearchResponse = resp.json().await?;
+            complete &= !body.incomplete_results;
             if body.items.is_empty() {
                 break;
             }
@@ -226,7 +233,7 @@ impl GitHubClient {
             page += 1;
         }
 
-        Ok(all)
+        Ok((all, complete))
     }
 
     pub async fn notifications(&self, since: Option<&str>) -> anyhow::Result<Vec<GhNotification>> {
@@ -650,7 +657,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = GitHubClient::with_base_url(server.uri(), "t").with_retry_policy(fast());
-        assert_eq!(client.review_requested_prs().await.unwrap().len(), 101);
+        assert_eq!(client.review_requested_prs().await.unwrap().0.len(), 101);
     }
 
     #[tokio::test]
@@ -675,7 +682,8 @@ mod tests {
 
         let client =
             GitHubClient::with_base_url(server.uri(), "test-token").with_retry_policy(fast());
-        let prs = client.review_requested_prs().await.unwrap();
+        let (prs, complete) = client.review_requested_prs().await.unwrap();
+        assert!(complete);
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 42);
     }

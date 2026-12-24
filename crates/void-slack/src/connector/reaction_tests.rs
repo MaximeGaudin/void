@@ -48,7 +48,7 @@ fn mine(name: &str, added: bool, changed: bool) -> ReactionChange {
     ReactionChange::Named {
         name: name.into(),
         user: "UME".into(),
-        is_from_me: true,
+        is_from_me: Some(true),
         added,
         changed,
     }

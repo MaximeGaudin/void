@@ -125,6 +125,15 @@ impl Session {
         .checked()
     }
 
+    /// The member whose session is, or was, kept at `path`, if void knows.
+    pub(super) fn known_member(path: &Path) -> Option<String> {
+        [path.to_path_buf(), renewed_path(path)]
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .filter_map(|text| Self::parse(&text).ok())
+            .find_map(|session| session.member_id)
+    }
+
     fn checked(self) -> Result<Self, LinkedInError> {
         for name in SESSION_COOKIES {
             if self.cookies.get(*name).is_none_or(|v| v.is_empty()) {
@@ -235,6 +244,27 @@ fn renewed_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".renewed.json");
     PathBuf::from(name)
+}
+
+/// When the files of a session were last written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp {
+    source: Option<std::time::SystemTime>,
+    renewed: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    pub(super) fn of(path: &Path) -> Self {
+        Self {
+            source: modified(path).ok(),
+            renewed: modified(&renewed_path(path)).ok(),
+        }
+    }
+
+    /// Whether only renewed cookies changed, if anything did.
+    pub(super) fn is_same_login(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
 }
 
 fn modified(path: &Path) -> std::io::Result<std::time::SystemTime> {

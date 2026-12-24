@@ -84,8 +84,6 @@ async fn only_what_proves_that_nothing_left_is_tried_again() {
         (429, "later"),
         (500, "unknown"),
         (504, "unknown"),
-        // Accepted, but the answer cannot be read.
-        (200, "unknown"),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -100,6 +98,17 @@ async fn only_what_proves_that_nothing_left_is_tried_again() {
         };
         assert_eq!(got, expected, "HTTP {status}");
     }
+    // Accepted: an answer that cannot be read is not a failure.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = LinkedInConnector::new("li", "key", &server.uri(), "acc-1", 1800, 15);
+    let sent = c.send_message("linkedin_li_chat-1", MessageContent::from_text("hello"));
+    assert!(sent.await.is_ok());
+
     let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let uri = format!("http://{}", nobody.local_addr().unwrap());
     drop(nobody);
