@@ -49,14 +49,14 @@ impl HookRunner {
         let Some(dir) = self.dir.as_deref() else {
             return false;
         };
+        // Held until the new hooks are in place: another caller must not go on
+        // with the former ones, nor put an older reading back.
+        let mut seen = self.fingerprint.lock().expect("hook fingerprint lock");
         let current = Fingerprint::of(dir);
-        {
-            let mut seen = self.fingerprint.lock().expect("hook fingerprint lock");
-            if *seen == current {
-                return false;
-            }
-            *seen = current;
+        if *seen == current {
+            return false;
         }
+        *seen = current;
         let hooks = load_hooks(dir);
         let enabled = hooks.iter().filter(|h| h.enabled).count();
         info!(
@@ -71,7 +71,7 @@ impl HookRunner {
             dir.display()
         );
         *self.hooks.write().expect("hooks lock") = Arc::new(hooks);
-        self.respawn_schedules();
+        self.update_schedules();
         true
     }
 

@@ -5,6 +5,8 @@ mod media;
 pub mod native;
 mod native_history;
 mod native_invitations;
+#[cfg(test)]
+mod native_model;
 mod native_posts;
 mod posts_sync;
 mod profiles;

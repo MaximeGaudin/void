@@ -51,10 +51,42 @@ fn photo_id(peer: &Peer) -> Option<i64> {
     }
 }
 
+/// Whether `peer` is said to have no picture. The short form of a peer (`min`)
+/// may leave it out.
+fn has_no_photo(peer: &Peer) -> bool {
+    use grammers_tl_types::enums::{Chat, User};
+    let complete = match peer {
+        Peer::User(user) => matches!(&user.raw, User::User(u) if !u.min),
+        Peer::Group(group) => match &group.raw {
+            Chat::Chat(_) => true,
+            Chat::Channel(c) => !c.min,
+            _ => false,
+        },
+        Peer::Channel(channel) => !channel.raw.min,
+        Peer::Community(community) => !community.raw.min,
+    };
+    complete && photo_id(peer).is_none()
+}
+
+/// Take away the picture a peer had.
+fn clear(db: &Database, connection_id: &str, peer_id: &str) -> anyhow::Result<()> {
+    if load(db, connection_id, peer_id).is_none() {
+        return Ok(());
+    }
+    apply(db, connection_id, peer_id, None)?;
+    db.retain_sync_state(&namespace(connection_id), |key| key != peer_id)?;
+    Ok(())
+}
+
 /// Show the picture at `url` on everything `peer_id` wrote and on its chat.
-fn apply(db: &Database, connection_id: &str, peer_id: &str, url: &str) -> anyhow::Result<()> {
-    db.set_sender_avatar(connection_id, &[peer_id.to_string()], Some(url))?;
-    db.set_conversation_avatar(&ids::conversation_row_id(connection_id, peer_id), Some(url))?;
+fn apply(
+    db: &Database,
+    connection_id: &str,
+    peer_id: &str,
+    url: Option<&str>,
+) -> anyhow::Result<()> {
+    db.set_sender_avatar(connection_id, &[peer_id.to_string()], url)?;
+    db.set_conversation_avatar(&ids::conversation_row_id(connection_id, peer_id), url)?;
     Ok(())
 }
 
@@ -65,13 +97,16 @@ pub(super) async fn refresh(
     connection_id: &str,
     peer: &Peer,
 ) -> anyhow::Result<()> {
+    let peer_id = peer.id().to_string();
+    if has_no_photo(peer) {
+        return clear(db, connection_id, &peer_id);
+    }
     let Some(photo_id) = photo_id(peer) else {
         return Ok(());
     };
-    let peer_id = peer.id().to_string();
     if let Some((known_id, url)) = load(db, connection_id, &peer_id) {
         if known_id == photo_id && db.get_avatar(&url)?.is_some() {
-            return apply(db, connection_id, &peer_id, &url);
+            return apply(db, connection_id, &peer_id, Some(&url));
         }
     }
     let _permit = DOWNLOADS.acquire().await?;
@@ -83,7 +118,7 @@ pub(super) async fn refresh(
     let Some(url) = db.save_avatar(&data)? else {
         return Ok(());
     };
-    apply(db, connection_id, &peer_id, &url)?;
+    apply(db, connection_id, &peer_id, Some(&url))?;
     db.set_sync_state(
         &namespace(connection_id),
         &peer_id,
@@ -146,10 +181,15 @@ impl Refresher {
         connection_id: &str,
         peer: &Peer,
     ) {
+        let peer_id = peer.id().to_string();
         if photo_id(peer).is_none() {
+            if has_no_photo(peer) {
+                if let Err(e) = clear(db, connection_id, &peer_id) {
+                    debug!(connection_id, error = %e, "could not remove a Telegram profile picture");
+                }
+            }
             return;
         }
-        let peer_id = peer.id().to_string();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.admit(&peer_id) {
             return;
@@ -203,7 +243,7 @@ mod tests {
         })
         .unwrap();
         let url = db.save_avatar(b"jpeg").unwrap().unwrap();
-        apply(&db, "tg", "42", &url).unwrap();
+        apply(&db, "tg", "42", Some(&url)).unwrap();
         let msg = db.get_message("m").unwrap().unwrap();
         assert_eq!(msg.sender_avatar_url.as_deref(), Some(url.as_str()));
         let conv = db.get_conversation(&conv.id).unwrap().unwrap();
@@ -213,6 +253,36 @@ mod tests {
             .unwrap();
         assert_eq!(cached_url(&db, "tg", "42"), Some(url));
         assert_eq!(cached_url(&db, "tg", "43"), None);
+
+        // CH-24: the picture was removed.
+        clear(&db, "tg", "42").unwrap();
+        assert_eq!(cached_url(&db, "tg", "42"), None);
+        let msg = db.get_message("m").unwrap().unwrap();
+        assert_eq!(msg.sender_avatar_url, None);
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_peer_can_have_no_picture() {
+        use grammers_client::peer::User;
+        use grammers_tl_types::Deserializable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("tg.json").to_string_lossy().into_owned();
+        let connector = super::super::TelegramConnector::new("tg", &session, None, None);
+        let conn = connector.open().unwrap();
+        // Flags (`min` is bit 20), more flags, then the id.
+        let user = |min: bool| {
+            let bytes = [
+                &(u32::from(min) << 20).to_le_bytes()[..],
+                &[0; 4],
+                &42i64.to_le_bytes(),
+            ]
+            .concat();
+            let raw = grammers_tl_types::types::User::from_bytes(&bytes).unwrap();
+            Peer::User(User::from_raw(&conn.client, raw.into()))
+        };
+        assert!(has_no_photo(&user(false)));
+        assert!(!has_no_photo(&user(true)));
     }
 
     #[tokio::test]

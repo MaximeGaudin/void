@@ -153,7 +153,9 @@ fn refusal(e: LinkedInError, change: &RemoteChange, pause: Option<Duration>) -> 
         LinkedInError::Rejected(e) => {
             Refusal::ForGood(format!("LinkedIn did not move the conversation ({e})"))
         }
-        e @ (LinkedInError::Media(_) | LinkedInError::Decode(_)) => Refusal::ForGood(e.to_string()),
+        e @ (LinkedInError::Media(_)
+        | LinkedInError::Decode(_)
+        | LinkedInError::OtherAccount(_)) => Refusal::ForGood(e.to_string()),
     }
 }
 
@@ -301,7 +303,7 @@ mod tests {
             let client = process(&server, &cookies);
             let before = moved(&server).await.len();
             let now = start + poll * 1800;
-            drain(&db, "li", &client, Duration::ZERO, &|| now)
+            drain(&db, "li", &client, true, Duration::ZERO, &|| now)
                 .await
                 .unwrap();
             hour.push(moved(&server).await.len() - before);
@@ -340,7 +342,7 @@ mod tests {
             }
             // Not in a loop.
             for _ in 0..3 {
-                drain(&db, "li", &client, Duration::ZERO, &unix)
+                drain(&db, "li", &client, true, Duration::ZERO, &unix)
                     .await
                     .unwrap();
             }
@@ -367,6 +369,7 @@ mod tests {
             &db,
             "li",
             &process(&server, &cookies),
+            true,
             Duration::ZERO,
             &unix,
         )
@@ -383,6 +386,7 @@ mod tests {
             &db,
             "li",
             &process(&server, &cookies),
+            true,
             Duration::ZERO,
             &unix,
         )
@@ -428,7 +432,7 @@ mod tests {
         assert!(matches!(applied, Applied::Waiting { .. }), "{applied:?}");
         pass(&cookies, 3_601);
         let later = || unix() + 3_700;
-        drain(&db, "li", &client, Duration::ZERO, &later)
+        drain(&db, "li", &client, true, Duration::ZERO, &later)
             .await
             .unwrap();
         let requests = server.received_requests().await.unwrap();
@@ -519,7 +523,7 @@ mod tests {
         assert_eq!(undone, Applied::Done);
         pass(&cookies, 3700);
         let client = process(&server, &cookies);
-        drain(&db, "li", &client, Duration::ZERO, &|| start + 3700)
+        drain(&db, "li", &client, true, Duration::ZERO, &|| start + 3700)
             .await
             .unwrap();
         assert!(db.remote_changes("li").unwrap().is_empty());

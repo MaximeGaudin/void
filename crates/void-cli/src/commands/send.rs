@@ -79,8 +79,9 @@ pub struct SendArgs {
 #[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 #[group(multiple = false)]
 pub struct SendRecipientArgs {
-    /// Recipient (phone number, channel name, email); optional for ntfy,
-    /// where it is a topic and defaults to the connection's
+    /// Recipient (phone number, email, channel or user ID), or "#name" for the
+    /// conversation in void with exactly that name; optional for ntfy, where
+    /// it is a topic and defaults to the connection's
     #[arg(long = "to")]
     pub to: Option<String>,
     /// void conversation id (e.g. wa_whatsapp_94004066660357@lid for WhatsApp notes-to-self)

@@ -44,7 +44,7 @@ fn just_before(ts: &str) -> String {
 
 /// Whether an error is about the conversation asked for, not about the
 /// connection: the next one can still answer.
-fn is_about_one(e: &SlackError) -> bool {
+pub(super) fn is_about_one(e: &SlackError) -> bool {
     const CODES: &[&str] = &[
         "channel_not_found",
         "not_in_channel",

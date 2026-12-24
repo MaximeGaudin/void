@@ -14,6 +14,7 @@ use crate::api::SlackApiClient;
 use crate::error::SlackError;
 
 mod connector_trait;
+mod deletions;
 mod emoji;
 mod files;
 pub mod ids;
@@ -36,6 +37,8 @@ mod emoji_tests;
 mod mapping_tests;
 #[cfg(test)]
 mod mentions_tests;
+#[cfg(test)]
+mod model_tests;
 #[cfg(test)]
 mod own_message_tests;
 #[cfg(test)]
@@ -77,6 +80,8 @@ pub struct SlackConnector {
     pub(crate) config_refresh_token: Mutex<Option<String>>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) store_path: PathBuf,
+    /// Days that messages are kept (`retention_days`); `0` = for ever.
+    history_days: u64,
     /// Base URL of the App Manifest / tooling API (overridden in tests).
     pub(crate) manifest_base_url: String,
     /// A rotated config refresh token that could not be written to
@@ -100,8 +105,15 @@ pub struct SlackConnector {
     pub(crate) downloads_wanted: tokio::sync::Notify,
     /// One download pass at a time (catch-up and the live downloader).
     pub(crate) download_lock: tokio::sync::Mutex<()>,
+    /// The missing permission to read files was reported once.
+    pub(crate) no_file_access_reported: AtomicBool,
     /// Replaces `https://files.slack.com` in tests.
     pub(crate) files_host_override: Option<String>,
+    /// Which conversations a pass over the history reads.
+    pub(crate) pass_scope: Mutex<sync::PassScope>,
+    /// Replaces the clock of the passes over the history in tests.
+    #[cfg(test)]
+    pub(crate) simulated_now: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
     pub(crate) caught_up: scheduled::CaughtUp,
 }
 
@@ -161,6 +173,7 @@ impl SlackConnector {
             config_refresh_token: Mutex::new(config_refresh_token.map(|token| token.to_string())),
             config_path: config_path.map(Path::to_path_buf),
             store_path: store_path.to_path_buf(),
+            history_days: 0,
             manifest_base_url: crate::manifest::SLACK_API_BASE.to_string(),
             config_token_unsaved: AtomicBool::new(false),
             config_token_error: Mutex::new(None),
@@ -171,9 +184,37 @@ impl SlackConnector {
             self_user_id: std::sync::OnceLock::new(),
             downloads_wanted: tokio::sync::Notify::new(),
             download_lock: tokio::sync::Mutex::new(()),
+            no_file_access_reported: AtomicBool::new(false),
             files_host_override: None,
+            pass_scope: Mutex::default(),
+            #[cfg(test)]
+            simulated_now: None,
             caught_up: Default::default(),
         })
+    }
+
+    /// Do not bring back messages older than `days` days (the store's
+    /// `retention_days`; `0` = no bound).
+    pub fn with_history_days(mut self, days: u64) -> Self {
+        self.history_days = days;
+        self
+    }
+
+    /// Oldest timestamp a pass over the history adds.
+    pub(crate) fn history_cutoff(&self) -> Option<i64> {
+        (self.history_days > 0).then(|| {
+            let secs = i64::try_from(self.history_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+            self.now().saturating_sub(secs)
+        })
+    }
+
+    /// Unix time for the passes over the history.
+    pub(crate) fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = &self.simulated_now {
+            return now.load(Ordering::SeqCst);
+        }
+        chrono::Utc::now().timestamp()
     }
 
     /// Point the Web API client at a mock server.
@@ -428,12 +469,20 @@ impl SlackConnector {
                 }
                 match self
                     .api
-                    .download_file_to(&url, &dest, size, MAX_DOWNLOAD_BYTES)
+                    .download_file_to(&url, &dest, size, MAX_DOWNLOAD_BYTES, files::is_html(file))
                     .await
                 {
                     Ok(_) => {
                         file["local_path"] =
                             serde_json::Value::String(dest.to_string_lossy().into_owned());
+                    }
+                    // Not the fault of this file: the same for all of them,
+                    // until the user changes the app.
+                    Err(e) if matches!(e.downcast_ref(), Some(SlackError::NoFileAccess)) => {
+                        if !self.no_file_access_reported.swap(true, Ordering::SeqCst) {
+                            void_core::status!("[slack:{}] Warning: {e}", self.connection_id);
+                        }
+                        return;
                     }
                     Err(e) => {
                         let err_str = e.to_string();
@@ -483,7 +532,9 @@ impl SlackConnector {
         }
         let url = files::resolve_download_url(file)
             .ok_or_else(|| anyhow::anyhow!("file has no downloadable URL"))?;
-        self.api.download_file(url).await
+        self.api
+            .download_file(&self.file_url(url), files::is_html(file))
+            .await
     }
 
     /// Upload one file and share it in `channel`; see [`Self::upload_files`].

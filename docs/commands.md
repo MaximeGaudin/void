@@ -27,13 +27,14 @@ Complete reference for every `void` command. For per-service credential setup, s
 void setup | doctor | update | mcp
 void sync start|stop|restart|status|clear
 void inbox | conversations | messages <conv> | message <ids…> | search <q> | watch | contacts | me | channels | members <conv>
-void send | reply <id> | react <id> | edit <id> | delete <id> | forward <id> | download <id>
+void send | reply <id> | react <id> | edit <id> | delete <id> | forward <id> | download <id> | avatar <reference>
 void read <ids…> | unread <ids…>
 void scheduled list|edit|cancel|send
 void archive <ids…> | unarchive <ids…> | snooze <ids…> | snooze list | unsnooze <ids…> | mute <targets…> | mute list | unmute <targets…>
 void config get|set|add|remove|clear <connection> <key> [values…]
 void gmail search|thread|url|labels|label|batch-modify|unsubscribe|draft (list|create|update|delete|send)
 void slack react|edit|schedule|open|saved|emoji
+void linkedin invitations list|accept|ignore
 void calendar list|create|update|respond|delete|search|availability|calendars
 void hook list|show|create|edit|delete|enable|disable|test|push|log
 void remote status|refresh|update
@@ -71,9 +72,9 @@ Most read commands accept:
 
 | Flag | Description |
 |------|-------------|
-| `--connector <type>` | Filter by connector: `slack`, `gmail`, `whatsapp`, `telegram`, `calendar`, `linkedin` (alias: `li`), `hackernews` (alias: `hn`), `googlenews` (alias: `gn`), `reddit` (alias: `rd`), `circleback` (alias: `cb`) |
+| `--connector <type>` | Filter by connector: `slack`, `gmail`, `whatsapp`, `telegram`, `imessage`, `calendar`, `linkedin` (alias: `li`), `github` (alias: `gh`), `hackernews` (alias: `hn`), `googlenews` (alias: `gn`), `reddit` (alias: `rd`), `circleback` (alias: `cb`), `withings`, `ntfy` (send only) |
 | `--connection <id>` | Filter by connection ID (when you have several accounts of one type). A connection ID matches that connection only; any other value matches connection IDs that contain it |
-| `-n`, `--limit <N>` | Limit number of results, 1 to 10000 (default: 50; `--size` still works) |
+| `-n`, `--limit <N>` | Limit number of results, 1 to 10000 (default: 50; 100 for `messages`, `contacts` and `channels`; `--size` still works) |
 | `--page <N>` | Page through results |
 | `--include-muted` | Include muted conversations |
 
@@ -98,9 +99,9 @@ A day without a time means 08:00 for `snooze --until`, 09:00 for `--at`, and 00:
 
 ## Output
 
-Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
+Commands print JSON on stdout in one envelope, pretty-printed: `{"data": …, "error": null}`, plus `pagination` on paginated reads. `void remote status` and `void remote refresh` are the exception: they print the object without the envelope. Human messages ("Message sent …", progress) go to stderr. A failed command prints `Error: …` on stderr and exits non-zero (2 for invalid arguments).
 
-Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout); `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `edit` `{"message_id", "edited": true}`, `delete` `{"message_id", "deleted": true, "for_me"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`. `send` and `reply` add `warnings` when a part of the text was changed (see [Notifying people](#notifying-people)), and for a scheduled message `held_by`, with a warning when nothing runs to send it (see [Scheduled messages](#scheduled-messages)).
+Write commands return what they did: `send`, `reply`, `forward`, `slack schedule` and `slack forward` print `{"id", "status": "sent" | "scheduled", "scheduled_at"}`; downloads print `{"path", "bytes"}` (nothing when `--out -` streams the file to stdout), or a list of them for a message with several files, where a file that failed has `{"index", "name", "error"}` instead and makes the exit code non-zero; `slack open` prints `{"channel_id"}`, `react` prints `{"message_id", "emoji", "removed"}`, `edit` `{"message_id", "edited": true}`, `delete` `{"message_id", "deleted": true, "for_me"}`, `slack react` / `slack edit` the message they changed, `calendar delete` `{"id", "deleted": true}`. `send` and `reply` add `warnings` when a part of the text was changed (see [Notifying people](#notifying-people)), and for a scheduled message `held_by`, with a warning when nothing runs to send it (see [Scheduled messages](#scheduled-messages)).
 
 One spelling per concept: `-n`/`--limit` + `--page` for result limits, `--message` for message text, `--to` for recipients, `--connector` for a connector filter. List flags (`--cc`, `--bcc`, `--tags`, `--attendees`, `slack open --to`, `sync start --connectors`) can be repeated and/or comma-separated. Former spellings remain as hidden aliases: `--size`, `--max` (`-n`/`--limit`), `--body` (`gmail draft --message`), `--channel` (`slack schedule --to`), `--users` (`slack open --to`); `send` also accepts `--connector` for `--via`.
 
@@ -299,7 +300,7 @@ The watch only reads, and holds no lock. It ends when its reader closes the pipe
 
 | Command | Description |
 |---------|-------------|
-| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at <time>` to send it later and `--unless-reply` to drop it if they write first (see [Scheduled messages](#scheduled-messages)), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
+| `void send --via <connector> --to <recipient> --message <text>` | Send a new message. `<recipient>` is what the service knows: a phone number, an email address, a Slack channel or user ID, a Telegram `@username`. `"#name"` is the conversation in void with exactly that name (an error when several have it); a name without `#` is not looked up, and Telegram would take it for a public username. Use `--conversation <id>` instead of `--to` to target an existing void conversation (e.g. WhatsApp notes-to-self / "Message yourself"). `--connection <id>` to pick an account, `--subject` (email), `--cc` / `--bcc` (Gmail only, comma-separated), `--file <path>` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at <time>` to send it later and `--unless-reply` to drop it if they write first (see [Scheduled messages](#scheduled-messages)), `--signature` / `--signature-from <email>` to append a Gmail send-as signature (Gmail only; not idempotent) |
 | `void send --via ntfy --message <text>` | Send a push notification. `--to <topic>` (default: the topic of the connection), `--subject` (title), `--priority min\|low\|default\|high\|urgent`, `--click <url>`, `--tags <list>`, `--at <time>` (up to 3 days ahead). See [ntfy](connectors.md#ntfy) |
 | `void reply <id> --message <text>` | Reply to a message. `--in-thread` for a threaded reply (Slack) or a quote (WhatsApp, LinkedIn), `--file` to attach (repeat for several, `-` for stdin: see [Files](#files)), `--at` and `--unless-reply` to send it later (see [Scheduled messages](#scheduled-messages)), `--cc` / `--bcc` / `--signature` / `--signature-from <email>` (Gmail only) |
 | `void react <id> --emoji <emoji>` | Add your emoji reaction to a Slack, WhatsApp, Telegram or LinkedIn message; `--remove` takes it back. See [Reactions](#reactions). On another service it is an error |
@@ -313,15 +314,17 @@ The watch only reads, and holds no lock. It ends when its reader closes the pipe
 | `void unread <ids...>` | Mark as unread again: Slack, Gmail and Telegram |
 | `void archive <ids...>` | Archive one or more messages (mark as processed). Archiving an id dismisses its whole context group — Slack thread, Slack 1-hour channel group, Gmail thread — and reports `archived_count`. `--before <date>` and `--connector <type>` for bulk archiving |
 | `void unarchive <ids...>` | Put archived messages back in the inbox, undoing `archive` (Gmail: the `INBOX` label is put back; LinkedIn without Unipile: the conversation leaves the archived list). An id brings back the messages of its group that were archived by the same command, and reports `unarchived_count`; those archived earlier stay archived. A Gmail thread comes back whole, as in Gmail. Messages archived by an earlier version of void come back with all of their group archived then. Ends the snooze of a snoozed message. A message that is not archived is not an error (`unarchived_count` is 0) |
-| `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode). `void snooze list` prints active snoozes, soonest first |
+| `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode); while it does not sync the connection of a message, its wake-up waits. `void snooze list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
+| `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
+| `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
+| `void mute list` | Show muted conversations. `--connection`/`--connector` to scope |
+
+The options marked "Gmail only", and `--subject` where a message has none, are an error on another service: nothing is sent.
 
 `void archive`, `unarchive`, `snooze`, `unsnooze`, `read` and `unread` say for each id whether the service was updated too: `remote_synced`, with `remote_error` when it was not and will not be. On LinkedIn, a change that cannot be made now has `remote_pending: true` instead, with `remote_retry_at` when it is known and a `note`: it is not an error, `void sync` makes it later. See [LinkedIn changes that wait](connectors.md#linkedin-changes-that-wait).
 
 `void mute --unmute`, `void mute --list` and `void snooze --list` still work (hidden former spellings).
-| `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
-| `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |
-| `void mute list` | Show muted conversations. `--connection`/`--connector` to scope |
 
 ### Notifying people
 
@@ -597,7 +600,7 @@ An edit does not bring an archived message back to the inbox, and neither an edi
 | Service | |
 |---------|---|
 | WhatsApp | Edits and "delete for everyone", by the author; deletions by the admins of a group too. "Delete for me" is not followed |
-| Slack | Live. A deletion made while void is stopped is only seen for the head of a thread |
+| Slack | Live, and at the next start or reconnection for what was changed or deleted in the last days while void was not connected: up to two days before the last message void had read, less in a busy conversation. The edit of a reply is only seen then when its thread has something new |
 | Telegram | Live |
 | iMessage | Edits and unsent messages |
 | LinkedIn | With Unipile, deleted messages, when the chat is read again |
@@ -733,7 +736,7 @@ Change a connection's settings without editing `config.toml` (comments and layou
 
 | Connector | Settings |
 |-----------|----------|
-| `hackernews` | `keywords` (list), `min_score` (default 100) |
+| `hackernews` | `keywords` (list), `min_score` (default 0: every story; `void setup` suggests 100) |
 | `googlenews` | `keywords` (list), `when` (`24h`, `7d`, ...: a number and `h`/`d`/`m`/`y`; empty = no limit), `language`, `country` |
 | `reddit` | `subreddits` (list, at least one), `keywords` (list), `min_score` |
 | `github` | `username`, `reasons` (list; `clear` restores the default) |
@@ -766,30 +769,31 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | Command | Description |
 |---------|-------------|
 | `void hook list` | List all hooks |
-| `void hook create --name <n> --trigger <new_message\|schedule> --prompt <text>` | Create a hook. `--prompt-file <path>` instead of inline text, `--connector`, `--connection`, `--from`, `--conversation`, `--kind` and `--match` to [filter messages](hooks.md#filtering-messages), `--cron <expr>` for schedules, `--agent <cli>` (default: `claude`; a supported agent name or an absolute path, see [Choosing the agent](hooks.md#choosing-the-agent)), `--max-turns <N>`, `--max-message-age-secs <N>`, `--extra-arg <arg>` (repeatable) passed to the agent, `--runner container --image <image>` to [run it in a container](hooks.md#running-the-agent-in-a-container), `--active-days`/`--active-start`/`--active-end`/`--active-utc-offset` to restrict when it fires, `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient`, `--allow-invitation-answer` and `--max-actions` to limit [what its agent may do](hooks.md#permissions) |
+| `void hook create --name <n> --trigger <new_message\|schedule> --prompt <text>` | Create a hook. `--prompt-file <path>` instead of inline text, `--connector`, `--connection`, `--from`, `--conversation`, `--kind` and `--match` to [filter messages](hooks.md#filtering-messages), `--cron <expr>` for schedules, `--agent <cli>` (default: `claude`; a supported agent name or an absolute path, see [Choosing the agent](hooks.md#choosing-the-agent)), `--max-turns <N>`, `--max-message-age-secs <N>`, `--extra-arg <arg>` (repeatable) passed to the agent, `--runner container --image <image>` (with `--allow-host`, `--pass-env`, `--memory`, `--runtime`) to [run it in a container](hooks.md#running-the-agent-in-a-container), `--active-days`/`--active-start`/`--active-end`/`--active-utc-offset` to restrict when it fires, `--timeout-secs <N>`, `--force` to replace the hook of that name, `--allow-command`, `--allow-connection`, `--allow-send`, `--allow-recipient`, `--allow-invitation-answer` and `--max-actions` to limit [what its agent may do](hooks.md#permissions) |
 | `void hook edit <name>` | Change the given fields and keep the others: `--name`, the flags of `create`, `--clear-connector`, `--clear-filters`, `--clear-extra-args`, `--clear-active-window`, `--clear-permissions`. See [Editing a hook](hooks.md#editing-a-hook) |
 | `void hook show <name>` | Show a hook's full configuration, and what its agent may do (`effective_permissions`) |
 | `void hook enable <name>` / `void hook disable <name>` | Toggle a hook |
 | `void hook delete <name>` | Delete a hook |
 | `void hook test <name>` | Run a hook now, with real effects. `--message-id <id>` runs a `new_message` hook against a stored message, or says which filter rejected it |
 | `void hook log` | Executions, newest first, with their status and the number of actions they took. `-n/--limit`, `--before <log-id>` for the next page, `--hook <name>`, `--full` for prompts and raw outputs, `--id <log-id>` for one execution in full with [every action](hooks.md#what-a-run-did) |
-| `void hook push [<name>...]` | Remote store mode only: copy local hook files to the remote host (all when no name is given). Restart the remote daemon afterwards |
+| `void hook push [<name>...]` | Remote store mode only: copy local hook files to the remote host (all when no name is given). The remote daemon picks them up without a restart |
 
 ## System
 
 | Command | Description |
 |---------|-------------|
 | `void setup` | Interactive wizard — add, configure, and rename connections. Move with the arrow keys, answer with Enter, leave a step with Esc |
-| `void sync start` | Run sync in the foreground (Ctrl+C to stop); `void sync` alone does the same. `--daemon` to start the background daemon, `--connectors <list>` to sync only some connectors (repeat or comma-separate), `--allow-broken` to keep syncing when a connector fails |
+| `void sync start` | Run sync in the foreground (Ctrl+C to stop); `void sync` alone does the same. `--daemon` to start the background daemon, `--connectors <list>` to sync only some connectors (repeat or comma-separate), `--allow-broken` to start although a connector fails its check: it is checked again, at most every 5 minutes, and synced once it passes |
 | `void sync status` | Show daemon status and per-connector sync info. `remote_changes` of a LinkedIn connection counts the changes that [wait](connectors.md#linkedin-changes-that-wait) and lists those given up. `scheduled` counts the messages to send later, with `next_send_at`, and lists in `not_sent` those that did not leave |
 | `void sync stop` | Stop the daemon that is running. When launchd or systemd starts another one, says so with its PID and exits 0 |
 | `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`). Under launchd or systemd, the supervisor starts it again |
 | `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram). Without `--connector`, refused while void has a message to send later |
 | `void doctor` | Check configuration and connectivity. `--non-interactive` for scripts/CI |
+| `void update` | Install the latest release after a confirmation, and restart the sync daemon if it runs. `--check` only says whether there is one, `-y`/`--yes` does not ask. An installation made by Homebrew is updated with `brew upgrade void` |
 
 On a terminal, `void setup`, `void doctor` and `void update` use colours, lists and live fields. `--no-tui` gives plain text and line-based questions instead, as does `VOID_NO_TUI=1` for good; so do `--verbose`, `TERM=dumb`, and output that is not a terminal. `NO_COLOR` only removes the colours (and the animation of the logo), and `VOID_THEME=light` or `dark` sets the background when it is not detected.
 
-While the daemon runs, `send`, `reply` and `forward` go through its connection for every connector it syncs (one session per account: Telegram and WhatsApp no longer open a second connection on the same session file). A connection the daemon does not run (filtered out with `--connectors`, or skipped with `--allow-broken`) is used directly, as is ntfy, which has no session.
+While the daemon runs, `send`, `reply` and `forward` go through its connection for every connector it syncs (one session per account: Telegram and WhatsApp no longer open a second connection on the same session file). A connection the daemon does not run (filtered out with `--connectors`, or that cannot be built) is used directly, as is ntfy, which has no session. While the daemon starts or restarts its connections, a command that needs the WhatsApp or Telegram session waits for it, 15 seconds at most.
 
 The former flags still work: `void sync --daemon`, `--status`, `--stop`, `--restart`, `--clear`, `--clear-connector <type>`, `--connectors <list>`, `--allow-broken`. Contradictory combinations (`--status --stop`, `--stop --clear`, ...) and unknown connector names are now rejected instead of silently keeping one flag.
 
@@ -797,7 +801,7 @@ The former flags still work: `void sync --daemon`, `--status`, `--stop`, `--rest
 
 | Command | Description |
 |---------|-------------|
-| `void mcp` | Start the stdio MCP server (read tools). See [MCP guide](mcp.md) |
+| `void mcp` | Start the stdio MCP server: read and write tools, and `run` for every other command. See [MCP guide](mcp.md) |
 
 ## Remote store
 
@@ -807,3 +811,4 @@ Requires `store.mode = "remote"` — see the [Remote store guide](remote-store.m
 |---------|-------------|
 | `void remote status` | SSH connection, cache age, and remote daemon state |
 | `void remote refresh` | Force-refresh cached remote config and database snapshot |
+| `void remote update` | Update the `void` of the remote host to the latest release, over SSH |

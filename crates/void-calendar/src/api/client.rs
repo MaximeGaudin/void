@@ -97,7 +97,7 @@ impl CalendarApiClient {
         let body = resp.text().await.unwrap_or_default();
         Err(CalendarError::Status {
             status,
-            message: void_gmail::error::google_error_message(&body),
+            message: void_gmail::error::google_status_message(status, &body),
         })
     }
 

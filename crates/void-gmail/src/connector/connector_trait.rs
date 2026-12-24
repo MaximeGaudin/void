@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Minimum wall-clock gap treated as a hibernation (same rationale as Slack:
 /// `SystemTime` survives macOS sleep where the monotonic clock pauses).
@@ -37,7 +37,32 @@ use super::compose::{
     apply_signature_to_forward, attachments_of, build_forward_body, compose_rfc2822_ex,
     compose_rfc2822_with_attachments, ComposeRecipients, ComposeSignature,
 };
+use super::sync::Refresh;
 use super::GmailConnector;
+
+/// A message to reply to, read once: what is checked before a reply is what
+/// the reply is then sent to.
+pub struct ReplyTarget {
+    original: crate::api::GmailMessage,
+    /// The `To` header of the reply.
+    to: String,
+}
+
+impl ReplyTarget {
+    /// The `To` header of the reply.
+    pub fn header(&self) -> &str {
+        &self.to
+    }
+
+    /// Every address the reply goes to.
+    pub fn addresses(&self) -> Vec<String> {
+        super::compose::split_address_list(&self.to)
+            .into_iter()
+            .map(|entry| super::compose::mailbox_address(entry).to_string())
+            .filter(|address| !address.is_empty())
+            .collect()
+    }
+}
 
 #[async_trait]
 impl Connector for GmailConnector {
@@ -55,7 +80,7 @@ impl Connector for GmailConnector {
 
         let cache = auth::authorize_interactive(&creds, Some(&self.setup_scopes())).await?;
         cache.save(&token_path)?;
-        self.invalidate_token();
+        self.token.forget();
 
         let api = GmailApiClient::new(&cache.access_token)
             .with_store_limiter(&self.store_path, &self.config_id);
@@ -257,30 +282,19 @@ impl Connector for GmailConnector {
         &self,
         message_id: &str,
         content: MessageContent,
-        in_thread: bool,
+        _in_thread: bool,
     ) -> anyhow::Result<String> {
-        info!(message_id = %message_id, in_thread = in_thread, "sending Gmail reply");
-        self.reply_to(message_id, None, content).await
+        let target = self.reply_target(message_id).await?;
+        self.reply_to(&target, content).await
     }
 
     async fn send_scheduled(&self, message: Outgoing<'_>) -> anyhow::Result<String> {
-        match message.reply {
-            None => self.send_message(message.target, message.content).await,
-            Some(reply) => {
-                self.reply_to(message.target, reply.address, message.content)
-                    .await
-            }
-        }
-    }
-
-    async fn reply_address(&self, message_id: &str) -> anyhow::Result<Option<String>> {
-        let orig = self.get_client().await?.get_message(message_id).await?;
-        let to = super::api_methods::reply_recipient(&orig);
-        anyhow::ensure!(
-            !to.trim().is_empty(),
-            "this message has no sender to reply to"
-        );
-        Ok(Some(to))
+        let Some(reply) = message.reply else {
+            return self.send_message(message.target, message.content).await;
+        };
+        let read = self.read_reply_target(message.target, reply.address);
+        let target = read.await.map_err(not_sent)?;
+        self.reply_to(&target, message.content).await
     }
 
     fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
@@ -319,7 +333,8 @@ impl Connector for GmailConnector {
             orig.html_body_attachment_id(),
             orig.body_charset("text/html").as_deref(),
         )
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
         let text_body = super::api_methods::resolve_body_part(
             &api,
             external_id,
@@ -327,7 +342,8 @@ impl Connector for GmailConnector {
             orig.text_body_attachment_id(),
             orig.body_charset("text/plain").as_deref(),
         )
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
 
         let (mut body, mut is_html) = build_forward_body(
             options.comment,
@@ -375,45 +391,64 @@ impl Connector for GmailConnector {
 }
 
 impl GmailConnector {
-    /// Reply to a message; to `address` when given, whatever the message says
-    /// now.
-    async fn reply_to(
+    /// Read the message to reply to, and who the reply goes to: see
+    /// [`ReplyTarget`]. An error when that cannot be told.
+    pub async fn reply_target(&self, message_id: &str) -> anyhow::Result<ReplyTarget> {
+        self.read_reply_target(message_id, None).await
+    }
+
+    /// With `address`, the reply goes there whatever the message says now.
+    async fn read_reply_target(
         &self,
         message_id: &str,
         address: Option<&str>,
+    ) -> anyhow::Result<ReplyTarget> {
+        let api = self.get_client().await?;
+        let original = api.get_message(message_id).await?;
+        let to = match address {
+            Some(address) => address.to_string(),
+            None => super::api_methods::reply_recipient(&original),
+        };
+        let target = ReplyTarget { original, to };
+        if target.addresses().is_empty() {
+            anyhow::bail!("Gmail message {message_id} has no address to reply to");
+        }
+        Ok(target)
+    }
+
+    /// Send a reply to `target`, and to nobody else but the Cc and Bcc of
+    /// `content`.
+    pub async fn reply_to(
+        &self,
+        target: &ReplyTarget,
         content: MessageContent,
     ) -> anyhow::Result<String> {
+        info!(message_id = ?target.original.id, "sending Gmail reply");
+        let orig = &target.original;
+        let signature =
+            ComposeSignature::from_flags(content.append_signature(), content.signature_from());
+        let subj = orig
+            .get_header("Subject")
+            .unwrap_or_else(|| "(no subject)".into());
+        let subject = if has_prefix_ci(&subj, &["Re:"]) {
+            subj
+        } else {
+            format!("Re: {subj}")
+        };
+        // Thread id + RFC 5322 `In-Reply-To` / `References` (the original's
+        // chain followed by its Message-ID), as drafts already do.
+        let reply_ctx = super::api_methods::ReplyContext::replying_to(orig);
+        let in_reply_to = reply_ctx.in_reply_to.clone();
+        let references = reply_ctx.references.as_deref();
+
         let compose = async {
-            let signature =
-                ComposeSignature::from_flags(content.append_signature(), content.signature_from());
-
-            let api = self.get_client().await?;
-            let orig = api.get_message(message_id).await?;
-            let to = match address {
-                Some(address) => address.to_string(),
-                None => super::api_methods::reply_recipient(&orig),
-            };
-            let subj = orig
-                .get_header("Subject")
-                .unwrap_or_else(|| "(no subject)".into());
-            let subject = if has_prefix_ci(&subj, &["Re:"]) {
-                subj
-            } else {
-                format!("Re: {subj}")
-            };
-            // Thread id + RFC 5322 `In-Reply-To` / `References` (the original's
-            // chain followed by its Message-ID), as drafts already do.
-            let reply_ctx = super::api_methods::ReplyContext::replying_to(&orig);
-            let in_reply_to = reply_ctx.in_reply_to.clone();
-            let references = reply_ctx.references.as_deref();
-
-            let raw = match &content {
+            anyhow::Ok(match &content {
                 MessageContent::Text { body, .. } => {
                     let body =
                         super::api_methods::maybe_append_signature(self, body, signature).await?;
                     compose_rfc2822_ex(
                         ComposeRecipients {
-                            to: &to,
+                            to: &target.to,
                             cc: content.cc(),
                             bcc: content.bcc(),
                         },
@@ -430,7 +465,7 @@ impl GmailConnector {
                         super::api_methods::maybe_append_signature(self, &body, signature).await?;
                     compose_rfc2822_with_attachments(
                         ComposeRecipients {
-                            to: &to,
+                            to: &target.to,
                             cc: content.cc(),
                             bcc: content.bcc(),
                         },
@@ -441,23 +476,23 @@ impl GmailConnector {
                         references,
                     )?
                 }
-            };
-
-            // Fresh client in case signature append triggered settings-scope re-auth.
-            let api = self.get_client().await?;
-            anyhow::Ok((api, raw, reply_ctx.thread_id))
+            })
         };
-        let (api, raw, thread_id) = compose.await.map_err(not_sent)?;
+        let raw = compose.await.map_err(not_sent)?;
 
         let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        // After the signature, which can trigger a settings-scope re-auth.
+        let api = self.get_client().await.map_err(not_sent)?;
         let resp = api
-            .send_message_in_thread(&encoded, thread_id.as_deref())
+            .send_message_in_thread(&encoded, reply_ctx.thread_id.as_deref())
             .await?;
         let reply_id = sent_message_id(resp)?;
         debug!(reply_id = %reply_id, "Gmail reply sent");
         Ok(reply_id)
     }
+}
 
+impl GmailConnector {
     /// The poll loop: first sync (retried until it works), then history
     /// syncs every poll period, on every push notification, and a full INBOX
     /// refresh hourly or after the machine slept.
@@ -465,12 +500,18 @@ impl GmailConnector {
         // The first sync needs the network (token, profile, INBOX listing).
         // A daemon started offline (train, captive portal) must not fail the
         // connector: the bootstrap is retried on every tick until it works.
+        let mut refresh = Refresh::done();
+        let started = chrono::Utc::now().timestamp();
         let mut bootstrapped = match self.initial_sync(db).await {
-            Ok(()) => {
-                void_core::sync::caught_up(db, &self.config_id);
+            Ok(due) => {
+                refresh.due = due;
+                if !due {
+                    void_core::sync::caught_up(db, &self.config_id, started);
+                }
                 true
             }
             Err(e) => {
+                self.note_refusal(&e);
                 warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
                 false
             }
@@ -486,7 +527,6 @@ impl GmailConnector {
         // End of the previous wake-up (wall clock: survives a machine sleep).
         let mut last_wake = SystemTime::now();
         let mut last_sync = tokio::time::Instant::now();
-        let mut last_refresh = SystemTime::now();
         loop {
             let pushed = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -499,12 +539,14 @@ impl GmailConnector {
             let elapsed = last_wake.elapsed().unwrap_or_default();
             if !bootstrapped {
                 match self.initial_sync(db).await {
-                    Ok(()) => {
+                    Ok(due) => {
                         info!(connection_id = %self.config_id, "Gmail initial sync succeeded after retry");
                         bootstrapped = true;
-                        last_refresh = SystemTime::now();
+                        refresh = Refresh::done();
+                        refresh.due = due;
                     }
                     Err(e) => {
+                        self.note_refusal(&e);
                         warn!(connection_id = %self.config_id, "Gmail initial sync failed, will retry: {e}");
                         last_wake = SystemTime::now();
                         period = poll;
@@ -523,11 +565,9 @@ impl GmailConnector {
                     self.config_id,
                     elapsed.as_secs(),
                 );
-                if let Err(e) = self.refresh_inbox(db).await {
-                    error!(connection_id = %self.config_id, "inbox refresh after idle failed: {e}");
-                }
-                last_refresh = SystemTime::now();
+                refresh.due = true;
             } else if !pushed
+                && !refresh.due
                 && self.push_state.is_healthy()
                 && push_poll.is_some_and(|p| last_sync.elapsed() < p)
             {
@@ -537,27 +577,14 @@ impl GmailConnector {
                 period = poll;
                 next = tokio::time::Instant::now() + poll;
                 continue;
-            } else if last_refresh.elapsed().unwrap_or_default() > FULL_REFRESH_INTERVAL {
+            } else if refresh.last.elapsed().unwrap_or_default() > FULL_REFRESH_INTERVAL {
                 debug!(connection_id = %self.config_id, "periodic inbox refresh");
-                if let Err(e) = self.refresh_inbox(db).await {
-                    error!(connection_id = %self.config_id, "periodic inbox refresh failed: {e}");
-                }
-                last_refresh = SystemTime::now();
+                refresh.due = true;
             }
             if pushed {
                 debug!(connection_id = %self.config_id, "Gmail push notification, syncing");
             }
-            let arrived = match self.incremental_sync(db).await {
-                Ok(arrived) => {
-                    void_core::sync::caught_up(db, &self.config_id);
-                    arrived
-                }
-                Err(e) => {
-                    void_core::sync::missed_something(db, &self.config_id);
-                    error!(connection_id = %self.config_id, "incremental sync error: {e}");
-                    0
-                }
-            };
+            let arrived = self.sync_then_refresh(db, &mut refresh).await;
             last_wake = SystemTime::now();
             // Measured from the end of the tick: after a long refresh
             // the next poll waits a full period instead of firing at

@@ -459,10 +459,11 @@ impl Database {
         })
     }
 
-    /// Claim the oldest change of a connection that is due.
+    /// Claim the oldest change of a connection that is due, `archives` or not.
     pub fn claim_next_change(
         &self,
         connection_id: &str,
+        archives: bool,
         now: i64,
     ) -> Result<Option<RemoteChange>, DbError> {
         in_immediate_tx(&*self.conn()?, |conn| {
@@ -472,9 +473,10 @@ impl Database {
                         "SELECT {COLUMNS} FROM remote_changes
                          WHERE connection_id = ?1 AND given_up_at IS NULL
                            AND (retry_at IS NULL OR retry_at <= ?2) AND claimed_until <= ?2
+                           AND (?3 OR kind <> 'archive')
                          ORDER BY queued_at, rowid LIMIT 1"
                     ),
-                    params![connection_id, now],
+                    params![connection_id, now, archives],
                     from_row,
                 )
                 .optional()?;

@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -121,7 +123,7 @@ impl Server {
     }
 
     /// Serve `send` / `reply` / `forward` for any connector through the
-    /// daemon. Media download stays WhatsApp-only.
+    /// daemon, and the media downloads of those that support them.
     pub async fn register_connector(
         &self,
         connection_id: &str,
@@ -434,7 +436,8 @@ async fn dispatch(handlers: &RwLock<HashMap<String, Handler>>, request: RpcReque
         Ok(result) => RpcResponse::ok(result),
         Err(e) => {
             error!(connection_id = %connection_id, error = %e, "WhatsApp RPC handler failed");
-            RpcResponse::error(e.to_string())
+            // The whole chain: its first line alone often hides the reason.
+            RpcResponse::error(format!("{e:#}"))
         }
     }
 }
@@ -480,6 +483,24 @@ async fn dispatch_generic(
             let change = connector.react(&request).await?;
             return Ok(RpcResult::Reacted { change });
         }
+        RpcMethod::DownloadMessage {
+            external_id,
+            conversation_external_id,
+            path,
+        } => {
+            let data = connector
+                .download_media(&external_id, &conversation_external_id)
+                .await?;
+            return match path {
+                None => Ok(RpcResult::MediaBytes {
+                    data_base64: STANDARD.encode(data),
+                }),
+                Some(path) => {
+                    let bytes = write_media(Path::new(&path), &data)?;
+                    Ok(RpcResult::FileWritten { path, bytes })
+                }
+            };
+        }
         RpcMethod::MarkRead { request, unread } => {
             let warning = if unread {
                 connector.mark_unread(&request).await?
@@ -522,11 +543,31 @@ async fn dispatch_generic(
         }
         RpcMethod::DownloadMedia { .. } | RpcMethod::DownloadMediaToFile { .. } => {
             anyhow::bail!(
-                "media download through the daemon is only available for WhatsApp connections"
+                "this kind of download through the daemon is only available for WhatsApp connections"
             )
         }
     };
     Ok(RpcResult::MessageId { message_id })
+}
+
+/// Write a downloaded file: `out` is there whole, or not at all.
+fn write_media(out: &Path, data: &[u8]) -> anyhow::Result<u64> {
+    use std::io::Write;
+    if !out.is_absolute() {
+        anyhow::bail!(
+            "output path '{}' is relative; the daemon needs an absolute path",
+            out.display()
+        );
+    }
+    let (part, mut file) = crate::connector::create_part_file(out)?;
+    let written = file
+        .write_all(data)
+        .and_then(|()| std::fs::rename(&part, out));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
+    }
+    Ok(data.len() as u64)
 }
 
 #[cfg(test)]
@@ -893,6 +934,9 @@ mod tests {
             to: &str,
             _content: void_core::models::MessageContent,
         ) -> anyhow::Result<String> {
+            if to == "nobody" {
+                return Err(anyhow::anyhow!("invalid_auth").context("send failed"));
+            }
             Ok(format!("sent-to-{to}"))
         }
         async fn reply(
@@ -927,6 +971,9 @@ mod tests {
                 emoji: request.emoji.clone(),
             }))
         }
+        async fn download_media(&self, id: &str, chat: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(format!("{chat}/{id}").into_bytes())
+        }
         async fn mark_read(
             &self,
             request: &void_core::read_state::ReadRequest,
@@ -953,7 +1000,7 @@ mod tests {
 
     /// Any connector can be served through the daemon endpoint (WA-16).
     #[tokio::test]
-    async fn generic_connector_handles_everything_but_download() {
+    async fn generic_connector_handles_everything_but_whatsapp_downloads() {
         let handlers = RwLock::new(HashMap::new());
         handlers.write().await.insert(
             "echo".to_string(),
@@ -980,6 +1027,18 @@ mod tests {
                 result: crate::rpc::RpcResult::MessageId {
                     message_id: "sent-to-bob".into()
                 }
+            }
+        );
+        // An error comes back with its causes.
+        let failed = call(RpcMethod::Send {
+            to: "nobody".into(),
+            content: RpcContent::text("x"),
+        })
+        .await;
+        assert_eq!(
+            failed.body,
+            RpcResponseBody::Error {
+                error: "send failed: invalid_auth".into()
             }
         );
         let replied = call(RpcMethod::Reply {
@@ -1082,5 +1141,49 @@ mod tests {
         })
         .await;
         assert!(matches!(download.body, RpcResponseBody::Error { .. }));
+    }
+
+    /// R3-CH-9: a Telegram file comes through the daemon's connection.
+    #[tokio::test]
+    async fn a_generic_connector_downloads_the_media_of_a_message() {
+        let handlers = RwLock::new(HashMap::from([(
+            "echo".to_string(),
+            Handler::Generic(Arc::new(EchoConnector) as Arc<_>),
+        )]));
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("photo.jpg");
+        let download = async |path: Option<&Path>| {
+            let request = RpcRequest {
+                connection_id: "echo".into(),
+                method: RpcMethod::DownloadMessage {
+                    external_id: "42".into(),
+                    conversation_external_id: "-1007".into(),
+                    path: path.map(|p| p.to_string_lossy().into_owned()),
+                },
+            };
+            let line = request.encode_line().unwrap();
+            let request = RpcRequest::decode_line(&line).unwrap();
+            dispatch(&handlers, request).await.body
+        };
+
+        let RpcResponseBody::Ok { result } = download(Some(&out)).await else {
+            panic!("refused");
+        };
+        assert!(matches!(
+            result,
+            crate::rpc::RpcResult::FileWritten { bytes: 8, .. }
+        ));
+        assert_eq!(std::fs::read(&out).unwrap(), b"-1007/42");
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, 1, "no part file is left");
+
+        let RpcResponseBody::Ok { result } = download(None).await else {
+            panic!("refused");
+        };
+        let data_base64 = STANDARD.encode("-1007/42");
+        assert_eq!(result, crate::rpc::RpcResult::MediaBytes { data_base64 });
+
+        let relative = download(Some(Path::new("photo.jpg"))).await;
+        assert!(matches!(relative, RpcResponseBody::Error { .. }));
     }
 }

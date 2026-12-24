@@ -24,7 +24,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -39,10 +39,14 @@ use super::runner_config::ContainerRunner;
 const LABEL: &str = "dev.void.hook";
 /// `gateway` or `agent`.
 const ROLE_LABEL: &str = "dev.void.hook.role";
+/// Process ID of the void that started the run.
+const PID_LABEL: &str = "dev.void.hook.pid";
 
 /// Limit for one command of the container runtime.
 const RUNTIME_TIMEOUT: Duration = Duration::from_secs(60);
 const GATEWAY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for the removal of a run's containers when void is stopping.
+const CANCELLED_CLEANUP: Duration = Duration::from_secs(3);
 
 /// Void commands of one run executed at the same time.
 const MAX_CONCURRENT_COMMANDS: usize = 4;
@@ -53,6 +57,9 @@ const USER: &str = "65532:65532";
 /// Shortest value of an `env` variable hidden in the agent's output: a
 /// shorter one is not a secret, and could match anywhere.
 const MIN_SECRET_LEN: usize = 8;
+
+/// Longest account of a run's refused connections in the logs.
+const MAX_NETWORK_CHARS: usize = 1000;
 
 /// What a void command run for a hook printed.
 #[derive(Debug, Default)]
@@ -83,9 +90,6 @@ pub trait HookCommands: Send + Sync {
     async fn run(&self, hook: &str, run_id: &str, args: Vec<String>) -> CommandOutput;
 }
 
-/// The setup of a run (read) must not be taken for a leftover (write).
-static SETUP: RwLock<()> = RwLock::const_new(());
-
 /// Run `hook`'s agent with `prompt` in a container.
 pub(crate) async fn execute(
     hook: &Hook,
@@ -109,7 +113,13 @@ pub(crate) async fn execute(
         secrets: secrets(&runner.env)?,
     };
     let result = run.execute(prompt, commands, cancel).await;
-    run.remove().await;
+    if cancel.is_cancelled() {
+        // Void is stopping and waits a few seconds for the run to be recorded.
+        // The runtime finishes what it was asked; the next daemon the rest.
+        let _ = tokio::time::timeout(CANCELLED_CLEANUP, run.remove()).await;
+    } else {
+        run.remove().await;
+    }
     result.map(|result| run.redact(result))
 }
 
@@ -153,12 +163,22 @@ impl Run<'_> {
         commands: &Arc<dyn HookCommands>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<HookExecResult> {
-        let setup = SETUP.read().await;
-        let gateway = self.start_gateway(commands).await?;
-        drop(setup);
-        self.create_agent().await?;
-
         let agent = &self.hook.agent;
+        let setup = async {
+            let gateway = self.start_gateway(commands).await?;
+            self.create_agent().await?;
+            anyhow::Ok(gateway)
+        };
+        let gateway = tokio::select! {
+            gateway = setup => gateway?,
+            _ = cancel.cancelled() => return Ok(HookExecResult {
+                input_prompt: prompt.to_string(),
+                raw_output: String::new(),
+                result_summary: String::new(),
+                status: RunStatus::Interrupted,
+                error: Some(format!("{agent} was not started: void is shutting down")),
+            }),
+        };
         let mut start = Command::new(&self.runtime);
         start.args(["start", "--attach", "--interactive"]);
         start.arg(self.container("agent"));
@@ -173,7 +193,13 @@ impl Run<'_> {
         .await?;
         let network = gateway.stop().await;
         let network: BTreeSet<&str> = network.lines().map(str::trim).collect();
-        let network = Vec::from_iter(network).join(", ");
+        // The agent chooses the names it asks for: they may hold a secret, and
+        // be many.
+        let mut network = hide(&self.secrets, Vec::from_iter(network).join(", "));
+        if let Some((end, _)) = network.char_indices().nth(MAX_NETWORK_CHARS) {
+            network.truncate(end);
+            network.push('…');
+        }
         if !network.is_empty() {
             info!(hook = %self.hook.name, "connections of the hook's container: {network}");
             if let (RunStatus::Failed, Some(error)) = (result.status, &mut result.error) {
@@ -190,6 +216,7 @@ impl Run<'_> {
         cmd.args(["--name", &self.container(role)]);
         cmd.args(["--label", &format!("{LABEL}={}", self.run_id)]);
         cmd.args(["--label", &format!("{ROLE_LABEL}={role}")]);
+        cmd.args(["--label", &pid_label()]);
         cmd.args(["--user", USER, "--read-only", "--cap-drop", "ALL"]);
         cmd.args(["--security-opt", "no-new-privileges"]);
         cmd.args(["--pids-limit", pids, "--memory", memory]);
@@ -208,6 +235,7 @@ impl Run<'_> {
         let mut create = Command::new(&self.runtime);
         create.args(["volume", "create", "--driver", "local"]);
         create.args(["--label", &format!("{LABEL}={}", self.run_id)]);
+        create.args(["--label", &pid_label()]);
         create.args(["--opt", "type=tmpfs", "--opt", "device=tmpfs"]);
         create.args(["--opt", &options, &volume]);
         succeed(create, "cannot create the volume of the hook's container").await?;
@@ -307,19 +335,36 @@ impl Run<'_> {
     /// Hide the values of `env`, which an agent can print, from what is
     /// logged.
     fn redact(&self, mut result: HookExecResult) -> HookExecResult {
-        for (name, value) in &self.secrets {
-            let value = value.to_string_lossy();
-            if value.len() < MIN_SECRET_LEN {
-                continue;
-            }
-            let hidden = format!("[{name}]");
-            let texts = [&mut result.raw_output, &mut result.result_summary];
-            for text in texts.into_iter().chain(&mut result.error) {
-                *text = text.replace(&*value, &hidden);
-            }
+        let texts = [&mut result.raw_output, &mut result.result_summary];
+        for text in texts.into_iter().chain(&mut result.error) {
+            *text = hide(&self.secrets, std::mem::take(text));
         }
         result
     }
+}
+
+/// `text` with the name of each of `secrets` in place of its value.
+fn hide(secrets: &[(&str, OsString)], mut text: String) -> String {
+    for (name, value) in secrets {
+        let value = value.to_string_lossy();
+        if value.len() < MIN_SECRET_LEN {
+            continue;
+        }
+        // Agents print JSON, where a quote or a new line of the value is
+        // escaped, twice when a tool's own JSON is quoted in it.
+        let once = json_escaped(&value);
+        let twice = json_escaped(&once);
+        for form in [twice.as_str(), once.as_str(), &value] {
+            text = text.replace(form, &format!("[{name}]"));
+        }
+    }
+    text
+}
+
+/// `text` as in a JSON string, without the quotes around it.
+fn json_escaped(text: &str) -> String {
+    let json = serde_json::Value::from(text).to_string();
+    json[1..json.len() - 1].to_string()
 }
 
 /// A running gateway. Dropping it ends the channel, and the commands that
@@ -492,12 +537,17 @@ async fn remove(runtime: &str, containers: &[String], volume: &str) {
     }
 }
 
+fn pid_label() -> String {
+    format!("{PID_LABEL}={}", std::process::id())
+}
+
 /// Remove what a void that crashed left behind. A run is over when its
-/// gateway is, and a gateway ends with the void that started it: the runs of
-/// other void processes are left alone.
+/// gateway does not run and the void that started it is gone, for which
+/// `is_alive` is asked: the runs of other void processes are left alone,
+/// those whose gateway is not started yet included.
 ///
 /// Does nothing unless one of `hooks` runs in a container.
-pub async fn remove_leftover_containers(hooks: &[Hook]) {
+pub async fn remove_leftover_containers(hooks: &[Hook], is_alive: impl Fn(u32) -> bool) {
     let mut seen = Vec::new();
     for runner in hooks.iter().filter_map(|h| h.runner.container()) {
         let Ok(runtime) = runtime(runner).await else {
@@ -506,49 +556,196 @@ pub async fn remove_leftover_containers(hooks: &[Hook]) {
         if seen.contains(&runtime) {
             continue;
         }
-        if let Err(e) = remove_leftovers(&runtime).await {
+        if let Err(e) = remove_leftovers(&runtime, &is_alive).await {
             warn!("cannot look for leftover hook containers: {e}");
         }
         seen.push(runtime);
     }
 }
 
-async fn remove_leftovers(runtime: &str) -> anyhow::Result<()> {
-    let _no_setup = SETUP.write().await;
+async fn remove_leftovers(runtime: &str, is_alive: &impl Fn(u32) -> bool) -> anyhow::Result<()> {
     let filter = format!("label={LABEL}");
     let mut list = Command::new(runtime);
-    let format = format!(
-        "{{{{.Label \"{LABEL}\"}}}} {{{{.Label \"{ROLE_LABEL}\"}}}} {{{{.State}}}} {{{{.ID}}}}"
-    );
+    let label = |name: &str| format!("{{{{.Label \"{name}\"}}}}");
+    let format = [
+        label(LABEL),
+        label(ROLE_LABEL),
+        "{{.State}}".into(),
+        "{{.ID}}".into(),
+        label(PID_LABEL),
+    ];
+    let format = format.join("|");
     list.args(["ps", "--all", "--filter", &filter, "--format", &format]);
     let containers = succeed(list, "cannot list containers").await?;
-    // Run, role, state and ID of each.
-    let containers: Vec<[&str; 4]> = containers
+    // Run, role, state, ID and void's process of each.
+    let containers: Vec<[&str; 5]> = containers
         .lines()
-        .filter_map(|line| line.split_whitespace().collect::<Vec<_>>().try_into().ok())
+        .filter_map(|line| {
+            let fields = line.split('|').map(str::trim);
+            fields.collect::<Vec<_>>().try_into().ok()
+        })
         .collect();
     let mut list = Command::new(runtime);
     list.args(["volume", "ls", "--filter", &filter]);
     list.args(["--format", "{{.Name}}"]);
     let volumes = succeed(list, "cannot list volumes").await?;
 
-    let alive = |run: &str| {
-        let gateway = |c: &[&str; 4]| c[..3] == [run, "gateway", "running"];
-        containers.iter().any(gateway)
-    };
     let mut runs: Vec<&str> = volumes
         .lines()
         .filter_map(|name| name.trim().strip_prefix("void-hook-"))
         .chain(containers.iter().map(|c| c[0]))
-        .filter(|run| !alive(run))
         .collect();
     runs.sort_unstable();
     runs.dedup();
     for run in runs {
-        let of_run = containers.iter().filter(|c| c[0] == run);
-        let ids: Vec<String> = of_run.map(|c| c[3].to_string()).collect();
-        remove(runtime, &ids, &format!("void-hook-{run}")).await;
+        let of_run: Vec<_> = containers.iter().filter(|c| c[0] == run).collect();
+        if of_run.iter().any(|c| c[1..3] == ["gateway", "running"]) {
+            continue;
+        }
+        let volume = format!("void-hook-{run}");
+        // Only the volume exists at the very start of a run.
+        let pid = match of_run.first() {
+            Some(container) => container[4].to_string(),
+            None => {
+                let mut inspect = Command::new(runtime);
+                let format = format!("{{{{index .Labels \"{PID_LABEL}\"}}}}");
+                inspect.args(["volume", "inspect", "--format", &format, &volume]);
+                succeed(inspect, "cannot inspect a volume")
+                    .await
+                    .unwrap_or_default()
+            }
+        };
+        if pid.parse().is_ok_and(is_alive) {
+            continue;
+        }
+        let ids: Vec<String> = of_run.iter().map(|c| c[3].to_string()).collect();
+        remove(runtime, &ids, &volume).await;
         info!(run, "removed the leftover containers of a hook run");
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::hooks::{Runner, Trigger};
+
+    /// A `docker` that notes its command lines in the `log` next to it, then
+    /// runs `script`.
+    struct FakeRuntime(tempfile::TempDir);
+
+    impl FakeRuntime {
+        fn new(script: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let fake = Self(tempfile::tempdir().unwrap());
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n",
+                fake.0.path().join("log").display()
+            );
+            // Renamed, not written in place: another test may fork while the
+            // file is open for writing, which makes it impossible to run.
+            let tmp = fake.0.path().join("tmp");
+            std::fs::write(&tmp, script).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(tmp, fake.path()).unwrap();
+            fake
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            self.0.path().join("docker")
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.0.path().join("log")).unwrap_or_default()
+        }
+
+        fn hook(&self) -> Hook {
+            let mut hook = Hook::new("boxed", Trigger::new_message(None), "p");
+            hook.runner = Runner::Container(ContainerRunner {
+                runtime: Some(self.path().to_str().unwrap().into()),
+                ..ContainerRunner::new("image")
+            });
+            hook
+        }
+    }
+
+    #[test]
+    fn a_secret_is_hidden_as_json_writes_it_too() {
+        let key = "{\"key\": \"a\\nb\"}\n";
+        let secrets = [
+            ("KEY", OsString::from(key)),
+            ("ID", OsString::from("short")),
+        ];
+        let line = |text: &str| serde_json::json!({ "result": text }).to_string();
+        let shown = line(&format!("raw {key} short"));
+        let quoted = line(&shown);
+        for (text, expected) in [
+            (key.to_string(), "[KEY]".to_string()),
+            (shown, line("raw [KEY] short")),
+            (quoted, line(&line("raw [KEY] short"))),
+        ] {
+            assert_eq!(hide(&secrets, text), expected);
+        }
+    }
+
+    struct NoCommands;
+
+    #[async_trait]
+    impl HookCommands for NoCommands {
+        async fn run(&self, _: &str, _: &str, _: Vec<String>) -> CommandOutput {
+            CommandOutput::default()
+        }
+    }
+
+    /// Void waits 5 seconds for its hooks when it stops, whatever the runtime
+    /// is busy with: here, both the creation and the removal hang.
+    #[tokio::test]
+    async fn a_run_that_is_starting_can_be_cancelled() {
+        let fake = FakeRuntime::new("case $1 in create|rm) exec sleep 60 ;; esac");
+        let hook = fake.hook();
+        let runner = hook.runner.container().unwrap();
+        let commands: Arc<dyn HookCommands> = Arc::new(NoCommands);
+        let cancel = CancellationToken::new();
+        let stop = async {
+            while !fake.log().contains("hook-gateway") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+            std::time::Instant::now()
+        };
+        let run = execute(&hook, runner, "p", "run1", Some(&commands), &cancel);
+        let (result, stopped) = tokio::join!(run, stop);
+        assert_eq!(result.unwrap().status, RunStatus::Interrupted);
+        assert!(stopped.elapsed() < Duration::from_secs(5));
+        assert!(fake
+            .log()
+            .contains("rm --force --volumes void-hook-run1-agent"));
+    }
+
+    /// The run of a live void is left alone, also before its gateway runs.
+    #[tokio::test]
+    async fn only_the_runs_of_a_void_that_is_gone_are_leftovers() {
+        let fake = FakeRuntime::new(
+            r#"case "$*" in
+  "ps "*) printf '%s\n' 'starting|gateway|created|id1|1' 'crashed|agent|running|id2|2' \
+          'running|gateway|running|id3|2' 'old|gateway|exited|id4|' ;;
+  "volume ls "*) printf 'void-hook-%s\n' starting crashed running old first lost ;;
+  "volume inspect "*void-hook-first) echo 1 ;;
+  "volume inspect "*) echo 2 ;;
+esac"#,
+        );
+        remove_leftover_containers(&[fake.hook()], |pid| pid == 1).await;
+        let log = fake.log();
+        let removed: Vec<&str> = log.lines().filter(|l| l.contains("rm --force")).collect();
+        assert_eq!(
+            removed,
+            [
+                "rm --force --volumes id2",
+                "volume rm --force void-hook-crashed",
+                "volume rm --force void-hook-lost",
+                "rm --force --volumes id4",
+                "volume rm --force void-hook-old",
+            ]
+        );
+    }
 }

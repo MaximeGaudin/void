@@ -35,6 +35,8 @@ pub trait HookExecutor: Send + Sync {
 pub struct AgentExecutor {
     /// Config file the agent's void commands must use (absolute path).
     pub config: Option<std::path::PathBuf>,
+    /// Store they must use (absolute path).
+    pub store: Option<std::path::PathBuf>,
     /// Runs the void commands of agents in containers; such a hook fails
     /// without it.
     pub commands: Option<Arc<dyn HookCommands>>,
@@ -62,6 +64,7 @@ impl HookExecutor for AgentExecutor {
             hook_name: hook.name.clone(),
             run_id: run_id.to_string(),
             config: self.config.clone(),
+            store: self.store.clone(),
             timeout: hook.timeout(),
         };
         execute_hook(&hook.agent, prompt, hook.max_turns, &opts, cancel).await
@@ -91,10 +94,7 @@ pub struct HookRunner {
     /// Directory the hooks come from, when they are reloaded live.
     dir: Option<std::path::PathBuf>,
     fingerprint: std::sync::Mutex<reload::Fingerprint>,
-    /// Parent of the schedule tasks (the engine's token), set by
-    /// `start_schedules`; `schedule_token` is the current set's child token.
-    schedules_parent: std::sync::Mutex<Option<CancellationToken>>,
-    schedule_token: std::sync::Mutex<Option<CancellationToken>>,
+    schedules: std::sync::Mutex<schedule::Schedules>,
     semaphore: Arc<Semaphore>,
     db: Option<Arc<Database>>,
     /// Cancelled by [`HookRunner::shutdown`]: kills running agents.
@@ -116,8 +116,7 @@ impl HookRunner {
             hooks: std::sync::RwLock::new(Arc::new(hooks)),
             dir: None,
             fingerprint: Default::default(),
-            schedules_parent: Default::default(),
-            schedule_token: Default::default(),
+            schedules: Default::default(),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HOOKS)),
             db: None,
             cancel: CancellationToken::new(),

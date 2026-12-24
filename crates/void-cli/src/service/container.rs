@@ -13,7 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use void_core::hooks::{
     AgentExecutor, CommandOutput, HookCommands, HOOK_CONFIG_ENV_VAR, HOOK_CONTAINER_ENV_VAR,
-    HOOK_ENV_VAR, HOOK_RUN_ENV_VAR,
+    HOOK_ENV_VAR, HOOK_RUN_ENV_VAR, HOOK_STORE_ENV_VAR,
 };
 
 use crate::service::{exec, guard};
@@ -22,12 +22,11 @@ use crate::service::{exec, guard};
 pub fn agent_executor() -> AgentExecutor {
     let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
     let config = absolute(crate::context::client_config_path());
+    let store = absolute(crate::context::store_path());
     AgentExecutor {
         config: Some(config.clone()),
-        commands: Some(Arc::new(ContainerCommands {
-            store: absolute(crate::context::store_path()),
-            config,
-        })),
+        store: Some(store.clone()),
+        commands: Some(Arc::new(ContainerCommands { store, config })),
     }
 }
 
@@ -54,6 +53,7 @@ impl HookCommands for ContainerCommands {
         cmd.args(&args);
         cmd.env(HOOK_ENV_VAR, hook);
         cmd.env(HOOK_CONFIG_ENV_VAR, &self.config);
+        cmd.env(HOOK_STORE_ENV_VAR, &self.store);
         cmd.env(HOOK_RUN_ENV_VAR, run_id);
         cmd.env(HOOK_CONTAINER_ENV_VAR, "1");
         cmd.env_remove(guard::MCP_ENV_VAR);

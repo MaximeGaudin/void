@@ -381,15 +381,21 @@ impl GmailConnector {
         settings: &PushSettings,
         token: &str,
     ) -> anyhow::Result<bool> {
-        let body: serde_json::Value = self
-            .http
-            .get(&settings.tokeninfo_url)
-            .query(&[("access_token", token)])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let answer = async {
+            self.http
+                .get(&settings.tokeninfo_url)
+                .query(&[("access_token", token)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await
+        };
+        // The URL holds the token, and this error is logged and shown by
+        // `void doctor`.
+        let body = answer
+            .await
+            .map_err(|e| anyhow::Error::from(e.without_url()).context("Google tokeninfo failed"))?;
         Ok(has_mail_scope(body["scope"].as_str().unwrap_or_default()))
     }
 }

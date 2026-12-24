@@ -8,6 +8,7 @@ use wa_rs_binary::jid::JidExt;
 use void_core::db::Database;
 use void_core::models::Identity;
 
+use super::jid_alias;
 use super::send::{normalize_phone, parse_jid};
 
 pub const SELF_CHAT_DISPLAY_NAME: &str = "Message yourself";
@@ -88,6 +89,30 @@ impl OwnIdentity {
             .clone()
             .or_else(|| self.phone_jid.clone())
             .unwrap_or_else(|| connection_id.to_string())
+    }
+
+    /// The JID the notes to self are stored under, when `chat_jid` is their
+    /// chat. WhatsApp names it by my LID or by my phone number; void files it
+    /// under the LID, unless it only has a conversation under the number.
+    pub(super) fn stored_self_chat(
+        &self,
+        db: &Database,
+        connection_id: &str,
+        chat_jid: &str,
+    ) -> Option<String> {
+        if self.is_self_chat(chat_jid) {
+            return Some(chat_jid.to_string());
+        }
+        let lid = self
+            .self_chat_jid()
+            .filter(|_| self.is_own_address(chat_jid))?;
+        let exists = |jid| jid_alias::conversation_exists(db, connection_id, jid);
+        let jid = if exists(chat_jid) && !exists(lid) {
+            chat_jid
+        } else {
+            lid
+        };
+        Some(jid.to_string())
     }
 
     pub fn self_chat_jid(&self) -> Option<&str> {

@@ -60,7 +60,7 @@ impl Connector for Stub {
         db: Arc<void_core::db::Database>,
         cancel: CancellationToken,
     ) -> anyhow::Result<()> {
-        void_core::sync::caught_up(&db, self.kind);
+        void_core::sync::caught_up(&db, self.kind, now());
         cancel.cancelled().await;
         Ok(())
     }
@@ -177,12 +177,11 @@ impl Daemon {
         let (listening, stop) = (server.listening(), cancel.clone());
         let server = tokio::spawn(async move { server.run(stop).await.unwrap() });
         listening.await;
-        let engine = SyncEngine::new(connectors, db, &store, None)
+        let engine = SyncEngine::new(connectors, db, &store)
             .with_scheduled_max_late(Duration::from_secs(3600));
-        let lock = engine.acquire_lock().unwrap();
+        let lock = void_core::sync::FileLock::acquire(&store.join("LOCK")).unwrap();
         let stop = cancel.clone();
-        let engine =
-            tokio::spawn(async move { engine.run_supervised_holding(stop, &lock).await.unwrap() });
+        let engine = tokio::spawn(async move { engine.run_supervised(stop, &lock).await });
         Self {
             cancel,
             engine,

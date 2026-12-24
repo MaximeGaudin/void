@@ -9,7 +9,7 @@ pub use args::*;
 use chrono::Local;
 use void_core::config::VoidConfig;
 
-use crate::commands::connector_factory::build_slack_connector;
+use crate::commands::connector_factory::{build_slack_connector, no_connection_named};
 
 pub async fn run(args: &SlackArgs) -> anyhow::Result<()> {
     match &args.command {
@@ -163,8 +163,11 @@ async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
             c.connector_type.as_str() == void_slack::CONNECTOR_ID
                 && args.connection.as_deref().is_none_or(|n| c.id == n)
         })
-        .ok_or_else(|| {
-            anyhow::anyhow!("No Slack connection found in config. Run `void setup` to add one.")
+        .ok_or_else(|| match args.connection.as_deref() {
+            Some(id) => anyhow::anyhow!(no_connection_named(void_slack::CONNECTOR_ID, id)),
+            None => {
+                anyhow::anyhow!("No Slack connection found in config. Run `void setup` to add one.")
+            }
         })?;
     crate::service::journal::connection(&connection.id);
     let db = crate::context::open_db_writable()?;
@@ -204,7 +207,7 @@ async fn run_open(args: &OpenArgs) -> anyhow::Result<()> {
         .filter(|s| !s.is_empty())
         .collect();
     if user_ids.is_empty() {
-        anyhow::bail!("Provide at least one user ID with --users");
+        anyhow::bail!("Provide at least one user ID with --to");
     }
 
     let channel_id = connector.open_conversation(&user_ids).await?;

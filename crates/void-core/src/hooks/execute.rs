@@ -22,6 +22,11 @@ pub const HOOK_RUN_ENV_VAR: &str = "VOID_HOOK_RUN";
 /// and the `[hooks]` settings; they refuse another `--config`.
 pub const HOOK_CONFIG_ENV_VAR: &str = "VOID_HOOK_CONFIG";
 
+/// Environment variable holding the store directory in use, set next to
+/// [`HOOK_ENV_VAR`]: the daemon may have been given another one than the
+/// config file names. The agent's void commands refuse another `--store`.
+pub const HOOK_STORE_ENV_VAR: &str = "VOID_HOOK_STORE";
+
 /// Set by void on the commands it runs for an agent in a container: their
 /// arguments must not name a file of this machine.
 pub const HOOK_CONTAINER_ENV_VAR: &str = "VOID_HOOK_CONTAINER";
@@ -58,6 +63,8 @@ pub struct HookExecOptions {
     pub run_id: String,
     /// Config file exported as [`HOOK_CONFIG_ENV_VAR`]; not set when `None`.
     pub config: Option<std::path::PathBuf>,
+    /// Store exported as [`HOOK_STORE_ENV_VAR`]; not set when `None`.
+    pub store: Option<std::path::PathBuf>,
     /// Wall-clock limit for the agent process. `None` waits forever. On
     /// expiry the agent (and every process it started) is killed and the run
     /// is reported as failed.
@@ -131,10 +138,15 @@ pub(crate) async fn execute_hook(
     } else {
         cmd.env(HOOK_RUN_ENV_VAR, &opts.run_id);
     }
-    match &opts.config {
-        Some(path) => cmd.env(HOOK_CONFIG_ENV_VAR, path),
-        None => cmd.env_remove(HOOK_CONFIG_ENV_VAR),
-    };
+    for (name, path) in [
+        (HOOK_CONFIG_ENV_VAR, &opts.config),
+        (HOOK_STORE_ENV_VAR, &opts.store),
+    ] {
+        match path {
+            Some(path) => cmd.env(name, path),
+            None => cmd.env_remove(name),
+        };
+    }
 
     run_agent(cmd, agent, kind, prompt, opts.timeout, cancel).await
 }
@@ -160,6 +172,8 @@ pub(super) async fn run_agent(
         let program = cmd.as_std().get_program().to_string_lossy();
         spawn_error(&program, e)
     })?;
+    // Unknown once the agent has been waited for.
+    let pid = child.id();
     let stdin_writer = child.stdin.take().map(|mut stdin| {
         let prompt = prompt.as_bytes().to_vec();
         tokio::spawn(async move {
@@ -183,8 +197,11 @@ pub(super) async fn run_agent(
         _ = limit => Ended::TimedOut,
         _ = cancel.cancelled() => Ended::Cancelled,
     };
+    // Also after a normal end: what the agent left in the background must not
+    // go on acting for a run that is over.
+    kill_group(pid);
     if !matches!(ended, Ended::Exited(_)) {
-        kill_process_tree(&mut child).await;
+        let _ = child.kill().await;
     }
 
     if let Some(writer) = stdin_writer {
@@ -320,17 +337,19 @@ pub(super) async fn drain(mut reader: Reader) -> String {
     String::from_utf8_lossy(&kept[start..]).into_owned()
 }
 
-/// Kill the agent and, on Unix, every process in its process group.
-async fn kill_process_tree(child: &mut tokio::process::Child) {
+/// Kill every process left in the group of the agent `pid` (Unix).
+fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    if let Some(pid) = pid {
         // The agent leads its own group (`process_group(0)`), so its pid is
-        // the group id. SAFETY: killpg only sends a signal.
+        // the group id, which is not reused while the group has a process.
+        // SAFETY: killpg only sends a signal.
         unsafe {
             libc::killpg(pid as libc::pid_t, libc::SIGKILL);
         }
     }
-    let _ = child.kill().await;
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// Pull a human-readable error message out of a stream-json stdout stream.

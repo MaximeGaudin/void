@@ -5,6 +5,7 @@ use tracing::warn;
 
 use crate::api::GmailApiClient;
 use crate::auth;
+use crate::error::GmailError;
 use void_core::db::Database;
 use void_core::read_state::ReadRequest;
 
@@ -16,32 +17,21 @@ impl GmailConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(GmailApiClient::with_base_url("test-token", base_url));
         }
-        let cached = self
+        let token = self
             .token
-            .lock()
-            .expect("token mutex")
-            .clone()
-            .filter(|t| !t.expires_within(60));
-        let token = match cached {
-            Some(token) => token,
-            None => {
-                let token = auth::fresh_token(
-                    &self.http,
-                    &self.store_path,
-                    &self.config_id,
-                    self.credentials_file.as_deref(),
-                )
-                .await?;
-                *self.token.lock().expect("token mutex") = Some(token.clone());
-                token
-            }
-        };
+            .get(
+                &self.http,
+                &self.token_path(),
+                &self.config_id,
+                self.credentials_file.as_deref(),
+            )
+            .await?;
         let limiter = self
             .limiter_store
             .get_or_init(|| crate::api::open_limiter_store(&self.store_path))
             .clone()
             .map(|db| crate::api::StoreRateLimiter::new(db, self.config_id.clone()));
-        let api = GmailApiClient::with_http(self.http.clone(), &token.access_token);
+        let api = GmailApiClient::with_http(self.http.clone(), &token);
         Ok(match limiter {
             Some(limiter) => api.with_limiter(limiter),
             None => api,
@@ -76,10 +66,15 @@ impl GmailConnector {
         ids
     }
 
-    /// Forget the in-memory access token (after a 401), so the next
-    /// [`Self::get_client`] reloads or refreshes it.
-    pub(crate) fn invalidate_token(&self) {
-        *self.token.lock().expect("token mutex") = None;
+    /// When `e` is Gmail's 401, make the next [`Self::get_client`] get another
+    /// access token.
+    pub(crate) fn note_refusal(&self, e: &anyhow::Error) {
+        let refused = e
+            .downcast_ref::<GmailError>()
+            .is_some_and(|e| e.status() == Some(reqwest::StatusCode::UNAUTHORIZED));
+        if refused {
+            self.token.refused();
+        }
     }
 
     pub async fn search_api(
@@ -432,7 +427,7 @@ impl GmailConnector {
         let mut cache = auth::authorize_interactive(&creds, Some(&scopes)).await?;
         cache.preserve_refresh_token(prior_refresh);
         cache.save(&token_path)?;
-        self.invalidate_token();
+        self.token.forget();
         Ok(())
     }
 }
@@ -890,19 +885,16 @@ pub(crate) async fn resolve_body_part(
     inline: Option<String>,
     attachment_id: Option<String>,
     charset: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+) -> Result<Option<String>, GmailError> {
     if let Some(body) = inline.filter(|s| !s.is_empty()) {
         return Ok(Some(body));
     }
     let Some(attachment_id) = attachment_id else {
         return Ok(None);
     };
-    let resp = api
-        .get_attachment(message_id, &attachment_id)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to fetch message body attachment: {e}"))?;
+    let resp = api.get_attachment(message_id, &attachment_id).await?;
     let data = resp
         .data
-        .ok_or_else(|| anyhow::anyhow!("message body attachment has no data"))?;
+        .ok_or_else(|| GmailError::Parse("message body attachment has no data".into()))?;
     Ok(crate::api::decode_attachment_data(&data, charset))
 }

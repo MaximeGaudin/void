@@ -123,7 +123,7 @@ pub struct OutboundResult {
 }
 
 impl OutboundResult {
-    pub(super) fn immediate(id: String) -> Self {
+    pub fn immediate(id: String) -> Self {
         Self {
             id,
             scheduled_at: None,
@@ -193,6 +193,10 @@ pub async fn send(
 ) -> anyhow::Result<OutboundResult> {
     let agent = AgentContext::detect();
     guard::ensure_agent_may_send(cfg, &agent, "send")?;
+    if params.to.is_some() && params.conversation.is_some() {
+        anyhow::bail!("--to cannot be combined with --conversation");
+    }
+    check_signature_from(params.signature, params.signature_from)?;
 
     let connector_type = parse_connector_type(params.via)
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", params.via))?;
@@ -223,6 +227,17 @@ pub async fn send(
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
+
+    check_gmail_options(
+        &target_type,
+        &[
+            ("--subject", params.subject),
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
 
     // Gmail accepts `a@x.com,b@y.com`: check each address on its own.
     let mut recipients = if to.contains(',') {
@@ -280,7 +295,6 @@ pub async fn send(
     let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
     let content = attachments.attach_to(text);
 
-    let use_daemon = is_daemon_running(store_path);
     let to = to.as_str();
     let outgoing = &outgoing;
     let send_one = |content: MessageContent| async move {
@@ -292,7 +306,7 @@ pub async fn send(
             return send_mentioning(connection, store_path, &target, content, &notify).await;
         }
         via_daemon_or_direct(
-            use_daemon,
+            Daemon::for_connection(store_path, connection),
             || void_whatsapp::rpc::send_message(store_path, &connection.id, to, content.clone()),
             || async {
                 let conn = connector_factory::build_outbound_connector(connection, store_path)?;
@@ -315,7 +329,7 @@ async fn send_mentioning(
     notify: &[String],
 ) -> anyhow::Result<String> {
     via_daemon_or_direct(
-        is_daemon_running(store_path),
+        Daemon::for_connection(store_path, connection),
         || {
             void_whatsapp::rpc::send_mentioning(
                 store_path,
@@ -403,6 +417,7 @@ pub async fn reply(
 ) -> anyhow::Result<OutboundResult> {
     let agent = AgentContext::detect();
     guard::ensure_agent_may_send(cfg, &agent, "reply")?;
+    check_signature_from(params.signature, params.signature_from)?;
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
@@ -411,22 +426,38 @@ pub async fn reply(
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
 
-    let mut recipients = vec![reply_recipient(&msg, &conv)];
-    journal::recipient(&recipients[0].display());
-    recipients.extend(guard::recipients_from_list(params.cc));
-    recipients.extend(guard::recipients_from_list(params.bcc));
-    recipients.extend(
-        params
-            .mentions
-            .recipients(db, &msg.connector, &msg.connection_id)?,
-    );
-    journal::same_target();
+    check_gmail_options(
+        &msg.connector,
+        &[
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
     params.mentions.check(&agent, &msg.connector)?;
-    guard::check_recipients(cfg, &agent, "reply", &recipients)?;
+    let mentioned = params
+        .mentions
+        .recipients(db, &msg.connector, &msg.connection_id)?;
     let outgoing = params.mentions.render(&msg.connector, params.message)?;
-    mentions::warn(&outgoing.warnings);
 
     let connection = connection_of_message(cfg, &msg)?;
+    // A Gmail reply goes to addresses of the original (`Reply-To`, or `To` for
+    // the account's own mail) that only the original tells for sure: it is
+    // read once, checked here and used as it is below.
+    let gmail = if connection.connector_type.as_str() == void_gmail::CONNECTOR_ID {
+        let connector = connectors::build_gmail(connection, store_path, &cfg.sync)?;
+        let target = connector.reply_target(&msg.external_id).await?;
+        Some((connector, target))
+    } else {
+        None
+    };
+    let addresses = gmail.as_ref().map(|(_, target)| target.addresses());
+    let mut recipients = reply_recipients(&conv, addresses.as_deref(), params.cc, params.bcc);
+    recipients.extend(mentioned);
+    journal::same_target();
+    guard::check_recipients(cfg, &agent, "reply", &recipients)?;
+    mentions::warn(&outgoing.warnings);
 
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
@@ -452,16 +483,14 @@ pub async fn reply(
         if plugin.scheduling == Scheduling::No {
             anyhow::bail!("{} messages cannot be scheduled", service_name(plugin));
         }
-        // Who the service sends the reply to is asked once: the address that
-        // is checked here is the one the reply will go to.
-        let conn = connector_factory::build_connector(connection, store_path)?;
-        let address = conn.reply_address(&reply_id).await?;
-        let mut names = vec![conv.id.clone(), conv.external_id.clone()];
-        if let Some(address) = &address {
-            let to = guard::recipients_from_header(address);
-            guard::check_recipients(cfg, &agent, "reply", &to)?;
-            names = vec![address.clone()];
-        }
+        // The addresses checked above are those the reply will go to.
+        let address = gmail
+            .as_ref()
+            .map(|(_, target)| target.header().to_string());
+        let names = match &address {
+            Some(address) => vec![address.clone()],
+            None => vec![conv.id.clone(), conv.external_id.clone()],
+        };
         let planned = Planned {
             connection,
             plugin,
@@ -483,11 +512,14 @@ pub async fn reply(
     let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
     let content = attachments.attach_to(text);
 
-    let use_daemon = is_daemon_running(store_path);
+    let gmail = gmail.as_ref();
     let reply_id = reply_id.as_str();
     let quoted = (params.in_thread && plugin.writes_from_store).then_some(&msg);
     let outgoing = &outgoing;
     let send_one = |content: MessageContent| async move {
+        if let Some((connector, target)) = gmail {
+            return connector.reply_to(target, content).await;
+        }
         let notify = outgoing.notified_in(content.text());
         if !notify.is_empty() {
             let target = MentionTarget::Reply {
@@ -501,7 +533,7 @@ pub async fn reply(
             return conn.reply_quoting(reply_id, quoted, content).await;
         }
         via_daemon_or_direct(
-            use_daemon,
+            Daemon::for_connection(store_path, connection),
             || {
                 void_whatsapp::rpc::reply_message(
                     store_path,
@@ -598,7 +630,7 @@ pub async fn react(
     };
 
     let change = via_daemon_or_direct(
-        is_daemon_running(store_path),
+        Daemon::for_connection(store_path, connection),
         || void_whatsapp::rpc::react(store_path, &connection.id, request.clone()),
         || async {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
@@ -699,54 +731,134 @@ fn store_reaction(db: &Database, message_id: &str, change: Option<&ReactionChang
 ///
 /// "A daemon holds the lock" does not mean "it serves this connection": it
 /// may have been started with `--connectors slack`, or the connection failed
-/// its start-up check under `--allow-broken`. When the
-/// endpoint is missing, refuses the connection, or does not know the
-/// connection, the daemon is not using that session, so the direct route is
-/// safe and is taken instead of failing.
+/// its start-up check under `--allow-broken`. When the daemon answers that it
+/// does not know the connection, it does not use its session, so the direct
+/// route is safe.
+///
+/// No answer at all proves nothing: the endpoint is also missing while the
+/// daemon starts, or restarts its connectors after a change of config.toml.
+/// Two processes must not use one session (WhatsApp drops the first), so a
+/// connection with a session waits for the endpoint, up to `daemon.wait`. The
+/// endpoint comes back before the connection does: a refusal because it is not
+/// connected yet is waited for too, since nothing was sent.
 pub(crate) async fn via_daemon_or_direct<T, R, RF, D, DF>(
-    use_daemon: bool,
+    daemon: Daemon<'_>,
     rpc: R,
     direct: D,
 ) -> anyhow::Result<T>
 where
-    R: FnOnce() -> RF,
+    R: Fn() -> RF,
     RF: std::future::Future<Output = anyhow::Result<T>>,
     D: FnOnce() -> DF,
     DF: std::future::Future<Output = anyhow::Result<T>>,
 {
-    if use_daemon {
+    let give_up = tokio::time::Instant::now() + daemon.wait;
+    while is_daemon_running(daemon.store_path) {
         match rpc().await {
             Ok(v) => return Ok(v),
-            Err(e) if daemon_does_not_serve(&e) => {
+            Err(e) if is_not_registered(&e) => {
                 debug!(error = %e, "daemon does not serve this connection, sending directly");
+                break;
             }
-            Err(e) => return Err(e),
+            Err(e)
+                if daemon.has_session
+                    && is_not_connected(&e)
+                    && tokio::time::Instant::now() < give_up =>
+            {
+                debug!(error = %e, "the daemon is not connected yet");
+                tokio::time::sleep(DAEMON_POLL).await;
+            }
+            Err(e) if !is_unreachable(&e) => return Err(e),
+            Err(_) if !daemon.has_session => break,
+            Err(e) if tokio::time::Instant::now() >= give_up => {
+                return Err(e.context(format!(
+                    "the sync daemon is running but did not answer within {}s, so nothing was \
+                     done. It may be starting: try again, or run `void sync restart`",
+                    daemon.wait.as_secs()
+                )));
+            }
+            Err(e) => {
+                debug!(error = %e, "the daemon does not answer yet");
+                tokio::time::sleep(DAEMON_POLL).await;
+            }
         }
     }
     direct().await
 }
 
-/// RPC errors meaning the daemon does not serve the connection (as opposed
-/// to a send that failed): no endpoint, connection refused, or connection not
-/// registered.
-fn daemon_does_not_serve(e: &anyhow::Error) -> bool {
-    let msg = format!("{e:#}");
-    msg.contains("failed to connect to WhatsApp RPC")
-        // "no WhatsApp connection registered for" from daemons before WA-16.
-        || msg.contains("connection registered for")
+/// How long a write waits for a daemon that is starting.
+const DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The daemon a write may go through.
+pub(crate) struct Daemon<'a> {
+    store_path: &'a Path,
+    /// Whether the connection keeps a session that two processes must not
+    /// use at once.
+    has_session: bool,
+    wait: std::time::Duration,
 }
 
-/// Who a reply reaches, for the agent allow-lists: the original sender for
-/// Gmail (the reply goes to its `From`), the conversation otherwise.
-pub(crate) fn reply_recipient(
-    msg: &void_core::models::Message,
-    conv: &void_core::models::Conversation,
-) -> Recipient {
-    if msg.connector == "gmail" {
-        Recipient::new([msg.sender.as_str()])
-    } else {
-        conversation_recipient(conv)
+impl<'a> Daemon<'a> {
+    pub(crate) fn for_connection(
+        store_path: &'a Path,
+        connection: &void_core::config::ConnectionConfig,
+    ) -> Self {
+        let connector = connection.connector_type.as_str();
+        Self {
+            has_session: [void_whatsapp::CONNECTOR_ID, void_telegram::CONNECTOR_ID]
+                .contains(&connector),
+            ..Self::with_session(store_path)
+        }
     }
+
+    /// For a connection known to keep a session.
+    pub(crate) fn with_session(store_path: &'a Path) -> Self {
+        Self {
+            store_path,
+            has_session: true,
+            wait: DAEMON_WAIT,
+        }
+    }
+}
+
+/// No endpoint, or nobody behind it.
+pub(crate) fn is_unreachable(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("failed to connect to WhatsApp RPC")
+}
+
+/// The daemon answered that its WhatsApp connection is not up. It says so
+/// before it writes anything, so asking again cannot send twice.
+fn is_not_connected(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("WhatsApp sync connection not ready")
+        || text.contains("Nothing was written to the socket")
+}
+
+/// The daemon answered that it does not serve the connection.
+fn is_not_registered(e: &anyhow::Error) -> bool {
+    // "no WhatsApp connection registered for" from daemons before WA-16.
+    format!("{e:#}").contains("connection registered for")
+}
+
+/// Who a reply reaches, for the agent allow-lists and the journal: the
+/// `addresses` it goes to for Gmail, the conversation otherwise, and the
+/// people in copy.
+fn reply_recipients(
+    conv: &void_core::models::Conversation,
+    addresses: Option<&[String]>,
+    cc: Option<&str>,
+    bcc: Option<&str>,
+) -> Vec<Recipient> {
+    let mut recipients: Vec<Recipient> = match addresses {
+        Some(addresses) => addresses.iter().map(|a| Recipient::new([a])).collect(),
+        None => vec![conversation_recipient(conv)],
+    };
+    let names: Vec<String> = recipients.iter().map(Recipient::display).collect();
+    journal::recipient(&names.join(", "));
+    recipients.extend(guard::recipients_from_list(cc));
+    recipients.extend(guard::recipients_from_list(bcc));
+    recipients
 }
 
 /// A conversation is known by its void id and its connector-side id.
@@ -857,7 +969,7 @@ pub async fn edit(
         text: outgoing.text.clone(),
     };
     let edited = via_daemon_or_direct(
-        is_daemon_running(store_path),
+        Daemon::for_connection(store_path, connection),
         || void_whatsapp::rpc::edit(store_path, &connection.id, request.clone()),
         || async {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
@@ -907,7 +1019,7 @@ pub async fn delete(
         for_me: params.for_me,
     };
     via_daemon_or_direct(
-        is_daemon_running(store_path),
+        Daemon::for_connection(store_path, connection),
         || void_whatsapp::rpc::delete(store_path, &connection.id, request.clone()),
         || async {
             let conn = connector_factory::build_outbound_connector(connection, store_path)?;
@@ -935,25 +1047,29 @@ pub async fn forward(
     params: ForwardParams<'_>,
 ) -> anyhow::Result<String> {
     guard::check_outbound_lists(cfg, "forward", &[Some(params.to), params.cc, params.bcc])?;
+    check_signature_from(params.signature, params.signature_from)?;
 
     let msg = resolve_message(db, params.message_id)?;
     journal::message(0, &msg);
     ensure_not_deleted(&msg)?;
+    if params.comment.is_some() {
+        check_comment_supported(&msg.connector)?;
+    }
+    check_gmail_options(
+        &msg.connector,
+        &[
+            ("--cc", params.cc),
+            ("--bcc", params.bcc),
+            ("--signature-from", params.signature_from),
+        ],
+        params.signature,
+    )?;
 
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
 
-    let connection = cfg
-        .find_connection(&msg.connection_id)
-        .or_else(|| cfg.find_connection_by_connector(&msg.connector))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No {} connection found in config for message {}",
-                msg.connector,
-                msg.id
-            )
-        })?;
+    let connection = connection_of_message(cfg, &msg)?;
 
     let comment = params
         .comment
@@ -970,7 +1086,7 @@ pub async fn forward(
         bcc: params.bcc,
     };
     via_daemon_or_direct(
-        is_daemon_running(store_path),
+        Daemon::for_connection(store_path, connection),
         || {
             void_whatsapp::rpc::forward_message(
                 store_path,
@@ -996,6 +1112,13 @@ pub async fn archive(
     store_path: &Path,
     params: ArchiveParams<'_>,
 ) -> anyhow::Result<Value> {
+    // clap refuses these on the command line; the MCP tool comes here directly.
+    if params.before.is_some() && !params.message_ids.is_empty() {
+        anyhow::bail!("--before cannot be combined with message IDs");
+    }
+    if params.connector.is_some() && params.before.is_none() {
+        anyhow::bail!("--connector requires --before");
+    }
     if let Some(before) = params.before {
         return archive_bulk_before(db, before, params.connector);
     }
@@ -1051,11 +1174,13 @@ pub fn mute(
             let changed = if mute {
                 cfg.add_ignore_conversation(&conv.connection_id, conv.external_id.clone())
             } else {
-                cfg.remove_ignore_conversation(
-                    &conv.connection_id,
-                    &conv.external_id,
-                    conv.name.as_deref(),
-                )
+                let name = conv.name.as_deref();
+                let mut removed =
+                    cfg.remove_ignore_conversation(&conv.connection_id, &conv.external_id, name);
+                if let Some(id) = db.merged_external_id(&conv.connection_id, &conv.external_id)? {
+                    removed |= cfg.remove_ignore_conversation(&conv.connection_id, &id, None);
+                }
+                removed
             };
             config_changed |= changed;
             affected_connections.insert(conv.connection_id.clone());
@@ -1164,9 +1289,10 @@ fn connection_for_send<'c>(
         .iter()
         .find(|a| a.connector_type.as_str() == connector_type && explicit.is_none_or(|n| a.id == n))
         .ok_or_else(|| {
-            guard::not_found(format!(
-                "No {connector_type} connection found in config.toml"
-            ))
+            guard::not_found(match explicit {
+                Some(id) => connector_factory::no_connection_named(connector_type, id),
+                None => format!("No {connector_type} connection found in config.toml"),
+            })
         })
 }
 
@@ -1189,7 +1315,8 @@ fn conversation_for_send(
 
 /// Map `#name` to the external id of the conversation with that exact name,
 /// restricted to `connection_id` when given (two Slack workspaces can both have
-/// `#general`). Anything else, or an unknown name, is passed through.
+/// `#general`). Anything else, or an unknown name, is passed through. A name
+/// that several conversations have is an error: one of them is someone else.
 fn resolve_channel_name(
     db: &Database,
     to: &str,
@@ -1199,15 +1326,19 @@ fn resolve_channel_name(
     let Some(name) = to.strip_prefix('#') else {
         return Ok(to.to_string());
     };
-    let found = db
-        .find_conversations_by_name_contains(name, Some(connector_type))?
-        .into_iter()
-        .find(|c| {
-            c.name.as_deref() == Some(name) && connection_id.is_none_or(|id| c.connection_id == id)
-        });
-    Ok(found
-        .map(|c| c.external_id)
-        .unwrap_or_else(|| to.to_string()))
+    let mut found = db.find_conversations_named(name, connector_type)?;
+    found.retain(|c| connection_id.is_none_or(|id| c.connection_id == id));
+    match found.as_slice() {
+        [] => Ok(to.to_string()),
+        [one] => Ok(one.external_id.clone()),
+        several => {
+            let ids: Vec<&str> = several.iter().map(|c| c.id.as_str()).collect();
+            anyhow::bail!(
+                "several conversations are named \"{name}\": use --conversation with one of {}",
+                ids.join(", ")
+            )
+        }
+    }
 }
 
 /// Resolve `#channel-name` to a channel ID using the local database, or map a
@@ -1464,7 +1595,7 @@ fn warn_if_no_daemon(store_path: &Path) {
     if !is_daemon_running(store_path) {
         eprintln!(
             "warning: the sync daemon is not running. Snoozed messages come back only while \
-             `void sync --daemon` runs."
+             `void sync start --daemon` runs."
         );
     }
 }
@@ -1512,9 +1643,9 @@ pub async fn snooze(
             continue;
         };
 
-        // Archive first, then record the snooze: the daemon ends a snooze as
-        // soon as a message of its group is unarchived.
-        let archived = db.mark_message_archived_with_context(&msg.id)?;
+        // Recorded before the service is called: a command interrupted there
+        // must not leave the messages archived with nothing to bring them back.
+        let (archived, snooze) = db.archive_until(&msg, now, until_ts)?;
         journal::along_with(index, &archived);
         let remote = match connectors.get(cfg, store_path, &msg) {
             Ok(conn) => {
@@ -1522,7 +1653,6 @@ pub async fn snooze(
             }
             Err(e) => RemoteUpdate::failed(e),
         };
-        let snooze = db.snooze_message(&msg, now, until_ts)?;
 
         let mut row = json!({
             "message_id": message_id,
@@ -1699,7 +1829,7 @@ impl RemoteUpdate {
         let missing = if is_daemon_running(store_path) {
             ""
         } else {
-            ", but it is not running: start it with `void sync --daemon`"
+            ", but it is not running: start it with `void sync start --daemon`"
         };
         Some(format!(
             "{reason}; `void sync` makes the change later{missing}"
@@ -1827,6 +1957,54 @@ async fn sync_remote_unarchive(
         remote.unarchive(db, conn, &m.external_id, &conv).await?;
     }
     Ok(remote.context("remote unarchive failed: "))
+}
+
+/// Telegram forwards carry no text: refuse `--comment` instead of dropping
+/// it, so the caller does not believe a note was delivered.
+fn check_comment_supported(connector: &str) -> anyhow::Result<()> {
+    if connector == "telegram" {
+        anyhow::bail!(
+            "Telegram forwards cannot carry a comment: forward without --comment, then send the note with `void send --via telegram`."
+        );
+    }
+    Ok(())
+}
+
+/// Refuse what only an email has on another service, whose connector would
+/// drop it silently. An empty value asks for nothing.
+fn check_gmail_options(
+    connector: &str,
+    options: &[(&str, Option<&str>)],
+    signature: bool,
+) -> anyhow::Result<()> {
+    if connector == void_gmail::CONNECTOR_ID {
+        return Ok(());
+    }
+    let given = options
+        .iter()
+        .find(|(_, value)| value.is_some_and(|v| !v.trim().is_empty()))
+        .map(|(flag, _)| *flag)
+        .or(signature.then_some("--signature"));
+    match given {
+        Some(flag) => anyhow::bail!(
+            "{flag} is only supported for Gmail, not for {}",
+            name_of(connector)
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Name of a service in a sentence: "iMessage", not "iMessage (macOS)".
+fn name_of(connector: &str) -> &str {
+    connectors::by_id(connector).map_or(connector, |p| service_name(p))
+}
+
+/// An alias without the signature it is for would be dropped silently.
+fn check_signature_from(signature: bool, signature_from: Option<&str>) -> anyhow::Result<()> {
+    if signature_from.is_some() && !signature {
+        anyhow::bail!("--signature-from requires --signature");
+    }
+    Ok(())
 }
 
 /// `slack schedule`: `thread` is the `ts` of the thread to answer in.
@@ -2032,6 +2210,36 @@ mod tests {
         let mut msg = make_message(id, conversation_id, "test-slack", "body", 0);
         msg.external_id = external_id.into();
         msg
+    }
+
+    /// A forged `From` must not get a reply past an allow-list: the addresses
+    /// it goes to are checked, all of them.
+    #[test]
+    fn a_gmail_reply_is_checked_against_where_it_goes() {
+        let db = test_db();
+        seed_conversation(&db, "c1", "t1");
+        let conv = db.get_conversation("c1").unwrap().unwrap();
+        let mut cfg = VoidConfig::default();
+        cfg.mcp.allowed_recipients = vec!["boss@x.com".into(), "t1".into()];
+        let agent = AgentContext {
+            hook: None,
+            mcp: true,
+        };
+        let check = |addresses: Option<&[&str]>, cc: Option<&str>| {
+            let addresses: Option<Vec<String>> =
+                addresses.map(|a| a.iter().map(|a| a.to_string()).collect());
+            let recipients = reply_recipients(&conv, addresses.as_deref(), cc, None);
+            guard::check_recipients(&cfg, &agent, "reply", &recipients)
+        };
+        assert!(check(Some(&["boss@x.com"]), None).is_ok());
+        assert!(check(Some(&["evil@y.com"]), None).is_err());
+        assert!(check(Some(&["boss@x.com", "evil@y.com"]), None).is_err());
+        assert!(check(Some(&["boss@x.com"]), Some("evil@y.com")).is_err());
+        assert!(check(Some(&[]), None).is_err());
+        assert!(
+            check(None, None).is_ok(),
+            "other connectors: the conversation"
+        );
     }
 
     #[test]
@@ -2308,6 +2516,21 @@ type = "slack"
     }
 
     #[test]
+    fn an_unknown_connection_is_named_in_the_error() {
+        let cfg = two_account_config();
+        let error = |id| {
+            connection_for_send(&cfg, "slack", id)
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(
+            error(Some("typo")).unwrap(),
+            "No slack connection named 'typo' in config.toml"
+        );
+        assert_eq!(error(None), None);
+    }
+
+    #[test]
     fn send_channel_name_is_resolved_in_the_chosen_workspace() {
         let db = test_db();
         let cfg = two_account_config();
@@ -2322,6 +2545,52 @@ type = "slack"
         let target = resolve_send(&db, &cfg, "slack", None, Some("#general"), None).unwrap();
         assert_eq!(target.connection.id, "slack-a");
         assert_eq!(target.to, "ext-a-general");
+    }
+
+    #[test]
+    fn unmute_forgets_the_conversation_merged_into_the_target() {
+        let db = test_db();
+        let mut cfg = two_account_config();
+        seed_conv(&db, "a-old", "slack-a", "slack", "old");
+        seed_conv(&db, "a-new", "slack-a", "slack", "new");
+        cfg.add_ignore_conversation("slack-a", "ext-a-old".into());
+        db.sync_ignore_conversations("slack-a", &["ext-a-old".into()])
+            .unwrap();
+        db.merge_conversation("a-old", "a-new").unwrap();
+        assert!(db.get_conversation("a-new").unwrap().unwrap().is_muted);
+
+        let dir = tempfile::tempdir().unwrap();
+        let params = MuteParams {
+            targets: &["a-new".into()],
+            unmute: true,
+            connection: None,
+            connector: None,
+        };
+        mute(&db, &mut cfg, &dir.path().join("config.toml"), params).unwrap();
+        assert!(!db.get_conversation("a-new").unwrap().unwrap().is_muted);
+        let slack = cfg.find_connection("slack-a").unwrap();
+        assert!(slack.ignore_conversations.is_empty());
+    }
+
+    /// More than ten names that contain it hid the exact one, and the text was
+    /// sent to "#dev" as it is.
+    #[test]
+    fn a_channel_name_is_found_among_many_that_contain_it() {
+        let db = test_db();
+        let cfg = two_account_config();
+        for n in 0..12 {
+            let id = format!("a-dev-{n}");
+            seed_conv(&db, &id, "slack-a", "slack", &format!("dev-{n}"));
+            db.touch_conversation(&id, 1_000).unwrap();
+        }
+        seed_conv(&db, "a-dev", "slack-a", "slack", "dev");
+        let send_to = |to| resolve_send(&db, &cfg, "slack", None, Some(to), None).map(|t| t.to);
+        assert_eq!(send_to("#dev").unwrap(), "ext-a-dev");
+        assert_eq!(send_to("#Dev").unwrap(), "#Dev");
+
+        seed_conv(&db, "a-dev-bis", "slack-a", "slack", "dev");
+        let err = send_to("#dev").unwrap_err().to_string();
+        assert!(err.contains("a-dev, a-dev-bis"), "{err}");
     }
 
     #[test]
@@ -2360,29 +2629,118 @@ type = "slack"
         assert!(err.contains("--cc"), "{err}");
     }
 
-    #[test]
-    fn whatsapp_send_falls_back_when_the_daemon_has_no_endpoint() {
-        // The real client error for a store whose daemon serves no socket.
+    /// A store whose daemon lock is held, as by a running daemon.
+    fn locked_store() -> (tempfile::TempDir, void_core::sync::FileLock) {
         let store = tempfile::tempdir().unwrap();
-        let content = MessageContent::Text {
-            body: "hi".into(),
-            subject: None,
-            append_signature: false,
-            signature_from: None,
-            cc: None,
-            bcc: None,
-        };
+        let lock = void_core::sync::FileLock::acquire(&store.path().join("LOCK")).unwrap();
+        (store, lock)
+    }
+
+    fn daemon(store: &Path, has_session: bool) -> Daemon<'_> {
+        Daemon {
+            store_path: store,
+            has_session,
+            wait: std::time::Duration::from_millis(600),
+        }
+    }
+
+    /// The real client error for a store whose daemon serves no socket.
+    async fn no_endpoint(store: &Path) -> anyhow::Result<String> {
+        void_whatsapp::rpc::send_message(store, "wa", "336", MessageContent::from_text("hi")).await
+    }
+
+    #[test]
+    fn a_connection_without_session_does_not_wait_for_the_endpoint() {
+        let (store, _lock) = locked_store();
         let id = run(via_daemon_or_direct(
-            true,
-            || void_whatsapp::rpc::send_message(store.path(), "wa", "336", content.clone()),
+            daemon(store.path(), false),
+            || no_endpoint(store.path()),
             || async { Ok("direct-id".to_string()) },
         ))
         .unwrap();
         assert_eq!(id, "direct-id");
+    }
 
-        // Not registered in the daemon: also direct.
+    /// CH-7: the endpoint is missing while the daemon restarts its connectors.
+    #[test]
+    fn a_session_is_never_opened_next_to_a_running_daemon() {
+        let (store, _lock) = locked_store();
+        let err = run(via_daemon_or_direct::<String, _, _, _, _>(
+            daemon(store.path(), true),
+            || no_endpoint(store.path()),
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("did not answer"), "{err:#}");
+
+        // Back before the end of the wait: sent through the daemon.
+        let calls = std::cell::Cell::new(0);
         let id = run(via_daemon_or_direct(
-            true,
+            daemon(store.path(), true),
+            || {
+                calls.set(calls.get() + 1);
+                let ready = calls.get() > 1;
+                let store = store.path();
+                async move {
+                    if ready {
+                        return Ok("rpc-id".to_string());
+                    }
+                    no_endpoint(store).await
+                }
+            },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap();
+        assert_eq!((id.as_str(), calls.get()), ("rpc-id", 2));
+    }
+
+    /// R2-CH-8: the endpoint is back, the WhatsApp connection is not yet.
+    #[test]
+    fn a_daemon_that_is_not_connected_yet_is_waited_for() {
+        let (store, _lock) = locked_store();
+        let wa = std::sync::Arc::new(void_whatsapp::connector::WhatsAppConnector::new(
+            "wa",
+            "/nonexistent/wa.db",
+        ));
+        let calls = std::cell::Cell::new(0);
+        let id = run(via_daemon_or_direct(
+            daemon(store.path(), true),
+            || {
+                calls.set(calls.get() + 1);
+                let ready = calls.get() > 1;
+                let wa = std::sync::Arc::clone(&wa);
+                async move {
+                    if ready {
+                        return Ok("rpc-id".to_string());
+                    }
+                    // What the daemon answers.
+                    wa.send_via_sync("33612345678", MessageContent::from_text("hi"))
+                        .await
+                }
+            },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap();
+        assert_eq!((id.as_str(), calls.get()), ("rpc-id", 2));
+
+        // Still down at the end: its own error.
+        let down = "WhatsApp send aborted on connection 'wa': the connection has no live socket \
+                    (disconnected or reconnecting). Nothing was written to the socket, the \
+                    message was not sent.";
+        let err = run(via_daemon_or_direct::<String, _, _, _, _>(
+            daemon(store.path(), true),
+            || async { anyhow::bail!(down) },
+            || async { panic!("must not send directly") },
+        ))
+        .unwrap_err();
+        assert_eq!(err.to_string(), down);
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_serve_the_connection_leaves_it_to_the_command() {
+        let (store, lock) = locked_store();
+        let id = run(via_daemon_or_direct(
+            daemon(store.path(), true),
             || async { anyhow::bail!("no WhatsApp connection registered for 'wa'") },
             || async { Ok("direct-id".to_string()) },
         ))
@@ -2392,12 +2750,22 @@ type = "slack"
         // A real send failure from the daemon is not retried directly (that
         // would open a second session next to the daemon's).
         let err = run(via_daemon_or_direct::<String, _, _, _, _>(
-            true,
+            daemon(store.path(), true),
             || async { anyhow::bail!("recipient not on WhatsApp") },
             || async { panic!("must not send directly") },
         ))
         .unwrap_err();
         assert!(err.to_string().contains("recipient"));
+
+        // No daemon: straight away.
+        drop(lock);
+        let id = run(via_daemon_or_direct(
+            daemon(store.path(), true),
+            || async { panic!("no daemon to ask") },
+            || async { Ok("direct-id".to_string()) },
+        ))
+        .unwrap();
+        assert_eq!(id, "direct-id");
     }
 
     #[test]
@@ -2410,6 +2778,36 @@ type = "slack"
         let scheduled = OutboundResult::scheduled("Q1".into(), 1_900_000_000).envelope();
         assert_eq!(scheduled["data"]["status"], "scheduled");
         assert_eq!(scheduled["data"]["scheduled_at"], "2030-03-17T17:46:40Z");
+    }
+
+    #[tokio::test]
+    async fn a_forward_never_leaves_from_another_account() {
+        let db = test_db();
+        seed_conv(&db, "c1", "removed", "slack", "general");
+        let mut msg = make_message("m1", "c1", "removed", "hi", 1);
+        msg.connector = "slack".into();
+        db.upsert_message(&msg).unwrap();
+        let params = ForwardParams {
+            message_id: "m1",
+            to: "C9",
+            comment: None,
+            signature: false,
+            signature_from: None,
+            cc: None,
+            bcc: None,
+        };
+        let store = tempfile::tempdir().unwrap();
+        let err = forward(&db, &two_account_config(), store.path(), params)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("'removed'"), "{err}");
+    }
+
+    #[test]
+    fn a_comment_is_refused_where_it_would_be_dropped() {
+        assert!(check_comment_supported("telegram").is_err());
+        assert!(check_comment_supported("gmail").is_ok());
+        assert!(check_comment_supported("slack").is_ok());
     }
 
     #[test]

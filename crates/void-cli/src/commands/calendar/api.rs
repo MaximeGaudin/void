@@ -64,9 +64,12 @@ pub(super) async fn run_search(args: &SearchEventArgs) -> anyhow::Result<()> {
         .map(|d| time_args::range_end(d, "--to").and_then(time_args::ts_to_local_rfc3339))
         .transpose()?;
 
-    let events = connector
+    let (events, errors) = connector
         .search_events(&args.query, time_min.as_deref(), time_max.as_deref(), &db)
         .await?;
+    for error in errors {
+        eprintln!("Warning: calendar not searched: {error}");
+    }
 
     emit(events)
 }
@@ -152,6 +155,8 @@ pub(super) async fn run_respond(args: &RespondEventArgs) -> anyhow::Result<()> {
 }
 
 pub(super) async fn run_delete(args: &DeleteEventArgs) -> anyhow::Result<()> {
+    // Google mails a cancellation to every guest, as for an update.
+    crate::service::guard::check_unknown_recipients(crate::context::config(), "calendar delete")?;
     let (connector, _cfg) = build_calendar_connector(args.connection.as_deref())?;
 
     connector.delete_event(&args.event_id, Some("all")).await?;

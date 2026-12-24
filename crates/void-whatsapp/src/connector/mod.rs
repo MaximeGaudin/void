@@ -14,17 +14,20 @@ mod mentions;
 mod ops;
 mod own_messages;
 mod presence;
+mod quote;
 mod reaction;
 mod read_state;
 mod receipts;
 mod self_chat;
 mod send;
+mod standalone;
 mod sync;
 
 #[cfg(test)]
 mod tests;
 
 // Re-export public API for external crates
+pub(crate) use media::create_part_file;
 pub use media::{MAX_TRANSFER_TIMEOUT, MAX_UPLOAD_BYTES};
 pub use mentions::{check_mention, check_mentions};
 pub use self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
@@ -33,10 +36,13 @@ pub use send::{normalize_phone, normalize_recipient, parse_jid};
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{error, info, warn};
 use wa_rs::client::Client;
 use wa_rs::types::events::Event;
 use wa_rs_sqlite_storage::SqliteStore;
+
+use standalone::Standalone;
 
 /// How long a CLI-side connection may take to come up.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -205,13 +211,31 @@ impl WhatsAppConnector {
         Ok(host)
     }
 
+    /// Start the periodic tasks of one sync run. They stop with the returned
+    /// guard: `cancel` belongs to the supervisor and outlives a failed run.
+    fn spawn_refreshers(
+        &self,
+        db: Arc<void_core::db::Database>,
+        cancel: &CancellationToken,
+    ) -> DropGuard {
+        let run = cancel.child_token();
+        presence::spawn_unavailable_refresher(Arc::clone(&self.client), run.clone());
+        avatars::spawn_refresher(
+            Arc::clone(&self.client),
+            db,
+            self.config_id.clone(),
+            run.clone(),
+        );
+        run.drop_guard()
+    }
+
     /// Wait until a connection opened with a waiter channel is usable.
     ///
     /// `pairing` allows showing a QR code and accepts `PairSuccess`; without
     /// it a QR code means the session is not paired, which is an error.
     async fn await_ready(
         &self,
-        bot_future: tokio::task::JoinHandle<()>,
+        bot_task: &mut tokio::task::JoinHandle<()>,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
         pairing: bool,
     ) -> anyhow::Result<()> {
@@ -255,7 +279,7 @@ impl WhatsAppConnector {
             }
         };
         let result = tokio::select! {
-            _ = bot_future => Err(anyhow::anyhow!("WhatsApp disconnected before connecting")),
+            _ = bot_task => Err(anyhow::anyhow!("WhatsApp disconnected before connecting")),
             result = wait => result,
         };
         if result.is_err() {
@@ -264,14 +288,15 @@ impl WhatsAppConnector {
         result
     }
 
-    /// Connects to WhatsApp if not already connected using the saved session.
-    /// Used by send/reply/download outside the daemon. Messages WhatsApp
-    /// delivers to this connection are stored like the daemon would.
-    async fn ensure_connected(&self) -> anyhow::Result<()> {
+    /// The connection an operation (send, reply, react, download) runs on: the
+    /// one of the sync run, else one opened with the saved session, to be
+    /// closed after the operation. Messages WhatsApp delivers to it are stored
+    /// like the daemon would.
+    async fn connect(&self) -> anyhow::Result<Standalone> {
         if self.client.lock().await.is_some() {
-            return Ok(());
+            return Ok(Standalone::borrowed());
         }
-
+        let turn = host::turn(&self.session_db_path).await;
         let Some(db) = self.store_for_connection() else {
             anyhow::bail!(
                 "cannot open the void store to connect WhatsApp '{}' outside the daemon \
@@ -281,27 +306,27 @@ impl WhatsAppConnector {
             );
         };
 
-        info!(connection_id = %self.config_id, "starting WhatsApp connection for send");
+        info!(connection_id = %self.config_id, "opening a WhatsApp connection for one operation");
+        *self.terminal.lock().expect("mutex") = None;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-        let bot_future = self.host(Some(db), Some(tx)).await?.run().await?;
+        let host = self.host(Some(db), Some(tx)).await?;
+        let mut connection = Standalone::start(self, host, turn).await?;
+        let Some(task) = connection.task() else {
+            return Ok(connection);
+        };
         // wa-rs retries a failed connect forever: offline, this would never
         // return.
-        match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            self.await_ready(bot_future, &mut rx, false),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                if let Some(client) = self.client.lock().await.take() {
-                    client.disconnect().await;
-                }
-                anyhow::bail!(
-                    "WhatsApp did not connect within {}s (offline?)",
-                    CONNECT_TIMEOUT.as_secs()
-                )
-            }
-        }
+        let ready =
+            tokio::time::timeout(CONNECT_TIMEOUT, self.await_ready(task, &mut rx, false)).await;
+        let error = match ready {
+            Ok(Ok(())) => return Ok(connection),
+            Ok(Err(e)) => e,
+            Err(_) => anyhow::anyhow!(
+                "WhatsApp did not connect within {}s (offline?)",
+                CONNECT_TIMEOUT.as_secs()
+            ),
+        };
+        connection.close().await;
+        Err(error)
     }
 }

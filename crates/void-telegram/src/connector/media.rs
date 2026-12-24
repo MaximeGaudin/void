@@ -20,7 +20,8 @@ pub(crate) fn is_image_media(path: &Path, mime_type: Option<&str>) -> bool {
         || path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|ext| matches!(ext, "jpg" | "jpeg" | "png" | "gif" | "webp"))
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp"))
 }
 
 pub(crate) async fn upload_and_build_media_message(
@@ -87,18 +88,13 @@ mod tests {
 
     #[test]
     fn image_by_extension_when_mime_absent() {
-        for name in ["a.jpg", "a.jpeg", "a.png", "a.gif", "a.webp"] {
+        // Cameras write IMG_1234.JPG.
+        for name in ["a.jpg", "a.jpeg", "a.png", "a.gif", "a.webp", "IMG.JPG"] {
             assert!(
                 is_image_media(Path::new(name), None),
                 "{name} should be image"
             );
         }
-    }
-
-    #[test]
-    fn image_extension_is_case_sensitive() {
-        // The matcher only accepts lowercase extensions.
-        assert!(!is_image_media(Path::new("PHOTO.JPG"), None));
     }
 
     #[test]

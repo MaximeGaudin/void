@@ -191,12 +191,18 @@ async fn poll_stories_stored(
     let fingerprint = keywords.join("\u{1f}");
     let rejected_before = load_rejected(db, connection_id, &fingerprint)?;
     let mut rejected: HashSet<u64> = HashSet::new();
+    // Stories stored once are remembered as long as they are listed: retention
+    // may delete one before it leaves the front page.
+    let stored_before = load_stored(db, connection_id)?;
+    let mut stored: HashSet<u64> = HashSet::new();
     let mut to_fetch = Vec::new();
     for id in story_ids {
         let external_id = format!("hackernews_{connection_id}_{id}");
         if rejected_before.contains(&id) {
             rejected.insert(id);
-        } else if !db.message_exists(connection_id, &external_id)? {
+        } else if stored_before.contains(&id) || db.message_exists(connection_id, &external_id)? {
+            stored.insert(id);
+        } else {
             to_fetch.push(id);
             continue;
         }
@@ -236,10 +242,12 @@ async fn poll_stories_stored(
         let (conv, msg) = build_story_thread(&item, connection_id);
         db.upsert_conversation(&conv)?;
         db.upsert_message(&msg)?;
+        stored.insert(id);
         if let Some(ref mut p) = progress {
             p.inc_secondary(1);
         }
     }
+    save_stored(db, connection_id, &stored)?;
     save_rejected(db, connection_id, &fingerprint, &rejected)?;
 
     if let Some(p) = progress {
@@ -289,6 +297,8 @@ fn matches_filters(item: &HnItem, keywords: &[String], min_score: u32) -> Filter
 /// sync_state key: `{keywords fingerprint, ids}` of front-page stories that
 /// can never match. Forgotten when the keywords change.
 const REJECTED_KEY: &str = "hn_rejected";
+/// sync_state key: ids of the listed stories already stored once.
+const STORED_KEY: &str = "hn_stored";
 /// Items downloaded at the same time.
 const FETCH_CONCURRENCY: usize = 8;
 
@@ -296,6 +306,20 @@ const FETCH_CONCURRENCY: usize = 8;
 struct Rejected {
     keywords: String,
     ids: Vec<u64>,
+}
+
+fn load_stored(db: &Database, connection_id: &str) -> anyhow::Result<HashSet<u64>> {
+    Ok(db
+        .get_sync_state(connection_id, STORED_KEY)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default())
+}
+
+fn save_stored(db: &Database, connection_id: &str, ids: &HashSet<u64>) -> anyhow::Result<()> {
+    let mut ids: Vec<u64> = ids.iter().copied().collect();
+    ids.sort_unstable();
+    db.set_sync_state(connection_id, STORED_KEY, &serde_json::to_string(&ids)?)?;
+    Ok(())
 }
 
 fn load_rejected(
@@ -653,6 +677,30 @@ mod loop_tests {
                 .unwrap();
             assert!(conv.is_muted, "story {id}");
         }
+    }
+
+    /// GP-14: a story deleted by retention does not come back as new while it
+    /// is still listed.
+    #[tokio::test]
+    async fn a_pruned_story_still_listed_is_not_stored_again() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let feed = Feed {
+            connection_id: "hn",
+            keywords: &[],
+            min_score: 0,
+        };
+        let cancel = CancellationToken::new();
+        let server = hn_server(&[(1, "Long lived")]).await;
+        let client = HnClient::with_base_url(server.uri());
+        for _ in 0..3 {
+            poll_stories(&client, &db, &feed, &cancel, false)
+                .await
+                .unwrap();
+            db.prune_messages_before(i64::MAX).unwrap();
+        }
+        let downloads = server.received_requests().await.unwrap();
+        let downloads = downloads.iter().filter(|r| r.url.path() == "/item/1.json");
+        assert_eq!(downloads.count(), 1);
     }
 
     /// POLL-01: the retention prune deletes emptied conversations; the

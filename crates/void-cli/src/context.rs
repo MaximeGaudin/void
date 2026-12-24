@@ -128,7 +128,8 @@ impl LiveContext {
     }
 
     /// The current context: reloaded when `config.toml` changed, and in
-    /// remote mode every [`LIVE_REMOTE_TTL`]. A reload that fails keeps the
+    /// remote mode every [`LIVE_REMOTE_TTL`] and after a proxied command,
+    /// which may have written on the server. A reload that fails keeps the
     /// previous context (and logs why).
     pub(crate) fn get(&self) -> anyhow::Result<Arc<ResolvedContext>> {
         let path = resolve_config_path(self.config_path.as_deref());
@@ -136,7 +137,8 @@ impl LiveContext {
         let connections = hook_connections(&path);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = state.as_ref() {
-            let stale_remote = s.ctx.is_remote() && s.loaded.elapsed() >= LIVE_REMOTE_TTL;
+            let stale_remote = s.ctx.is_remote()
+                && (s.loaded.elapsed() >= LIVE_REMOTE_TTL || s.ctx.copies_invalidated());
             if s.stamp == stamp && s.connections == connections && !stale_remote {
                 return Ok(Arc::clone(&s.ctx));
             }
@@ -207,8 +209,10 @@ pub fn run_remote_update() -> anyhow::Result<i32> {
 }
 
 /// Run this command on the remote host, with its args changed by `rewrite`.
-pub fn proxy_current_command(rewrite: impl FnOnce(&[String]) -> Vec<String>) -> anyhow::Result<()> {
-    let raw_args = rewrite(&collect_proxy_args());
+pub fn proxy_current_command(
+    rewrite: impl FnOnce(&[String]) -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<()> {
+    let raw_args = rewrite(&collect_proxy_args())?;
     let code = get()
         .proxy_command(&raw_args)
         .map_err(|e| anyhow::anyhow!("{e}"))?;

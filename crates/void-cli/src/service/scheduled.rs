@@ -27,7 +27,9 @@ use crate::service::attach::{Attachments, FileArgs};
 use crate::service::guard::{self, AgentContext, Recipient};
 use crate::service::journal;
 use crate::service::mentions::{self, MentionArgs};
-use crate::service::writes::{local_time, via_daemon_or_direct, OutboundResult};
+use crate::service::writes::{
+    is_unreachable, local_time, via_daemon_or_direct, Daemon, OutboundResult,
+};
 
 /// A checked message to keep until `send_at`.
 pub(crate) struct Planned<'a> {
@@ -115,7 +117,7 @@ pub(crate) async fn schedule(
     let warning = (!is_daemon_running(store)).then(|| {
         format!(
             "void keeps this message, and only `void sync` sends it: it is not running. Start it \
-             with `void sync --daemon`, otherwise the message does not leave (it can be up to {} \
+             with `void sync start --daemon`, otherwise the message does not leave (it can be up to {} \
              min late)",
             max_late(cfg) / 60
         )
@@ -297,7 +299,7 @@ async fn ask(
         };
     }
     let answer = via_daemon_or_direct(
-        is_daemon_running(store),
+        Daemon::for_connection(store, connection),
         || void_whatsapp::rpc::scheduling(store, &connection.id, op.clone()),
         || async {
             let conn = build_outbound_connector(connection, store)?;
@@ -310,6 +312,11 @@ async fn ask(
     };
     match tokio::time::timeout(ANSWER_LIMIT, answer).await {
         Ok(Ok(answer)) => answer,
+        // The daemon was never reached, so the service was not either.
+        Ok(Err(e)) if is_unreachable(&e) => Err(OpError {
+            failure: SendFailure::NotSent { retry_in: None },
+            error: format!("{e:#}"),
+        }),
         Ok(Err(e)) => Err(unclear(format!("{e:#}"))),
         Err(_) => Err(unclear("no answer from the service".into())),
     }
@@ -538,10 +545,10 @@ async fn refresh(
                     true => content.with_text(&m.text),
                     false => content.clone(),
                 };
-                db.refresh_service_scheduled(&row.id, &content, m.send_at)?;
+                db.refresh_service_scheduled(row, &content, m.send_at)?;
             }
             // Around its time, it has just left.
-            None if row.send_at > now + 60 => db.service_lost_scheduled(&row.id, now)?,
+            None if row.send_at > now + 60 => db.service_lost_scheduled(row, now)?,
             None => {}
         }
     }
@@ -742,7 +749,7 @@ async fn edit_checked(
             if !is_daemon_running(store) {
                 eprintln!(
                     "Warning: `void sync` is not running, and only it sends this message. Start \
-                     it with `void sync --daemon`."
+                     it with `void sync start --daemon`."
                 );
             }
             Ok(json!({ "data": describe(&row), "error": null }))
@@ -919,7 +926,7 @@ pub async fn send(
     let connection = connection_of(cfg, &row)?;
     let id = row.id.as_str();
     let still = via_daemon_or_direct(
-        is_daemon_running(store),
+        Daemon::for_connection(store, connection),
         || void_whatsapp::rpc::send_scheduled(store, &connection.id, id),
         || async {
             let conn = build_outbound_connector(connection, store)?;
@@ -1062,5 +1069,42 @@ pub fn warn_not_sent(db: &Database, cfg: &VoidConfig) {
         eprintln!(
             "Warning: {unknown} scheduled message(s) may not have left. See `void scheduled list`."
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daemon holds its lock but has no endpoint, as while it starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_does_not_answer_leaves_a_telegram_message_scheduled() {
+        let store = tempfile::tempdir().unwrap();
+        let _lock = void_core::sync::FileLock::acquire(&store.path().join("LOCK")).unwrap();
+        let cfg: VoidConfig =
+            toml::from_str("[[connections]]\nid = \"tg\"\ntype = \"telegram\"\n").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let row = NewScheduled {
+            id: "S1".into(),
+            connection_id: "tg".into(),
+            connector: "telegram".into(),
+            conversation_id: None,
+            target: "42".into(),
+            reply_to: None,
+            in_thread: false,
+            reply_address: None,
+            names: vec!["42".into()],
+            content: ScheduledContent::default(),
+            send_at: unix_now() + 3600,
+            unless_reply: false,
+            held_by: HeldBy::Service,
+            service_id: Some("7".into()),
+        };
+        db.insert_scheduled(&row, unix_now()).unwrap();
+
+        let error = cancel(&db, &cfg, store.path(), "S1").await.unwrap_err();
+        assert!(error.to_string().contains("still sends it"), "{error}");
+        let status = db.get_scheduled("S1").unwrap().unwrap().status;
+        assert_eq!(status, ScheduledStatus::Waiting);
     }
 }

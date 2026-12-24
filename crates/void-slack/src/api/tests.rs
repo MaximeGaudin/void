@@ -69,7 +69,7 @@ async fn conversations_history_parses_threading_and_reactions() {
 
     let api = SlackApiClient::with_base_url("xoxp-test", &server.uri()).unwrap();
     let resp = api
-        .conversations_history("C1", 100, None, None)
+        .conversations_history("C1", 100, None, None, None)
         .await
         .unwrap();
     assert_eq!(resp.messages.len(), 2);
@@ -411,7 +411,7 @@ async fn malformed_history_missing_messages_is_clean_err() {
 
     let api = SlackApiClient::with_base_url("xoxp-test", &server.uri()).unwrap();
     let err = api
-        .conversations_history("C1", 100, None, None)
+        .conversations_history("C1", 100, None, None, None)
         .await
         .expect_err("expected error for missing messages");
     // SLK-16: the error names the missing field.
@@ -436,7 +436,7 @@ async fn malformed_reaction_does_not_drop_the_page() {
         .await;
     let api = SlackApiClient::with_base_url("xoxp-test", &server.uri()).unwrap();
     let resp = api
-        .conversations_history("C1", 100, None, None)
+        .conversations_history("C1", 100, None, None, None)
         .await
         .unwrap();
     assert_eq!(resp.messages.len(), 2);

@@ -1,7 +1,7 @@
 //! Messages Slack holds until their time, and what is needed for those void
 //! holds. See `void_core::scheduled`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use void_core::db::Database;
 use void_core::scheduled::{
@@ -15,29 +15,49 @@ use crate::error::SlackError;
 /// Whether the store has every message up to now: Slack was read to the end,
 /// and the socket is up since before that.
 #[derive(Default)]
-pub(crate) struct CaughtUp {
-    live: AtomicBool,
-    /// Slack was read while the socket was down: messages may be missing.
-    read_too_early: AtomicBool,
+pub(crate) struct CaughtUp(Mutex<Socket>);
+
+#[derive(Default)]
+struct Socket {
+    connections: u64,
+    live: bool,
 }
 
 impl CaughtUp {
-    pub(crate) fn read_all(&self, db: &Database, connection_id: &str) {
-        if self.live.load(Ordering::SeqCst) {
-            sync::caught_up(db, connection_id);
-        } else {
-            self.read_too_early.store(true, Ordering::SeqCst);
+    fn socket(&self) -> MutexGuard<'_, Socket> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The connection of the socket that is up, to take before reading Slack.
+    pub(crate) fn session(&self) -> Option<u64> {
+        let socket = self.socket();
+        socket.live.then_some(socket.connections)
+    }
+
+    /// Slack was read to the end, from when `session` was up. Another one, or
+    /// none, may have let messages through: each connection reads again.
+    /// `as_of`: when the reading started.
+    pub(crate) fn read_all(
+        &self,
+        db: &Database,
+        connection_id: &str,
+        session: Option<u64>,
+        as_of: i64,
+    ) {
+        if session.is_some() && session == self.session() {
+            sync::caught_up(db, connection_id, as_of);
         }
     }
 
-    /// The socket is up. Whether Slack has to be read again.
-    pub(crate) fn connected(&self) -> bool {
-        self.live.store(true, Ordering::SeqCst);
-        self.read_too_early.swap(false, Ordering::SeqCst)
+    /// Slack delivers events from now on.
+    pub(crate) fn connected(&self) {
+        let mut socket = self.socket();
+        socket.connections += 1;
+        socket.live = true;
     }
 
     pub(crate) fn disconnected(&self, db: &Database, connection_id: &str) {
-        self.live.store(false, Ordering::SeqCst);
+        self.socket().live = false;
         sync::missed_something(db, connection_id);
     }
 }

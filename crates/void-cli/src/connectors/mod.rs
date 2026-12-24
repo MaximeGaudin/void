@@ -5,7 +5,7 @@ mod circleback;
 mod github;
 mod gmail;
 mod googlenews;
-mod hackernews;
+pub(crate) mod hackernews;
 pub(crate) mod imessage;
 pub(crate) mod linkedin;
 mod ntfy;

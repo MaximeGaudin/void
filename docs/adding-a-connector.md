@@ -56,8 +56,8 @@ A connector that sends messages can send them later (`Scheduling::Void`). Nobody
 - `send_scheduled` makes the request that sends at most once. The default calls `send_message` or `reply`: override it when these retry.
 - `send_failure` says what an error proves. Mark with `not_sent` each error raised before that request; what is not certain must be `SendFailure::Unknown`.
 - `ready_to_send` is false while the session of the sync is not connected.
-- Call `sync::caught_up` once the sync has read what it missed, and `sync::missed_something` when it lost its connection. Without it, `--unless-reply` messages never leave.
-- `reply_address` gives the address a reply goes to when the service reads it from the message (email), so that the address that was checked is the one used.
+- Call `sync::caught_up` once the sync has read what it missed, with the time when that reading started, and `sync::missed_something` when it lost its connection. Without it, `--unless-reply` messages never leave.
+- A reply given with `OutgoingReply::address` must go to that address: it is the one that was checked. Only a service that reads the address from the message it answers (email) gets one.
 - `scheduling` schedules, changes, deletes and lists on the service itself (`Scheduling::Service`).
 
 When the service has mentions, give them with the message: call `set_mentions` (see `mentions.rs`) on its metadata, with an empty list when there are none, and in `MessageChange::Edited`. `raw` must be the exact text in the body. Names go to `Database::remember_name`, never in the metadata. To let people mention someone, implement `send_mentioning`, and make sure that the text of `send_message` and `reply` notifies nobody (see `service/mentions.rs` in `void-cli`). `members` lists who is in a conversation.
@@ -113,7 +113,7 @@ Wire `build` to your connector's `::new()`, `setup` to `commands::setup::acme::s
 
 - `parse_settings` — validate required keys at config load
 - `show_config` — redacted display for `void setup` (use `redact_token` for secrets)
-- `session_files` — paths to rename/delete on connection rename or `--clear-connector`, always in the same order
+- `session_files` — paths to rename/delete on connection rename or `void sync clear --connector`, always in the same order
 
 "Re-authenticate a connection" runs `authenticate()` again by default. Set `reauth_prompt` to ask for a new token kept in the settings (GitHub, Slack), or `reauth` to run the whole flow when credentials live in a session file (LinkedIn's browser mode).
 

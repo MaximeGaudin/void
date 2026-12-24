@@ -167,6 +167,15 @@ fn json_of(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(out)))
 }
 
+/// A reply to message `id`. A new mail with Gmail: void sends its replies
+/// itself, not through the daemon.
+fn target<'a>(kind: &str, id: &'a str) -> Vec<&'a str> {
+    match kind {
+        "gmail" => vec!["send", "--via", "gmail", "--to", "bob@x.com"],
+        _ => vec!["reply", id],
+    }
+}
+
 /// Copies of stdin in the store.
 fn copies(sb: &SeededStore) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(sb.dir().join("store/outgoing")) else {
@@ -185,9 +194,10 @@ async fn stdin_reaches_every_service_and_leaves_nothing() {
     let photo: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
     for kind in SERVICES {
         let id = format!("{kind}-m");
-        let reply = ["reply", &id, "--message", "look", "--file", "-"];
+        let to = target(kind, &id);
+        let file = ["--message", "look", "--file", "-"];
         let named = ["--file-name", "photo de été.jpg"];
-        let out = void(&d.sb, &[&reply[..], &named].concat(), &photo);
+        let out = void(&d.sb, &[&to[..], &file, &named].concat(), &photo);
         assert!(out.status.success(), "{kind}: {}", stderr(&out));
         let file = ("photo de été.jpg".to_string(), None, photo.clone());
         assert!(d.take() == [("look".to_string(), vec![file])], "{kind}");
@@ -229,9 +239,10 @@ async fn several_files_take_as_many_messages_as_the_service_needs() {
     let (a, bad) = (path("a.png"), path("bad.png"));
     let send = |kind: &str, last: &str| {
         let id = format!("{kind}-m");
-        let args = ["reply", &id, "--message", "text", "--file", &a];
+        let to = target(kind, &id);
+        let args = ["--message", "text", "--file", &a];
         let stdin = ["--file", "-", "--file-name", "b.png", "--file", last];
-        void(&d.sb, &[&args[..], &stdin].concat(), b"B")
+        void(&d.sb, &[&to[..], &args, &stdin].concat(), b"B")
     };
     let shape = |sent: Vec<Sent>| -> Vec<(String, usize)> {
         sent.into_iter().map(|(t, f)| (t, f.len())).collect()

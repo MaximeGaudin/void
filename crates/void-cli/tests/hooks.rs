@@ -99,6 +99,29 @@ fn edit(sb: &SeededStore, args: &[&str]) -> assert_cmd::assert::Assert {
     sb.cmd().args(["hook", "edit"]).args(args).assert()
 }
 
+/// An option that would do nothing is refused, as by `hook edit`.
+#[test]
+fn create_refuses_options_of_the_other_trigger() {
+    let sb = SeededStore::new();
+    let schedule = ["--trigger", "schedule", "--cron", "0 8 * * *"];
+    let message = ["--trigger", "new_message"];
+    for (trigger, args, error) in [
+        (&message[..], &["--cron", "0 8 * * *"][..], "--cron only"),
+        (&schedule, &["--connector", "gmail"], "--connector"),
+        (&schedule, &["--max-message-age-secs", "5"], "--max-message"),
+        (&message, &["--active-utc-offset", "2"], "--active-days"),
+    ] {
+        sb.cmd()
+            .args(["hook", "create", "--name", "x", "--prompt", "p"])
+            .args(trigger)
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+    }
+    assert!(!sb.dir().join("hooks").join("x.toml").exists());
+}
+
 /// A disabled hook with every optional setting away from its default.
 fn create_full(sb: &SeededStore) -> serde_json::Value {
     sb.cmd()
@@ -342,6 +365,39 @@ fn a_run_journals_what_it_changes_and_what_is_refused() {
     assert_eq!(sb.db().hook_actions("r1").unwrap().len(), rows.len());
 }
 
+/// The journal is that of the daemon, not of the store or config the agent
+/// asked for.
+#[test]
+fn a_refused_store_or_config_is_in_the_journal() {
+    let daemon = SeededStore::new();
+    daemon.cmd().args(CREATE).assert().success();
+    let given = SeededStore::new();
+    let config = |sb: &SeededStore| sb.dir().join("config.toml");
+    for (run, daemon_config, args) in [
+        ("config", config(&daemon), &["archive", "m1"][..]),
+        ("store", config(&given), &["archive", "m1"]),
+        ("read", config(&daemon), &["inbox"]),
+    ] {
+        let out = given
+            .cmd()
+            .env("VOID_HOOK", "alerts")
+            .env("VOID_HOOK_RUN", run)
+            .env("VOID_HOOK_CONFIG", daemon_config)
+            .env("VOID_HOOK_STORE", daemon.dir().join("store"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{run}");
+        let rows = daemon.db().hook_actions(run).unwrap();
+        assert_eq!(rows.len(), 1, "{run}: {out:?}");
+        assert_eq!(rows[0].action, args[0]);
+        assert_eq!(rows[0].outcome, void_core::hooks::ActionOutcome::Refused);
+        let error = rows[0].error.as_deref().unwrap();
+        assert!(error.contains("may not use another"), "{error}");
+        assert!(given.db().hook_actions(run).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn a_bulk_archive_journals_every_message() {
     let sb = SeededStore::new();
@@ -413,6 +469,28 @@ fn a_test_run_is_recorded_with_its_actions() {
     let detail = log(&sb, &["--id", &run["id"].to_string()]);
     assert_eq!(detail["actions"].as_array().unwrap().len(), 3);
     assert_eq!(detail["actions"][2]["outcome"], "refused");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_test_run_that_fails_exits_with_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = SeededStore::new();
+    let agent = sb.dir().join("agent.sh");
+    std::fs::write(&agent, "#!/bin/sh\ncat > /dev/null\necho out\nexit 3\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sb.cmd()
+        .args(["hook", "create", "--name", "bad", "--prompt", "p"])
+        .args(["--trigger", "schedule", "--cron", "0 8 * * *"])
+        .args(["--agent", agent.to_str().unwrap()])
+        .assert()
+        .success();
+    sb.cmd()
+        .args(["hook", "test", "bad"])
+        .assert()
+        .code(1)
+        .stdout("out\n\n")
+        .stderr(predicate::str::contains("hook failed: "));
 }
 
 #[test]
@@ -685,9 +763,28 @@ fn a_hook_forwards_to_its_own_recipient_only() {
     assert!(refused.contains("the hook 'alerts'"), "{refused}");
     // Past the guard: the message's connection is not configured.
     let passed = forward("receipts@example.com");
-    assert!(passed.contains("connection found in config"), "{passed}");
+    assert!(passed.contains("is not in config.toml"), "{passed}");
 
     sb.append_config("[hooks]\nallow_send = false\n");
     let refused = forward("receipts@example.com");
     assert!(refused.contains("forbids it to every hook"), "{refused}");
+}
+
+/// Such a file defines no hook, so nothing else would mention it.
+#[test]
+fn doctor_names_a_hook_file_it_cannot_read() {
+    let sb = SeededStore::new();
+    let dir = sb.dir().join("hooks");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("typo.toml"),
+        "name = \"typo\"\n[permissions]\ncommand = [\"inbox\"]\n",
+    )
+    .unwrap();
+    sb.cmd()
+        .args(["doctor", "--non-interactive"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("[!!] Hook file ignored: "))
+        .stderr(predicate::str::contains("unknown field `command`"));
 }

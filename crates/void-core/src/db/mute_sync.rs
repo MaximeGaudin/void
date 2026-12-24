@@ -8,6 +8,12 @@ use crate::config::conversation_matches_ignore;
 use crate::error::DbError;
 use crate::models::Conversation;
 
+/// `sync_state` namespace: external id of a conversation -> that of the one
+/// merged into it.
+pub(super) fn merged_namespace(connection_id: &str) -> String {
+    format!("{connection_id}/merged")
+}
+
 impl Database {
     pub fn update_conversation_mute(
         &self,
@@ -35,11 +41,34 @@ impl Database {
     pub fn pattern_mute(&self, conv: &Conversation) -> Option<bool> {
         let guard = self.ignore_patterns.read().ok()?;
         let patterns = guard.get(&conv.connection_id)?;
-        Some(conversation_matches_ignore(
-            conv.name.as_deref(),
-            &conv.external_id,
-            patterns,
-        ))
+        if conversation_matches_ignore(conv.name.as_deref(), &conv.external_id, patterns) {
+            return Some(true);
+        }
+        if patterns.is_empty() {
+            return Some(false);
+        }
+        let former = self
+            .merged_external_id(&conv.connection_id, &conv.external_id)
+            .ok()?;
+        Some(former.is_some_and(|id| conversation_matches_ignore(None, &id, patterns)))
+    }
+
+    /// The external id of the conversation that was merged into the one with
+    /// `external_id`, if any. `ignore_conversations` may still name it.
+    pub fn merged_external_id(
+        &self,
+        connection_id: &str,
+        external_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        // `main.`: the handle of a hook does not show this namespace.
+        self.conn()?
+            .query_row(
+                "SELECT value FROM main.sync_state WHERE connection_id = ?1 AND key = ?2",
+                params![merged_namespace(connection_id), external_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Sync conversation mute flags from config ignore patterns for one
@@ -77,22 +106,27 @@ fn sync_ignore_conversations(
     patterns: &[String],
 ) -> Result<(usize, usize), DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, external_id, is_muted FROM conversations WHERE connection_id = ?1",
+        "SELECT c.id, c.name, c.external_id, c.is_muted, s.value FROM conversations c
+         LEFT JOIN main.sync_state s ON s.connection_id = ?2 AND s.key = c.external_id
+         WHERE c.connection_id = ?1",
     )?;
-    let rows = stmt.query_map(params![connection_id], |row| {
+    let merged = merged_namespace(connection_id);
+    let rows = stmt.query_map(params![connection_id, merged], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Option<String>>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, i32>(3)? != 0,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
 
     let mut newly_muted = 0;
     let mut newly_unmuted = 0;
     for row in rows {
-        let (id, name, external_id, is_muted) = row?;
-        let should_mute = conversation_matches_ignore(name.as_deref(), &external_id, patterns);
+        let (id, name, external_id, is_muted, former) = row?;
+        let should_mute = conversation_matches_ignore(name.as_deref(), &external_id, patterns)
+            || former.is_some_and(|id| conversation_matches_ignore(None, &id, patterns));
         if should_mute == is_muted {
             continue;
         }
@@ -278,8 +312,18 @@ impl Database {
             }
         }
 
+        // Also `<connection>/avatar`, `<connection>/jid-alias`...
+        const SIDE_NAMESPACE: &str = "substr(connection_id, 1, length(?1) + 1) = ?1 || '/'";
+        // Those of the new name, if any, were left by a former connection.
         tx.execute(
-            "UPDATE sync_state SET connection_id = ?2 WHERE connection_id = ?1",
+            &format!("DELETE FROM sync_state WHERE {SIDE_NAMESPACE}"),
+            params![new_id],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE sync_state SET connection_id = ?2 || substr(connection_id, length(?1) + 1)
+                 WHERE connection_id = ?1 OR {SIDE_NAMESPACE}"
+            ),
             params![old_id, new_id],
         )?;
 

@@ -26,31 +26,17 @@ impl CalendarConnector {
         if let Some(base_url) = &self.api_base_url {
             return Ok(CalendarApiClient::with_base_url("test-token", base_url));
         }
-        let cached = self
+        super::migrate_legacy_token(&self.store_path, &self.connection_id);
+        let token = self
             .token
-            .lock()
-            .expect("token mutex")
-            .clone()
-            .filter(|t| !t.expires_within(60));
-        let token = match cached {
-            Some(token) => token,
-            None => {
-                super::migrate_legacy_token(&self.store_path, &self.connection_id);
-                let token = void_gmail::auth::fresh_token_at(
-                    &self.http,
-                    &super::calendar_token_path(&self.store_path, &self.connection_id),
-                    &self.connection_id,
-                    self.credentials_file.as_deref(),
-                )
-                .await?;
-                *self.token.lock().expect("token mutex") = Some(token.clone());
-                token
-            }
-        };
-        Ok(CalendarApiClient::with_http(
-            self.http.clone(),
-            &token.access_token,
-        ))
+            .get(
+                &self.http,
+                &super::calendar_token_path(&self.store_path, &self.connection_id),
+                &self.connection_id,
+                self.credentials_file.as_deref(),
+            )
+            .await?;
+        Ok(CalendarApiClient::with_http(self.http.clone(), &token))
     }
 
     /// Remember the account's address, which is the primary calendar's id, for
@@ -76,8 +62,8 @@ impl CalendarConnector {
         format!("sync_token:{cal_id}")
     }
 
-    /// The stored sync token of `cal_id`. An empty value is a cleared token
-    /// (the store has no delete for sync state).
+    /// The stored sync token of `cal_id`. An empty value is a token cleared by
+    /// an earlier version.
     fn sync_token(&self, db: &Database, cal_id: &str) -> anyhow::Result<Option<String>> {
         Ok(db
             .get_sync_state(&self.connection_id, &Self::sync_token_key(cal_id))?
@@ -129,8 +115,9 @@ impl CalendarConnector {
         Ok(())
     }
 
-    fn clear_sync_token(&self, db: &Database, cal_id: &str) -> anyhow::Result<()> {
-        db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), "")?;
+    fn set_sync_token(&self, db: &Database, cal_id: &str, token: &str) -> anyhow::Result<()> {
+        db.set_sync_state(&self.connection_id, &Self::sync_token_key(cal_id), token)?;
+        debug!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar sync token stored");
         Ok(())
     }
 
@@ -160,28 +147,38 @@ impl CalendarConnector {
         );
         progress.set_pages(pending.len() as u64);
 
+        let mut errors = Vec::new();
         for cal_id in pending {
-            let stored = self.bootstrap_calendar(&api, db, cal_id).await?;
-            progress.inc(stored);
+            match self.bootstrap_calendar(&api, db, cal_id).await {
+                Ok(stored) => progress.inc(stored),
+                Err(e) => errors.push(format!("{cal_id}: {e:#}")),
+            }
             progress.inc_page();
         }
 
         progress.finish();
+        calendars_result(errors)?;
         info!(connection_id = %self.connection_id, events = progress.items, "Calendar initial sync complete");
         Ok(())
     }
 
-    /// First sync of one calendar: store its window, then get a sync token.
+    /// First sync of one calendar: get a sync token, then store its window.
+    ///
+    /// In this order, a change made meanwhile is in the window, in the changes
+    /// since the token, or in both (applying it twice is harmless); the other
+    /// way round it could be in neither. The token is stored last: until then
+    /// the calendar still needs its first sync.
     async fn bootstrap_calendar(
         &self,
         api: &CalendarApiClient,
         db: &Database,
         cal_id: &str,
     ) -> anyhow::Result<u64> {
-        let stored = self.backfill_calendar(api, db, cal_id).await?;
         // timeMin/timeMax/singleEvents backfill does not yield a sync token; paginate
         // without filters to obtain one for incremental sync (Google Calendar API guide).
-        self.acquire_sync_token(api, db, cal_id).await?;
+        let token = self.fetch_sync_token(api, cal_id).await?;
+        let stored = self.backfill_calendar(api, db, cal_id).await?;
+        self.set_sync_token(db, cal_id, &token)?;
         Ok(stored)
     }
 
@@ -251,6 +248,8 @@ impl CalendarConnector {
     ///
     /// A full listing cannot tell which events were deleted remotely while the
     /// token was dead, so the local copy of that calendar is dropped first.
+    /// The dead token stays until the end: should this fail, the next poll
+    /// starts again from here.
     async fn resync_calendar(
         &self,
         api: &CalendarApiClient,
@@ -258,37 +257,37 @@ impl CalendarConnector {
         cal_id: &str,
     ) -> anyhow::Result<()> {
         warn!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar sync token expired, re-syncing calendar");
-        self.clear_sync_token(db, cal_id)?;
+        // First, as in `bootstrap_calendar`.
+        let token = self.fetch_sync_token(api, cal_id).await?;
+        // A meeting shared with another calendar becomes that one's, so that it
+        // stays if it is no longer in this one.
+        for other in self.calendar_ids.iter().filter(|c| *c != cal_id) {
+            if let Err(e) = self.backfill_calendar(api, db, other).await {
+                warn!(connection_id = %self.connection_id, calendar = %other, "cannot list the calendar: {e}");
+            }
+        }
         let dropped = self.delete_calendar_events(db, cal_id)?;
         let stored = self.backfill_calendar(api, db, cal_id).await?;
-        self.acquire_sync_token(api, db, cal_id).await?;
+        self.set_sync_token(db, cal_id, &token)?;
         info!(connection_id = %self.connection_id, calendar = %cal_id, dropped, stored, "Calendar re-sync complete");
         Ok(())
     }
 
     /// Paginate an unfiltered events.list until Google returns nextSyncToken.
-    async fn acquire_sync_token(
+    async fn fetch_sync_token(
         &self,
         api: &CalendarApiClient,
-        db: &Database,
         cal_id: &str,
-    ) -> anyhow::Result<()> {
-        if self.sync_token(db, cal_id)?.is_some() {
-            return Ok(());
-        }
-
+    ) -> anyhow::Result<String> {
         info!(connection_id = %self.connection_id, calendar = %cal_id, "acquiring Calendar sync token");
-        let key = Self::sync_token_key(cal_id);
         let mut page_token: Option<String> = None;
         loop {
             let resp = api
                 .list_events_sync_bootstrap(cal_id, page_token.as_deref())
                 .await?;
 
-            if let Some(token) = &resp.next_sync_token {
-                db.set_sync_state(&self.connection_id, &key, token)?;
-                debug!(connection_id = %self.connection_id, calendar = %cal_id, "Calendar sync token stored");
-                return Ok(());
+            if let Some(token) = resp.next_sync_token {
+                return Ok(token);
             }
 
             page_token = resp.next_page_token;
@@ -321,9 +320,7 @@ impl CalendarConnector {
             return Ok(());
         };
         if event.status.as_deref() == Some("cancelled") {
-            let mut deleted = db.delete_event(&self.connection_id, event_id)? as usize;
-            // A cancelled master takes all its occurrences with it.
-            deleted += self.delete_instances(db, cal_id, event_id)?;
+            let deleted = self.remove_event(api, db, cal_id, event_id).await?;
             if deleted > 0 {
                 eprintln!("[calendar:{}] deleted: {}", self.connection_id, event_id);
             }
@@ -331,7 +328,7 @@ impl CalendarConnector {
         }
         if event.is_recurring_master() {
             // A row stored under the master id by older versions is stale.
-            db.delete_event(&self.connection_id, event_id)?;
+            db.delete_event(&self.connection_id, cal_id, event_id)?;
             self.delete_instances(db, cal_id, event_id)?;
             let stored = self.store_instances(api, db, cal_id, event_id).await?;
             eprintln!(
@@ -344,6 +341,67 @@ impl CalendarConnector {
         if let Some(cal_event) = map_event(event, &self.connection_id, cal_id) {
             eprintln!("[calendar:{}] new: {}", self.connection_id, cal_event.title);
             db.upsert_event(&cal_event)?;
+        }
+        Ok(())
+    }
+
+    /// Remove from the store an event that left `cal_id`, with its occurrences
+    /// when it is a series. Returns how many rows were deleted.
+    ///
+    /// The copies of a meeting in several calendars share one row, and the
+    /// other calendars report no change: the row is given to one that still
+    /// has the meeting. When that cannot be told, this fails and deletes
+    /// nothing, so that the change is applied again.
+    pub(super) async fn remove_event(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+        event_id: &str,
+    ) -> anyhow::Result<usize> {
+        if self.calendar_ids.len() > 1 && self.has_event(db, cal_id, event_id)? {
+            self.hand_over(api, db, cal_id, event_id).await?;
+        }
+        // Only what is still a row of `cal_id`.
+        let deleted = db.delete_event(&self.connection_id, cal_id, event_id)? as usize;
+        Ok(deleted + self.delete_instances(db, cal_id, event_id)?)
+    }
+
+    /// Whether `event_id`, or an occurrence of it, is stored for `cal_id`.
+    fn has_event(&self, db: &Database, cal_id: &str, event_id: &str) -> anyhow::Result<bool> {
+        let connection = Some(self.connection_id.as_str());
+        let events = db.list_events(None, None, connection, Some(crate::CONNECTOR_ID), i64::MAX)?;
+        Ok(events.iter().any(|e| {
+            let rest = e.external_id.strip_prefix(event_id);
+            e.calendar_name.as_deref().is_none_or(|name| name == cal_id)
+                && rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        }))
+    }
+
+    /// Store `event_id` as another calendar than `cal_id` has it, if one does.
+    async fn hand_over(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+        event_id: &str,
+    ) -> anyhow::Result<()> {
+        for other in self.calendar_ids.iter().filter(|c| *c != cal_id) {
+            let event = match api.get_event(other, event_id).await {
+                Ok(event) => event,
+                // Not there, or a calendar that cannot be read any more.
+                Err(e) if e.is_final() => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if event.status.as_deref() == Some("cancelled") {
+                continue;
+            }
+            if event.is_recurring_master() {
+                self.store_instances(api, db, other, event_id).await?;
+            } else if let Some(event) = map_event(&event, &self.connection_id, other) {
+                db.upsert_event(&event)?;
+            }
+            return Ok(());
         }
         Ok(())
     }
@@ -445,28 +503,53 @@ impl CalendarConnector {
     ) -> anyhow::Result<()> {
         let api = self.get_client().await?;
 
+        let mut errors = Vec::new();
         for cal_id in self
             .calendar_ids
             .iter()
             .filter(|c| cal_ids.contains(&c.as_str()))
         {
-            if self.sync_token(db, cal_id)?.is_none() {
-                debug!(calendar = %cal_id, "no sync_token, bootstrapping");
-                self.bootstrap_calendar(&api, db, cal_id).await?;
-            }
-            let Some(sync_token) = self.sync_token(db, cal_id)? else {
-                continue;
-            };
-
-            match self.apply_delta(&api, db, cal_id, &sync_token).await {
-                Ok(()) => {}
-                Err(CalendarError::SyncTokenExpired) => {
-                    self.resync_calendar(&api, db, cal_id).await?;
+            if let Err(e) = self.sync_calendar(&api, db, cal_id).await {
+                let status = e.downcast_ref::<CalendarError>().and_then(|e| e.status());
+                if status == Some(reqwest::StatusCode::UNAUTHORIZED) {
+                    self.token.refused();
                 }
-                Err(e) => return Err(e.into()),
+                errors.push(format!("{cal_id}: {e:#}"));
             }
-            self.extend_window(&api, db, cal_id).await?;
         }
-        Ok(())
+        calendars_result(errors)
     }
+
+    async fn sync_calendar(
+        &self,
+        api: &CalendarApiClient,
+        db: &Database,
+        cal_id: &str,
+    ) -> anyhow::Result<()> {
+        if self.sync_token(db, cal_id)?.is_none() {
+            debug!(calendar = %cal_id, "no sync_token, bootstrapping");
+            self.bootstrap_calendar(api, db, cal_id).await?;
+        }
+        let Some(sync_token) = self.sync_token(db, cal_id)? else {
+            return Ok(());
+        };
+
+        match self.apply_delta(api, db, cal_id, &sync_token).await {
+            Ok(()) => {}
+            Err(CalendarError::SyncTokenExpired) => {
+                self.resync_calendar(api, db, cal_id).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.extend_window(api, db, cal_id).await
+    }
+}
+
+/// One calendar that fails (deleted, no longer shared) does not stop the
+/// others: every one is tried, then the failures are reported together.
+fn calendars_result(errors: Vec<String>) -> anyhow::Result<()> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!("{}", errors.join("; "))
 }

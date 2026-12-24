@@ -101,6 +101,7 @@ pub(super) fn reconcile_flag(
     Ok((set_in, set_out))
 }
 
+pub(super) use archive::archive_with_context_in_tx;
 pub use page::{MessagePage, PageAt, StoredReplies};
 pub(super) use prune::collect_local_paths;
 pub use prune::PruneResult;

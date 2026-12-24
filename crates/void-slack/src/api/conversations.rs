@@ -37,11 +37,15 @@ impl SlackApiClient {
         .await
     }
 
+    /// Messages of a conversation. With `latest`, pages go back from it to
+    /// `oldest`; with `oldest` alone Slack goes forward from `oldest`, each
+    /// page still newest first.
     pub async fn conversations_history(
         &self,
         channel_id: &str,
         limit: u32,
         oldest: Option<&str>,
+        latest: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<ConversationsHistoryResponse, SlackError> {
         let mut params: Vec<(&str, String)> = vec![
@@ -50,6 +54,9 @@ impl SlackApiClient {
         ];
         if let Some(o) = oldest {
             params.push(("oldest", o.to_string()));
+        }
+        if let Some(l) = latest {
+            params.push(("latest", l.to_string()));
         }
         if let Some(c) = cursor {
             params.push(("cursor", c.to_string()));

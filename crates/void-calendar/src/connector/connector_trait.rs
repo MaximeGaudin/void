@@ -54,7 +54,7 @@ impl Connector for CalendarConnector {
 
         let cache = void_gmail::auth::authorize_interactive(&creds, Some(super::SCOPES)).await?;
         cache.save(&token_path)?;
-        *self.token.lock().expect("token mutex") = None;
+        self.token.forget();
 
         let api = CalendarApiClient::new(&cache.access_token);
         let cals = api.list_calendars().await?;

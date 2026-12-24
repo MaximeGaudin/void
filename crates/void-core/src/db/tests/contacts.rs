@@ -344,3 +344,27 @@ fn list_contacts_avatar_picks_non_null_across_messages() {
         Some("https://example.com/u1.jpg"),
     );
 }
+
+#[test]
+fn a_contact_has_its_newest_name_and_picture() {
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c1", "acc", "C"))
+        .unwrap();
+    // The oldest picture sorts last, and the newest message has none.
+    for (n, name, avatar) in [
+        (1, Some("Old"), Some("https://z")),
+        (900, Some("New"), Some("https://a")),
+        (1_000, None, None),
+    ] {
+        let mut msg = make_message(&format!("m{n}"), "c1", "acc", "hi", n);
+        msg.sender = "bob".into();
+        msg.sender_name = name.map(Into::into);
+        msg.sender_avatar_url = avatar.map(Into::into);
+        db.upsert_message(&msg).unwrap();
+    }
+    let contacts = db.list_contacts(None, None, None, 10).unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].sender_name.as_deref(), Some("New"));
+    assert_eq!(contacts[0].avatar_url.as_deref(), Some("https://a"));
+    assert_eq!(contacts[0].last_message_at, 1_000);
+}

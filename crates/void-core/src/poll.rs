@@ -15,7 +15,7 @@
 //! - [`PollHealth`] records the last success, the last error and the failure
 //!   count, for `health_check` and `void doctor`; with [`PollSpec::persist_in`]
 //!   the same record is written to `sync_state` under [`POLL_STATUS_KEY`] so
-//!   other processes (`void sync --status`) can read it ([`load_poll_status`]);
+//!   other processes (`void sync status`) can read it ([`load_poll_status`]);
 //! - a poll may ask for a different delay before the next one
 //!   ([`PollOutcome::NextIn`], e.g. GitHub's `X-Poll-Interval`);
 //! - waits are measured on both the monotonic and the wall clock, so a poll
@@ -74,7 +74,13 @@ impl std::fmt::Debug for PollStatusStore {
 
 impl PollStatusStore {
     fn save(&self, status: &PollStatus) {
-        let written = serde_json::to_string(status)
+        let mut status = status.clone();
+        if status.last_success.is_none() {
+            // None since this process started: tell the one before.
+            status.last_success =
+                load_poll_status(&self.db, &self.connection_id).and_then(|s| s.last_success);
+        }
+        let written = serde_json::to_string(&status)
             .map_err(|e| e.to_string())
             .and_then(|json| {
                 self.db
@@ -378,6 +384,26 @@ mod tests {
 
         health.record_success(Utc::now());
         assert!(health_status("c", ty, &health, "fine").ok);
+    }
+
+    #[test]
+    fn a_restart_does_not_forget_the_last_success() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = PollStatusStore {
+            db: Arc::clone(&db),
+            connection_id: "gh".into(),
+        };
+        let at = DateTime::from_timestamp(1_700_000_000, 0);
+        store.save(&PollStatus {
+            last_success: at,
+            ..Default::default()
+        });
+        // A new process whose first poll fails.
+        let health = PollHealth::new();
+        health.record_failure(Utc::now(), "offline".into());
+        store.save(&health.status());
+        let stored = load_poll_status(&db, "gh").unwrap();
+        assert_eq!((stored.last_success, stored.consecutive_failures), (at, 1));
     }
 
     #[test]

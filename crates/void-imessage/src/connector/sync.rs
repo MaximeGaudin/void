@@ -82,6 +82,7 @@ async fn run_sync_with(
     let failures = std::sync::atomic::AtomicU32::new(0);
     let run_pass = || async {
         let mut book = pass_lock.lock().await;
+        let started = chrono::Utc::now().timestamp();
         let result = run_pass_with_names(
             db,
             connection_id,
@@ -92,9 +93,13 @@ async fn run_sync_with(
         )
         .await;
         match result {
-            Ok(_) => {
+            Ok(all_stored) => {
                 failures.store(0, std::sync::atomic::Ordering::SeqCst);
-                void_core::sync::caught_up(db, connection_id);
+                if all_stored {
+                    void_core::sync::caught_up(db, connection_id, started);
+                } else {
+                    void_core::sync::missed_something(db, connection_id);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -246,7 +251,8 @@ fn store_signature(db_path: &std::path::Path) -> StoreSignature {
 }
 
 /// One pass, with contact names. When Contacts changed (or was just loaded),
-/// the names already stored are updated too.
+/// the names already stored are updated too. Returns whether no row is left
+/// for the next pass: see [`CHAT_JOIN_GRACE_SECS`].
 async fn run_pass_with_names(
     db: &Arc<Database>,
     connection_id: &str,
@@ -254,7 +260,7 @@ async fn run_pass_with_names(
     backfill_days: u64,
     book: &mut ContactBook,
     cancel: &CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut taken = std::mem::take(book);
     let (reloaded, returned) =
         tokio::task::spawn_blocking(move || (taken.refresh(), taken)).await?;
@@ -276,7 +282,16 @@ async fn run_pass_with_names(
             Err(e) => warn!(connection_id, error = %e, "could not apply Contacts names"),
         }
     }
-    Ok(())
+    let (db, id, path) = (
+        Arc::clone(db),
+        connection_id.to_string(),
+        db_path.to_path_buf(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let cursor = load_cursor(&db, &id)?.unwrap_or(0);
+        Ok(store::fetch_since(&store::open_read_only(&path)?, cursor, 1)?.is_empty())
+    })
+    .await?
 }
 
 /// Give the conversations and senders already stored the name and picture of
@@ -314,10 +329,16 @@ fn apply_contact_names(
         OWN_SENDER => Some(OWN_SENDER.to_string()),
         handle => contacts.name(handle).map(str::to_string),
     })?;
+    let mut avatars = Vec::new();
     for sender in db.list_senders(connection_id)? {
         let url = avatar_of(db, contacts, Some(&sender))?;
-        updated += db.set_sender_avatar(connection_id, &[sender], url.as_deref())?;
+        avatars.push((sender, url));
     }
+    let avatars: Vec<_> = avatars
+        .iter()
+        .map(|(sender, url)| (sender.as_str(), url.as_deref()))
+        .collect();
+    updated += db.set_sender_avatars(connection_id, &avatars)?;
     Ok(updated)
 }
 
@@ -853,9 +874,9 @@ fn media_kind(mime: Option<&str>) -> &'static str {
     }
 }
 
-/// Emoji for a tapback type (2000-2007 add, 3000-3007 remove the same kind).
-fn tapback_emoji(kind: i64) -> &'static str {
-    match kind % 1000 {
+/// Emoji for a tapback (types 2000-2007 add, 3000-3007 remove the same kind).
+fn tapback_emoji(row: &ImessageRow) -> &str {
+    match row.associated_type % 1000 {
         0 => "❤️",
         1 => "👍",
         2 => "👎",
@@ -863,7 +884,12 @@ fn tapback_emoji(kind: i64) -> &'static str {
         4 => "‼️",
         5 => "❓",
         7 => "sticker",
-        _ => "emoji",
+        // Any other emoji, named in its own column when macOS has one.
+        _ => row
+            .associated_emoji
+            .as_deref()
+            .filter(|emoji| !emoji.is_empty())
+            .unwrap_or("emoji"),
     }
 }
 
@@ -891,17 +917,41 @@ fn apply_tapback(db: &Database, connection_id: &str, row: &ImessageRow) -> anyho
     } else {
         row.handle.clone().unwrap_or_default()
     };
+    let adds = (2000..=2007).contains(&row.associated_type);
+    if !adds && !is_stored_tapback(original.metadata.as_ref(), &sender, row) {
+        tracing::debug!(target, "removed tapback is not the stored one, skipping");
+        return Ok(());
+    }
     let change = ReactionChange::Single {
         sender,
         aliases: Vec::new(),
         sender_name: None,
         is_from_me: row.is_from_me,
-        emoji: (2000..=2007)
-            .contains(&row.associated_type)
-            .then(|| tapback_emoji(row.associated_type).to_string()),
+        emoji: adds.then(|| tapback_emoji(row).to_string()),
     };
     db.apply_reaction_change(&original.id, &change)?;
     Ok(())
+}
+
+/// Whether the tapback that `row` removes is the one stored for `sender`.
+/// Someone who changes their tapback adds the new one and removes the old
+/// one, in either order: the removal must not take the new one away.
+fn is_stored_tapback(
+    metadata: Option<&serde_json::Value>,
+    sender: &str,
+    row: &ImessageRow,
+) -> bool {
+    let removed = tapback_emoji(row);
+    metadata
+        .and_then(|m| m["reactions"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|r| r["sender"] == sender)
+        .any(|r| {
+            // "emoji" stands for a custom one whose character is not known.
+            r["emoji"] == removed
+                || row.associated_type == 3006 && (removed == "emoji" || r["emoji"] == "emoji")
+        })
 }
 
 fn edit_watermark_key() -> &'static str {
@@ -924,10 +974,18 @@ fn refresh_changed(
     let watermark = db
         .get_sync_state(connection_id, edit_watermark_key())?
         .and_then(|v| v.parse::<i64>().ok());
-    let Some(watermark) = watermark else {
-        // First run: only changes from now on matter.
-        db.set_sync_state(connection_id, edit_watermark_key(), &now_unix.to_string())?;
-        return Ok(0);
+    let watermark = match watermark {
+        // Nanoseconds, like the dates it is compared with: cut to seconds, it
+        // stays below the last change, which is then read on every pass.
+        Some(apple_ns) if apple_ns > store::NANOSECOND_THRESHOLD => apple_ns,
+        // Unix seconds, written by void 1.6 and older.
+        Some(unix) => store::unix_to_apple_ns(unix),
+        None => {
+            // First run: only changes from now on matter.
+            let now = store::unix_to_apple_ns(now_unix);
+            db.set_sync_state(connection_id, edit_watermark_key(), &now.to_string())?;
+            return Ok(0);
+        }
     };
 
     let conn = store::open_read_only(db_path)?;
@@ -935,9 +993,7 @@ fn refresh_changed(
     let mut refreshed = 0;
     let mut newest = watermark;
     for row in &rows {
-        newest = newest
-            .max(row.date_edited_unix)
-            .max(row.date_retracted_unix);
+        newest = newest.max(row.changed_apple_ns);
         refreshed += usize::from(rewrite_stored(db, connection_id, row, contacts)?);
     }
     if newest > watermark {

@@ -148,7 +148,7 @@ pub fn push_channels_summary(
 }
 
 /// One notification channel, as stored in `sync_state`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct StoredChannel {
     pub id: String,
     pub token: String,
@@ -162,11 +162,35 @@ pub(crate) struct StoredChannel {
     pub verified: bool,
 }
 
+// Manual `Debug` so the token is never dumped by `{:?}`.
+impl std::fmt::Debug for StoredChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredChannel")
+            .field("id", &self.id)
+            .field("token", &void_core::config::redact_token(&self.token))
+            .field("resource_id", &self.resource_id)
+            .field("expiration", &self.expiration)
+            .field("address", &self.address)
+            .field("verified", &self.verified)
+            .finish()
+    }
+}
+
 /// A channel the listener accepts.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct LiveChannel {
     pub cal_id: String,
     pub token: String,
+}
+
+// Manual `Debug` so the token is never dumped by `{:?}`.
+impl std::fmt::Debug for LiveChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveChannel")
+            .field("cal_id", &self.cal_id)
+            .field("token", &void_core::config::redact_token(&self.token))
+            .finish()
+    }
 }
 
 /// Channels the listener accepts, by channel id. Shared between the

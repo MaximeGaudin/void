@@ -1,6 +1,13 @@
+use std::path::Path;
+
 use clap::{Args, Subcommand};
 
+use void_core::connector::Connector;
+use void_telegram::connector::TelegramConnector;
+use void_whatsapp::rpc;
+
 use crate::commands::connector_factory::build_telegram_connector;
+use crate::service::writes::{via_daemon_or_direct, Daemon};
 
 #[derive(Debug, Args)]
 pub struct TelegramArgs {
@@ -94,18 +101,58 @@ pub(crate) async fn download(
     let conv = db
         .get_conversation(&msg.conversation_id)?
         .ok_or_else(|| anyhow::anyhow!("Conversation not found: {}", msg.conversation_id))?;
-    let (raw_msg_id, raw_chat_id) =
-        download_ids(&msg.external_id, &conv.external_id, &msg.connection_id)?;
-
     let connection = connection.unwrap_or(&msg.connection_id);
     let connector = build_telegram_connector(Some(connection), cfg)?;
+    let store_path = crate::context::store_path();
 
     eprintln!("Downloading media from Telegram...");
 
-    let data = connector.download_media(raw_msg_id, raw_chat_id).await?;
+    let ids = download_ids(&msg.external_id, &conv.external_id, &msg.connection_id)?;
+    if void_core::store::is_stdout_path(out) {
+        let data = fetch_bytes(&connector, &store_path, ids).await?;
+        crate::commands::write_download(out, &data)?;
+        return crate::output::emit_download(out, data.len());
+    }
+    let target = crate::commands::prepare_download_file(out)?;
+    let bytes = fetch_to_file(&connector, &store_path, ids, &target).await?;
+    crate::output::emit_download(out, usize::try_from(bytes).unwrap_or(usize::MAX))
+}
 
-    crate::commands::write_download(out, &data)?;
-    crate::output::emit_download(out, data.len())
+/// Through the daemon's connection when it runs: two processes must not use one
+/// session, whose file each of them writes whole.
+async fn fetch_bytes(
+    connector: &TelegramConnector,
+    store_path: &Path,
+    (message, chat): (i32, i64),
+) -> anyhow::Result<Vec<u8>> {
+    let (message, chat) = (&message.to_string(), &chat.to_string());
+    via_daemon_or_direct(
+        Daemon::with_session(store_path),
+        || rpc::download_message(store_path, connector.connection_id(), message, chat),
+        || connector.download_media(message, chat),
+    )
+    .await
+}
+
+/// Same, into `target`: the daemon writes the file itself.
+async fn fetch_to_file(
+    connector: &TelegramConnector,
+    store_path: &Path,
+    (message, chat): (i32, i64),
+    target: &Path,
+) -> anyhow::Result<u64> {
+    let (message, chat) = (&message.to_string(), &chat.to_string());
+    let connection = connector.connection_id();
+    via_daemon_or_direct(
+        Daemon::with_session(store_path),
+        || rpc::download_message_to_file(store_path, connection, message, chat, target),
+        || async {
+            let data = connector.download_media(message, chat).await?;
+            crate::commands::write_download(&target.to_string_lossy(), &data)?;
+            Ok(data.len() as u64)
+        },
+    )
+    .await
 }
 
 /// Telegram `(message id, chat id)` of a stored message.
@@ -158,7 +205,21 @@ impl ForwardArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::download_ids;
+    use super::*;
+
+    /// R3-CH-9: a download does not open the session next to the daemon.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_waits_for_a_daemon_that_restarts() {
+        let store = tempfile::tempdir().unwrap();
+        let _lock = void_core::sync::FileLock::acquire(&store.path().join("LOCK")).unwrap();
+        let connector = TelegramConnector::new("tg", "/nonexistent/tg.json", None, None);
+        let out = store.path().join("out");
+        let bytes = fetch_bytes(&connector, store.path(), (1, 2)).await;
+        let file = fetch_to_file(&connector, store.path(), (1, 2), &out).await;
+        for err in [bytes.unwrap_err(), file.unwrap_err()] {
+            assert!(format!("{err:#}").contains("did not answer"), "{err:#}");
+        }
+    }
 
     #[test]
     fn chat_id_comes_from_the_conversation_not_the_message() {

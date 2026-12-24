@@ -9,12 +9,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use reqwest::StatusCode;
 use tracing::{info, warn};
 use void_core::db::Database;
+use void_core::http::HttpError;
 use void_core::models::Message;
 
 use super::sync::parse_github_timestamp;
-use crate::api::{GhNotification, GitHubClient, InvalidToken};
+use crate::api::{GhNotification, GitHubClient, InvalidToken, SsoRequired};
 
 /// `sync_state` key prefix of an open item, followed by `notification_<thread>`
 /// or `review_<owner/repo>_<number>`. The value is a JSON list of message
@@ -25,12 +27,16 @@ const OPEN_PREFIX: &str = "github_open_";
 /// [`OPEN_PREFIX`], so that [`forget_all`] clears it too.
 const SEEDED_KEY: &str = "github_open_seeded";
 
+/// The last item [`push`] tried: the next poll starts after it, so that items
+/// that keep failing do not take the turn of the others.
+const LAST_TRIED_KEY: &str = "github_done_last_tried";
+
 /// Threads one command marks as done; the sync daemon does the others.
 const MAX_PER_COMMAND: usize = 20;
 /// Threads one poll marks as done, with a pause before each next one: GitHub
 /// asks for a second between requests that change something.
 const MAX_PER_POLL: usize = 30;
-const PAUSE: Duration = Duration::from_secs(1);
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
 /// A poll stops marking threads after this many errors (offline, rate limit).
 const MAX_ERRORS: usize = 2;
 
@@ -190,9 +196,16 @@ pub(super) async fn push(
     db: &Database,
     connection_id: &str,
 ) -> anyhow::Result<()> {
-    let mut marked = 0;
+    let mut items = open_items(db, connection_id)?;
+    let last_tried = db.get_sync_state(connection_id, LAST_TRIED_KEY)?;
+    if let Some(last) = &last_tried {
+        // Sorted by key.
+        let next = items.partition_point(|key| key <= last);
+        items.rotate_left(next);
+    }
+    let mut tried = 0;
     let mut errors = 0;
-    for key in open_items(db, connection_id)? {
+    for key in items {
         // Read here and not before the loop: it can last, and the user may
         // take a message back meanwhile.
         let messages = messages_of(db, connection_id, &key)?;
@@ -208,28 +221,37 @@ pub(super) async fn push(
         {
             continue;
         }
-        if marked + errors >= MAX_PER_POLL || errors >= MAX_ERRORS {
+        if tried >= MAX_PER_POLL || errors >= MAX_ERRORS {
             break;
         }
+        tried += 1;
+        db.set_sync_state(connection_id, LAST_TRIED_KEY, &key)?;
         match mark_done(client, &key, newest.timestamp).await {
             // An update that void stores opens the item again; one it does not
             // store (`reasons`) must stay visible on GitHub.
-            Ok(_) => {
-                forget(db, connection_id, &key)?;
-                marked += 1;
-            }
+            Ok(_) => forget(db, connection_id, &key)?,
             Err(e) if e.is::<InvalidToken>() => return Err(e),
             Err(e) => {
                 warn!(
                     connection_id,
                     "could not mark a GitHub notification as done, will retry: {e:#}"
                 );
-                errors += 1;
+                if !is_refused(&e) {
+                    errors += 1;
+                }
             }
         }
         tokio::time::sleep(PAUSE).await;
     }
     Ok(())
+}
+
+/// GitHub refuses this item only: its repository is gone, or the token lost
+/// access to it. Access may come back (SSO), so the item is kept.
+fn is_refused(e: &anyhow::Error) -> bool {
+    e.is::<SsoRequired>()
+        || e.downcast_ref::<HttpError>()
+            .is_some_and(|e| e.status() == Some(StatusCode::NOT_FOUND))
 }
 
 /// Archive the open notifications that were read or marked as done on GitHub.
@@ -463,6 +485,40 @@ mod tests {
             open_items(&db, "gh").unwrap(),
             ["github_open_notification_2", "github_open_notification_3"]
         );
+    }
+
+    /// GP-6: items the token has no access to any more, and items that fail
+    /// otherwise, stay open but do not stop the ones after them.
+    #[tokio::test]
+    async fn items_that_keep_failing_do_not_block_the_others() {
+        for (answer, polls) in [
+            (ResponseTemplate::new(404), 1),
+            (
+                ResponseTemplate::new(403)
+                    .insert_header("x-github-sso", "required; url=https://github.com/x"),
+                1,
+            ),
+            (ResponseTemplate::new(500), 2),
+        ] {
+            let server = MockServer::start().await;
+            get(&server, "/repos/gone/r/notifications", answer).await;
+            let listed = ResponseTemplate::new(200).set_body_json(json!([thread("7", T10, true)]));
+            get(&server, "/repos/o/r/notifications", listed).await;
+            expect_delete(&server, "7", 204, 1).await;
+            let ids = ["review_gone/r_1", "review_gone/r_2", "review_o/r_42"];
+            let db = store(&ids);
+            open_items(&db, "gh").unwrap();
+            for id in ids {
+                db.mark_message_archived(id).unwrap();
+            }
+            for _ in 0..polls {
+                push(&client(&server), &db, "gh").await.unwrap();
+            }
+            assert_eq!(
+                open_items(&db, "gh").unwrap(),
+                ["github_open_review_gone/r_1", "github_open_review_gone/r_2"]
+            );
+        }
     }
 
     #[tokio::test]

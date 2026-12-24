@@ -90,7 +90,7 @@ fn each_kind_of_write_is_logged_once() {
     let react = ReactionChange::Named {
         name: "eyes".into(),
         user: "U1".into(),
-        is_from_me: false,
+        is_from_me: Some(false),
         added: true,
         changed: true,
     };
@@ -342,6 +342,9 @@ fn retention_is_silent_and_a_removed_connection_is_a_reset() {
     let s = store();
     s.db.upsert_message(&message(1)).unwrap();
     s.db.snooze_message(&message(1), 1, 10).unwrap();
+    // A message that is still snoozed is kept.
+    let snooze = s.db.snooze_for_message(&message(1)).unwrap().unwrap();
+    s.db.resurface_snooze(&snooze, 10).unwrap();
     s.news();
     s.db.prune_messages_before(i64::MAX).unwrap();
     assert!(s.db.get_message("m1").unwrap().is_none());
@@ -353,7 +356,7 @@ fn retention_is_silent_and_a_removed_connection_is_a_reset() {
     assert_eq!(s.news(), ["reset acme"]);
     s.db.upsert_conversation(&conversation()).unwrap();
     s.news();
-    s.db.clear_connector_data("slack").unwrap();
+    s.db.clear_connector_data("slack", &[]).unwrap();
     assert_eq!(s.news(), ["reset acme"]);
 }
 

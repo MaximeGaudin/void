@@ -1,10 +1,10 @@
 use super::{
-    cache_is_fresh, failed_recently, invalidate_database_snapshot, now_secs,
-    shell_quote_remote_path, CacheMeta, SshTarget,
+    cache_is_fresh, failed_recently, invalidate_cached_copies, now_secs, shell_quote_remote_path,
+    CacheMeta, SshTarget,
 };
 
 #[test]
-fn invalidate_snapshot_marks_database_stale_but_keeps_config() {
+fn invalidate_marks_the_config_and_the_database_stale() {
     let dir = tempfile::tempdir().unwrap();
     let now = now_secs();
     CacheMeta {
@@ -17,19 +17,41 @@ fn invalidate_snapshot_marks_database_stale_but_keeps_config() {
     .unwrap();
     assert!(cache_is_fresh(now, 60));
 
-    invalidate_database_snapshot(dir.path()).unwrap();
+    invalidate_cached_copies(dir.path()).unwrap();
 
     let meta = CacheMeta::load(dir.path()).unwrap();
     assert_eq!(meta.database_fetched_at, 0);
     assert_eq!(meta.database_failed_at, 0, "a write proves the host is up");
-    assert_eq!(meta.config_fetched_at, now);
+    assert_eq!(meta.config_fetched_at, 0);
     assert!(!cache_is_fresh(meta.database_fetched_at, 60));
+}
+
+/// The refresh wrote its own time over the invalidation: `inbox` listed what
+/// had just been archived.
+#[test]
+fn a_download_begun_before_a_write_is_not_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    CacheMeta::default().save(dir.path()).unwrap();
+    let started = now_secs();
+    invalidate_cached_copies(dir.path()).unwrap();
+    let fetched = |started| {
+        CacheMeta::update(dir.path(), |m| {
+            m.config_fetched("c", started);
+            m.database_fetched("/srv", started);
+        })
+        .unwrap()
+    };
+    let meta = fetched(started);
+    assert_eq!((meta.config_fetched_at, meta.database_fetched_at), (0, 0));
+    let meta = fetched(now_secs() + 1);
+    assert!(cache_is_fresh(meta.config_fetched_at, 60));
+    assert!(cache_is_fresh(meta.database_fetched_at, 60));
 }
 
 #[test]
 fn invalidate_snapshot_without_meta_is_noop() {
     let dir = tempfile::tempdir().unwrap();
-    invalidate_database_snapshot(dir.path()).unwrap();
+    invalidate_cached_copies(dir.path()).unwrap();
     assert!(CacheMeta::load(dir.path()).is_none());
 }
 
@@ -661,7 +683,12 @@ mod fake_ssh_tests {
             ),
             "{main}"
         );
-        assert_eq!(CacheMeta::load(&cache).unwrap().database_fetched_at, 0);
+        let meta = CacheMeta::load(&cache).unwrap();
+        assert_eq!(meta.database_fetched_at, 0);
+        assert_eq!(
+            meta.config_fetched_at, 0,
+            "`void config add` was proxied too"
+        );
     }
 
     #[test]
@@ -836,6 +863,33 @@ mod fake_ssh_tests {
         });
         assert_eq!(ssh_calls(dir.path()), calls + 2);
         assert_eq!(count(&ctx.db_path()), (2, 2));
+    }
+
+    /// `--store` names another store on the server: its snapshot is not the
+    /// one of the default store, fresh or not.
+    #[test]
+    fn a_snapshot_is_only_used_for_the_store_it_comes_from() {
+        use crate::store::{RefreshPolicy, ResolvedContext};
+
+        let dir = tempfile::tempdir().unwrap();
+        logging_local_ssh(dir.path());
+        insert(&server_db(&dir.path().join("store")));
+        let other = dir.path().join("other");
+        drop(server_db(&other));
+        let config = local_server_profile(dir.path(), 300);
+        let load = |store: Option<&str>| {
+            with_path_prefix(dir.path(), || {
+                ResolvedContext::load(Some(&config), store, RefreshPolicy::UseCache, false)
+            })
+        };
+        assert_eq!(count(&load(None).unwrap().db_path()), (1, 1));
+        assert_eq!(count(&load(other.to_str()).unwrap().db_path()), (0, 0));
+        assert_eq!(count(&load(None).unwrap().db_path()), (1, 1));
+
+        // Offline too.
+        write_script(dir.path(), "ssh", "#!/bin/sh\nexit 255\n");
+        assert!(load(other.to_str()).is_err());
+        assert_eq!(count(&load(None).unwrap().db_path()), (1, 1));
     }
 
     #[test]

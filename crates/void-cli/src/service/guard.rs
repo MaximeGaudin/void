@@ -38,7 +38,7 @@ use void_core::config::VoidConfig;
 use void_core::db::Database;
 use void_core::hooks::{
     self, Hook, HookPermissions, InvitationAnswer, RunTrigger, TriggerKind, HOOK_CONFIG_ENV_VAR,
-    HOOK_ENV_VAR, HOOK_RUN_ENV_VAR,
+    HOOK_ENV_VAR, HOOK_RUN_ENV_VAR, HOOK_STORE_ENV_VAR,
 };
 
 use crate::service::describe;
@@ -153,6 +153,30 @@ pub fn hook_config(given: Option<&str>) -> anyhow::Result<Option<String>> {
         let same = std::fs::canonicalize(&path).ok() == std::fs::canonicalize(&daemon).ok();
         if !same {
             refuse!("a hook's agent may not use another config file (`--config {given}`)");
+        }
+    }
+    Ok(Some(daemon.to_string_lossy().into_owned()))
+}
+
+/// The `--store` to use. For a hook's agent it is the daemon's, named in
+/// `VOID_HOOK_STORE`: the run and its journal are there, and another database,
+/// which an agent can write (downloads), could give an allowed recipient's ID
+/// to someone else. `--local-store` is only for the SSH proxy.
+pub fn hook_store(given: Option<&str>, local_store: bool) -> anyhow::Result<Option<String>> {
+    if std::env::var_os(HOOK_ENV_VAR).is_none() {
+        return Ok(given.map(String::from));
+    }
+    if local_store {
+        refuse!("a hook's agent may not use `--local-store`");
+    }
+    let Some(daemon) = std::env::var_os(HOOK_STORE_ENV_VAR) else {
+        return Ok(given.map(String::from));
+    };
+    if let Some(given) = given {
+        let path = void_core::config::expand_tilde(given);
+        let same = std::fs::canonicalize(&path).ok() == std::fs::canonicalize(&daemon).ok();
+        if !same {
+            refuse!("a hook's agent may not use another store (`--store {given}`)");
         }
     }
     Ok(Some(daemon.to_string_lossy().into_owned()))
@@ -373,20 +397,17 @@ impl Recipient {
     }
 }
 
-/// `Alice <alice@x.com>` also matches `alice@x.com`.
+/// `Alice <alice@x.com>` also matches `alice@x.com`, the address Gmail's
+/// headers are then given: same parser.
 fn expand_alias(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return vec![];
     }
     let mut out = vec![trimmed.to_string()];
-    if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
-        if start < end {
-            let inner = trimmed[start + 1..end].trim();
-            if !inner.is_empty() {
-                out.push(inner.to_string());
-            }
-        }
+    let address = void_gmail::connector::mailbox_address(trimmed);
+    if !address.is_empty() && address != trimmed {
+        out.push(address.to_string());
     }
     out
 }
@@ -1341,7 +1362,7 @@ mod tests {
             ("calendar calendars", No),
             ("calendar update", Guarded),
             ("calendar respond", GuardedWithOption),
-            ("calendar delete", RemoteNoPayload),
+            ("calendar delete", Guarded),
             ("calendar availability", No),
             ("hook list", No),
             ("hook create", No),
@@ -1383,7 +1404,7 @@ mod tests {
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
         assert_eq!(
-            guarded, 17,
+            guarded, 18,
             "update tests/agent_guardrails.rs for a new guarded command"
         );
     }

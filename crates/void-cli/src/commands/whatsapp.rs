@@ -1,7 +1,12 @@
+use std::path::Path;
+
 use clap::{Args, Subcommand};
-use void_core::sync::is_daemon_running;
+use void_core::connector::Connector;
+use void_whatsapp::connector::WhatsAppConnector;
+use void_whatsapp::rpc::{self, RpcDownloadParams};
 
 use crate::commands::connector_factory::build_whatsapp_connector_for_cli;
+use crate::service::writes::{via_daemon_or_direct, Daemon};
 
 #[derive(Debug, Args)]
 pub struct WhatsAppArgs {
@@ -85,14 +90,13 @@ pub(crate) async fn download(
     let connection = connection.unwrap_or(&msg.connection_id);
     let connector = build_whatsapp_connector_for_cli(Some(connection), cfg)?;
     let store_path = crate::context::store_path();
-    let connection_id = void_core::connector::Connector::connection_id(&connector);
 
     eprintln!(
         "Downloading {} ({} bytes) from WhatsApp...",
         media_type, file_length
     );
 
-    let params = void_whatsapp::rpc::RpcDownloadParams {
+    let params = RpcDownloadParams {
         direct_path: direct_path.to_string(),
         media_key: media_key.to_string(),
         file_sha256: file_sha256.to_string(),
@@ -103,23 +107,7 @@ pub(crate) async fn download(
 
     if void_core::store::is_stdout_path(out) {
         // Bytes path: only stdout needs the media in memory.
-        let data = if is_daemon_running(&store_path) {
-            void_whatsapp::rpc::download_media(&store_path, connection_id, params)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-        } else {
-            connector
-                .download_media(
-                    direct_path,
-                    media_key,
-                    file_sha256,
-                    file_enc_sha256,
-                    file_length,
-                    media_type,
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-        };
+        let data = fetch_bytes(&connector, &store_path, &params).await?;
         crate::commands::write_download(out, &data)?;
         return crate::output::emit_download(out, data.len());
     }
@@ -127,15 +115,79 @@ pub(crate) async fn download(
     // A file: the media is streamed to disk (through a 0600 part file)
     // instead of being held in memory, base64-encoded by the daemon.
     let target = crate::commands::prepare_download_file(out)?;
-    let bytes = if is_daemon_running(&store_path) {
-        void_whatsapp::rpc::download_media_to_file(&store_path, connection_id, params, &target)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-    } else {
-        connector
-            .download_media_to_file(&params, &target)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-    };
+    let bytes = fetch_to_file(&connector, &store_path, &params, &target).await?;
     crate::output::emit_download(out, usize::try_from(bytes).unwrap_or(usize::MAX))
+}
+
+async fn fetch_bytes(
+    connector: &WhatsAppConnector,
+    store_path: &Path,
+    params: &RpcDownloadParams,
+) -> anyhow::Result<Vec<u8>> {
+    via_daemon_or_direct(
+        Daemon::with_session(store_path),
+        || rpc::download_media(store_path, connector.connection_id(), params.clone()),
+        || async {
+            Ok(connector
+                .download_media(
+                    &params.direct_path,
+                    &params.media_key,
+                    &params.file_sha256,
+                    &params.file_enc_sha256,
+                    params.file_length,
+                    &params.media_type,
+                )
+                .await?)
+        },
+    )
+    .await
+}
+
+async fn fetch_to_file(
+    connector: &WhatsAppConnector,
+    store_path: &Path,
+    params: &RpcDownloadParams,
+    target: &Path,
+) -> anyhow::Result<u64> {
+    via_daemon_or_direct(
+        Daemon::with_session(store_path),
+        || {
+            rpc::download_media_to_file(
+                store_path,
+                connector.connection_id(),
+                params.clone(),
+                target,
+            )
+        },
+        || async { Ok(connector.download_media_to_file(params, target).await?) },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2-CH-9: the endpoint is missing while the daemon restarts its
+    /// connections: a download waits for it, as a send does.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_waits_for_a_daemon_that_restarts() {
+        let store = tempfile::tempdir().unwrap();
+        let _lock = void_core::sync::FileLock::acquire(&store.path().join("LOCK")).unwrap();
+        let connector = WhatsAppConnector::new("wa", "/nonexistent/wa.db");
+        let params = RpcDownloadParams {
+            direct_path: "/v/1".into(),
+            media_key: String::new(),
+            file_sha256: String::new(),
+            file_enc_sha256: String::new(),
+            file_length: 1,
+            media_type: "image".into(),
+        };
+        let out = store.path().join("out");
+        let bytes = fetch_bytes(&connector, store.path(), &params).await;
+        let file = fetch_to_file(&connector, store.path(), &params, &out).await;
+        for err in [bytes.unwrap_err(), file.unwrap_err()] {
+            assert!(format!("{err:#}").contains("did not answer"), "{err:#}");
+        }
+    }
 }

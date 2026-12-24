@@ -385,6 +385,7 @@ no unset env -u VOID_HOOK VOID_HOOK=other void contacts
         sb.cmd()
             .args(["hook", "test", "slow"])
             .assert()
+            .failure()
             .stderr(predicate::str::contains("timed out after 3s"));
         assert!(start.elapsed() < Duration::from_secs(25));
         assert_eq!(last_run(&sb)["status"], "timeout");
@@ -423,9 +424,9 @@ no unset env -u VOID_HOOK VOID_HOOK=other void contacts
         let mut runner = void_core::hooks::ContainerRunner::new(&image.0);
         runner.runtime = Some(runtime());
         hook.runner = void_core::hooks::Runner::Container(runner);
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(void_core::hooks::remove_leftover_containers(&[hook]));
+        tokio::runtime::Runtime::new().unwrap().block_on(
+            void_core::hooks::remove_leftover_containers(&[hook], |_| false),
+        );
         let left = image.containers();
         assert_eq!(left.len(), 2, "the other run goes on: {left:?}");
         assert!(!left.contains(&leftover[0]));

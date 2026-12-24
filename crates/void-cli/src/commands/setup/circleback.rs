@@ -4,7 +4,7 @@ use void_core::config::{
 use void_core::models::ConnectorType;
 
 use super::auth::{begin_setup, finish_setup, prompt_connection_id};
-use super::prompt::{confirm_default_yes, prompt_default, prompt_secret};
+use super::prompt::{confirm_default_yes, prompt_number, prompt_secret};
 use crate::ui::{self, say};
 use void_circleback::DEFAULT_BACKFILL_DAYS;
 
@@ -43,10 +43,7 @@ pub(crate) async fn setup_circleback(cfg: &mut VoidConfig, add_only: bool) -> an
 
     say!();
     say!("How far back to import on the first sync (0 = everything).");
-    let backfill_days: u32 = prompt_default("Backfill days", &DEFAULT_BACKFILL_DAYS.to_string())?
-        .trim()
-        .parse()
-        .unwrap_or(DEFAULT_BACKFILL_DAYS);
+    let backfill_days = prompt_number("Backfill days", DEFAULT_BACKFILL_DAYS)?;
     let include_transcript =
         confirm_default_yes("Import full transcripts (one message per speaker turn)?")?;
 

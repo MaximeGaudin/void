@@ -10,7 +10,7 @@ use void_core::models::Conversation;
 use crate::commands::connector_factory;
 use crate::output::json_wrap;
 use crate::service::guard::not_found;
-use crate::service::writes::via_daemon_or_direct;
+use crate::service::writes::{via_daemon_or_direct, Daemon};
 
 const SUPPORTED: &[&str] = &[
     void_slack::CONNECTOR_ID,
@@ -56,7 +56,7 @@ async fn ask(
         anyhow::anyhow!("Connection '{id}' of this conversation is not in config.toml")
     })?;
     via_daemon_or_direct(
-        void_core::sync::daemon_running(store_path),
+        Daemon::for_connection(store_path, connection),
         || void_whatsapp::rpc::members(store_path, &connection.id, &conversation.external_id),
         || async {
             connector_factory::build_connector(connection, store_path)?

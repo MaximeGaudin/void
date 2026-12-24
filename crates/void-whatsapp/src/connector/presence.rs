@@ -37,7 +37,10 @@ pub(crate) async fn set_unavailable(client: &Client) {
 pub(crate) fn schedule_unavailable(client: Arc<Client>) {
     tokio::spawn(async move {
         tokio::time::sleep(OVERRIDE_DELAY).await;
-        set_unavailable(&client).await;
+        // A connection opened for one operation is closed by now.
+        if client.is_connected() {
+            set_unavailable(&client).await;
+        }
     });
 }
 

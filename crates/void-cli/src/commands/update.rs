@@ -618,7 +618,7 @@ pub async fn run(args: &UpdateArgs) -> anyhow::Result<()> {
     if let Some(launch) = daemon {
         if let Err(e) = restart_daemon(&launch) {
             say!("[warn] could not restart the sync daemon: {e}");
-            say!("       Start it again with `void sync --daemon`.");
+            say!("       Start it again with `void sync start --daemon`.");
         }
     }
 

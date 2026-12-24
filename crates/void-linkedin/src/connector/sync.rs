@@ -66,6 +66,7 @@ pub(super) async fn run_sync(
     .persist_in(Arc::clone(db), connection_id);
     run_polling(spec, cancel, health, |ctx: PollContext| async move {
         let mut profile_cache = profile_cache.lock().await;
+        let started = chrono::Utc::now().timestamp();
         let result = poll_once(
             client,
             account_id,
@@ -87,7 +88,9 @@ pub(super) async fn run_sync(
             make_waiting_changes(client, account_id, db, connection_id).await;
         }
         match &result {
-            Ok(()) if !ctx.cancel.is_cancelled() => void_core::sync::caught_up(db, connection_id),
+            Ok(()) if !ctx.cancel.is_cancelled() => {
+                void_core::sync::caught_up(db, connection_id, started);
+            }
             _ => void_core::sync::missed_something(db, connection_id),
         }
         result?;
@@ -109,7 +112,7 @@ async fn make_waiting_changes(
     };
     // As without Unipile, which has no limits of its own.
     let spacing = Duration::from_secs(5) + random_up_to(Duration::from_secs(7));
-    if let Err(e) = drain(db, connection_id, &service, spacing, &unix_now).await {
+    if let Err(e) = drain(db, connection_id, &service, true, spacing, &unix_now).await {
         warn!(connection_id, error = %e, "waiting changes not made");
     }
 }
@@ -618,6 +621,8 @@ async fn sync_chat_messages(
     };
     ctx.db.upsert_conversation(&conv)?;
 
+    // As it was before this walk, which reads the most recent first.
+    let last = ctx.db.last_message_in_conversation(&conv_id)?;
     let mut msg_cursor: Option<String> = None;
 
     loop {
@@ -650,7 +655,7 @@ async fn sync_chat_messages(
                 let id = format!("{}-{}", ctx.connection_id, msg.id);
                 ctx.db.store_reactions(&id, &reactions, read_at)?;
             }
-            ingest_message(ctx, &conv_id, &conv_external_id, chat, &msg).await?;
+            ingest_message(ctx, &conv_id, &conv_external_id, chat, &msg, last.as_ref()).await?;
         }
 
         msg_cursor = page.cursor;
@@ -683,6 +688,7 @@ async fn ingest_message(
     conv_external_id: &str,
     chat: &UnipileChat,
     msg: &UnipileMessage,
+    last: Option<&Message>,
 ) -> anyhow::Result<()> {
     let msg_external_id = format!("linkedin_{}_{}", ctx.connection_id, msg.id);
     let delivery = extract::extract_delivery(msg, chat.r#type == Some(1));
@@ -715,10 +721,10 @@ async fn ingest_message(
             .get_or_insert_with(|| serde_json::json!({}))[DELIVERY] = serde_json::json!(delivery);
     }
     // History read once the window is larger must not bring an archived
-    // conversation back.
-    let last = ctx.db.last_message_in_conversation(conv_id)?;
+    // conversation back, nor must a message of the user.
+    let own = msg.is_sender == Some(true);
     void_msg.is_archived =
-        last.is_some_and(|m| m.is_archived && void_msg.timestamp < m.timestamp - 86_400);
+        last.is_some_and(|m| m.is_archived && (own || void_msg.timestamp < m.timestamp - 86_400));
     ctx.db.upsert_message(&void_msg)?;
     if repair {
         return Ok(());
@@ -983,6 +989,73 @@ pub(crate) mod poll_tests {
         .await
         .unwrap();
         assert_eq!(runs.settled_runs().await, vec!["li-a2".to_string()]);
+    }
+
+    /// The user replies, then archives: the reply, read later, does not bring
+    /// the conversation back. An answer does, even one read with a later reply.
+    #[tokio::test]
+    async fn a_reply_of_the_user_does_not_bring_a_chat_back() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let chat = UnipileChat {
+            id: "A".into(),
+            name: Some("Bob".into()),
+            ..Default::default()
+        };
+        // Most recent first, as Unipile lists them.
+        let all = [
+            ("me2", 60, 1),
+            ("bob2", 2 * 86_400, 0),
+            ("me1", 3 * 86_400, 1),
+            ("bob1", 4 * 86_400, 0),
+        ];
+        for known in [3, 2, 0] {
+            let items: Vec<_> = all[known..]
+                .iter()
+                .map(|(id, ago, own)| {
+                    serde_json::json!({"id": id, "chat_id": "A", "text": "hi", "sender_id": "ACo1",
+                                       "timestamp": iso_ago(*ago), "is_sender": own})
+                })
+                .collect();
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/v1/chats/A/messages"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"items": items})),
+                )
+                .mount(&server)
+                .await;
+            let mut ctx = SyncCtx {
+                client: &client(&server),
+                account_id: "acc",
+                db: &db,
+                connection_id: "li",
+                profile_cache: &mut ProfileCache::default(),
+            };
+            sync_chat_messages(&mut ctx, &chat, None, &CancellationToken::new())
+                .await
+                .unwrap();
+            let is_archived = |id: &str| {
+                let id = format!("linkedin_li_{id}");
+                let message = db.find_message_by_external_id("li", &id).unwrap();
+                message.unwrap().is_archived
+            };
+            match known {
+                3 => assert!(!is_archived("bob1")),
+                2 => {
+                    assert!(is_archived("me1"));
+                    let own = |id: &str| {
+                        let id = format!("linkedin_li_{id}");
+                        let message = db.find_message_by_external_id("li", &id).unwrap();
+                        message.unwrap().is_from_me == Some(true)
+                    };
+                    assert!(own("me1") && !own("bob1"));
+                }
+                _ => assert!(!is_archived("bob2")),
+            }
+            if known == 3 {
+                db.set_conversation_archived("li-A", true).unwrap();
+            }
+        }
     }
 
     /// GH-226: a message the member sent from another device is theirs, and
