@@ -19,6 +19,19 @@ pub struct CalendarApiClient {
 }
 
 impl CalendarApiClient {
+    /// Warns about the permissions the user did not grant.
+    pub(crate) async fn permission_warning(&self) -> Option<String> {
+        let base = cfg!(test).then_some(self.base_url.as_str());
+        void_gmail::auth::permission_warning(
+            &self.http,
+            base,
+            &self.access_token,
+            &crate::connector::PERMISSIONS,
+            crate::connector::includes,
+        )
+        .await
+    }
+
     pub fn new(access_token: &str) -> Self {
         Self::with_http(void_gmail::api::build_http_client(), access_token)
     }

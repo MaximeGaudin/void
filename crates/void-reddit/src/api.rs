@@ -6,9 +6,17 @@ use reqwest::{Client, Response};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use void_core::http::{self, HttpError, RetryPolicy};
+use void_core::permissions::{missing_warning, permission, split_scopes, Permission};
 
 pub const OAUTH_REDIRECT_URI: &str = "http://localhost:8765";
 pub const OAUTH_SCOPES: &str = "read submit identity";
+
+/// What each of [`OAUTH_SCOPES`] is for.
+const PERMISSIONS: [Permission; 3] = [
+    permission("read", "read posts and comments"),
+    permission("submit", "comment"),
+    permission("identity", "know which account it is"),
+];
 
 const DEFAULT_OAUTH_BASE: &str = "https://www.reddit.com";
 const DEFAULT_API_BASE: &str = "https://oauth.reddit.com";
@@ -113,6 +121,8 @@ struct TokenResponse {
     expires_in: u64,
     #[serde(default)]
     refresh_token: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +130,8 @@ pub struct OAuthTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_in: u64,
+    /// What the user granted, when Reddit says it.
+    pub scope: Option<String>,
 }
 
 struct CachedToken {
@@ -141,6 +153,8 @@ pub struct RedditClient {
     oauth_base: String,
     api_base: String,
     token: Mutex<Option<CachedToken>>,
+    /// Scopes of the last token Reddit gave.
+    scopes: Mutex<Option<Vec<String>>>,
     retry: RetryPolicy,
     cancel: CancellationToken,
 }
@@ -214,6 +228,7 @@ impl RedditClient {
             oauth_base: oauth_base.trim_end_matches('/').to_string(),
             api_base: api_base.trim_end_matches('/').to_string(),
             token: Mutex::new(None),
+            scopes: Mutex::new(None),
             retry: RetryPolicy::default(),
             cancel: CancellationToken::new(),
         }
@@ -464,6 +479,9 @@ impl RedditClient {
 
         let tokens = self.request_tokens(&body).await?;
         self.store_access_token(&tokens.access_token, tokens.expires_in);
+        if let Ok(mut scopes) = self.scopes.lock() {
+            *scopes = tokens.scope.as_deref().map(split_scopes);
+        }
         Ok(tokens.access_token)
     }
 
@@ -488,7 +506,21 @@ impl RedditClient {
             access_token: token_response.access_token,
             refresh_token: token_response.refresh_token,
             expires_in: token_response.expires_in,
+            scope: token_response.scope,
         })
+    }
+
+    /// Warns about what the user did not grant. Known once a request was made,
+    /// and only of a token that acts for the user.
+    pub(crate) fn permission_warning(&self) -> Option<String> {
+        self.refresh_token.as_ref()?;
+        let scopes = self.scopes.lock().ok()?;
+        let granted = scopes.as_ref()?;
+        missing_warning(
+            &PERMISSIONS,
+            |scope| granted.iter().any(|g| g == scope || g == "*"),
+            "Run `void setup` and re-authenticate this connection",
+        )
     }
 
     fn store_access_token(&self, access_token: &str, expires_in: u64) {
@@ -755,6 +787,30 @@ mod tests {
             RedditClient::with_bases("client", "app-secret", None, &server.uri(), &server.uri());
         let token = client.access_token().await.unwrap();
         assert_eq!(token, "tok123");
+    }
+
+    #[tokio::test]
+    async fn a_token_that_may_not_comment_is_a_warning() {
+        for (scope, missing) in [
+            ("read identity", true),
+            ("read submit identity", false),
+            ("*", false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/api/v1/access_token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "tok", "expires_in": 3600, "scope": scope
+                })))
+                .mount(&server)
+                .await;
+            let refresh = Some("refresh".to_string());
+            let client =
+                RedditClient::with_bases("client", "s", refresh, &server.uri(), &server.uri());
+            assert_eq!(client.permission_warning(), None, "nothing known yet");
+            client.access_token().await.unwrap();
+            let warning = client.permission_warning();
+            assert_eq!(warning.is_some_and(|w| w.contains("`submit`")), missing);
+        }
     }
 
     #[tokio::test]

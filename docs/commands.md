@@ -788,7 +788,7 @@ LLM automations triggered by new messages or cron schedules. See the full [Hooks
 | `void sync stop` | Stop the daemon that is running. When launchd or systemd starts another one, says so with its PID and exits 0 |
 | `void sync restart` | Stop the running sync and start again (`--daemon`, `--connectors`, `--allow-broken` as for `start`). Under launchd or systemd, the supervisor starts it again |
 | `void sync clear` | Delete the database, then start syncing. `--connector <type>` deletes only that connector's data and session files (re-pairing needed for WhatsApp/Telegram). Without `--connector`, refused while void has a message to send later |
-| `void doctor` | Check configuration and connectivity. `--non-interactive` for scripts/CI |
+| `void doctor` | Check configuration, connectivity and the [permissions](connectors.md#permissions) granted to void. `--non-interactive` for scripts/CI |
 | `void update` | Install the latest release after a confirmation, and restart the sync daemon if it runs. `--check` only says whether there is one, `-y`/`--yes` does not ask. An installation made by Homebrew is updated with `brew upgrade void` |
 
 On a terminal, `void setup`, `void doctor` and `void update` use colours, lists and live fields. `--no-tui` gives plain text and line-based questions instead, as does `VOID_NO_TUI=1` for good; so do `--verbose`, `TERM=dumb`, and output that is not a terminal. `NO_COLOR` only removes the colours (and the animation of the logo), and `VOID_THEME=light` or `dark` sets the background when it is not detected.

@@ -124,7 +124,7 @@ fn push_settings(imap_port: u16, api: &MockServer) -> PushSettings {
         port: imap_port,
         tls: false,
     };
-    settings.tokeninfo_url = format!("{}/tokeninfo", api.uri());
+    settings.google_base_url = Some(api.uri());
     settings.backoff_min = Duration::from_millis(50);
     settings.backoff_max = Duration::from_millis(200);
     settings
@@ -417,7 +417,7 @@ async fn a_failed_scope_check_does_not_save_the_token() {
     let api = gmail_api(FULL_SCOPES).await;
     let imap = FakeImap::start().await;
     let mut settings = push_settings(imap.port, &api);
-    settings.tokeninfo_url = format!("{}/unavailable", api.uri());
+    settings.google_base_url = Some(format!("{}/unavailable", api.uri()));
     let connector = Arc::new(
         GmailConnector::new("gmail", None, store(), 3600)
             .with_api_base_url(&api.uri())

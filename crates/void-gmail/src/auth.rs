@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::error::GmailError;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
+use void_core::permissions::{permission, Permission};
 
 /// Scopes required for sync, send, reply, forward, and drafts.
 const GMAIL_BASE_SCOPES: &str = "https://www.googleapis.com/auth/gmail.readonly \
@@ -140,6 +141,80 @@ pub fn load_client_credentials(
     creds
         .installed
         .ok_or_else(|| GmailError::Auth("credentials missing 'installed' key".into()))
+}
+
+const TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
+
+/// The scopes Google granted to a live access token. `base_url` replaces the
+/// address of Google in tests.
+pub async fn granted_scopes(
+    http: &reqwest::Client,
+    base_url: Option<&str>,
+    token: &str,
+) -> anyhow::Result<Vec<String>> {
+    let url = base_url.map_or(TOKENINFO_URL.into(), |base| format!("{base}/tokeninfo"));
+    let answer = async {
+        http.get(url)
+            .query(&[("access_token", token)])
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await
+    };
+    // The URL holds the token, and this error is logged and shown by
+    // `void doctor`.
+    let body = answer
+        .await
+        .map_err(|e| anyhow::Error::from(e.without_url()).context("Google tokeninfo failed"))?;
+    let scopes = body["scope"].as_str().unwrap_or_default();
+    Ok(void_core::permissions::split_scopes(scopes))
+}
+
+/// The warning for what Google did not grant: its consent page lets the user
+/// untick each permission. `None` also when Google cannot be asked.
+pub async fn permission_warning(
+    http: &reqwest::Client,
+    base_url: Option<&str>,
+    token: &str,
+    needed: &[Permission],
+    includes: impl Fn(&str, &str) -> bool,
+) -> Option<String> {
+    let granted = match granted_scopes(http, base_url, token).await {
+        Ok(granted) => granted,
+        Err(e) => {
+            debug!(error = %e, "cannot check the permissions of the Google token");
+            return None;
+        }
+    };
+    let is_granted = |scope: &str| {
+        let short = |s: &str| s.trim_start_matches(SCOPE_PREFIX).to_string();
+        let mut granted = granted.iter().map(|g| short(g));
+        granted.any(|g| g == scope || includes(&g, scope))
+    };
+    void_core::permissions::missing_warning(
+        needed,
+        is_granted,
+        "Run `void setup`, re-authenticate this connection and accept every permission",
+    )
+}
+
+const SCOPE_PREFIX: &str = "https://www.googleapis.com/auth/";
+
+/// What sync, send, reply, forward and drafts need: [`GMAIL_BASE_SCOPES`].
+pub(crate) const PERMISSIONS: [Permission; 3] = [
+    permission("gmail.readonly", "read your mail"),
+    permission("gmail.send", "send mail"),
+    permission(
+        "gmail.modify",
+        "archive, label, mark as read and write drafts",
+    ),
+];
+
+/// Whether a granted Gmail scope covers another.
+pub(crate) fn includes(granted: &str, needed: &str) -> bool {
+    granted == MAIL_SCOPE || granted == "gmail.modify" && needed != "gmail.modify"
 }
 
 /// Base Gmail scopes (no settings). Used for setup / normal re-auth.

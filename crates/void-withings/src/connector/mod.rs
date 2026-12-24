@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use void_core::connector::Connector;
 use void_core::db::Database;
 use void_core::models::{ConnectorType, HealthStatus};
+use void_core::permissions::{missing_warning, permission, split_scopes};
 use void_core::poll::PollHealth;
 
 use crate::api::WithingsClient;
@@ -61,6 +62,42 @@ impl WithingsConnector {
     pub fn token_path(&self) -> &Path {
         &self.token_path
     }
+}
+
+/// Withings answers a stream it was not allowed to give with an empty one.
+fn permission_warning(granted: &str, streams: &[Stream]) -> Option<String> {
+    let needed = [
+        (
+            permission("user.metrics", "sync body measurements"),
+            &[Stream::Measures][..],
+        ),
+        (
+            permission(
+                "user.activity",
+                "sync activity, sleep, workouts and heart data",
+            ),
+            &[
+                Stream::Activity,
+                Stream::Sleep,
+                Stream::Workouts,
+                Stream::Heart,
+            ],
+        ),
+        (
+            permission("user.info", "sync the devices"),
+            &[Stream::Devices],
+        ),
+    ];
+    let granted = split_scopes(granted);
+    let used = needed
+        .iter()
+        .filter(|(_, of)| of.iter().any(|s| streams.contains(s)));
+    missing_warning(
+        used.map(|(permission, _)| permission),
+        |scope| granted.is_empty() || granted.iter().any(|g| g == scope),
+        "Add it to your application at https://developer.withings.com/dashboard, then run \
+         `void setup` and re-authenticate this connection",
+    )
 }
 
 #[async_trait]
@@ -124,7 +161,12 @@ impl Connector for WithingsConnector {
             status.ok = false;
             status.message = message;
         }
-        Ok(status)
+        // After the probe, which may have renewed the token.
+        let scopes = crate::auth::TokenCache::load(&self.token_path)
+            .ok()
+            .and_then(|token| token.scope);
+        let warning = scopes.and_then(|s| permission_warning(&s, &self.streams));
+        Ok(status.with_warning(warning))
     }
 }
 
@@ -173,5 +215,24 @@ mod tests {
         let health = connector(dir.path()).health_check().await.unwrap();
         assert!(!health.ok);
         assert!(health.message.contains("void setup"));
+    }
+
+    #[test]
+    fn only_the_scopes_of_the_synced_streams_are_missed() {
+        let warning = permission_warning("user.info,user.metrics", &ALL_STREAMS).unwrap();
+        assert!(warning.starts_with("1 missing permission: `user.activity`"));
+        assert_eq!(
+            permission_warning("user.metrics", &[Stream::Measures]),
+            None
+        );
+        assert_eq!(
+            permission_warning(crate::auth::OAUTH_SCOPES, &ALL_STREAMS),
+            None
+        );
+        assert_eq!(
+            permission_warning("", &ALL_STREAMS),
+            None,
+            "Withings did not say"
+        );
     }
 }

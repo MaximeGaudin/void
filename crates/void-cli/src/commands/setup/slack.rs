@@ -68,27 +68,9 @@ pub(crate) async fn setup_slack(
     say!("  Scroll down to \"User Token Scopes\" (NOT Bot Token Scopes!).");
     say!("  Add ALL of the following scopes:");
     say!();
-    say!("    channels:history    — View messages in public channels");
-    say!("    channels:read       — View basic channel info");
-    say!("    channels:write      — Mark public channels as read or unread");
-    say!("    chat:write          — Send messages as you");
-    say!("    emoji:read          — List the workspace's own emoji");
-    say!("    files:read          — Download shared files");
-    say!("    files:write         — Upload and share files");
-    say!("    groups:history      — View messages in private channels");
-    say!("    groups:read         — View basic info about private channels");
-    say!("    groups:write        — Mark private channels as read or unread");
-    say!("    im:history          — View messages in DMs");
-    say!("    im:read             — View basic info about DMs");
-    say!("    im:write            — Mark DMs as read or unread");
-    say!("    mpim:history        — View messages in group DMs");
-    say!("    mpim:read           — View basic info about group DMs");
-    say!("    mpim:write          — Mark group DMs as read or unread");
-    say!("    reactions:read      — View emoji reactions");
-    say!("    reactions:write     — Add and remove emoji reactions");
-    say!("    search:read         — Search workspace content (Saved for Later)");
-    say!("    usergroups:read     — Read the names of user groups (@backend)");
-    say!("    users:read          — View people in the workspace");
+    for scope in void_slack::permissions::USER_SCOPES {
+        say!("    {:<19} — To {}", scope.name, scope.purpose);
+    }
     say!();
     if !confirm_default_yes("Done? Continue to next step")? {
         say!("  Slack setup skipped.");

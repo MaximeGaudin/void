@@ -110,7 +110,6 @@ pub const DEFAULT_PUSH_POLL_SECS: u64 = 300;
 
 const IMAP_HOST: &str = "imap.gmail.com";
 const IMAP_PORT: u16 = 993;
-const TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
 
 /// RFC 2177 asks clients to re-issue IDLE before 29 minutes; Gmail drops
 /// idle connections around 30.
@@ -144,7 +143,8 @@ pub struct PushSettings {
     /// API poll period while IDLE is connected (the safety net).
     pub fallback_poll: Duration,
     pub(crate) endpoint: ImapEndpoint,
-    pub(crate) tokeninfo_url: String,
+    /// Replaces the address of Google in tests.
+    pub(crate) google_base_url: Option<String>,
     pub(crate) backoff_min: Duration,
     pub(crate) backoff_max: Duration,
     pub(crate) idle_reissue: Duration,
@@ -164,7 +164,7 @@ impl PushSettings {
                 port: IMAP_PORT,
                 tls: true,
             },
-            tokeninfo_url: TOKENINFO_URL.into(),
+            google_base_url: None,
             backoff_min: Duration::from_secs(2),
             backoff_max: Duration::from_secs(5 * 60),
             idle_reissue: IDLE_REISSUE,
@@ -381,22 +381,9 @@ impl GmailConnector {
         settings: &PushSettings,
         token: &str,
     ) -> anyhow::Result<bool> {
-        let answer = async {
-            self.http
-                .get(&settings.tokeninfo_url)
-                .query(&[("access_token", token)])
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<serde_json::Value>()
-                .await
-        };
-        // The URL holds the token, and this error is logged and shown by
-        // `void doctor`.
-        let body = answer
-            .await
-            .map_err(|e| anyhow::Error::from(e.without_url()).context("Google tokeninfo failed"))?;
-        Ok(has_mail_scope(body["scope"].as_str().unwrap_or_default()))
+        let base = settings.google_base_url.as_deref();
+        let scopes = auth::granted_scopes(&self.http, base, token).await?;
+        Ok(has_mail_scope(&scopes.join(" ")))
     }
 }
 

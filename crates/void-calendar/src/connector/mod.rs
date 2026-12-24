@@ -11,9 +11,25 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+use void_core::permissions::{permission, Permission};
+
 /// OAuth scopes Calendar asks for at setup.
 pub const SCOPES: &str = "https://www.googleapis.com/auth/calendar.readonly \
                           https://www.googleapis.com/auth/calendar.events";
+
+/// What each of [`SCOPES`] is for.
+pub(crate) const PERMISSIONS: [Permission; 2] = [
+    permission("calendar.readonly", "read your calendars"),
+    permission(
+        "calendar.events",
+        "create, change, answer and delete events",
+    ),
+];
+
+/// Whether a granted Calendar scope covers another.
+pub(crate) fn includes(granted: &str, _needed: &str) -> bool {
+    granted == "calendar"
+}
 
 pub use push::{push_channels_summary, PushChannelsSummary, PushConfig};
 pub use types::{CalendarConnector, CreateEventParams, UpdateEventParams};

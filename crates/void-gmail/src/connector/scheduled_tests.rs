@@ -105,3 +105,42 @@ async fn a_reply_goes_to_the_address_that_was_checked() {
     assert!(!raw.contains("list@example.com"), "{raw}");
     assert_eq!(body["threadId"], "t1");
 }
+
+/// Google's consent page lets the user untick a permission.
+#[tokio::test]
+async fn the_health_check_warns_about_permissions_that_were_unticked() {
+    const PREFIX: &str = "https://www.googleapis.com/auth/";
+    let ask = |status: u16, scope: String| async move {
+        let server = MockServer::start().await;
+        Mock::given(path("/tokeninfo"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({"scope": scope})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"emailAddress": "me@example.com"})),
+            )
+            .mount(&server)
+            .await;
+        let health = connector(&server.uri()).health_check().await.unwrap();
+        assert!(health.ok, "{}", health.message);
+        health.warning
+    };
+    let warning = ask(200, format!("{PREFIX}gmail.readonly")).await.unwrap();
+    assert!(warning.contains("`gmail.send`") && warning.contains("`gmail.modify`"));
+    assert!(!warning.contains("gmail.readonly"), "{warning}");
+    assert_eq!(ask(200, crate::auth::scopes().into()).await, None);
+    assert_eq!(ask(200, crate::auth::MAIL_SCOPE.into()).await, None);
+    assert_eq!(ask(500, String::new()).await, None, "Google did not say");
+}
+
+#[test]
+fn every_scope_asked_at_setup_has_a_purpose() {
+    let names = crate::auth::PERMISSIONS.map(|p| p.name);
+    let asked = crate::auth::scopes().split_whitespace();
+    let asked: Vec<&str> = asked.filter_map(|s| s.rsplit('/').next()).collect();
+    assert!(asked.len() == names.len() && asked.iter().all(|s| names.contains(s)));
+}
