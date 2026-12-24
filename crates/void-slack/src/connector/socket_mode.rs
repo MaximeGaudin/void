@@ -173,6 +173,8 @@ impl SlackConnector {
         }
         let _ = tokio::time::timeout(timing.socket_wait, work.connected.notified()).await;
 
+        // A sync that was stopped may have left only a few conversations.
+        self.scope_next_pass(false);
         let mut failures = 0u32;
         // Only the start (and its retries) imports the first week.
         let mut starting = true;
