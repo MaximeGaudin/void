@@ -95,9 +95,10 @@ impl GmailConnector {
     /// while the history cannot be read, but not for ever
     /// ([`MAX_REFRESH_DELAY`] ticks in a row).
     pub(crate) async fn sync_then_refresh(&self, db: &Database, refresh: &mut Refresh) -> usize {
+        let started = chrono::Utc::now().timestamp();
         let arrived = match self.incremental_sync(db).await {
             Ok(arrived) => {
-                void_core::sync::caught_up(db, &self.config_id);
+                void_core::sync::caught_up(db, &self.config_id, started);
                 refresh.history_failures = 0;
                 arrived
             }

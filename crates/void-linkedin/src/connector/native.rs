@@ -708,6 +708,7 @@ pub(super) struct Walk<'a> {
 
 impl Walk<'_> {
     pub(super) async fn poll(&self, backfill_days: u64) -> anyhow::Result<()> {
+        let started = unix_now();
         let mut all_read = true;
         for schedule in &SCHEDULE {
             let now = now_ms();
@@ -774,7 +775,7 @@ impl Walk<'_> {
         }
         self.listening_since()?;
         if all_read && !self.memory.has_failing() {
-            void_core::sync::caught_up(self.db, self.connection_id);
+            void_core::sync::caught_up(self.db, self.connection_id, started);
         } else {
             void_core::sync::missed_something(self.db, self.connection_id);
         }
@@ -2827,6 +2828,26 @@ pub(super) mod tests {
     fn knows_everything(db: &Database) -> bool {
         let at = db.get_sync_state("li", "caught_up_at").unwrap();
         at.is_some_and(|at| !at.is_empty())
+    }
+
+    /// R5-1: what came during the poll may not be in it, all the more so when
+    /// the machine slept meanwhile.
+    #[tokio::test]
+    async fn a_poll_knows_the_messages_until_it_started() {
+        let server = MockServer::start().await;
+        let empty = json!({"data": {"messengerConversationsByCategoryQuery": {"elements": []}}});
+        let slow = ResponseTemplate::new(200).set_body_json(empty);
+        Mock::given(query_param_contains("queryId", "messengerConversations"))
+            .respond_with(slow.set_delay(std::time::Duration::from_millis(2_100)))
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let client = client(&server, 100);
+        let started = unix_now();
+        walk(&client, &db).poll(15).await.unwrap();
+        let at = db.get_sync_state("li", "caught_up_at").unwrap().unwrap();
+        assert!(at.parse::<i64>().unwrap() <= started + 1, "{at} {started}");
     }
 
     /// R4-CH-11: a reply can be in a list that could not be read, also during

@@ -72,7 +72,7 @@ impl Connector for Stub {
         &self.id
     }
     async fn start_sync(&self, db: Arc<Database>, cancel: CancellationToken) -> anyhow::Result<()> {
-        caught_up(&db, &self.id);
+        caught_up(&db, &self.id, T0);
         cancel.cancelled().await;
         Ok(())
     }
@@ -577,7 +577,7 @@ async fn unless_reply_cancels_only_for_a_later_message_of_someone_else() {
     let w = World::new();
     let stub = Stub::new(vec![]);
     let (_cancel, _daemon) = w.daemon(&stub);
-    caught_up(&w.db, "w");
+    caught_up(&w.db, "w", T0);
     w.message("before", T0 - 1, Some(false));
     w.message("mine", T0 + 1, Some(true));
     w.message("nobody", T0 + 1, None);
@@ -605,7 +605,7 @@ async fn unless_reply_waits_until_the_connection_caught_up() {
     assert_eq!(w.status("a"), ScheduledStatus::Waiting);
     // The reply was among what the connection missed.
     w.message("theirs", T0 + 5, Some(false));
-    caught_up(&w.db, "w");
+    caught_up(&w.db, "w", T0);
     wait(5).await;
     assert_eq!(w.status("a"), ScheduledStatus::Cancelled);
     assert!(stub.sent().is_empty());
@@ -639,16 +639,17 @@ fn a_sleep_of_the_machine_asks_for_a_new_catch_up() {
     let db = Database::open_in_memory().unwrap();
     let known = |now| knows_replies(&db, "w", now).unwrap();
     assert!(!known(T0));
-    db.set_sync_state("w", CAUGHT_UP_KEY, &T0.to_string())
-        .unwrap();
+    caught_up(&db, "w", T0);
     assert!(known(T0 + 10));
     db.set_sync_state(DAEMON, RESUMED_KEY, &(T0 + 100).to_string())
         .unwrap();
     assert!(!known(T0 + 110));
     // It had time to notice that its connection was lost.
     assert!(known(T0 + 100 + RESUMED_SECS));
-    db.set_sync_state("w", CAUGHT_UP_KEY, &(T0 + 105).to_string())
-        .unwrap();
+    // R5-1: a pass that started before the sleep ends after it.
+    caught_up(&db, "w", T0 + 50);
+    assert!(!known(T0 + 110));
+    caught_up(&db, "w", T0 + 105);
     assert!(known(T0 + 110));
     missed_something(&db, "w");
     assert!(!known(T0 + 1000));
@@ -706,7 +707,7 @@ async fn unless_reply_waits_for_a_catch_up_after_a_sleep() {
         w.add("alarm", T0 + 62);
         w.add_with("a", T0 + 500, |m| m.unless_reply = true);
         let _daemon = sender.start(CancellationToken::new());
-        caught_up(&w.db, "w");
+        caught_up(&w.db, "w", T0);
         wait(61).await;
         match stands_still {
             true => jump.store(1000, Ordering::SeqCst),

@@ -60,7 +60,7 @@ impl Connector for Stub {
         db: Arc<void_core::db::Database>,
         cancel: CancellationToken,
     ) -> anyhow::Result<()> {
-        void_core::sync::caught_up(&db, self.kind);
+        void_core::sync::caught_up(&db, self.kind, now());
         cancel.cancelled().await;
         Ok(())
     }

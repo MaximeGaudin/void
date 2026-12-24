@@ -501,11 +501,12 @@ impl GmailConnector {
         // A daemon started offline (train, captive portal) must not fail the
         // connector: the bootstrap is retried on every tick until it works.
         let mut refresh = Refresh::done();
+        let started = chrono::Utc::now().timestamp();
         let mut bootstrapped = match self.initial_sync(db).await {
             Ok(due) => {
                 refresh.due = due;
                 if !due {
-                    void_core::sync::caught_up(db, &self.config_id);
+                    void_core::sync::caught_up(db, &self.config_id, started);
                 }
                 true
             }

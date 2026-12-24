@@ -574,7 +574,7 @@ mod tests {
     fn a_gap_holds_back_what_waits_for_replies() {
         let db = store(&[]);
         let watch = GapWatch::start(&db, "tg", 1_000);
-        void_core::sync::caught_up(&db, "tg");
+        void_core::sync::caught_up(&db, "tg", 1_000);
         let known = || db.get_sync_state("tg", "caught_up_at").unwrap().unwrap();
         watch.seen(1_000 + MIN_SILENCE_SECS - 1);
         assert_ne!(known(), "");

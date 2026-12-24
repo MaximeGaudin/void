@@ -189,18 +189,18 @@ fn caught_up_needs_the_socket_before_the_reading() {
     let state = CaughtUp::default();
     let before = state.session();
     state.connected();
-    state.read_all(&db, "s", before);
+    state.read_all(&db, "s", before, 1);
     assert!(!known(), "the socket came up during the reading");
     let first = state.session();
-    state.read_all(&db, "s", first);
+    state.read_all(&db, "s", first, 1);
     assert!(known());
     state.disconnected(&db, "s");
     assert!(!known());
-    state.read_all(&db, "s", first);
+    state.read_all(&db, "s", first, 1);
     assert!(!known(), "the socket is down");
     state.connected();
-    state.read_all(&db, "s", first);
+    state.read_all(&db, "s", first, 1);
     assert!(!known(), "it was down during the reading");
-    state.read_all(&db, "s", state.session());
+    state.read_all(&db, "s", state.session(), 1);
     assert!(known());
 }

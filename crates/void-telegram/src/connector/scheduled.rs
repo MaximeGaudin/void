@@ -297,7 +297,7 @@ impl Service for Telegram<'_> {
 
     fn tell(&self, caught_up: bool) {
         if caught_up {
-            void_core::sync::caught_up(self.db, self.connection_id);
+            void_core::sync::caught_up(self.db, self.connection_id, self.now());
         } else {
             void_core::sync::missed_something(self.db, self.connection_id);
         }

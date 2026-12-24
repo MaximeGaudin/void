@@ -19,7 +19,7 @@ use crate::scheduled;
 /// slept, or its clock changed), and so are the rows of the commands.
 const POLL: Duration = Duration::from_secs(5);
 
-/// `sync_state` key: when the connection had last read everything it missed.
+/// `sync_state` key: when the last reading of everything missed started.
 /// Absent while it has not since it started. Only used by `--unless-reply`.
 const CAUGHT_UP_KEY: &str = "caught_up_at";
 /// A connection that survived a sleep of the machine shows it within this
@@ -41,11 +41,11 @@ pub fn daemon_owner() -> &'static str {
     &OWNER
 }
 
-/// The connection has read everything it missed: what the store does not have
-/// was not written yet. See [`missed_something`].
-pub fn caught_up(db: &Database, connection_id: &str) {
-    let now = chrono::Utc::now().timestamp().to_string();
-    if let Err(e) = db.set_sync_state(connection_id, CAUGHT_UP_KEY, &now) {
+/// The connection has read everything written until `as_of`, when the reading
+/// started (unix seconds). The machine may have slept before it ended: see
+/// [`knows_replies`]. See also [`missed_something`].
+pub fn caught_up(db: &Database, connection_id: &str, as_of: i64) {
+    if let Err(e) = db.set_sync_state(connection_id, CAUGHT_UP_KEY, &as_of.to_string()) {
         warn!(connection_id, error = %e, "cannot record that the connection caught up");
     }
 }

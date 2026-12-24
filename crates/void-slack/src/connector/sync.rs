@@ -57,6 +57,8 @@ pub(crate) struct PassScope {
     refused: usize,
     /// The connection of the socket when everything was last read.
     session: Option<u64>,
+    /// When that reading started, in Unix seconds.
+    started: i64,
 }
 
 /// The start of the window to read for a cursor.
@@ -94,8 +96,14 @@ impl SlackConnector {
         let mut scope = self.pass_scope();
         if scope.only.is_empty() {
             scope.session = self.caught_up.session();
+            scope.started = self.now();
         }
         scope.session
+    }
+
+    /// When the pass that [`Self::pass_session`] is about started.
+    pub(crate) fn pass_started(&self) -> i64 {
+        self.pass_scope().started
     }
 
     /// Whether the last pass, which could not read `failed` conversations,

@@ -36,9 +36,16 @@ impl CaughtUp {
 
     /// Slack was read to the end, from when `session` was up. Another one, or
     /// none, may have let messages through: each connection reads again.
-    pub(crate) fn read_all(&self, db: &Database, connection_id: &str, session: Option<u64>) {
+    /// `as_of`: when the reading started.
+    pub(crate) fn read_all(
+        &self,
+        db: &Database,
+        connection_id: &str,
+        session: Option<u64>,
+        as_of: i64,
+    ) {
         if session.is_some() && session == self.session() {
-            sync::caught_up(db, connection_id);
+            sync::caught_up(db, connection_id, as_of);
         }
     }
 

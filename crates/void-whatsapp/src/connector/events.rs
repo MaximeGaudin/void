@@ -161,6 +161,7 @@ impl EventSink {
             Event::OfflineSyncPreview(_) => self.streams().announced = Some(Instant::now()),
             Event::OfflineSyncCompleted(_) => {
                 let (lost, ended) = (self.streams().lost, Instant::now());
+                let as_of = chrono::Utc::now().timestamp();
                 // The messages of that sync are stored by tasks of their own.
                 tokio::time::sleep(OFFLINE_STORE_DELAY).await;
                 let stored = self.live_gate.lock().await;
@@ -169,7 +170,7 @@ impl EventSink {
                 let is_same = streams.lost == lost
                     && streams.announced.is_none_or(|at| at <= ended + EVENT_SKEW);
                 if is_same {
-                    void_core::sync::caught_up(db, &self.config_id);
+                    void_core::sync::caught_up(db, &self.config_id, as_of);
                 }
                 return;
             }

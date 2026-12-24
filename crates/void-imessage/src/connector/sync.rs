@@ -82,6 +82,7 @@ async fn run_sync_with(
     let failures = std::sync::atomic::AtomicU32::new(0);
     let run_pass = || async {
         let mut book = pass_lock.lock().await;
+        let started = chrono::Utc::now().timestamp();
         let result = run_pass_with_names(
             db,
             connection_id,
@@ -94,7 +95,7 @@ async fn run_sync_with(
         match result {
             Ok(_) => {
                 failures.store(0, std::sync::atomic::Ordering::SeqCst);
-                void_core::sync::caught_up(db, connection_id);
+                void_core::sync::caught_up(db, connection_id, started);
                 Ok(())
             }
             Err(e) => {

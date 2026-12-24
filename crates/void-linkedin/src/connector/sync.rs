@@ -66,6 +66,7 @@ pub(super) async fn run_sync(
     .persist_in(Arc::clone(db), connection_id);
     run_polling(spec, cancel, health, |ctx: PollContext| async move {
         let mut profile_cache = profile_cache.lock().await;
+        let started = chrono::Utc::now().timestamp();
         let result = poll_once(
             client,
             account_id,
@@ -87,7 +88,9 @@ pub(super) async fn run_sync(
             make_waiting_changes(client, account_id, db, connection_id).await;
         }
         match &result {
-            Ok(()) if !ctx.cancel.is_cancelled() => void_core::sync::caught_up(db, connection_id),
+            Ok(()) if !ctx.cancel.is_cancelled() => {
+                void_core::sync::caught_up(db, connection_id, started);
+            }
             _ => void_core::sync::missed_something(db, connection_id),
         }
         result?;

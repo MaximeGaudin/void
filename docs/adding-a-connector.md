@@ -56,7 +56,7 @@ A connector that sends messages can send them later (`Scheduling::Void`). Nobody
 - `send_scheduled` makes the request that sends at most once. The default calls `send_message` or `reply`: override it when these retry.
 - `send_failure` says what an error proves. Mark with `not_sent` each error raised before that request; what is not certain must be `SendFailure::Unknown`.
 - `ready_to_send` is false while the session of the sync is not connected.
-- Call `sync::caught_up` once the sync has read what it missed, and `sync::missed_something` when it lost its connection. Without it, `--unless-reply` messages never leave.
+- Call `sync::caught_up` once the sync has read what it missed, with the time when that reading started, and `sync::missed_something` when it lost its connection. Without it, `--unless-reply` messages never leave.
 - A reply given with `OutgoingReply::address` must go to that address: it is the one that was checked. Only a service that reads the address from the message it answers (email) gets one.
 - `scheduling` schedules, changes, deletes and lists on the service itself (`Scheduling::Service`).
 

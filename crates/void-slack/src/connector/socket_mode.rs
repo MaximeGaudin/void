@@ -186,7 +186,9 @@ impl SlackConnector {
             let retry = match self.history_pass(db, starting).await {
                 Ok(failed) => {
                     if self.only_refusals(failed) {
-                        self.caught_up.read_all(db, &self.connection_id, session);
+                        let as_of = self.pass_started();
+                        self.caught_up
+                            .read_all(db, &self.connection_id, session, as_of);
                     }
                     left = failed;
                     failed > 0 && failures < INCOMPLETE_RETRIES
