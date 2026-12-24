@@ -32,9 +32,9 @@ const LIVE_MARGIN_SECS: i64 = 5 * 60;
 const SAVE_EVERY_SECS: i64 = 30;
 /// Time left to the updates that were missed to arrive.
 const SETTLE: Duration = Duration::from_secs(60);
-/// Wait after a failure (network, flood wait), and how often to try.
+/// Wait after a failure (network, flood wait). It is tried for as long as the
+/// gap is open: `--unless-reply` messages wait for it.
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
-const MAX_ATTEMPTS: u32 = 4;
 
 /// Limits of one pass.
 #[derive(Clone, Copy)]
@@ -125,8 +125,7 @@ impl<'a> GapWatch<'a> {
         loop {
             self.found.notified().await;
             tokio::time::sleep(SETTLE).await;
-            for attempt in 1..=MAX_ATTEMPTS {
-                let Some(gap) = self.pending() else { break };
+            while let Some(gap) = self.pending() {
                 let id = self.connection_id;
                 match fill_gap(source, self.db, id, gap, cutoff, Limits::default()).await {
                     Ok(stored) => {
@@ -144,10 +143,8 @@ impl<'a> GapWatch<'a> {
                         break;
                     }
                     Err(e) => {
-                        warn!(connection_id = id, attempt, error = %e, "could not check what Telegram did not send");
-                        if attempt < MAX_ATTEMPTS {
-                            tokio::time::sleep(RETRY_AFTER).await;
-                        }
+                        warn!(connection_id = id, error = %e, "could not check what Telegram did not send");
+                        tokio::time::sleep(RETRY_AFTER).await;
                     }
                 }
             }
@@ -257,6 +254,30 @@ mod tests {
     /// Chats with the ids of their messages, newest first; a message is dated
     /// by its id.
     struct Chats(Vec<(&'static str, Vec<i32>)>, Vec<String>);
+
+    /// `Chats` whose list is refused the first times.
+    struct Offline(Chats, u32);
+
+    impl HistorySource for Offline {
+        type Handle = usize;
+
+        async fn dialogs(&mut self) -> anyhow::Result<Vec<DialogInfo<usize>>> {
+            if self.1 > 0 {
+                self.1 -= 1;
+                anyhow::bail!("no network");
+            }
+            self.0.dialogs().await
+        }
+
+        async fn recent_messages(
+            &mut self,
+            dialog: &DialogInfo<usize>,
+            limit: usize,
+            since: Option<i64>,
+        ) -> anyhow::Result<Vec<TgMessageFields>> {
+            self.0.recent_messages(dialog, limit, since).await
+        }
+    }
 
     impl HistorySource for Chats {
         type Handle = usize;
@@ -430,5 +451,19 @@ mod tests {
             .get_sync_state("tg", BACKFILL_DONE_KEY)
             .unwrap()
             .is_some());
+    }
+
+    /// R4-CH-1: a gap left open would hold back `--unless-reply` messages until
+    /// the next start.
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_is_tried_until_it_is_filled() {
+        let db = store(&[("1", 90)]);
+        db.set_sync_state("tg", PENDING_KEY, "100 300").unwrap();
+        let watch = GapWatch::start(&db, "tg", 400);
+        let mut chats = Offline(Chats(vec![("1", vec![200, 90])], vec![]), 6);
+        let pass = watch.fill(&mut chats, None);
+        let _ = tokio::time::timeout(RETRY_AFTER * 7, pass).await;
+        assert!(has(&db, "1", 200));
+        assert!(!watch.is_open());
     }
 }
