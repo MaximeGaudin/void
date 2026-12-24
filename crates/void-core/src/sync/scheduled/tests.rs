@@ -156,6 +156,7 @@ impl World {
             max_late: HOUR,
             clock: move || T0 + started.elapsed().as_secs() as i64,
             unhealthy: Arc::clone(&self.unhealthy),
+            last_look: LastLook::default(),
         };
         (cancel.clone(), sender.start(cancel))
     }
@@ -636,6 +637,7 @@ async fn a_clock_that_jumps_is_followed() {
         store: w.store.path().to_path_buf(),
         max_late: HOUR,
         unhealthy: Unhealthy::default(),
+        last_look: LastLook::default(),
         clock: move || T0 + started.elapsed().as_secs() as i64 + by.load(Ordering::SeqCst),
     };
     w.add("soon", T0 + 5000);
@@ -650,6 +652,41 @@ async fn a_clock_that_jumps_is_followed() {
     assert_eq!(w.status("missed"), ScheduledStatus::Missed);
     let resumed = w.db.get_sync_state(DAEMON, RESUMED_KEY).unwrap();
     assert!(resumed.is_some());
+}
+
+/// The loop of the connection wakes before the one of the sweeps: it must not
+/// take what the store had before the sleep for all there is.
+#[tokio::test(start_paused = true)]
+async fn unless_reply_waits_for_a_catch_up_after_a_sleep() {
+    // The time awake stands still during the sleep, or not (Windows).
+    for stands_still in [true, false] {
+        let w = World::new();
+        let stub = Stub::new(vec![]);
+        let jump = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (started, by) = (tokio::time::Instant::now(), Arc::clone(&jump));
+        let sender = Sender {
+            db: Arc::clone(&w.db),
+            connectors: vec![Arc::clone(&stub) as Arc<dyn Connector>],
+            store: w.store.path().to_path_buf(),
+            max_late: HOUR,
+            unhealthy: Unhealthy::default(),
+            last_look: LastLook::default(),
+            clock: move || T0 + started.elapsed().as_secs() as i64 + by.load(Ordering::SeqCst),
+        };
+        // The connection looks at 62 s, the sweeps at 60 s and 65 s.
+        w.add("alarm", T0 + 62);
+        w.add_with("a", T0 + 500, |m| m.unless_reply = true);
+        let _daemon = sender.start(CancellationToken::new());
+        caught_up(&w.db, "w");
+        wait(61).await;
+        match stands_still {
+            true => jump.store(1000, Ordering::SeqCst),
+            false => tokio::time::advance(Duration::from_secs(1000)).await,
+        }
+        wait(20).await;
+        assert_eq!(w.status("alarm"), ScheduledStatus::Sent);
+        assert_eq!(w.status("a"), ScheduledStatus::Waiting, "{stands_still}");
+    }
 }
 
 fn held(w: &World, id: &str) {

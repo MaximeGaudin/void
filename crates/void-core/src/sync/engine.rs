@@ -105,6 +105,7 @@ impl SyncEngine {
             max_late: i64::try_from(self.scheduled_max_late.as_secs()).unwrap_or(i64::MAX),
             clock: crate::remote_changes::unix_now,
             unhealthy: Arc::clone(&unhealthy),
+            last_look: super::scheduled::LastLook::default(),
         }
         .start(cancel.clone());
         for conn in &self.connectors {
