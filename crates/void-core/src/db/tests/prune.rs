@@ -299,3 +299,45 @@ fn prune_keeps_snoozed_groups_until_a_while_after_they_are_back() {
     let pruned = db.prune_messages_before(10_001).unwrap();
     assert_eq!((pruned.messages_deleted, pruned.snoozes_deleted), (3, 2));
 }
+
+/// The replies are read again when the message has to leave, which can be long
+/// after the retention period.
+#[test]
+fn prune_keeps_the_replies_an_unless_reply_message_waits_for() {
+    use crate::db::{Claim, ClaimFor, HeldBy, NewScheduled};
+    let db = test_db();
+    db.upsert_conversation(&make_conversation("c", "acc", "c"))
+        .unwrap();
+    for (id, at, mine) in [
+        ("before", 99, Some(false)),
+        ("reply", 100, Some(false)),
+        ("mine", 101, Some(true)),
+    ] {
+        let mut msg = make_message(id, "c", "acc", "hello", at);
+        msg.is_from_me = mine;
+        db.upsert_message(&msg).unwrap();
+    }
+    let new = NewScheduled {
+        id: "sch_1".into(),
+        connection_id: "acc".into(),
+        connector: "slack".into(),
+        conversation_id: Some("c".into()),
+        target: "c".into(),
+        reply_to: None,
+        in_thread: false,
+        reply_address: None,
+        names: Vec::new(),
+        content: crate::scheduled::ScheduledContent::text_only("any news?"),
+        held_by: HeldBy::Void,
+        service_id: None,
+        unless_reply: true,
+        send_at: 5_000,
+    };
+    db.insert_scheduled(&new, 100).unwrap();
+    assert_eq!(db.prune_messages_before(4_000).unwrap().messages_deleted, 2);
+
+    let due = ClaimFor::Due { max_late: 60 };
+    let claim = db.claim_scheduled("sch_1", "daemon-a", due, 5_000).unwrap();
+    assert!(matches!(claim, Claim::Replied(_)), "{claim:?}");
+    assert_eq!(db.prune_messages_before(4_000).unwrap().messages_deleted, 1);
+}

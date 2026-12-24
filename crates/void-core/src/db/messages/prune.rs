@@ -11,7 +11,8 @@ const DELETE_BATCH: usize = 1000;
 /// conversations a connector marks `pending`: they wait for an answer. And so
 /// are the snoozed groups, until they are back and for a retention period more:
 /// deleting them would lose what the user asked to see again. And the message a
-/// scheduled reply answers: a service may want it quoted.
+/// scheduled reply answers: a service may want it quoted. And the replies that
+/// a message with `--unless-reply` waits for: without them it would leave.
 const EXPIRED: &str =
     "timestamp < ?1 AND is_saved = 0 AND NOT (connector = 'gmail' AND is_archived = 0)
      AND conversation_id NOT IN (
@@ -23,7 +24,12 @@ const EXPIRED: &str =
          WHERE context_id IS NOT NULL AND COALESCE(resurfaced_at, ?1) >= ?1))
      AND id NOT IN (
          SELECT reply_to FROM scheduled_messages
-         WHERE reply_to IS NOT NULL AND status NOT IN ('sent', 'cancelled'))";
+         WHERE reply_to IS NOT NULL AND status NOT IN ('sent', 'cancelled'))
+     AND NOT (is_from_me IS 0 AND EXISTS (
+         SELECT 1 FROM scheduled_messages s
+         WHERE s.unless_reply = 1 AND s.status NOT IN ('sent', 'cancelled')
+           AND s.conversation_id = messages.conversation_id
+           AND messages.timestamp >= s.created_at))";
 
 /// Delete the conversations emptied by this prune. Uses
 /// `idx_messages_conv_ts` for the `NOT EXISTS` probe.
