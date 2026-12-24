@@ -1231,10 +1231,11 @@ impl Walk<'_> {
             }
         }
 
-        // What was read in vain comes last, and only if nothing else was read.
+        // What was read in vain comes last, only if nothing else was read, and
+        // like the history without delaying new messages.
         let mut has_read = newer || rewind;
         for again in [false, true] {
-            if again && has_read {
+            if again && (has_read || !self.client.has_spare_reads().await) {
                 break;
             }
             // Most recent first.

@@ -899,6 +899,13 @@ impl Story {
             world.log("nothing happens any more");
         }
         self.poll_for(SETTLE_DAYS).await;
+        // A long history takes the requests of many days.
+        for _ in 0..10 {
+            if lock(&self.world).missing(self.backfill_days).is_empty() {
+                break;
+            }
+            self.poll_for(2).await;
+        }
         let missing = lock(&self.world).missing(self.backfill_days);
         if !missing.is_empty() {
             let what = format!("{} not stored: {missing:?}", missing.len());
