@@ -93,9 +93,13 @@ async fn run_sync_with(
         )
         .await;
         match result {
-            Ok(_) => {
+            Ok(all_stored) => {
                 failures.store(0, std::sync::atomic::Ordering::SeqCst);
-                void_core::sync::caught_up(db, connection_id, started);
+                if all_stored {
+                    void_core::sync::caught_up(db, connection_id, started);
+                } else {
+                    void_core::sync::missed_something(db, connection_id);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -247,7 +251,8 @@ fn store_signature(db_path: &std::path::Path) -> StoreSignature {
 }
 
 /// One pass, with contact names. When Contacts changed (or was just loaded),
-/// the names already stored are updated too.
+/// the names already stored are updated too. Returns whether no row is left
+/// for the next pass: see [`CHAT_JOIN_GRACE_SECS`].
 async fn run_pass_with_names(
     db: &Arc<Database>,
     connection_id: &str,
@@ -255,7 +260,7 @@ async fn run_pass_with_names(
     backfill_days: u64,
     book: &mut ContactBook,
     cancel: &CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut taken = std::mem::take(book);
     let (reloaded, returned) =
         tokio::task::spawn_blocking(move || (taken.refresh(), taken)).await?;
@@ -277,7 +282,16 @@ async fn run_pass_with_names(
             Err(e) => warn!(connection_id, error = %e, "could not apply Contacts names"),
         }
     }
-    Ok(())
+    let (db, id, path) = (
+        Arc::clone(db),
+        connection_id.to_string(),
+        db_path.to_path_buf(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let cursor = load_cursor(&db, &id)?.unwrap_or(0);
+        Ok(store::fetch_since(&store::open_read_only(&path)?, cursor, 1)?.is_empty())
+    })
+    .await?
 }
 
 /// Give the conversations and senders already stored the name and picture of

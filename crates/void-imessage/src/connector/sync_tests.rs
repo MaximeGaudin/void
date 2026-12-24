@@ -740,6 +740,35 @@ async fn zero_poll_interval_does_not_panic() {
     task.await.expect("no panic").unwrap();
 }
 
+/// R5-7: a message with no chat yet waits for the next pass. It may be the
+/// reply that an `--unless-reply` message has to see.
+#[tokio::test]
+async fn a_row_left_for_later_may_be_a_reply() {
+    let f = fixture();
+    f.add_message(1, chrono::Utc::now().timestamp(), "a reply");
+    let unlink = "DELETE FROM chat_message_join";
+    f.conn.execute(unlink, []).unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    for linked in [false, true] {
+        if linked {
+            join_chat(&f.conn, f.chat, 1);
+        }
+        db.set_sync_state(CONN, "caught_up_at", "not said").unwrap();
+        let known = || db.get_sync_state(CONN, "caught_up_at").unwrap().unwrap();
+        let cancel = CancellationToken::new();
+        let first_pass = async {
+            while known() == "not said" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            cancel.cancel();
+        };
+        let sync = run_sync(&db, CONN, &f.path, 3600, 15, None, cancel.clone());
+        let (result, ()) = tokio::join!(sync, first_pass);
+        result.unwrap();
+        assert_eq!((stored(&db, 1), !known().is_empty()), (linked, linked));
+    }
+}
+
 /// A store that keeps failing ends the sync with an error, so the
 /// supervisor reports it, instead of looping on errors forever. Time is
 /// paused: the retry after the first failure waits the (clamped) interval.
