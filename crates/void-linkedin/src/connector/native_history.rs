@@ -20,7 +20,7 @@ use crate::voyager::Category;
 use crate::CONNECTOR_ID;
 
 /// The pass under way, a [`Pass`].
-const PASS_KEY: &str = "linkedin_native_history";
+pub(super) const PASS_KEY: &str = "linkedin_native_history";
 /// Start of the period the last complete pass read.
 const FROM_KEY: &str = "linkedin_native_history_from_ms";
 /// When to look at the message requests again.

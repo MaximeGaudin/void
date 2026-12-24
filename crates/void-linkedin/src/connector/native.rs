@@ -746,6 +746,7 @@ impl Walk<'_> {
 
     /// Returns whether there is nothing left to read for now.
     async fn poll_part(&self, schedule: &Schedule, backfill_days: u64) -> anyhow::Result<bool> {
+        let started = now_ms();
         let oldest = window_start(backfill_days);
         let read = async {
             match schedule.part {
@@ -771,8 +772,12 @@ impl Walk<'_> {
         if more_posts {
             self.set_number(posts_from, oldest)?;
         }
+        let is_inbox = schedule.part == Part::Conversations(Category::Primary);
+        if is_inbox && !done {
+            self.set_number(LISTENING_KEY, started - OVERLAP_MS)?;
+        }
         self.set_number(&done_key, 1)?;
-        if schedule.part == Part::Conversations(Category::Primary) {
+        if is_inbox {
             void_core::status!(
                 "[linkedin:{}] backfill complete, listening for new messages",
                 self.connection_id
@@ -1231,11 +1236,15 @@ impl Walk<'_> {
             }
         }
 
-        // What was read in vain comes last, only if nothing else was read, and
-        // like the history without delaying new messages.
+        // What was read in vain comes last: only if nothing else was read, once
+        // the history is, and without delaying new messages.
         let mut has_read = newer || rewind;
         for again in [false, true] {
-            if again && (has_read || !self.client.has_spare_reads().await) {
+            if again
+                && (has_read
+                    || self.is_history_under_way()?
+                    || !self.client.has_spare_reads().await)
+            {
                 break;
             }
             // Most recent first.
@@ -1272,17 +1281,21 @@ impl Walk<'_> {
         if let Some(since) = self.number(LISTENING_KEY)? {
             return Ok(since);
         }
+        // Synced by a version that did not keep it.
         let mut marks = Vec::new();
         for schedule in &SCHEDULE {
             if matches!(schedule.part, Part::Conversations(_)) {
                 marks.extend(self.number(&format!("{}_after_ms", schedule.key))?);
             }
         }
-        let Some(first) = marks.into_iter().min() else {
-            return Ok(days_ago(1));
-        };
-        self.set_number(LISTENING_KEY, first)?;
-        Ok(first)
+        let since = marks.into_iter().min().unwrap_or_else(|| days_ago(1));
+        if self
+            .number(&format!("{}_backfill_done", SCHEDULE[0].key))?
+            .is_some()
+        {
+            self.set_number(LISTENING_KEY, since)?;
+        }
+        Ok(since)
     }
 
     /// Whether the walks read a conversation void does not know when they see
@@ -1297,6 +1310,13 @@ impl Walk<'_> {
         let stored = self.db.get_sync_state(self.connection_id, &key)?;
         let rests = stored.and_then(|json| serde_json::from_str(&json).ok());
         Ok(rests.unwrap_or_default())
+    }
+
+    fn is_history_under_way(&self) -> anyhow::Result<bool> {
+        let pass = self
+            .db
+            .get_sync_state(self.connection_id, native_history::PASS_KEY)?;
+        Ok(pass.is_some())
     }
 
     /// Whether a conversation was not read back to `oldest`.

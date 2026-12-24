@@ -27,8 +27,9 @@ use crate::clock::simulated;
 use crate::error::LinkedInError;
 use crate::voyager::{Limits, Me, Session, VoyagerClient};
 
-/// Run each time. Those that found a defect are listed on their own.
-const SEEDS: std::ops::Range<u64> = 0..8;
+/// Played each time: between them, they fail without any of the fixes that
+/// this test led to.
+const SEEDS: [u64; 6] = [0, 4, 10, 42, 49, 332];
 
 const MINUTE_MS: i64 = 60 * 1000;
 const START: i64 = 1_760_000_000_000;
@@ -1061,13 +1062,13 @@ fn play(seeds: Vec<u64>) -> Vec<(u64, Told)> {
 #[test]
 fn the_sync_keeps_its_promises() {
     let range = std::env::var("MODEL_SEEDS").ok();
-    let range = range.map_or(SEEDS, |range| {
+    let seeds = range.map_or(SEEDS.to_vec(), |range| {
         let (from, to) = range.split_once("..").expect("MODEL_SEEDS=0..100");
-        from.parse().unwrap()..to.parse().unwrap()
+        (from.parse().unwrap()..to.parse().unwrap()).collect()
     });
     let show = std::env::var_os("MODEL_TRACE").is_some();
     let mut wrong = Vec::new();
-    for (seed, told) in play(range.collect()) {
+    for (seed, told) in play(seeds) {
         if show {
             println!("{}", told.trace.join("\n"));
         }
