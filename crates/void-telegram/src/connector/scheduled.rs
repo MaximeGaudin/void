@@ -211,10 +211,20 @@ const QUIET: Duration = Duration::from_secs(10);
 pub(crate) struct CatchUp {
     done: AtomicBool,
     last_late: Mutex<Option<Instant>>,
+    /// The stream is not being read, after an error or while a late message is
+    /// stored: more of them may wait in it.
+    behind: AtomicBool,
 }
 
 impl CatchUp {
+    fn late(&self) {
+        *self.last_late.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
     fn is_quiet(&self) -> bool {
+        if self.behind.load(Ordering::SeqCst) {
+            return false;
+        }
         let last = *self.last_late.lock().unwrap_or_else(|e| e.into_inner());
         last.is_none_or(|at| at.elapsed() >= QUIET)
     }
@@ -323,18 +333,19 @@ where
     type Update = S::Update;
 
     async fn next_update(&mut self) -> Result<Self::Update, InvocationError> {
+        if self.state.behind.load(Ordering::SeqCst) {
+            // What it missed starts to come now.
+            self.state.late();
+            self.state.behind.store(false, Ordering::SeqCst);
+        }
         let next = self.source.next_update().await;
         match &next {
             Ok(update) if S::is_late(update) => {
-                let mut last = self
-                    .state
-                    .last_late
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *last = Some(Instant::now());
+                self.state.behind.store(true, Ordering::SeqCst);
             }
             Ok(_) => {}
             Err(_) => {
+                self.state.behind.store(true, Ordering::SeqCst);
                 self.state.done.store(false, Ordering::SeqCst);
                 void_core::sync::missed_something(self.db, self.connection_id);
             }
@@ -543,5 +554,37 @@ mod tests {
         assert!(state.is_quiet());
         watched.next_update().await.unwrap();
         assert!(!state.is_quiet());
+    }
+
+    /// R5-2: after some errors the stream is read again up to a minute later,
+    /// while Telegram already answers. Nor is it read while a late message is
+    /// stored, which can take a request.
+    #[tokio::test(start_paused = true)]
+    async fn not_caught_up_while_the_stream_is_not_read() {
+        use super::super::update_loop::tests::FakeSource;
+        let state = CatchUp::default();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let telegram = Fake::new(true);
+        let lost = Err(InvocationError::Dropped("network"));
+        let mut watched = Watched {
+            source: FakeSource::new(vec![lost, Ok(1)]),
+            state: &state,
+            db: &db,
+            connection_id: "tg",
+        };
+        let story = async {
+            for _ in 0..2 {
+                let _ = watched.next_update().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                assert!(!telegram.told());
+            }
+            let rest = tokio::time::timeout(Duration::from_secs(60), watched.next_update());
+            assert!(rest.await.is_err(), "nothing more comes");
+            assert!(telegram.told());
+        };
+        tokio::select! {
+            () = state.run(&telegram) => unreachable!(),
+            () = story => {}
+        }
     }
 }
