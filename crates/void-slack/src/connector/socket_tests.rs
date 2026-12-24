@@ -578,3 +578,50 @@ async fn a_partial_pass_belongs_to_the_connection_of_the_full_one() {
     connector.scope_next_pass(false);
     assert_eq!(connector.pass_session(), connector.caught_up.session());
 }
+
+/// R4-CH-9: a conversation that fails for some minutes is read in the end,
+/// without a new connection of the socket.
+#[tokio::test]
+async fn what_failed_several_times_is_still_read_later() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let history = |body: serde_json::Value| {
+        Mock::given(path("/conversations.history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+    };
+    history(serde_json::json!({"ok": false, "error": "team_access_not_granted"}))
+        .up_to_n_times(6)
+        .mount(&server)
+        .await;
+    history(serde_json::json!({"ok": true, "messages": []}))
+        .mount(&server)
+        .await;
+    let ws = start_ws_server(|_| vec![r#"{"type":"hello"}"#.to_string()]).await;
+    mount_connections_open(&server, &ws.url).await;
+    let db = Database::open_in_memory().unwrap();
+    let mut connector = test_connector(&server.uri());
+    connector.socket_timing = super::socket_mode::SocketTiming {
+        history_retry: Duration::from_millis(20),
+        history_retry_max: Duration::from_millis(20),
+        history_slow_retry: Duration::from_millis(50),
+        ..quick()
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let check = async {
+        let known = || {
+            let at = db.get_sync_state("test-slack", "caught_up_at").unwrap();
+            at.is_some_and(|at| !at.is_empty())
+        };
+        for _ in 0..200 {
+            if known() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let known = known();
+        cancel.cancel();
+        assert!(known, "never read again");
+    };
+    let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
+    result.unwrap();
+}
