@@ -120,7 +120,11 @@ impl EventSink {
             }
             Event::Disconnected(_)
             | Event::OfflineSyncPreview(_)
-            | Event::OfflineSyncCompleted(_) => self.follow_stream(&event).await,
+            | Event::OfflineSyncCompleted(_) => {
+                if !self.follow_stream(&event).await {
+                    return;
+                }
+            }
             Event::SelfPushNameUpdated(_) => {
                 // wa-rs may call set_available after pushname sync; beat that race.
                 schedule_unavailable(Arc::clone(&client));
@@ -153,12 +157,18 @@ impl EventSink {
 
     /// Say whether the store has every message. After some errors wa-rs opens
     /// a new stream without [`Event::Disconnected`]: only the beginning of its
-    /// offline sync tells.
-    async fn follow_stream(&self, event: &Event) {
-        let Some(db) = self.db.as_deref() else { return };
+    /// offline sync tells. Returns whether the event is about the stream that
+    /// is open.
+    async fn follow_stream(&self, event: &Event) -> bool {
+        let Some(db) = self.db.as_deref() else {
+            return true;
+        };
         match event {
             Event::Disconnected(_) => self.streams().lost += 1,
-            Event::OfflineSyncPreview(_) => self.streams().announced = Some(Instant::now()),
+            Event::OfflineSyncPreview(_) => {
+                self.live.store(false, Ordering::Relaxed);
+                self.streams().announced = Some(Instant::now());
+            }
             Event::OfflineSyncCompleted(_) => {
                 let (lost, ended) = (self.streams().lost, Instant::now());
                 let as_of = chrono::Utc::now().timestamp();
@@ -172,11 +182,12 @@ impl EventSink {
                 if is_same {
                     void_core::sync::caught_up(db, &self.config_id, as_of);
                 }
-                return;
+                return is_same;
             }
-            _ => return,
+            _ => return true,
         }
         void_core::sync::missed_something(db, &self.config_id);
+        true
     }
 
     /// Whether `msg` deletes a message its sender did not write: allowed to
@@ -366,6 +377,13 @@ mod tests {
     /// The events of `story`, each after a number of milliseconds, handled as
     /// wa-rs does: by a task each. Then whether the store has every message.
     async fn knows_everything(story: Vec<(u64, Event)>) -> bool {
+        let (known, live) = after(story).await;
+        // R5-6: a receipt that waited is not taken for one of now.
+        assert_eq!(live, known);
+        known
+    }
+
+    async fn after(story: Vec<(u64, Event)>) -> (bool, bool) {
         let db = Arc::new(Database::open_in_memory().unwrap());
         let store = Some(Arc::clone(&db));
         let sink = EventSink::new("c", store, Default::default(), Default::default(), None);
@@ -374,15 +392,18 @@ mod tests {
         for (after, event) in story {
             tokio::time::sleep(Duration::from_millis(after)).await;
             let sink = Arc::clone(&sink);
-            tasks.push(tokio::spawn(
-                async move { sink.follow_stream(&event).await },
-            ));
+            tasks.push(tokio::spawn(async move {
+                if sink.follow_stream(&event).await {
+                    sink.store(&event, false).await;
+                }
+            }));
         }
         for task in tasks {
             task.await.unwrap();
         }
         let at = db.get_sync_state("c", "caught_up_at").unwrap();
-        at.is_some_and(|at| !at.is_empty())
+        let known = at.is_some_and(|at| !at.is_empty());
+        (known, sink.live.load(Ordering::Relaxed))
     }
 
     /// R4-CH-7: what an earlier stream had read says nothing of the next one.
