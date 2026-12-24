@@ -642,6 +642,15 @@ impl Memory {
         self.trouble.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether a conversation left alone for now may have new messages. One
+    /// that was not tried since it could be is not in the lists any more.
+    fn has_failing(&self) -> bool {
+        let now = now_ms();
+        self.trouble()
+            .values()
+            .any(|(times, until)| *times >= TOO_MANY_FAILURES && until + DAY_MS > now)
+    }
+
     /// Count the failures of a walk. Returns whether there is one to make up
     /// for at the next poll.
     pub(super) fn count(&self, failures: &Failures) -> bool {
@@ -703,7 +712,12 @@ impl Walk<'_> {
         for schedule in &SCHEDULE {
             let now = now_ms();
             let next_key = format!("{}_next_ms", schedule.key);
+            let is_list = matches!(schedule.part, Part::Conversations(_));
+            // Kept until the list is read: it is not at each poll.
+            let failed_key = format!("{}_failed", schedule.key);
+            let had_failed = is_list && self.number(&failed_key)? == Some(1);
             if schedule.every_ms > 0 && self.number(&next_key)?.is_some_and(|next| next > now) {
+                all_read &= !had_failed;
                 continue;
             }
             let result = self.poll_part(schedule, backfill_days).await;
@@ -711,8 +725,11 @@ impl Walk<'_> {
                 let read = matches!(result, Ok(true));
                 self.memory.inbox_read.store(read, Ordering::Relaxed);
             }
-            if matches!(schedule.part, Part::Conversations(_)) {
-                all_read &= !matches!(result, Ok(false));
+            if is_list {
+                all_read &= matches!(result, Ok(true));
+                if had_failed != result.is_err() {
+                    self.set_number(&failed_key, i64::from(result.is_err()))?;
+                }
             }
             let wait = match &result {
                 Ok(true) => schedule.every_ms,
@@ -736,7 +753,11 @@ impl Walk<'_> {
                         self.connection_id,
                         schedule.what
                     );
-                    schedule.every_ms.min(2 * HOUR_MS)
+                    match is_list && !had_failed {
+                        // `--unless-reply` messages wait for it.
+                        true => 0,
+                        false => schedule.every_ms.min(2 * HOUR_MS),
+                    }
                 }
                 Err(_) => {
                     void_core::sync::missed_something(self.db, self.connection_id);
@@ -752,7 +773,7 @@ impl Walk<'_> {
             }
         }
         self.listening_since()?;
-        if all_read {
+        if all_read && !self.memory.has_failing() {
             void_core::sync::caught_up(self.db, self.connection_id);
         } else {
             void_core::sync::missed_something(self.db, self.connection_id);
@@ -2800,6 +2821,44 @@ pub(super) mod tests {
         }
         let ok = db.find_message_by_external_id("li", "linkedin_li_m-2-ok");
         assert!(ok.unwrap().is_some());
+        assert!(!knows_everything(&db), "2-bad may have a reply");
+    }
+
+    fn knows_everything(db: &Database) -> bool {
+        let at = db.get_sync_state("li", "caught_up_at").unwrap();
+        at.is_some_and(|at| !at.is_empty())
+    }
+
+    /// R4-CH-11: a reply can be in a list that could not be read, also during
+    /// the polls that do not ask for it.
+    #[tokio::test]
+    async fn a_list_that_failed_may_hide_a_reply() {
+        let server = MockServer::start().await;
+        let empty = json!({"data": {"messengerConversationsByCategoryQuery": {"elements": []}}});
+        Mock::given(category_is("SECONDARY_INBOX"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(query_param_contains("queryId", "messengerConversations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty))
+            .mount(&server)
+            .await;
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        let next = "linkedin_native_other_next_ms";
+        db.set_sync_state("li", next, "0").unwrap();
+        let client = client(&server, 100);
+        let walk = walk(&client, &db);
+        // It is asked for again at once, then left alone for two hours.
+        for _ in 0..3 {
+            walk.poll(15).await.unwrap();
+            assert!(!knows_everything(&db));
+        }
+        db.set_sync_state("li", next, "0").unwrap();
+        walk.poll(15).await.unwrap();
+        assert!(knows_everything(&db));
     }
 
     #[tokio::test]
