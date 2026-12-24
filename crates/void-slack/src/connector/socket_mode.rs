@@ -178,7 +178,7 @@ impl SlackConnector {
             if work.repair.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 self.repair_event_subscriptions().await;
             }
-            let session = self.caught_up.session();
+            let session = self.pass_session();
             let retry = match self.history_pass(db, starting).await {
                 Ok(0) => {
                     self.caught_up.read_all(db, &self.connection_id, session);

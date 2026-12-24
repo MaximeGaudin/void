@@ -53,6 +53,8 @@ pub(crate) struct PassScope {
     only: Vec<String>,
     /// Ids of those that the last pass could not read.
     unread: Vec<String>,
+    /// The connection of the socket when everything was last read.
+    session: Option<u64>,
 }
 
 /// The start of the window to read for a cursor.
@@ -81,6 +83,17 @@ impl SlackConnector {
         let mut scope = self.pass_scope();
         let unread = std::mem::take(&mut scope.unread);
         scope.only = if unread_only { unread } else { Vec::new() };
+    }
+
+    /// The connection of the socket whose events, with the pass that starts
+    /// now, make up everything. A pass over a few conversations only completes
+    /// the one before: the socket must not have changed since.
+    pub(crate) fn pass_session(&self) -> Option<u64> {
+        let mut scope = self.pass_scope();
+        if scope.only.is_empty() {
+            scope.session = self.caught_up.session();
+        }
+        scope.session
     }
 
     /// Start of the 7-day backfill window, in Unix seconds.

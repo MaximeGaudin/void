@@ -556,3 +556,25 @@ async fn a_socket_dropped_at_once_is_reopened_more_and_more_slowly() {
     let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
     result.unwrap();
 }
+
+/// R4-CH-8: the socket was replaced before a pass over what was left to read:
+/// the other conversations have to be read again.
+#[tokio::test]
+async fn a_partial_pass_belongs_to_the_connection_of_the_full_one() {
+    let server = MockServer::start().await;
+    mount_users_and_channels(&server, vec![channel_json("C1", "one")]).await;
+    let connector = test_connector(&server.uri());
+    let db = Database::open_in_memory().unwrap();
+    connector.caught_up.connected();
+    let first = connector.pass_session();
+    assert_eq!(first, connector.caught_up.session());
+    // No history is mounted: C1 cannot be read.
+    assert_eq!(connector.history_pass(&db, false).await.unwrap(), 1);
+
+    connector.caught_up.disconnected(&db, "test-slack");
+    connector.caught_up.connected();
+    connector.scope_next_pass(true);
+    assert_eq!(connector.pass_session(), first);
+    connector.scope_next_pass(false);
+    assert_eq!(connector.pass_session(), connector.caught_up.session());
+}
