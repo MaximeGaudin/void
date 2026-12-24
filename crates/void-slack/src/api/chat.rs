@@ -148,6 +148,44 @@ impl SlackApiClient {
         Ok(result)
     }
 
+    /// The messages scheduled with this token. Slack leaves out those written
+    /// in its own apps ("This method will not return messages scheduled via
+    /// the UI").
+    pub async fn chat_scheduled_messages(&self) -> Result<Vec<ScheduledMessage>, SlackError> {
+        let url = format!("{}/chat.scheduledMessages.list", self.base_url);
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut params = vec![("limit", "100".to_string())];
+            params.extend(cursor.take().map(|c| ("cursor", c)));
+            let page: ScheduledMessagesResponse = self
+                .get_with_retry(&url, &params, "chat.scheduledMessages.list")
+                .await?;
+            all.extend(page.scheduled_messages);
+            cursor = page
+                .response_metadata
+                .and_then(|m| m.next_cursor)
+                .filter(|c| !c.is_empty());
+            if cursor.is_none() {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// Slack refuses it within a minute of the time of the message.
+    pub async fn chat_delete_scheduled_message(
+        &self,
+        channel: &str,
+        id: &str,
+    ) -> Result<(), SlackError> {
+        debug!(channel, id, "slack: chat.deleteScheduledMessage");
+        let body = serde_json::json!({ "channel": channel, "scheduled_message_id": id });
+        let url = format!("{}/chat.deleteScheduledMessage", self.base_url);
+        self.post_with_retry::<serde_json::Value>(&url, &body, "chat.deleteScheduledMessage")
+            .await
+            .map(drop)
+    }
+
     /// Returns whether something changed: `false` when Slack answers that the
     /// user had already reacted with this emoji.
     pub async fn reactions_add(

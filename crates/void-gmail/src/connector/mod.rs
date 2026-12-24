@@ -8,6 +8,8 @@ mod sync;
 mod unsubscribe;
 
 #[cfg(test)]
+mod scheduled_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_draft_send;

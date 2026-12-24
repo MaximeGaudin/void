@@ -18,6 +18,7 @@ use void_core::models::{
 };
 use void_core::poll::{fatal, run_polling, PollHealth, PollOutcome, PollSpec};
 use void_core::remote_changes::{drain, ApplyChange};
+use void_core::scheduled::SendFailure;
 
 use super::changes::FromCookies;
 use super::{invitations, native_history, native_invitations, native_posts};
@@ -255,6 +256,10 @@ impl Connector for NativeLinkedInConnector {
         let quote = quote(&self.connection_id, quoted)?;
         self.send(Recipient::Conversation(id), &content, Some(quote))
             .await
+    }
+
+    fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
+        super::send::failure(error)
     }
 
     fn deferred_reactions(&self, conversation: &str) -> anyhow::Result<Box<dyn ApplyChange>> {
@@ -694,6 +699,7 @@ pub(super) struct Walk<'a> {
 
 impl Walk<'_> {
     pub(super) async fn poll(&self, backfill_days: u64) -> anyhow::Result<()> {
+        let mut all_read = true;
         for schedule in &SCHEDULE {
             let now = now_ms();
             let next_key = format!("{}_next_ms", schedule.key);
@@ -704,6 +710,9 @@ impl Walk<'_> {
             if schedule.part == Part::Conversations(Category::Primary) {
                 let read = matches!(result, Ok(true));
                 self.memory.inbox_read.store(read, Ordering::Relaxed);
+            }
+            if matches!(schedule.part, Part::Conversations(_)) {
+                all_read &= !matches!(result, Ok(false));
             }
             let wait = match &result {
                 Ok(true) => schedule.every_ms,
@@ -729,7 +738,10 @@ impl Walk<'_> {
                     );
                     schedule.every_ms.min(2 * HOUR_MS)
                 }
-                Err(_) => return result.map(|_| ()),
+                Err(_) => {
+                    void_core::sync::missed_something(self.db, self.connection_id);
+                    return result.map(|_| ());
+                }
             };
             if schedule.every_ms > 0 {
                 self.set_number(&next_key, now + wait)?;
@@ -740,6 +752,11 @@ impl Walk<'_> {
             }
         }
         self.listening_since()?;
+        if all_read {
+            void_core::sync::caught_up(self.db, self.connection_id);
+        } else {
+            void_core::sync::missed_something(self.db, self.connection_id);
+        }
         // History, not news.
         void_core::hooks::without_hooks(native_history::run(self, backfill_days)).await
     }

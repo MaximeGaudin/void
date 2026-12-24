@@ -7,6 +7,7 @@ use void_core::models::{AttachedFile, MessageContent};
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 use void_core::read_state::ReadRequest;
+use void_core::scheduled::{OpError, ScheduleOp, ScheduleReply};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcRequest {
@@ -66,6 +67,14 @@ pub enum RpcMethod {
     Delete {
         #[serde(flatten)]
         request: DeleteRequest,
+    },
+    /// Send a scheduled message of the daemon's store now.
+    SendScheduled {
+        id: String,
+    },
+    /// Something to do with the messages the service itself holds.
+    Scheduling {
+        op: ScheduleOp,
     },
     DownloadMedia {
         #[serde(flatten)]
@@ -206,14 +215,36 @@ pub enum RpcResponseBody {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcResult {
-    MessageId { message_id: String },
-    Reacted { change: Option<ReactionChange> },
-    Marked { warning: Option<String> },
-    Members { members: Vec<Member> },
-    Edited { edited: EditedMessage },
+    MessageId {
+        message_id: String,
+    },
+    Reacted {
+        change: Option<ReactionChange>,
+    },
+    Edited {
+        edited: EditedMessage,
+    },
+    Marked {
+        warning: Option<String>,
+    },
+    Members {
+        members: Vec<Member>,
+    },
     Deleted,
-    MediaBytes { data_base64: String },
-    FileWritten { path: String, bytes: u64 },
+    /// How it went is in the store, unless the service `held` it back.
+    ScheduledTried {
+        held: Option<OpError>,
+    },
+    Scheduling {
+        result: Result<ScheduleReply, OpError>,
+    },
+    MediaBytes {
+        data_base64: String,
+    },
+    FileWritten {
+        path: String,
+        bytes: u64,
+    },
 }
 
 impl RpcRequest {

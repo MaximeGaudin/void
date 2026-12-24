@@ -86,6 +86,10 @@ pub(super) async fn run_sync(
         if !result.as_ref().is_err_and(|e| e.is::<FatalPollError>()) {
             make_waiting_changes(client, account_id, db, connection_id).await;
         }
+        match &result {
+            Ok(()) if !ctx.cancel.is_cancelled() => void_core::sync::caught_up(db, connection_id),
+            _ => void_core::sync::missed_something(db, connection_id),
+        }
         result?;
         Ok(PollOutcome::Continue)
     })

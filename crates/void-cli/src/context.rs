@@ -293,6 +293,8 @@ pub(crate) fn runs_with_local_cache(command: &crate::Command) -> bool {
         Command::Setup(_)
         | Command::Send(_)
         | Command::Reply(_)
+        // Asks the services, and writes what they say.
+        | Command::Scheduled(_)
         | Command::React(_)
         | Command::Edit(_)
         | Command::Delete(_)

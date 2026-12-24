@@ -94,9 +94,11 @@ async fn run_sync_with(
         match result {
             Ok(_) => {
                 failures.store(0, std::sync::atomic::Ordering::SeqCst);
+                void_core::sync::caught_up(db, connection_id);
                 Ok(())
             }
             Err(e) => {
+                void_core::sync::missed_something(db, connection_id);
                 let n = failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 if n >= max_failures {
                     Err(poll::fatal(e.context(format!(

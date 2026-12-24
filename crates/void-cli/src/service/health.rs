@@ -33,6 +33,9 @@ pub struct ConnectionHealth {
     /// See [`last_poll`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_poll: Option<PollStatus>,
+    /// Messages to send later, and those that did not leave.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<super::scheduled::ScheduledSummary>,
 }
 
 /// How the polls of a connection go, as the daemon saved it. `None` for a
@@ -266,6 +269,8 @@ pub async fn check_connections(
     }
     let daemon_running = void_core::sync::daemon_running(store_path);
     let now = chrono::Utc::now().timestamp();
+    let scheduled = db.map(|db| super::scheduled::current(db, cfg));
+    let scheduled = scheduled.unwrap_or_default();
     let health = |(conn, outcome): (&ConnectionConfig, Option<Outcome>)| {
         let outcome = outcome.unwrap_or_else(|| Outcome::bad("ERROR", "check panicked"));
         ConnectionHealth {
@@ -283,6 +288,7 @@ pub async fn check_connections(
             push: push_health(conn, db, daemon_running, now).map(|p| p.text),
             remote_changes: db.and_then(|db| waiting_changes(db, &conn.id)),
             last_poll: db.and_then(|db| last_poll(db, &conn.id)),
+            scheduled: super::scheduled::summary(&scheduled, &conn.id),
         }
     };
     cfg.connections.iter().zip(outcomes).map(health).collect()

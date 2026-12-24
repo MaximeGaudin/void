@@ -105,6 +105,11 @@ impl<'a> GapWatch<'a> {
         }
     }
 
+    /// Whether messages that Telegram did not send may be missing.
+    pub(crate) fn is_open(&self) -> bool {
+        self.pending().is_some()
+    }
+
     fn pending(&self) -> Option<(i64, i64)> {
         let value = self
             .db

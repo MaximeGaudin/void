@@ -528,3 +528,17 @@ fn an_attachment_path_is_absolute_and_names_an_existing_file() {
         "a directory"
     );
 }
+
+#[test]
+fn only_apple_script_errors_that_prove_it_mean_not_sent() {
+    use super::send::proven;
+    use void_core::scheduled::{common_failure, SendFailure};
+    let failed = |code: &str| {
+        let text = format!("osascript failed (exit status: 1): execution error: x. ({code})");
+        common_failure(&proven(anyhow::anyhow!(text)))
+    };
+    let later = SendFailure::NotSent { retry_in: None };
+    assert_eq!(failed("-1743"), later, "macOS does not allow it");
+    assert_eq!(failed("-1728"), SendFailure::Refused, "no such chat");
+    assert_eq!(failed("-1712"), SendFailure::Unknown, "timed out");
+}

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -18,21 +19,25 @@ pub struct SyncEngine {
     configured: Vec<String>,
     /// See [`Self::with_unhealthy`].
     unhealthy: HashSet<String>,
+    store_path: PathBuf,
+    scheduled_max_late: Duration,
 }
 
 /// Ids of the connectors whose health check has not passed yet.
-type Unhealthy = Arc<Mutex<HashSet<String>>>;
+pub(super) type Unhealthy = Arc<Mutex<HashSet<String>>>;
 
 /// Longest health check of a connector that failed the previous one.
 const HEALTH_CHECK_LIMIT: Duration = Duration::from_secs(30);
 
 impl SyncEngine {
-    pub fn new(connectors: Vec<Arc<dyn Connector>>, db: Arc<Database>) -> Self {
+    pub fn new(connectors: Vec<Arc<dyn Connector>>, db: Arc<Database>, store_path: &Path) -> Self {
         Self {
             connectors,
             db,
             configured: Vec::new(),
             unhealthy: HashSet::new(),
+            store_path: store_path.to_path_buf(),
+            scheduled_max_late: Duration::from_secs(3600),
         }
     }
 
@@ -47,6 +52,12 @@ impl SyncEngine {
     /// their snoozes wait until they are.
     pub fn with_configured(mut self, ids: Vec<String>) -> Self {
         self.configured = ids;
+        self
+    }
+
+    /// How late a scheduled message may still leave (default: one hour).
+    pub fn with_scheduled_max_late(mut self, max_late: Duration) -> Self {
+        self.scheduled_max_late = max_late;
         self
     }
 
@@ -87,6 +98,15 @@ impl SyncEngine {
             cancel.clone(),
             || chrono::Utc::now().timestamp(),
         ));
+        let sender = super::scheduled::Sender {
+            db: Arc::clone(&self.db),
+            connectors: self.connectors.clone(),
+            store: self.store_path.clone(),
+            max_late: i64::try_from(self.scheduled_max_late.as_secs()).unwrap_or(i64::MAX),
+            clock: crate::remote_changes::unix_now,
+            unhealthy: Arc::clone(&unhealthy),
+        }
+        .start(cancel.clone());
         for conn in &self.connectors {
             let db = Arc::clone(&self.db);
             let cancel = cancel.clone();
@@ -106,6 +126,7 @@ impl SyncEngine {
         // Without connectors, snoozes still end.
         cancel.cancelled().await;
         wake_loop.abort();
+        sender.await.ok();
 
         info!("all syncs stopped");
     }
@@ -115,7 +136,7 @@ impl SyncEngine {
 /// `void sync status`.
 pub const SUPERVISOR_STATUS_KEY: &str = "supervisor_status";
 
-fn lock(unhealthy: &Unhealthy) -> MutexGuard<'_, HashSet<String>> {
+pub(super) fn lock(unhealthy: &Unhealthy) -> MutexGuard<'_, HashSet<String>> {
     unhealthy.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -156,6 +177,7 @@ async fn supervise_connector(
             let unhealthy = Arc::clone(&unhealthy);
             async move {
                 let id = conn.connection_id();
+                super::missed_something(&db, id);
                 if lock(&unhealthy).contains(id) {
                     // Stopping does not wait for the network.
                     match cancel

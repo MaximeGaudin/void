@@ -72,6 +72,7 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
     if args.clear {
         let db_path = store_path.join("void.db");
         if db_path.exists() {
+            ensure_nothing_scheduled(&db_path)?;
             std::fs::remove_file(&db_path)?;
             eprintln!("Database cleared: {}", db_path.display());
             info!(path = %db_path.display(), "database cleared");
@@ -119,6 +120,24 @@ pub async fn run(args: &SyncArgs) -> anyhow::Result<()> {
         on_ready: Box::new(super::daemon::signal_ready),
     })
     .await
+}
+
+/// The messages void keeps are only in the store: with it gone, they would
+/// never leave, and nobody would know. A store that cannot be read may be
+/// cleared, that is what `--clear` is for.
+fn ensure_nothing_scheduled(db_path: &Path) -> anyhow::Result<()> {
+    let rows = Database::open(db_path).and_then(|db| db.list_scheduled(false));
+    let waiting = rows
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.held_by == void_core::db::HeldBy::Void && !row.status.is_problem());
+    let waiting = waiting.count();
+    anyhow::ensure!(
+        waiting == 0,
+        "{waiting} scheduled message(s) would be lost and never leave. Send or cancel them first: \
+         see `void scheduled list`"
+    );
+    Ok(())
 }
 
 fn clear_connector(
@@ -301,9 +320,10 @@ async fn build_generation(
     filter: Option<&[String]>,
     factory: &dyn ConnectorFactory,
     store_path: &Path,
-    db: &Database,
+    db: &Arc<Database>,
 ) -> Generation {
-    let rpc = WhatsAppRpcServer::new(store_path);
+    let max_late = crate::service::scheduled::max_late(cfg);
+    let rpc = WhatsAppRpcServer::new(store_path).with_scheduled(Arc::clone(db), max_late);
     let mut connectors: Vec<Arc<dyn Connector>> = Vec::new();
     let mut unhealthy = HashSet::new();
     let mut problems = Vec::new();
@@ -478,9 +498,14 @@ pub(super) async fn run_daemon(p: DaemonParams) -> anyhow::Result<()> {
             warn!("no usable connector in config.toml, waiting for a change");
         }
         let ids = running_cfg.connections.iter().map(|c| c.id.clone());
-        let engine = SyncEngine::new(gen.connectors, Arc::clone(&db))
+        let max_late = running_cfg
+            .sync
+            .scheduled_max_late_minutes()
+            .saturating_mul(60);
+        let engine = SyncEngine::new(gen.connectors, Arc::clone(&db), &store_path)
             .with_configured(ids.collect())
-            .with_unhealthy(gen.unhealthy);
+            .with_unhealthy(gen.unhealthy)
+            .with_scheduled_max_late(std::time::Duration::from_secs(max_late));
         engine.run_supervised(gen_cancel.clone(), &lock).await;
         gen_cancel.cancel();
         if let Some(task) = rpc_task {

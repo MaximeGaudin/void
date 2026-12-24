@@ -247,6 +247,7 @@ pub const SYNC_DEFAULTS: &[(&str, u64)] = &[
     ("linkedin_full_comment_walk_hours", 6),
     ("github_poll_interval_secs", 120),
     ("retention_days", 15),
+    ("scheduled_max_late_minutes", 60),
 ];
 
 fn sync_default(key: &str) -> u64 {
@@ -313,6 +314,12 @@ impl SyncConfig {
     /// Missing key uses the default (15). Saved messages (`is_saved`) are kept.
     pub fn retention_days(&self) -> u64 {
         self.u64_or_default("retention_days")
+    }
+
+    /// How late a scheduled message may still leave, in minutes (default 60):
+    /// after that, void does not send it and says so.
+    pub fn scheduled_max_late_minutes(&self) -> u64 {
+        self.u64_or_default("scheduled_max_late_minutes")
     }
 
     fn u64_or_default(&self, key: &str) -> u64 {

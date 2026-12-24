@@ -41,6 +41,7 @@ linkedin_poll_interval_secs = 1800
 linkedin_backfill_days = 15
 linkedin_full_comment_walk_hours = 6
 retention_days = 15
+scheduled_max_late_minutes = 60
 github_poll_interval_secs = 120
 circleback_poll_interval_secs = 900
 googlenews_poll_interval_secs = 3600
@@ -142,6 +143,7 @@ An interval below 10 seconds (including `0`) is raised to 10 seconds, with a war
 | `linkedin_backfill_days` | 15 (raising it later reads the missing period; messages older than `retention_days` are then deleted by the daily cleanup) |
 | `linkedin_full_comment_walk_hours` | 6 (a LinkedIn post whose comment count did not change is not re-read between two full walks; `0` re-reads every post on every poll) |
 | `retention_days` | 15 |
+| `scheduled_max_late_minutes` | 60 (how late a [scheduled message](commands.md#scheduled-messages) that void holds may leave; after that it is `missed`. `0`: not even a minute, so a short restart is enough to miss one) |
 | `github_poll_interval_secs` | 120 (GitHub's `X-Poll-Interval` wins when it is longer) |
 | `circleback_poll_interval_secs` | 900 |
 | `googlenews_poll_interval_secs` | 3600 |
@@ -154,7 +156,7 @@ and `void doctor` shows each connection's last successful poll, and the last err
 
 ## `[hooks]`
 
-What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void gmail draft send`, `void slack forward`, `void slack schedule`, `void edit` (and `void slack edit`), `void delete`, `void telegram forward`, `void linkedin invitations accept` and `ignore`, `void calendar create --attendees`, `void calendar update`, `void calendar delete` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` works. A hook can narrow these settings, and send to the recipients it lists, with its own [`[permissions]`](hooks.md#permissions), which can also let it [delete messages you sent](hooks.md#deleting-sent-messages) or [answer LinkedIn invitations](hooks.md#sorting-linkedin-invitations) unless `allow_send = false` here. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
+What agents spawned by [hooks](hooks.md) may do. Hook agents read untrusted inbound messages, so by default they cannot send: `void send`, `void reply`, `void forward`, `void gmail forward`, `void gmail draft send`, `void slack forward`, `void slack schedule`, `void edit` (and `void slack edit`), `void scheduled edit`, `send` and `cancel`, `void delete`, `void telegram forward`, `void linkedin invitations accept` and `ignore`, `void calendar create --attendees`, `void calendar update`, `void calendar delete` and `void calendar respond --comment` (Google e-mails the guests) (and the MCP tools of the same name) fail when the `VOID_HOOK` environment variable, which void sets on every hook agent, is present. `void gmail draft create` works. A hook can narrow these settings, and send to the recipients it lists, with its own [`[permissions]`](hooks.md#permissions), which can also let it [delete messages you sent](hooks.md#deleting-sent-messages) or [answer LinkedIn invitations](hooks.md#sorting-linkedin-invitations) unless `allow_send = false` here. See [Security: hooks and sending](hooks.md#security-hooks-and-sending).
 
 | Field | Default | Description |
 |-------|---------|-------------|

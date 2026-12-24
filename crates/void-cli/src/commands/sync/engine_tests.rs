@@ -431,7 +431,7 @@ async fn running_connections_are_served_over_rpc() {
     let factory = MockFactory {
         events: Events::default(),
     };
-    let db = Database::open_in_memory().unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
     let gen = build_generation(&cfg, None, &factory, dir.path(), &db).await;
     let listening = gen.rpc.listening();
     let cancel = CancellationToken::new();
@@ -539,4 +539,34 @@ async fn stop_while_connectors_are_rebuilt() {
         .expect("the daemon stops")
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn clear_refuses_to_lose_a_message_void_has_to_send() {
+    use void_core::db::{HeldBy, NewScheduled};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    let db = Database::open(&path).unwrap();
+    assert!(ensure_nothing_scheduled(&path).is_ok());
+    let new = NewScheduled {
+        id: "sch_1".into(),
+        connection_id: "wa".into(),
+        connector: "whatsapp".into(),
+        conversation_id: None,
+        target: "x".into(),
+        reply_to: None,
+        in_thread: false,
+        reply_address: None,
+        names: Vec::new(),
+        content: void_core::scheduled::ScheduledContent::text_only("hello"),
+        held_by: HeldBy::Void,
+        service_id: None,
+        unless_reply: false,
+        send_at: 2_000,
+    };
+    db.insert_scheduled(&new, 1_000).unwrap();
+    let error = ensure_nothing_scheduled(&path).unwrap_err().to_string();
+    assert!(error.contains("would be lost"), "{error}");
+    db.cancel_scheduled("sch_1", 1_001).unwrap();
+    assert!(ensure_nothing_scheduled(&path).is_ok());
 }

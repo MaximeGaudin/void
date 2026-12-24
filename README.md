@@ -86,7 +86,9 @@ void read <id>                       # clears the badge in the official app; a b
 void react <id> --emoji 🚀             # --remove takes it back; Slack, WhatsApp, Telegram, LinkedIn
 void edit <id> --message "Fixed typo"  # your own messages; Slack, WhatsApp, Telegram
 void delete <id>                      # for everyone
-void slack schedule --to "#standup" --message "OOO today" --at "2026-06-12 09:00"
+void send --via slack --to "#standup" --message "OOO today" --at "2026-06-12 09:00"
+void reply <id> --message "Any news?" --at "fri 10:00" --unless-reply   # Slack, Gmail, WhatsApp, Telegram, LinkedIn, iMessage
+void scheduled list                   # also edit, cancel, send (now)
 
 # Forward an email, save an attachment
 void forward <id> --to bob@x.com --comment "FYI"

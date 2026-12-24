@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 24;
+pub const SCHEMA_VERSION: i32 = 25;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -41,6 +41,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v22,
     migrate_v23,
     migrate_v24,
+    migrate_v25,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -639,5 +640,44 @@ fn migrate_v24(conn: &Connection) -> Result<(), DbError> {
         Ok(())
     })?;
     conn.execute_batch("INSERT INTO schema_version (version) VALUES (24);")?;
+    Ok(())
+}
+
+/// Messages to send later. The table starts empty.
+fn migrate_v25(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v25: scheduled messages");
+    conn.execute_batch(
+        "
+        CREATE TABLE scheduled_messages (
+            id              TEXT PRIMARY KEY,
+            connection_id   TEXT NOT NULL,
+            connector       TEXT NOT NULL,
+            conversation_id TEXT,
+            target          TEXT NOT NULL,
+            reply_to        TEXT,
+            in_thread       INTEGER NOT NULL DEFAULT 0,
+            reply_address   TEXT,
+            names           TEXT NOT NULL,
+            content         TEXT NOT NULL,
+            held_by         TEXT NOT NULL,
+            service_id      TEXT,
+            unless_reply    INTEGER NOT NULL DEFAULT 0,
+            created_at      INTEGER NOT NULL,
+            send_at         INTEGER NOT NULL,
+            status          TEXT NOT NULL,
+            retry_at        INTEGER,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            error           TEXT,
+            sent_ids        TEXT NOT NULL DEFAULT '[]',
+            claim           TEXT,
+            claimed_until   INTEGER NOT NULL DEFAULT 0,
+            finished_at     INTEGER
+        );
+        CREATE INDEX idx_scheduled_messages_status
+            ON scheduled_messages(status, send_at);
+
+        INSERT INTO schema_version (version) VALUES (25);
+    ",
+    )?;
     Ok(())
 }

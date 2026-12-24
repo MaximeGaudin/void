@@ -47,9 +47,13 @@ pub struct ReplyArgs {
     #[serde(default, deserialize_with = "crate::output::de_list")]
     #[schemars(with = "Option<String>", transform = crate::output::no_schema_default)]
     pub bcc: Vec<String>,
-    /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"; Slack only)
+    /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"). See `void scheduled`
     #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: Option<String>,
+    /// With --at: do not send it if someone else writes in the conversation before
+    #[arg(long, requires = "at")]
+    #[serde(default)]
+    pub unless_reply: bool,
 }
 
 impl ReplyArgs {
@@ -74,6 +78,7 @@ impl ReplyArgs {
             cc: cc.as_deref(),
             bcc: bcc.as_deref(),
             at: self.at.as_deref(),
+            unless_reply: self.unless_reply,
         };
         let sent = writes::reply(db, cfg, store_path, params).await?;
         crate::service::journal::object(&sent.id);

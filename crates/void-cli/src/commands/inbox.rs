@@ -126,6 +126,7 @@ pub fn run(args: &InboxArgs, enrich_context: bool) -> anyhow::Result<()> {
     debug!(connection = ?args.connection, connector = ?args.connector, size = args.size, page = args.page, all = args.all, "inbox");
     let db = crate::context::open_db()?;
     crate::connectors::linkedin::warn_api_changes(crate::context::config(), &db);
+    crate::service::scheduled::warn_not_sent(&db, crate::context::config());
     let value = reads::inbox(&db, &args.query(), enrich_context)?;
     crate::output::emit_envelope(&value)
 }

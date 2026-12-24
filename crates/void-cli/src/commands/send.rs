@@ -54,9 +54,13 @@ pub struct SendArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub mentions: MentionArgs,
-    /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"; Slack and ntfy only)
+    /// Schedule for later, local time ("14:00", "tomorrow 9:00", "2026-12-24 09:00"). See `void scheduled`
     #[arg(long, value_parser = crate::commands::time_args::instant_arg)]
     pub at: Option<String>,
+    /// With --at: do not send it if someone else writes in the conversation before
+    #[arg(long, requires = "at")]
+    #[serde(default)]
+    pub unless_reply: bool,
     /// Notification priority: min, low, default, high or urgent (ntfy only)
     #[arg(long, value_parser = void_ntfy::Priority::NAMES)]
     pub priority: Option<String>,
@@ -130,6 +134,7 @@ impl SendArgs {
             files: &self.files,
             mentions: &self.mentions,
             at: self.at.as_deref(),
+            unless_reply: self.unless_reply,
             priority: self.priority.as_deref(),
             click: self.click.as_deref(),
             tags: &self.tags,

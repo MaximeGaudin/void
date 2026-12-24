@@ -21,7 +21,10 @@ inventory::submit! {
         supports_read: true,
         supports_unread: true,
         message_changes: Ok(()),
-        supports_scheduling: true,
+        scheduling: super::Scheduling::Service {
+            min_secs: 0,
+            max_secs: 120 * 86_400,
+        },
         files: Some(super::FileLimits {
             per_message: void_slack::connector::MAX_FILES_PER_MESSAGE,
             max_bytes: Some(void_slack::connector::MAX_UPLOAD_BYTES),

@@ -21,6 +21,7 @@ mod rate_limit;
 mod read_state;
 mod remote_changes;
 mod row;
+mod scheduled;
 mod schema;
 mod scope;
 mod search;
@@ -44,6 +45,10 @@ pub use message_changes::{ChangeAuthor, ChangeOutcome, ChangeTarget, MessageChan
 pub use messages::{MessagePage, PageAt, PruneResult, StoredReplies};
 pub use read_state::ReadPlace;
 pub use remote_changes::{ChangeKind, NewChange, OwnReaction, RemoteChange, Requested};
+pub use scheduled::{
+    Claim, ClaimFor, HeldBy, NewScheduled, ScheduledEnd, ScheduledMessage, ScheduledStatus,
+    Transition,
+};
 pub use schema::SCHEMA_VERSION;
 pub use search::{Attached, Matched, SearchFilter, SearchHit, SearchSort};
 pub use search_text::{Snippet, Span};

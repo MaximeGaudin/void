@@ -81,9 +81,13 @@ pub fn needs_own_name(path: &str) -> bool {
 /// `commands`. Unsubscribing follows a link written by the sender, and tells
 /// them that the address is read. `read` tells the sender on WhatsApp, and
 /// hides from the user what they have not seen; a hook that archives has no
-/// need for it.
+/// need for it. Cancelling a scheduled message silences the user, and nobody
+/// notices before it is too late.
 fn off_by_default(path: &str) -> bool {
-    matches!(path, "gmail unsubscribe" | "read" | "unread")
+    matches!(
+        path,
+        "gmail unsubscribe" | "read" | "unread" | "scheduled cancel"
+    )
 }
 
 impl HookPermissions {
@@ -154,6 +158,11 @@ mod tests {
             assert!(!p.allows_command(refused), "{refused}");
         }
         assert!(!p.allows_command("gmail draft send"));
+        let scheduled = with_commands(&["scheduled"]);
+        assert!(scheduled.allows_command("scheduled edit"));
+        assert!(!scheduled.allows_command("scheduled cancel"));
+        assert!(!HookPermissions::default().allows_command("scheduled cancel"));
+        assert!(with_commands(&["scheduled cancel"]).allows_command("scheduled cancel"));
         assert!(with_commands(&["gmail  draft send"]).allows_command("gmail draft send"));
         let unsubscribe = "gmail unsubscribe";
         assert!(!HookPermissions::default().allows_command(unsubscribe));

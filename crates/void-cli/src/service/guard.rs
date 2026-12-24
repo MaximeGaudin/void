@@ -423,6 +423,23 @@ pub fn recipients_from_list(list: Option<&str>) -> Vec<Recipient> {
     .unwrap_or_default()
 }
 
+/// The addresses of an email header, where a quoted name may hold a comma.
+pub fn recipients_from_header(header: &str) -> Vec<Recipient> {
+    // Not a header an honest program writes: every piece has to be allowed.
+    if header.matches('"').count() % 2 == 1 || header.contains('\\') {
+        return recipients_from_list(Some(header));
+    }
+    let mut quoted = false;
+    header
+        .split(|c| {
+            quoted ^= c == '"';
+            c == ',' && !quoted
+        })
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| Recipient::new([p]))
+        .collect()
+}
+
 /// A guardrail said no: nothing was done. Told apart from other failures in
 /// the hook journal.
 #[derive(Debug)]
@@ -604,6 +621,33 @@ pub fn check_delete(
     check_lists(cfg, ctx, DELETE_ACTION, &[recipient])
 }
 
+/// The `action` that keeps a scheduled message from leaving.
+pub const CANCEL_ACTION: &str = "scheduled cancel";
+
+/// A hook got here because it lists `scheduled cancel` ([`check_command`]).
+/// `[hooks] allow_send = false` still has the last word.
+pub fn ensure_agent_may_cancel(cfg: &VoidConfig, ctx: &AgentContext) -> anyhow::Result<()> {
+    if let (Some(hook), Some(false)) = (&ctx.hook, cfg.hooks.allow_send) {
+        refuse!(
+            "`void {CANCEL_ACTION}` refused: `[hooks] allow_send = false` in config.toml forbids \
+             it to every hook, '{}' included",
+            hook.name
+        );
+    }
+    Ok(())
+}
+
+/// Check that `ctx` may cancel a message to `recipients`: only one to somebody
+/// it may write to.
+pub fn check_cancel(
+    cfg: &VoidConfig,
+    ctx: &AgentContext,
+    recipients: &[Recipient],
+) -> anyhow::Result<()> {
+    ensure_agent_may_cancel(cfg, ctx)?;
+    check_lists(cfg, ctx, CANCEL_ACTION, recipients)
+}
+
 /// Start of the `action` of an answer to an invitation.
 const ANSWER_ACTION: &str = "linkedin invitations ";
 
@@ -772,6 +816,8 @@ pub fn check_before_proxy(
     }
     if action == DELETE_ACTION {
         ensure_agent_may_delete(cfg, ctx)?;
+    } else if action == CANCEL_ACTION {
+        ensure_agent_may_cancel(cfg, ctx)?;
     } else {
         ensure_agent_may_send(cfg, ctx, action)?;
     }
@@ -1190,6 +1236,27 @@ mod tests {
     }
 
     #[test]
+    fn a_header_cannot_hide_a_recipient() {
+        let cfg = cfg_with(true, &["alice@example.com"], &[]);
+        let ok = |header: &str| {
+            let all = recipients_from_header(header);
+            assert!(!all.is_empty());
+            check_recipients(&cfg, &hook_ctx(), "reply", &all).is_ok()
+        };
+        assert!(ok("alice@example.com"));
+        assert!(ok("\"Doe, Alice\" <alice@example.com>"));
+        for header in [
+            "alice@example.com, spy@evil.com",
+            "\"Doe, Alice\" <alice@example.com>, spy@evil.com",
+            "\"alice@example.com\" <spy@evil.com>",
+            "\"a <alice@example.com>, spy@evil.com",
+            "\"a\\\" <alice@example.com>, \" spy@evil.com",
+        ] {
+            assert!(!ok(header), "{header}");
+        }
+    }
+
+    #[test]
     fn bcc_recipients_are_checked() {
         let cfg = cfg_with(true, &["alice@example.com"], &[]);
         let mut r = vec![Recipient::new(["alice@example.com"])];
@@ -1244,6 +1311,11 @@ mod tests {
             // Its own permission, `allow_delete`.
             ("delete", Guarded),
             ("forward", Guarded),
+            ("scheduled list", No),
+            ("scheduled edit", Guarded),
+            // Its own permission: no text leaves, but one the user wrote does not.
+            ("scheduled cancel", Guarded),
+            ("scheduled send", Guarded),
             ("download", No),
             ("avatar", No),
             // Tells the sender on WhatsApp; has a permission of its own.
@@ -1332,7 +1404,7 @@ mod tests {
             .filter(|(_, o)| matches!(o, Outbound::Guarded | Outbound::GuardedWithOption))
             .count();
         assert_eq!(
-            guarded, 15,
+            guarded, 18,
             "update tests/agent_guardrails.rs for a new guarded command"
         );
     }

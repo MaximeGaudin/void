@@ -37,8 +37,26 @@ enum Handler {
     Generic(Arc<dyn void_core::connector::Connector>),
 }
 
+impl Handler {
+    fn connector(&self) -> Arc<dyn void_core::connector::Connector> {
+        match self {
+            Self::WhatsApp(connector) => Arc::clone(connector) as _,
+            Self::Generic(connector) => Arc::clone(connector),
+        }
+    }
+}
+
+/// What the daemon needs to send the scheduled messages of its store.
+struct ScheduledStore {
+    db: Arc<void_core::db::Database>,
+    store_path: PathBuf,
+    /// Seconds.
+    max_late: i64,
+}
+
 pub struct Server {
     handlers: Arc<RwLock<HashMap<String, Handler>>>,
+    scheduled: Option<Arc<ScheduledStore>>,
     store_path: PathBuf,
     /// Becomes `true` once the endpoint accepts connections.
     listening: tokio::sync::watch::Sender<bool>,
@@ -66,6 +84,7 @@ impl Server {
     pub fn new(store_path: &Path) -> Self {
         Self {
             handlers: Arc::new(RwLock::new(HashMap::new())),
+            scheduled: None,
             store_path: store_path.to_path_buf(),
             listening: tokio::sync::watch::channel(false).0,
             #[cfg(unix)]
@@ -73,6 +92,17 @@ impl Server {
             #[cfg(unix)]
             force_watchdog: false,
         }
+    }
+
+    /// Serve `void scheduled send` for the messages of `db`. One that fails
+    /// without leaving is tried again until `max_late` seconds have passed.
+    pub fn with_scheduled(mut self, db: Arc<void_core::db::Database>, max_late: i64) -> Self {
+        self.scheduled = Some(Arc::new(ScheduledStore {
+            db,
+            store_path: self.store_path.clone(),
+            max_late,
+        }));
+        self
     }
 
     /// Run the socket-file watchdog at `interval`, wherever the socket is
@@ -128,6 +158,7 @@ impl Server {
         info!(endpoint = %display_endpoint(&endpoint), "starting WhatsApp RPC server");
 
         let handlers = Arc::clone(&self.handlers);
+        let scheduled = self.scheduled.clone();
 
         #[cfg(unix)]
         {
@@ -207,8 +238,9 @@ impl Server {
                             }
                         }
                         let handlers = Arc::clone(&handlers);
+                        let scheduled = scheduled.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, handlers).await {
+                            if let Err(e) = handle_connection(stream, handlers, scheduled).await {
                                 debug!("WhatsApp RPC connection error: {e}");
                             }
                         });
@@ -245,8 +277,9 @@ impl Server {
                     continue;
                 }
                 let handlers = Arc::clone(&handlers);
+                let scheduled = scheduled.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(connected, handlers).await {
+                    if let Err(e) = handle_connection(connected, handlers, scheduled).await {
                         debug!("WhatsApp RPC connection error: {e}");
                     }
                 });
@@ -317,6 +350,7 @@ async fn read_request_line<R: tokio::io::AsyncRead + Unpin>(
 async fn handle_connection(
     stream: RpcStream,
     handlers: Arc<RwLock<HashMap<String, Handler>>>,
+    scheduled: Option<Arc<ScheduledStore>>,
 ) -> anyhow::Result<()> {
     // `tokio::io::split` works for any AsyncRead+AsyncWrite, including the
     // Windows `NamedPipeServer` (which has no `into_split`). The halves are used
@@ -328,7 +362,12 @@ async fn handle_connection(
     }
 
     let request = RpcRequest::decode_line(&line)?;
-    let response = dispatch(&handlers, request).await;
+    let response = match (&request.method, scheduled) {
+        (super::protocol::RpcMethod::SendScheduled { id }, Some(store)) => {
+            send_scheduled(&handlers, &store, &request.connection_id, id).await
+        }
+        _ => dispatch(&handlers, request).await,
+    };
     let line = response.encode_line()?;
     let write = async {
         writer.write_all(line.as_bytes()).await?;
@@ -341,13 +380,51 @@ async fn handle_connection(
     Ok(())
 }
 
+fn not_registered(connection_id: &str) -> RpcResponse {
+    RpcResponse::error(format!(
+        "no connection registered for '{connection_id}' in the sync daemon"
+    ))
+}
+
+/// The daemon's own sender may be about to take the same message: the store
+/// lets only one of them have it.
+async fn send_scheduled(
+    handlers: &RwLock<HashMap<String, Handler>>,
+    store: &ScheduledStore,
+    connection_id: &str,
+    id: &str,
+) -> RpcResponse {
+    use void_core::scheduled::{send_now, SentNow};
+    let handler = handlers.read().await.get(connection_id).cloned();
+    let Some(handler) = handler else {
+        return not_registered(connection_id);
+    };
+    let owner = void_core::sync::daemon_owner();
+    let connector = handler.connector();
+    let sending = send_now(
+        &store.db,
+        connector.as_ref(),
+        &store.store_path,
+        id,
+        owner,
+        store.max_late,
+    );
+    match Box::pin(sending).await {
+        Ok(sent) => RpcResponse::ok(super::protocol::RpcResult::ScheduledTried {
+            held: match sent {
+                SentNow::StillHeld(e) => Some(e),
+                SentNow::Tried(_) | SentNow::Not(_) => None,
+            },
+        }),
+        Err(e) => RpcResponse::error(format!("{e:#}")),
+    }
+}
+
 async fn dispatch(handlers: &RwLock<HashMap<String, Handler>>, request: RpcRequest) -> RpcResponse {
     let connection_id = request.connection_id.clone();
     let handler = handlers.read().await.get(&connection_id).cloned();
     let Some(handler) = handler else {
-        return RpcResponse::error(format!(
-            "no connection registered for '{connection_id}' in the sync daemon"
-        ));
+        return not_registered(&connection_id);
     };
 
     let result = match handler {
@@ -455,6 +532,14 @@ async fn dispatch_generic(
         RpcMethod::Delete { request } => {
             connector.delete(&request).await?;
             return Ok(RpcResult::Deleted);
+        }
+        RpcMethod::Scheduling { op } => {
+            let result = void_core::scheduled::run_op(connector, &op).await;
+            return Ok(RpcResult::Scheduling { result });
+        }
+        // Answered before, by a daemon that has a store.
+        RpcMethod::SendScheduled { .. } => {
+            anyhow::bail!("this daemon cannot send scheduled messages")
         }
         RpcMethod::DownloadMedia { .. } | RpcMethod::DownloadMediaToFile { .. } => {
             anyhow::bail!(

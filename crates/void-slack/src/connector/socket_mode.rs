@@ -178,8 +178,12 @@ impl SlackConnector {
             if work.repair.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 self.repair_event_subscriptions().await;
             }
+            let session = self.caught_up.session();
             let retry = match self.history_pass(db, starting).await {
-                Ok(0) => false,
+                Ok(0) => {
+                    self.caught_up.read_all(db, &self.connection_id, session);
+                    false
+                }
                 Ok(_) => failures < INCOMPLETE_RETRIES,
                 Err(e) => {
                     warn!(connection_id = %self.connection_id, error = %e, "reading the Slack history failed, will retry");
@@ -379,6 +383,7 @@ impl SlackConnector {
                                 match msg_type {
                                     "hello" => {
                                         void_core::status!("[slack:{}] Socket Mode handshake OK", self.connection_id);
+                                        self.caught_up.connected();
                                         work.connected.notify_one();
                                     }
                                     "disconnect" => {
@@ -430,6 +435,7 @@ impl SlackConnector {
             if idle_timeout_triggered {
                 work.repair.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            self.caught_up.disconnected(db, &self.connection_id);
             short_lived = match connected_at.elapsed() < STABLE_AFTER {
                 true => short_lived + 1,
                 false => 0,

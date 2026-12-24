@@ -149,7 +149,7 @@ mod tests {
             badge: base.badge,
             default_poll_interval_secs: base.default_poll_interval_secs,
             reply_id_style: base.reply_id_style,
-            supports_scheduling: base.supports_scheduling,
+            scheduling: base.scheduling,
             files: base.files,
             supports_reactions: base.supports_reactions,
             supports_read: base.supports_read,

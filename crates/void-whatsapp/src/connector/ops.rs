@@ -12,6 +12,7 @@ use void_core::models::MessageContent;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 use void_core::read_state::ReadRequest;
+use void_core::scheduled::not_sent;
 use wa_rs::client::Client;
 use wa_rs::send::{RevokeType, SendOptions};
 use wa_rs::Jid;
@@ -34,10 +35,10 @@ use void_core::models::parse_reply_id;
 impl WhatsAppConnector {
     pub(crate) async fn require_sync_client(&self) -> anyhow::Result<Arc<Client>> {
         self.client.lock().await.clone().ok_or_else(|| {
-            anyhow::anyhow!(
+            not_sent(anyhow::anyhow!(
                 "WhatsApp sync connection not ready for '{}'. Wait for sync to connect.",
                 self.config_id
-            )
+            ))
         })
     }
 
@@ -118,6 +119,9 @@ impl WhatsAppConnector {
                 self.delete_via_sync(&request).await?;
                 Ok(RpcResult::Deleted)
             }
+            RpcMethod::Scheduling { .. } | RpcMethod::SendScheduled { .. } => {
+                anyhow::bail!("WhatsApp does not hold scheduled messages")
+            }
             RpcMethod::DownloadMedia { params } => {
                 let data = self
                     .download_media_via_sync(
@@ -179,7 +183,7 @@ impl WhatsAppConnector {
         content: MessageContent,
         mentioned: &[String],
     ) -> anyhow::Result<String> {
-        mentions::check(&content, mentioned)?;
+        mentions::check_all(&content, mentioned)?;
         info!(connection_id = %self.config_id, mentions = mentioned.len(), "sending WhatsApp message with mentions via sync");
         match target {
             MentionTarget::New { recipient } => {
@@ -221,7 +225,10 @@ impl WhatsAppConnector {
         precheck(&client, &self.config_id).await?;
 
         let self_chat = identity.should_route_as_self_chat(target);
-        let (chat_jid, jid) = self.address(&client, &identity, target).await?;
+        let (chat_jid, jid) = self
+            .address(&client, &identity, target)
+            .await
+            .map_err(not_sent)?;
 
         let db = self.store_db.lock().expect("mutex").clone();
         let context_info = quote.map(|id| {
@@ -240,7 +247,8 @@ impl WhatsAppConnector {
             let db = self.store_db.lock().expect("mutex").clone();
             let people =
                 mentions::addresses(&client, db.as_deref(), &self.config_id, &jid, mentioned)
-                    .await?;
+                    .await
+                    .map_err(not_sent)?;
             let (content, jids) = mentions::render(content, &people);
             (content, mentions::notifying(context_info, jids))
         };
@@ -250,17 +258,16 @@ impl WhatsAppConnector {
                 caption,
                 mime_type,
                 ..
-            } => {
-                upload_and_build_media_message(
-                    &client,
-                    path,
-                    mime_type.as_deref(),
-                    caption.as_deref(),
-                    context_info,
-                )
-                .await?
-            }
-            _ => build_wa_message(&content, context_info)?,
+            } => upload_and_build_media_message(
+                &client,
+                path,
+                mime_type.as_deref(),
+                caption.as_deref(),
+                context_info,
+            )
+            .await
+            .map_err(not_sent)?,
+            _ => build_wa_message(&content, context_info).map_err(not_sent)?,
         };
         let text_after = match &content {
             MessageContent::File { path, caption, .. } => text_after_file(path, caption.as_deref()),

@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 use void_core::config::VoidConfig;
 use void_core::connector::Connector;
-use void_core::db::{ChangeOutcome, Database, MessageChange};
+use void_core::db::{ChangeOutcome, Database, HeldBy, MessageChange};
 use void_core::error::DbError;
 use void_core::mentions::MentionTarget;
 use void_core::models::{Conversation, Message, MessageContent};
@@ -19,12 +19,13 @@ use tracing::{debug, warn};
 
 use crate::commands::connector_factory;
 use crate::commands::resolve::resolve_message;
-use crate::connectors;
+use crate::connectors::{self, Scheduling};
 use crate::output::{parse_connector_type, resolve_connector_filter};
 use crate::service::attach::{Attachments, FileArgs};
 use crate::service::guard::{self, AgentContext, Recipient};
 use crate::service::journal;
 use crate::service::mentions::{self, MentionArgs};
+use crate::service::scheduled::{conversation_of, schedule, schedule_on_service, Planned};
 
 pub struct SendParams<'a> {
     pub to: Option<&'a str>,
@@ -40,6 +41,7 @@ pub struct SendParams<'a> {
     pub files: &'a FileArgs,
     pub mentions: &'a MentionArgs,
     pub at: Option<&'a str>,
+    pub unless_reply: bool,
     pub priority: Option<&'a str>,
     pub click: Option<&'a str>,
     pub tags: &'a [String],
@@ -56,6 +58,7 @@ pub struct ReplyParams<'a> {
     pub cc: Option<&'a str>,
     pub bcc: Option<&'a str>,
     pub at: Option<&'a str>,
+    pub unless_reply: bool,
 }
 
 pub struct ReactParams<'a> {
@@ -103,7 +106,7 @@ pub struct MuteParams<'a> {
     pub connector: Option<&'a str>,
 }
 
-/// Result of `send` / `reply`, including optional Slack schedule timestamp.
+/// Result of `send` / `reply`, including the time of a scheduled one.
 pub struct OutboundResult {
     pub id: String,
     pub scheduled_at: Option<i64>,
@@ -113,7 +116,9 @@ pub struct OutboundResult {
     pub messages: Option<Vec<Value>>,
     /// Some messages were sent (`ids`), not all.
     pub failure: Option<String>,
-    /// What was not sent as it was written.
+    /// Who sends a scheduled message.
+    pub held_by: Option<HeldBy>,
+    /// What was not sent as it was written, or will not leave as things are.
     pub warnings: Vec<String>,
 }
 
@@ -125,15 +130,17 @@ impl OutboundResult {
             ids: None,
             messages: None,
             failure: None,
+            held_by: None,
             warnings: Vec::new(),
         }
     }
 
-    fn with_warnings(self, warnings: Vec<String>) -> Self {
-        Self { warnings, ..self }
+    fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings.extend(warnings);
+        self
     }
 
-    fn scheduled(id: String, at: i64) -> Self {
+    pub(super) fn scheduled(id: String, at: i64) -> Self {
         Self {
             scheduled_at: Some(at),
             ..Self::immediate(id)
@@ -149,6 +156,9 @@ impl OutboundResult {
         if let Some(ids) = &self.ids {
             data["ids"] = json!(ids);
             data["messages"] = json!(self.messages);
+        }
+        if let Some(held_by) = self.held_by {
+            data["held_by"] = json!(held_by.as_str());
         }
         if !self.warnings.is_empty() {
             data["warnings"] = json!(self.warnings);
@@ -218,13 +228,6 @@ pub async fn send(
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
 
-    if params.at.is_some() {
-        if !plugin.supports_scheduling {
-            anyhow::bail!("Scheduled sending (--at) is only supported for Slack and ntfy.");
-        }
-        reject_unschedulable(params.files, params.subject, params.cc, params.bcc)?;
-    }
-
     check_gmail_options(
         &target_type,
         &[
@@ -257,29 +260,40 @@ pub async fn send(
     let outgoing = params.mentions.render(&target_type, params.message)?;
     mentions::warn(&outgoing.warnings);
 
-    if let Some(at_str) = params.at {
-        let (id, scheduled_at) = schedule_slack(
-            cfg,
-            connection,
-            store_path,
-            &to,
-            None,
-            &outgoing.text,
-            at_str,
-        )
-        .await?;
-        return Ok(OutboundResult::scheduled(id, scheduled_at).with_warnings(outgoing.warnings));
-    }
-
-    let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
-    let content = attachments.attach_to(MessageContent::Text {
+    let text = MessageContent::Text {
         body: outgoing.text.clone(),
         subject: params.subject.map(str::to_string),
         append_signature: params.signature,
         signature_from: params.signature_from.map(str::to_string),
         cc: params.cc.map(str::to_string),
         bcc: params.bcc.map(str::to_string),
-    });
+    };
+    if let Some(at) = params.at {
+        let conversation = match params.conversation {
+            Some(id) => db.get_conversation(id)?,
+            None => conversation_of(db, &target_type, &connection.id, &to)?,
+        };
+        let names = [params.to, params.conversation, Some(to.as_str())];
+        let planned = Planned {
+            connection,
+            plugin,
+            conversation,
+            target: to.clone(),
+            reply: None,
+            reply_address: None,
+            names: names.into_iter().flatten().map(str::to_string).collect(),
+            mentions: params.mentions,
+            notify: outgoing.notify,
+            unless_reply: params.unless_reply,
+            send_at: crate::commands::slack::parse_schedule_time(at)?,
+        };
+        let done = schedule(db, cfg, store_path, &agent, planned, text, params.files).await?;
+        return Ok(done.with_warnings(outgoing.warnings));
+    }
+    only_scheduled(params.unless_reply)?;
+
+    let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
+    let content = attachments.attach_to(text);
 
     let to = to.as_str();
     let outgoing = &outgoing;
@@ -348,6 +362,7 @@ async fn send_ntfy(
         ("--bcc", params.bcc.is_some()),
         ("--signature", params.signature),
         ("--signature-from", params.signature_from.is_some()),
+        ("--unless-reply", params.unless_reply),
         ("--mention", !params.mentions.mention.is_empty()),
         (
             "--mention-everyone",
@@ -430,14 +445,13 @@ pub async fn reply(
     // A Gmail reply goes to addresses of the original (`Reply-To`, or `To` for
     // the account's own mail) that only the original tells for sure: it is
     // read once, checked here and used as it is below.
-    let gmail =
-        if connection.connector_type.as_str() == void_gmail::CONNECTOR_ID && params.at.is_none() {
-            let connector = connectors::build_gmail(connection, store_path, &cfg.sync)?;
-            let target = connector.reply_target(&msg.external_id).await?;
-            Some((connector, target))
-        } else {
-            None
-        };
+    let gmail = if connection.connector_type.as_str() == void_gmail::CONNECTOR_ID {
+        let connector = connectors::build_gmail(connection, store_path, &cfg.sync)?;
+        let target = connector.reply_target(&msg.external_id).await?;
+        Some((connector, target))
+    } else {
+        None
+    };
     let addresses = gmail.as_ref().map(|(_, target)| target.addresses());
     let mut recipients = reply_recipients(&conv, addresses.as_deref(), params.cc, params.bcc);
     recipients.extend(mentioned);
@@ -448,24 +462,6 @@ pub async fn reply(
     let plugin = connectors::by_id(connection.connector_type.as_str())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
 
-    if let Some(at_str) = params.at {
-        if !plugin.supports_scheduling {
-            anyhow::bail!("Scheduled sending (--at) is only supported for Slack.");
-        }
-        reject_unschedulable(params.files, None, params.cc, params.bcc)?;
-        let (id, scheduled_at) = schedule_slack(
-            cfg,
-            connection,
-            store_path,
-            &conv.external_id,
-            scheduled_thread_ts(&msg, params.in_thread),
-            &outgoing.text,
-            at_str,
-        )
-        .await?;
-        return Ok(OutboundResult::scheduled(id, scheduled_at).with_warnings(outgoing.warnings));
-    }
-
     let connector_type = parse_connector_type(&connection.connector_type.to_string())
         .ok_or_else(|| anyhow::anyhow!("Unknown connector type: {}", connection.connector_type))?;
 
@@ -474,16 +470,47 @@ pub async fn reply(
         &conv.external_id,
         reply_target_external_id(&msg, connector_type, params.in_thread),
     );
-
-    let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
-    let content = attachments.attach_to(MessageContent::Text {
+    let text = MessageContent::Text {
         body: outgoing.text.clone(),
         subject: None,
         append_signature: params.signature,
         signature_from: params.signature_from.map(str::to_string),
         cc: params.cc.map(str::to_string),
         bcc: params.bcc.map(str::to_string),
-    });
+    };
+    if let Some(at) = params.at {
+        let send_at = crate::commands::slack::parse_schedule_time(at)?;
+        if plugin.scheduling == Scheduling::No {
+            anyhow::bail!("{} messages cannot be scheduled", service_name(plugin));
+        }
+        // The addresses checked above are those the reply will go to.
+        let address = gmail
+            .as_ref()
+            .map(|(_, target)| target.header().to_string());
+        let names = match &address {
+            Some(address) => vec![address.clone()],
+            None => vec![conv.id.clone(), conv.external_id.clone()],
+        };
+        let planned = Planned {
+            connection,
+            plugin,
+            conversation: Some(conv),
+            target: reply_id,
+            reply: Some((msg.id.clone(), params.in_thread)),
+            reply_address: address,
+            names,
+            mentions: params.mentions,
+            notify: outgoing.notify,
+            unless_reply: params.unless_reply,
+            send_at,
+        };
+        let done = schedule(db, cfg, store_path, &agent, planned, text, params.files).await?;
+        return Ok(done.with_warnings(outgoing.warnings));
+    }
+    only_scheduled(params.unless_reply)?;
+
+    let attachments = Attachments::prepare(params.files, store_path, plugin, &agent).await?;
+    let content = attachments.attach_to(text);
 
     let gmail = gmail.as_ref();
     let reply_id = reply_id.as_str();
@@ -526,6 +553,14 @@ pub async fn reply(
     };
     let sent = attachments.deliver(content, send_one).await?;
     Ok(sent.with_warnings(outgoing.warnings.clone()))
+}
+
+fn only_scheduled(unless_reply: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !unless_reply,
+        "--unless-reply is for a message to send later: add --at"
+    );
+    Ok(())
 }
 
 /// Refuse to act on a tombstone.
@@ -1961,8 +1996,7 @@ fn check_gmail_options(
 
 /// Name of a service in a sentence: "iMessage", not "iMessage (macOS)".
 fn name_of(connector: &str) -> &str {
-    let label = connectors::by_id(connector).map_or(connector, |p| p.menu_label);
-    label.split_once(" (").map_or(label, |(name, _)| name)
+    connectors::by_id(connector).map_or(connector, |p| service_name(p))
 }
 
 /// An alias without the signature it is for would be dropped silently.
@@ -1973,55 +2007,45 @@ fn check_signature_from(signature: bool, signature_from: Option<&str>) -> anyhow
     Ok(())
 }
 
-/// `--at` schedules a plain Slack text message: refuse the options it would
-/// otherwise drop silently.
-fn reject_unschedulable(
-    files: &FileArgs,
-    subject: Option<&str>,
-    cc: Option<&str>,
-    bcc: Option<&str>,
-) -> anyhow::Result<()> {
-    for (flag, value) in [
-        ("--file", files.file.first().map(String::as_str)),
-        ("--subject", subject),
-        ("--cc", cc),
-        ("--bcc", bcc),
-    ] {
-        if value.is_some() {
-            anyhow::bail!("{flag} cannot be combined with --at (Slack schedules text only)");
-        }
-    }
-    Ok(())
-}
-
-/// Thread a scheduled reply lands in: the thread root with `--in-thread`, the
-/// channel otherwise (as an immediate reply does).
-fn scheduled_thread_ts(msg: &void_core::models::Message, in_thread: bool) -> Option<&str> {
-    in_thread.then(|| slack_thread_root_ts(msg))
-}
-
-/// Schedule a Slack message with the connection's own client (`send --at`,
-/// `reply --at` and `slack schedule`).
+/// `slack schedule`: `thread` is the `ts` of the thread to answer in.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn schedule_slack(
+    db: &Database,
     cfg: &VoidConfig,
     connection: &void_core::config::ConnectionConfig,
     store_path: &Path,
     channel: &str,
-    thread_ts: Option<&str>,
+    thread: Option<&str>,
     message: &str,
-    at_str: &str,
-) -> anyhow::Result<(String, i64)> {
-    use crate::commands::slack::parse_schedule_time;
-
-    let post_at = parse_schedule_time(at_str)?;
-    if post_at <= chrono::Utc::now().timestamp() {
+    mentions: &MentionArgs,
+    at: &str,
+) -> anyhow::Result<OutboundResult> {
+    let send_at = crate::commands::slack::parse_schedule_time(at)?;
+    if send_at <= chrono::Utc::now().timestamp() {
         anyhow::bail!("Scheduled time must be in the future.");
     }
-    let connector = connectors::build_slack(connection, store_path, &cfg.sync)?;
-    let id = connector
-        .schedule_message(channel, message, post_at, thread_ts)
-        .await?;
-    Ok((id, post_at))
+    let connector = connection.connector_type.to_string();
+    let plugin =
+        connectors::by_id(&connector).ok_or_else(|| anyhow::anyhow!("no Slack connector"))?;
+    let conversation = conversation_of(db, &connector, &connection.id, channel)?;
+    let names = conversation.iter().map(|c| c.id.clone());
+    let planned = Planned {
+        connection,
+        plugin,
+        target: match thread {
+            Some(ts) => format!("{channel}:{ts}"),
+            None => channel.to_string(),
+        },
+        reply: thread.map(|ts| (ts.to_string(), true)),
+        reply_address: None,
+        names: std::iter::once(channel.to_string()).chain(names).collect(),
+        conversation,
+        mentions,
+        notify: Vec::new(),
+        unless_reply: false,
+        send_at,
+    };
+    schedule_on_service(db, cfg, store_path, &planned, message).await
 }
 
 fn cleanup_cached_files(msg: &void_core::models::Message) {
@@ -2589,38 +2613,20 @@ type = "slack"
             cc,
             bcc: None,
             files,
-            at: Some("2999-01-01 09:00"),
+            at: Some("30d"),
+            unless_reply: false,
             priority: None,
             click: None,
             tags: &[],
             mentions: &mentions,
         };
         let store = std::env::temp_dir();
-        let (none, one) = (
-            FileArgs::default(),
-            FileArgs {
-                file: vec!["q3.pdf".into()],
-                ..Default::default()
-            },
-        );
-        let err = run(send(&db, &cfg, &store, params(&one, None)))
-            .err()
-            .expect("--file with --at is refused")
-            .to_string();
-        assert!(err.contains("--file cannot be combined with --at"), "{err}");
+        let none = FileArgs::default();
         let err = run(send(&db, &cfg, &store, params(&none, Some("x@y.z"))))
             .err()
             .expect("--cc with --at is refused")
             .to_string();
         assert!(err.contains("--cc"), "{err}");
-    }
-
-    #[test]
-    fn scheduled_reply_threads_only_with_in_thread() {
-        let mut msg = stub_message("test-slack-1700000005.000200", "c1", "1700000005.000200");
-        msg.reply_to_id = Some("test-slack-1700000000.000100".into());
-        assert_eq!(scheduled_thread_ts(&msg, false), None);
-        assert_eq!(scheduled_thread_ts(&msg, true), Some("1700000000.000100"));
     }
 
     /// A store whose daemon lock is held, as by a running daemon.

@@ -149,6 +149,7 @@ async fn run_calls_start_sync_on_every_connector() {
     let engine = SyncEngine::new(
         vec![a as Arc<dyn Connector>, b as Arc<dyn Connector>],
         Arc::clone(&db),
+        &dir,
     );
 
     let cancel = CancellationToken::new();
@@ -185,6 +186,7 @@ async fn run_continues_when_one_connector_errors() {
     let engine = SyncEngine::new(
         vec![bad as Arc<dyn Connector>, good as Arc<dyn Connector>],
         db,
+        &dir,
     );
 
     // The failing connector is retried on its own; its sibling keeps running.
@@ -222,7 +224,7 @@ async fn cancellation_stops_the_connectors() {
     let observed = Arc::clone(&conn.observed_cancel);
 
     let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
-    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], db);
+    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], db, &dir);
 
     let cancel = CancellationToken::new();
     let cancel_for_task = cancel.clone();
@@ -251,7 +253,7 @@ async fn run_with_no_connectors_waits_for_the_stop() {
     let db = Arc::new(Database::open_in_memory().unwrap());
 
     let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
-    let engine = SyncEngine::new(vec![], db);
+    let engine = SyncEngine::new(vec![], db, &dir);
     let cancel = CancellationToken::new();
     let run = engine.run_supervised(cancel.clone(), &lock);
     tokio::pin!(run);
@@ -483,7 +485,7 @@ async fn supervised_connector_is_never_given_up_and_reports_its_state() {
     let conn = Arc::new(MockConnector::new("flaky", SyncBehavior::FailThenBlock(11)));
     let calls = Arc::clone(&conn.start_sync_calls);
     let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
-    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], Arc::clone(&db));
+    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], Arc::clone(&db), &dir);
 
     let cancel = CancellationToken::new();
     let run = tokio::spawn({
@@ -538,7 +540,7 @@ async fn an_unhealthy_connector_syncs_once_its_check_passes() {
     let conn = Arc::new(MockConnector::new("late", SyncBehavior::UnhealthyFor(2)));
     let calls = Arc::clone(&conn.start_sync_calls);
     let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
-    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], Arc::clone(&db))
+    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], Arc::clone(&db), &dir)
         .with_unhealthy(["late".to_string()].into());
 
     let cancel = CancellationToken::new();
@@ -571,7 +573,7 @@ async fn a_health_check_without_answer_does_not_delay_the_stop() {
     let db = Arc::new(Database::open_in_memory().unwrap());
     let conn = Arc::new(MockConnector::new("mute", SyncBehavior::NoAnswer));
     let lock = FileLock::acquire(&dir.join("LOCK")).unwrap();
-    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], db)
+    let engine = SyncEngine::new(vec![conn as Arc<dyn Connector>], db, &dir)
         .with_unhealthy(["mute".to_string()].into());
 
     let cancel = CancellationToken::new();

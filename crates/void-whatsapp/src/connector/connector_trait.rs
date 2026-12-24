@@ -12,6 +12,7 @@ use void_core::models::*;
 use void_core::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use void_core::reactions::{ReactionChange, ReactionRequest};
 use void_core::read_state::ReadRequest;
+use void_core::scheduled::{common_failure, not_sent, SendFailure};
 
 use crate::CONNECTOR_ID;
 
@@ -122,7 +123,7 @@ impl Connector for WhatsAppConnector {
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {
-        let connection = self.connect().await?;
+        let connection = self.connect().await.map_err(not_sent)?;
         let sent = self.send_via_sync(to, content).await;
         connection.close().await;
         sent
@@ -136,7 +137,7 @@ impl Connector for WhatsAppConnector {
         content: MessageContent,
         in_thread: bool,
     ) -> anyhow::Result<String> {
-        let connection = self.connect().await?;
+        let connection = self.connect().await.map_err(not_sent)?;
         let sent = self.reply_via_sync(message_id, content, in_thread).await;
         connection.close().await;
         sent
@@ -148,8 +149,8 @@ impl Connector for WhatsAppConnector {
         content: MessageContent,
         mentioned: &[String],
     ) -> anyhow::Result<String> {
-        super::mentions::check(&content, mentioned)?;
-        let connection = self.connect().await?;
+        super::mentions::check_all(&content, mentioned)?;
+        let connection = self.connect().await.map_err(not_sent)?;
         let done = self
             .send_mentioning_via_sync(target, content, mentioned)
             .await;
@@ -193,5 +194,51 @@ impl Connector for WhatsAppConnector {
         let done = self.delete_via_sync(request).await;
         connection.close().await;
         done
+    }
+
+    /// The daemon must not open a second connection beside its own.
+    fn ready_to_send(&self) -> bool {
+        self.client.try_lock().is_ok_and(|client| {
+            client
+                .as_ref()
+                .is_some_and(|c| c.is_connected() && c.is_logged_in())
+        })
+    }
+
+    fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
+        match error.downcast_ref::<super::delivery::SendFailure>() {
+            // Nothing was written.
+            Some(super::delivery::SendFailure::NotLive { .. }) => {
+                SendFailure::NotSent { retry_in: None }
+            }
+            Some(_) => SendFailure::Unknown,
+            None => common_failure(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connector::delivery::SendFailure as Delivery;
+
+    #[test]
+    fn only_what_was_not_written_is_sent_again() {
+        let wa = WhatsAppConnector::new("wa", "nowhere.db");
+        assert!(!wa.ready_to_send(), "no connection yet");
+        let later = SendFailure::NotSent { retry_in: None };
+        assert_eq!(
+            wa.send_failure(&not_sent(anyhow::anyhow!("no session"))),
+            later
+        );
+        assert_eq!(
+            wa.send_failure(&anyhow::anyhow!("socket closed")),
+            SendFailure::Unknown
+        );
+        let aborted = Delivery::NotLive {
+            connection_id: "wa".into(),
+            reason: "stale stream",
+        };
+        assert_eq!(wa.send_failure(&aborted.into()), later);
     }
 }

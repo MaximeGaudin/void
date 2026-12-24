@@ -10,6 +10,7 @@ use crate::own_messages::{DeleteRequest, EditRequest, EditedMessage};
 use crate::reactions::{ReactionChange, ReactionRequest};
 use crate::read_state::ReadRequest;
 use crate::remote_changes::ApplyChange;
+use crate::scheduled::{common_failure, Outgoing, ScheduleOp, ScheduleReply, SendFailure};
 
 /// Options for [`Connector::forward`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -286,6 +287,56 @@ pub trait Connector: Send + Sync {
         content: MessageContent,
     ) -> anyhow::Result<String> {
         self.reply(message_id, content, true).await
+    }
+
+    /// Whether a message can leave now: a connector that keeps a session says
+    /// no until its sync is connected. A scheduled message waits for it.
+    fn ready_to_send(&self) -> bool {
+        true
+    }
+
+    /// Send a scheduled message. Unlike the other ways to send, no request
+    /// that may have reached the service is ever made again, and a reply goes
+    /// to [`crate::scheduled::OutgoingReply::address`] when there is one.
+    async fn send_scheduled(&self, message: Outgoing<'_>) -> anyhow::Result<String> {
+        let Outgoing {
+            target,
+            reply,
+            content,
+            mentions,
+        } = message;
+        if !mentions.is_empty() {
+            let target = match reply {
+                None => MentionTarget::New {
+                    recipient: target.to_string(),
+                },
+                Some(reply) => MentionTarget::Reply {
+                    message_id: target.to_string(),
+                    in_thread: reply.in_thread,
+                },
+            };
+            return self.send_mentioning(&target, content, &mentions).await;
+        }
+        match reply {
+            None => self.send_message(target, content).await,
+            Some(reply) => match reply.quoted {
+                Some(quoted) => self.reply_quoting(target, quoted, content).await,
+                None => self.reply(target, content, reply.in_thread).await,
+            },
+        }
+    }
+
+    /// What an error of [`Connector::send_scheduled`] or
+    /// [`Connector::scheduling`] proves. Anything but
+    /// [`SendFailure::Unknown`] must be certain.
+    fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
+        common_failure(error)
+    }
+
+    /// Schedule a message on the service itself, or change one it holds.
+    /// Default: refused, void then holds the messages.
+    async fn scheduling(&self, _op: &ScheduleOp) -> anyhow::Result<ScheduleReply> {
+        anyhow::bail!("{} cannot schedule messages", self.connector_type())
     }
 }
 

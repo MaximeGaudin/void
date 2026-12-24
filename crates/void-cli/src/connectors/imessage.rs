@@ -17,6 +17,7 @@ inventory::submit! {
         aliases: &["imessage", "imsg"],
         menu_label: "iMessage (macOS)",
         badge: "iM",
+        scheduling: super::Scheduling::Void,
         files: Some(super::FileLimits::one_per_message(None)),
         default_poll_interval_secs: Some(DEFAULT_POLL_INTERVAL_SECS),
         build,

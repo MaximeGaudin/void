@@ -274,7 +274,7 @@ fn rewrite_or_keep(value: String, old: &str, new: &str) -> String {
 /// Rewrites `connection_id` and every id that embeds it (see
 /// [`rewrite_connection_in_id`]) in `sync_state`, `conversations`, `messages`
 /// (`id`, `conversation_id`, `external_id`, `context_id`, `reply_to_id`),
-/// `events`, `snoozes`, `remote_changes`, `hook_actions` and `hook_logs.message_id`. Runs in one `BEGIN IMMEDIATE`
+/// `events`, `snoozes`, `remote_changes`, `scheduled_messages`, `hook_actions` and `hook_logs.message_id`. Runs in one `BEGIN IMMEDIATE`
 /// transaction with deferred foreign keys: on any error nothing is changed.
 /// Refuses to rename onto a connection id that already has rows.
 impl Database {
@@ -298,6 +298,7 @@ impl Database {
             "events",
             "snoozes",
             "remote_changes",
+            "scheduled_messages",
         ] {
             let in_use: bool = tx.query_row(
                 &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE connection_id = ?1)"),
@@ -502,6 +503,8 @@ impl Database {
                 ],
             )?;
         }
+
+        super::scheduled::rename_connection(&tx, old_id, new_id)?;
 
         tx.commit()?;
         debug!(old_id, new_id, "renamed connection");

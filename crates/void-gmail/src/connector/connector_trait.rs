@@ -26,9 +26,11 @@ use void_core::connector::{Connector, ForwardOptions};
 use void_core::db::Database;
 use void_core::models::*;
 use void_core::read_state::ReadRequest;
+use void_core::scheduled::{common_failure, not_sent, unmarked, Outgoing, SendFailure};
 
 use crate::api::GmailApiClient;
 use crate::auth;
+use crate::error::GmailError;
 use crate::CONNECTOR_ID;
 
 use super::compose::{
@@ -47,6 +49,11 @@ pub struct ReplyTarget {
 }
 
 impl ReplyTarget {
+    /// The `To` header of the reply.
+    pub fn header(&self) -> &str {
+        &self.to
+    }
+
     /// Every address the reply goes to.
     pub fn addresses(&self) -> Vec<String> {
         super::compose::split_address_list(&self.to)
@@ -150,56 +157,59 @@ impl Connector for GmailConnector {
         let signature =
             ComposeSignature::from_flags(content.append_signature(), content.signature_from());
 
-        let raw = match &content {
-            MessageContent::Text { body, subject, .. } => {
-                let subject = subject.as_deref().unwrap_or("(no subject)");
-                let body =
-                    super::api_methods::maybe_append_signature(self, body, signature).await?;
-                info!(recipient = %to, subject = %subject, "sending Gmail message");
-                compose_rfc2822_ex(
-                    ComposeRecipients {
-                        to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
+        let compose = async {
+            anyhow::Ok(match &content {
+                MessageContent::Text { body, subject, .. } => {
+                    let subject = subject.as_deref().unwrap_or("(no subject)");
+                    let body =
+                        super::api_methods::maybe_append_signature(self, body, signature).await?;
+                    info!(recipient = %to, subject = %subject, "sending Gmail message");
+                    compose_rfc2822_ex(
+                        ComposeRecipients {
+                            to,
+                            cc: content.cc(),
+                            bcc: content.bcc(),
+                        },
+                        subject,
+                        &body,
+                        None,
+                        None,
+                        None,
+                    )?
+                }
+                MessageContent::File {
+                    path,
+                    caption,
                     subject,
-                    &body,
-                    None,
-                    None,
-                    None,
-                )?
-            }
-            MessageContent::File {
-                path,
-                caption,
-                subject,
-                ..
-            } => {
-                let subject = subject
-                    .as_deref()
-                    .or_else(|| path.file_name().and_then(|n| n.to_str()))
-                    .unwrap_or("(attachment)");
-                let body = caption.clone().unwrap_or_default();
-                let body =
-                    super::api_methods::maybe_append_signature(self, &body, signature).await?;
-                info!(recipient = %to, subject = %subject, "sending Gmail message with attachment");
-                compose_rfc2822_with_attachments(
-                    ComposeRecipients {
-                        to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
-                    subject,
-                    &body,
-                    &attachments_of(&content)?,
-                    None,
-                    None,
-                )?
-            }
+                    ..
+                } => {
+                    let subject = subject
+                        .as_deref()
+                        .or_else(|| path.file_name().and_then(|n| n.to_str()))
+                        .unwrap_or("(attachment)");
+                    let body = caption.clone().unwrap_or_default();
+                    let body =
+                        super::api_methods::maybe_append_signature(self, &body, signature).await?;
+                    info!(recipient = %to, subject = %subject, "sending Gmail message with attachment");
+                    compose_rfc2822_with_attachments(
+                        ComposeRecipients {
+                            to,
+                            cc: content.cc(),
+                            bcc: content.bcc(),
+                        },
+                        subject,
+                        &body,
+                        &attachments_of(&content)?,
+                        None,
+                        None,
+                    )?
+                }
+            })
         };
+        let raw = compose.await.map_err(not_sent)?;
 
         let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
-        let api = self.get_client().await?;
+        let api = self.get_client().await.map_err(not_sent)?;
         let resp = api.send_message(&encoded).await?;
         let message_id = sent_message_id(resp)?;
         debug!(message_id = %message_id, "Gmail message sent");
@@ -276,6 +286,19 @@ impl Connector for GmailConnector {
     ) -> anyhow::Result<String> {
         let target = self.reply_target(message_id).await?;
         self.reply_to(&target, content).await
+    }
+
+    async fn send_scheduled(&self, message: Outgoing<'_>) -> anyhow::Result<String> {
+        let Some(reply) = message.reply else {
+            return self.send_message(message.target, message.content).await;
+        };
+        let read = self.read_reply_target(message.target, reply.address);
+        let target = read.await.map_err(not_sent)?;
+        self.reply_to(&target, message.content).await
+    }
+
+    fn send_failure(&self, error: &anyhow::Error) -> SendFailure {
+        failure(error)
     }
 
     async fn forward(
@@ -371,9 +394,21 @@ impl GmailConnector {
     /// Read the message to reply to, and who the reply goes to: see
     /// [`ReplyTarget`]. An error when that cannot be told.
     pub async fn reply_target(&self, message_id: &str) -> anyhow::Result<ReplyTarget> {
+        self.read_reply_target(message_id, None).await
+    }
+
+    /// With `address`, the reply goes there whatever the message says now.
+    async fn read_reply_target(
+        &self,
+        message_id: &str,
+        address: Option<&str>,
+    ) -> anyhow::Result<ReplyTarget> {
         let api = self.get_client().await?;
         let original = api.get_message(message_id).await?;
-        let to = super::api_methods::reply_recipient(&original);
+        let to = match address {
+            Some(address) => address.to_string(),
+            None => super::api_methods::reply_recipient(&original),
+        };
         let target = ReplyTarget { original, to };
         if target.addresses().is_empty() {
             anyhow::bail!("Gmail message {message_id} has no address to reply to");
@@ -406,45 +441,48 @@ impl GmailConnector {
         let in_reply_to = reply_ctx.in_reply_to.clone();
         let references = reply_ctx.references.as_deref();
 
-        let raw = match &content {
-            MessageContent::Text { body, .. } => {
-                let body =
-                    super::api_methods::maybe_append_signature(self, body, signature).await?;
-                compose_rfc2822_ex(
-                    ComposeRecipients {
-                        to: &target.to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
-                    &subject,
-                    &body,
-                    in_reply_to.as_deref(),
-                    references,
-                    None,
-                )?
-            }
-            MessageContent::File { caption, .. } => {
-                let body = caption.clone().unwrap_or_default();
-                let body =
-                    super::api_methods::maybe_append_signature(self, &body, signature).await?;
-                compose_rfc2822_with_attachments(
-                    ComposeRecipients {
-                        to: &target.to,
-                        cc: content.cc(),
-                        bcc: content.bcc(),
-                    },
-                    &subject,
-                    &body,
-                    &attachments_of(&content)?,
-                    in_reply_to.as_deref(),
-                    references,
-                )?
-            }
+        let compose = async {
+            anyhow::Ok(match &content {
+                MessageContent::Text { body, .. } => {
+                    let body =
+                        super::api_methods::maybe_append_signature(self, body, signature).await?;
+                    compose_rfc2822_ex(
+                        ComposeRecipients {
+                            to: &target.to,
+                            cc: content.cc(),
+                            bcc: content.bcc(),
+                        },
+                        &subject,
+                        &body,
+                        in_reply_to.as_deref(),
+                        references,
+                        None,
+                    )?
+                }
+                MessageContent::File { caption, .. } => {
+                    let body = caption.clone().unwrap_or_default();
+                    let body =
+                        super::api_methods::maybe_append_signature(self, &body, signature).await?;
+                    compose_rfc2822_with_attachments(
+                        ComposeRecipients {
+                            to: &target.to,
+                            cc: content.cc(),
+                            bcc: content.bcc(),
+                        },
+                        &subject,
+                        &body,
+                        &attachments_of(&content)?,
+                        in_reply_to.as_deref(),
+                        references,
+                    )?
+                }
+            })
         };
+        let raw = compose.await.map_err(not_sent)?;
 
         let encoded = URL_SAFE_NO_PAD.encode(raw.as_bytes());
         // After the signature, which can trigger a settings-scope re-auth.
-        let api = self.get_client().await?;
+        let api = self.get_client().await.map_err(not_sent)?;
         let resp = api
             .send_message_in_thread(&encoded, reply_ctx.thread_id.as_deref())
             .await?;
@@ -466,6 +504,9 @@ impl GmailConnector {
         let mut bootstrapped = match self.initial_sync(db).await {
             Ok(due) => {
                 refresh.due = due;
+                if !due {
+                    void_core::sync::caught_up(db, &self.config_id);
+                }
                 true
             }
             Err(e) => {
@@ -602,6 +643,29 @@ fn poll_period(
     match active_until {
         Some(until) if until > now => poll.min(ACTIVE_POLL),
         _ => poll,
+    }
+}
+
+/// What an error of a send proves. Google answers with a 4xx when it refused
+/// the message, and may have taken it before a 5xx.
+fn failure(error: &anyhow::Error) -> SendFailure {
+    let (inner, before) = unmarked(error);
+    let later = SendFailure::NotSent { retry_in: None };
+    match inner.chain().find_map(|e| e.downcast_ref::<GmailError>()) {
+        Some(GmailError::Auth(_)) => later,
+        Some(GmailError::Status { status, message }) if status.is_client_error() => {
+            let message = message.to_lowercase();
+            let limited = message.contains("quota") || message.contains("limit exceeded");
+            match status.as_u16() {
+                401 | 429 => later,
+                408 if !before => SendFailure::Unknown,
+                408 => later,
+                403 if limited => later,
+                _ => SendFailure::Refused,
+            }
+        }
+        _ if before => later,
+        _ => common_failure(inner),
     }
 }
 

@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use void_core::models::{AttachedFile, MessageContent};
+use void_core::scheduled::{ScheduledContent, ScheduledFile, ScheduledPart};
 use void_core::store::{FrameReader, STDIN_FRAMED_FLAG};
 
 use crate::connectors::{ConnectorPlugin, FileLimits};
@@ -276,6 +277,40 @@ impl Attachments {
         }
     }
 
+    /// Copy the files of `content` to `dir`, for a message that leaves later,
+    /// and say what each message to send holds. `dir` is only created for
+    /// files; the caller removes it when anything fails.
+    pub async fn keep(
+        mut self,
+        content: MessageContent,
+        dir: &Path,
+    ) -> anyhow::Result<ScheduledContent> {
+        let mut parts = Vec::new();
+        let mut copies = Vec::new();
+        for message in split(content, self.per_message) {
+            let mut files = Vec::new();
+            for file in message.files() {
+                let path = format!("{}/{}", copies.len(), name_of(&file.path));
+                copies.push((file.path.clone(), dir.join(&path)));
+                files.push(ScheduledFile {
+                    path,
+                    mime_type: file.mime_type.clone(),
+                });
+            }
+            parts.push(scheduled_part(message, files));
+        }
+        if !copies.is_empty() {
+            self.or_interrupted(async {
+                tokio::task::spawn_blocking(move || keep_copies(&copies)).await?
+            })
+            .await?;
+        }
+        Ok(ScheduledContent {
+            parts,
+            ..Default::default()
+        })
+    }
+
     /// Send `content` with `send`, called once per message. Nothing is ever
     /// sent again: the first failure stops the rest, and when messages were
     /// sent before it, the result says which.
@@ -357,6 +392,73 @@ impl Attachments {
                 "interrupted: check whether the message was sent before you send it again"
             ),
         }
+    }
+}
+
+/// Most bytes of files void keeps for one scheduled message.
+const MAX_KEPT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Copy each file, for its owner only. On disk when this returns, like the
+/// row that will name them.
+fn keep_copies(copies: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+    let mut room = MAX_KEPT_BYTES;
+    for (from, to) in copies {
+        let shown = from.display();
+        if let Some(parent) = to.parent() {
+            create_private_dir(parent)?;
+        }
+        let source = File::open(from).with_context(|| format!("cannot read {shown}"))?;
+        let out = private_file().create_new(true).open(to)?;
+        let copied = copy_up_to(source, &out, Some(room))
+            .with_context(|| format!("cannot copy {shown} to the store"))?;
+        match copied {
+            Copied::All(bytes) => room -= bytes,
+            Copied::TooLarge => anyhow::bail!(
+                "the files are too large to keep until the message leaves: the limit is {}. \
+                 Nothing was scheduled",
+                shown_size(MAX_KEPT_BYTES)
+            ),
+        }
+        out.sync_all()?;
+    }
+    Ok(())
+}
+
+fn scheduled_part(message: MessageContent, files: Vec<ScheduledFile>) -> ScheduledPart {
+    let (text, subject, append_signature, signature_from, cc, bcc) = match message {
+        MessageContent::Text {
+            body,
+            subject,
+            append_signature,
+            signature_from,
+            cc,
+            bcc,
+        } => (
+            Some(body),
+            subject,
+            append_signature,
+            signature_from,
+            cc,
+            bcc,
+        ),
+        MessageContent::File {
+            caption,
+            subject,
+            append_signature,
+            signature_from,
+            cc,
+            bcc,
+            ..
+        } => (caption, subject, append_signature, signature_from, cc, bcc),
+    };
+    ScheduledPart {
+        text,
+        files,
+        subject,
+        append_signature,
+        signature_from,
+        cc,
+        bcc,
     }
 }
 

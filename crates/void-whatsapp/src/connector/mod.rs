@@ -29,7 +29,7 @@ mod tests;
 // Re-export public API for external crates
 pub(crate) use media::create_part_file;
 pub use media::{MAX_TRANSFER_TIMEOUT, MAX_UPLOAD_BYTES};
-pub use mentions::check_mention;
+pub use mentions::{check_mention, check_mentions};
 pub use self_chat::{OwnIdentity, SELF_CHAT_DISPLAY_NAME};
 pub use send::{normalize_phone, normalize_recipient, parse_jid};
 

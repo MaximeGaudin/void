@@ -51,6 +51,15 @@ Say who sent each message, so that `is_from_me` is right and `new_message` hooks
 - a connector that knows the user's id without asking the service returns it from `own_identity`; the others call `Database::learn_identity` once the service told it. Messages stored before are then attributed by their `sender`;
 - set `Message.is_from_me` when the service says it. Leave it `None` otherwise: the store compares `sender` with the user's ids. Never set a value that is a guess.
 
+A connector that sends messages can send them later (`Scheduling::Void`). Nobody is watching then, and a message must never leave twice (see `scheduled.rs` in `void-core`):
+
+- `send_scheduled` makes the request that sends at most once. The default calls `send_message` or `reply`: override it when these retry.
+- `send_failure` says what an error proves. Mark with `not_sent` each error raised before that request; what is not certain must be `SendFailure::Unknown`.
+- `ready_to_send` is false while the session of the sync is not connected.
+- Call `sync::caught_up` once the sync has read what it missed, and `sync::missed_something` when it lost its connection. Without it, `--unless-reply` messages never leave.
+- `reply_address` gives the address a reply goes to when the service reads it from the message (email), so that the address that was checked is the one used.
+- `scheduling` schedules, changes, deletes and lists on the service itself (`Scheduling::Service`).
+
 When the service has mentions, give them with the message: call `set_mentions` (see `mentions.rs`) on its metadata, with an empty list when there are none, and in `MessageChange::Edited`. `raw` must be the exact text in the body. Names go to `Database::remember_name`, never in the metadata. To let people mention someone, implement `send_mentioning`, and make sure that the text of `send_message` and `reply` notifies nobody (see `service/mentions.rs` in `void-cli`). `members` lists who is in a conversation.
 
 When the service says that a message was edited or deleted, keep the row (see `db/message_changes.rs`):
@@ -82,7 +91,7 @@ inventory::submit! {
         badge: "AC",
         default_poll_interval_secs: Some(3600),  // or None
         reply_id_style: ReplyIdStyle::MsgOnly, // or ConvMsg
-        supports_scheduling: false,
+        scheduling: Scheduling::No, // Void: `void sync` sends `--at` messages; Service { .. }: the service keeps the plain texts
         files: None, // or Some(FileLimits { .. }) when messages can carry files
         supports_read: false,      // true when `Connector::mark_read` or `deferred_read` is implemented
         supports_unread: false,    // true when `Connector::mark_unread` is implemented

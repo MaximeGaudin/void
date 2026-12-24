@@ -24,6 +24,7 @@ inventory::submit! {
         aliases: &["linkedin", "li"],
         menu_label: "LinkedIn",
         badge: "LI",
+        scheduling: super::Scheduling::Void,
         files: Some(super::FileLimits::one_per_message(Some(
             void_linkedin::voyager::MAX_UPLOAD_BYTES as u64,
         ))),

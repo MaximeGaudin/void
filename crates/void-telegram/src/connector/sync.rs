@@ -38,7 +38,7 @@ pub(super) async fn run_sync(
     let Some(stream) = cancel.run_until_cancelled(opening).await else {
         return Ok(());
     };
-    let mut stream = stream.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let stream = stream.map_err(|e| anyhow::anyhow!("{e}"))?;
 
     info!(connection_id, "telegram live update stream started");
 
@@ -72,6 +72,15 @@ pub(super) async fn run_sync(
         void_core::status!("[telegram:{connection_id}] listening for new messages");
     };
 
+    let caught_up = super::scheduled::CatchUp::default();
+    let caught_up = &caught_up;
+    let mut stream = super::scheduled::Watched {
+        source: stream,
+        state: caught_up,
+        db,
+        connection_id,
+    };
+
     let avatars = super::avatars::Refresher::default();
     let avatars = &avatars;
     let people = &People::default();
@@ -93,6 +102,8 @@ pub(super) async fn run_sync(
     // the sync right away instead of waiting for the backfill.
     let mut history = super::backfill::ClientHistory { client };
     let gaps_task = gaps.fill(&mut history, history_cutoff);
+    let caught_up_task = caught_up.run(client, db, connection_id, gaps);
+    tokio::pin!(caught_up_task);
     tokio::pin!(gaps_task);
     tokio::pin!(backfill_task);
     tokio::pin!(updates_task);
@@ -101,6 +112,7 @@ pub(super) async fn run_sync(
         tokio::select! {
             _ = &mut backfill_task, if backfill_running => backfill_running = false,
             () = &mut gaps_task => {}
+            () = &mut caught_up_task => {}
             result = &mut updates_task => return result,
         }
     }

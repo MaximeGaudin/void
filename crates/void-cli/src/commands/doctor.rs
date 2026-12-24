@@ -208,6 +208,7 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
             if let Some(db) = &db {
                 report_last_poll(db, &conn_config.id, "");
                 report_waiting_changes(db, &conn_config.id);
+                report_scheduled(db, &cfg, &conn_config.id, daemon_running);
                 report_slack(db, &conn_config.id);
             }
         }
@@ -336,6 +337,18 @@ fn report_last_poll(db: &Database, connection_id: &str, prefix: &str) {
     }
 }
 
+/// Scheduled messages, and those that did not leave.
+fn report_scheduled(db: &Database, cfg: &VoidConfig, connection_id: &str, daemon_running: bool) {
+    use crate::service::scheduled;
+    let summary = scheduled::summary(&scheduled::current(db, cfg), connection_id);
+    for line in summary
+        .iter()
+        .flat_map(|s| s.lines(connection_id, daemon_running))
+    {
+        say!("         {line}");
+    }
+}
+
 /// Not an issue either: the rest of the connection works.
 fn report_slack(db: &Database, connection_id: &str) {
     for warning in crate::service::health::slack_warnings(db, connection_id) {
@@ -420,6 +433,7 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
             for connection in &crate::context::config().connections {
                 report_last_poll(&db, &connection.id, &format!("{}: ", connection.id));
                 report_waiting_changes(&db, &connection.id);
+                report_scheduled(&db, crate::context::config(), &connection.id, true);
                 report_slack(&db, &connection.id);
             }
             Some(db)

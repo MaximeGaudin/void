@@ -10,7 +10,8 @@ const DELETE_BATCH: usize = 1000;
 /// hourly inbox refresh would download it again, every day. So are the
 /// conversations a connector marks `pending`: they wait for an answer. And so
 /// are the snoozed groups, until they are back and for a retention period more:
-/// deleting them would lose what the user asked to see again.
+/// deleting them would lose what the user asked to see again. And the message a
+/// scheduled reply answers: a service may want it quoted.
 const EXPIRED: &str =
     "timestamp < ?1 AND is_saved = 0 AND NOT (connector = 'gmail' AND is_archived = 0)
      AND conversation_id NOT IN (
@@ -19,7 +20,10 @@ const EXPIRED: &str =
          SELECT message_id FROM snoozes WHERE COALESCE(resurfaced_at, ?1) >= ?1)
      AND (context_id IS NULL OR context_id NOT IN (
          SELECT context_id FROM snoozes
-         WHERE context_id IS NOT NULL AND COALESCE(resurfaced_at, ?1) >= ?1))";
+         WHERE context_id IS NOT NULL AND COALESCE(resurfaced_at, ?1) >= ?1))
+     AND id NOT IN (
+         SELECT reply_to FROM scheduled_messages
+         WHERE reply_to IS NOT NULL AND status NOT IN ('sent', 'cancelled'))";
 
 /// Delete the conversations emptied by this prune. Uses
 /// `idx_messages_conv_ts` for the `NOT EXISTS` probe.

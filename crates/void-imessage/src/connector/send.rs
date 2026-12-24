@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use void_core::models::MessageContent;
+use void_core::scheduled::{not_sent, RefusedError};
 
 use super::store;
 
@@ -251,6 +252,21 @@ pub async fn execute_applescript(script: &str) -> Result<()> {
     Ok(())
 }
 
+/// Mark the AppleScript errors after which the only message of the script has
+/// not left. Others, such as a time out of Messages, prove nothing.
+pub(super) fn proven(error: anyhow::Error) -> anyhow::Error {
+    let text = error.to_string();
+    // macOS does not let void control Messages (-1743), or it is not running.
+    if text.ends_with("(-1743)") || text.ends_with("(-600)") {
+        return not_sent(error);
+    }
+    // The chat or the person does not exist.
+    if text.ends_with("(-1728)") {
+        return RefusedError(text).into();
+    }
+    error
+}
+
 /// Highest `message.ROWID` in the store; rows written by a send come after it.
 pub fn max_rowid(conn: &rusqlite::Connection) -> Result<i64> {
     Ok(
@@ -359,8 +375,8 @@ pub async fn send_and_confirm(
     content: &MessageContent,
     timeout: Duration,
 ) -> Result<String> {
-    let content = &with_absolute_path(content)?;
-    let script = build_applescript(to, content)?;
+    let content = &with_absolute_path(content).map_err(not_sent)?;
+    let script = build_applescript(to, content).map_err(not_sent)?;
     let target = parse_target(to);
     let expected = expected_rows(content);
 
@@ -369,9 +385,13 @@ pub async fn send_and_confirm(
         let conn = store::open_read_only(&path)?;
         max_rowid(&conn)
     })
-    .await??;
+    .await
+    .map_err(not_sent)?
+    .map_err(not_sent)?;
 
-    execute_applescript(&script).await?;
+    let run = execute_applescript(&script).await;
+    // A file with a caption is two messages: the first may have left.
+    run.map_err(|e| if expected == 1 { proven(e) } else { e })?;
 
     let deadline = Instant::now() + timeout;
     let poll_interval = Duration::from_millis(300);
@@ -387,10 +407,16 @@ pub async fn send_and_confirm(
         .await;
         match check.unwrap_or_else(|e| Err(anyhow!(e))) {
             Ok(SentCheck::Sent(guid)) => return Ok(format!("imessage_{connection_id}_{guid}")),
-            Ok(SentCheck::Failed(code)) => anyhow::bail!(
-                "Messages.app reported the send to {to} as failed (error {code}); \
-                 the message was not sent"
-            ),
+            Ok(SentCheck::Failed(code)) => {
+                let error = format!(
+                    "Messages.app reported the send to {to} as failed (error {code}); \
+                     the message was not sent"
+                );
+                return Err(match expected {
+                    1 => RefusedError(error).into(),
+                    _ => anyhow!(error),
+                });
+            }
             Ok(SentCheck::Pending) | Err(_) => {}
         }
     }

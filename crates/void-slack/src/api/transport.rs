@@ -38,6 +38,17 @@ pub(crate) fn retry_wait(header: Option<&str>) -> Duration {
         .min(cap)
 }
 
+tokio::task_local! {
+    static AT_MOST_ONCE: ();
+}
+
+/// Run `fut` without ever repeating a write Slack answered with an error, even
+/// one that looks temporary: it may have been applied. For what leaves with
+/// nobody watching.
+pub(crate) async fn at_most_once<F: std::future::Future>(fut: F) -> F::Output {
+    AT_MOST_ONCE.scope((), fut).await
+}
+
 fn is_retryable_json(err: &str) -> bool {
     matches!(err, "ratelimited" | "internal_error" | "fatal_error")
 }
@@ -59,7 +70,7 @@ impl SlackApiClient {
     /// accepted trade-off — the same policy as the Gmail connector.
     /// Transport failures (no response at all) are retried only when
     /// `idempotent` is set: a POST may have been applied before the
-    /// connection dropped.
+    /// connection dropped. Inside [`at_most_once`], a POST is made once.
     pub(crate) async fn request_with_retry<T, F, Fut>(
         &self,
         label: &str,
@@ -71,7 +82,9 @@ impl SlackApiClient {
         Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,
         T: DeserializeOwned,
     {
-        for attempt in 0..=MAX_RETRIES {
+        let once = !idempotent && AT_MOST_ONCE.try_with(|_| ()).is_ok();
+        let retries = if once { 0 } else { MAX_RETRIES };
+        for attempt in 0..=retries {
             let resp = match send().await {
                 Ok(resp) => resp,
                 Err(e)
@@ -90,7 +103,7 @@ impl SlackApiClient {
             let wait = Self::retry_after(&resp);
 
             if is_retryable_status(status) {
-                if attempt < MAX_RETRIES {
+                if attempt < retries {
                     warn!(
                         %status,
                         wait_secs = wait.as_secs(),
@@ -102,14 +115,14 @@ impl SlackApiClient {
                     continue;
                 }
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return Err(SlackError::RateLimited(MAX_RETRIES, label.to_string()));
+                    return Err(SlackError::RateLimited(retries, label.to_string()));
                 }
                 return Err(resp.error_for_status().expect_err("retryable 5xx").into());
             }
 
             let slack_resp = SlackResponse::from_value(resp.json().await?);
             if let Some(ref err) = slack_resp.error {
-                if is_retryable_json(err) && attempt < MAX_RETRIES {
+                if is_retryable_json(err) && attempt < retries {
                     warn!(
                         error = %err,
                         wait_secs = wait.as_secs(),

@@ -170,16 +170,20 @@ async fn run_schedule(args: &ScheduleArgs) -> anyhow::Result<()> {
             }
         })?;
     crate::service::journal::connection(&connection.id);
-    let (scheduled_id, post_at) = crate::service::writes::schedule_slack(
+    let db = crate::context::open_db_writable()?;
+    let scheduled = crate::service::writes::schedule_slack(
+        &db,
         cfg,
         connection,
         &crate::context::store_path(),
         &args.channel,
         args.thread.as_deref(),
         &outgoing.text,
+        &args.mentions,
         &args.at,
     )
     .await?;
+    let (scheduled_id, post_at) = (scheduled.id, scheduled.scheduled_at.unwrap_or_default());
 
     crate::service::journal::object(&scheduled_id);
 

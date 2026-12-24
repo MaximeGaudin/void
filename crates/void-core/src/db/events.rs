@@ -193,7 +193,7 @@ impl Database {
     }
 
     /// Delete all data of one connection (messages, conversations, events,
-    /// snoozes, remote_changes, sync_state), in one transaction. Used when a connection is
+    /// snoozes, remote_changes, scheduled_messages, sync_state), in one transaction. Used when a connection is
     /// removed from the config. Returns the number of deleted rows.
     pub fn clear_connection_data(&self, connection_id: &str) -> Result<usize, DbError> {
         super::in_immediate_tx(&*self.conn()?, |conn| {
@@ -202,6 +202,7 @@ impl Database {
                 "messages",
                 "snoozes",
                 "remote_changes",
+                "scheduled_messages",
                 "conversations",
                 "events",
             ] {

@@ -97,11 +97,13 @@ impl GmailConnector {
     pub(crate) async fn sync_then_refresh(&self, db: &Database, refresh: &mut Refresh) -> usize {
         let arrived = match self.incremental_sync(db).await {
             Ok(arrived) => {
+                void_core::sync::caught_up(db, &self.config_id);
                 refresh.history_failures = 0;
                 arrived
             }
             Err(e) => {
                 self.note_refusal(&e);
+                void_core::sync::missed_something(db, &self.config_id);
                 error!(connection_id = %self.config_id, "incremental sync error: {e}");
                 refresh.history_failures += 1;
                 0
