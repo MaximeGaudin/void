@@ -911,27 +911,35 @@ async fn an_edit_does_not_bring_back_a_cancelled_message() {
 }
 
 /// `void scheduled list` asks the service, and the message is edited, which
-/// gives it another id there, before the answer is written.
+/// may give it another id there, before the answer is written.
 #[tokio::test]
 async fn an_old_answer_of_the_service_does_not_undo_an_edit() {
-    let w = World::new();
-    held(&w, "Q1");
-    let before = w.row("Q1");
-    let edited = change(&w, &failing(vec![]), "Q1", Some("new")).await;
-    assert!(matches!(edited, HeldChange::Done(_)));
-    let after = w.row("Q1");
-    assert_ne!(before.service_id, after.service_id);
+    // R5-4: Telegram edits in place, and keeps the id.
+    for edits_in_place in [false, true] {
+        let w = World::new();
+        held(&w, "Q1");
+        let before = w.row("Q1");
+        let stub = Arc::new(Stub {
+            id: "w".into(),
+            edits_in_place,
+            ..Default::default()
+        });
+        let edited = change(&w, &stub, "Q1", Some("new")).await;
+        assert!(matches!(edited, HeldChange::Done(_)));
+        let after = w.row("Q1");
+        assert_eq!(before.service_id == after.service_id, edits_in_place);
 
-    w.db.service_lost_scheduled(&before, T0).unwrap();
-    assert_eq!(w.status("Q1"), ScheduledStatus::Waiting);
-    let old = before.content.as_ref().unwrap();
-    w.db.refresh_service_scheduled(&before, old, before.send_at)
-        .unwrap();
-    assert_eq!(w.row("Q1").content.unwrap().text(), "new");
+        w.db.service_lost_scheduled(&before, T0).unwrap();
+        assert_eq!(w.status("Q1"), ScheduledStatus::Waiting);
+        let old = before.content.as_ref().unwrap();
+        w.db.refresh_service_scheduled(&before, old, before.send_at)
+            .unwrap();
+        assert_eq!(w.row("Q1").content.unwrap().text(), "new");
 
-    // An answer about the message as it is now counts.
-    w.db.service_lost_scheduled(&after, T0).unwrap();
-    assert_eq!(w.status("Q1"), ScheduledStatus::Cancelled);
+        // An answer about the message as it is now counts.
+        w.db.service_lost_scheduled(&after, T0).unwrap();
+        assert_eq!(w.status("Q1"), ScheduledStatus::Cancelled);
+    }
 }
 
 #[tokio::test]

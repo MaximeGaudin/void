@@ -695,8 +695,8 @@ impl Database {
     }
 
     /// What the service holds now, for a message it holds. `row` is what was
-    /// read before the service was asked: nothing changes when the service
-    /// holds the message under another id since then.
+    /// read before the service was asked: nothing changes when the message was
+    /// edited since then.
     pub fn refresh_service_scheduled(
         &self,
         row: &ScheduledMessage,
@@ -704,12 +704,14 @@ impl Database {
         send_at: i64,
     ) -> Result<(), DbError> {
         in_immediate_tx(&*self.conn()?, |conn| {
+            if !is_unedited(conn, row)? {
+                return Ok(());
+            }
             let updated = conn.execute(
                 "UPDATE main.scheduled_messages SET send_at = ?2, status = 'waiting', error = NULL,
                     claim = NULL, finished_at = NULL
-                 WHERE id = ?1 AND held_by = 'service' AND service_id IS ?3
-                    AND status IN ('waiting', 'unknown')",
-                params![row.id, send_at, row.service_id],
+                 WHERE id = ?1 AND held_by = 'service' AND status IN ('waiting', 'unknown')",
+                params![row.id, send_at],
             )?;
             if updated > 0 {
                 put_content(conn, &row.id, content)?;
@@ -722,12 +724,14 @@ impl Database {
     /// as for [`Database::refresh_service_scheduled`].
     pub fn service_lost_scheduled(&self, row: &ScheduledMessage, now: i64) -> Result<(), DbError> {
         in_immediate_tx(&*self.conn()?, |conn| {
+            if !is_unedited(conn, row)? {
+                return Ok(());
+            }
             conn.execute(
                 "UPDATE main.scheduled_messages SET status = 'cancelled', finished_at = ?2,
                     error = 'the service no longer has it: it was cancelled or sent from there'
-                 WHERE id = ?1 AND held_by = 'service' AND service_id IS ?3
-                    AND status = 'waiting'",
-                params![row.id, now, row.service_id],
+                 WHERE id = ?1 AND held_by = 'service' AND status = 'waiting'",
+                params![row.id, now],
             )?;
             Ok(())
         })
@@ -803,6 +807,14 @@ fn miss(conn: &Connection, row: &ScheduledMessage, now: i64) -> Result<(), DbErr
         None => "void sync was not running, or not connected, when it had to leave".to_string(),
     };
     finish(conn, &row.id, ScheduledStatus::Missed, Some(&why), now)
+}
+
+/// Whether the message is still the one of `row`: Slack gives another id to one
+/// that is edited, Telegram does not.
+fn is_unedited(conn: &Connection, row: &ScheduledMessage) -> Result<bool, DbError> {
+    Ok(get(conn, &row.id)?.is_some_and(|now| {
+        now.service_id == row.service_id && now.send_at == row.send_at && now.content == row.content
+    }))
 }
 
 fn put_content(conn: &Connection, id: &str, content: &ScheduledContent) -> Result<(), DbError> {
