@@ -823,7 +823,7 @@ impl<'a> Daemon<'a> {
 }
 
 /// No endpoint, or nobody behind it.
-fn is_unreachable(e: &anyhow::Error) -> bool {
+pub(crate) fn is_unreachable(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("failed to connect to WhatsApp RPC")
 }
 
