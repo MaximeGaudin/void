@@ -57,6 +57,8 @@ pub(crate) struct SocketTiming {
     /// `history_retry_max`.
     pub history_retry: Duration,
     pub history_retry_max: Duration,
+    /// Time between two passes over what could not be read several times.
+    pub history_slow_retry: Duration,
 }
 
 impl Default for SocketTiming {
@@ -69,6 +71,7 @@ impl Default for SocketTiming {
             history_gap: Duration::from_secs(60),
             history_retry: Duration::from_secs(10),
             history_retry_max: Duration::from_secs(600),
+            history_slow_retry: Duration::from_secs(600),
         }
     }
 }
@@ -88,8 +91,8 @@ fn doubling(base: Duration, failures: u32) -> Duration {
     base.saturating_mul(1u32 << failures.saturating_sub(1).min(16))
 }
 
-/// Passes that read everything but some conversations are tried again this
-/// many times: a conversation can fail for good.
+/// Passes that read everything but some conversations are soon tried again
+/// this many times, then slowly: a conversation can fail for good.
 const INCOMPLETE_RETRIES: u32 = 3;
 
 /// `apps.connections.open` errors that retrying cannot fix.
@@ -178,13 +181,16 @@ impl SlackConnector {
             if work.repair.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 self.repair_event_subscriptions().await;
             }
-            let session = self.caught_up.session();
+            let session = self.pass_session();
+            let mut left = 0;
             let retry = match self.history_pass(db, starting).await {
-                Ok(0) => {
-                    self.caught_up.read_all(db, &self.connection_id, session);
-                    false
+                Ok(failed) => {
+                    if self.only_refusals(failed) {
+                        self.caught_up.read_all(db, &self.connection_id, session);
+                    }
+                    left = failed;
+                    failed > 0 && failures < INCOMPLETE_RETRIES
                 }
-                Ok(_) => failures < INCOMPLETE_RETRIES,
                 Err(e) => {
                     warn!(connection_id = %self.connection_id, error = %e, "reading the Slack history failed, will retry");
                     true
@@ -197,6 +203,18 @@ impl SlackConnector {
                 self.scope_next_pass(reconnected.is_err());
                 tokio::time::sleep_until(started + timing.history_retry).await;
             } else {
+                if left > 0 {
+                    // `--unless-reply` messages wait for these conversations.
+                    let slow = timing.history_slow_retry;
+                    let reconnected = tokio::time::timeout(slow, work.connected.notified()).await;
+                    self.scope_next_pass(reconnected.is_err());
+                    if reconnected.is_ok() {
+                        failures = 0;
+                        starting = false;
+                        tokio::time::sleep_until(started + timing.history_gap).await;
+                    }
+                    continue;
+                }
                 failures = 0;
                 starting = false;
                 self.scope_next_pass(false);

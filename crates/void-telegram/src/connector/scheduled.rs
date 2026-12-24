@@ -201,7 +201,8 @@ fn check_deleted(answer: &tl::enums::Updates, id: i32) -> anyhow::Result<()> {
     }
 }
 
-/// Without any update for this long, those missed while offline have arrived.
+/// Without a late message for this long, those missed while offline have
+/// arrived. The other updates say nothing: on a busy account they never stop.
 const QUIET: Duration = Duration::from_secs(10);
 
 /// Whether the store has every message up to now: Telegram answers, and sends
@@ -209,55 +210,101 @@ const QUIET: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub(crate) struct CatchUp {
     done: AtomicBool,
-    last_update: Mutex<Option<Instant>>,
+    last_late: Mutex<Option<Instant>>,
 }
 
 impl CatchUp {
     fn is_quiet(&self) -> bool {
-        let last = *self.last_update.lock().unwrap_or_else(|e| e.into_inner());
+        let last = *self.last_late.lock().unwrap_or_else(|e| e.into_inner());
         last.is_none_or(|at| at.elapsed() >= QUIET)
     }
 
     /// Never ends.
-    pub(crate) async fn run(
-        &self,
-        client: &Client,
-        db: &Database,
-        connection_id: &str,
-        gaps: &super::gaps::GapWatch<'_>,
-    ) {
-        let answers = || async {
-            if gaps.is_open() {
-                return false;
-            }
-            let state = client.invoke(&tl::functions::updates::GetState {});
-            matches!(
-                tokio::time::timeout(Duration::from_secs(30), state).await,
-                Ok(Ok(_))
-            )
-        };
-        self.run_with(answers, || void_core::sync::caught_up(db, connection_id))
-            .await;
-    }
-
-    async fn run_with<F: Future<Output = bool>>(&self, answers: impl Fn() -> F, tell: impl Fn()) {
+    pub(crate) async fn run(&self, service: &impl Service) {
         loop {
-            if !self.done.load(Ordering::SeqCst) && answers().await {
+            if self.done.load(Ordering::SeqCst) && service.has_gap() {
+                self.done.store(false, Ordering::SeqCst);
+            }
+            let mut slept = false;
+            if !self.done.load(Ordering::SeqCst) && service.answers().await {
                 self.done.store(true, Ordering::SeqCst);
-                tokio::time::sleep(QUIET).await;
+                slept |= pause(service, QUIET).await;
                 while self.done.load(Ordering::SeqCst) && !self.is_quiet() {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    slept |= pause(service, Duration::from_secs(1)).await;
                 }
                 // Still true: the stream did not fail meanwhile. And no gap was
-                // found, which only the updates tell.
-                if !answers().await {
+                // found.
+                if slept || !service.answers().await {
                     self.done.store(false, Ordering::SeqCst);
                 } else if self.done.load(Ordering::SeqCst) {
-                    tell();
+                    service.tell(true);
                 }
             }
-            tokio::time::sleep(Duration::from_secs(15)).await;
+            slept |= pause(service, Duration::from_secs(15)).await;
+            if slept {
+                // grammers connects again without an error.
+                self.done.store(false, Ordering::SeqCst);
+                service.tell(false);
+            }
         }
+    }
+}
+
+/// Wait. Returns whether the machine slept meanwhile.
+async fn pause(service: &impl Service, wait: Duration) -> bool {
+    let start = service.now();
+    tokio::time::sleep(wait).await;
+    service.now() - start > wait.as_secs() as i64 + 30
+}
+
+/// What [`CatchUp`] watches.
+pub(crate) trait Service: Sync {
+    /// Whether Telegram answers and there is no gap to fill.
+    fn answers(&self) -> impl Future<Output = bool> + Send;
+    fn has_gap(&self) -> bool;
+    /// Say whether the store has every message.
+    fn tell(&self, caught_up: bool);
+    /// Unix seconds.
+    fn now(&self) -> i64;
+}
+
+pub(crate) struct Telegram<'a> {
+    pub client: &'a Client,
+    pub db: &'a Database,
+    pub connection_id: &'a str,
+    pub gaps: &'a super::gaps::GapWatch<'a>,
+}
+
+impl Service for Telegram<'_> {
+    async fn answers(&self) -> bool {
+        if self.has_gap() {
+            return false;
+        }
+        let state = self.client.invoke(&tl::functions::updates::GetState {});
+        let state = tokio::time::timeout(Duration::from_secs(30), state).await;
+        if !matches!(state, Ok(Ok(_))) {
+            return false;
+        }
+        // After a long time offline the updates may never come: do not wait
+        // for one to notice.
+        self.gaps.seen(self.now());
+        !self.has_gap()
+    }
+
+    fn has_gap(&self) -> bool {
+        self.gaps.is_open()
+    }
+
+    fn tell(&self, caught_up: bool) {
+        if caught_up {
+            void_core::sync::caught_up(self.db, self.connection_id);
+        } else {
+            void_core::sync::missed_something(self.db, self.connection_id);
+        }
+    }
+
+    fn now(&self) -> i64 {
+        chrono::Utc::now().timestamp()
     }
 }
 
@@ -278,14 +325,15 @@ where
     async fn next_update(&mut self) -> Result<Self::Update, InvocationError> {
         let next = self.source.next_update().await;
         match &next {
-            Ok(_) => {
+            Ok(update) if S::is_late(update) => {
                 let mut last = self
                     .state
-                    .last_update
+                    .last_late
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 *last = Some(Instant::now());
             }
+            Ok(_) => {}
             Err(_) => {
                 self.state.done.store(false, Ordering::SeqCst);
                 void_core::sync::missed_something(self.db, self.connection_id);
@@ -297,12 +345,17 @@ where
     async fn persist_state(&mut self) {
         self.source.persist_state().await;
     }
+
+    fn is_late(update: &Self::Update) -> bool {
+        S::is_late(update)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use grammers_mtsender::RpcError;
+    use std::sync::atomic::AtomicI64;
     use void_core::scheduled::not_sent;
 
     fn rpc(code: i32, name: &str, value: Option<u32>) -> anyhow::Error {
@@ -371,35 +424,124 @@ mod tests {
         assert!(!connector.ready_to_send());
     }
 
+    /// Telegram as a test wants it. Its clock follows the one of the test.
+    struct Fake {
+        start: Instant,
+        slept: AtomicI64,
+        up: AtomicBool,
+        gap: AtomicBool,
+        told: AtomicBool,
+    }
+
+    impl Fake {
+        fn new(up: bool) -> Self {
+            Self {
+                start: Instant::now(),
+                slept: AtomicI64::new(0),
+                up: up.into(),
+                gap: false.into(),
+                told: false.into(),
+            }
+        }
+
+        fn told(&self) -> bool {
+            self.told.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Service for Fake {
+        async fn answers(&self) -> bool {
+            self.up.load(Ordering::SeqCst) && !self.has_gap()
+        }
+
+        fn has_gap(&self) -> bool {
+            self.gap.load(Ordering::SeqCst)
+        }
+
+        fn tell(&self, caught_up: bool) {
+            self.told.store(caught_up, Ordering::SeqCst);
+        }
+
+        fn now(&self) -> i64 {
+            self.start.elapsed().as_secs() as i64 + self.slept.load(Ordering::SeqCst)
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn caught_up_once_telegram_answers_and_is_quiet() {
         let state = CatchUp::default();
-        let told = AtomicBool::new(false);
-        let up = AtomicBool::new(false);
-        let watch = state.run_with(
-            || async { up.load(Ordering::SeqCst) },
-            || told.store(true, Ordering::SeqCst),
-        );
+        let telegram = Fake::new(false);
         let story = async {
             tokio::time::sleep(Duration::from_secs(100)).await;
-            assert!(!told.load(Ordering::SeqCst), "Telegram does not answer");
-            up.store(true, Ordering::SeqCst);
+            assert!(!telegram.told(), "Telegram does not answer");
+            telegram.up.store(true, Ordering::SeqCst);
             for _ in 0..40 {
-                *state.last_update.lock().unwrap() = Some(Instant::now());
+                *state.last_late.lock().unwrap() = Some(Instant::now());
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            assert!(!told.load(Ordering::SeqCst), "updates still arrive");
+            assert!(!telegram.told(), "updates still arrive");
             // A gap found meanwhile has to be filled first.
-            up.store(false, Ordering::SeqCst);
+            telegram.gap.store(true, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(100)).await;
-            assert!(!told.load(Ordering::SeqCst), "a gap is open");
-            up.store(true, Ordering::SeqCst);
+            assert!(!telegram.told(), "a gap is open");
+            telegram.gap.store(false, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(30)).await;
-            assert!(told.load(Ordering::SeqCst));
+            assert!(telegram.told());
         };
         tokio::select! {
-            () = watch => unreachable!(),
+            () = state.run(&telegram) => unreachable!(),
             () = story => {}
         }
+    }
+
+    /// R4-CH-4: what was said before does not hold after a sleep of the
+    /// machine, nor once a gap is found, and is said again.
+    #[tokio::test(start_paused = true)]
+    async fn catches_up_again_after_a_sleep_and_a_gap() {
+        let state = CatchUp::default();
+        let telegram = Fake::new(true);
+        let story = async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(telegram.told());
+
+            telegram.up.store(false, Ordering::SeqCst);
+            telegram.slept.store(600, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(!telegram.told(), "slept, and still offline");
+            telegram.up.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(telegram.told());
+
+            // The watch of the gaps says so itself.
+            telegram.gap.store(true, Ordering::SeqCst);
+            telegram.tell(false);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(!telegram.told());
+            telegram.gap.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(telegram.told(), "the gap was filled");
+        };
+        tokio::select! {
+            () = state.run(&telegram) => unreachable!(),
+            () = story => {}
+        }
+    }
+
+    /// R4-CH-5: updates follow one another without end on a busy account.
+    #[tokio::test]
+    async fn only_late_messages_say_that_some_are_still_to_come() {
+        use super::super::update_loop::tests::FakeSource;
+        let state = CatchUp::default();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut watched = Watched {
+            source: FakeSource::new(vec![Ok(2), Ok(1)]),
+            state: &state,
+            db: &db,
+            connection_id: "tg",
+        };
+        watched.next_update().await.unwrap();
+        assert!(state.is_quiet());
+        watched.next_update().await.unwrap();
+        assert!(!state.is_quiet());
     }
 }

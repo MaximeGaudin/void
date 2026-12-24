@@ -48,6 +48,8 @@ pub(super) async fn run_sync(
         warn!(connection_id, error = %e, "cannot tell which old telegram messages are the user's");
     }
 
+    let gaps = super::gaps::GapWatch::start(db, connection_id, chrono::Utc::now().timestamp());
+    let gaps = &gaps;
     let backfill_task = async {
         let mut source = super::backfill::ClientHistory { client };
         // History is not news: the backfill fires no `new_message` hooks.
@@ -68,6 +70,7 @@ pub(super) async fn run_sync(
             }
             Err(e) => warn!(connection_id, error = %e, "telegram backfill failed"),
         }
+        gaps.import_ended();
         super::avatars::refresh_dialogs(client, db, connection_id).await;
         void_core::status!("[telegram:{connection_id}] listening for new messages");
     };
@@ -84,8 +87,6 @@ pub(super) async fn run_sync(
     let avatars = super::avatars::Refresher::default();
     let avatars = &avatars;
     let people = &People::default();
-    let gaps = super::gaps::GapWatch::start(db, connection_id, chrono::Utc::now().timestamp());
-    let gaps = &gaps;
     let updates_task = super::update_loop::run_update_loop(
         &mut stream,
         |update: Arc<Update>| async move {
@@ -102,7 +103,13 @@ pub(super) async fn run_sync(
     // the sync right away instead of waiting for the backfill.
     let mut history = super::backfill::ClientHistory { client };
     let gaps_task = gaps.fill(&mut history, history_cutoff);
-    let caught_up_task = caught_up.run(client, db, connection_id, gaps);
+    let telegram = super::scheduled::Telegram {
+        client,
+        db,
+        connection_id,
+        gaps,
+    };
+    let caught_up_task = caught_up.run(&telegram);
     tokio::pin!(caught_up_task);
     tokio::pin!(gaps_task);
     tokio::pin!(backfill_task);

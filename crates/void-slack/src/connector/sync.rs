@@ -53,6 +53,10 @@ pub(crate) struct PassScope {
     only: Vec<String>,
     /// Ids of those that the last pass could not read.
     unread: Vec<String>,
+    /// How many of them Slack refuses to show.
+    refused: usize,
+    /// The connection of the socket when everything was last read.
+    session: Option<u64>,
 }
 
 /// The start of the window to read for a cursor.
@@ -81,6 +85,24 @@ impl SlackConnector {
         let mut scope = self.pass_scope();
         let unread = std::mem::take(&mut scope.unread);
         scope.only = if unread_only { unread } else { Vec::new() };
+    }
+
+    /// The connection of the socket whose events, with the pass that starts
+    /// now, make up everything. A pass over a few conversations only completes
+    /// the one before: the socket must not have changed since.
+    pub(crate) fn pass_session(&self) -> Option<u64> {
+        let mut scope = self.pass_scope();
+        if scope.only.is_empty() {
+            scope.session = self.caught_up.session();
+        }
+        scope.session
+    }
+
+    /// Whether the last pass, which could not read `failed` conversations,
+    /// missed nothing that matters to `--unless-reply`: nothing can be sent to
+    /// a conversation that Slack refuses to show.
+    pub(crate) fn only_refusals(&self, failed: usize) -> bool {
+        self.pass_scope().refused == failed
     }
 
     /// Start of the 7-day backfill window, in Unix seconds.
@@ -223,6 +245,7 @@ impl SlackConnector {
         progress.set_items_total(active.len() as u64);
 
         let mut failed: Vec<String> = Vec::new();
+        let mut refused = 0usize;
         let mut unanswered = 0usize;
         for conv in &active {
             let conversation = map_conversation(conv, &self.connection_id, &user_cache);
@@ -296,6 +319,7 @@ impl SlackConnector {
                                 return Err(e.into());
                             }
                         }
+                        refused += usize::from(super::read_state::is_about_one(&e));
                         complete = false;
                         break;
                     }
@@ -515,7 +539,11 @@ impl SlackConnector {
         progress.finish();
         let unread = failed;
         let failed = unread.len();
-        self.pass_scope().unread = unread;
+        {
+            let mut scope = self.pass_scope();
+            scope.unread = unread;
+            scope.refused = refused;
+        }
         info!(
             connection_id = %self.connection_id,
             conversations = progress.items,

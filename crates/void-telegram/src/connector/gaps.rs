@@ -8,7 +8,8 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use grammers_mtsender::InvocationError;
+use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
 use void_core::db::Database;
 use void_core::models::Conversation;
@@ -16,6 +17,7 @@ use void_core::models::Conversation;
 use super::backfill::{HistorySource, BACKFILL_DONE_KEY};
 use super::ids;
 use super::sync::build_void_message;
+use super::{read_state, read_status};
 
 /// `sync_state` keys: when the last update was handled, and the period
 /// (`<from> <to>`) that is still to be checked. Unix seconds.
@@ -32,9 +34,9 @@ const LIVE_MARGIN_SECS: i64 = 5 * 60;
 const SAVE_EVERY_SECS: i64 = 30;
 /// Time left to the updates that were missed to arrive.
 const SETTLE: Duration = Duration::from_secs(60);
-/// Wait after a failure (network, flood wait), and how often to try.
+/// Wait after a failure (network, flood wait). It is tried for as long as the
+/// gap is open: `--unless-reply` messages wait for it.
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
-const MAX_ATTEMPTS: u32 = 4;
 
 /// Limits of one pass.
 #[derive(Clone, Copy)]
@@ -62,6 +64,8 @@ pub(crate) struct GapWatch<'a> {
     last: AtomicI64,
     saved: AtomicI64,
     found: Notify,
+    /// Whether the import of this run has ended.
+    imported: watch::Sender<bool>,
 }
 
 impl<'a> GapWatch<'a> {
@@ -75,6 +79,7 @@ impl<'a> GapWatch<'a> {
             last: AtomicI64::new(last.unwrap_or(now)),
             saved: AtomicI64::new(0),
             found: Notify::new(),
+            imported: watch::Sender::new(false),
         };
         if state(PENDING_KEY).is_some() {
             watch.found.notify_one();
@@ -83,7 +88,8 @@ impl<'a> GapWatch<'a> {
         watch
     }
 
-    /// An update was handled at `now`.
+    /// An update was handled at `now`, or Telegram answered after an
+    /// interruption.
     pub(crate) fn seen(&self, now: i64) {
         let last = self.last.swap(now, Ordering::SeqCst);
         if now - last >= MIN_SILENCE_SECS {
@@ -91,6 +97,7 @@ impl<'a> GapWatch<'a> {
             let from = self.pending().map_or(last, |(from, _)| from.min(last));
             let to = now - LIVE_MARGIN_SECS;
             self.save(PENDING_KEY, &format!("{from} {to}"));
+            void_core::sync::missed_something(self.db, self.connection_id);
             self.found.notify_one();
         }
         if now - self.saved.load(Ordering::SeqCst) >= SAVE_EVERY_SECS {
@@ -120,13 +127,30 @@ impl<'a> GapWatch<'a> {
         Some((from.parse().ok()?, to.parse().ok()?))
     }
 
+    /// The import of this run has ended, complete or not.
+    pub(crate) fn import_ended(&self) {
+        self.imported.send_replace(true);
+    }
+
+    /// The first import reads the recent history itself: a gap is what it did
+    /// not read. One that was over before only checks what is read.
+    async fn after_first_import(&self) {
+        let done = self
+            .db
+            .get_sync_state(self.connection_id, BACKFILL_DONE_KEY);
+        if !matches!(done, Ok(Some(_))) {
+            // The sender lives as long as `self`.
+            let _ = self.imported.subscribe().wait_for(|ended| *ended).await;
+        }
+    }
+
     /// Fill each gap found, for as long as the sync runs.
     pub(crate) async fn fill<S: HistorySource>(&self, source: &mut S, cutoff: Option<i64>) {
         loop {
             self.found.notified().await;
+            self.after_first_import().await;
             tokio::time::sleep(SETTLE).await;
-            for attempt in 1..=MAX_ATTEMPTS {
-                let Some(gap) = self.pending() else { break };
+            while let Some(gap) = self.pending() {
                 let id = self.connection_id;
                 match fill_gap(source, self.db, id, gap, cutoff, Limits::default()).await {
                     Ok(stored) => {
@@ -144,10 +168,8 @@ impl<'a> GapWatch<'a> {
                         break;
                     }
                     Err(e) => {
-                        warn!(connection_id = id, attempt, error = %e, "could not check what Telegram did not send");
-                        if attempt < MAX_ATTEMPTS {
-                            tokio::time::sleep(RETRY_AFTER).await;
-                        }
+                        warn!(connection_id = id, error = %e, "could not check what Telegram did not send");
+                        tokio::time::sleep(RETRY_AFTER).await;
                     }
                 }
             }
@@ -155,9 +177,26 @@ impl<'a> GapWatch<'a> {
     }
 }
 
+/// Whether a chat cannot be read, now or later: the user left it, for example.
+/// Unlike a flood wait or the network.
+fn is_unreadable(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<InvocationError>() {
+        Some(InvocationError::Rpc(e)) => {
+            (400..500).contains(&e.code) && e.code != 401 && e.code != 420
+        }
+        Some(_) => false,
+        // Telegram did not say how to reach it: nothing was asked.
+        None => true,
+    }
+}
+
 /// Read the chats with messages after `from` of which void stored none dated
-/// between `from` and `to`. Stops at the first refusal (a long flood wait).
-/// Returns the number of messages stored.
+/// between `from` and `to`. Stops at the first failure (a long flood wait),
+/// but goes on without a chat that cannot be read. Returns the number of
+/// messages stored.
+///
+/// What was read elsewhere meanwhile was not sent either: it comes with the
+/// list of chats.
 pub(crate) async fn fill_gap<S: HistorySource>(
     source: &mut S,
     db: &Database,
@@ -166,16 +205,18 @@ pub(crate) async fn fill_gap<S: HistorySource>(
     cutoff: Option<i64>,
     limits: Limits,
 ) -> anyhow::Result<usize> {
-    // The first import, which is not over, reads the recent history itself.
-    if db
-        .get_sync_state(connection_id, BACKFILL_DONE_KEY)?
-        .is_none()
-    {
-        return Ok(0);
-    }
     let from = cutoff.map_or(from, |cutoff| from.max(cutoff));
     let (mut read, mut stored) = (0usize, 0usize);
-    for dialog in &source.dialogs().await? {
+    let dialogs = source.dialogs().await?;
+    for dialog in &dialogs {
+        if let Some(max_id) = dialog.read_outbox_max_id {
+            read_status::read_up_to(db, connection_id, &dialog.chat_id, max_id, None)?;
+        }
+        if let Some(read) = dialog.read {
+            read_state::apply_dialog(db, connection_id, &dialog.chat_id, read)?;
+        }
+    }
+    for dialog in &dialogs {
         let Some((top_id, top_date)) = dialog.top else {
             continue;
         };
@@ -203,20 +244,26 @@ pub(crate) async fn fill_gap<S: HistorySource>(
         if read > 0 {
             tokio::time::sleep(limits.spacing).await;
         }
-        let messages = source.recent_messages(dialog, limit, Some(from)).await?;
+        let messages = match source.recent_messages(dialog, limit, Some(from)).await {
+            Err(e) if is_unreadable(&e) => {
+                warn!(connection_id, conversation = %conv_id, error = %e, "cannot read what this Telegram chat missed");
+                read += 1;
+                continue;
+            }
+            messages => messages?,
+        };
         read += messages.len().max(1);
         if messages.len() == limit {
             warn!(connection_id, conversation = %conv_id, limit, "more Telegram messages were missed than are read again");
         }
+        let read_up_to = read_status::position(db, connection_id, &dialog.chat_id)?;
         let mut missing = Vec::new();
         for fields in &messages {
             if !has(fields.id)? {
-                missing.push(build_void_message(
-                    fields,
-                    connection_id,
-                    &dialog.chat_id,
-                    &conv_id,
-                ));
+                let mut message =
+                    build_void_message(fields, connection_id, &dialog.chat_id, &conv_id);
+                read_status::set(&mut message, fields.id, dialog.kind, read_up_to);
+                missing.push(message);
             }
         }
         if missing.is_empty() {
@@ -242,6 +289,9 @@ pub(crate) async fn fill_gap<S: HistorySource>(
         missing.reverse();
         db.upsert_messages(&missing)?;
         db.touch_conversation(&conv_id, top_date)?;
+        if let Some(read) = dialog.read {
+            read_state::apply_dialog(db, connection_id, &dialog.chat_id, read)?;
+        }
         stored += missing.len();
     }
     Ok(stored)
@@ -257,6 +307,30 @@ mod tests {
     /// Chats with the ids of their messages, newest first; a message is dated
     /// by its id.
     struct Chats(Vec<(&'static str, Vec<i32>)>, Vec<String>);
+
+    /// `Chats` whose list is refused the first times.
+    struct Offline(Chats, u32);
+
+    impl HistorySource for Offline {
+        type Handle = usize;
+
+        async fn dialogs(&mut self) -> anyhow::Result<Vec<DialogInfo<usize>>> {
+            if self.1 > 0 {
+                self.1 -= 1;
+                anyhow::bail!("no network");
+            }
+            self.0.dialogs().await
+        }
+
+        async fn recent_messages(
+            &mut self,
+            dialog: &DialogInfo<usize>,
+            limit: usize,
+            since: Option<i64>,
+        ) -> anyhow::Result<Vec<TgMessageFields>> {
+            self.0.recent_messages(dialog, limit, since).await
+        }
+    }
 
     impl HistorySource for Chats {
         type Handle = usize;
@@ -283,6 +357,16 @@ mod tests {
             since: Option<i64>,
         ) -> anyhow::Result<Vec<TgMessageFields>> {
             self.1.push(dialog.chat_id.clone());
+            // Stands for an error code.
+            if let [code @ ..=-400] = self.0[dialog.handle].1[1..] {
+                return Err(InvocationError::Rpc(grammers_mtsender::RpcError {
+                    code: -code,
+                    name: "REFUSED".into(),
+                    value: None,
+                    caused_by: None,
+                })
+                .into());
+            }
             let ids = self.0[dialog.handle].1.iter();
             let recent = ids.filter(|id| since.is_none_or(|s| i64::from(**id) >= s));
             Ok(recent.take(limit).map(|id| fields(*id)).collect())
@@ -430,5 +514,144 @@ mod tests {
             .get_sync_state("tg", BACKFILL_DONE_KEY)
             .unwrap()
             .is_some());
+    }
+
+    /// R4-CH-1: a gap left open would hold back `--unless-reply` messages until
+    /// the next start.
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_is_tried_until_it_is_filled() {
+        let db = store(&[("1", 90)]);
+        db.set_sync_state("tg", PENDING_KEY, "100 300").unwrap();
+        let watch = GapWatch::start(&db, "tg", 400);
+        let mut chats = Offline(Chats(vec![("1", vec![200, 90])], vec![]), 6);
+        let pass = watch.fill(&mut chats, None);
+        let _ = tokio::time::timeout(RETRY_AFTER * 7, pass).await;
+        assert!(has(&db, "1", 200));
+        assert!(!watch.is_open());
+    }
+
+    /// R4-CH-2: a chat the user was removed from must not keep the others from
+    /// being read, for ever. A flood wait is about all of them.
+    #[tokio::test]
+    async fn a_chat_that_cannot_be_read_does_not_stop_the_others() {
+        for (code, read) in [(-400, true), (-403, true), (-420, false), (-500, false)] {
+            let db = store(&[]);
+            let chats = vec![("1", vec![200, code]), ("2", vec![150, 90])];
+            let mut chats = Chats(chats, vec![]);
+            let gap = (100, 300);
+            let done = fill_gap(&mut chats, &db, "tg", gap, None, limits(10, 100)).await;
+            assert_eq!(done.is_ok(), read, "{code}");
+            assert_eq!(has(&db, "2", 150), read, "{code}");
+        }
+    }
+
+    /// R4-CH-3: the gap was forgotten while the first import was under way, and
+    /// the store said to have every message.
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_found_during_the_first_import_is_checked_after_it() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_sync_state("tg", PENDING_KEY, "100 300").unwrap();
+        let watch = GapWatch::start(&db, "tg", 400);
+        let mut chats = Chats(vec![("1", vec![200, 90])], vec![]);
+        let story = async {
+            tokio::time::sleep(SETTLE * 10).await;
+            assert!(watch.is_open(), "the import is not over");
+            // A chat failed: the import is not complete.
+            watch.import_ended();
+            tokio::time::sleep(SETTLE * 2).await;
+            assert!(!watch.is_open());
+        };
+        tokio::select! {
+            () = watch.fill(&mut chats, None) => unreachable!(),
+            () = story => {}
+        }
+        assert!(has(&db, "1", 200));
+    }
+
+    /// R4-CH-4: grammers connects again without a word, so the gap is the only
+    /// sign that replies may be missing.
+    #[test]
+    fn a_gap_holds_back_what_waits_for_replies() {
+        let db = store(&[]);
+        let watch = GapWatch::start(&db, "tg", 1_000);
+        void_core::sync::caught_up(&db, "tg");
+        let known = || db.get_sync_state("tg", "caught_up_at").unwrap().unwrap();
+        watch.seen(1_000 + MIN_SILENCE_SECS - 1);
+        assert_ne!(known(), "");
+        watch.seen(1_000 + 3 * MIN_SILENCE_SECS);
+        assert_eq!(known(), "");
+    }
+
+    /// Chats read up to 200, by the user and by the others.
+    struct ReadOnPhone(Chats);
+
+    impl HistorySource for ReadOnPhone {
+        type Handle = usize;
+
+        async fn dialogs(&mut self) -> anyhow::Result<Vec<DialogInfo<usize>>> {
+            let mut dialogs = self.0.dialogs().await?;
+            for dialog in &mut dialogs {
+                dialog.read_outbox_max_id = Some(200);
+                dialog.read = Some(read_state::DialogRead {
+                    up_to: 200,
+                    unread: 1,
+                    marked: false,
+                });
+            }
+            Ok(dialogs)
+        }
+
+        async fn recent_messages(
+            &mut self,
+            dialog: &DialogInfo<usize>,
+            limit: usize,
+            since: Option<i64>,
+        ) -> anyhow::Result<Vec<TgMessageFields>> {
+            let mut messages = self.0.recent_messages(dialog, limit, since).await?;
+            for message in &mut messages {
+                message.outgoing = message.id == 180;
+            }
+            Ok(messages)
+        }
+    }
+
+    /// R4-CH-6: what the user read on the phone during the gap stays read, in
+    /// the chats that are read again and in the others.
+    #[tokio::test]
+    async fn reads_made_during_the_gap_are_followed() {
+        let db = store(&[("1", 90), ("2", 150), ("2", 250)]);
+        let chats = vec![
+            ("1", vec![210, 200, 180, 150, 90]),
+            ("2", vec![250, 150]),
+            ("3", vec![220, 190]),
+        ];
+        let mut chats = ReadOnPhone(Chats(chats, vec![]));
+        fill_gap(&mut chats, &db, "tg", (100, 300), None, limits(10, 100))
+            .await
+            .unwrap();
+        let stored = |chat, id| {
+            let id = ids::message_row_id("tg", chat, id);
+            db.get_message(&id).unwrap().unwrap()
+        };
+        for (chat, id, read) in [
+            ("1", 90, true),
+            ("1", 150, true),
+            ("1", 210, false),
+            ("2", 150, true),
+            ("2", 250, false),
+            ("3", 190, true),
+            ("3", 220, false),
+        ] {
+            assert_eq!(stored(chat, id).is_read, Some(read), "{chat} {id}");
+        }
+        for chat in ["1", "2", "3"] {
+            let conv = ids::conversation_row_id("tg", chat);
+            let conv = db.get_conversation(&conv).unwrap().unwrap();
+            assert_eq!(conv.unread_count, Some(1), "{chat}");
+        }
+        let own = stored("1", 180);
+        assert!(own
+            .delivery()
+            .is_some_and(|d| d.status == void_core::models::DeliveryStatus::Read));
     }
 }
