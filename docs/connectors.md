@@ -37,6 +37,21 @@ void learns your own ids when `void sync` connects, keeps them in the store (`vo
 | GitHub | Your login | Always `false`: they are notices from GitHub, also about what you did |
 | Hacker News, Google News, Reddit, Circleback, Withings | None | Always `false`: nobody writes as you in a feed |
 
+### Permissions
+
+A connection can work while its token lacks a permission: only the feature that needs it fails. `void doctor` and the MCP `health` tool ask each service what it granted and show a warning (`[WARN]`) that names each missing permission, what it is for and how to add it. It is not counted as an issue.
+
+| Service | What is checked |
+|---------|-----------------|
+| Slack | Every user scope that `void setup` asks for |
+| Gmail, Calendar | The permissions of Google's consent page, where each one can be unticked. The one of [push](#instant-new-mail-imap-idle-push-opt-in) is in the push state |
+| GitHub | Reading notifications, without which the connection fails. A token without `repo` is limited to public repositories: said next to the account, not as a warning |
+| Reddit | `read`, `submit` and `identity`, when you signed in to comment |
+| Withings | The scopes of the streams you sync |
+| iMessage | Reading the Messages store (Full Disk Access), without which the connection fails, and controlling Messages, which sending needs. macOS gives the second to each program: the terminal where you run `void doctor` may have it and the sync daemon not |
+
+WhatsApp, Telegram and LinkedIn have no such permissions: the session can do what your account can. With a remote store, run `void doctor` on the server: the client only knows what the daemon noticed (`emoji:read` and `usergroups:read` of Slack). The app-level token of Slack (`connections:write`) is not checked either: `void sync status` says when Slack refuses it.
+
 ## WhatsApp
 
 No external credentials needed.

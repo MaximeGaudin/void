@@ -244,14 +244,26 @@ pub fn groups_warning(db: &Database, connection_id: &str) -> Option<String> {
     ))
 }
 
-/// What a Slack connection lacks although it works.
-pub fn slack_warnings(db: &Database, connection_id: &str) -> Vec<String> {
+/// What a Slack connection lacks although it works, as the daemon saved it.
+/// `checked`: the scopes were just asked to Slack, whose answer is newer than
+/// what the daemon knows about them.
+pub fn slack_warnings(db: &Database, connection_id: &str, checked: bool) -> Vec<String> {
+    let lacks = |status: Option<bool>| status.unwrap_or_default();
+    let emoji = void_slack::connector::emoji_status(db, connection_id);
+    let groups = void_slack::connector::groups_status(db, connection_id);
     [
-        emoji_warning(db, connection_id),
-        groups_warning(db, connection_id),
+        (
+            lacks(emoji.map(|s| s.missing_scope())),
+            emoji_warning(db, connection_id),
+        ),
+        (
+            lacks(groups.map(|s| s.missing_scope())),
+            groups_warning(db, connection_id),
+        ),
     ]
     .into_iter()
-    .flatten()
+    .filter(|(missing_scope, _)| !(checked && *missing_scope))
+    .filter_map(|(_, warning)| warning)
     .collect()
 }
 
@@ -281,10 +293,15 @@ pub async fn check_connections(
                 "ERROR BUILDING" => format!("ERROR BUILDING: {}", outcome.message),
                 _ => outcome.message,
             },
-            warning: outcome.warning.or_else(|| {
-                let warnings = db.map(|db| slack_warnings(db, &conn.id));
-                warnings.filter(|w| !w.is_empty()).map(|w| w.join("\n"))
-            }),
+            warning: {
+                let stored = db.map(|db| slack_warnings(db, &conn.id, outcome.ok));
+                let all = outcome
+                    .warning
+                    .into_iter()
+                    .chain(stored.unwrap_or_default());
+                let all: Vec<String> = all.collect();
+                (!all.is_empty()).then(|| all.join("\n"))
+            },
             push: push_health(conn, db, daemon_running, now).map(|p| p.text),
             remote_changes: db.and_then(|db| waiting_changes(db, &conn.id)),
             last_poll: db.and_then(|db| last_poll(db, &conn.id)),
@@ -438,6 +455,23 @@ mod tests {
         let outcome = within(Duration::from_millis(10), std::future::pending()).await;
         assert!(!outcome.ok);
         assert!(outcome.message.starts_with("no answer within"));
+    }
+
+    /// The scopes that Slack just gave are not told twice, nor from an old
+    /// check of the daemon.
+    #[test]
+    fn a_scope_that_was_just_checked_is_not_told_from_the_store() {
+        let db = Database::open_in_memory().unwrap();
+        let store = |error: &str| {
+            let status = format!(r#"{{"checked_at":1,"refreshed_at":null,"error":"{error}"}}"#);
+            db.set_sync_state("s", void_slack::connector::EMOJI_STATUS_KEY, &status)
+                .unwrap();
+        };
+        store("missing_scope");
+        assert_eq!(slack_warnings(&db, "s", false).len(), 1);
+        assert!(slack_warnings(&db, "s", true).is_empty());
+        store("fatal_error");
+        assert_eq!(slack_warnings(&db, "s", true).len(), 1, "not about scopes");
     }
 
     fn connection(toml_text: &str) -> ConnectionConfig {

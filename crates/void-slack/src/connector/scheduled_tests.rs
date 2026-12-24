@@ -204,3 +204,33 @@ fn caught_up_needs_the_socket_before_the_reading() {
     state.read_all(&db, "s", state.session(), 1);
     assert!(known());
 }
+
+/// The token works, so the check passes, and names the scopes it lacks.
+#[tokio::test]
+async fn the_health_check_warns_about_missing_scopes() {
+    use crate::permissions::USER_SCOPES;
+    let all: Vec<&str> = USER_SCOPES.iter().map(|s| s.name).collect();
+    let some: Vec<&str> = all.iter().copied().filter(|s| *s != "files:read").collect();
+    let ask = |scopes: Option<String>| async move {
+        let server = MockServer::start().await;
+        let mut answer = ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"ok": true, "user": "alice", "user_id": "U1"}));
+        if let Some(scopes) = scopes {
+            answer = answer.insert_header("x-oauth-scopes", scopes.as_str());
+        }
+        Mock::given(path("/auth.test"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let status = connector(&server).health_check().await.unwrap();
+        assert!(status.ok, "{}", status.message);
+        status.warning
+    };
+    let warning = ask(Some(some.join(","))).await.unwrap();
+    assert!(
+        warning.starts_with("1 missing permission: `files:read`"),
+        "{warning}"
+    );
+    assert_eq!(ask(Some(all.join(","))).await, None);
+    assert_eq!(ask(None).await, None, "Slack did not say");
+}

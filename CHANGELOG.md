@@ -13,11 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Restart the sync daemon: `void sync restart`.
 - Copy `void.db` first if you may want to go back: the store is upgraded, and 1.6.0 refuses to open it afterwards.
-- Slack: add the user scopes `files:read` (downloads), `channels:write`, `groups:write`, `im:write`, `mpim:write` (read marks), `emoji:read` (the workspace's emoji) and `usergroups:read` (names of user groups) to your app, those it does not have yet, then reinstall it. See [docs/connectors.md](docs/connectors.md).
+- Slack: add the user scopes `files:read` (downloads), `channels:write`, `groups:write`, `im:write`, `mpim:write` (read marks), `emoji:read` (the workspace's emoji) and `usergroups:read` (names of user groups) to your app, those it does not have yet, then reinstall it: `void doctor` lists them. See [docs/connectors.md](docs/connectors.md).
 - Scripts and hooks: some options that were ignored are now errors, and some commands that failed in part now exit with 1. See "Changed" and "Fixed".
 
 ### Added
 
+- **Doctor** — `void doctor` and the MCP tool `health` warn about each permission that a connection lacks, with what it is for and how to add it: the user scopes of Slack, Gmail and Calendar permissions unticked on Google's page, Reddit, Withings, and the right to control Messages on macOS. The connection still counts as working. See [Permissions](docs/connectors.md#permissions).
 - **MCP** — `forward` also answers with `id`, `status` and `scheduled_at`, and `edit` with `id` and `ts`, like the commands. The former fields are unchanged.
 - **Messages** — `--at` on `void send` and `void reply` works on Gmail, WhatsApp, Telegram, LinkedIn and iMessage, and with files on Slack too (#234). Slack and Telegram keep the plain texts; void keeps the others and `void sync` sends them, never twice, at most one hour late (`[sync] scheduled_max_late_minutes`). A message that did not leave is in `void scheduled list`, `void sync status` and `void doctor`, and `void inbox` warns. Not tried on real accounts yet. See [Scheduled messages](docs/commands.md#scheduled-messages).
 - **`void scheduled list|edit|cancel|send`** — see, change, cancel or send now what is scheduled, on Slack too (#234).

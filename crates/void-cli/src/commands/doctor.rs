@@ -209,7 +209,7 @@ pub async fn run(args: &DoctorArgs) -> anyhow::Result<()> {
                 report_last_poll(db, &conn_config.id, "");
                 report_waiting_changes(db, &conn_config.id);
                 report_scheduled(db, &cfg, &conn_config.id, daemon_running);
-                report_slack(db, &conn_config.id);
+                report_slack(db, &conn_config.id, outcome.ok);
             }
         }
 
@@ -350,8 +350,8 @@ fn report_scheduled(db: &Database, cfg: &VoidConfig, connection_id: &str, daemon
 }
 
 /// Not an issue either: the rest of the connection works.
-fn report_slack(db: &Database, connection_id: &str) {
-    for warning in crate::service::health::slack_warnings(db, connection_id) {
+fn report_slack(db: &Database, connection_id: &str, checked: bool) {
+    for warning in crate::service::health::slack_warnings(db, connection_id, checked) {
         say!("         [WARN] {warning}");
     }
 }
@@ -434,7 +434,7 @@ async fn run_remote_doctor(args: &DoctorArgs, issues: &mut usize) -> anyhow::Res
                 report_last_poll(&db, &connection.id, &format!("{}: ", connection.id));
                 report_waiting_changes(&db, &connection.id);
                 report_scheduled(&db, crate::context::config(), &connection.id, true);
-                report_slack(&db, &connection.id);
+                report_slack(&db, &connection.id, false);
             }
             Some(db)
         }

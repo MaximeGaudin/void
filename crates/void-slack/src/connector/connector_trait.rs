@@ -68,8 +68,8 @@ impl Connector for SlackConnector {
     }
 
     async fn health_check(&self) -> anyhow::Result<HealthStatus> {
-        let auth_resp = match self.api.auth_test().await {
-            Ok(resp) => resp,
+        let (auth_resp, scopes) = match self.api.auth_test_with_scopes().await {
+            Ok(answer) => answer,
             Err(e) => {
                 warn!(connection_id = %self.connection_id, error = %e, "Slack health check failed");
                 return Ok(HealthStatus {
@@ -84,6 +84,7 @@ impl Connector for SlackConnector {
             }
         };
 
+        let warning = scopes.as_deref().and_then(crate::permissions::warning);
         if let Some(err) = self.config_token_error() {
             return Ok(HealthStatus {
                 connection_id: self.connection_id.clone(),
@@ -94,7 +95,7 @@ impl Connector for SlackConnector {
                 ),
                 last_sync: None,
                 message_count: None,
-                warning: None,
+                warning,
             });
         }
 
@@ -106,7 +107,7 @@ impl Connector for SlackConnector {
                 message: "Auth OK, but missing config_refresh_token (run void setup again to restore auto-repair)".to_string(),
                 last_sync: None,
                 message_count: None,
-                warning: None,
+                warning,
             });
         }
 
@@ -121,7 +122,7 @@ impl Connector for SlackConnector {
             ),
             last_sync: None,
             message_count: None,
-            warning: None,
+            warning,
         })
     }
 

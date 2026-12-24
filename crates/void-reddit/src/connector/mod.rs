@@ -118,7 +118,7 @@ impl Connector for RedditConnector {
             // The reason used to be discarded ("Reddit OAuth check failed").
             status.message = format!("Reddit OAuth check failed: {e:#}");
         }
-        Ok(status)
+        Ok(status.with_warning(client.permission_warning()))
     }
 
     async fn send_message(&self, to: &str, content: MessageContent) -> anyhow::Result<String> {

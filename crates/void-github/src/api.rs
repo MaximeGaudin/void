@@ -183,8 +183,18 @@ impl GitHubClient {
     }
 
     pub async fn current_user(&self) -> anyhow::Result<GhUser> {
+        Ok(self.current_user_with_scopes().await?.0)
+    }
+
+    /// The user, and the scopes of the token when GitHub gives them (classic
+    /// tokens).
+    pub async fn current_user_with_scopes(&self) -> anyhow::Result<(GhUser, Option<Vec<String>>)> {
         let url = format!("{}/user", self.base_url);
-        Ok(self.get(&url, "/user").await?.json().await?)
+        let resp = self.get(&url, "/user").await?;
+        let scopes = resp.headers().get("x-oauth-scopes");
+        let scopes = scopes.and_then(|v| v.to_str().ok());
+        let scopes = scopes.map(void_core::permissions::split_scopes);
+        Ok((resp.json().await?, scopes))
     }
 
     /// Check that the token can read notifications, which `/user` does not

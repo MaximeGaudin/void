@@ -1043,3 +1043,31 @@ async fn a_token_refused_before_its_expiry_is_not_used_again() {
     let error = token().await.unwrap_err().to_string();
     assert!(error.contains("no refresh token"), "{error}");
 }
+
+#[tokio::test]
+async fn the_health_check_warns_about_permissions_that_were_unticked() {
+    let ask = |scope: String| async move {
+        let server = MockServer::start().await;
+        Mock::given(path("/calendar/v3/users/me/calendarList"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(path("/tokeninfo"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"scope": scope})),
+            )
+            .mount(&server)
+            .await;
+        let health = conn(&server, &["primary"]).health_check().await.unwrap();
+        assert!(health.ok, "{}", health.message);
+        health.warning
+    };
+    let read_only = "https://www.googleapis.com/auth/calendar.readonly";
+    let warning = ask(read_only.into()).await.unwrap();
+    assert!(warning.starts_with("1 missing permission: `calendar.events`"));
+    assert_eq!(ask(super::SCOPES.into()).await, None);
+    assert_eq!(
+        ask("https://www.googleapis.com/auth/calendar".into()).await,
+        None
+    );
+}

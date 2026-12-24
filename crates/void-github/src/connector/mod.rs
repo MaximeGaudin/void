@@ -59,12 +59,23 @@ impl GitHubConnector {
 
     async fn check(&self, client: &crate::api::GitHubClient) -> anyhow::Result<HealthStatus> {
         let checked = async {
-            let user = client.current_user().await?;
+            let (user, scopes) = client.current_user_with_scopes().await?;
             let warning = client.check_notifications_access().await?;
-            anyhow::Ok((user, warning))
+            anyhow::Ok((user, scopes, warning))
         };
         let (ok_message, warning) = match checked.await {
-            Ok((user, warning)) => (format!("Authenticated as @{}", user.login), warning),
+            Ok((user, scopes, warning)) => {
+                // Not a warning: a token limited to public repositories is a
+                // choice, `repo` also gives the right to write.
+                let limits = match scopes {
+                    Some(scopes) if !scopes.iter().any(|s| s == "repo") => {
+                        " (public repositories only: the token has no `repo` scope)"
+                    }
+                    _ => "",
+                };
+                let message = format!("Authenticated as @{}{limits}", user.login);
+                (message, warning)
+            }
             Err(e) => {
                 let mut status = void_core::poll::health_status(
                     &self.config_id,
@@ -182,5 +193,29 @@ mod tests {
         let status = connector.check(&client).await.unwrap();
         assert!(status.ok);
         assert!(status.warning.unwrap().contains("1 organization using SSO"));
+    }
+
+    #[tokio::test]
+    async fn the_health_check_says_when_private_repositories_are_left_out() {
+        for (scopes, limited) in [("notifications", true), ("notifications, repo", false)] {
+            let server = MockServer::start().await;
+            Mock::given(path("/user"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-oauth-scopes", scopes)
+                        .set_body_json(serde_json::json!({"login": "octo"})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(path("/notifications"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            let connector = GitHubConnector::new("gh", "t".into(), "octo".into(), 120);
+            let client = crate::api::GitHubClient::with_base_url(server.uri(), "t");
+            let status = connector.check(&client).await.unwrap();
+            assert!(status.ok && status.warning.is_none());
+            assert_eq!(status.message.contains("public repositories only"), limited);
+        }
     }
 }

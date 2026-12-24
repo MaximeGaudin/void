@@ -123,7 +123,7 @@ impl Connector for GmailConnector {
                     ),
                     last_sync: None,
                     message_count: None,
-                    warning: None,
+                    warning: api.permission_warning().await,
                 }),
                 Err(e) => {
                     warn!(connection_id = %self.config_id, error = %e, "Gmail health check API error");

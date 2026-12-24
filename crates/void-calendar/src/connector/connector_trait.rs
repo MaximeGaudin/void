@@ -102,7 +102,8 @@ impl Connector for CalendarConnector {
                         &self.connection_id,
                         ConnectorType::from_static(CONNECTOR_ID),
                         format!("{count} calendar(s) accessible"),
-                    ))
+                    )
+                    .with_warning(api.permission_warning().await))
                 }
                 Err(e) => {
                     warn!(connection_id = %self.connection_id, error = %e, "Calendar health check API error");

@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod attachments;
 #[cfg(target_os = "macos")]
+mod automation;
+#[cfg(target_os = "macos")]
 mod contacts;
 #[cfg(target_os = "macos")]
 pub mod send;
@@ -182,7 +184,7 @@ impl Connector for ImessageConnector {
                 message,
                 last_sync: None,
                 message_count: None,
-                warning: None,
+                warning: automation::warning().await,
             })
         }
         #[cfg(not(target_os = "macos"))]

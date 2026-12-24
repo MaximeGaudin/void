@@ -16,6 +16,34 @@ impl SlackApiClient {
         .await
     }
 
+    /// [`Self::auth_test`], and the scopes of the token, which Slack puts in a
+    /// header of every answer. `None` when it did not.
+    pub async fn auth_test_with_scopes(
+        &self,
+    ) -> Result<(AuthTestResponse, Option<Vec<String>>), SlackError> {
+        let scopes = std::sync::Mutex::new(None);
+        let answer = self
+            .request_with_retry("auth.test", false, || {
+                let request = self
+                    .http
+                    .post(format!("{}/auth.test", self.base_url))
+                    .bearer_auth(&self.user_token)
+                    .json(&serde_json::json!({}));
+                let scopes = &scopes;
+                async move {
+                    let resp = request.send().await?;
+                    let header = resp.headers().get("x-oauth-scopes");
+                    let header = header.and_then(|v| v.to_str().ok());
+                    *scopes.lock().unwrap_or_else(|e| e.into_inner()) =
+                        header.map(void_core::permissions::split_scopes);
+                    Ok(resp)
+                }
+            })
+            .await?;
+        let scopes = scopes.into_inner().unwrap_or_else(|e| e.into_inner());
+        Ok((answer, scopes))
+    }
+
     pub async fn conversations_list(
         &self,
         cursor: Option<&str>,
