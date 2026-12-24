@@ -17,6 +17,7 @@ use void_core::models::Conversation;
 use super::backfill::{HistorySource, BACKFILL_DONE_KEY};
 use super::ids;
 use super::sync::build_void_message;
+use super::{read_state, read_status};
 
 /// `sync_state` keys: when the last update was handled, and the period
 /// (`<from> <to>`) that is still to be checked. Unix seconds.
@@ -193,6 +194,9 @@ fn is_unreadable(error: &anyhow::Error) -> bool {
 /// between `from` and `to`. Stops at the first failure (a long flood wait),
 /// but goes on without a chat that cannot be read. Returns the number of
 /// messages stored.
+///
+/// What was read elsewhere meanwhile was not sent either: it comes with the
+/// list of chats.
 pub(crate) async fn fill_gap<S: HistorySource>(
     source: &mut S,
     db: &Database,
@@ -203,7 +207,16 @@ pub(crate) async fn fill_gap<S: HistorySource>(
 ) -> anyhow::Result<usize> {
     let from = cutoff.map_or(from, |cutoff| from.max(cutoff));
     let (mut read, mut stored) = (0usize, 0usize);
-    for dialog in &source.dialogs().await? {
+    let dialogs = source.dialogs().await?;
+    for dialog in &dialogs {
+        if let Some(max_id) = dialog.read_outbox_max_id {
+            read_status::read_up_to(db, connection_id, &dialog.chat_id, max_id, None)?;
+        }
+        if let Some(read) = dialog.read {
+            read_state::apply_dialog(db, connection_id, &dialog.chat_id, read)?;
+        }
+    }
+    for dialog in &dialogs {
         let Some((top_id, top_date)) = dialog.top else {
             continue;
         };
@@ -243,15 +256,14 @@ pub(crate) async fn fill_gap<S: HistorySource>(
         if messages.len() == limit {
             warn!(connection_id, conversation = %conv_id, limit, "more Telegram messages were missed than are read again");
         }
+        let read_up_to = read_status::position(db, connection_id, &dialog.chat_id)?;
         let mut missing = Vec::new();
         for fields in &messages {
             if !has(fields.id)? {
-                missing.push(build_void_message(
-                    fields,
-                    connection_id,
-                    &dialog.chat_id,
-                    &conv_id,
-                ));
+                let mut message =
+                    build_void_message(fields, connection_id, &dialog.chat_id, &conv_id);
+                read_status::set(&mut message, fields.id, dialog.kind, read_up_to);
+                missing.push(message);
             }
         }
         if missing.is_empty() {
@@ -277,6 +289,9 @@ pub(crate) async fn fill_gap<S: HistorySource>(
         missing.reverse();
         db.upsert_messages(&missing)?;
         db.touch_conversation(&conv_id, top_date)?;
+        if let Some(read) = dialog.read {
+            read_state::apply_dialog(db, connection_id, &dialog.chat_id, read)?;
+        }
         stored += missing.len();
     }
     Ok(stored)
@@ -565,5 +580,78 @@ mod tests {
         assert_ne!(known(), "");
         watch.seen(1_000 + 3 * MIN_SILENCE_SECS);
         assert_eq!(known(), "");
+    }
+
+    /// Chats read up to 200, by the user and by the others.
+    struct ReadOnPhone(Chats);
+
+    impl HistorySource for ReadOnPhone {
+        type Handle = usize;
+
+        async fn dialogs(&mut self) -> anyhow::Result<Vec<DialogInfo<usize>>> {
+            let mut dialogs = self.0.dialogs().await?;
+            for dialog in &mut dialogs {
+                dialog.read_outbox_max_id = Some(200);
+                dialog.read = Some(read_state::DialogRead {
+                    up_to: 200,
+                    unread: 1,
+                    marked: false,
+                });
+            }
+            Ok(dialogs)
+        }
+
+        async fn recent_messages(
+            &mut self,
+            dialog: &DialogInfo<usize>,
+            limit: usize,
+            since: Option<i64>,
+        ) -> anyhow::Result<Vec<TgMessageFields>> {
+            let mut messages = self.0.recent_messages(dialog, limit, since).await?;
+            for message in &mut messages {
+                message.outgoing = message.id == 180;
+            }
+            Ok(messages)
+        }
+    }
+
+    /// R4-CH-6: what the user read on the phone during the gap stays read, in
+    /// the chats that are read again and in the others.
+    #[tokio::test]
+    async fn reads_made_during_the_gap_are_followed() {
+        let db = store(&[("1", 90), ("2", 150), ("2", 250)]);
+        let chats = vec![
+            ("1", vec![210, 200, 180, 150, 90]),
+            ("2", vec![250, 150]),
+            ("3", vec![220, 190]),
+        ];
+        let mut chats = ReadOnPhone(Chats(chats, vec![]));
+        fill_gap(&mut chats, &db, "tg", (100, 300), None, limits(10, 100))
+            .await
+            .unwrap();
+        let stored = |chat, id| {
+            let id = ids::message_row_id("tg", chat, id);
+            db.get_message(&id).unwrap().unwrap()
+        };
+        for (chat, id, read) in [
+            ("1", 90, true),
+            ("1", 150, true),
+            ("1", 210, false),
+            ("2", 150, true),
+            ("2", 250, false),
+            ("3", 190, true),
+            ("3", 220, false),
+        ] {
+            assert_eq!(stored(chat, id).is_read, Some(read), "{chat} {id}");
+        }
+        for chat in ["1", "2", "3"] {
+            let conv = ids::conversation_row_id("tg", chat);
+            let conv = db.get_conversation(&conv).unwrap().unwrap();
+            assert_eq!(conv.unread_count, Some(1), "{chat}");
+        }
+        let own = stored("1", 180);
+        assert!(own
+            .delivery()
+            .is_some_and(|d| d.status == void_core::models::DeliveryStatus::Read));
     }
 }
