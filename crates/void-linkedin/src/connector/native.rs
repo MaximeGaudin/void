@@ -2616,6 +2616,43 @@ pub(super) mod tests {
         }
     }
 
+    /// Messages void does not understand fill a page: it goes on past them.
+    #[tokio::test]
+    async fn an_unreadable_page_does_not_hide_the_older_ones() {
+        let server = MockServer::start().await;
+        let last = days_ago(0) - 60_000;
+        mount_inbox(&server, &["2-c"], last).await;
+        let urn = |id: &str| format!("urn:li:msg_message:(urn:li:fsd_profile:ME,{id})");
+        for (name, message, cursor) in [
+            (
+                "messengerMessagesByAnchorTimestamp",
+                json!({"entityUrn": urn("odd"), "sentAt": last}),
+                Some("older"),
+            ),
+            (
+                "messengerMessagesByConversation",
+                json!({"entityUrn": urn("fine"), "deliveredAt": last - 60_000}),
+                None,
+            ),
+        ] {
+            let page = json!({"metadata": {"prevCursor": cursor}, "elements": [message]});
+            let mut mock = Mock::given(query_param_contains("queryId", "messengerMessages"));
+            if cursor.is_none() {
+                mock = mock.and(query_param_contains("variables", "prevCursor:older"));
+            }
+            mock.respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data": {name: page}})),
+            )
+            .with_priority(if cursor.is_none() { 1 } else { 2 })
+            .mount(&server)
+            .await;
+        }
+        let db = Database::open_in_memory().unwrap();
+        focused_only(&db);
+        walk(&client(&server, 100), &db).poll(15).await.unwrap();
+        assert!(!is_archived(&db, "fine"));
+    }
+
     /// The same for a conversation void does not know yet, but for what was
     /// there before void.
     #[tokio::test]

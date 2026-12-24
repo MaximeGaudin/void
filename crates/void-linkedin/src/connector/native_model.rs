@@ -27,9 +27,9 @@ use crate::clock::simulated;
 use crate::error::LinkedInError;
 use crate::voyager::{Limits, Me, Session, VoyagerClient};
 
-/// Played each time: between them, they fail without any of the fixes that
-/// this test led to.
-const SEEDS: [u64; 6] = [0, 4, 10, 42, 49, 332];
+/// Played each time: short ones that failed before some of the fixes this test
+/// led to.
+const SEEDS: [u64; 6] = [0, 10, 27, 35, 49, 332];
 
 const MINUTE_MS: i64 = 60 * 1000;
 const START: i64 = 1_760_000_000_000;

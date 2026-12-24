@@ -423,6 +423,39 @@ mod tests {
         assert_eq!(requests(&server).await - before, 1);
     }
 
+    /// The history is not over when a conversation was read less far back, was
+    /// cut, or is left to the walks: there is another pass later.
+    #[tokio::test]
+    async fn a_conversation_left_behind_calls_for_another_pass() {
+        let rest = json!([{"before": days_ago(5), "since": days_ago(15), "history": true}]);
+        let is_new = "a new conversation";
+        for (key, value, over) in [
+            ("nothing", String::new(), true),
+            ("linkedin_native_from_2-x", days_ago(10).to_string(), false),
+            ("linkedin_native_rest_2-x", rest.to_string(), false),
+            (is_new, String::new(), false),
+        ] {
+            let server = MockServer::start().await;
+            let listed = match key == is_new {
+                true => vec![conversation("2-new", 0, None)],
+                false => vec![],
+            };
+            mount_list(&server, "PRIMARY_INBOX", &[listed]).await;
+            for list in ["SECONDARY_INBOX", "ARCHIVE"] {
+                mount_list(&server, list, &[vec![]]).await;
+            }
+            let db = Database::open_in_memory().unwrap();
+            for (_, done_key) in LISTS {
+                db.set_sync_state("li", done_key, "1").unwrap();
+            }
+            db.set_sync_state("li", key, &value).unwrap();
+            let c = client(&server, 100);
+            run(&walk(&c, &db), 15).await.unwrap();
+            let state = |key| db.get_sync_state("li", key).unwrap().is_some();
+            assert_eq!((state(FROM_KEY), state(RETRY_KEY)), (over, !over), "{key}");
+        }
+    }
+
     /// Only spare requests are used, and the next poll goes on.
     #[tokio::test]
     async fn a_pass_goes_on_where_it_stopped() {
