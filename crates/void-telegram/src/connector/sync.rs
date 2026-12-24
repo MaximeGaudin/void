@@ -103,7 +103,13 @@ pub(super) async fn run_sync(
     // the sync right away instead of waiting for the backfill.
     let mut history = super::backfill::ClientHistory { client };
     let gaps_task = gaps.fill(&mut history, history_cutoff);
-    let caught_up_task = caught_up.run(client, db, connection_id, gaps);
+    let telegram = super::scheduled::Telegram {
+        client,
+        db,
+        connection_id,
+        gaps,
+    };
+    let caught_up_task = caught_up.run(&telegram);
     tokio::pin!(caught_up_task);
     tokio::pin!(gaps_task);
     tokio::pin!(backfill_task);

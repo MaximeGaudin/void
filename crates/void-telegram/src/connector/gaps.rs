@@ -87,7 +87,8 @@ impl<'a> GapWatch<'a> {
         watch
     }
 
-    /// An update was handled at `now`.
+    /// An update was handled at `now`, or Telegram answered after an
+    /// interruption.
     pub(crate) fn seen(&self, now: i64) {
         let last = self.last.swap(now, Ordering::SeqCst);
         if now - last >= MIN_SILENCE_SECS {
@@ -95,6 +96,7 @@ impl<'a> GapWatch<'a> {
             let from = self.pending().map_or(last, |(from, _)| from.min(last));
             let to = now - LIVE_MARGIN_SECS;
             self.save(PENDING_KEY, &format!("{from} {to}"));
+            void_core::sync::missed_something(self.db, self.connection_id);
             self.found.notify_one();
         }
         if now - self.saved.load(Ordering::SeqCst) >= SAVE_EVERY_SECS {
@@ -549,5 +551,19 @@ mod tests {
             () = story => {}
         }
         assert!(has(&db, "1", 200));
+    }
+
+    /// R4-CH-4: grammers connects again without a word, so the gap is the only
+    /// sign that replies may be missing.
+    #[test]
+    fn a_gap_holds_back_what_waits_for_replies() {
+        let db = store(&[]);
+        let watch = GapWatch::start(&db, "tg", 1_000);
+        void_core::sync::caught_up(&db, "tg");
+        let known = || db.get_sync_state("tg", "caught_up_at").unwrap().unwrap();
+        watch.seen(1_000 + MIN_SILENCE_SECS - 1);
+        assert_ne!(known(), "");
+        watch.seen(1_000 + 3 * MIN_SILENCE_SECS);
+        assert_eq!(known(), "");
     }
 }
