@@ -184,13 +184,12 @@ impl SlackConnector {
             let session = self.pass_session();
             let mut left = 0;
             let retry = match self.history_pass(db, starting).await {
-                Ok(0) => {
-                    self.caught_up.read_all(db, &self.connection_id, session);
-                    false
-                }
                 Ok(failed) => {
+                    if self.only_refusals(failed) {
+                        self.caught_up.read_all(db, &self.connection_id, session);
+                    }
                     left = failed;
-                    failures < INCOMPLETE_RETRIES
+                    failed > 0 && failures < INCOMPLETE_RETRIES
                 }
                 Err(e) => {
                     warn!(connection_id = %self.connection_id, error = %e, "reading the Slack history failed, will retry");

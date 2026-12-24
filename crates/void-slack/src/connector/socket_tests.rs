@@ -589,7 +589,7 @@ async fn what_failed_several_times_is_still_read_later() {
         Mock::given(path("/conversations.history"))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
     };
-    history(serde_json::json!({"ok": false, "error": "team_access_not_granted"}))
+    history(serde_json::json!({"ok": false, "error": "missing_scope"}))
         .up_to_n_times(6)
         .mount(&server)
         .await;
@@ -624,4 +624,41 @@ async fn what_failed_several_times_is_still_read_later() {
     };
     let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
     result.unwrap();
+}
+
+/// R4-CH-10: a conversation the user cannot see any more does not hold back the
+/// messages of the others. Any other failure does.
+#[tokio::test]
+async fn only_a_refused_conversation_may_stay_unread() {
+    for (error, alone) in [("not_in_channel", true), ("missing_scope", false)] {
+        let server = MockServer::start().await;
+        let channels = ["C1", "C2"].map(|id| channel_json(id, id));
+        mount_users_and_channels(&server, channels.to_vec()).await;
+        for (channel, body) in [
+            ("C1", serde_json::json!({"ok": false, "error": error})),
+            ("C2", serde_json::json!({"ok": true, "messages": []})),
+        ] {
+            Mock::given(path("/conversations.history"))
+                .and(wiremock::matchers::query_param("channel", channel))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let ws = start_ws_server(|_| vec![r#"{"type":"hello"}"#.to_string()]).await;
+        mount_connections_open(&server, &ws.url).await;
+        let db = Database::open_in_memory().unwrap();
+        let mut connector = test_connector(&server.uri());
+        connector.socket_timing = quick();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let check = async {
+            while calls(&server, "/search.messages").await < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let at = db.get_sync_state("test-slack", "caught_up_at").unwrap();
+            cancel.cancel();
+            assert_eq!(at.is_some_and(|at| !at.is_empty()), alone, "{error}");
+        };
+        let (result, ()) = tokio::join!(connector.run_socket_mode(&db, &cancel), check);
+        result.unwrap();
+    }
 }
