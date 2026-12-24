@@ -201,7 +201,8 @@ fn check_deleted(answer: &tl::enums::Updates, id: i32) -> anyhow::Result<()> {
     }
 }
 
-/// Without any update for this long, those missed while offline have arrived.
+/// Without a late message for this long, those missed while offline have
+/// arrived. The other updates say nothing: on a busy account they never stop.
 const QUIET: Duration = Duration::from_secs(10);
 
 /// Whether the store has every message up to now: Telegram answers, and sends
@@ -209,12 +210,12 @@ const QUIET: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub(crate) struct CatchUp {
     done: AtomicBool,
-    last_update: Mutex<Option<Instant>>,
+    last_late: Mutex<Option<Instant>>,
 }
 
 impl CatchUp {
     fn is_quiet(&self) -> bool {
-        let last = *self.last_update.lock().unwrap_or_else(|e| e.into_inner());
+        let last = *self.last_late.lock().unwrap_or_else(|e| e.into_inner());
         last.is_none_or(|at| at.elapsed() >= QUIET)
     }
 
@@ -324,14 +325,15 @@ where
     async fn next_update(&mut self) -> Result<Self::Update, InvocationError> {
         let next = self.source.next_update().await;
         match &next {
-            Ok(_) => {
+            Ok(update) if S::is_late(update) => {
                 let mut last = self
                     .state
-                    .last_update
+                    .last_late
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 *last = Some(Instant::now());
             }
+            Ok(_) => {}
             Err(_) => {
                 self.state.done.store(false, Ordering::SeqCst);
                 void_core::sync::missed_something(self.db, self.connection_id);
@@ -342,6 +344,10 @@ where
 
     async fn persist_state(&mut self) {
         self.source.persist_state().await;
+    }
+
+    fn is_late(update: &Self::Update) -> bool {
+        S::is_late(update)
     }
 }
 
@@ -470,7 +476,7 @@ mod tests {
             assert!(!telegram.told(), "Telegram does not answer");
             telegram.up.store(true, Ordering::SeqCst);
             for _ in 0..40 {
-                *state.last_update.lock().unwrap() = Some(Instant::now());
+                *state.last_late.lock().unwrap() = Some(Instant::now());
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             assert!(!telegram.told(), "updates still arrive");
@@ -519,5 +525,23 @@ mod tests {
             () = state.run(&telegram) => unreachable!(),
             () = story => {}
         }
+    }
+
+    /// R4-CH-5: updates follow one another without end on a busy account.
+    #[tokio::test]
+    async fn only_late_messages_say_that_some_are_still_to_come() {
+        use super::super::update_loop::tests::FakeSource;
+        let state = CatchUp::default();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut watched = Watched {
+            source: FakeSource::new(vec![Ok(2), Ok(1)]),
+            state: &state,
+            db: &db,
+            connection_id: "tg",
+        };
+        watched.next_update().await.unwrap();
+        assert!(state.is_quiet());
+        watched.next_update().await.unwrap();
+        assert!(!state.is_quiet());
     }
 }
