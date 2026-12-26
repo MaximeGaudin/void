@@ -907,7 +907,7 @@ impl Model {
                 include_muted: true,
                 ..Default::default()
             };
-            let (hits, _) = self.db.search(&filter, 100_000, 0).unwrap();
+            let hits = self.db.search(&filter, 100_000, 0).unwrap().hits;
             assert!(hits.iter().all(|h| !h.message.is_deleted()));
         }
         assert!(inbox.unwrap().iter().all(|m| !m.is_deleted()));

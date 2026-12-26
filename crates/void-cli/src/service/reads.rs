@@ -42,6 +42,7 @@ pub struct SearchQuery<'a> {
     pub connector: Option<&'a str>,
     pub from: Option<&'a str>,
     pub from_me: bool,
+    pub to: Option<&'a str>,
     pub conversation: Option<&'a str>,
     pub since: Option<&'a str>,
     pub until: Option<&'a str>,
@@ -451,6 +452,7 @@ impl SearchQuery<'_> {
             || self.connector.is_some()
             || self.from.is_some()
             || self.from_me
+            || self.to.is_some()
             || self.conversation.is_some()
             || self.since.is_some()
             || self.until.is_some()
@@ -472,7 +474,11 @@ pub fn search(
     if query.archived && query.inbox {
         anyhow::bail!("--archived and --inbox cannot be used together");
     }
-    for (flag, value) in [("--from", query.from), ("--file-name", query.file_name)] {
+    for (flag, value) in [
+        ("--from", query.from),
+        ("--to", query.to),
+        ("--file-name", query.file_name),
+    ] {
         if value.is_some_and(|v| v.trim().is_empty()) {
             anyhow::bail!("{flag} is empty");
         }
@@ -486,7 +492,11 @@ pub fn search(
             // An empty query finds nothing, it does not list everything.
             Some(q) if q.trim().is_empty() => {
                 let meta = build_meta(query.page, query.size, 0);
-                return Ok(json_wrap_paginated(Vec::<Value>::new(), meta));
+                let mut value = json_wrap_paginated(Vec::<Value>::new(), meta);
+                value["corrections"] = json!([]);
+                value["partial"] = json!(false);
+                value["events"] = json!({ "data": [], "total_elements": 0 });
+                return Ok(value);
             }
             Some(_) => {}
         }
@@ -503,6 +513,7 @@ pub fn search(
         connector: connector.as_deref(),
         from: query.from,
         from_me: query.from_me,
+        to: query.to,
         conversation_id: query.conversation,
         since: query
             .since
@@ -523,10 +534,10 @@ pub fn search(
         dedup_context: false,
     };
 
-    let (hits, total_elements) = db.search(&filter, query.size, offset)?;
-    let mut messages = Vec::with_capacity(hits.len());
-    let mut found = Vec::with_capacity(hits.len());
-    for hit in hits {
+    let results = db.search(&filter, query.size, offset)?;
+    let mut messages = Vec::with_capacity(results.hits.len());
+    let mut found = Vec::with_capacity(results.hits.len());
+    for hit in results.hits {
         messages.push(hit.message);
         found.push((hit.matched, hit.snippet));
     }
@@ -544,8 +555,16 @@ pub fn search(
             Ok(row)
         })
         .collect::<anyhow::Result<Vec<Value>>>()?;
-    let meta = build_meta(query.page, query.size, total_elements);
-    Ok(json_wrap_paginated(&rows, meta))
+    let meta = build_meta(query.page, query.size, results.total);
+    let mut value = json_wrap_paginated(&rows, meta);
+    value["corrections"] = json!(results.corrections);
+    value["partial"] = json!(results.partial);
+    // Apart from the messages: an event has other fields.
+    value["events"] = json!({
+        "data": results.events,
+        "total_elements": results.total_events,
+    });
+    Ok(value)
 }
 
 /// Who the user is on each connection of the store. `ids` is `null` until the

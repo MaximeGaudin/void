@@ -450,6 +450,12 @@ fn search_conversation_name_match_is_case_insensitive() {
 
 // ---- Area C: FTS5 search robustness (property test) ----
 
+/// The same store for every case: the search only reads it.
+fn read_only_db() -> &'static crate::db::Database {
+    static DB: std::sync::OnceLock<crate::db::Database> = std::sync::OnceLock::new();
+    DB.get_or_init(seed_search_db)
+}
+
 proptest::proptest! {
     /// For ARBITRARY user input — including FTS5 operators, quotes, unicode and
     /// control bytes — search_messages must never surface an FTS5 syntax error
@@ -460,7 +466,7 @@ proptest::proptest! {
             r#"[a-zA-Z0-9 @:"*(){}\^\-+~/\\.café会議📄NEARANDORNOT]{0,40}"#
         ).unwrap()
     ) {
-        let db = seed_search_db();
+        let db = read_only_db();
         let result = db.search_messages(&query, None, None, 50, true);
         proptest::prop_assert!(
             result.is_ok(),
@@ -478,7 +484,7 @@ proptest::proptest! {
             r#"[a-zA-Z0-9 @:"*()\-+]{0,30}"#
         ).unwrap()
     ) {
-        let db = seed_search_db();
+        let db = read_only_db();
         let result = db.search_messages(&query, Some("test-slack"), Some("slack"), 50, false);
         proptest::prop_assert!(
             result.is_ok(),

@@ -23,6 +23,10 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 unicode-normalization = { workspace = true }
+html-escape = { workspace = true }
+stop-words = { workspace = true }
+strsim = { workspace = true }
+rust-stemmers = { workspace = true }
 tokio-util = { workspace = true }
 # Protocol of the channel to a hook container.
 void-hook-client = { workspace = true }
@@ -42,3 +46,7 @@ wiremock = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "search_bench"
+required-features = ["test-fixtures"]
