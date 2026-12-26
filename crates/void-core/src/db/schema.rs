@@ -687,8 +687,8 @@ fn migrate_v25(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-/// One index over all that a query searches, in place of the one over the text
-/// and the name of the sender.
+/// The index over the text and the name of the sender goes. [`migrate_v28`]
+/// builds the one that replaces it: a store that upgrades builds it once.
 fn migrate_v26(conn: &Connection) -> Result<(), DbError> {
     debug!("running migration v26: search index");
     conn.execute_batch(
@@ -699,7 +699,6 @@ fn migrate_v26(conn: &Connection) -> Result<(), DbError> {
         DROP TABLE IF EXISTS messages_fts;
         ",
     )?;
-    super::search_index::create(conn)?;
     conn.execute_batch("INSERT INTO schema_version (version) VALUES (26);")?;
     Ok(())
 }

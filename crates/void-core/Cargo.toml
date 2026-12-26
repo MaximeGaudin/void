@@ -46,3 +46,7 @@ wiremock = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "search_bench"
+required-features = ["test-fixtures"]

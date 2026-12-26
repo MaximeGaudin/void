@@ -104,86 +104,122 @@ pub(super) fn fold_char(c: char, out: &mut String) {
     }
 }
 
-/// The characters of `text` with their position, HTML entities decoded:
-/// Slack sends `R&D` as `R&amp;D`.
-fn characters(text: &str) -> impl Iterator<Item = (char, Span)> + '_ {
-    let mut rest = text;
-    let mut position = 0;
-    let mut decoded: Vec<char> = Vec::new();
-    let mut at = Span { start: 0, end: 0 };
-    std::iter::from_fn(move || {
-        if let Some(c) = decoded.pop() {
-            return Some((c, at));
-        }
-        let first = rest.chars().next()?;
-        let entity = (first == '&').then(|| entity(rest)).flatten();
-        let (len, chars) = match entity {
-            Some((len, chars)) => (len, chars),
-            None => (first.len_utf8(), 1),
-        };
-        at = Span {
-            start: position,
-            end: position + chars,
-        };
-        position += chars;
-        let (source, after) = rest.split_at(len);
-        rest = after;
-        if entity.is_none() {
-            return Some((first, at));
-        }
-        decoded = html_escape::decode_html_entities(source)
-            .chars()
-            .rev()
-            .collect();
-        decoded.pop().map(|c| (c, at))
-    })
-}
-
 /// Length in bytes and in characters of the entity that `text` starts with.
 fn entity(text: &str) -> Option<(usize, usize)> {
+    if !text.starts_with('&') {
+        return None;
+    }
     let end = text.bytes().take(MAX_ENTITY + 2).position(|b| b == b';')?;
     let source = &text[..=end];
     let is_entity = source.is_ascii() && html_escape::decode_html_entities(source) != source;
     is_entity.then_some((end + 1, end + 1))
 }
 
-/// The words of `text`, in order.
+/// The words of `text`, in order. HTML entities are decoded: Slack sends `R&D`
+/// as `R&amp;D`.
 pub(super) fn words(text: &str) -> Vec<Word> {
+    let bytes = text.as_bytes();
     let mut words: Vec<Word> = Vec::new();
     // What the text just before is, when it is in the last word.
     let mut before = Class::Separator;
-    for (c, at) in characters(text) {
-        let class = classify(c);
-        // An accent or a vowel sign belongs to the letter it follows.
-        let joins = before != Class::Separator
-            && (is_combining_mark(c) || (class, before) == (Class::Letter, Class::Letter));
-        match class {
-            Class::Invisible => {}
-            Class::Separator => before = class,
-            _ if joins => {
-                if let Some(word) = words.last_mut() {
-                    fold_char(c, &mut word.text);
+    // The same place, in bytes and in characters.
+    let (mut i, mut position) = (0, 0);
+    while i < bytes.len() {
+        // Most of a text is ASCII: read a word at a time.
+        let run = bytes[i..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if run > 0 {
+            let part = &text[i..i + run];
+            let at = Span {
+                start: position,
+                end: position + run,
+            };
+            match words.last_mut().filter(|_| before == Class::Letter) {
+                Some(word) => {
+                    word.text
+                        .extend(part.chars().map(|c| c.to_ascii_lowercase()));
                     word.at.end = at.end;
                 }
+                None => words.push(Word {
+                    text: part.to_ascii_lowercase(),
+                    at,
+                }),
             }
-            _ => {
-                let mut text = String::new();
-                fold_char(c, &mut text);
-                // An accent that follows nothing leaves no text.
-                if !text.is_empty() {
-                    words.push(Word { text, at });
-                    before = class;
-                }
-            }
+            before = Class::Letter;
+            i += run;
+            position += run;
+            continue;
         }
+        if bytes[i].is_ascii() && bytes[i] != b'&' {
+            before = Class::Separator;
+            i += 1;
+            position += 1;
+            continue;
+        }
+        let rest = &text[i..];
+        let entity = entity(rest);
+        let (len, chars) = entity.unwrap_or((rest.chars().next().map_or(1, char::len_utf8), 1));
+        let source = &rest[..len];
+        let at = Span {
+            start: position,
+            end: position + chars,
+        };
+        if entity.is_some() {
+            for c in html_escape::decode_html_entities(source).chars() {
+                add_character(&mut words, &mut before, c, at);
+            }
+        } else if let Some(c) = source.chars().next() {
+            add_character(&mut words, &mut before, c, at);
+        }
+        i += len;
+        position += chars;
     }
     words
 }
 
+/// Add a character to the last word, or start one with it.
+fn add_character(words: &mut Vec<Word>, before: &mut Class, c: char, at: Span) {
+    let class = classify(c);
+    // An accent or a vowel sign belongs to the letter it follows.
+    let joins = *before != Class::Separator
+        && ((class, *before) == (Class::Letter, Class::Letter) || is_combining_mark(c));
+    match class {
+        Class::Invisible => {}
+        Class::Separator => *before = class,
+        _ if joins => {
+            if let Some(word) = words.last_mut() {
+                fold_char(c, &mut word.text);
+                word.at.end = at.end;
+            }
+        }
+        _ => {
+            let mut text = String::new();
+            fold_char(c, &mut text);
+            // An accent that follows nothing leaves no text.
+            if !text.is_empty() {
+                words.push(Word { text, at });
+                *before = class;
+            }
+        }
+    }
+}
+
 /// The words of `text` as the index stores them.
 pub(super) fn indexed(text: &str) -> String {
-    let words: Vec<String> = words(text).into_iter().map(|w| w.text).collect();
-    words.join(" ")
+    join(&words(text))
+}
+
+fn join(words: &[Word]) -> String {
+    let mut joined = String::with_capacity(words.iter().map(|w| w.text.len() + 1).sum());
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            joined.push(' ');
+        }
+        joined.push_str(&word.text);
+    }
+    joined
 }
 
 /// Digits of a phone number that do not depend on how it is dialled:
@@ -193,7 +229,16 @@ const PHONE_END: usize = 9;
 /// Other spellings that a text holds, as words of the index: `email` for
 /// `e-mail`, and one form for all those of a phone number.
 pub(super) fn variants(text: &str) -> Vec<Word> {
-    let words = words(text);
+    variants_of(text, &words(text))
+}
+
+/// [`variants`], from the words of the text.
+pub(super) fn variants_of(text: &str, words: &[Word]) -> Vec<Word> {
+    // Most texts have none, and are not read again.
+    let some = |b: &u8| *b == b'-' || b.is_ascii_digit();
+    if !text.as_bytes().iter().any(some) && !text.contains(['\u{2010}', '\u{2011}']) {
+        return Vec::new();
+    }
     let chars: Vec<char> = text.chars().collect();
     // What is between two words that follow each other.
     let between = |i: usize| {
@@ -242,8 +287,7 @@ pub(super) fn variants(text: &str) -> Vec<Word> {
 
 /// [`variants`] as the index stores them.
 pub(super) fn indexed_variants(text: &str) -> String {
-    let words: Vec<String> = variants(text).into_iter().map(|w| w.text).collect();
-    words.join(" ")
+    join(&variants(text))
 }
 
 /// The columns of the index: the words of `m`, a row of `messages`.
@@ -273,7 +317,7 @@ const INSERT: &str = "INSERT INTO search_index(
 /// It holds no copy of the texts (`content=''`). The words are separated by
 /// spaces and only `ascii` leaves every other character alone: `unicode61`
 /// knows the letters of an old version of Unicode.
-pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
+fn create(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(&format!(
         "
         CREATE VIRTUAL TABLE search_index USING fts5(
@@ -281,6 +325,7 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
             content='', contentless_delete=1, tokenize='ascii'
         );
         {INSERT} SELECT m.rowid, {all} FROM messages m;
+        INSERT INTO search_index(search_index) VALUES('optimize');
 
         CREATE TRIGGER search_message_insert AFTER INSERT ON messages BEGIN
             {INSERT} SELECT new.rowid, {new};
@@ -322,15 +367,15 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Build the index again, with the columns of today.
+/// Build the index, in place of a former one if there is.
 pub(super) fn create_again(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "
-        DROP TRIGGER search_message_insert;
-        DROP TRIGGER search_message_delete;
-        DROP TRIGGER search_message_update;
-        DROP TRIGGER search_conversation_name;
-        DROP TABLE search_index;
+        DROP TRIGGER IF EXISTS search_message_insert;
+        DROP TRIGGER IF EXISTS search_message_delete;
+        DROP TRIGGER IF EXISTS search_message_update;
+        DROP TRIGGER IF EXISTS search_conversation_name;
+        DROP TABLE IF EXISTS search_index;
         ",
     )?;
     create(conn)
