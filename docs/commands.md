@@ -265,7 +265,7 @@ void search invoice --conversation work-C0123ABC --sort date
 Each result is a message as in `void inbox`, plus:
 
 - `matched`: the first place where a word of the query was found: `"body"`, else `"subject"`, `"file"` (the name of an attached file), `"sender"` (name or address), or `"conversation"` (its name). `null` without a query.
-- `snippet`: the text around the first match, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
+- `snippet`: the part of the text with the most words of the query, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
 
 ```json
 "matched": "body",

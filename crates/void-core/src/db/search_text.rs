@@ -415,22 +415,55 @@ pub(super) fn any_of(terms: &[Term], scope: Scope) -> String {
     terms.join(" OR ")
 }
 
+/// A part of a text where terms were found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Found {
+    pub at: Span,
+    /// Which terms: their positions in the query.
+    pub terms: Vec<usize>,
+}
+
 /// Where the terms are in `text`, in order and without overlap.
-pub(super) fn find(terms: &[Term], text: &str) -> Vec<Span> {
+pub(super) fn find(terms: &[Term], text: &str) -> Vec<Found> {
     let words = words(text);
-    let mut spans: Vec<Span> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     for i in 0..words.len() {
-        let covered = terms.iter().map(|t| t.covers(&words[i..])).max();
-        let Some(last) = covered.filter(|n| *n > 0).map(|n| i + n - 1) else {
+        let covers = |t: &Term| t.covers(&words[i..]);
+        let Some(covered) = terms.iter().map(covers).max().filter(|n| *n > 0) else {
             continue;
         };
-        let (start, end) = (words[i].at.start, words[last].at.end);
-        match spans.last_mut() {
-            Some(before) if start < before.end => before.end = before.end.max(end),
-            _ => spans.push(Span { start, end }),
+        let here = (0..terms.len()).filter(|n| covers(&terms[*n]) > 0);
+        let (start, end) = (words[i].at.start, words[i + covered - 1].at.end);
+        match found.last_mut() {
+            Some(before) if start < before.at.end => {
+                before.at.end = before.at.end.max(end);
+                before.terms.extend(here);
+            }
+            _ => found.push(Found {
+                at: Span { start, end },
+                terms: here.collect(),
+            }),
         }
     }
-    spans
+    found
+}
+
+/// The match to show first: the one that starts the part of the text with the
+/// most terms, the first of these parts.
+fn best_start(found: &[Found]) -> usize {
+    let different = |i: usize| {
+        let limit = found[i].at.start + SNIPPET_LEN - SNIPPET_LEAD;
+        let shown = found[i..].iter().take_while(|f| f.at.end <= limit);
+        let mut terms: Vec<usize> = shown.flat_map(|f| f.terms.iter().copied()).collect();
+        terms.sort_unstable();
+        terms.dedup();
+        terms.len()
+    };
+    // `max_by_key` gives the last of equal ones.
+    (0..found.len())
+        .rev()
+        .max_by_key(|i| different(*i))
+        .unwrap_or(0)
 }
 
 /// Whether a term written like an address or an id is in that of the sender.
@@ -461,10 +494,10 @@ const SNIPPET_LEN: usize = 160;
 /// Characters kept before the first match.
 const SNIPPET_LEAD: usize = 40;
 
-/// The snippet of `body` around the first of `spans`, or its beginning. It is
-/// cut between words when possible.
-pub(super) fn snippet(body: &str, spans: &[Span]) -> Snippet {
-    let first = spans.first().copied().unwrap_or(Span { start: 0, end: 0 });
+/// The snippet of `body` around the best part of what was found in it, or its
+/// beginning. It is cut between words when possible.
+pub(super) fn snippet(body: &str, found: &[Found]) -> Snippet {
+    let first = (found.get(best_start(found))).map_or(Span { start: 0, end: 0 }, |f| f.at);
     let from = first.start.saturating_sub(SNIPPET_LEAD);
     // From `from` on, with one character more than the snippet can hold.
     let window: Vec<char> = body.chars().skip(from).take(SNIPPET_LEN + 1).collect();
@@ -488,9 +521,11 @@ pub(super) fn snippet(body: &str, spans: &[Span]) -> Snippet {
     Snippet {
         text: window[start..end].iter().collect(),
         offset,
-        matches: spans
+        matches: found
             .iter()
-            .filter(|s| s.start < limit)
+            .map(|f| f.at)
+            // One that starts before the snippet is not shown in full.
+            .filter(|s| s.start >= offset && s.start < limit)
             .map(|s| Span {
                 start: s.start - offset,
                 end: s.end.min(limit) - offset,
@@ -603,7 +638,7 @@ mod tests {
             let chars: Vec<char> = text.chars().collect();
             find(&parse_query(query, true).terms, text)
                 .iter()
-                .map(|s| chars[s.start..s.end].iter().collect())
+                .map(|f| chars[f.at.start..f.at.end].iter().collect())
                 .collect()
         };
         let body = "Élodie 👩\u{200d}👧 a payé la café-crème, puis payée";
@@ -686,42 +721,28 @@ mod tests {
 
     #[test]
     fn long_bodies_are_cut_between_words_around_the_first_match() {
+        let at = |start, end| Found {
+            at: Span { start, end },
+            terms: vec![0],
+        };
         let body = format!("{}éclair {}", "où ".repeat(100), "là ".repeat(100));
-        let s = snippet(
-            &body,
-            &[
-                Span {
-                    start: 300,
-                    end: 306,
-                },
-                Span {
-                    start: 600,
-                    end: 602,
-                },
-            ],
-        );
+        let s = snippet(&body, &[at(300, 306), at(600, 602)]);
         assert!(s.text.chars().count() <= SNIPPET_LEN);
         assert!(s.text.starts_with("où ") && s.text.ends_with("là"), "{s:?}");
         assert_eq!(s.matches.len(), 1);
-        let at = s.matches[0];
-        let hit: String = s
+        let hit = s.matches[0];
+        let shown: String = s
             .text
             .chars()
-            .skip(at.start)
-            .take(at.end - at.start)
+            .skip(hit.start)
+            .take(hit.end - hit.start)
             .collect();
-        assert_eq!(hit, "éclair");
-        assert_eq!(s.offset + at.start, 300);
+        assert_eq!(shown, "éclair");
+        assert_eq!(s.offset + hit.start, 300);
 
         // No word boundary, a match longer than the snippet, no match.
         let long = "x".repeat(500);
-        let s = snippet(
-            &long,
-            &[Span {
-                start: 100,
-                end: 450,
-            }],
-        );
+        let s = snippet(&long, &[at(100, 450)]);
         assert_eq!((s.offset, s.text.len()), (60, SNIPPET_LEN));
         assert_eq!(
             s.matches,
