@@ -4,7 +4,9 @@
 use rusqlite::{params, Connection};
 use rust_stemmers::{Algorithm, Stemmer};
 
-use super::search_text::Term;
+use super::mentions::KnownName;
+use super::search_index;
+use super::search_text::{Scope, Term};
 use crate::error::DbError;
 
 /// Shortest word that may have other forms.
@@ -53,6 +55,113 @@ pub(super) fn add_forms(conn: &Connection, terms: &mut [Term]) -> Result<(), DbE
         term.forms = forms;
     }
     Ok(())
+}
+
+/// Most people, groups and channels looked for under one word.
+const MAX_NAMED: usize = 200;
+
+/// Give each term the ids of those whose name has it, as the texts write them:
+/// Slack stores `@Alice` as `<@U012AB3CD>`, WhatsApp as `@33612345678`. The
+/// names are those of [`Database::fill_mentions`](super::Database::fill_mentions).
+pub(super) fn add_names(conn: &Connection, terms: &mut [Term]) -> Result<(), DbError> {
+    if terms.is_empty() {
+        return Ok(());
+    }
+    let named = known_names(conn)?;
+    for term in terms {
+        let mut ids: Vec<String> = (named.iter())
+            .filter(|(name, _)| term.is_in(name))
+            .map(|(_, id)| id.clone())
+            .collect();
+        ids.extend(senders(conn, term)?);
+        ids.sort();
+        ids.dedup();
+        ids.truncate(MAX_NAMED);
+        for id in ids.clone() {
+            ids.extend(other_addresses(conn, &id)?);
+        }
+        let mut written: Vec<Vec<String>> = ids.iter().filter_map(|id| as_written(id)).collect();
+        written.sort();
+        written.dedup();
+        term.ids = written;
+    }
+    Ok(())
+}
+
+/// `(name, id)` of what connectors learnt, and of the conversations that a
+/// text can name: channels, and people one talks to.
+fn known_names(conn: &Connection) -> Result<Vec<(String, String)>, DbError> {
+    let mut named = Vec::new();
+    let mut stmt =
+        conn.prepare_cached("SELECT key, value FROM sync_state WHERE key GLOB 'name/*/*'")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (key, value) = row?;
+        let known: KnownName = serde_json::from_str(&value).unwrap_or_default();
+        let Some(id) = key.splitn(3, '/').nth(2) else {
+            continue;
+        };
+        for name in [known.name, known.handle].into_iter().flatten() {
+            named.push((name, id.to_string()));
+        }
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT name, external_id FROM conversations
+         WHERE connector IN ('slack', 'whatsapp') AND name IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    for row in rows {
+        named.push(row?);
+    }
+    Ok(named)
+}
+
+/// Ids of the people who wrote under a name that has the term.
+fn senders(conn: &Connection, term: &Term) -> Result<Vec<String>, DbError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT sender FROM messages
+         WHERE connector IN ('slack', 'whatsapp', 'telegram')
+           AND rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH ?1)
+         LIMIT ?2",
+    )?;
+    let found = stmt.query_map(params![term.fts5(Scope::Sender), MAX_NAMED as i64], |row| {
+        row.get(0)
+    })?;
+    Ok(found.collect::<Result<_, _>>()?)
+}
+
+/// The other WhatsApp address (phone number or LID) of the same person.
+fn other_addresses(conn: &Connection, id: &str) -> Result<Vec<String>, DbError> {
+    if !id.contains('@') {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT value FROM sync_state WHERE connection_id LIKE '%/jid-alias' AND key = ?1
+         UNION SELECT key FROM sync_state
+         WHERE connection_id LIKE '%/jid-alias' AND value = ?1",
+    )?;
+    let found = stmt.query_map([id], |row| row.get(0))?;
+    Ok(found.collect::<Result<_, _>>()?)
+}
+
+/// The words that stand for `id` in a text. `None` for what is not clearly an
+/// id: `me` would find everything.
+fn as_written(id: &str) -> Option<Vec<String>> {
+    let written = match id.strip_prefix('@') {
+        // A Telegram username.
+        Some(username) => username,
+        None => {
+            let id = id.split_once('@').map_or(id, |(user, _)| user);
+            let is_id = id.len() >= 5 && id.contains(|c: char| c.is_ascii_digit());
+            is_id.then_some(id)?
+        }
+    };
+    let words: Vec<String> = (search_index::words(written).into_iter())
+        .map(|w| w.text)
+        .collect();
+    (!words.is_empty()).then_some(words)
 }
 
 /// The word of the term, when it may have other forms: neither a phrase, a
