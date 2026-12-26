@@ -2,12 +2,15 @@
 //! words of the index.
 
 use rusqlite::{params, Connection};
+use std::ops::Range;
+use std::sync::OnceLock;
+
 use rust_stemmers::{Algorithm, Stemmer};
 
 use super::mentions::KnownName;
 use super::search::Correction;
 use super::search_index;
-use super::search_text::{Matcher, Scope, Term};
+use super::search_text::{parse_query, Matcher, Scope, Term};
 use crate::error::DbError;
 
 /// Shortest word that may have other forms.
@@ -38,32 +41,163 @@ fn open_vocabulary(conn: &Connection) -> Result<(), DbError> {
 /// Asked at search time rather than stored: the index keeps the words as they
 /// are written, for exact phrases and to put them first.
 pub(super) fn add_forms(conn: &Connection, terms: &mut [Term]) -> Result<(), DbError> {
-    let stemmers = [Algorithm::English, Algorithm::French].map(Stemmer::create);
     for term in terms {
         let mut forms = Vec::new();
         for word in inflected(term).into_iter().chain(joined(term)) {
-            open_vocabulary(conn)?;
-            let start: String = word.chars().take(SAME_START).collect();
-            let stems = stemmers.each_ref().map(|s| s.stem(word).into_owned());
-            let mut stmt = conn.prepare_cached(
-                "SELECT term FROM temp.search_vocabulary WHERE term >= ?1 AND term < ?2",
-            )?;
-            let words = stmt.query_map(params![start, format!("{start}\u{10ffff}")], |row| {
-                row.get::<_, String>(0)
-            })?;
-            for other in words {
-                let other = other?;
-                let same = (stemmers.iter().zip(&stems)).any(|(s, stem)| s.stem(&other) == *stem);
-                if same && other != *word && other.chars().all(char::is_alphabetic) {
-                    forms.push(other);
-                }
-            }
+            forms.extend(forms_of(conn, word)?);
         }
         forms.sort();
         forms.dedup();
         term.forms = forms;
     }
     Ok(())
+}
+
+fn stemmers() -> &'static [Stemmer; 2] {
+    static STEMMERS: OnceLock<[Stemmer; 2]> = OnceLock::new();
+    STEMMERS.get_or_init(|| [Algorithm::English, Algorithm::French].map(Stemmer::create))
+}
+
+/// The other forms of `word` that the index has.
+fn forms_of(conn: &Connection, word: &str) -> Result<Vec<String>, DbError> {
+    open_vocabulary(conn)?;
+    let start: String = word.chars().take(SAME_START).collect();
+    let stems = stemmers().each_ref().map(|s| s.stem(word).into_owned());
+    let mut stmt = conn
+        .prepare_cached("SELECT term FROM temp.search_vocabulary WHERE term >= ?1 AND term < ?2")?;
+    let words = stmt.query_map(params![start, format!("{start}\u{10ffff}")], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut forms = Vec::new();
+    for other in words {
+        let other = other?;
+        let same = (stemmers().iter().zip(&stems)).any(|(s, stem)| s.stem(&other) == *stem);
+        if same && other != word && other.chars().all(char::is_alphabetic) {
+            forms.push(other);
+        }
+    }
+    Ok(forms)
+}
+
+/// An expression of a group of synonyms.
+struct Expression {
+    /// All its words, as the index has them: `carte d identite`.
+    written: Vec<String>,
+    /// As it is read in a query, without the words that say nothing.
+    typed: Vec<Term>,
+}
+
+/// The groups of `search_synonyms.txt`.
+fn synonyms() -> &'static [Vec<Expression>] {
+    static GROUPS: OnceLock<Vec<Vec<Expression>>> = OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let lines = include_str!("search_synonyms.txt").lines();
+        let groups = lines.filter(|line| !line.starts_with('#') && !line.trim().is_empty());
+        groups
+            .map(|line| {
+                let expressions = line.split(',').map(|text| Expression {
+                    written: (search_index::words(text).into_iter())
+                        .map(|w| w.text)
+                        .collect(),
+                    typed: parse_query(text, false).terms,
+                });
+                expressions.collect()
+            })
+            .collect()
+    })
+}
+
+/// Most forms of one synonym: `carte d identite`, `cartes d identite`...
+const MAX_WRITTEN: usize = 12;
+
+/// Give the terms the synonyms of the words and expressions they make.
+///
+/// An expression takes several terms: each one of `ressources humaines` may be
+/// found as `rh` instead, so either both words are there, or `rh` is.
+pub(super) fn add_synonyms(conn: &Connection, terms: &mut [Term]) -> Result<(), DbError> {
+    let mut found: Vec<(Range<usize>, &[String])> = Vec::new();
+    for group in synonyms() {
+        for (n, typed) in group.iter().enumerate() {
+            let len = typed.typed.len();
+            for start in 0..(terms.len() + 1).saturating_sub(len.max(1)) {
+                let place = start..start + len;
+                if !is_expression(&terms[place.clone()], &typed.typed)
+                    // `a OR b c`: "b c" is no expression.
+                    || (len > 1 && terms[start..].iter().take(len + 1).any(|t| t.or))
+                {
+                    continue;
+                }
+                let others = group.iter().enumerate().filter(|(other, _)| *other != n);
+                found.extend(others.map(|(_, e)| (place.clone(), e.written.as_slice())));
+            }
+        }
+    }
+    for (place, expression) in found {
+        let written = forms_of_expression(conn, expression)?;
+        for term in &mut terms[place] {
+            term.synonyms.extend(written.iter().cloned());
+        }
+    }
+    for term in terms {
+        term.synonyms.sort();
+        term.synonyms.dedup();
+    }
+    Ok(())
+}
+
+/// Whether the terms of a query are this expression, plurals included.
+fn is_expression(terms: &[Term], expression: &[Term]) -> bool {
+    terms.iter().zip(expression).all(|(term, wanted)| {
+        if term.phrase {
+            return false;
+        }
+        if term.words == wanted.words {
+            return true;
+        }
+        match (inflected(term), wanted.words.as_slice()) {
+            (Some(word), [wanted]) if wanted.chars().count() >= MIN_FORM => {
+                stemmers().iter().any(|s| s.stem(word) == s.stem(wanted))
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The expression and its other forms, among the words of the index. None when
+/// the index lacks one of its words.
+fn forms_of_expression(
+    conn: &Connection,
+    expression: &[String],
+) -> Result<Vec<Vec<String>>, DbError> {
+    let mut written: Vec<Vec<String>> = vec![Vec::new()];
+    for word in expression {
+        let mut choices = Vec::new();
+        if is_known(conn, word)? {
+            choices.push(word.clone());
+        }
+        if word.chars().count() >= MIN_FORM && word.chars().all(char::is_alphabetic) {
+            choices.extend(forms_of(conn, word)?);
+        }
+        written = (written.iter())
+            .flat_map(|start| {
+                choices.iter().map(|word| {
+                    let mut longer = start.clone();
+                    longer.push(word.clone());
+                    longer
+                })
+            })
+            .take(MAX_WRITTEN)
+            .collect();
+    }
+    Ok(written)
+}
+
+/// Whether some message or event has this word.
+fn is_known(conn: &Connection, word: &str) -> Result<bool, DbError> {
+    open_vocabulary(conn)?;
+    let mut stmt = conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM temp.search_vocabulary WHERE term = ?1)")?;
+    Ok(stmt.query_row([word], |row| row.get(0))?)
 }
 
 /// The compounds of the term written in one word, `email` for `e-mail`: they
@@ -333,5 +467,32 @@ fn inflected(term: &Term) -> Option<&String> {
             Some(word)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every line of the list can be used, and says something once.
+    #[test]
+    fn the_list_of_synonyms_is_sound() {
+        let groups = synonyms();
+        assert!(groups.len() > 100);
+        for group in groups {
+            let written: Vec<String> = group.iter().map(|e| e.written.join(" ")).collect();
+            assert!(group.len() > 1, "alone: {written:?}");
+            for expression in group {
+                assert!(!expression.written.is_empty(), "empty: {written:?}");
+                assert!(
+                    expression.typed.iter().any(|t| !t.common),
+                    "says nothing: {written:?}"
+                );
+            }
+            let mut once = written.clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), written.len(), "twice: {written:?}");
+        }
     }
 }

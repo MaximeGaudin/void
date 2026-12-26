@@ -337,7 +337,11 @@ impl Database {
         search_words::add_names(conn, &mut query.terms)?;
         search_words::add_names(conn, &mut query.excluded)?;
         search_words::add_forms(conn, &mut query.terms)?;
+        search_words::add_synonyms(conn, &mut query.terms)?;
         let corrections = search_words::correct(conn, &mut query.terms)?;
+        if !corrections.is_empty() {
+            search_words::add_synonyms(conn, &mut query.terms)?;
+        }
 
         let mut found = find_page(conn, &query, filter, limit, offset)?;
         if found.total + found.total_events == 0 {
@@ -417,7 +421,7 @@ const CACHE_KIB: i64 = -8_000;
 const WEIGHTS: &str = "1.0, 3.0, 1.5, 1.0, 0.1, 1.5, 1.0, 1.0";
 
 /// The best match first: the one that lacks the fewest words, what is said before where it is said, the words as
-/// typed before their other forms, then the score. What needs the name of its
+/// typed before their other forms and synonyms, then the score. What needs the name of its
 /// conversation to be found has none: the newest first. FTS5 gives a better match a
 /// lower, negative one; it is multiplied
 /// - by 1.5 when the words are side by side;
@@ -560,12 +564,15 @@ pub(super) fn read_page(
 }
 
 /// The `WITH` clause of a query: `fts`, the messages found (see [`matching`]);
-/// `only_other_forms`, those without the words as they were typed;
+/// `only_other_forms`, those with other forms or synonyms of the words typed;
 /// `side_by_side`, those that have them together.
 fn add_query(f: &mut Filter, query: &Query, ranked: bool) -> String {
     let terms = &query.terms;
     let fts = matching(f, query, &MESSAGES, ranked);
-    let only_other_forms = if terms.iter().any(|t| !t.forms.is_empty()) {
+    let only_other_forms = if terms
+        .iter()
+        .any(|t| !(t.forms.is_empty() && t.synonyms.is_empty()))
+    {
         // Rather than those with the words as typed: they are less.
         let rest = f.param(format!(
             "({}) NOT ({})",

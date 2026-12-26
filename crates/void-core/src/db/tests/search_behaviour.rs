@@ -720,7 +720,7 @@ fn other_forms_of_a_word_are_found() {
         msg("m2", "les factures"),
         msg("m3", "we deployed it"),
         msg("m4", "deploying now"),
-        msg("m5", "two invoices"),
+        msg("m5", "two suitcases"),
         msg("m6", "une réunion"),
         msg("m7", "des réunions"),
         msg("m8", "les journaux"),
@@ -733,7 +733,7 @@ fn other_forms_of_a_word_are_found() {
             ("factures", "m1 m2"),
             ("deploy", "m3 m4"),
             ("deploys", "m3 m4"),
-            ("invoice", "m5"),
+            ("suitcase", "m5"),
             ("reunion", "m6 m7"),
             ("journaux", "m8 m9"),
             // Quotes ask for these words exactly.
@@ -741,7 +741,7 @@ fn other_forms_of_a_word_are_found() {
             ("\"deploy\"", ""),
         ],
     );
-    assert_eq!(marked(&db, "invoice"), ["invoices"]);
+    assert_eq!(marked(&db, "suitcase"), ["suitcases"]);
 }
 
 #[test]
@@ -764,6 +764,87 @@ fn short_words_and_numbers_have_no_other_form() {
         msg("m6", "bu"),
     ]);
     expect(&db, &[("2026", "m1"), ("its", "m4"), ("bus", "m5")]);
+}
+
+// ---- Synonyms and acronyms ----
+
+#[test]
+fn an_acronym_and_what_it_stands_for_find_each_other() {
+    let db = store(&[
+        msg("m1", "voici ma CNI"),
+        msg("m2", "ma carte d'identité est périmée"),
+        msg("m3", "nos cartes d’identite"),
+        msg("m4", "la carte nationale d'identité"),
+        msg("m5", "la carte du resto, mon identité"),
+        msg("m6", "une carte bleue"),
+        msg("m7", "les ressources humaines"),
+        msg("m8", "voir avec les RH"),
+        msg("m9", "ressources en eau"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("cni", "m1 m2 m3 m4"),
+            ("CNI", "m1 m2 m3 m4"),
+            // Both words anywhere, as always, or the acronym.
+            ("carte d'identité", "m1 m2 m3 m4 m5"),
+            ("cartes d’identités", "m1 m2 m3 m4 m5"),
+            ("carte identite", "m1 m2 m3 m4 m5"),
+            ("cni périmée", "m2"),
+            ("rh", "m7 m8"),
+            ("ressources humaines", "m7 m8"),
+            ("ressources", "m7 m9"),
+            ("carte", "m2 m3 m4 m5 m6"),
+            // Quotes ask for the words themselves, and so does a dash.
+            ("\"cni\"", "m1"),
+            ("\"carte d'identité\"", "m2"),
+            ("carte -cni", "m2 m3 m4 m5 m6"),
+        ],
+    );
+    assert!(ranked(&db, "cni").starts_with("m1 "));
+    assert_eq!(marked(&db, "cni périmée"), ["carte d'identité", "périmée"]);
+}
+
+#[test]
+fn synonyms_go_from_one_language_to_the_other() {
+    let db = store(&[
+        msg("m1", "the invoices of march"),
+        msg("m2", "la facture de mars"),
+        msg("m3", "on décale le rendez-vous"),
+        msg("m4", "rdv demain"),
+        msg("m5", "the pull requests are ready"),
+        msg("m6", "my PR is ready"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("facture", "m1 m2"),
+            ("factures", "m1 m2"),
+            ("invoice mars", "m2"),
+            ("rdv", "m3 m4"),
+            ("rendez-vous", "m3 m4"),
+            ("PR ready", "m5 m6"),
+            ("pull request", "m5 m6"),
+            // A wrong letter first, then its synonyms.
+            ("factrue", "m1 m2"),
+            ("invoice OR rdv", "m1 m2 m3 m4"),
+        ],
+    );
+    db.upsert_event(&event("e", "Rendez-vous dentiste", 0))
+        .unwrap();
+    let rdv = SearchFilter {
+        query: "rdv",
+        ..Default::default()
+    };
+    assert_eq!(events(&db, &rdv), "e");
+    // No message has the word, but some have its synonym: it is no mistake.
+    let found = store(&[msg("m1", "the invoice")]);
+    let facture = SearchFilter {
+        query: "facture",
+        ..Default::default()
+    };
+    let found = found.search(&facture, 5, 0).unwrap();
+    assert_eq!((found.total, found.corrections), (1, vec![]));
 }
 
 // ---- Typing mistakes ----
