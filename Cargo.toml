@@ -76,7 +76,7 @@ http = "1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-quick-xml = { version = "0.42", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 # TLS for the Gmail IMAP IDLE push trigger; already in the tree through
 # tokio-tungstenite (same platform TLS: SChannel, Security.framework, OpenSSL).
