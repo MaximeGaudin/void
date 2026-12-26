@@ -255,6 +255,8 @@ pub(super) struct Term {
     pub quoted: bool,
     /// May be found instead of the term before it.
     pub or: bool,
+    /// Says nothing alone: "the", "avec"...
+    pub common: bool,
 }
 
 /// What FTS5 is asked.
@@ -283,6 +285,8 @@ pub(super) struct Query {
     pub excluded: Vec<Term>,
     /// This many are enough, instead of all.
     pub least: Option<usize>,
+    /// The FTS5 expression of all the words typed, next to each other.
+    pub side_by_side: Option<String>,
 }
 
 /// Most words counted when some may be missing.
@@ -294,12 +298,22 @@ impl Query {
         self.terms.chunk_by(|_, next| next.or)
     }
 
-    /// The query for when nothing has every word: words such as "when" and
-    /// "the" do not count, and half of the others are enough. `None` when that
-    /// is the same query, or leaves nothing to find.
+    /// Leave out words such as "the" and "de", unless there is nothing else.
+    fn drop_common(&mut self) {
+        if self.terms.iter().all(|t| t.common) {
+            return;
+        }
+        let kept = self
+            .groups()
+            .filter(|group| !group.iter().all(|t| t.common));
+        self.terms = kept.collect::<Vec<_>>().concat();
+    }
+
+    /// The query for when nothing has every word: half of them are enough.
+    /// `None` when that is the same query, or leaves nothing to find.
     pub(super) fn loosened(&self) -> Option<Self> {
         let counted: Vec<&[Term]> = (self.groups())
-            .filter(|group| !group.iter().all(Term::is_common))
+            .filter(|group| !group.iter().all(|t| t.common))
             .take(MAX_COUNTED)
             .collect();
         if counted.is_empty() || self.groups().count() < 2 {
@@ -309,20 +323,36 @@ impl Query {
             least: Some(counted.len().div_ceil(2)),
             terms: counted.concat(),
             excluded: self.excluded.clone(),
+            side_by_side: self.side_by_side.clone(),
         })
     }
 }
 
-/// The words of English and French that say nothing alone, in plain form.
-fn common_words() -> &'static HashSet<String> {
+/// Words of these lists that also have a meaning of their own.
+const NOT_COMMON: &[&str] = &["été", "avions"];
+
+/// Words that these lists forget.
+const ALSO_COMMON: &[&str] = &[
+    "quand", "comment", "pourquoi", "où", "quel", "quelle", "quels", "quelles", "ça", "cela", "si",
+    "chez", "donc",
+];
+
+/// Whether `word` is one of those that say nothing alone, in English or in
+/// French: "the", "avec". It may lack its accents (`etait`), but not have
+/// others: `thé` is tea.
+fn is_common(word: &str) -> bool {
     static WORDS: OnceLock<HashSet<String>> = OnceLock::new();
-    WORDS.get_or_init(|| {
+    let words = WORDS.get_or_init(|| {
         [stop_words::Language::English, stop_words::Language::French]
             .into_iter()
             .flat_map(|language| stop_words::get(language).iter())
-            .map(|word| fold(word))
+            .chain(ALSO_COMMON)
+            .filter(|word| !NOT_COMMON.contains(word))
+            .flat_map(|word| [word.to_string(), fold(word)])
             .collect()
-    })
+    });
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    words.contains(&word.to_lowercase().replace('\u{2019}', "'"))
 }
 
 /// Double quotes that open a phrase, with those that close it.
@@ -368,7 +398,16 @@ fn phone_end(text: &str) -> Option<usize> {
 /// beginning of a word; any other double quote is an ordinary character. What
 /// holds no word, such as a lone dash, is left out. With `prefix`, the last
 /// word may be the start of a longer one (a closed phrase stays exact).
+/// Words that say nothing are left out, unless there is nothing else.
 pub(super) fn parse_query(query: &str, prefix: bool) -> Query {
+    let mut parsed = read_query(query, prefix);
+    parsed.side_by_side = side_by_side(&parsed.terms);
+    parsed.drop_common();
+    parsed
+}
+
+/// [`parse_query`], with every word.
+fn read_query(query: &str, prefix: bool) -> Query {
     let mut parsed = Query::default();
     let mut rest = query.trim_start();
     // An `OR` that waits for its second term.
@@ -416,6 +455,12 @@ pub(super) fn parse_query(query: &str, prefix: bool) -> Query {
         }
         term.prefix = prefix && !phrase && rest.is_empty();
         term.or = std::mem::take(&mut or);
+        // The start of a longer word may look like one of them, and capitals
+        // in a query that has small letters are an acronym: IT.
+        let is_acronym = text.len() > 1 && !text.contains(char::is_lowercase);
+        if term.prefix || (is_acronym && query.contains(char::is_lowercase)) {
+            term.common = false;
+        }
         parsed.terms.push(term);
     }
     parsed
@@ -455,12 +500,8 @@ impl Term {
             variants: Vec::new(),
             quoted: false,
             or: false,
+            common: !phrase && is_common(text),
         })
-    }
-
-    /// Whether it says nothing alone. What is between quotes always counts.
-    fn is_common(&self) -> bool {
-        !self.quoted && self.words.iter().all(|w| common_words().contains(w))
     }
 
     /// The FTS5 expression of the term. Its words only hold letters and digits
@@ -534,7 +575,7 @@ pub(super) fn fts5_query(terms: &[Term], scope: Scope) -> String {
 /// The FTS5 expression that finds all the terms next to each other, in any
 /// order, with at most one word more between two of them on average. `None`
 /// when that means nothing: a single term, or a choice.
-pub(super) fn side_by_side(terms: &[Term]) -> Option<String> {
+fn side_by_side(terms: &[Term]) -> Option<String> {
     if terms.len() < 2 || terms.iter().any(|t| t.or) {
         return None;
     }
@@ -772,9 +813,11 @@ mod tests {
 
     /// The words of each term, `"…"` for a phrase, `*` for a prefix.
     fn terms(query: &str, prefix: bool) -> Vec<String> {
-        parse_query(query, prefix)
-            .terms
-            .into_iter()
+        shown(read_query(query, prefix))
+    }
+
+    fn shown(query: Query) -> Vec<String> {
+        (query.terms.into_iter())
             .map(|t| {
                 let quote = if t.phrase { "\"" } else { "" };
                 let star = if t.prefix { "*" } else { "" };
@@ -831,7 +874,7 @@ mod tests {
             ),
             ("\"a “b” c\"", vec!["a b c"], vec![]),
         ] {
-            let query = parse_query(input, false);
+            let query = read_query(input, false);
             let show = |terms: &[Term]| -> Vec<String> {
                 let or = |t: &Term| if t.or { "|" } else { "" };
                 (terms.iter())
@@ -841,6 +884,32 @@ mod tests {
             assert_eq!(show(&query.terms), found, "{input:?}");
             assert_eq!(show(&query.excluded), excluded, "{input:?}");
         }
+    }
+
+    #[test]
+    fn common_words_are_left_out() {
+        for (input, expected) in [
+            ("the budget of the kitchen", vec!["budget", "kitchen"]),
+            ("quand est la réunion avec Zoé ?", vec!["reunion", "zoe"]),
+            ("I don't know, je ne sais pas", vec!["know", "sais"]),
+            ("etait là-bas", vec!["la bas"]),
+            // Something must be left to find.
+            (
+                "to be or not to be",
+                vec!["to", "be", "or", "not", "to", "be"],
+            ),
+            ("the", vec!["the"]),
+            // Acronyms, words with a meaning, and what is asked for exactly.
+            ("IT support", vec!["it", "support"]),
+            ("THE BUDGET", vec!["budget"]),
+            ("thé vert", vec!["the", "vert"]),
+            ("vacances été", vec!["vacances", "ete"]),
+            ("\"the budget\" of", vec!["\"the budget\""]),
+            ("the OR budget", vec!["the", "budget"]),
+        ] {
+            assert_eq!(shown(parse_query(input, false)), expected, "{input:?}");
+        }
+        assert_eq!(shown(parse_query("budget the", true)), ["budget", "the*"]);
     }
 
     #[test]

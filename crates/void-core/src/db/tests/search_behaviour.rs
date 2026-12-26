@@ -893,6 +893,41 @@ fn or_accepts_either_word() {
     );
 }
 
+// ---- Words that say nothing ----
+
+#[test]
+fn common_words_are_not_required() {
+    let db = store(&[
+        msg("m1", "kitchen budget"),
+        msg("m2", "the budget of the kitchen"),
+        msg("m3", "réunion Zoé lundi"),
+        msg("m4", "to be or not to be"),
+        msg("m5", "IT support"),
+        msg("m6", "support it"),
+        msg("m7", "un thé vert"),
+        msg("m8", "the sapin vert"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("the budget of the kitchen", "m1 m2"),
+            ("quand est la réunion avec Zoé", "m3"),
+            ("\"the budget\"", "m2"),
+            ("\"to be or not to be\"", "m4"),
+            ("to be", "m4"),
+            ("IT support", "m5 m6"),
+            // The accent is typed: it is tea. But accents never matter to find.
+            ("thé vert", "m7 m8"),
+            ("the vert", "m7 m8"),
+            ("budget -the", "m1"),
+        ],
+    );
+    // They still say which message is closer.
+    assert_eq!(ranked(&db, "the budget of the kitchen"), "m2 m1");
+    let snippet = hits(&db, "the budget of").remove(0).snippet.unwrap();
+    assert_eq!(snippet.matches.len(), 1);
+}
+
 // ---- One word too many ----
 
 /// The ids found, best first, when nothing has every word.
@@ -921,7 +956,6 @@ fn a_question_finds_what_has_most_of_its_words() {
         ("budget holidays", Some("m1 m2 m4")),
         ("budget \"meeting on\" kitchen", Some("m2")),
         ("budget meeting aubin -friday", None),
-        ("quand est la meeting", Some("m1 m4")),
         // Something has every word, or nothing can.
         ("budget friday", None),
         ("holidays", None),
