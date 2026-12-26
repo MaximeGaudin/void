@@ -60,7 +60,7 @@ sha2 = { workspace = true }
 ring = "0.17"
 # Questions of `void setup` and `void doctor`; the crossterm version already
 # in the tree (QR codes).
-crossterm = "0.28"
+crossterm = "0.29"
 unicode-width = "0.2"
 
 [dev-dependencies]
