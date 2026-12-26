@@ -264,6 +264,7 @@ mod tests {
             ("R&amp;D &#233;t&eacute; &nbsp;x", "r d ete x"),
             ("AT&T; &unknown; & &;", "at t unknown"),
             ("会議です ok", "会 議 て\u{3099} す ok"),
+            ("は\u{3099} e\u{301}", "は\u{3099} e"),
             ("회의실", "회 의 실"),
             ("go🎉🎉 👍🏽", "go 🎉 🎉 👍"),
             ("in\u{ad}voice\u{200b}s", "invoices"),
