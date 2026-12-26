@@ -7,8 +7,8 @@ use tracing::debug;
 use super::filter::Filter;
 use super::messages::dedup_context_clause;
 use super::row::{self, MESSAGE_COLUMNS_M};
-use super::search_text::{self, Snippet, Term};
-use super::Database;
+use super::search_text::{self, Scope, Snippet, Term};
+use super::{search_words, Database};
 use crate::error::DbError;
 use crate::models::{ConversationKind, Message};
 
@@ -189,11 +189,12 @@ impl Database {
         offset: i64,
     ) -> Result<(Vec<SearchHit>, i64), DbError> {
         let conn = self.conn()?;
-        let terms = search_text::parse_query(filter.query, filter.prefix);
+        let mut terms = search_text::parse_query(filter.query, filter.prefix);
         if terms.is_empty() && !filter.query.trim().is_empty() {
             // Punctuation only: there is nothing to find.
             return Ok((Vec::new(), 0));
         }
+        search_words::add_forms(&conn, &mut terms)?;
         let mut f = Filter::new();
         let cte = if terms.is_empty() {
             String::new()
@@ -208,7 +209,8 @@ impl Database {
         let by_relevance = !terms.is_empty() && filter.sort != Some(SearchSort::Date);
         let (tail, params) = f.page(
             if by_relevance {
-                "m.rowid NOT IN (SELECT rid FROM said), fts.score, m.timestamp DESC, m.id DESC"
+                "m.rowid NOT IN (SELECT rid FROM said), m.rowid NOT IN (SELECT rid FROM typed),
+                 fts.score, m.timestamp DESC, m.id DESC"
             } else {
                 "m.timestamp DESC, m.id DESC"
             },
@@ -301,11 +303,11 @@ impl Database {
 const WEIGHTS: &str = "1.0, 1.0, 1.0, 1.0, 0.1, 1.0";
 
 /// Add the query to the conditions and return the `WITH` clause they need:
-/// `fts`, the messages found, and `said`, those found without the help of the
-/// conversation's name.
+/// `fts`, the messages found; `said`, those found without the help of the
+/// conversation's name; `typed`, those that have the words as they were typed.
 fn add_query(f: &mut Filter, terms: &[Term]) -> String {
-    let all = f.param(search_text::fts5_query(terms, false));
-    let said = f.param(search_text::fts5_query(terms, true));
+    let [all, said, typed] = [Scope::All, Scope::Said, Scope::Typed]
+        .map(|scope| f.param(search_text::fts5_query(terms, scope)));
     f.raw(" AND m.rowid IN (SELECT rid FROM fts)");
     format!(
         "WITH fts(rid, score) AS MATERIALIZED (
@@ -313,6 +315,8 @@ fn add_query(f: &mut Filter, terms: &[Term]) -> String {
             WHERE search_index MATCH {all}
          ), said(rid) AS MATERIALIZED (
             SELECT rowid FROM search_index WHERE search_index MATCH {said}
+         ), typed(rid) AS MATERIALIZED (
+            SELECT rowid FROM search_index WHERE search_index MATCH {typed}
          ) "
     )
 }

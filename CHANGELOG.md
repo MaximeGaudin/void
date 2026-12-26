@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 **When you update:** restart the sync daemon (`void sync restart`). The search index is built again the first time, which takes a few seconds, and an older void refuses to open the store afterwards. With a remote store, update both machines.
 
+### Added
+
+- **Search** — plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`, after the messages that have the word as typed. `l'équipe` finds `une équipe`. A phrase between quotes stays exact (#271).
+
 ### Fixed
 
 - **Search** — the words of a query may be in different places: `aubin budget` finds the budget in the DM with Aubin. The subject of emails, the names of attached files and, for a word with an `@` or a digit, the sender's address or ID are searched too. `matched` can be `subject` or `file` (#268).

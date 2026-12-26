@@ -221,6 +221,8 @@ It is `null` on messages stored by a version of void without this field, until `
 `void search <query>` looks for messages that contain every word of the query. Each word may be in a different place: the text, the subject of an email, the sender's name, the names of the attached files, or the name of the conversation. `void search "aubin budget"` finds the budget in the DM with Aubin.
 
 - Case, accents, ligatures and HTML entities do not matter: `ete` finds `Été`, `oeuf` finds `œuf`, `R&D` finds the `R&amp;D` that Slack stores. Chinese, Japanese, Korean and Thai words are found inside a sentence, and emoji can be searched.
+- Plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`. Messages with the word as you typed it come first. A word of less than 4 letters, a number, a phrase between quotes, and the last word with `--prefix` stay exact.
+- An elided article is left out: `l'équipe` finds `une équipe`.
 - The name of a conversation may only start with the word: `gen` finds `general`.
 - A word with an `@` or a digit is also searched in the sender's address or ID: `alice@example.com`, `@example.com`, `33612345678`, `U0123ABC`.
 - Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator, and punctuation is ignored.

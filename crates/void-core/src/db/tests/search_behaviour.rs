@@ -344,6 +344,25 @@ fn invisible_characters_do_not_cut_words() {
 }
 
 #[test]
+fn french_elision_is_not_part_of_the_word() {
+    let db = store(&[
+        msg("m1", "toute l'équipe"),
+        msg("m2", "une équipe"),
+        msg("m3", "l’équipe d’Alice"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("équipe", "m1 m2 m3"),
+            ("l'équipe", "m1 m2 m3"),
+            ("l’équipe", "m1 m2 m3"),
+            ("\"l'équipe\"", "m1 m3"),
+            ("d'alice", "m3"),
+        ],
+    );
+}
+
+#[test]
 fn punctuation_inside_a_word_keeps_its_parts_together() {
     let db = store(&[
         msg("m1", "deploy void-cli v1.7.0 on gladia.example"),
@@ -378,6 +397,61 @@ fn a_lone_punctuation_mark_is_ignored() {
             ("-", ""),
         ],
     );
+}
+
+// ---- Forms of a word ----
+
+#[test]
+fn other_forms_of_a_word_are_found() {
+    let db = store(&[
+        msg("m1", "la facture"),
+        msg("m2", "les factures"),
+        msg("m3", "we deployed it"),
+        msg("m4", "deploying now"),
+        msg("m5", "two invoices"),
+        msg("m6", "une réunion"),
+        msg("m7", "des réunions"),
+        msg("m8", "les journaux"),
+        msg("m9", "le journal"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("facture", "m1 m2"),
+            ("factures", "m1 m2"),
+            ("deploy", "m3 m4"),
+            ("deploys", "m3 m4"),
+            ("invoice", "m5"),
+            ("reunion", "m6 m7"),
+            ("journaux", "m8 m9"),
+            // Quotes ask for these words exactly.
+            ("\"facture\"", "m1"),
+            ("\"deploy\"", ""),
+        ],
+    );
+    assert_eq!(marked(&db, "invoice"), ["invoices"]);
+}
+
+#[test]
+fn the_word_as_typed_comes_before_its_other_forms() {
+    let mut messages = vec![msg("other", "the deploys").days_ago(0)];
+    let ids = ["a", "b", "c", "d", "e"];
+    messages.extend(ids.map(|id| msg(id, "the deploy")));
+    let ranked = ranked(&store(&messages), "deploy");
+    assert!(ranked.ends_with("other") && ranked.len() > 5, "{ranked}");
+}
+
+#[test]
+fn short_words_and_numbers_have_no_other_form() {
+    let db = store(&[
+        msg("m1", "2026"),
+        msg("m2", "2027"),
+        msg("m3", "it is"),
+        msg("m4", "its"),
+        msg("m5", "bus"),
+        msg("m6", "bu"),
+    ]);
+    expect(&db, &[("2026", "m1"), ("its", "m4"), ("bus", "m5")]);
 }
 
 // ---- Order ----

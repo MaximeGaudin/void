@@ -24,6 +24,7 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 unicode-normalization = { workspace = true }
 html-escape = { workspace = true }
+rust-stemmers = { workspace = true }
 tokio-util = { workspace = true }
 # Protocol of the channel to a hook container.
 void-hook-client = { workspace = true }
