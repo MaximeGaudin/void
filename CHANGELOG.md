@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search** — plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`, after the messages that have the word as typed. `l'équipe` finds `une équipe`. A phrase between quotes stays exact (#271).
 - **Search** — a word with a typing mistake, which no message has, is replaced by the closest ones, and `corrections` in the answer says which (#272).
 - **Search** — `--sort oldest` (#274).
+- **Search** — when nothing has every word of the query, the messages and events that have most of them are given, with `partial: true` (#287).
 - **Search** — `--to` keeps what was sent to someone: the recipients of an email, or your messages in a private conversation (#285).
 
 ### Changed

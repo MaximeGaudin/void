@@ -115,6 +115,8 @@ pub struct SearchResults {
     pub events: Vec<CalendarEvent>,
     pub total_events: i64,
     pub corrections: Vec<Correction>,
+    /// Nothing has every word of the query: these have the most of them.
+    pub partial: bool,
 }
 
 /// SQL condition: message `m` was written by the user (`db/identity.rs`). An
@@ -219,101 +221,122 @@ fn place(message: &Message, terms: &[Term]) -> Matched {
     }
 }
 
+/// One page of what has the words of `query` and meets every condition.
+fn find_page(
+    conn: &Connection,
+    query: &Query,
+    filter: &SearchFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<SearchResults, DbError> {
+    let terms = &query.terms;
+    let mut f = Filter::new();
+    let cte = if terms.is_empty() {
+        String::new()
+    } else {
+        add_query(&mut f, query)
+    };
+    if !query.excluded.is_empty() {
+        f.bind(
+            " AND m.rowid NOT IN (SELECT rowid FROM search_index WHERE search_index MATCH ?)",
+            search_text::any_of(&query.excluded, Scope::Typed),
+        );
+    }
+    add_filters(&mut f, conn, filter)?;
+
+    let count_sql = format!("{cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}", f.sql());
+    let total: i64 = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
+
+    let sort = match filter.sort {
+        // Without words, no message is a better match than another.
+        None | Some(SearchSort::Relevance) if terms.is_empty() => SearchSort::Date,
+        sort => sort.unwrap_or(SearchSort::Relevance),
+    };
+    let (tail, params) = f.page(
+        match sort {
+            SearchSort::Relevance => BY_RELEVANCE,
+            SearchSort::Date => "m.timestamp DESC, m.id DESC",
+            SearchSort::Oldest => "m.timestamp, m.id",
+        },
+        &limit,
+        &offset,
+    );
+    let join = if sort == SearchSort::Relevance {
+        "JOIN fts ON fts.rid = m.rowid"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "{cte}SELECT {MESSAGE_COLUMNS_M} FROM messages m {join} WHERE 1=1{}{tail}",
+        f.sql()
+    );
+    let messages: Vec<Message> = conn
+        .prepare(&sql)?
+        .query_map(params.as_slice(), row::row_to_message)?
+        .collect::<Result<_, _>>()?;
+
+    let hits: Vec<SearchHit> = messages
+        .into_iter()
+        .map(|message| SearchHit {
+            snippet: (message.body.as_deref())
+                .map(|body| search_text::snippet(body, &search_text::find(terms, body))),
+            matched: (!terms.is_empty()).then(|| place(&message, terms)),
+            message,
+        })
+        .collect();
+
+    let (events, total_events) = search_events::search(conn, query, filter, sort, limit, offset)?;
+
+    Ok(SearchResults {
+        hits,
+        total,
+        events,
+        total_events,
+        ..Default::default()
+    })
+}
+
 impl Database {
     /// Messages that meet every condition of `filter`.
     ///
     /// Every term of the query must be found, each one in any place: the text,
     /// the subject, the sender, the names of the attached files or that of the
     /// conversation. "aubin budget" finds the budget in the DM with Aubin. A
-    /// word that no message has is replaced by the closest ones.
+    /// word that no message has is replaced by the closest ones. When nothing
+    /// has every word, what has most of them is given.
     pub fn search(
         &self,
         filter: &SearchFilter,
         limit: i64,
         offset: i64,
     ) -> Result<SearchResults, DbError> {
-        let conn = self.conn()?;
+        let conn = &*self.conn()?;
         let mut query = search_text::parse_query(filter.query, filter.prefix);
         if query == Query::default() && !filter.query.trim().is_empty() {
             // Punctuation only: there is nothing to find.
             return Ok(SearchResults::default());
         }
-        search_words::add_names(&conn, &mut query.terms)?;
-        search_words::add_names(&conn, &mut query.excluded)?;
-        search_words::add_forms(&conn, &mut query.terms)?;
-        let corrections = search_words::correct(&conn, &mut query.terms)?;
-        let terms = &query.terms;
-        let mut f = Filter::new();
-        let cte = if terms.is_empty() {
-            String::new()
-        } else {
-            add_query(&mut f, terms)
-        };
-        if !query.excluded.is_empty() {
-            f.bind(
-                " AND m.rowid NOT IN (SELECT rowid FROM search_index WHERE search_index MATCH ?)",
-                search_text::any_of(&query.excluded, Scope::Typed),
-            );
+        search_words::add_names(conn, &mut query.terms)?;
+        search_words::add_names(conn, &mut query.excluded)?;
+        search_words::add_forms(conn, &mut query.terms)?;
+        let corrections = search_words::correct(conn, &mut query.terms)?;
+
+        let mut found = find_page(conn, &query, filter, limit, offset)?;
+        if found.total + found.total_events == 0 {
+            if let Some(loose) = query.loosened() {
+                found = find_page(conn, &loose, filter, limit, offset)?;
+                found.partial = found.total + found.total_events > 0;
+            }
         }
-        add_filters(&mut f, &conn, filter)?;
-
-        let count_sql = format!("{cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}", f.sql());
-        let total: i64 = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
-
-        let sort = match filter.sort {
-            // Without words, no message is a better match than another.
-            None | Some(SearchSort::Relevance) if terms.is_empty() => SearchSort::Date,
-            sort => sort.unwrap_or(SearchSort::Relevance),
-        };
-        let (tail, params) = f.page(
-            match sort {
-                SearchSort::Relevance => BY_RELEVANCE,
-                SearchSort::Date => "m.timestamp DESC, m.id DESC",
-                SearchSort::Oldest => "m.timestamp, m.id",
-            },
-            &limit,
-            &offset,
-        );
-        let join = if sort == SearchSort::Relevance {
-            "JOIN fts ON fts.rid = m.rowid"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "{cte}SELECT {MESSAGE_COLUMNS_M} FROM messages m {join} WHERE 1=1{}{tail}",
-            f.sql()
-        );
-        let messages: Vec<Message> = conn
-            .prepare(&sql)?
-            .query_map(params.as_slice(), row::row_to_message)?
-            .collect::<Result<_, _>>()?;
-
-        let hits: Vec<SearchHit> = messages
-            .into_iter()
-            .map(|message| SearchHit {
-                snippet: (message.body.as_deref())
-                    .map(|body| search_text::snippet(body, &search_text::find(terms, body))),
-                matched: (!terms.is_empty()).then(|| place(&message, terms)),
-                message,
-            })
-            .collect();
-
-        let (events, total_events) =
-            search_events::search(&conn, &query, filter, sort, limit, offset)?;
-
+        found.corrections = corrections;
         debug!(
             query = filter.query,
-            result_count = hits.len(),
-            total,
+            result_count = found.hits.len(),
+            total = found.total,
+            partial = found.partial,
             "search messages"
         );
-        Ok(SearchResults {
-            hits,
-            total,
-            events,
-            total_events,
-            corrections,
-        })
+        Ok(found)
     }
 
     /// Test shorthand for [`Database::search`].
@@ -370,13 +393,14 @@ impl Database {
 /// messages, and says little of any of them.
 const WEIGHTS: &str = "1.0, 3.0, 1.5, 1.0, 0.1, 1.5, 1.0, 1.0";
 
-/// The best match first: what is said before where it is said, the words as
+/// The best match first: the one that lacks the fewest words, what is said before where it is said, the words as
 /// typed before their other forms, then the score. FTS5 gives a better match a
 /// lower, negative one; it is multiplied
 /// - by 1.5 when the words are side by side;
 /// - by 2 for a message of today, 1.5 after a month, near 1 after a year: the
 ///   recent one wins between similar matches, not over a much better one.
 const BY_RELEVANCE: &str = "
+    fts.missing,
     m.rowid NOT IN (SELECT rid FROM said),
     m.rowid NOT IN (SELECT rid FROM typed),
     fts.score
@@ -384,13 +408,53 @@ const BY_RELEVANCE: &str = "
         * (1.0 + 1.0 / (1.0 + MAX(0, (unixepoch() - m.timestamp) / 86400) / 30.0)),
     m.timestamp DESC, m.id DESC";
 
+/// The CTE `fts(rid, score, missing)`: the rows of `index` that have every word
+/// of the query, or `query.least` of them, and how many they lack.
+pub(super) fn matching(
+    f: &mut Filter,
+    query: &Query,
+    index: &str,
+    weights: &str,
+    scope: Scope,
+) -> String {
+    let find = |f: &mut Filter, terms: &[Term]| {
+        let words = f.param(search_text::fts5_query(terms, scope));
+        format!("SELECT rowid, bm25({index}, {weights}) FROM {index} WHERE {index} MATCH {words}")
+    };
+    let Some(least) = query.least else {
+        let all = find(f, &query.terms);
+        return format!(
+            "found(rid, score) AS MATERIALIZED ({all}),
+             fts(rid, score, missing) AS (SELECT rid, score, 0 FROM found)"
+        );
+    };
+    let each: Vec<String> = query.groups().map(|group| find(f, group)).collect();
+    let ctes: Vec<String> = (each.iter().enumerate())
+        .map(|(i, sql)| format!("word{i}(rid, score) AS MATERIALIZED ({sql})"))
+        .collect();
+    let all: Vec<String> = (0..each.len())
+        .map(|i| format!("SELECT rid, score FROM word{i}"))
+        .collect();
+    format!(
+        "{}, fts(rid, score, missing) AS MATERIALIZED (
+            SELECT rid, SUM(score), {} - COUNT(*) FROM ({})
+            GROUP BY rid HAVING COUNT(*) >= {least}
+         )",
+        ctes.join(", "),
+        each.len(),
+        all.join(" UNION ALL ")
+    )
+}
+
 /// Add the query to the conditions and return the `WITH` clause they need:
 /// `fts`, the messages found; `said`, those found without the help of the
 /// conversation's name; `typed`, those that have the words as they were typed;
 /// `side_by_side`, those that have them together.
-fn add_query(f: &mut Filter, terms: &[Term]) -> String {
-    let [all, said, typed] = [Scope::All, Scope::Said, Scope::Typed]
-        .map(|scope| f.param(search_text::fts5_query(terms, scope)));
+fn add_query(f: &mut Filter, query: &Query) -> String {
+    let terms = &query.terms;
+    let fts = matching(f, query, "search_index", WEIGHTS, Scope::All);
+    let [said, typed] =
+        [Scope::Said, Scope::Typed].map(|scope| f.param(search_text::fts5_query(terms, scope)));
     let side_by_side = match search_text::side_by_side(terms) {
         Some(near) => {
             let near = f.param(near);
@@ -400,10 +464,7 @@ fn add_query(f: &mut Filter, terms: &[Term]) -> String {
     };
     f.raw(" AND m.rowid IN (SELECT rid FROM fts)");
     format!(
-        "WITH fts(rid, score) AS MATERIALIZED (
-            SELECT rowid, bm25(search_index, {WEIGHTS}) FROM search_index
-            WHERE search_index MATCH {all}
-         ), said(rid) AS MATERIALIZED (
+        "WITH {fts}, said(rid) AS MATERIALIZED (
             SELECT rowid FROM search_index WHERE search_index MATCH {said}
          ), typed(rid) AS MATERIALIZED (
             SELECT rowid FROM search_index WHERE search_index MATCH {typed}

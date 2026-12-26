@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::filter::Filter;
 use super::row;
-use super::search::{SearchFilter, SearchSort};
+use super::search::{matching, SearchFilter, SearchSort};
 use super::search_index;
 use super::search_text::{self, Query, Scope};
 use crate::error::DbError;
@@ -104,13 +104,10 @@ pub(super) fn search(
         return Ok((Vec::new(), 0));
     }
     let mut f = Filter::new();
-    let all = f.param(search_text::fts5_query(&query.terms, Scope::Event));
+    let fts = matching(&mut f, query, "search_events_index", WEIGHTS, Scope::Event);
     let typed = f.param(search_text::fts5_query(&query.terms, Scope::EventTyped));
     let cte = format!(
-        "WITH fts(rid, score) AS MATERIALIZED (
-            SELECT rowid, bm25(search_events_index, {WEIGHTS}) FROM search_events_index
-            WHERE search_events_index MATCH {all}
-         ), typed(rid) AS MATERIALIZED (
+        "WITH {fts}, typed(rid) AS MATERIALIZED (
             SELECT rowid FROM search_events_index WHERE search_events_index MATCH {typed}
          ) "
     );
@@ -135,7 +132,7 @@ pub(super) fn search(
     let (tail, params) = f.page(
         match sort {
             SearchSort::Relevance => {
-                "e.rowid NOT IN (SELECT rid FROM typed),
+                "fts.missing, e.rowid NOT IN (SELECT rid FROM typed),
                  fts.score * (1.0 + 1.0 / (1.0 + ABS((unixepoch() - e.start_at) / 86400) / 30.0)),
                  e.start_at DESC, e.id DESC"
             }

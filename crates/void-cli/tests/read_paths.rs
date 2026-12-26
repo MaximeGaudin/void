@@ -385,8 +385,12 @@ fn search_says_which_words_it_corrected() {
         json["corrections"],
         serde_json::json!([{"typed": "zebrafihs", "used": ["zebrafish"]}])
     );
+    let json = search_json(&sb, &["when is the lunch with quixote"]);
+    assert_eq!(json["data"][0]["id"], "m1");
+    assert_eq!(json["partial"], true);
     for query in ["lunch", "", "nothinglikeit"] {
         let json = search_json(&sb, &[query]);
+        assert_eq!(json["partial"], false, "{query}");
         assert_eq!(json["corrections"], serde_json::json!([]), "{query}");
     }
 }
