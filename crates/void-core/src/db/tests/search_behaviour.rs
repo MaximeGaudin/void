@@ -1,0 +1,400 @@
+//! What people expect of the search, one behaviour per test: each one builds
+//! the few messages it needs, so a failure names what is broken.
+//!
+//! `search.rs` and `search_filters.rs` test the filters, the paging and that no
+//! input can break a query; this file tests what is found and in which order.
+
+use serde_json::{json, Value};
+
+use super::fixtures::*;
+use super::*;
+
+const DAY: i64 = 86_400;
+
+/// A message to store. Defaults: written by Zed in the channel "misc".
+#[derive(Clone)]
+struct Msg {
+    id: &'static str,
+    connector: &'static str,
+    conversation: &'static str,
+    sender: &'static str,
+    name: &'static str,
+    body: &'static str,
+    metadata: Value,
+    days_ago: i64,
+}
+
+fn msg(id: &'static str, body: &'static str) -> Msg {
+    Msg {
+        id,
+        connector: "slack",
+        conversation: "misc",
+        sender: "U0ZED",
+        name: "Zed",
+        body,
+        metadata: Value::Null,
+        days_ago: 1,
+    }
+}
+
+impl Msg {
+    fn on(mut self, connector: &'static str) -> Self {
+        self.connector = connector;
+        self
+    }
+    fn within(mut self, conversation: &'static str) -> Self {
+        self.conversation = conversation;
+        self
+    }
+    fn by(mut self, sender: &'static str, name: &'static str) -> Self {
+        (self.sender, self.name) = (sender, name);
+        self
+    }
+    fn with(mut self, metadata: Value) -> Self {
+        self.metadata = metadata;
+        self
+    }
+    fn days_ago(mut self, days: i64) -> Self {
+        self.days_ago = days;
+        self
+    }
+}
+
+fn save(db: &Database, m: &Msg) {
+    let mut conv = make_conversation(m.conversation, "work", m.conversation);
+    conv.name = Some(m.conversation.into());
+    conv.connector = m.connector.into();
+    db.upsert_conversation(&conv).unwrap();
+    let at = chrono::Utc::now().timestamp() - m.days_ago * DAY;
+    let mut row = make_message(m.id, m.conversation, "work", m.body, at);
+    row.connector = m.connector.into();
+    row.sender = m.sender.into();
+    row.sender_name = Some(m.name.into());
+    row.metadata = Some(m.metadata.clone()).filter(|v| !v.is_null());
+    db.upsert_message(&row).unwrap();
+}
+
+fn store(messages: &[Msg]) -> Database {
+    let db = test_db();
+    for m in messages {
+        save(&db, m);
+    }
+    db
+}
+
+fn hits(db: &Database, query: &str) -> Vec<SearchHit> {
+    let filter = SearchFilter {
+        query,
+        ..Default::default()
+    };
+    let (hits, total) = db.search(&filter, 50, 0).unwrap();
+    assert_eq!(hits.len() as i64, total, "{query}");
+    hits
+}
+
+/// The ids found, best first.
+fn ranked(db: &Database, query: &str) -> String {
+    let ids: Vec<String> = hits(db, query).into_iter().map(|h| h.message.id).collect();
+    ids.join(" ")
+}
+
+/// The ids found, sorted.
+fn found(db: &Database, query: &str) -> String {
+    let mut ids: Vec<String> = hits(db, query).into_iter().map(|h| h.message.id).collect();
+    ids.sort();
+    ids.join(" ")
+}
+
+/// Check every `(query, ids found)` and report all the failures at once.
+fn expect(db: &Database, cases: &[(&str, &str)]) {
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(query, expected)| {
+            let got = found(db, query);
+            (got != *expected).then(|| format!("{query:?}: found {got:?}, expected {expected:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The parts of the snippet of the only result that are marked as matches.
+fn marked(db: &Database, query: &str) -> Vec<String> {
+    let mut hits = hits(db, query);
+    assert_eq!(hits.len(), 1, "{query}");
+    let snippet = hits.remove(0).snippet.unwrap();
+    let chars: Vec<char> = snippet.text.chars().collect();
+    (snippet.matches.iter())
+        .map(|s| chars[s.start..s.end].iter().collect())
+        .collect()
+}
+
+// ---- Every word counts, wherever it is ----
+
+#[test]
+fn words_may_be_in_different_places() {
+    let db = store(&[
+        msg("m1", "the budget is ready").within("Aubin Martin"),
+        msg("m2", "see you soon").within("Aubin Martin"),
+        msg("m3", "the budget is late")
+            .within("finance")
+            .by("U1", "Aubin Martin"),
+        msg("m4", "the budget is lost").within("finance"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("aubin budget", "m1 m3"),
+            ("budget aubin", "m1 m3"),
+            ("finance budget", "m3 m4"),
+            ("finance budget aubin", "m3"),
+            ("finance soon", ""),
+        ],
+    );
+}
+
+#[test]
+fn subject_of_an_email_is_searched() {
+    // A thread is named after its first message; a reply may change the subject.
+    let db = store(&[msg("m1", "please find it attached")
+        .on("gmail")
+        .within("Hello")
+        .with(json!({"subject": "Quotation for the garden"}))]);
+    expect(
+        &db,
+        &[
+            ("quotation", "m1"),
+            ("garden attached", "m1"),
+            ("subject", ""),
+        ],
+    );
+}
+
+#[test]
+fn names_of_attached_files_are_searched() {
+    let db = store(&[
+        msg("m1", "here it is").with(json!({"files": [{"name": "Bilan_2026-final.pdf"}]})),
+        msg("m2", "")
+            .on("gmail")
+            .with(json!({"attachments": [{"filename": "contrat signé.docx", "mime_type": "x/y"}]})),
+    ]);
+    expect(
+        &db,
+        &[
+            ("bilan", "m1"),
+            ("bilan 2026", "m1"),
+            ("Bilan_2026-final.pdf", "m1"),
+            ("pdf", "m1"),
+            ("contrat signe", "m2"),
+            ("filename", ""),
+        ],
+    );
+}
+
+#[test]
+fn address_and_id_of_the_sender_are_searched() {
+    let db = store(&[
+        msg("m1", "hello").by("alice@example.com", "Alice Martin"),
+        msg("m2", "hello").by("33612345678@s.whatsapp.net", "Bob"),
+        msg("m3", "bye"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("alice@example.com", "m1"),
+            ("33612345678", "m2"),
+            ("@example.com hello", "m1"),
+            ("U0ZED", "m3"),
+            // Not an address: it would find everyone who has one there.
+            ("example", ""),
+        ],
+    );
+}
+
+#[test]
+fn name_of_a_conversation_matches_by_word_not_in_the_middle_of_one() {
+    let db = store(&[
+        msg("m1", "hi").within("Marta"),
+        msg("m2", "hi").within("Party planning"),
+        msg("m3", "hi").within("Art club"),
+        msg("m4", "hi").within("artists"),
+    ]);
+    expect(&db, &[("art", "m3 m4"), ("plan", "m2"), ("arta", "")]);
+}
+
+#[test]
+fn a_renamed_conversation_is_found_by_its_new_name() {
+    let db = store(&[msg("m1", "hi").within("c")]);
+    let mut conv = make_conversation("c", "work", "c");
+    for name in ["Before", "After"] {
+        conv.name = Some(name.into());
+        db.upsert_conversation(&conv).unwrap();
+    }
+    expect(&db, &[("after", "m1"), ("before", "")]);
+}
+
+#[test]
+fn an_edited_message_is_found_by_its_new_text() {
+    let db = store(&[msg("m1", "lunch at noon").with(json!({"subject": "old subject"}))]);
+    save(
+        &db,
+        &msg("m1", "dinner at eight").with(json!({"subject": "new subject"})),
+    );
+    expect(
+        &db,
+        &[("dinner", "m1"), ("lunch", ""), ("new", "m1"), ("old", "")],
+    );
+}
+
+// ---- Text as people read it ----
+
+#[test]
+fn html_entities_are_read_as_characters() {
+    let db = store(&[
+        msg("m1", "the R&amp;D team says a &lt;b&gt; &#233;t&eacute;"),
+        msg("m2", "AT&T"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("R&D", "m1"),
+            ("R&D team", "m1"),
+            ("amp", ""),
+            ("lt", ""),
+            ("été", "m1"),
+            ("at&t", "m2"),
+        ],
+    );
+    assert_eq!(marked(&db, "r&d"), ["R&amp;D"]);
+}
+
+#[test]
+fn letters_match_their_plain_form() {
+    let db = store(&[
+        msg("m1", "Crème BRÛLÉE à l'œuf"),
+        msg("m2", "Die Straße nach Ærø"),
+        msg("m3", "Tiếng Việt"),
+        msg("m4", "Łódź"),
+        msg("m5", "e\u{301}te\u{301}"),
+        msg("m6", "ＦＵＬＬ width ﬁle"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("creme brulee", "m1"),
+            ("oeuf", "m1"),
+            ("œuf", "m1"),
+            ("strasse", "m2"),
+            ("STRASSE", "m2"),
+            ("straße", "m2"),
+            ("aero", "m2"),
+            ("tieng viet", "m3"),
+            ("Tiếng Việt", "m3"),
+            ("lodz", "m4"),
+            ("été", "m5"),
+            ("ete", "m5"),
+            ("full file", "m6"),
+        ],
+    );
+}
+
+#[test]
+fn scripts_without_spaces_are_found_inside_a_sentence() {
+    let db = store(&[
+        msg("m1", "来週の会議は東京で行います"),
+        msg("m2", "京都と東北"),
+        msg("m3", "안녕하세요 회의실입니다"),
+        msg("m4", "ประชุมพรุ่งนี้"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("会議", "m1"),
+            ("東京", "m1"),
+            ("東京 会議", "m1"),
+            ("회의실", "m3"),
+            ("พรุ่งนี้", "m4"),
+        ],
+    );
+    assert_eq!(marked(&db, "会議"), ["会議"]);
+}
+
+#[test]
+fn emoji_are_found() {
+    let db = store(&[
+        msg("m1", "shipped🎉🎉"),
+        msg("m2", "party 🎉 time"),
+        msg("m3", "ok 👍🏽"),
+        msg("m4", "nothing"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("🎉", "m1 m2"),
+            ("shipped", "m1"),
+            ("👍", "m3"),
+            ("party 🎉", "m2"),
+        ],
+    );
+}
+
+#[test]
+fn invisible_characters_do_not_cut_words() {
+    let db = store(&[msg("m1", "the in\u{ad}voice and the pay\u{200b}ment")]);
+    expect(&db, &[("invoice", "m1"), ("payment", "m1")]);
+}
+
+#[test]
+fn punctuation_inside_a_word_keeps_its_parts_together() {
+    let db = store(&[
+        msg("m1", "deploy void-cli v1.7.0 on gladia.example"),
+        msg("m2", "cli of the void, 0 17"),
+        msg("m3", "https://github.com/acme/void/pull/259#issue"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("void-cli", "m1"),
+            ("v1.7.0", "m1"),
+            ("1.7.1", ""),
+            ("gladia.example", "m1"),
+            ("pull/259", "m3"),
+            ("https://github.com/acme/void/pull/259", "m3"),
+            ("cli void", "m1 m2"),
+        ],
+    );
+}
+
+#[test]
+fn a_lone_punctuation_mark_is_ignored() {
+    let db = store(&[msg("m1", "budget 2026").within("finance")]);
+    expect(
+        &db,
+        &[
+            ("budget - 2026", "m1"),
+            ("budget & 2026", "m1"),
+            ("finance / budget", "m1"),
+            ("finance -", "m1"),
+            ("?", ""),
+            ("-", ""),
+        ],
+    );
+}
+
+// ---- Order ----
+
+#[test]
+fn what_is_said_comes_before_where_it_is_said() {
+    let db = store(&[
+        msg("where", "hi").within("roadmap").days_ago(0),
+        msg("said", "a long sentence that ends with the roadmap").days_ago(60),
+    ]);
+    assert_eq!(ranked(&db, "roadmap"), "said where");
+}
+
+// ---- Snippets ----
+
+#[test]
+fn a_single_character_query_stays_usable() {
+    let db = store(&[msg("m1", "plan b"), msg("m2", "plan c")]);
+    expect(&db, &[("b", "m1"), ("plan b", "m1")]);
+}

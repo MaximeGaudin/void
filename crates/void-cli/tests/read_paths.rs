@@ -294,6 +294,35 @@ fn search_results_have_a_snippet_and_say_what_matched() {
     assert!(row["matched"].is_null());
 }
 
+/// Each word in a different place, and the result says which one came first.
+#[test]
+fn search_looks_in_every_place_at_once() {
+    let sb = SeededStore::new();
+    let mut m = void_core::test_fixtures::make_message_with_sender(
+        "m3",
+        "c-dm",
+        "carol@example.com",
+        "the R&amp;D numbers",
+        1_700_000_300,
+    );
+    m.metadata = Some(serde_json::json!({
+        "subject": "Quotation",
+        "attachments": [{"filename": "bilan.pdf", "mime_type": "application/pdf"}],
+    }));
+    sb.db().upsert_message(&m).unwrap();
+    for (query, matched) in [
+        ("r&d quotation direct", "body"),
+        ("quotation bilan", "subject"),
+        ("bilan direct", "file"),
+        ("carol@example.com", "sender"),
+    ] {
+        let json = search_json(&sb, &[query]);
+        assert_eq!(json["pagination"]["total_elements"], 1, "{query}");
+        assert_eq!(json["data"][0]["id"], "m3", "{query}");
+        assert_eq!(json["data"][0]["matched"], matched, "{query}");
+    }
+}
+
 #[test]
 fn search_refuses_what_it_cannot_apply() {
     let sb = SeededStore::new();

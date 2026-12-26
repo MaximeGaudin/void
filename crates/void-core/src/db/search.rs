@@ -1,7 +1,5 @@
 //! Full-text search over the messages, with filters.
 
-use std::collections::HashMap;
-
 use rusqlite::Connection;
 use serde::Serialize;
 use tracing::debug;
@@ -9,7 +7,7 @@ use tracing::debug;
 use super::filter::Filter;
 use super::messages::dedup_context_clause;
 use super::row::{self, MESSAGE_COLUMNS_M};
-use super::search_text::{self, Snippet, Span, Term};
+use super::search_text::{self, Snippet, Term};
 use super::Database;
 use crate::error::DbError;
 use crate::models::{ConversationKind, Message};
@@ -73,7 +71,11 @@ pub struct SearchFilter<'a> {
 #[serde(rename_all = "lowercase")]
 pub enum Matched {
     Body,
-    /// Only in the name of the sender.
+    /// Not in the text, but in the subject of the email.
+    Subject,
+    /// Only in the name of an attached file.
+    File,
+    /// Only in the name or the address of the sender.
     Sender,
     /// Only in the name of the conversation.
     Conversation,
@@ -152,45 +154,34 @@ fn add_filters(f: &mut Filter, conn: &Connection, filter: &SearchFilter) -> Resu
     Ok(())
 }
 
-/// Positions of the matches in the bodies of the messages found by their
-/// text, by rowid.
-fn body_spans(
-    conn: &Connection,
-    bodies: &HashMap<i64, &str>,
-    fts: &str,
-) -> Result<HashMap<i64, Vec<Span>>, DbError> {
-    let Some(marker) = search_text::unused_marker(bodies.values()) else {
-        return Ok(HashMap::new());
-    };
-    // One pass over the matches: `+` keeps SQLite from running the query again
-    // for each rowid, which takes seconds on a large page.
-    let rowids: Vec<String> = bodies.keys().map(i64::to_string).collect();
-    let mut stmt = conn.prepare(&format!(
-        "SELECT rowid, highlight(messages_fts, 0, ?1, ?1) FROM messages_fts
-         WHERE messages_fts MATCH ?2 AND +rowid IN ({})",
-        rowids.join(",")
-    ))?;
-    let mut rows = stmt.query((marker.to_string(), fts))?;
-    let mut spans = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let rowid: i64 = row.get(0)?;
-        let marked: Option<String> = row.get(1)?;
-        if let (Some(body), Some(marked)) = (bodies.get(&rowid), marked) {
-            spans.insert(rowid, search_text::spans(body, &marked, marker));
-        }
+/// The first place, in the order of [`Matched`], where a term is.
+fn place(message: &Message, terms: &[Term]) -> Matched {
+    let has = |text: &str| !search_text::find(terms, text).is_empty();
+    let null = serde_json::Value::Null;
+    let metadata = message.metadata.as_ref().unwrap_or(&null);
+    let files = search_text::file_names(message.media_type.as_deref(), metadata);
+    if message.body.as_deref().is_some_and(has) {
+        Matched::Body
+    } else if search_text::subject(metadata).is_some_and(has) {
+        Matched::Subject
+    } else if files.into_iter().any(has) {
+        Matched::File
+    } else if message.sender_name.as_deref().is_some_and(has)
+        || search_text::names_address(terms, &message.sender)
+    {
+        Matched::Sender
+    } else {
+        Matched::Conversation
     }
-    Ok(spans)
 }
 
 impl Database {
     /// Messages that meet every condition of `filter`, one page of them, and
     /// how many there are in all.
     ///
-    /// The query is searched in the message bodies and the sender names (every
-    /// term must be found), and in the names of the conversations: "Aubin"
-    /// finds the messages of the DM with Aubin. Both sources are combined in
-    /// **one** query, so `limit`/`offset` apply to the union and the total
-    /// counts each matching message once.
+    /// Every term of the query must be found, each one in any place: the text,
+    /// the subject, the sender, the names of the attached files or that of the
+    /// conversation. "aubin budget" finds the budget in the DM with Aubin.
     pub fn search(
         &self,
         filter: &SearchFilter,
@@ -198,13 +189,17 @@ impl Database {
         offset: i64,
     ) -> Result<(Vec<SearchHit>, i64), DbError> {
         let conn = self.conn()?;
-        let terms = search_text::parse_query(filter.query);
-        let fts_query = search_text::fts5_query(&terms, filter.prefix);
-        let mut f = Filter::new();
-        let mut cte = String::new();
-        if !terms.is_empty() {
-            cte = add_query(&mut f, &terms, &fts_query);
+        let terms = search_text::parse_query(filter.query, filter.prefix);
+        if terms.is_empty() && !filter.query.trim().is_empty() {
+            // Punctuation only: there is nothing to find.
+            return Ok((Vec::new(), 0));
         }
+        let mut f = Filter::new();
+        let cte = if terms.is_empty() {
+            String::new()
+        } else {
+            add_query(&mut f, &terms)
+        };
         add_filters(&mut f, &conn, filter)?;
 
         let count_sql = format!("{cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}", f.sql());
@@ -213,61 +208,36 @@ impl Database {
         let by_relevance = !terms.is_empty() && filter.sort != Some(SearchSort::Date);
         let (tail, params) = f.page(
             if by_relevance {
-                "fts.score IS NULL, fts.score, m.timestamp DESC, m.id DESC"
+                "m.rowid NOT IN (SELECT rid FROM said), fts.score, m.timestamp DESC, m.id DESC"
             } else {
                 "m.timestamp DESC, m.id DESC"
             },
             &limit,
             &offset,
         );
-        let (in_text, join) = if terms.is_empty() {
-            ("0", "")
+        let join = if by_relevance {
+            "JOIN fts ON fts.rid = m.rowid"
         } else {
-            ("fts.rid IS NOT NULL", "LEFT JOIN fts ON fts.rid = m.rowid")
+            ""
         };
         let sql = format!(
-            "{cte}SELECT {MESSAGE_COLUMNS_M}, m.rowid AS row_id, {in_text} AS in_text
-             FROM messages m {join}
-             WHERE 1=1{}{tail}",
+            "{cte}SELECT {MESSAGE_COLUMNS_M} FROM messages m {join} WHERE 1=1{}{tail}",
             f.sql()
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows: Vec<(Message, i64, bool)> = stmt
-            .query_map(params.as_slice(), |row| {
-                Ok((
-                    row::row_to_message(row)?,
-                    row.get("row_id")?,
-                    row.get("in_text")?,
-                ))
-            })?
+        let messages: Vec<Message> = conn
+            .prepare(&sql)?
+            .query_map(params.as_slice(), row::row_to_message)?
             .collect::<Result<_, _>>()?;
 
-        let bodies: HashMap<i64, &str> = rows
-            .iter()
-            .filter(|(_, _, in_text)| *in_text)
-            .filter_map(|(message, rowid, _)| Some((*rowid, message.body.as_deref()?)))
-            .collect();
-        let mut spans = if bodies.is_empty() {
-            HashMap::new()
-        } else {
-            body_spans(&conn, &bodies, &fts_query)?
-        };
-
-        let mut hits = Vec::with_capacity(rows.len());
-        for (message, rowid, in_text) in rows {
-            let spans = spans.remove(&rowid).unwrap_or_default();
-            let matched = match (terms.is_empty(), in_text) {
-                (true, _) => None,
-                (_, false) => Some(Matched::Conversation),
-                _ if spans.is_empty() => Some(Matched::Sender),
-                _ => Some(Matched::Body),
-            };
-            hits.push(SearchHit {
-                snippet: (message.body.as_deref()).map(|body| search_text::snippet(body, &spans)),
-                matched,
+        let hits: Vec<SearchHit> = messages
+            .into_iter()
+            .map(|message| SearchHit {
+                snippet: (message.body.as_deref())
+                    .map(|body| search_text::snippet(body, &search_text::find(&terms, body))),
+                matched: (!terms.is_empty()).then(|| place(&message, &terms)),
                 message,
-            });
-        }
+            })
+            .collect();
 
         debug!(
             query = filter.query,
@@ -326,22 +296,23 @@ impl Database {
     }
 }
 
-/// Add the query to the conditions and return the `WITH` clause they need.
-///
-/// `MATCH` cannot sit under an `OR` in a WHERE clause, so the FTS hits are
-/// materialised first and the union is expressed on `messages`: text matches,
-/// or conversations whose name contains every term.
-fn add_query(f: &mut Filter, terms: &[Term], fts_query: &str) -> String {
-    let fts = f.param(fts_query.to_string());
-    let folded: Vec<String> = terms.iter().map(|t| search_text::fold(&t.text)).collect();
-    let named = f.contains_all("c.name", folded.iter().map(String::as_str));
-    f.raw(&format!(
-        " AND (m.rowid IN (SELECT rid FROM fts)
-               OR m.conversation_id IN (SELECT c.id FROM conversations c WHERE {named}))"
-    ));
+/// Weight of each column of the index in the score. The conversation's name is
+/// on each of its messages, and says little of any of them.
+const WEIGHTS: &str = "1.0, 1.0, 1.0, 1.0, 0.1, 1.0";
+
+/// Add the query to the conditions and return the `WITH` clause they need:
+/// `fts`, the messages found, and `said`, those found without the help of the
+/// conversation's name.
+fn add_query(f: &mut Filter, terms: &[Term]) -> String {
+    let all = f.param(search_text::fts5_query(terms, false));
+    let said = f.param(search_text::fts5_query(terms, true));
+    f.raw(" AND m.rowid IN (SELECT rid FROM fts)");
     format!(
         "WITH fts(rid, score) AS MATERIALIZED (
-            SELECT rowid, bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH {fts}
+            SELECT rowid, bm25(search_index, {WEIGHTS}) FROM search_index
+            WHERE search_index MATCH {all}
+         ), said(rid) AS MATERIALIZED (
+            SELECT rowid FROM search_index WHERE search_index MATCH {said}
          ) "
     )
 }

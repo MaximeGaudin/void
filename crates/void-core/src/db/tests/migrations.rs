@@ -177,3 +177,35 @@ fn v24_keeps_what_is_known_of_the_read_state() {
         [Some(1)]
     );
 }
+
+/// The index is filled with the messages that were there before it.
+#[test]
+fn v26_indexes_the_messages_of_an_older_store() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+        .unwrap();
+    for migration in &schema::MIGRATIONS[..25] {
+        migration(&conn).unwrap();
+    }
+    conn.execute_batch(
+        r#"INSERT INTO conversations (id, connection_id, connector, external_id, name, kind)
+           VALUES ('c', 'x', 'gmail', 'c', 'Hello', 'thread');
+           INSERT INTO messages (id, conversation_id, connection_id, connector, external_id,
+                                 sender, sender_name, body, timestamp, metadata)
+           VALUES ('m1', 'c', 'x', 'gmail', 'm1', 'a@b.c', 'Zoé', 'the R&amp;D team', 1,
+                   '{"subject": "Quotation"}'),
+                  ('m2', 'c', 'x', 'gmail', 'm2', 'a@b.c', NULL, NULL, 2, '{oops');"#,
+    )
+    .unwrap();
+    schema::run_migrations(&conn).unwrap();
+    let count = |query: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM search_index WHERE search_index MATCH ?1",
+            [query],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(r#""r d" AND quotation AND zoe"#), 1);
+    assert_eq!(count("conversation : hello"), 2);
+}

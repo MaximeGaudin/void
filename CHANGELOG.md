@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**When you update:** restart the sync daemon (`void sync restart`). The search index is built again the first time, which takes a few seconds, and an older void refuses to open the store afterwards. With a remote store, update both machines.
+
+### Fixed
+
+- **Search** — the words of a query may be in different places: `aubin budget` finds the budget in the DM with Aubin. The subject of emails, the names of attached files and, for a word with an `@` or a digit, the sender's address or ID are searched too. `matched` can be `subject` or `file` (#268).
+- **Search** — the name of a conversation matches from the start of a word: `art` no longer finds everything said in "Party" (#268).
+- **Search** — text is searched as it is read: `R&D` stored as `R&amp;D`, `œ`, `ß` and other ligatures, words inside Chinese, Japanese, Korean and Thai sentences, emoji, and words cut by invisible characters (#269).
+
 ## [1.7.0] - 2026-12-24
 
 **When you update:**

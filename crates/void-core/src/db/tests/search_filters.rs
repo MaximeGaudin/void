@@ -292,7 +292,7 @@ fn snippets_point_at_the_matches_in_characters() {
     };
     assert_eq!(find("creme", false), ["CRÈME", "crème"]);
     assert_eq!(find("\"creme brulee\"", false), ["CRÈME brûlée"]);
-    assert_eq!(find("été pla", true), ["Été", "plage\u{e000}"]);
+    assert_eq!(find("été pla", true), ["Été", "plage"]);
 }
 
 /// A handle limited to some connections finds nothing of the others, through
@@ -359,6 +359,12 @@ fn scope_applies_to_every_filter() {
     assert_eq!(hits[0].snippet.as_ref().unwrap().matches.len(), 1);
 }
 
+/// The same store for every case: the search only reads it.
+fn read_only_db() -> &'static Database {
+    static DB: std::sync::OnceLock<Database> = std::sync::OnceLock::new();
+    DB.get_or_init(seeded)
+}
+
 proptest::proptest! {
     /// No input is read as SQL or FTS5 syntax, in any text filter.
     #[test]
@@ -367,7 +373,7 @@ proptest::proptest! {
         other in "[a-z \"*@'%_\\\\é\u{0}-]{0,12}",
         prefix: bool,
     ) {
-        let db = seeded();
+        let db = read_only_db();
         let filter = SearchFilter {
             query: &query,
             prefix,

@@ -23,6 +23,7 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 unicode-normalization = { workspace = true }
+html-escape = { workspace = true }
 tokio-util = { workspace = true }
 # Protocol of the channel to a hook container.
 void-hook-client = { workspace = true }
