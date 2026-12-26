@@ -87,9 +87,13 @@ fn hits(db: &Database, query: &str) -> Vec<SearchHit> {
         query,
         ..Default::default()
     };
-    let SearchResults { hits, total, .. } = db.search(&filter, 50, 0).unwrap();
-    assert_eq!(hits.len() as i64, total, "{query}");
-    hits
+    let found = db.search(&filter, 50, 0).unwrap();
+    assert_eq!(found.hits.len() as i64, found.total, "{query}");
+    // What has only some of the words has tests of its own.
+    if found.partial {
+        return Vec::new();
+    }
+    found.hits
 }
 
 /// The ids found, best first.
@@ -811,6 +815,94 @@ fn or_accepts_either_word() {
             ("OR april", "m4"),
         ],
     );
+}
+
+// ---- One word too many ----
+
+/// The ids found, best first, when nothing has every word.
+fn partial(db: &Database, query: &str) -> Option<String> {
+    let filter = SearchFilter {
+        query,
+        ..Default::default()
+    };
+    let found = db.search(&filter, 50, 0).unwrap();
+    assert_eq!(found.hits.len() as i64, found.total);
+    let ids: Vec<String> = found.hits.into_iter().map(|h| h.message.id).collect();
+    found.partial.then(|| ids.join(" "))
+}
+
+#[test]
+fn a_question_finds_what_has_most_of_its_words() {
+    let db = store(&[
+        msg("m1", "the budget meeting is on friday"),
+        msg("m2", "the budget of the kitchen").days_ago(0),
+        msg("m3", "when is it with the"),
+        msg("m4", "budget meeting friday with Zoé"),
+    ]);
+    for (query, expected) in [
+        ("when is the budget meeting with aubin", Some("m1 m4")),
+        ("budget meeting friday kitchen", Some("m1 m2 m4")),
+        ("budget holidays", Some("m1 m2 m4")),
+        ("budget \"meeting on\" kitchen", Some("m2")),
+        ("budget meeting aubin -friday", None),
+        ("quand est la meeting", Some("m1 m4")),
+        // Something has every word, or nothing can.
+        ("budget friday", None),
+        ("holidays", None),
+        ("holidays aubin", None),
+        ("when the where", None),
+    ] {
+        // Those with as many words are in the order of the score.
+        let got = partial(&db, query).map(|ids| {
+            let mut ids: Vec<&str> = ids.split(' ').collect();
+            ids.sort_unstable();
+            ids.join(" ")
+        });
+        assert_eq!(got.as_deref(), expected, "{query:?}");
+    }
+}
+
+#[test]
+fn what_has_more_of_the_words_comes_first() {
+    let db = store(&[
+        msg("two", "alpha beta").days_ago(0),
+        msg(
+            "three",
+            "alpha beta gamma, said long ago among other things",
+        )
+        .days_ago(900),
+        msg("x", "nothing"),
+    ]);
+    assert_eq!(
+        partial(&db, "alpha beta gamma delta").as_deref(),
+        Some("three two")
+    );
+    // Filters always apply.
+    let recent = SearchFilter {
+        query: "alpha beta gamma",
+        since: Some(chrono::Utc::now().timestamp() - 9 * DAY),
+        ..Default::default()
+    };
+    let found = db.search(&recent, 50, 0).unwrap();
+    assert_eq!((found.partial, found.total), (true, 1));
+    assert_eq!(found.hits[0].message.id, "two");
+}
+
+#[test]
+fn an_event_that_has_every_word_is_a_full_answer() {
+    let db = store(&[msg("m1", "the budget")]);
+    db.upsert_event(&event("e", "Budget review", 0)).unwrap();
+    let find = |query| {
+        let filter = SearchFilter {
+            query,
+            ..Default::default()
+        };
+        let found = db.search(&filter, 50, 0).unwrap();
+        (found.partial, found.total, found.total_events)
+    };
+    assert_eq!(find("budget review"), (false, 0, 1));
+    assert_eq!(find("budget review kitchen"), (true, 0, 1));
+    assert_eq!(find("budget kitchen"), (true, 1, 1));
 }
 
 // ---- Order ----

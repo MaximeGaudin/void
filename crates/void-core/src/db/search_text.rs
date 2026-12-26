@@ -4,6 +4,9 @@
 
 use super::search_index::{self, words, Word};
 use crate::error::DbError;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -278,6 +281,48 @@ pub(super) struct Query {
     pub terms: Vec<Term>,
     /// None of them may be found.
     pub excluded: Vec<Term>,
+    /// This many are enough, instead of all.
+    pub least: Option<usize>,
+}
+
+/// Most words counted when some may be missing.
+const MAX_COUNTED: usize = 32;
+
+impl Query {
+    /// The terms, with those linked by [`Term::or`] together.
+    pub(super) fn groups(&self) -> impl Iterator<Item = &[Term]> {
+        self.terms.chunk_by(|_, next| next.or)
+    }
+
+    /// The query for when nothing has every word: words such as "when" and
+    /// "the" do not count, and half of the others are enough. `None` when that
+    /// is the same query, or leaves nothing to find.
+    pub(super) fn loosened(&self) -> Option<Self> {
+        let counted: Vec<&[Term]> = (self.groups())
+            .filter(|group| !group.iter().all(Term::is_common))
+            .take(MAX_COUNTED)
+            .collect();
+        if counted.is_empty() || self.groups().count() < 2 {
+            return None;
+        }
+        Some(Self {
+            least: Some(counted.len().div_ceil(2)),
+            terms: counted.concat(),
+            excluded: self.excluded.clone(),
+        })
+    }
+}
+
+/// The words of English and French that say nothing alone, in plain form.
+fn common_words() -> &'static HashSet<String> {
+    static WORDS: OnceLock<HashSet<String>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        [stop_words::Language::English, stop_words::Language::French]
+            .into_iter()
+            .flat_map(|language| stop_words::get(language).iter())
+            .map(|word| fold(word))
+            .collect()
+    })
 }
 
 /// Double quotes that open a phrase, with those that close it.
@@ -411,6 +456,11 @@ impl Term {
             quoted: false,
             or: false,
         })
+    }
+
+    /// Whether it says nothing alone. What is between quotes always counts.
+    fn is_common(&self) -> bool {
+        !self.quoted && self.words.iter().all(|w| common_words().contains(w))
     }
 
     /// The FTS5 expression of the term. Its words only hold letters and digits

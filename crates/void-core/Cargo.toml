@@ -24,6 +24,7 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 unicode-normalization = { workspace = true }
 html-escape = { workspace = true }
+stop-words = { workspace = true }
 strsim = { workspace = true }
 rust-stemmers = { workspace = true }
 tokio-util = { workspace = true }

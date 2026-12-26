@@ -232,6 +232,7 @@ Answering does not archive what you answer: run `void archive` after `void reply
 - The name of a conversation may only start with the word: `gen` finds `general`.
 - A word with an `@` or a digit is also searched in the sender's address or ID: `alice@example.com`, `@example.com`, `33612345678`, `U0123ABC`.
 - Other spellings are found: `e-mail` and `email`, `follow-up` and `followup`, and a phone number however it is written (`0612345678`, `+33 6 12 34 56 78`).
+- When nothing has every word, `partial` is `true` and the results are those that have at least half of them, the most first: a question such as `when is the budget meeting with aubin` finds "the budget meeting is on friday". Words such as "when" or "the" do not count. What is excluded stays out.
 - Any other punctuation is ignored.
 
 | In a query | Meaning |
