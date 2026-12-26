@@ -590,6 +590,70 @@ fn a_correction_tells_nothing_of_a_hidden_connection() {
     assert_eq!(search("invioce").corrections[0].used, ["invoice"]);
 }
 
+// ---- Asking for more ----
+
+#[test]
+fn curly_and_french_quotes_make_a_phrase() {
+    let db = store(&[
+        msg("m1", "the weekly report"),
+        msg("m2", "report of the weekly invoice"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("\"weekly report\"", "m1"),
+            ("“weekly report”", "m1"),
+            ("«weekly report»", "m1"),
+            ("« weekly report »", "m1"),
+            ("„weekly report“", "m1"),
+            ("weekly report", "m1 m2"),
+        ],
+    );
+}
+
+#[test]
+fn a_minus_sign_excludes() {
+    let db = store(&[
+        msg("m1", "release of the api"),
+        msg("m2", "release of the website"),
+        msg("m3", "release notes").within("website"),
+        msg("m4", "pre-release"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("release -website", "m1 m4"),
+            ("release -\"the api\"", "m2 m3 m4"),
+            ("-website release", "m1 m4"),
+            ("pre-release", "m4"),
+            ("release -nothing", "m1 m2 m3 m4"),
+            ("-website", "m1 m4"),
+        ],
+    );
+}
+
+#[test]
+fn or_accepts_either_word() {
+    let db = store(&[
+        msg("m1", "the invoice of march"),
+        msg("m2", "the receipt of march"),
+        msg("m3", "the receipt of april"),
+        msg("m4", "march or april"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("invoice OR receipt", "m1 m2 m3"),
+            ("invoice OR receipt march", "m1 m2"),
+            ("march invoice OR receipt", "m1 m2"),
+            ("invoice OR \"receipt of april\"", "m1 m3"),
+            // In lower case, or with nothing on one side, it is a word.
+            ("march or april", "m4"),
+            ("OR april", "m4"),
+        ],
+    );
+}
+
 // ---- Order ----
 
 #[test]

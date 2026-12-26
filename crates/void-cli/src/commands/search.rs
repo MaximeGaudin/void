@@ -45,7 +45,7 @@ pub enum SortArg {
 /// `void search` parameters, also the MCP `search` tool's.
 #[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 pub struct SearchArgs {
-    /// Words to find, "exact phrases" in double quotes. Optional with a filter
+    /// Words to find, "exact phrases", -word to exclude, OR between two words. Optional with a filter
     pub query: Option<String>,
     /// The last word may be the start of a longer one (search as you type)
     #[arg(long)]

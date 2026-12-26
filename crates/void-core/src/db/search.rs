@@ -7,7 +7,7 @@ use tracing::debug;
 use super::filter::Filter;
 use super::messages::dedup_context_clause;
 use super::row::{self, MESSAGE_COLUMNS_M};
-use super::search_text::{self, Scope, Snippet, Term};
+use super::search_text::{self, Query, Scope, Snippet, Term};
 use super::{search_words, Database};
 use crate::error::DbError;
 use crate::models::{ConversationKind, Message};
@@ -41,7 +41,8 @@ pub enum SearchSort {
 /// What [`Database::search`] returns. Every condition given must hold.
 #[derive(Debug, Clone, Default)]
 pub struct SearchFilter<'a> {
-    /// Words and `"exact phrases"`. Blank: no condition on the text.
+    /// Words, `"exact phrases"`, `-excluded` and `OR`: see
+    /// `search_text::parse_query`. Blank: no condition on the text.
     pub query: &'a str,
     /// The last word may be the start of a longer one.
     pub prefix: bool,
@@ -205,8 +206,11 @@ impl Database {
         offset: i64,
     ) -> Result<SearchResults, DbError> {
         let conn = self.conn()?;
-        let mut terms = search_text::parse_query(filter.query, filter.prefix);
-        if terms.is_empty() && !filter.query.trim().is_empty() {
+        let Query {
+            mut terms,
+            excluded,
+        } = search_text::parse_query(filter.query, filter.prefix);
+        if terms.is_empty() && excluded.is_empty() && !filter.query.trim().is_empty() {
             // Punctuation only: there is nothing to find.
             return Ok(SearchResults::default());
         }
@@ -219,6 +223,12 @@ impl Database {
         } else {
             add_query(&mut f, &terms)
         };
+        if !excluded.is_empty() {
+            f.bind(
+                " AND m.rowid NOT IN (SELECT rowid FROM search_index WHERE search_index MATCH ?)",
+                search_text::any_of(&excluded, Scope::Typed),
+            );
+        }
         add_filters(&mut f, &conn, filter)?;
 
         let count_sql = format!("{cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}", f.sql());

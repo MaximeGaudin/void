@@ -231,7 +231,13 @@ Answering does not archive what you answer: run `void archive` after `void reply
 - An elided article is left out: `l'équipe` finds `une équipe`.
 - The name of a conversation may only start with the word: `gen` finds `general`.
 - A word with an `@` or a digit is also searched in the sender's address or ID: `alice@example.com`, `@example.com`, `33612345678`, `U0123ABC`.
-- Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator, and punctuation is ignored.
+- Any other punctuation is ignored.
+
+| In a query | Meaning |
+|------------|---------|
+| `"weekly report"` | This exact phrase. Curly quotes and « » work too |
+| `release -website`, `release -"the api"` | Without this word or phrase, wherever it is. When the query starts with a dash, put it after `--`: `void search -- "-website release"` |
+| `invoice OR receipt march` | `march`, with either `invoice` or `receipt`. `OR` is in capitals |
 
 Filters combine: a message must meet all of them. The query is optional when there is at least one.
 
