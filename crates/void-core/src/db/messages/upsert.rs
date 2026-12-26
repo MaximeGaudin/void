@@ -27,7 +27,8 @@ const NOT_NEW: Upserted = Upserted {
 /// hooks twice), and two processes storing the same message see `true` once.
 ///
 /// A new message in the inbox cancels the archive its conversation is waiting
-/// for, in the same transaction.
+/// for, in the same transaction. One of the user does not, and is stored as
+/// archived when nobody else's waits next to it: see [`super::archive`].
 ///
 /// A new message that was changed on its service before it arrived comes back
 /// as it was stored, for the hooks.
@@ -44,6 +45,13 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
     let said = identity::said_from_me(msg);
     let is_from_me = identity::resolve(conn, msg)?;
     let is_read = read_state::of_new_message(conn, msg, is_from_me)?;
+    let own = super::archive::is_own_to_file(conn, msg, is_from_me)?;
+    let filed =
+        (own && !msg.is_archived && !super::archive::others_wait(conn, msg)?).then(|| Message {
+            is_archived: true,
+            ..msg.clone()
+        });
+    let msg = filed.as_ref().unwrap_or(msg);
     let mut metadata = msg.metadata.clone();
     reactions::drop_empty(&mut metadata);
     // Cached: preparing a write compiles its triggers too, which costs more
@@ -89,7 +97,7 @@ fn upsert_row_in_tx(conn: &Connection, msg: &Message) -> Result<Upserted, DbErro
             delivery::apply_waiting(conn, msg)?;
         }
         let changed = message_changes::apply_waiting(conn, msg)?.or_else(|| tombstone.clone());
-        if !changed.as_ref().unwrap_or(msg).is_archived {
+        if !own && !changed.as_ref().unwrap_or(msg).is_archived {
             super::super::remote_changes::cancel_archive(conn, &msg.conversation_id, now)?;
         }
         return Ok(Upserted {
