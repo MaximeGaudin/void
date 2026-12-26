@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Search** — plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`, after the messages that have the word as typed. `l'équipe` finds `une équipe`. A phrase between quotes stays exact (#271).
+- **Search** — a word with a typing mistake, which no message has, is replaced by the closest ones, and `corrections` in the answer says which (#272).
 
 ### Fixed
 

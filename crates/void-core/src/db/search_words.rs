@@ -5,6 +5,7 @@ use rusqlite::{params, Connection};
 use rust_stemmers::{Algorithm, Stemmer};
 
 use super::mentions::KnownName;
+use super::search::Correction;
 use super::search_index;
 use super::search_text::{Scope, Term};
 use crate::error::DbError;
@@ -162,6 +163,95 @@ fn as_written(id: &str) -> Option<Vec<String>> {
         .map(|w| w.text)
         .collect();
     (!words.is_empty()).then_some(words)
+}
+
+/// From this length on, a word may have two mistakes instead of one.
+const TWO_MISTAKES: usize = 8;
+/// Most words used in place of one that is in no message.
+const MAX_CORRECTIONS: usize = 3;
+/// Closest words tried, when the messages that have them are not visible.
+const MAX_TRIED: usize = 20;
+
+/// Replace each word that no message has by the closest ones that some have.
+/// A word is never replaced when it exists, whatever the filters keep.
+pub(super) fn correct(conn: &Connection, terms: &mut [Term]) -> Result<Vec<Correction>, DbError> {
+    let mut corrections = Vec::new();
+    for term in terms {
+        let Some(typed) = inflected(term).cloned() else {
+            continue;
+        };
+        if is_visible(conn, term)? {
+            continue;
+        }
+        let mut found: Vec<Term> = Vec::new();
+        for word in close_words(conn, &typed)? {
+            let mut other = [Term {
+                words: vec![word],
+                ..term.clone()
+            }];
+            // A word that a limited handle cannot read must not be told.
+            if !is_visible(conn, &other[0])? {
+                continue;
+            }
+            add_names(conn, &mut other)?;
+            add_forms(conn, &mut other)?;
+            found.extend(other);
+            if found.len() == MAX_CORRECTIONS {
+                break;
+            }
+        }
+        let used: Vec<String> = found.iter().flat_map(|t| t.words.clone()).collect();
+        let mut found = found.into_iter();
+        let Some(mut best) = found.next() else {
+            continue;
+        };
+        for other in found {
+            best.forms.extend(other.words);
+            best.forms.extend(other.forms);
+            best.ids.extend(other.ids);
+        }
+        *term = best;
+        corrections.push(Correction { typed, used });
+    }
+    Ok(corrections)
+}
+
+/// Whether the term finds a message that this handle may read.
+fn is_visible(conn: &Connection, term: &Term) -> Result<bool, DbError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE rowid IN
+             (SELECT rowid FROM search_index WHERE search_index MATCH ?1))",
+    )?;
+    Ok(stmt.query_row([term.fts5(Scope::All)], |row| row.get(0))?)
+}
+
+/// The words of the index with the fewest letters added, removed, replaced or
+/// swapped, the most common first.
+fn close_words(conn: &Connection, typed: &str) -> Result<Vec<String>, DbError> {
+    open_vocabulary(conn)?;
+    let length = typed.chars().count();
+    let most = if length < TWO_MISTAKES { 1 } else { 2 };
+    let mut stmt = conn.prepare_cached("SELECT term, doc FROM temp.search_vocabulary")?;
+    let mut rows = stmt.query([])?;
+    let mut close: Vec<(usize, i64, String)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        // Read in place: most words are discarded by their length.
+        let Ok(word) = row.get_ref(0)?.as_str() else {
+            continue;
+        };
+        let letters = word.chars().count();
+        if letters < MIN_FORM || letters.abs_diff(length) > most {
+            continue;
+        }
+        let distance = strsim::osa_distance(typed, word);
+        if distance <= most && word.chars().all(char::is_alphabetic) {
+            close.push((distance, -row.get::<_, i64>(1)?, word.to_string()));
+        }
+    }
+    close.sort();
+    let least = close.first().map_or(0, |c| c.0);
+    let words = close.into_iter().take_while(|c| c.0 == least);
+    Ok(words.map(|c| c.2).take(MAX_TRIED).collect())
 }
 
 /// The word of the term, when it may have other forms: neither a phrase, a

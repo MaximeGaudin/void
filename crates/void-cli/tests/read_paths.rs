@@ -332,6 +332,21 @@ fn search_looks_in_every_place_at_once() {
 }
 
 #[test]
+fn search_says_which_words_it_corrected() {
+    let sb = SeededStore::new();
+    let json = search_json(&sb, &["zebrafihs lunch"]);
+    assert_eq!(json["data"][0]["id"], "m1");
+    assert_eq!(
+        json["corrections"],
+        serde_json::json!([{"typed": "zebrafihs", "used": ["zebrafish"]}])
+    );
+    for query in ["lunch", "", "nothinglikeit"] {
+        let json = search_json(&sb, &[query]);
+        assert_eq!(json["corrections"], serde_json::json!([]), "{query}");
+    }
+}
+
+#[test]
 fn search_refuses_what_it_cannot_apply() {
     let sb = SeededStore::new();
     for (args, message) in [

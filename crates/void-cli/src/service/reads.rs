@@ -486,7 +486,9 @@ pub fn search(
             // An empty query finds nothing, it does not list everything.
             Some(q) if q.trim().is_empty() => {
                 let meta = build_meta(query.page, query.size, 0);
-                return Ok(json_wrap_paginated(Vec::<Value>::new(), meta));
+                let mut value = json_wrap_paginated(Vec::<Value>::new(), meta);
+                value["corrections"] = json!([]);
+                return Ok(value);
             }
             Some(_) => {}
         }
@@ -523,10 +525,10 @@ pub fn search(
         dedup_context: false,
     };
 
-    let (hits, total_elements) = db.search(&filter, query.size, offset)?;
-    let mut messages = Vec::with_capacity(hits.len());
-    let mut found = Vec::with_capacity(hits.len());
-    for hit in hits {
+    let results = db.search(&filter, query.size, offset)?;
+    let mut messages = Vec::with_capacity(results.hits.len());
+    let mut found = Vec::with_capacity(results.hits.len());
+    for hit in results.hits {
         messages.push(hit.message);
         found.push((hit.matched, hit.snippet));
     }
@@ -544,8 +546,10 @@ pub fn search(
             Ok(row)
         })
         .collect::<anyhow::Result<Vec<Value>>>()?;
-    let meta = build_meta(query.page, query.size, total_elements);
-    Ok(json_wrap_paginated(&rows, meta))
+    let meta = build_meta(query.page, query.size, results.total);
+    let mut value = json_wrap_paginated(&rows, meta);
+    value["corrections"] = json!(results.corrections);
+    Ok(value)
 }
 
 /// Who the user is on each connection of the store. `ids` is `null` until the

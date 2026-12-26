@@ -200,9 +200,9 @@ fn a_tombstone_is_not_in_the_inbox_nor_in_the_search() {
         include_muted: true,
         ..Default::default()
     };
-    assert_eq!(db.search(&by_sender, 50, 0).unwrap().1, 0);
+    assert_eq!(db.search(&by_sender, 50, 0).unwrap().total, 0);
     db.upsert_message(&msg("m3", "new", 300)).unwrap();
-    assert_eq!(db.search(&by_sender, 50, 0).unwrap().1, 1);
+    assert_eq!(db.search(&by_sender, 50, 0).unwrap().total, 1);
 }
 
 #[test]

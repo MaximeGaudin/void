@@ -87,7 +87,7 @@ fn hits(db: &Database, query: &str) -> Vec<SearchHit> {
         query,
         ..Default::default()
     };
-    let (hits, total) = db.search(&filter, 50, 0).unwrap();
+    let SearchResults { hits, total, .. } = db.search(&filter, 50, 0).unwrap();
     assert_eq!(hits.len() as i64, total, "{query}");
     hits
 }
@@ -218,7 +218,7 @@ fn name_of_a_conversation_matches_by_word_not_in_the_middle_of_one() {
         msg("m3", "hi").within("Art club"),
         msg("m4", "hi").within("artists"),
     ]);
-    expect(&db, &[("art", "m3 m4"), ("plan", "m2"), ("arta", "")]);
+    expect(&db, &[("art", "m3 m4"), ("plan", "m2"), ("rta", "")]);
 }
 
 #[test]
@@ -525,6 +525,69 @@ fn short_words_and_numbers_have_no_other_form() {
         msg("m6", "bu"),
     ]);
     expect(&db, &[("2026", "m1"), ("its", "m4"), ("bus", "m5")]);
+}
+
+// ---- Typing mistakes ----
+
+#[test]
+fn a_typing_mistake_still_finds() {
+    let db = store(&[
+        msg("m1", "the inference cluster"),
+        msg("m2", "in production"),
+        msg("m3", "un dîner").by("U1", "Éloïse Rioufol"),
+        msg("m4", "le calendrier"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("inferance", "m1"),
+            ("inferance cluster", "m1"),
+            ("productoin", "m2"),
+            ("prodution", "m2"),
+            ("riouffol", "m3"),
+            ("calandrier", "m4"),
+            // Not close enough, too short, or asked for exactly.
+            ("interference", ""),
+            ("dinar", "m3"),
+            ("dun", ""),
+            ("\"inferance\"", ""),
+        ],
+    );
+}
+
+#[test]
+fn a_word_that_exists_is_not_corrected() {
+    let db = store(&[
+        msg("m1", "the contract"),
+        msg("m2", "the contrast"),
+        msg("m3", "ticket 1234567"),
+    ]);
+    expect(&db, &[("contrast", "m2"), ("1234568", "")]);
+}
+
+/// A handle limited to some connections must not learn the words of the others.
+#[test]
+fn a_correction_tells_nothing_of_a_hidden_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("void.db")).unwrap();
+    for (connection, body) in [("mine", "the invoice"), ("other", "the acquisition")] {
+        db.upsert_conversation(&make_conversation(connection, connection, connection))
+            .unwrap();
+        db.upsert_message(&make_message(connection, connection, connection, body, 1))
+            .unwrap();
+    }
+    let search = |query| {
+        let filter = SearchFilter {
+            query,
+            ..Default::default()
+        };
+        db.search(&filter, 5, 0).unwrap()
+    };
+    assert_eq!(search("acquisitoin").total, 1);
+    db.restrict_to_connections(&["mine".into()]).unwrap();
+    let hidden = search("acquisitoin");
+    assert_eq!((hidden.total, hidden.corrections), (0, vec![]));
+    assert_eq!(search("invioce").corrections[0].used, ["invoice"]);
 }
 
 // ---- Order ----

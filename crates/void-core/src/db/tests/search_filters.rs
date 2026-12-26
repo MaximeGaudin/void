@@ -91,11 +91,11 @@ fn seeded() -> Database {
 
 /// The ids found, sorted; checks that the total and every page agree.
 fn ids(db: &Database, filter: &SearchFilter) -> Vec<String> {
-    let (hits, total) = db.search(filter, 50, 0).unwrap();
+    let SearchResults { hits, total, .. } = db.search(filter, 50, 0).unwrap();
     assert_eq!(hits.len() as i64, total, "{filter:?}");
     let mut paged = Vec::new();
     for page in 0..total {
-        let (hits, t) = db.search(filter, 1, page).unwrap();
+        let SearchResults { hits, total: t, .. } = db.search(filter, 1, page).unwrap();
         assert_eq!((hits.len(), t), (1, total), "{filter:?}");
         paged.push(hits[0].message.id.clone());
     }
@@ -225,7 +225,7 @@ fn sort_by_date_is_newest_first() {
             sort,
             ..Default::default()
         };
-        let (hits, _) = db.search(&filter, 50, 0).unwrap();
+        let hits = db.search(&filter, 50, 0).unwrap().hits;
         hits.into_iter()
             .map(|h| h.message.id)
             .collect::<Vec<_>>()
@@ -249,7 +249,7 @@ fn hits_say_where_the_query_was_found() {
             sort: Some(SearchSort::Date),
             ..Default::default()
         };
-        let (hits, _) = db.search(&filter, 50, 0).unwrap();
+        let hits = db.search(&filter, 50, 0).unwrap().hits;
         hits.into_iter()
             .map(|h| (h.message.id, h.matched))
             .collect::<Vec<_>>()
@@ -281,7 +281,7 @@ fn snippets_point_at_the_matches_in_characters() {
             prefix,
             ..Default::default()
         };
-        let (mut hits, _) = db.search(&filter, 1, 0).unwrap();
+        let mut hits = db.search(&filter, 1, 0).unwrap().hits;
         let snippet = hits.remove(0).snippet.unwrap();
         let chars: Vec<char> = snippet.text.chars().collect();
         snippet
@@ -346,7 +346,7 @@ fn scope_applies_to_every_filter() {
         ..d()
     };
     assert!(ids(&db, &other).is_empty());
-    let (hits, _) = db
+    let hits = db
         .search(
             &SearchFilter {
                 query: "invoice",
@@ -355,7 +355,8 @@ fn scope_applies_to_every_filter() {
             5,
             0,
         )
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(hits[0].snippet.as_ref().unwrap().matches.len(), 1);
 }
 
