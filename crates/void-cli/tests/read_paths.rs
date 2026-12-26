@@ -398,6 +398,7 @@ fn search_refuses_what_it_cannot_apply() {
         (&[][..], "give a query, or a filter"),
         (&["--prefix"], "give a query, or a filter"),
         (&["--from", " "], "--from is empty"),
+        (&["--to", ""], "--to is empty"),
         (&["--file-name", ""], "--file-name is empty"),
         (&["x", "--conversation", "nope"], "Conversation not found"),
         (&["--archived", "--inbox"], "cannot be used with"),

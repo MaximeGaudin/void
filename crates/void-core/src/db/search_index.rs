@@ -186,18 +186,87 @@ pub(super) fn indexed(text: &str) -> String {
     words.join(" ")
 }
 
+/// Digits of a phone number that do not depend on how it is dialled:
+/// `+33 6 12 34 56 78` and `0612345678` end alike.
+const PHONE_END: usize = 9;
+
+/// Other spellings that a text holds, as words of the index: `email` for
+/// `e-mail`, and one form for all those of a phone number.
+pub(super) fn variants(text: &str) -> Vec<Word> {
+    let words = words(text);
+    let chars: Vec<char> = text.chars().collect();
+    // What is between two words that follow each other.
+    let between = |i: usize| {
+        chars
+            .get(words[i].at.end..words[i + 1].at.start)
+            .unwrap_or(&[])
+    };
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let is_number = |w: &Word| w.text.bytes().all(|b| b.is_ascii_digit());
+        let number = is_number(&words[i]);
+        let mut last = i;
+        while last + 1 < words.len()
+            && is_number(&words[last + 1]) == number
+            && match between(last) {
+                ['-' | '\u{2010}' | '\u{2011}'] => true,
+                [' ' | '.' | '\u{a0}' | '\u{202f}' | '/'] => number,
+                _ => false,
+            }
+        {
+            last += 1;
+        }
+        let run = &words[i..=last];
+        let joined: String = run.iter().map(|w| w.text.as_str()).collect();
+        let at = Span {
+            start: run[0].at.start,
+            end: words[last].at.end,
+        };
+        if number {
+            let plus = at.start > 0 && chars.get(at.start - 1) == Some(&'+');
+            let dialled = plus || joined.starts_with('0') || (run.len() == 1 && joined.len() > 10);
+            if dialled && (PHONE_END..=15).contains(&joined.len()) {
+                let text = format!("tel{}", &joined[joined.len() - PHONE_END..]);
+                found.push(Word { text, at });
+            }
+        } else if (2..=3).contains(&run.len())
+            && run.iter().all(|w| w.text.chars().all(char::is_alphabetic))
+        {
+            found.push(Word { text: joined, at });
+        }
+        i = last + 1;
+    }
+    found
+}
+
+/// [`variants`] as the index stores them.
+pub(super) fn indexed_variants(text: &str) -> String {
+    let words: Vec<String> = variants(text).into_iter().map(|w| w.text).collect();
+    words.join(" ")
+}
+
 /// The columns of the index: the words of `m`, a row of `messages`.
 fn columns(m: &str) -> String {
+    // Recipients of the messages the user sent only: their own address is on
+    // every email they receive.
+    let sent_to = format!(
+        "CASE WHEN {m}.is_from_me = 1
+              THEN char(10) || void_recipients_text({m}.metadata) ELSE '' END"
+    );
     format!(
         "void_words({m}.body), void_subject({m}.metadata), void_words({m}.sender_name),
-         void_words({m}.sender),
+         void_words({m}.sender || {sent_to}),
          void_words((SELECT name FROM conversations WHERE id = {m}.conversation_id)),
-         void_files({m}.media_type, {m}.metadata)"
+         void_files({m}.media_type, {m}.metadata),
+         CASE WHEN {m}.is_from_me = 1 THEN void_recipients({m}.metadata) END,
+         void_variants(ifnull({m}.body, '') || char(10)
+                       || ifnull(void_subject_text({m}.metadata), '') || char(10) || {m}.sender)"
     )
 }
 
-const INSERT: &str =
-    "INSERT INTO search_index(rowid, body, subject, sender, address, conversation, files)";
+const INSERT: &str = "INSERT INTO search_index(
+        rowid, body, subject, sender, address, conversation, files, recipients, variants)";
 
 /// Create the index, fill it, and keep it in step with the messages.
 ///
@@ -208,7 +277,7 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(&format!(
         "
         CREATE VIRTUAL TABLE search_index USING fts5(
-            body, subject, sender, address, conversation, files,
+            body, subject, sender, address, conversation, files, recipients, variants,
             content='', contentless_delete=1, tokenize='ascii'
         );
         {INSERT} SELECT m.rowid, {all} FROM messages m;
@@ -221,14 +290,18 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
         END;
         -- Archiving, reading or reacting changes nothing here.
         CREATE TRIGGER search_message_update
-        AFTER UPDATE OF body, sender_name, sender, conversation_id, media_type, metadata
+        AFTER UPDATE OF body, sender_name, sender, conversation_id, media_type, metadata,
+                        is_from_me
         ON messages
         WHEN new.body IS NOT old.body
             OR new.sender_name IS NOT old.sender_name
             OR new.sender IS NOT old.sender
             OR new.conversation_id IS NOT old.conversation_id
+            OR new.is_from_me IS NOT old.is_from_me
             OR ((new.metadata IS NOT old.metadata OR new.media_type IS NOT old.media_type)
-                AND (void_subject(new.metadata) IS NOT void_subject(old.metadata)
+                AND (void_subject_text(new.metadata) IS NOT void_subject_text(old.metadata)
+                     OR void_recipients_text(new.metadata)
+                        IS NOT void_recipients_text(old.metadata)
                      OR void_files(new.media_type, new.metadata)
                         IS NOT void_files(old.media_type, old.metadata)))
         BEGIN
@@ -249,9 +322,40 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Build the index again, with the columns of today.
+pub(super) fn create_again(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "
+        DROP TRIGGER search_message_insert;
+        DROP TRIGGER search_message_delete;
+        DROP TRIGGER search_message_update;
+        DROP TRIGGER search_conversation_name;
+        DROP TABLE search_index;
+        ",
+    )?;
+    create(conn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_spellings_of_compounds_and_phone_numbers() {
+        for (text, expected) in [
+            ("an e-mail, a Follow-Up", "email followup"),
+            ("a - b, one-two-three-four, x-2", ""),
+            ("+33 6 12 34 56 78", "tel612345678"),
+            ("06.12.34.56.78 or 0612345678", "tel612345678 tel612345678"),
+            ("33612345678@s.whatsapp.net", "tel612345678"),
+            ("on 2026-12-25 10 20, 1234567890, 42", ""),
+            ("0123456789012345678", ""),
+        ] {
+            assert_eq!(indexed_variants(text), expected, "{text:?}");
+        }
+        let phone = &variants("call +33 6 12 34 56 78!")[0];
+        assert_eq!((phone.at.start, phone.at.end), (6, 22));
+    }
 
     #[test]
     fn texts_are_cut_into_plain_words() {

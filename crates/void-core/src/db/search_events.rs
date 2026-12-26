@@ -79,6 +79,7 @@ pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
 fn is_about_messages(filter: &SearchFilter) -> bool {
     filter.from.is_some()
         || filter.from_me
+        || filter.to.is_some()
         || filter.conversation_id.is_some()
         || !filter.has.is_empty()
         || filter.file_name.is_some()

@@ -245,6 +245,78 @@ fn an_edited_message_is_found_by_its_new_text() {
     );
 }
 
+#[test]
+fn emails_sent_are_found_by_their_recipients() {
+    let mail = |id, to: &'static str| {
+        msg(id, "here is the offer")
+            .on("gmail")
+            .within("Offer")
+            .with(json!({"to": to, "cc": "Bob <bob@example.com>"}))
+    };
+    let db = store(&[
+        mail(
+            "sent",
+            "\"Martin, Alice\" <alice@example.com>, carl@example.org",
+        ),
+        mail("received", "Me <me@example.com>"),
+        msg("x", "nothing"),
+    ]);
+    // void learns later who wrote it.
+    db.conn()
+        .unwrap()
+        .execute("UPDATE messages SET is_from_me = 1 WHERE id = 'sent'", [])
+        .unwrap();
+    expect(
+        &db,
+        &[
+            ("alice offer", "sent"),
+            ("alice martin", "sent"),
+            ("alice@example.com", "sent"),
+            ("carl", "sent"),
+            ("bob", "sent"),
+            // The user's own name would find every email received.
+            ("me", ""),
+            ("example", ""),
+        ],
+    );
+    assert_eq!(hits(&db, "alice")[0].matched, Some(Matched::Recipient));
+}
+
+#[test]
+fn a_filter_keeps_what_was_sent_to_someone() {
+    let db = store(&[
+        msg("mail", "one")
+            .on("gmail")
+            .within("Subject")
+            .with(json!({"to": "Alice Martin <alice@example.com>", "cc": "bob@example.com"})),
+        msg("mine", "two").within("Alice Martin"),
+        msg("hers", "three").within("Alice Martin"),
+    ]);
+    db.conn()
+        .unwrap()
+        .execute("UPDATE messages SET is_from_me = (id = 'mine')", [])
+        .unwrap();
+    for (to, expected) in [
+        ("alice", "mail mine"),
+        ("ALICE martin", "mail mine"),
+        ("alice@example.com", "mail"),
+        ("bob", "mail"),
+        ("@example.com", "mail"),
+        ("lice@example.com", ""),
+        ("zoe", ""),
+        (" ", ""),
+    ] {
+        let filter = SearchFilter {
+            to: Some(to),
+            ..Default::default()
+        };
+        let hits = db.search(&filter, 50, 0).unwrap().hits;
+        let mut ids: Vec<String> = hits.into_iter().map(|h| h.message.id).collect();
+        ids.sort();
+        assert_eq!(ids.join(" "), expected, "{to:?}");
+    }
+}
+
 // ---- Text as people read it ----
 
 #[test]
@@ -399,6 +471,62 @@ fn a_lone_punctuation_mark_is_ignored() {
     );
 }
 
+#[test]
+fn other_spellings_of_a_word_are_found() {
+    let db = store(&[
+        msg("m1", "send an email"),
+        msg("m2", "send two e-mails"),
+        msg("m3", "a followup"),
+        msg("m4", "a follow-up"),
+        msg("m5", "follow me up"),
+    ]);
+    expect(
+        &db,
+        &[
+            ("e-mail", "m1 m2"),
+            ("email", "m1 m2"),
+            ("emails", "m1 m2"),
+            ("followup", "m3 m4"),
+            ("follow-up", "m3 m4"),
+            ("\"follow-up\"", "m4"),
+            ("\"followup\"", "m3"),
+            ("follow -follow-up", "m5"),
+        ],
+    );
+    let both = hits(&db, "followup");
+    let shown: Vec<usize> = (both.iter())
+        .map(|h| h.snippet.as_ref().unwrap().matches.len())
+        .collect();
+    assert_eq!(shown, [1, 1]);
+}
+
+#[test]
+fn a_phone_number_is_found_however_it_is_written() {
+    let db = store(&[
+        msg("m1", "call 06 12 34 56 78 now"),
+        msg("m2", "0612345678"),
+        msg("m3", "+33.6.12.34.56.78"),
+        msg("m4", "hello")
+            .on("whatsapp")
+            .by("33612345678@s.whatsapp.net", "Bob"),
+        msg("m5", "call 06 12 34 56 79"),
+        msg("m6", "12 34 56 78"),
+    ]);
+    for query in [
+        "0612345678",
+        "06 12 34 56 78",
+        "06.12.34.56.78",
+        "+33612345678",
+        "+33 6 12 34 56 78",
+    ] {
+        assert_eq!(found(&db, query), "m1 m2 m3 m4", "{query}");
+    }
+    expect(
+        &db,
+        &[("call 06 12 34 56 78 now", "m1"), ("12 34", "m1 m3 m5 m6")],
+    );
+}
+
 // ---- People mentioned ----
 
 #[test]
@@ -418,6 +546,37 @@ fn a_mentioned_person_is_found_by_name() {
             ("bob", "m2"),
             ("bob ask", "m2"),
             ("@bob", "m2"),
+            ("ask -bob", "m1"),
+            ("about -alice", "m2"),
+        ],
+    );
+}
+
+/// What a client with a remote store opens.
+#[test]
+fn a_read_only_store_is_searched_the_same_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("void.db");
+    let db = Database::open(&path).unwrap();
+    save(&db, &msg("m1", "the invoices"));
+    db.upsert_event(&event("e", "Invoice day", 0)).unwrap();
+    drop(db);
+    let db = Database::open_readonly(&path).unwrap();
+    expect(
+        &db,
+        &[("invoice", "m1"), ("invioce", "m1"), ("invoice -day", "m1")],
+    );
+}
+
+#[test]
+fn a_very_long_query_is_answered() {
+    let db = store(&[msg("m1", "alpha beta")]);
+    expect(
+        &db,
+        &[
+            (&"alpha ".repeat(500), "m1"),
+            (&("alpha OR ".repeat(200) + "beta"), "m1"),
+            (&"-alpha ".repeat(200), ""),
         ],
     );
 }

@@ -65,6 +65,9 @@ pub struct SearchArgs {
     #[arg(long)]
     #[serde(default)]
     pub from_me: bool,
+    /// Sent to this person: a recipient of an email, or your messages in a private conversation
+    #[arg(long, value_name = "NAME|ADDRESS|ID")]
+    pub to: Option<String>,
     /// In this conversation (ID), even if it is muted
     #[arg(long, value_name = "ID")]
     pub conversation: Option<String>,
@@ -128,6 +131,7 @@ impl SearchArgs {
             connector: self.connector.as_deref(),
             from: self.from.as_deref(),
             from_me: self.from_me,
+            to: self.to.as_deref(),
             conversation: self.conversation.as_deref(),
             since: self.since.as_deref(),
             until: self.until.as_deref(),

@@ -42,6 +42,7 @@ pub struct SearchQuery<'a> {
     pub connector: Option<&'a str>,
     pub from: Option<&'a str>,
     pub from_me: bool,
+    pub to: Option<&'a str>,
     pub conversation: Option<&'a str>,
     pub since: Option<&'a str>,
     pub until: Option<&'a str>,
@@ -451,6 +452,7 @@ impl SearchQuery<'_> {
             || self.connector.is_some()
             || self.from.is_some()
             || self.from_me
+            || self.to.is_some()
             || self.conversation.is_some()
             || self.since.is_some()
             || self.until.is_some()
@@ -472,7 +474,11 @@ pub fn search(
     if query.archived && query.inbox {
         anyhow::bail!("--archived and --inbox cannot be used together");
     }
-    for (flag, value) in [("--from", query.from), ("--file-name", query.file_name)] {
+    for (flag, value) in [
+        ("--from", query.from),
+        ("--to", query.to),
+        ("--file-name", query.file_name),
+    ] {
         if value.is_some_and(|v| v.trim().is_empty()) {
             anyhow::bail!("{flag} is empty");
         }
@@ -506,6 +512,7 @@ pub fn search(
         connector: connector.as_deref(),
         from: query.from,
         from_me: query.from_me,
+        to: query.to,
         conversation_id: query.conversation,
         since: query
             .since

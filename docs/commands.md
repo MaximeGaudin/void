@@ -222,7 +222,7 @@ Answering does not archive what you answer: run `void archive` after `void reply
 
 ### Search
 
-`void search <query>` looks for messages that contain every word of the query. Each word may be in a different place: the text, the subject of an email, the sender's name, the names of the attached files, or the name of the conversation. `void search "aubin budget"` finds the budget in the DM with Aubin.
+`void search <query>` looks for messages that contain every word of the query. Each word may be in a different place: the text, the subject of an email, the sender's name, the names of the attached files, the people you sent the email to, or the name of the conversation. `void search "aubin budget"` finds the budget in the DM with Aubin.
 
 - Case, accents, ligatures and HTML entities do not matter: `ete` finds `Été`, `oeuf` finds `œuf`, `R&D` finds the `R&amp;D` that Slack stores. Chinese, Japanese, Korean and Thai words are found inside a sentence, and emoji can be searched.
 - Plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`. Messages with the word as you typed it come first. A word of less than 4 letters, a number, a phrase between quotes, and the last word with `--prefix` stay exact.
@@ -231,6 +231,7 @@ Answering does not archive what you answer: run `void archive` after `void reply
 - An elided article is left out: `l'équipe` finds `une équipe`.
 - The name of a conversation may only start with the word: `gen` finds `general`.
 - A word with an `@` or a digit is also searched in the sender's address or ID: `alice@example.com`, `@example.com`, `33612345678`, `U0123ABC`.
+- Other spellings are found: `e-mail` and `email`, `follow-up` and `followup`, and a phone number however it is written (`0612345678`, `+33 6 12 34 56 78`).
 - Any other punctuation is ignored.
 
 | In a query | Meaning |
@@ -247,6 +248,7 @@ Filters combine: a message must meet all of them. The query is optional when the
 |------|--------------------|
 | `--from <name, address or ID>` | sent by this person: every word is in the name (`--from "alice mar"`), or the value is the address or ID (`alice@example.com`, `U0123ABC`), or a whole part of it (`33612345678`, `@example.com`). Case and accents do not matter |
 | `--from-me` | sent by you, on any connector ([`is_from_me`](#your-own-messages) is `true`). Messages whose author void does not know are not found |
+| `--to <name, address or ID>` | sent to this person: a recipient (To, Cc, Bcc) of an email, whoever wrote it, or your own messages in a private conversation with them |
 | `--conversation <id>` | of this conversation, even if it is muted |
 | `--since <date>`, `--until <date>` | of this period, both days included. See [Dates and times](#dates-and-times) |
 | `--has file\|image\|link` | with an attached file (images, audio and video too, not stickers), an attached image, or an `http(s)` link in the text. Several (`--has file,link`): all of them |
@@ -266,7 +268,7 @@ void search invoice --conversation work-C0123ABC --sort date
 
 Each result is a message as in `void inbox`, plus:
 
-- `matched`: the first place where a word of the query was found: `"body"`, else `"subject"`, `"file"` (the name of an attached file), `"sender"` (name or address), or `"conversation"` (its name). `null` without a query.
+- `matched`: the first place where a word of the query was found: `"body"`, else `"subject"`, `"file"` (the name of an attached file), `"sender"` (name or address), `"recipient"` (of an email you sent), or `"conversation"` (its name). `null` without a query.
 - `snippet`: the part of the text with the most words of the query, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
 
 ```json

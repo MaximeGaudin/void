@@ -14,6 +14,28 @@ pub(super) fn register_functions(conn: &Connection) -> Result<(), DbError> {
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("void_variants", 1, flags, |ctx| {
+        Ok(text(ctx, 0).map(|t| search_index::indexed_variants(&t)))
+    })?;
+    // The subject and the recipients as they are written.
+    conn.create_scalar_function("void_subject_text", 1, flags, |ctx| {
+        Ok(subject(&json(text(ctx, 0))).map(str::to_string))
+    })?;
+    conn.create_scalar_function("void_recipients_text", 1, flags, |ctx| {
+        Ok(recipients(&json(text(ctx, 0))))
+    })?;
+    // void_recipients(metadata): the words of their names.
+    conn.create_scalar_function("void_recipients", 1, flags, |ctx| {
+        Ok(search_index::indexed(&names_of(&recipients(&json(text(
+            ctx, 0,
+        ))))))
+    })?;
+    // void_sent_to(metadata, folded): one of the recipients is this person.
+    conn.create_scalar_function("void_sent_to", 2, flags, |ctx| {
+        let sent_to = recipients(&json(text(ctx, 0)));
+        let wanted = text(ctx, 1).unwrap_or_default();
+        Ok(sent_to.lines().any(|one| is_recipient(&fold(one), &wanted)))
+    })?;
     // void_people(attendees): the words of the names of the people invited.
     conn.create_scalar_function("void_people", 1, flags, |ctx| {
         Ok(super::search_events::people(&json(text(ctx, 0))))
@@ -83,6 +105,50 @@ pub(super) fn fold(text: &str) -> String {
 /// The subject of an email.
 pub(super) fn subject(metadata: &Value) -> Option<&str> {
     metadata.get("subject")?.as_str()
+}
+
+/// The recipients of an email, one per line.
+pub(super) fn recipients(metadata: &Value) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for key in ["to", "cc", "bcc"] {
+        let one_or_many = match metadata.get(key) {
+            Some(Value::Array(many)) => many.iter().filter_map(Value::as_str).collect(),
+            Some(Value::String(one)) => vec![one.as_str()],
+            _ => Vec::new(),
+        };
+        for list in one_or_many {
+            // A comma between quotes is part of a name: `"Martin, Alice" <a@b.c>`.
+            let mut quoted = false;
+            let split = list.split(|c| {
+                quoted ^= c == '"';
+                c == ',' && !quoted
+            });
+            lines.extend(split.map(str::trim).filter(|one| !one.is_empty()));
+        }
+    }
+    lines.join("\n")
+}
+
+/// The names in lines such as `Alice Martin <alice@example.com>`, with the
+/// first part of the addresses. With its domain, `gmail` would find everyone.
+pub(super) fn names_of(lines: &str) -> String {
+    let names: Vec<String> = (lines.lines())
+        .map(|one| {
+            let (name, address) = one.rsplit_once('<').unwrap_or(("", one));
+            let user = address.split('@').next().unwrap_or_default();
+            format!("{name} {user}")
+        })
+        .collect();
+    names.join("\n")
+}
+
+/// Whether `one`, a recipient, has every word of `wanted` in its name, or
+/// `wanted` as its address (both folded).
+fn is_recipient(one: &str, wanted: &str) -> bool {
+    let (name, address) = one.rsplit_once('<').unwrap_or(("", one));
+    let mut words = wanted.split_whitespace().peekable();
+    (words.peek().is_some() && words.all(|w| name.contains(w)))
+        || is_address(address.trim_end_matches('>').trim(), wanted)
 }
 
 /// Whether `sender` is, or has as a whole part, the address or id `wanted`
@@ -167,7 +233,7 @@ pub(super) fn file_names<'a>(media_type: Option<&str>, metadata: &'a Value) -> V
 pub(super) struct Term {
     /// The words to find side by side: `void-cli` is two.
     pub words: Vec<String>,
-    /// Between quotes.
+    /// Neither other forms nor the start of a word: between quotes, or excluded.
     pub phrase: bool,
     /// The last word may be the start of a longer one.
     pub prefix: bool,
@@ -180,6 +246,10 @@ pub(super) struct Term {
     /// How texts write those whose name has the term: see
     /// `search_words::add_names`.
     pub ids: Vec<Vec<String>>,
+    /// Other spellings of the term: see `search_index::variants`.
+    pub variants: Vec<String>,
+    /// Between quotes: only these words, spelled so.
+    pub quoted: bool,
     /// May be found instead of the term before it.
     pub or: bool,
 }
@@ -227,6 +297,27 @@ fn cut_phrase(text: &str) -> Option<(&str, &str)> {
     (!inside.trim().is_empty()).then_some((inside, after))
 }
 
+/// Where a phone number written with spaces ends, when `text` starts with one:
+/// `+33 6 12 34 56 78` is one term.
+fn phone_end(text: &str) -> Option<usize> {
+    if !text.starts_with(['+', '0']) {
+        return None;
+    }
+    let is_group = |g: &str| {
+        let g = g.strip_prefix('+').unwrap_or(g);
+        (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_digit())
+    };
+    let mut end = 0;
+    for group in text.split(' ') {
+        if !is_group(group) {
+            break;
+        }
+        end += group.len() + usize::from(end > 0);
+    }
+    let digits = text[..end].bytes().filter(u8::is_ascii_digit).count();
+    (9..=15).contains(&digits).then_some(end)
+}
+
 /// Read a query: words, `"exact phrases"`, `-word` or `-"a phrase"` to leave
 /// out, and `OR` in capitals between two terms. A phrase starts at the
 /// beginning of a word; any other double quote is an ordinary character. What
@@ -247,7 +338,9 @@ pub(super) fn parse_query(query: &str, prefix: bool) -> Query {
         let (text, phrase, after) = match cut_phrase(from) {
             Some((inside, after)) => (inside, true, after),
             None => {
-                let end = from.find(char::is_whitespace).unwrap_or(from.len());
+                let end = phone_end(from)
+                    .or_else(|| from.find(char::is_whitespace))
+                    .unwrap_or(from.len());
                 (&from[..end], false, &from[end..])
             }
         };
@@ -265,6 +358,13 @@ pub(super) fn parse_query(query: &str, prefix: bool) -> Query {
         let Some(mut term) = Term::new(text, phrase || excluded) else {
             continue;
         };
+        term.quoted = phrase;
+        if !phrase {
+            term.variants = search_index::variants(text)
+                .into_iter()
+                .map(|w| w.text)
+                .collect();
+        }
         if excluded {
             parsed.excluded.push(term);
             continue;
@@ -307,6 +407,8 @@ impl Term {
             address: text.contains('@') || text.contains(|c: char| c.is_ascii_digit()),
             forms: Vec::new(),
             ids: Vec::new(),
+            variants: Vec::new(),
+            quoted: false,
             or: false,
         })
     }
@@ -336,7 +438,14 @@ impl Term {
             }
             return format!("({found})");
         }
-        let mut places = vec![format!("{{body subject sender files}} : ({accepted})")];
+        // Quotes ask for this spelling.
+        let variants = if self.quoted { "" } else { " variants" };
+        for variant in &self.variants {
+            accepted.push_str(&format!(" OR \"{variant}\""));
+        }
+        let mut places = vec![format!(
+            "{{body subject sender files recipients{variants}}} : ({accepted})"
+        )];
         if !self.ids.is_empty() {
             let ids: Vec<String> = (self.ids.iter())
                 .map(|id| format!("\"{}\"", id.join(" ")))
@@ -367,7 +476,10 @@ impl Term {
         let Some((last, first)) = self.words.split_last() else {
             return 0;
         };
-        if words.first().is_some_and(|w| self.forms.contains(&w.text)) {
+        if words
+            .first()
+            .is_some_and(|w| self.forms.contains(&w.text) || self.variants.contains(&w.text))
+        {
             return 1;
         }
         let is_there = |id: &&Vec<String>| {
@@ -393,8 +505,7 @@ impl Term {
 impl Term {
     /// Whether the term is somewhere in `text`.
     pub(super) fn is_in(&self, text: &str) -> bool {
-        let words = words(text);
-        (0..words.len()).any(|i| self.covers(&words[i..]) > 0)
+        !find(std::slice::from_ref(self), text).is_empty()
     }
 }
 
@@ -461,6 +572,18 @@ pub(super) fn find(terms: &[Term], text: &str) -> Vec<Found> {
             }),
         }
     }
+    for variant in search_index::variants(text) {
+        let is_there = |t: &Term| !t.quoted && t.covers(std::slice::from_ref(&variant)) > 0;
+        let here: Vec<usize> = (0..terms.len()).filter(|n| is_there(&terms[*n])).collect();
+        let overlaps = |f: &Found| f.at.start < variant.at.end && variant.at.start < f.at.end;
+        if !here.is_empty() && !found.iter().any(overlaps) {
+            found.push(Found {
+                at: variant.at,
+                terms: here,
+            });
+        }
+    }
+    found.sort_by_key(|f| f.at.start);
     found
 }
 
