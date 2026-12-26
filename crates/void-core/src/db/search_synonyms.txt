@@ -1,0 +1,158 @@
+# Words and expressions that mean the same, for the search. One group per line,
+# separated by commas; each one finds all the others of its line.
+#
+# Only what has one clear meaning: "CA" (chiffre d'affaires) is also "ça", and
+# "PM" is the afternoon, a project manager and a prime minister. Case, accents
+# and plurals do not matter: write the singular.
+
+# Papers and administration
+CNI, carte d'identité, carte nationale d'identité, identity card, ID card
+passeport, passport
+permis de conduire, driving licence, driver's license, driving license
+carte grise, certificat d'immatriculation
+RIB, relevé d'identité bancaire, bank details, coordonnées bancaires
+avis d'imposition, avis d'impôt, tax notice
+impôt, tax
+CGU, conditions générales d'utilisation, terms of service, terms of use
+CGV, conditions générales de vente, terms of sale
+RGPD, GDPR, règlement général sur la protection des données
+CNIL, commission nationale de l'informatique et des libertés
+assemblée générale, general assembly
+CAF, caisse d'allocations familiales
+CPAM, caisse primaire d'assurance maladie
+SNCF, société nationale des chemins de fer français
+
+# Work and people
+RH, ressources humaines, HR, human resources
+CV, curriculum vitae
+CDI, contrat à durée indéterminée, permanent contract
+CDD, contrat à durée déterminée, fixed-term contract
+RTT, réduction du temps de travail
+arrêt maladie, arrêt de travail, sick leave
+congé, vacances, holidays, vacation, day off
+télétravail, remote work, work from home, WFH
+salaire, salary, rémunération
+fiche de paie, bulletin de paie, bulletin de salaire, payslip, pay slip
+embauche, recrutement, hiring, recruitment
+entretien d'embauche, job interview
+CSE, comité social et économique
+PDG, président directeur général, CEO, chief executive officer
+DG, directeur général
+CTO, directeur technique, chief technology officer
+CFO, directeur financier, chief financial officer
+COO, chief operating officer
+collègue, colleague, coworker, co-worker
+
+# Meetings and messages
+rdv, rendez-vous, rencard, appointment
+réunion, meeting, réu
+visio, visioconférence, video call, videoconference
+compte rendu, meeting notes, meeting minutes
+ODJ, ordre du jour, agenda de la réunion, meeting agenda
+PJ, pièce jointe, attachment
+mail, email, courriel
+tél, téléphone, phone
+SMS, texto, text message
+dispo, disponible, disponibilité, available, availability
+anniversaire, birthday
+stp, svp, s'il te plaît, s'il vous plaît, please, pls
+ASAP, dès que possible, as soon as possible, au plus vite
+FYI, pour info, pour information, for your information
+OOO, out of office, absent du bureau
+TBD, to be defined, to be determined, à définir
+FAQ, foire aux questions, frequently asked questions
+
+# Money
+facture, invoice
+devis, quotation
+BDC, bon de commande, purchase order
+paiement, payment
+virement, bank transfer, wire transfer
+remboursement, refund, reimbursement
+abonnement, subscription
+note de frais, expense report
+chiffre d'affaires, revenue, turnover
+MRR, monthly recurring revenue
+ARR, annual recurring revenue
+ROI, return on investment, retour sur investissement
+TVA, VAT, taxe sur la valeur ajoutée
+HT, hors taxe, excluding tax
+TTC, toutes taxes comprises, including tax
+levée de fonds, fundraising
+contrat, contract
+loyer, rent
+assurance, insurance
+
+# Business
+B2B, business to business
+B2C, business to consumer
+KPI, key performance indicator, indicateur clé
+OKR, objectives and key results
+SLA, service level agreement
+NDA, accord de confidentialité, non-disclosure agreement
+MSA, master service agreement
+DPA, data processing agreement
+RFP, request for proposal, appel d'offres
+POC, proof of concept, preuve de concept
+MVP, minimum viable product
+client, customer
+fournisseur, supplier, vendor
+concurrent, concurrence, competitor
+R&D, recherche et développement, research and development
+S1, premier semestre, first half
+S2, second semestre, second half
+Q1, T1, premier trimestre, first quarter
+Q2, T2, deuxième trimestre, second quarter
+Q3, T3, troisième trimestre, third quarter
+Q4, T4, quatrième trimestre, fourth quarter
+
+# Software
+PR, pull request
+MR, merge request
+intégration continue, continuous integration, CI/CD
+prod, production
+préprod, pre-production, préproduction, staging
+dev, développeur, developer
+deploy, deployment, déploiement, déployer, mise en production, MEP
+k8s, kubernetes
+DB, BDD, database, base de données
+repo, repository, dépôt git
+config, configuration
+env, environment, environnement
+infra, infrastructure
+perf, performance
+auth, authentication, authentification
+MFA, 2FA, two-factor authentication, double authentification
+MDP, mot de passe, password, pwd
+API, application programming interface
+UI, user interface, interface utilisateur
+UX, user experience, expérience utilisateur
+VM, virtual machine, machine virtuelle
+LLM, large language model, grand modèle de langage
+IA, intelligence artificielle, artificial intelligence
+ML, machine learning, apprentissage automatique
+STT, speech to text, reconnaissance vocale
+ASR, automatic speech recognition
+TTS, text to speech, synthèse vocale
+OCR, optical character recognition, reconnaissance de caractères
+
+# Everyday life
+appart, appartement, apartment
+ordi, ordinateur, computer
+resto, restaurant
+médecin, docteur, doctor
+dentiste, dentist
+ordonnance, prescription
+pharmacie, pharmacy
+hôpital, hospital
+école, school
+crèche, nursery, daycare
+voiture, car
+avion, plane, airplane
+aéroport, airport
+gare, train station
+petit déjeuner, petit-déj, breakfast
+déjeuner, lunch
+dîner, dinner
+colis, parcel, package
+livraison, delivery
