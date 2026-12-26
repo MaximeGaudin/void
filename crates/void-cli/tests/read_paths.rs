@@ -184,6 +184,10 @@ fn message_reads_by_id_whatever_the_state() {
 fn messages_say_who_sent_them_and_me_says_who_i_am() {
     use void_core::models::Identity;
     let store = SeededStore::new();
+    // A direct chat on Slack says who it is with.
+    let mut dm = store.db().get_conversation("c-dm").unwrap().unwrap();
+    dm.metadata = Some(serde_json::json!({"slack": {"id": "D1", "user": "UBOB"}}));
+    store.db().upsert_conversation(&dm).unwrap();
     let json = |args: &[&str]| -> serde_json::Value {
         let out = store.cmd().args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
@@ -196,13 +200,12 @@ fn messages_say_who_sent_them_and_me_says_who_i_am() {
         found.unwrap_or_else(|| panic!("{id} not in {args:?}"))
     };
     let shows = [
-        (&["inbox"][..], "m1"),
-        (&["messages", "c-dm"], "m1"),
+        (&["messages", "c-dm"][..], "m1"),
         (&["message", "m1"], "m1"),
         (&["search", "ZEBRAFISH"], "m1"),
-        (&["search", "--inbox"], "m1"),
     ];
-    for (args, id) in shows {
+    let inbox = [(&["inbox"][..], "m1"), (&["search", "--inbox"], "m1")];
+    for (args, id) in shows.into_iter().chain(inbox) {
         assert_eq!(flag(args, id), serde_json::Value::Null, "{args:?}");
     }
     let connection = store.db().get_message("m1").unwrap().unwrap().connection_id;
@@ -226,6 +229,11 @@ fn messages_say_who_sent_them_and_me_says_who_i_am() {
         .unwrap();
     for (args, id) in shows {
         assert_eq!(flag(args, id), true, "{args:?}");
+    }
+    // GH-266: a message of the user, alone in the inbox, leaves it.
+    for (args, id) in inbox {
+        let rows = json(args)["data"].as_array().unwrap().clone();
+        assert!(rows.iter().all(|m| m["id"] != id), "{args:?}");
     }
     assert_eq!(flag(&["message", "m2"], "m2"), false);
     let found = json(&["search", "--from-me"]);
