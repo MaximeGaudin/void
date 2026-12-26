@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search** — the name of a conversation matches from the start of a word: `art` no longer finds everything said in "Party" (#268).
 - **Search** — text is searched as it is read: `R&D` stored as `R&amp;D`, `œ`, `ß` and other ligatures, words inside Chinese, Japanese, Korean and Thai sentences, emoji, and words cut by invisible characters (#269).
 - **Search** — the name of a person, a user group or a channel finds the messages that mention them, on Slack, WhatsApp and Telegram (#270).
+- **Search** — curly quotes and « » make a phrase, `-word` and `-"a phrase"` exclude, and `OR` accepts either side. `-word` used to find the messages **with** the word (#273).
 
 ## [1.7.0] - 2026-12-24
 

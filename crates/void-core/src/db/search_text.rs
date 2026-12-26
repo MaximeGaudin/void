@@ -176,6 +176,8 @@ pub(super) struct Term {
     /// How texts write those whose name has the term: see
     /// `search_words::add_names`.
     pub ids: Vec<Vec<String>>,
+    /// May be found instead of the term before it.
+    pub or: bool,
 }
 
 /// What FTS5 is asked.
@@ -191,40 +193,79 @@ pub(super) enum Scope {
     Sender,
 }
 
-/// Split a query into words and `"exact phrases"`. A phrase starts at the
+/// What a query asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Query {
+    /// All of them must be found, but for those linked by [`Term::or`].
+    pub terms: Vec<Term>,
+    /// None of them may be found.
+    pub excluded: Vec<Term>,
+}
+
+/// Double quotes that open a phrase, with those that close it.
+const QUOTES: &[(char, &[char])] = &[
+    ('"', &['"']),
+    ('«', &['»']),
+    ('“', &['”', '“', '"']),
+    ('”', &['”', '"']),
+    ('„', &['“', '”', '"']),
+];
+
+/// Cut a phrase from the start of `text`: its content, and what follows it.
+fn cut_phrase(text: &str) -> Option<(&str, &str)> {
+    let open = text.chars().next()?;
+    let (_, closing) = QUOTES.iter().find(|(quote, _)| *quote == open)?;
+    let (inside, after) = text[open.len_utf8()..].split_once(*closing)?;
+    (!inside.trim().is_empty()).then_some((inside, after))
+}
+
+/// Read a query: words, `"exact phrases"`, `-word` or `-"a phrase"` to leave
+/// out, and `OR` in capitals between two terms. A phrase starts at the
 /// beginning of a word; any other double quote is an ordinary character. What
 /// holds no word, such as a lone dash, is left out. With `prefix`, the last
 /// word may be the start of a longer one (a closed phrase stays exact).
-pub(super) fn parse_query(query: &str, prefix: bool) -> Vec<Term> {
-    let mut terms = Vec::new();
+pub(super) fn parse_query(query: &str, prefix: bool) -> Query {
+    let mut parsed = Query::default();
     let mut rest = query.trim_start();
+    // An `OR` that waits for its second term.
+    let mut or = false;
     while !rest.is_empty() {
-        let phrase = rest
-            .strip_prefix('"')
-            .and_then(|r| r.split_once('"'))
-            .filter(|(inside, _)| !inside.trim().is_empty());
-        let (text, phrase, after) = match phrase {
+        // `--` and a dash before a space exclude nothing.
+        let positive = rest.strip_prefix('-').filter(|r| {
+            r.starts_with(char::is_alphanumeric) || r.starts_with('@') || cut_phrase(r).is_some()
+        });
+        let excluded = positive.is_some();
+        let from = positive.unwrap_or(rest);
+        let (text, phrase, after) = match cut_phrase(from) {
             Some((inside, after)) => (inside, true, after),
             None => {
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                (&rest[..end], false, &rest[end..])
+                let end = from.find(char::is_whitespace).unwrap_or(from.len());
+                (&from[..end], false, &from[end..])
             }
         };
         rest = after.trim_start();
-        let text = if phrase { text } else { without_elision(text) };
-        let words: Vec<String> = words(text).into_iter().map(|w| w.text).collect();
-        if !words.is_empty() {
-            terms.push(Term {
-                words,
-                phrase,
-                prefix: prefix && !phrase && rest.is_empty(),
-                address: text.contains('@') || text.contains(|c: char| c.is_ascii_digit()),
-                forms: Vec::new(),
-                ids: Vec::new(),
-            });
+        if text == "OR"
+            && !phrase
+            && !excluded
+            && !or
+            && !parsed.terms.is_empty()
+            && !rest.is_empty()
+        {
+            or = true;
+            continue;
         }
+        let Some(mut term) = Term::new(text, phrase || excluded) else {
+            continue;
+        };
+        if excluded {
+            parsed.excluded.push(term);
+            continue;
+        }
+        term.prefix = prefix && !phrase && rest.is_empty();
+        term.or = std::mem::take(&mut or);
+        parsed.terms.push(term);
     }
-    terms
+    parsed
 }
 
 /// `l'équipe` without its article: `équipe`.
@@ -247,6 +288,21 @@ fn without_elision(word: &str) -> &str {
 const MIN_NAME_PREFIX: usize = 3;
 
 impl Term {
+    /// `None` when `text` holds no word.
+    fn new(text: &str, phrase: bool) -> Option<Self> {
+        let text = if phrase { text } else { without_elision(text) };
+        let words: Vec<String> = words(text).into_iter().map(|w| w.text).collect();
+        (!words.is_empty()).then(|| Self {
+            words,
+            phrase,
+            prefix: false,
+            address: text.contains('@') || text.contains(|c: char| c.is_ascii_digit()),
+            forms: Vec::new(),
+            ids: Vec::new(),
+            or: false,
+        })
+    }
+
     /// The FTS5 expression of the term. Its words only hold letters and digits
     /// (see [`words`]), so nothing in it is read as an operator.
     ///
@@ -327,10 +383,19 @@ impl Term {
 }
 
 /// The FTS5 expression of these terms: all of them must be found, each one in
-/// any place of `scope`.
+/// any place of `scope`, or one of those linked by [`Term::or`].
 pub(super) fn fts5_query(terms: &[Term], scope: Scope) -> String {
+    let groups: Vec<String> = terms
+        .chunk_by(|_, next| next.or)
+        .map(|group| format!("({})", any_of(group, scope)))
+        .collect();
+    groups.join(" AND ")
+}
+
+/// The FTS5 expression that finds any of `terms`.
+pub(super) fn any_of(terms: &[Term], scope: Scope) -> String {
     let terms: Vec<String> = terms.iter().map(|t| t.fts5(scope)).collect();
-    terms.join(" AND ")
+    terms.join(" OR ")
 }
 
 /// Where the terms are in `text`, in order and without overlap.
@@ -425,6 +490,7 @@ mod tests {
     /// The words of each term, `"…"` for a phrase, `*` for a prefix.
     fn terms(query: &str, prefix: bool) -> Vec<String> {
         parse_query(query, prefix)
+            .terms
             .into_iter()
             .map(|t| {
                 let quote = if t.phrase { "\"" } else { "" };
@@ -459,6 +525,42 @@ mod tests {
     }
 
     #[test]
+    fn operators_are_read_where_they_mean_something() {
+        for (input, found, excluded) in [
+            ("a -b", vec!["a"], vec!["b"]),
+            ("-b a -\"c d\" -“e f”", vec!["a"], vec!["b", "c d", "e f"]),
+            ("a - b --c -- d-e", vec!["a", "b", "c", "d e"], vec![]),
+            ("-", vec![], vec![]),
+            ("a OR b OR c d", vec!["a", "|b", "|c", "d"], vec![]),
+            ("a OR \"b c\"", vec!["a", "|b c"], vec![]),
+            // Nothing on one side: a word.
+            ("OR a", vec!["or", "a"], vec![]),
+            ("a OR", vec!["a", "or"], vec![]),
+            ("a or b", vec!["a", "or", "b"], vec![]),
+            ("a \"OR\" b", vec!["a", "or", "b"], vec![]),
+            ("a OR OR b", vec!["a", "|or", "b"], vec![]),
+            ("a OR -b c", vec!["a", "|c"], vec!["b"]),
+            ("a OR - b", vec!["a", "|b"], vec![]),
+            (
+                "« a b » “c d” „e f“ «g",
+                vec!["a b", "c d", "e f", "g"],
+                vec![],
+            ),
+            ("\"a “b” c\"", vec!["a b c"], vec![]),
+        ] {
+            let query = parse_query(input, false);
+            let show = |terms: &[Term]| -> Vec<String> {
+                let or = |t: &Term| if t.or { "|" } else { "" };
+                (terms.iter())
+                    .map(|t| or(t).to_string() + &t.words.join(" "))
+                    .collect()
+            };
+            assert_eq!(show(&query.terms), found, "{input:?}");
+            assert_eq!(show(&query.excluded), excluded, "{input:?}");
+        }
+    }
+
+    #[test]
     fn articles_are_cut_from_words_only() {
         for (input, expected) in [
             ("l'équipe d’Alice", vec!["equipe", "alice"]),
@@ -482,7 +584,7 @@ mod tests {
     fn terms_are_found_where_they_are() {
         let at = |query: &str, text: &str| -> Vec<String> {
             let chars: Vec<char> = text.chars().collect();
-            find(&parse_query(query, true), text)
+            find(&parse_query(query, true).terms, text)
                 .iter()
                 .map(|s| chars[s.start..s.end].iter().collect())
                 .collect()

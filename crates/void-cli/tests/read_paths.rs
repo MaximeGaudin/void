@@ -262,6 +262,10 @@ fn search_filters_work_without_a_query() {
         (&["--from-me"], &[]),
         (&["--file-name", "x.pdf"], &[]),
         (&["zebra", "--prefix", "--sort", "date"], &["m1"]),
+        (&["plans OR deploy", "--sort", "date"], &["m2", "m1"]),
+        (&["plans OR deploy -quokka"], &["m1"]),
+        // Only what to exclude: `--` tells it from an option.
+        (&["--", "-quokka"], &["m1"]),
         // A blank query alone finds nothing, as before.
         (&[""], &[]),
     ] {
