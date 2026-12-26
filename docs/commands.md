@@ -226,13 +226,14 @@ Answering does not archive what you answer: run `void archive` after `void reply
 
 - Case, accents, ligatures and HTML entities do not matter: `ete` finds `Été`, `oeuf` finds `œuf`, `R&D` finds the `R&amp;D` that Slack stores. Chinese, Japanese, Korean and Thai words are found inside a sentence, and emoji can be searched.
 - Plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`. Messages with the word as you typed it come first. A word of less than 4 letters, a number, a phrase between quotes, and the last word with `--prefix` stay exact.
+- Words that say nothing alone, in English and in French (`the`, `of`, `when`, `de`, `avec`...), are not required when the query has another one: `the budget of the kitchen` asks for `budget` and `kitchen`. They count between quotes, and in capitals: `IT support`.
 - A word that is in no message is replaced by the closest ones (one letter wrong, two in a word of 8 letters or more), and `corrections` says so next to `data`: `[{"typed": "inferance", "used": ["inference"]}]`. A word that exists is never replaced, nor what stays exact.
 - The name of a person, a user group or a channel finds the messages that [mention](#mentions) them, on Slack, WhatsApp and Telegram, when void knows the name.
 - An elided article is left out: `l'équipe` finds `une équipe`.
 - The name of a conversation may only start with the word: `gen` finds `general`.
 - A word with an `@` or a digit is also searched in the sender's address or ID: `alice@example.com`, `@example.com`, `33612345678`, `U0123ABC`.
 - Other spellings are found: `e-mail` and `email`, `follow-up` and `followup`, and a phone number however it is written (`0612345678`, `+33 6 12 34 56 78`).
-- When nothing has every word, `partial` is `true` and the results are those that have at least half of them, the most first: a question such as `when is the budget meeting with aubin` finds "the budget meeting is on friday". Words such as "when" or "the" do not count. What is excluded stays out.
+- When nothing has every word, `partial` is `true` and the results are those that have at least half of them, the most first: a question such as `when is the budget meeting with aubin` finds "the budget meeting is on friday". What is excluded stays out.
 - Any other punctuation is ignored.
 
 | In a query | Meaning |

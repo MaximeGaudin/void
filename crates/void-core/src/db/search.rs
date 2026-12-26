@@ -576,9 +576,9 @@ fn add_query(f: &mut Filter, query: &Query, ranked: bool) -> String {
     } else {
         "SELECT NULL WHERE 0".to_string()
     };
-    let side_by_side = match search_text::side_by_side(terms) {
+    let side_by_side = match &query.side_by_side {
         Some(near) => {
-            let near = f.param(near);
+            let near = f.param(near.clone());
             format!("SELECT rowid FROM search_index WHERE search_index MATCH {near}")
         }
         None => "SELECT NULL WHERE 0".to_string(),
