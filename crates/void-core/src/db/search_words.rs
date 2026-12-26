@@ -38,24 +38,23 @@ fn open_vocabulary(conn: &Connection) -> Result<(), DbError> {
 pub(super) fn add_forms(conn: &Connection, terms: &mut [Term]) -> Result<(), DbError> {
     let stemmers = [Algorithm::English, Algorithm::French].map(Stemmer::create);
     for term in terms {
-        let Some(word) = inflected(term) else {
-            continue;
-        };
-        open_vocabulary(conn)?;
-        let start: String = word.chars().take(SAME_START).collect();
-        let stems = stemmers.each_ref().map(|s| s.stem(word).into_owned());
-        let mut stmt = conn.prepare_cached(
-            "SELECT term FROM temp.search_vocabulary WHERE term >= ?1 AND term < ?2",
-        )?;
-        let words = stmt.query_map(params![start, format!("{start}\u{10ffff}")], |row| {
-            row.get::<_, String>(0)
-        })?;
         let mut forms = Vec::new();
-        for other in words {
-            let other = other?;
-            let same = (stemmers.iter().zip(&stems)).any(|(s, stem)| s.stem(&other) == *stem);
-            if same && other != *word && other.chars().all(char::is_alphabetic) {
-                forms.push(other);
+        for word in inflected(term).into_iter().chain(joined(term)) {
+            open_vocabulary(conn)?;
+            let start: String = word.chars().take(SAME_START).collect();
+            let stems = stemmers.each_ref().map(|s| s.stem(word).into_owned());
+            let mut stmt = conn.prepare_cached(
+                "SELECT term FROM temp.search_vocabulary WHERE term >= ?1 AND term < ?2",
+            )?;
+            let words = stmt.query_map(params![start, format!("{start}\u{10ffff}")], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for other in words {
+                let other = other?;
+                let same = (stemmers.iter().zip(&stems)).any(|(s, stem)| s.stem(&other) == *stem);
+                if same && other != *word && other.chars().all(char::is_alphabetic) {
+                    forms.push(other);
+                }
             }
         }
         forms.sort();
@@ -63,6 +62,15 @@ pub(super) fn add_forms(conn: &Connection, terms: &mut [Term]) -> Result<(), DbE
         term.forms = forms;
     }
     Ok(())
+}
+
+/// The compounds of the term written in one word, `email` for `e-mail`: they
+/// have other forms too.
+fn joined(term: &Term) -> impl Iterator<Item = &String> {
+    let exact = term.phrase || term.prefix;
+    (term.variants.iter()).filter(move |v| {
+        !exact && v.chars().count() >= MIN_FORM && v.chars().all(char::is_alphabetic)
+    })
 }
 
 /// Most people, groups and channels looked for under one word.

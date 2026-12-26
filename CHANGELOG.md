@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search** — plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`, after the messages that have the word as typed. `l'équipe` finds `une équipe`. A phrase between quotes stays exact (#271).
 - **Search** — a word with a typing mistake, which no message has, is replaced by the closest ones, and `corrections` in the answer says which (#272).
 - **Search** — `--sort oldest` (#274).
+- **Search** — `--to` keeps what was sent to someone: the recipients of an email, or your messages in a private conversation (#285).
 
 ### Changed
 
@@ -28,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search** — curly quotes and « » make a phrase, `-word` and `-"a phrase"` exclude, and `OR` accepts either side. `-word` used to find the messages **with** the word (#273).
 - **Search** — `snippet` shows the part of the text with the most words of the query, not the first word found (#275).
 - **Search** — calendar events are found, by title, description, place, calendar and people invited. They are in `events`, next to `data` (#283).
+- **Search** — the emails you sent are found by the name or address of their recipients (#285).
+- **Search** — `e-mail` finds `email`, `follow-up` finds `followup`, and the other way round. A phone number is found however it is written (#286).
 - **Inbox** — a message you send, from void or another device, no longer brings an archived conversation back in the inbox, nor cancels a snooze or an archive that waits, on every connector but Gmail, whose inbox stays the one of Gmail (#266). It is stored as archived, unless a message of someone else is in the inbox in the same group. Notes to yourself (Slack, WhatsApp, Telegram) still arrive in the inbox. Your own messages that were alone in the inbox are archived once, the next time `void sync` starts.
 
 ## [1.7.0] - 2026-12-24

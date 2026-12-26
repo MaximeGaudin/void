@@ -53,6 +53,9 @@ pub struct SearchFilter<'a> {
     /// Name, address or id of the sender, without regard to case and accents.
     pub from: Option<&'a str>,
     pub from_me: bool,
+    /// Name, address or id of a recipient: of an email, or the other person of
+    /// a private conversation, for the messages of the user.
+    pub to: Option<&'a str>,
     pub conversation_id: Option<&'a str>,
     /// Bounds on the date of the message, both inclusive (Unix time).
     pub since: Option<i64>,
@@ -80,6 +83,8 @@ pub enum Matched {
     File,
     /// Only in the name or the address of the sender.
     Sender,
+    /// Only in the name or the address of someone the user sent it to.
+    Recipient,
     /// Only in the name of the conversation.
     Conversation,
 }
@@ -162,6 +167,18 @@ fn add_filters(f: &mut Filter, conn: &Connection, filter: &SearchFilter) -> Resu
             " AND ({words} OR void_is_address(m.sender, {address}))"
         ));
     }
+    if let Some(to) = filter.to {
+        let to = search_text::fold(to.trim());
+        let words = f.contains_all("c.name", to.split_whitespace());
+        let person = f.param(to);
+        f.raw(&format!(
+            " AND (void_sent_to(m.metadata, {person})
+                   OR (m.is_from_me = 1 AND EXISTS (
+                       SELECT 1 FROM conversations c
+                       WHERE c.id = m.conversation_id AND c.kind = 'dm'
+                         AND ({words} OR void_is_address(c.external_id, {person})))))"
+        ));
+    }
     for has in &filter.has {
         f.raw(match has {
             Attached::File => " AND void_has_file(m.media_type, m.metadata, 0)",
@@ -192,6 +209,11 @@ fn place(message: &Message, terms: &[Term]) -> Matched {
         || search_text::names_address(terms, &message.sender)
     {
         Matched::Sender
+    } else if message.is_from_me == Some(true) && {
+        let sent_to = search_text::recipients(metadata);
+        has(&search_text::names_of(&sent_to)) || search_text::names_address(terms, &sent_to)
+    } {
+        Matched::Recipient
     } else {
         Matched::Conversation
     }
@@ -217,6 +239,7 @@ impl Database {
             return Ok(SearchResults::default());
         }
         search_words::add_names(&conn, &mut query.terms)?;
+        search_words::add_names(&conn, &mut query.excluded)?;
         search_words::add_forms(&conn, &mut query.terms)?;
         let corrections = search_words::correct(&conn, &mut query.terms)?;
         let terms = &query.terms;
@@ -343,9 +366,9 @@ impl Database {
 }
 
 /// Weight of each column of the index in the score: body, subject, sender,
-/// address, conversation, files. The conversation's name is on each of its
+/// address, conversation, files, recipients, variants. The conversation's name is on each of its
 /// messages, and says little of any of them.
-const WEIGHTS: &str = "1.0, 3.0, 1.5, 1.0, 0.1, 1.5";
+const WEIGHTS: &str = "1.0, 3.0, 1.5, 1.0, 0.1, 1.5, 1.0, 1.0";
 
 /// The best match first: what is said before where it is said, the words as
 /// typed before their other forms, then the score. FTS5 gives a better match a
