@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search** — the name of a person, a user group or a channel finds the messages that mention them, on Slack, WhatsApp and Telegram (#270).
 - **Search** — curly quotes and « » make a phrase, `-word` and `-"a phrase"` exclude, and `OR` accepts either side. `-word` used to find the messages **with** the word (#273).
 - **Search** — `snippet` shows the part of the text with the most words of the query, not the first word found (#275).
+- **Search** — calendar events are found, by title, description, place, calendar and people invited. They are in `events`, next to `data` (#283).
 - **Inbox** — a message you send, from void or another device, no longer brings an archived conversation back in the inbox, nor cancels a snooze or an archive that waits, on every connector but Gmail, whose inbox stays the one of Gmail (#266). It is stored as archived, unless a message of someone else is in the inbox in the same group. Notes to yourself (Slack, WhatsApp, Telegram) still arrive in the inbox. Your own messages that were alone in the inbox are archived once, the next time `void sync` starts.
 
 ## [1.7.0] - 2026-12-24

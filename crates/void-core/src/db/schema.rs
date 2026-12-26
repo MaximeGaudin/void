@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 26;
+pub const SCHEMA_VERSION: i32 = 27;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -43,6 +43,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v24,
     migrate_v25,
     migrate_v26,
+    migrate_v27,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -699,5 +700,12 @@ fn migrate_v26(conn: &Connection) -> Result<(), DbError> {
     )?;
     super::search_index::create(conn)?;
     conn.execute_batch("INSERT INTO schema_version (version) VALUES (26);")?;
+    Ok(())
+}
+
+fn migrate_v27(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v27: search index of the calendar events");
+    super::search_events::create(conn)?;
+    conn.execute_batch("INSERT INTO schema_version (version) VALUES (27);")?;
     Ok(())
 }

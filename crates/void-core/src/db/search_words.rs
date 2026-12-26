@@ -15,12 +15,17 @@ const MIN_FORM: usize = 4;
 /// Forms of a word start with the same letters.
 const SAME_START: usize = 3;
 
-/// The words of the index, as a table. It belongs to the handle: a read-only
+/// The words of both indexes, as a table; one that is in both comes twice. It belongs to the handle: a read-only
 /// store has it too.
 fn open_vocabulary(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.search_vocabulary
-         USING fts5vocab(main, search_index, row)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.search_message_words
+         USING fts5vocab(main, search_index, row);
+         CREATE VIRTUAL TABLE IF NOT EXISTS temp.search_event_words
+         USING fts5vocab(main, search_events_index, row);
+         CREATE TEMP VIEW IF NOT EXISTS search_vocabulary AS
+         SELECT term, doc FROM temp.search_message_words
+         UNION ALL SELECT term, doc FROM temp.search_event_words",
     )?;
     Ok(())
 }
@@ -53,6 +58,8 @@ pub(super) fn add_forms(conn: &Connection, terms: &mut [Term]) -> Result<(), DbE
                 forms.push(other);
             }
         }
+        forms.sort();
+        forms.dedup();
         term.forms = forms;
     }
     Ok(())
@@ -172,7 +179,7 @@ const MAX_CORRECTIONS: usize = 3;
 /// Closest words tried, when the messages that have them are not visible.
 const MAX_TRIED: usize = 20;
 
-/// Replace each word that no message has by the closest ones that some have.
+/// Replace each word that no message nor event has by the closest ones that some have.
 /// A word is never replaced when it exists, whatever the filters keep.
 pub(super) fn correct(conn: &Connection, terms: &mut [Term]) -> Result<Vec<Correction>, DbError> {
     let mut corrections = Vec::new();
@@ -216,13 +223,16 @@ pub(super) fn correct(conn: &Connection, terms: &mut [Term]) -> Result<Vec<Corre
     Ok(corrections)
 }
 
-/// Whether the term finds a message that this handle may read.
+/// Whether the term finds a message or an event that this handle may read.
 fn is_visible(conn: &Connection, term: &Term) -> Result<bool, DbError> {
     let mut stmt = conn.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM messages WHERE rowid IN
-             (SELECT rowid FROM search_index WHERE search_index MATCH ?1))",
+             (SELECT rowid FROM search_index WHERE search_index MATCH ?1))
+         OR EXISTS (SELECT 1 FROM events WHERE rowid IN
+             (SELECT rowid FROM search_events_index WHERE search_events_index MATCH ?2))",
     )?;
-    Ok(stmt.query_row([term.fts5(Scope::All)], |row| row.get(0))?)
+    let queries = [term.fts5(Scope::All), term.fts5(Scope::Event)];
+    Ok(stmt.query_row(queries, |row| row.get(0))?)
 }
 
 /// The words of the index with the fewest letters added, removed, replaced or
@@ -250,8 +260,13 @@ fn close_words(conn: &Connection, typed: &str) -> Result<Vec<String>, DbError> {
     }
     close.sort();
     let least = close.first().map_or(0, |c| c.0);
-    let words = close.into_iter().take_while(|c| c.0 == least);
-    Ok(words.map(|c| c.2).take(MAX_TRIED).collect())
+    let mut words: Vec<String> = Vec::new();
+    for (_, _, word) in close.into_iter().take_while(|c| c.0 == least) {
+        if words.len() < MAX_TRIED && !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    Ok(words)
 }
 
 /// The word of the term, when it may have other forms: neither a phrase, a

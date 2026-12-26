@@ -338,6 +338,45 @@ fn search_looks_in_every_place_at_once() {
 }
 
 #[test]
+fn search_gives_the_events_apart() {
+    let sb = SeededStore::new();
+    sb.db()
+        .upsert_event(&void_core::models::CalendarEvent {
+            id: "e1".into(),
+            connection_id: "cal".into(),
+            connector: "calendar".into(),
+            external_id: "e1".into(),
+            title: "Lunch with Bob".into(),
+            description: None,
+            location: None,
+            start_at: 1_700_000_000,
+            end_at: 1_700_003_600,
+            all_day: false,
+            attendees: None,
+            status: None,
+            calendar_name: None,
+            meet_link: None,
+            metadata: None,
+        })
+        .unwrap();
+    for (args, messages, events) in [
+        (&["lunch"][..], 1, 1),
+        (&["lunch", "--connector", "calendar"], 0, 1),
+        (&["lunch", "--connector", "slack"], 1, 0),
+        (&["lunch", "--inbox"], 1, 0),
+        (&["--inbox"], 2, 0),
+        (&[""], 0, 0),
+    ] {
+        let json = search_json(&sb, args);
+        assert_eq!(json["pagination"]["total_elements"], messages, "{args:?}");
+        assert_eq!(json["events"]["total_elements"], events, "{args:?}");
+        assert_eq!(json["events"]["data"].as_array().unwrap().len(), events);
+    }
+    let json = search_json(&sb, &["lunch"]);
+    assert_eq!(json["events"]["data"][0]["title"], "Lunch with Bob");
+}
+
+#[test]
 fn search_says_which_words_it_corrected() {
     let sb = SeededStore::new();
     let json = search_json(&sb, &["zebrafihs lunch"]);

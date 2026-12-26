@@ -488,6 +488,7 @@ pub fn search(
                 let meta = build_meta(query.page, query.size, 0);
                 let mut value = json_wrap_paginated(Vec::<Value>::new(), meta);
                 value["corrections"] = json!([]);
+                value["events"] = json!({ "data": [], "total_elements": 0 });
                 return Ok(value);
             }
             Some(_) => {}
@@ -549,6 +550,11 @@ pub fn search(
     let meta = build_meta(query.page, query.size, results.total);
     let mut value = json_wrap_paginated(&rows, meta);
     value["corrections"] = json!(results.corrections);
+    // Apart from the messages: an event has other fields.
+    value["events"] = json!({
+        "data": results.events,
+        "total_elements": results.total_events,
+    });
     Ok(value)
 }
 
