@@ -249,7 +249,9 @@ Filters combine: a message must meet all of them. The query is optional when the
 | `--kind dm\|group\|channel\|thread\|self` | of this kind of conversation |
 | `--connector`, `--connection`, `--include-muted` | see [Common read flags](#common-read-flags) |
 
-`--sort relevance` (default with a query) puts the best matches first, then the matches on the name of the conversation. `--sort date` (default without a query) puts the newest first. With `--prefix`, the last word of the query may be the start of a longer one, to search while the user types: `void search "invo" --prefix` finds `invoice`. A phrase between quotes stays exact.
+`--sort relevance` (default with a query) puts the best matches first: the matches in the message before those on the name of its conversation only, the words as typed before their other forms, then the messages where the words are frequent, in the subject or side by side. Between similar matches, the recent one comes first. `--sort date` (default without a query) puts the newest first, `--sort oldest` the oldest.
+
+With `--prefix`, the last word of the query may be the start of a longer one, to search while the user types: `void search "invo" --prefix` finds `invoice`. A phrase between quotes stays exact.
 
 ```bash
 void search --from alice --has file --file-name pdf --since 2026-03-01 --until 2026-03-31

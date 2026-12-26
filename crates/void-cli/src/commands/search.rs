@@ -40,6 +40,7 @@ pub enum KindArg {
 pub enum SortArg {
     Relevance,
     Date,
+    Oldest,
 }
 
 /// `void search` parameters, also the MCP `search` tool's.
@@ -91,7 +92,7 @@ pub struct SearchArgs {
     /// In a conversation of this kind
     #[arg(long, value_enum)]
     pub kind: Option<KindArg>,
-    /// Best match first, or newest first (default: relevance with a query, else date)
+    /// Best match, newest (date) or oldest first (default: relevance with a query, else date)
     #[arg(long, value_enum)]
     pub sort: Option<SortArg>,
     /// Maximum number of results to return
@@ -152,6 +153,7 @@ impl SearchArgs {
             sort: self.sort.map(|s| match s {
                 SortArg::Relevance => SearchSort::Relevance,
                 SortArg::Date => SearchSort::Date,
+                SortArg::Oldest => SearchSort::Oldest,
             }),
             size: self.size,
             page: self.page,
