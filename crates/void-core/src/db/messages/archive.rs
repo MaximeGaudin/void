@@ -4,7 +4,7 @@ use tracing::debug;
 
 use super::super::filter::Filter;
 use super::super::row;
-use crate::db::Database;
+use crate::db::{identity, Database};
 use crate::error::DbError;
 use crate::models::{is_deleted, Message, Snooze};
 use crate::reactions::ReactionChange;
@@ -13,6 +13,43 @@ use crate::reactions::ReactionChange;
 /// unarchiving one of them restores the same ones.
 fn new_batch_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// `sync_state` key of a connection whose stored messages went through
+/// [`Database::file_own_messages`].
+const OWN_FILED_KEY: &str = "own_messages_filed";
+
+/// Whether a message is the user's, and so does not ask for their attention.
+/// A note to self does: it is a reminder. Nor does it apply to Gmail, whose
+/// inbox is the one of the service.
+pub(super) fn is_own_to_file(
+    conn: &Connection,
+    msg: &Message,
+    is_from_me: Option<bool>,
+) -> Result<bool, DbError> {
+    Ok(is_from_me == Some(true)
+        && msg.connector != "gmail"
+        && identity::is_self_chat(conn, &msg.conversation_id)? != Some(true))
+}
+
+/// SQL condition: a message of someone else is in the inbox, in the context
+/// group `context` (an SQL expression). A message without context is archived
+/// alone, so nothing waits next to it.
+fn others_wait_clause(context: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM main.messages o
+                 WHERE o.context_id = {context} AND o.is_archived = 0
+                   AND o.is_from_me IS NOT 1 AND {})",
+        row::not_deleted("o")
+    )
+}
+
+/// Whether the inbox holds a message of someone else in the group of `msg`.
+/// `void archive` on that one then takes `msg` along.
+pub(super) fn others_wait(conn: &Connection, msg: &Message) -> Result<bool, DbError> {
+    Ok(conn
+        .prepare_cached(&format!("SELECT {}", others_wait_clause("?1")))?
+        .query_row(params![msg.context_id], |row| row.get(0))?)
 }
 
 fn bulk_archive_before_in_tx(
@@ -186,6 +223,48 @@ impl Database {
         let guard = self.conn()?;
         let conn: &Connection = &guard;
         super::super::in_immediate_tx(conn, |conn| unarchive_with_context_in_tx(conn, id))
+    }
+
+    /// Archive, once per connection, the user's own messages that earlier
+    /// versions left in the inbox with no message of someone else next to them.
+    /// One that the user put back there (`unarchive`, or the end of a snooze)
+    /// stays: it has an `archive_batch`. So does one in a chat that may be the
+    /// notes to self. Returns the number archived.
+    pub fn file_own_messages(&self, connection_id: &str) -> Result<usize, DbError> {
+        super::super::in_immediate_tx(&*self.conn()?, |conn| {
+            let first = conn.execute(
+                "INSERT INTO main.sync_state (connection_id, key, value) VALUES (?1, ?2, '1')
+                 ON CONFLICT(connection_id, key) DO NOTHING",
+                params![connection_id, OWN_FILED_KEY],
+            )?;
+            if first == 0 {
+                return Ok(0);
+            }
+            let alone = format!(
+                "connection_id = ?1 AND connector != 'gmail' AND is_archived = 0
+                 AND is_from_me = 1 AND archive_batch IS NULL AND NOT {}",
+                others_wait_clause("messages.context_id")
+            );
+            let conversations = conn
+                .prepare(&format!(
+                    "SELECT DISTINCT conversation_id FROM main.messages WHERE {alone}"
+                ))?
+                .query_map(params![connection_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut filed = 0;
+            for id in conversations {
+                if identity::is_self_chat(conn, &id)? == Some(false) {
+                    filed += conn
+                        .prepare_cached(&format!(
+                            "UPDATE main.messages SET is_archived = 1
+                             WHERE conversation_id = ?2 AND {alone}"
+                        ))?
+                        .execute(params![connection_id, id])?;
+                }
+            }
+            debug!(connection_id, filed, "archived the user's own messages");
+            Ok(filed)
+        })
     }
 
     /// Archive one message, without its context group. Returns whether it was

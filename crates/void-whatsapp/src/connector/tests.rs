@@ -1376,7 +1376,7 @@ fn sent_message_is_stored_in_its_conversation() {
     assert_eq!(stored.sender, "94004066660357@lid");
     assert_eq!(stored.body.as_deref(), Some("diagnostic"));
     assert!(stored.reply_to_id.is_none());
-    assert!(!stored.is_archived);
+    assert!(stored.is_archived, "it must not enter the inbox");
     assert!(stored.timestamp > 1_000);
 
     // The contact's name is kept, only the activity time moves.
