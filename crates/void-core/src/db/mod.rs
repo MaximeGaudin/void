@@ -27,6 +27,7 @@ mod scope;
 mod search;
 mod search_index;
 mod search_text;
+mod search_words;
 mod snooze;
 
 use std::path::Path;

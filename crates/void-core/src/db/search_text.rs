@@ -171,6 +171,19 @@ pub(super) struct Term {
     /// Any other word is not, or `gmail` would find everyone who has an address
     /// there.
     pub address: bool,
+    /// Other forms of the only word: see `search_words::add_forms`.
+    pub forms: Vec<String>,
+}
+
+/// What FTS5 is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    /// Everything that answers the query.
+    All,
+    /// Without the names of the conversations.
+    Said,
+    /// Without the other forms of the words.
+    Typed,
 }
 
 /// Split a query into words and `"exact phrases"`. A phrase starts at the
@@ -193,6 +206,7 @@ pub(super) fn parse_query(query: &str, prefix: bool) -> Vec<Term> {
             }
         };
         rest = after.trim_start();
+        let text = if phrase { text } else { without_elision(text) };
         let words: Vec<String> = words(text).into_iter().map(|w| w.text).collect();
         if !words.is_empty() {
             terms.push(Term {
@@ -200,10 +214,27 @@ pub(super) fn parse_query(query: &str, prefix: bool) -> Vec<Term> {
                 phrase,
                 prefix: prefix && !phrase && rest.is_empty(),
                 address: text.contains('@') || text.contains(|c: char| c.is_ascii_digit()),
+                forms: Vec::new(),
             });
         }
     }
     terms
+}
+
+/// `l'équipe` without its article: `équipe`.
+fn without_elision(word: &str) -> &str {
+    const ELIDED: &[&str] = &[
+        "l", "d", "j", "m", "t", "s", "n", "c", "qu", "jusqu", "lorsqu", "puisqu",
+    ];
+    match word.split_once(['\'', '\u{2019}', '\u{2bc}']) {
+        Some((article, rest))
+            if rest.starts_with(char::is_alphabetic)
+                && ELIDED.iter().any(|e| article.eq_ignore_ascii_case(e)) =>
+        {
+            rest
+        }
+        _ => word,
+    }
 }
 
 /// Shortest word searched as the start of a word in the names of conversations.
@@ -214,15 +245,21 @@ impl Term {
     /// (see [`words`]), so nothing in it is read as an operator.
     ///
     /// The name of a conversation may start with the word: `gen` finds
-    /// `general`. `said` leaves that name out.
-    fn fts5(&self, said: bool) -> String {
+    /// `general`.
+    fn fts5(&self, scope: Scope) -> String {
         let text = self.words.join(" ");
         let star = if self.prefix { " *" } else { "" };
-        let mut places = vec![format!("{{body subject sender files}} : \"{text}\"{star}")];
+        let mut accepted = format!("\"{text}\"{star}");
+        if scope != Scope::Typed {
+            for form in &self.forms {
+                accepted.push_str(&format!(" OR \"{form}\""));
+            }
+        }
+        let mut places = vec![format!("{{body subject sender files}} : ({accepted})")];
         if self.address {
             places.push(format!("address : \"{text}\"{star}"));
         }
-        if !said {
+        if scope != Scope::Said {
             let long = self.words.last().map_or(0, |w| w.chars().count()) >= MIN_NAME_PREFIX;
             let star = if self.prefix || (long && !self.phrase) {
                 " *"
@@ -230,6 +267,9 @@ impl Term {
                 ""
             };
             places.push(format!("conversation : \"{text}\"{star}"));
+            if scope == Scope::All && !self.forms.is_empty() {
+                places.push(format!("conversation : ({accepted})"));
+            }
         }
         format!("({})", places.join(" OR "))
     }
@@ -240,6 +280,9 @@ impl Term {
         let Some((last, first)) = self.words.split_last() else {
             return 0;
         };
+        if words.first().is_some_and(|w| self.forms.contains(&w.text)) {
+            return 1;
+        }
         let Some(there) = words.get(..self.words.len()) else {
             return 0;
         };
@@ -255,9 +298,9 @@ impl Term {
 }
 
 /// The FTS5 expression of these terms: all of them must be found, each one in
-/// any place. With `said`, the name of the conversation is not one.
-pub(super) fn fts5_query(terms: &[Term], said: bool) -> String {
-    let terms: Vec<String> = terms.iter().map(|t| t.fts5(said)).collect();
+/// any place of `scope`.
+pub(super) fn fts5_query(terms: &[Term], scope: Scope) -> String {
+    let terms: Vec<String> = terms.iter().map(|t| t.fts5(scope)).collect();
     terms.join(" AND ")
 }
 
@@ -383,6 +426,18 @@ mod tests {
             (r#""weekly report"#, vec!["weekly", "report"]),
             (r#"5"x7" print"#, vec!["5 x7", "print"]),
             (r#""" x"#, vec!["x"]),
+        ] {
+            assert_eq!(terms(input, false), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn articles_are_cut_from_words_only() {
+        for (input, expected) in [
+            ("l'équipe d’Alice", vec!["equipe", "alice"]),
+            ("QU'elle", vec!["elle"]),
+            (r#""l'équipe""#, vec!["\"l equipe\""]),
+            ("o'brien it's l' 'l", vec!["o brien", "it s", "l", "l"]),
         ] {
             assert_eq!(terms(input, false), expected, "{input:?}");
         }
