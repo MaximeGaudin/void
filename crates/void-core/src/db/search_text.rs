@@ -246,6 +246,9 @@ pub(super) struct Term {
     pub address: bool,
     /// Other forms of the only word: see `search_words::add_forms`.
     pub forms: Vec<String>,
+    /// Words and expressions that mean the same: see
+    /// `search_words::add_synonyms`.
+    pub synonyms: Vec<Vec<String>>,
     /// How texts write those whose name has the term: see
     /// `search_words::add_names`.
     pub ids: Vec<Vec<String>>,
@@ -266,7 +269,7 @@ pub(super) enum Scope {
     All,
     /// Without the names of the conversations.
     Said,
-    /// Without the other forms of the words.
+    /// Without the other forms of the words, nor the synonyms.
     Typed,
     /// Only the names of the senders.
     Sender,
@@ -496,6 +499,7 @@ impl Term {
             prefix: false,
             address: text.contains('@') || text.contains(|c: char| c.is_ascii_digit()),
             forms: Vec::new(),
+            synonyms: Vec::new(),
             ids: Vec::new(),
             variants: Vec::new(),
             quoted: false,
@@ -519,6 +523,9 @@ impl Term {
         if !matches!(scope, Scope::Typed | Scope::EventTyped) {
             for form in &self.forms {
                 accepted.push_str(&format!(" OR \"{form}\""));
+            }
+            for synonym in &self.synonyms {
+                accepted.push_str(&format!(" OR \"{}\"", synonym.join(" ")));
             }
         }
         if matches!(scope, Scope::Event | Scope::EventTyped) {
@@ -554,7 +561,7 @@ impl Term {
                 ""
             };
             places.push(format!("conversation : \"{text}\"{star}"));
-            if scope == Scope::All && !self.forms.is_empty() {
+            if scope == Scope::All && !(self.forms.is_empty() && self.synonyms.is_empty()) {
                 places.push(format!("conversation : ({accepted})"));
             }
         }
@@ -644,7 +651,8 @@ impl<'a> Matcher<'a> {
         };
         for (term, t) in terms.into_iter().enumerate() {
             let one_word = t.forms.iter().chain(&t.variants).map(std::slice::from_ref);
-            let others = one_word.chain(t.ids.iter().map(Vec::as_slice));
+            let phrases = t.ids.iter().chain(&t.synonyms).map(Vec::as_slice);
+            let others = one_word.chain(phrases);
             for (words, prefix) in others.map(|w| (w, false)).chain([(&t.words[..], t.prefix)]) {
                 let Some(first) = words.first() else {
                     continue;

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search** — a word with a typing mistake, which no message has, is replaced by the closest ones, and `corrections` in the answer says which (#272).
 - **Search** — `--sort oldest` (#274).
 - **Search** — when nothing has every word of the query, the messages and events that have most of them are given, with `partial: true` (#287).
+- **Search** — common synonyms and acronyms, in English and in French: `CNI` finds `carte d'identité`, `RH` finds `ressources humaines`, `PR` finds `pull request`, `facture` finds `invoice` (#292).
 - **Search** — words such as `the` or `de` are not required when the query has another one, except between quotes or in capitals (`IT`) (#291).
 - **Search** — `--to` keeps what was sent to someone: the recipients of an email, or your messages in a private conversation (#285).
 
