@@ -145,6 +145,9 @@ impl TransportFactory for WebSocketTransportFactory {
 fn tls_connector() -> anyhow::Result<tokio_rustls::TlsConnector> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Deprecated for its lack of post-quantum algorithms. Kept: it is the TLS
+    // setup of wa-rs, and another one is to be tried on a real account first.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
