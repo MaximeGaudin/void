@@ -90,6 +90,22 @@ pub struct SearchHit {
     pub snippet: Option<Snippet>,
 }
 
+/// A word that no message has, and the words searched in its place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Correction {
+    pub typed: String,
+    pub used: Vec<String>,
+}
+
+/// One page of what a search found.
+#[derive(Debug, Clone, Default)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    /// How many messages there are in all the pages.
+    pub total: i64,
+    pub corrections: Vec<Correction>,
+}
+
 /// SQL condition: message `m` was written by the user (`db/identity.rs`). An
 /// unknown author is not the user.
 fn from_me_clause() -> &'static str {
@@ -176,26 +192,27 @@ fn place(message: &Message, terms: &[Term]) -> Matched {
 }
 
 impl Database {
-    /// Messages that meet every condition of `filter`, one page of them, and
-    /// how many there are in all.
+    /// Messages that meet every condition of `filter`.
     ///
     /// Every term of the query must be found, each one in any place: the text,
     /// the subject, the sender, the names of the attached files or that of the
-    /// conversation. "aubin budget" finds the budget in the DM with Aubin.
+    /// conversation. "aubin budget" finds the budget in the DM with Aubin. A
+    /// word that no message has is replaced by the closest ones.
     pub fn search(
         &self,
         filter: &SearchFilter,
         limit: i64,
         offset: i64,
-    ) -> Result<(Vec<SearchHit>, i64), DbError> {
+    ) -> Result<SearchResults, DbError> {
         let conn = self.conn()?;
         let mut terms = search_text::parse_query(filter.query, filter.prefix);
         if terms.is_empty() && !filter.query.trim().is_empty() {
             // Punctuation only: there is nothing to find.
-            return Ok((Vec::new(), 0));
+            return Ok(SearchResults::default());
         }
         search_words::add_names(&conn, &mut terms)?;
         search_words::add_forms(&conn, &mut terms)?;
+        let corrections = search_words::correct(&conn, &mut terms)?;
         let mut f = Filter::new();
         let cte = if terms.is_empty() {
             String::new()
@@ -248,7 +265,11 @@ impl Database {
             total,
             "search messages"
         );
-        Ok((hits, total))
+        Ok(SearchResults {
+            hits,
+            total,
+            corrections,
+        })
     }
 
     /// Test shorthand for [`Database::search`].
@@ -294,8 +315,9 @@ impl Database {
             dedup_context,
             ..Default::default()
         };
-        let (hits, total) = self.search(&filter, limit, offset)?;
-        Ok((hits.into_iter().map(|h| h.message).collect(), total))
+        let found = self.search(&filter, limit, offset)?;
+        let messages = found.hits.into_iter().map(|h| h.message).collect();
+        Ok((messages, found.total))
     }
 }
 
