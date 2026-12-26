@@ -5,7 +5,7 @@ use tracing::debug;
 
 use crate::error::DbError;
 
-pub const SCHEMA_VERSION: i32 = 25;
+pub const SCHEMA_VERSION: i32 = 26;
 
 /// One migration step: brings the schema from `version - 1` to `version`.
 type Migration = fn(&Connection) -> Result<(), DbError>;
@@ -42,6 +42,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     migrate_v23,
     migrate_v24,
     migrate_v25,
+    migrate_v26,
 ];
 
 fn read_version(conn: &Connection) -> Result<i32, DbError> {
@@ -73,6 +74,8 @@ pub fn run_migrations(conn: &Connection) -> Result<(), DbError> {
         return Ok(());
     }
 
+    // The index is filled and kept by functions of void.
+    super::search_text::register_functions(conn)?;
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let version = read_version(&tx)?;
     check_not_newer(version)?;
@@ -679,5 +682,22 @@ fn migrate_v25(conn: &Connection) -> Result<(), DbError> {
         INSERT INTO schema_version (version) VALUES (25);
     ",
     )?;
+    Ok(())
+}
+
+/// One index over all that a query searches, in place of the one over the text
+/// and the name of the sender.
+fn migrate_v26(conn: &Connection) -> Result<(), DbError> {
+    debug!("running migration v26: search index");
+    conn.execute_batch(
+        "
+        DROP TRIGGER IF EXISTS messages_ai;
+        DROP TRIGGER IF EXISTS messages_ad;
+        DROP TRIGGER IF EXISTS messages_au;
+        DROP TABLE IF EXISTS messages_fts;
+        ",
+    )?;
+    super::search_index::create(conn)?;
+    conn.execute_batch("INSERT INTO schema_version (version) VALUES (26);")?;
     Ok(())
 }

@@ -5295,6 +5295,7 @@ dependencies = [
  "chrono",
  "croner",
  "dirs",
+ "html-escape",
  "libc",
  "proptest",
  "regex",

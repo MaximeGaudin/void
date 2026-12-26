@@ -222,7 +222,12 @@ Answering does not archive what you answer: run `void archive` after `void reply
 
 ### Search
 
-`void search <query>` looks for messages that contain every word of the query, in the text or the name of the sender, and for the messages of conversations whose name contains every word. Case and accents do not matter. Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator.
+`void search <query>` looks for messages that contain every word of the query. Each word may be in a different place: the text, the subject of an email, the sender's name, the names of the attached files, or the name of the conversation. `void search "aubin budget"` finds the budget in the DM with Aubin.
+
+- Case, accents, ligatures and HTML entities do not matter: `ete` finds `Été`, `oeuf` finds `œuf`, `R&D` finds the `R&amp;D` that Slack stores. Chinese, Japanese, Korean and Thai words are found inside a sentence, and emoji can be searched.
+- The name of a conversation may only start with the word: `gen` finds `general`.
+- A word with an `@` or a digit is also searched in the sender's address or ID: `alice@example.com`, `@example.com`, `33612345678`, `U0123ABC`.
+- Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator, and punctuation is ignored.
 
 Filters combine: a message must meet all of them. The query is optional when there is at least one.
 
@@ -233,7 +238,7 @@ Filters combine: a message must meet all of them. The query is optional when the
 | `--conversation <id>` | of this conversation, even if it is muted |
 | `--since <date>`, `--until <date>` | of this period, both days included. See [Dates and times](#dates-and-times) |
 | `--has file\|image\|link` | with an attached file (images, audio and video too, not stickers), an attached image, or an `http(s)` link in the text. Several (`--has file,link`): all of them |
-| `--file-name <text>` | with an attached file whose name contains this text. The query itself does not search file names |
+| `--file-name <text>` | with an attached file whose name contains this text, even in the middle of a word |
 | `--archived`, `--inbox` | archived, or not archived |
 | `--kind dm\|group\|channel\|thread\|self` | of this kind of conversation |
 | `--connector`, `--connection`, `--include-muted` | see [Common read flags](#common-read-flags) |
@@ -247,7 +252,7 @@ void search invoice --conversation work-C0123ABC --sort date
 
 Each result is a message as in `void inbox`, plus:
 
-- `matched`: where the query was found. `"body"`, else `"sender"` (only in the sender's name), else `"conversation"` (only in the conversation's name). `null` without a query.
+- `matched`: the first place where a word of the query was found: `"body"`, else `"subject"`, `"file"` (the name of an attached file), `"sender"` (name or address), or `"conversation"` (its name). `null` without a query.
 - `snippet`: the text around the first match, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
 
 ```json

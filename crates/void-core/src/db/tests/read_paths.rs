@@ -154,7 +154,7 @@ fn vacuum_after_prune_keeps_rows_and_fts_consistent() {
     );
     db.conn()
         .unwrap()
-        .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
+        .execute_batch("INSERT INTO search_index(search_index) VALUES('integrity-check')")
         .unwrap();
 }
 

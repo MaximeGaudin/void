@@ -2,15 +2,12 @@
 //! and snippets. The functions registered here are called from the SQL of
 //! [`super::search`]; none of them writes or reaches outside its arguments.
 
-use std::collections::HashSet;
-
+use super::search_index::{self, words, Word};
+use crate::error::DbError;
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
-use unicode_normalization::UnicodeNormalization;
-
-use crate::error::DbError;
 
 /// Make the search functions available on a connection.
 pub(super) fn register_functions(conn: &Connection) -> Result<(), DbError> {
@@ -20,6 +17,19 @@ pub(super) fn register_functions(conn: &Connection) -> Result<(), DbError> {
     // void_fold(text): `text` without case and accents.
     conn.create_scalar_function("void_fold", 1, flags, |ctx| {
         Ok(text(ctx, 0).map(|t| fold(&t)))
+    })?;
+    // void_words(text), void_subject(metadata), void_files(media_type, metadata):
+    // the words the index holds for a text, the subject and the attached files.
+    conn.create_scalar_function("void_words", 1, flags, |ctx| {
+        Ok(text(ctx, 0).map(|t| search_index::indexed(&t)))
+    })?;
+    conn.create_scalar_function("void_subject", 1, flags, |ctx| {
+        Ok(subject(&json(text(ctx, 0))).map(search_index::indexed))
+    })?;
+    conn.create_scalar_function("void_files", 2, flags, |ctx| {
+        let (media, metadata) = (text(ctx, 0), json(text(ctx, 1)));
+        let names = file_names(media.as_deref(), &metadata);
+        Ok((!names.is_empty()).then(|| search_index::indexed(&names.join("\n"))))
     })?;
     // void_is_address(sender, folded): see `is_address`.
     conn.create_scalar_function("void_is_address", 2, flags, |ctx| {
@@ -56,17 +66,19 @@ fn json(metadata: Option<String>) -> Value {
         .unwrap_or_default()
 }
 
-/// `text` in lower case, without accents, for comparisons: `Éloïse` and
-/// `eloise` give the same result. Only the marks of Latin, Greek and Cyrillic
-/// letters are removed; those of other scripts change the word.
+/// `text` in its plain form, for comparisons: `Éloïse` and `eloise` give the
+/// same result. See [`search_index::fold_char`].
 pub(super) fn fold(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_ascii_lowercase();
+    let mut folded = String::with_capacity(text.len());
+    for c in text.chars() {
+        search_index::fold_char(c, &mut folded);
     }
-    text.nfkd()
-        .flat_map(char::to_lowercase)
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
-        .collect()
+    folded
+}
+
+/// The subject of an email.
+pub(super) fn subject(metadata: &Value) -> Option<&str> {
+    metadata.get("subject")?.as_str()
 }
 
 /// Whether `sender` is, or has as a whole part, the address or id `wanted`
@@ -130,7 +142,7 @@ fn has_file(media_type: Option<&str>, metadata: &Value, image_only: bool) -> boo
 }
 
 /// The names of the attached files, as each connector stores them.
-fn file_names<'a>(media_type: Option<&str>, metadata: &'a Value) -> Vec<&'a str> {
+pub(super) fn file_names<'a>(media_type: Option<&str>, metadata: &'a Value) -> Vec<&'a str> {
     files(media_type, metadata)
         .into_iter()
         .flat_map(|file| {
@@ -147,17 +159,25 @@ fn file_names<'a>(media_type: Option<&str>, metadata: &'a Value) -> Vec<&'a str>
 }
 
 /// One term of a query: a word, or the content of a pair of double quotes.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Term {
-    pub text: String,
+    /// The words to find side by side: `void-cli` is two.
+    pub words: Vec<String>,
+    /// Between quotes.
     pub phrase: bool,
+    /// The last word may be the start of a longer one.
+    pub prefix: bool,
+    /// Written like an address or an id: also searched in those of the senders.
+    /// Any other word is not, or `gmail` would find everyone who has an address
+    /// there.
+    pub address: bool,
 }
 
 /// Split a query into words and `"exact phrases"`. A phrase starts at the
-/// beginning of a word; any other double quote is an ordinary character.
-pub(super) fn parse_query(query: &str) -> Vec<Term> {
-    // SQLite ends an FTS5 expression at the first NUL.
-    let query = query.replace('\0', " ");
+/// beginning of a word; any other double quote is an ordinary character. What
+/// holds no word, such as a lone dash, is left out. With `prefix`, the last
+/// word may be the start of a longer one (a closed phrase stays exact).
+pub(super) fn parse_query(query: &str, prefix: bool) -> Vec<Term> {
     let mut terms = Vec::new();
     let mut rest = query.trim_start();
     while !rest.is_empty() {
@@ -172,32 +192,98 @@ pub(super) fn parse_query(query: &str) -> Vec<Term> {
                 (&rest[..end], false, &rest[end..])
             }
         };
-        terms.push(Term {
-            text: text.to_string(),
-            phrase,
-        });
         rest = after.trim_start();
+        let words: Vec<String> = words(text).into_iter().map(|w| w.text).collect();
+        if !words.is_empty() {
+            terms.push(Term {
+                words,
+                phrase,
+                prefix: prefix && !phrase && rest.is_empty(),
+                address: text.contains('@') || text.contains(|c: char| c.is_ascii_digit()),
+            });
+        }
     }
     terms
 }
 
-/// The FTS5 expression of these terms: all of them must be found. Each one is
-/// an FTS5 string, so nothing in it is read as an operator, a column or a
-/// wildcard. With `prefix`, the last word may be the start of a longer one (a
-/// closed phrase stays exact).
-pub(super) fn fts5_query(terms: &[Term], prefix: bool) -> String {
-    if terms.is_empty() {
-        return "\"\"".to_string();
+/// Shortest word searched as the start of a word in the names of conversations.
+const MIN_NAME_PREFIX: usize = 3;
+
+impl Term {
+    /// The FTS5 expression of the term. Its words only hold letters and digits
+    /// (see [`words`]), so nothing in it is read as an operator.
+    ///
+    /// The name of a conversation may start with the word: `gen` finds
+    /// `general`. `said` leaves that name out.
+    fn fts5(&self, said: bool) -> String {
+        let text = self.words.join(" ");
+        let star = if self.prefix { " *" } else { "" };
+        let mut places = vec![format!("{{body subject sender files}} : \"{text}\"{star}")];
+        if self.address {
+            places.push(format!("address : \"{text}\"{star}"));
+        }
+        if !said {
+            let long = self.words.last().map_or(0, |w| w.chars().count()) >= MIN_NAME_PREFIX;
+            let star = if self.prefix || (long && !self.phrase) {
+                " *"
+            } else {
+                ""
+            };
+            places.push(format!("conversation : \"{text}\"{star}"));
+        }
+        format!("({})", places.join(" OR "))
     }
-    let mut query = terms
-        .iter()
-        .map(|t| format!("\"{}\"", t.text.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if prefix && terms.last().is_some_and(|t| !t.phrase) {
-        query.push('*');
+
+    /// How many of `words` the term covers from the first one: 0 when it is not
+    /// there.
+    fn covers(&self, words: &[Word]) -> usize {
+        let Some((last, first)) = self.words.split_last() else {
+            return 0;
+        };
+        let Some(there) = words.get(..self.words.len()) else {
+            return 0;
+        };
+        let same = first.iter().zip(there).all(|(a, b)| *a == b.text);
+        let end = &there[first.len()].text;
+        let found = same && (end == last || (self.prefix && end.starts_with(last)));
+        if found {
+            self.words.len()
+        } else {
+            0
+        }
     }
-    query
+}
+
+/// The FTS5 expression of these terms: all of them must be found, each one in
+/// any place. With `said`, the name of the conversation is not one.
+pub(super) fn fts5_query(terms: &[Term], said: bool) -> String {
+    let terms: Vec<String> = terms.iter().map(|t| t.fts5(said)).collect();
+    terms.join(" AND ")
+}
+
+/// Where the terms are in `text`, in order and without overlap.
+pub(super) fn find(terms: &[Term], text: &str) -> Vec<Span> {
+    let words = words(text);
+    let mut spans: Vec<Span> = Vec::new();
+    for i in 0..words.len() {
+        let covered = terms.iter().map(|t| t.covers(&words[i..])).max();
+        let Some(last) = covered.filter(|n| *n > 0).map(|n| i + n - 1) else {
+            continue;
+        };
+        let (start, end) = (words[i].at.start, words[last].at.end);
+        match spans.last_mut() {
+            Some(before) if start < before.end => before.end = before.end.max(end),
+            _ => spans.push(Span { start, end }),
+        }
+    }
+    spans
+}
+
+/// Whether a term written like an address or an id is in that of the sender.
+pub(super) fn names_address(terms: &[Term], sender: &str) -> bool {
+    let words = words(sender);
+    (terms.iter().filter(|t| t.address))
+        .any(|t| (0..words.len()).any(|i| t.covers(&words[i..]) > 0))
 }
 
 /// A range of characters (Unicode code points, not bytes); `end` is exclusive.
@@ -222,42 +308,6 @@ pub struct Snippet {
 const SNIPPET_LEN: usize = 160;
 /// Characters kept before the first match.
 const SNIPPET_LEAD: usize = 40;
-
-/// A character that none of `bodies` contains, to mark the matches in them.
-pub(super) fn unused_marker<'a>(bodies: impl Iterator<Item = &'a &'a str>) -> Option<char> {
-    let private = '\u{e000}'..='\u{f8ff}';
-    let used: HashSet<char> = bodies
-        .flat_map(|body| body.chars())
-        .filter(|c| private.contains(c))
-        .collect();
-    private.clone().find(|c| !used.contains(c))
-}
-
-/// Positions of the matches in `body`, from a copy of it with `marker` before
-/// and after each one. Stops where the copy differs from the body: FTS5 cuts
-/// it at the first NUL.
-pub(super) fn spans(body: &str, marked: &str, marker: char) -> Vec<Span> {
-    let mut spans = Vec::new();
-    let mut open = None;
-    let mut position = 0;
-    let mut original = body.chars();
-    for c in marked.chars() {
-        if c == marker {
-            match open.take() {
-                Some(start) => spans.push(Span {
-                    start,
-                    end: position,
-                }),
-                None => open = Some(position),
-            }
-        } else if original.next() == Some(c) {
-            position += 1;
-        } else {
-            break;
-        }
-    }
-    spans
-}
 
 /// The snippet of `body` around the first of `spans`, or its beginning. It is
 /// cut between words when possible.
@@ -302,60 +352,65 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn query(q: &str) -> String {
-        fts5_query(&parse_query(q), false)
+    /// The words of each term, `"…"` for a phrase, `*` for a prefix.
+    fn terms(query: &str, prefix: bool) -> Vec<String> {
+        parse_query(query, prefix)
+            .into_iter()
+            .map(|t| {
+                let quote = if t.phrase { "\"" } else { "" };
+                let star = if t.prefix { "*" } else { "" };
+                format!("{quote}{}{quote}{star}", t.words.join(" "))
+            })
+            .collect()
     }
 
     #[test]
-    fn terms_are_quoted_so_that_no_operator_is_left() {
+    fn a_query_is_cut_into_terms() {
         for (input, expected) in [
-            ("hello", r#""hello""#),
-            ("hello    world", r#""hello" "world""#),
-            ("@MadMax hello", r#""@MadMax" "hello""#),
-            ("test*", r#""test*""#),
-            ("-excluded +required", r#""-excluded" "+required""#),
-            ("this AND that", r#""this" "AND" "that""#),
-            ("NOT", r#""NOT""#),
-            ("NEAR(a b, 5)", r#""NEAR(a" "b," "5)""#),
-            ("(hello OR world)", r#""(hello" "OR" "world)""#),
-            ("body:secret", r#""body:secret""#),
-            ("{hello} ^prefix", r#""{hello}" "^prefix""#),
-            ("", r#""""#),
-            ("   ", r#""""#),
-            ("café 会議 📄", r#""café" "会議" "📄""#),
-            (
-                "'; DROP TABLE messages; --",
-                r#""';" "DROP" "TABLE" "messages;" "--""#,
-            ),
-            ("hello\0world", r#""hello" "world""#),
-        ] {
-            assert_eq!(query(input), expected, "{input:?}");
-        }
-    }
-
-    #[test]
-    fn double_quotes_make_phrases() {
-        for (input, expected) in [
-            (r#"say "hi""#, r#""say" "hi""#),
-            (r#""weekly report" bob"#, r#""weekly report" "bob""#),
-            (r#""a b""c d"e"#, r#""a b" "c d" "e""#),
+            ("hello    world", vec!["hello", "world"]),
+            ("@MadMax hello", vec!["madmax", "hello"]),
+            ("test* +required", vec!["test", "required"]),
+            ("this AND that", vec!["this", "and", "that"]),
+            ("NEAR(a b, 5)", vec!["near a", "b", "5"]),
+            ("body:secret", vec!["body secret"]),
+            ("", vec![]),
+            (" - ", vec![]),
+            ("café 会議 📄", vec!["cafe", "会 議", "📄"]),
+            ("hello\0world", vec!["hello world"]),
+            (r#"say "Hi there""#, vec!["say", "\"hi there\""]),
+            (r#""a b""c d"e"#, vec!["\"a b\"", "\"c d\"", "e"]),
             // A quote that opens nothing is an ordinary character.
-            (r#""weekly report"#, r#""""weekly" "report""#),
-            (r#"5"x7" print"#, r#""5""x7""" "print""#),
-            (r#"" OR body:*"#, r#""""" "OR" "body:*""#),
-            (r#""" x"#, r#""""""" "x""#),
+            (r#""weekly report"#, vec!["weekly", "report"]),
+            (r#"5"x7" print"#, vec!["5 x7", "print"]),
+            (r#""" x"#, vec!["x"]),
         ] {
-            assert_eq!(query(input), expected, "{input:?}");
+            assert_eq!(terms(input, false), expected, "{input:?}");
         }
     }
 
     #[test]
     fn prefix_applies_to_the_last_word_only() {
-        let q = |s| fts5_query(&parse_query(s), true);
-        assert_eq!(q("weekly rep"), r#""weekly" "rep"*"#);
-        assert_eq!(q(r#""weekly rep""#), r#""weekly rep""#);
-        assert_eq!(q("a* b*"), r#""a*" "b*"*"#);
-        assert_eq!(q(""), r#""""#);
+        assert_eq!(terms("weekly rep", true), ["weekly", "rep*"]);
+        assert_eq!(terms(r#""weekly rep""#, true), [r#""weekly rep""#]);
+        assert_eq!(terms("a* b*", true), ["a", "b*"]);
+        assert!(terms("", true).is_empty());
+    }
+
+    #[test]
+    fn terms_are_found_where_they_are() {
+        let at = |query: &str, text: &str| -> Vec<String> {
+            let chars: Vec<char> = text.chars().collect();
+            find(&parse_query(query, true), text)
+                .iter()
+                .map(|s| chars[s.start..s.end].iter().collect())
+                .collect()
+        };
+        let body = "Élodie 👩\u{200d}👧 a payé la café-crème, puis payée";
+        assert_eq!(at("creme paye", body), ["payé", "crème", "payée"]);
+        assert_eq!(at("\"cafe creme\"", body), ["café-crème"]);
+        assert_eq!(at("\"b c\" \"a b\"", "a b c"), ["a b c"]);
+        assert!(at("\"creme cafe\"", body).is_empty());
+        assert!(at("", body).is_empty());
     }
 
     #[test]
@@ -426,28 +481,6 @@ mod tests {
             assert_eq!(has_file(media, metadata, true), image, "{metadata}");
             assert_eq!(file_names(media, metadata), names, "{metadata}");
         }
-    }
-
-    #[test]
-    fn spans_count_characters() {
-        let body = "Élodie 👩‍👩‍👧 a payé la café-crème";
-        let marked = "Élodie 👩‍👩‍👧 a \u{e000}payé\u{e000} la café-\u{e000}crème\u{e000}";
-        let found = spans(body, marked, '\u{e000}');
-        let chars: Vec<char> = body.chars().collect();
-        let texts: Vec<String> = found
-            .iter()
-            .map(|s| chars[s.start..s.end].iter().collect())
-            .collect();
-        assert_eq!(texts, ["payé", "crème"]);
-        // The copy was cut at a NUL: the matches before it are kept.
-        assert_eq!(spans("a b\0 c", "|a| |b", '|'), [Span { start: 0, end: 1 }]);
-    }
-
-    #[test]
-    fn markers_in_the_body_are_not_used() {
-        assert_eq!(unused_marker(["x"].iter()), Some('\u{e000}'));
-        let taken = ["\u{e000}", "a\u{e001}"];
-        assert_eq!(unused_marker(taken.iter()), Some('\u{e002}'));
     }
 
     #[test]

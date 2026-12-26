@@ -25,6 +25,7 @@ mod scheduled;
 mod schema;
 mod scope;
 mod search;
+mod search_index;
 mod search_text;
 mod snooze;
 
