@@ -49,7 +49,7 @@ Say who sent each message, so that `is_from_me` is right and `new_message` hooks
 
 - a feed returns `Some(Identity::default())` from `own_identity`: none of its messages is the user's;
 - a connector that knows the user's id without asking the service returns it from `own_identity`; the others call `Database::learn_identity` once the service told it. Messages stored before are then attributed by their `sender`;
-- set `Message.is_from_me` when the service says it. Leave it `None` otherwise: the store compares `sender` with the user's ids. Never set a value that is a guess.
+- set `Message.is_from_me` when the service says it. Leave it `None` otherwise: the store compares `sender` with the user's ids. Never set a value that is a guess. The store archives the user's own messages by itself when nothing else waits in their context group, except in the notes to self: give that chat the kind `SelfChat`.
 
 A connector that sends messages can send them later (`Scheduling::Void`). Nobody is watching then, and a message must never leave twice (see `scheduled.rs` in `void-core`):
 
