@@ -11,6 +11,12 @@ cargo test -p void-core   # one crate
 cargo test --locked       # exactly what CI runs
 ```
 
+To time the search on 100,000 made-up messages, or on a copy of a store:
+
+```bash
+cargo run --release -p void-core --features test-fixtures --example search_bench [copy-of-void.db [query]...]
+```
+
 CI (`.github/workflows/ci.yml`) also runs, on every push and PR:
 
 - **fmt** — `cargo fmt --all --check`

@@ -195,6 +195,10 @@ Every message has `is_from_me`: `true` when you sent it, whatever the device, `f
 
 It is `null` on messages stored by a version of void without this field, until `void sync` has started once and learnt who you are, and for good on a few old Telegram messages (posts signed by a channel, messages without sender). See [Who you are](connectors.md#who-you-are) for each service.
 
+A message of yours never asks for your attention. It is stored as archived, unless a message of someone else is in the inbox in the same context group (thread, chat or one-hour group): `void archive` then takes both. It does not bring an archived conversation back, and ends neither a snooze nor an archive that waits. It is still in `void messages` and in `context`. Two exceptions: what you write to yourself (your own direct chat on Slack, "Message yourself" on WhatsApp, Saved Messages on Telegram) arrives in the inbox like a message of someone else, and Gmail, where void follows the inbox of the service. A message with `is_from_me: null` is treated as one of someone else.
+
+Answering does not archive what you answer: run `void archive` after `void reply` for that.
+
 `void me` lists your ids on each connection of the store. It makes no network call.
 
 ```json
@@ -218,7 +222,28 @@ It is `null` on messages stored by a version of void without this field, until `
 
 ### Search
 
-`void search <query>` looks for messages that contain every word of the query, in the text or the name of the sender, and for the messages of conversations whose name contains every word. Case and accents do not matter. Put double quotes around an exact phrase: `void search '"weekly report" budget'`. Nothing else in a query is an operator.
+`void search <query>` looks for messages that contain every word of the query. Each word may be in a different place: the text, the subject of an email, the sender's name, the names of the attached files, the people you sent the email to, or the name of the conversation. `void search "aubin budget"` finds the budget in the DM with Aubin.
+
+- Case, accents, ligatures and HTML entities do not matter: `ete` finds `Été`, `oeuf` finds `œuf`, `R&D` finds the `R&amp;D` that Slack stores. Chinese, Japanese, Korean and Thai words are found inside a sentence, and emoji can be searched.
+- Plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`. Messages with the word as you typed it come first. A word of less than 4 letters, a number, a phrase between quotes, and the last word with `--prefix` stay exact.
+- Common synonyms and acronyms are found, in English, in French, and from one to the other: `CNI` finds `carte d'identité`, `RH` finds `ressources humaines`, `rdv` finds `rendez-vous`, `PR` finds `pull request`, `facture` finds `invoice`, and the other way round. They come after the messages with the words as typed, and quotes leave them out. The [list](../crates/void-core/src/db/search_synonyms.txt) only has words with one clear meaning.
+- Words that say nothing alone, in English and in French (`the`, `of`, `when`, `de`, `avec`...), are not required when the query has another one: `the budget of the kitchen` asks for `budget` and `kitchen`. They count between quotes, and in capitals: `IT support`.
+- A word that is in no message is replaced by the closest ones (one letter wrong, two in a word of 8 letters or more), and `corrections` says so next to `data`: `[{"typed": "inferance", "used": ["inference"]}]`. A word that exists is never replaced, nor what stays exact.
+- The name of a person, a user group or a channel finds the messages that [mention](#mentions) them, on Slack, WhatsApp and Telegram, when void knows the name.
+- An elided article is left out: `l'équipe` finds `une équipe`.
+- The name of a conversation may only start with the word: `gen` finds `general`.
+- A word with an `@` or a digit is also searched in the sender's address or ID: `alice@example.com`, `@example.com`, `33612345678`, `U0123ABC`.
+- Other spellings are found: `e-mail` and `email`, `follow-up` and `followup`, and a phone number however it is written (`0612345678`, `+33 6 12 34 56 78`).
+- When nothing has every word, `partial` is `true` and the results are those that have at least half of them, the most first: a question such as `when is the budget meeting with aubin` finds "the budget meeting is on friday". What is excluded stays out.
+- Any other punctuation is ignored.
+
+| In a query | Meaning |
+|------------|---------|
+| `"weekly report"` | This exact phrase. Curly quotes and « » work too |
+| `release -website`, `release -"the api"` | Without this word or phrase, wherever it is. When the query starts with a dash, put it after `--`: `void search -- "-website release"` |
+| `invoice OR receipt march` | `march`, with either `invoice` or `receipt`. `OR` is in capitals |
+
+Calendar events are searched too, by title, description, place, calendar and people invited. They come next to `data`, in `events`: `{"data": [...], "total_elements": 3}`, with the fields of `void calendar`. `--limit`, `--page` and `--sort` apply to both lists, and `--since`, `--until`, `--connection` and `--connector` too. `pagination` counts the messages only. The other filters are about messages: with one of them, or without a query, there is no event. `--connector calendar` gives events only.
 
 Filters combine: a message must meet all of them. The query is optional when there is at least one.
 
@@ -226,15 +251,18 @@ Filters combine: a message must meet all of them. The query is optional when the
 |------|--------------------|
 | `--from <name, address or ID>` | sent by this person: every word is in the name (`--from "alice mar"`), or the value is the address or ID (`alice@example.com`, `U0123ABC`), or a whole part of it (`33612345678`, `@example.com`). Case and accents do not matter |
 | `--from-me` | sent by you, on any connector ([`is_from_me`](#your-own-messages) is `true`). Messages whose author void does not know are not found |
+| `--to <name, address or ID>` | sent to this person: a recipient (To, Cc, Bcc) of an email, whoever wrote it, or your own messages in a private conversation with them |
 | `--conversation <id>` | of this conversation, even if it is muted |
 | `--since <date>`, `--until <date>` | of this period, both days included. See [Dates and times](#dates-and-times) |
 | `--has file\|image\|link` | with an attached file (images, audio and video too, not stickers), an attached image, or an `http(s)` link in the text. Several (`--has file,link`): all of them |
-| `--file-name <text>` | with an attached file whose name contains this text. The query itself does not search file names |
+| `--file-name <text>` | with an attached file whose name contains this text, even in the middle of a word |
 | `--archived`, `--inbox` | archived, or not archived |
 | `--kind dm\|group\|channel\|thread\|self` | of this kind of conversation |
 | `--connector`, `--connection`, `--include-muted` | see [Common read flags](#common-read-flags) |
 
-`--sort relevance` (default with a query) puts the best matches first, then the matches on the name of the conversation. `--sort date` (default without a query) puts the newest first. With `--prefix`, the last word of the query may be the start of a longer one, to search while the user types: `void search "invo" --prefix` finds `invoice`. A phrase between quotes stays exact.
+`--sort relevance` (default with a query) puts the best matches first: the matches in the message before those that need the name of its conversation (the newest first), the words as typed before their other forms, then the messages where the words are frequent, in the subject or side by side. Between similar matches, the recent one comes first. `--sort date` (default without a query) puts the newest first, `--sort oldest` the oldest.
+
+With `--prefix`, the last word of the query may be the start of a longer one, to search while the user types: `void search "invo" --prefix` finds `invoice`. A phrase between quotes stays exact.
 
 ```bash
 void search --from alice --has file --file-name pdf --since 2026-03-01 --until 2026-03-31
@@ -243,8 +271,8 @@ void search invoice --conversation work-C0123ABC --sort date
 
 Each result is a message as in `void inbox`, plus:
 
-- `matched`: where the query was found. `"body"`, else `"sender"` (only in the sender's name), else `"conversation"` (only in the conversation's name). `null` without a query.
-- `snippet`: the text around the first match, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
+- `matched`: the first place where a word of the query was found: `"body"`, else `"subject"`, `"file"` (the name of an attached file), `"sender"` (name or address), `"recipient"` (of an email you sent), or `"conversation"` (its name). `null` without a query.
+- `snippet`: the part of the text with the most words of the query, at most 160 characters, or the start of the text when nothing matched in it. `null` when the message has no text.
 
 ```json
 "matched": "body",
@@ -314,7 +342,7 @@ The watch only reads, and holds no lock. It ends when its reader closes the pipe
 | `void unread <ids...>` | Mark as unread again: Slack, Gmail and Telegram |
 | `void archive <ids...>` | Archive one or more messages (mark as processed). Archiving an id dismisses its whole context group — Slack thread, Slack 1-hour channel group, Gmail thread — and reports `archived_count`. `--before <date>` and `--connector <type>` for bulk archiving |
 | `void unarchive <ids...>` | Put archived messages back in the inbox, undoing `archive` (Gmail: the `INBOX` label is put back; LinkedIn without Unipile: the conversation leaves the archived list). An id brings back the messages of its group that were archived by the same command, and reports `unarchived_count`; those archived earlier stay archived. A Gmail thread comes back whole, as in Gmail. Messages archived by an earlier version of void come back with all of their group archived then. Ends the snooze of a snoozed message. A message that is not archived is not an error (`unarchived_count` is 0) |
-| `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode); while it does not sync the connection of a message, its wake-up waits. `void snooze list` prints active snoozes, soonest first |
+| `void snooze <ids...> --until <time>` | Hide messages from the inbox until `<time>`, then bring them back. Takes the same context group as `archive` (Gmail: the `INBOX` label is removed, and put back on wake-up so the thread is in the Gmail inbox on every device). `--until` takes any [date/time format](#dates-and-times) (`HH:MM` already past is an error). Days without a time wake up at 08:00. A new message of someone else in the group before then brings it back early. Wake-ups are run by the sync daemon (the remote one in remote store mode); while it does not sync the connection of a message, its wake-up waits. `void snooze list` prints active snoozes, soonest first |
 | `void unsnooze <ids...>` | Put snoozed messages back in the inbox now |
 | `void mute <targets...>` | Mute conversations/channels (hidden from inbox). A target is a conversation id, an exact name (case-insensitive), or part of a name that matches one conversation only; `--all-matches` mutes every match of an ambiguous name. Nothing is changed when a target matches nothing. `--connection`/`--connector` to scope |
 | `void unmute <targets...>` | Unmute conversations (same target rules and flags as `mute`) |

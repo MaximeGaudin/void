@@ -39,7 +39,7 @@ fn seeded() -> Database {
             "Me",
             "invoice paid, see https://x.com/a",
             json!({"is_from_me": true}),
-            false,
+            true,
         ),
         (
             "m3",
@@ -91,11 +91,11 @@ fn seeded() -> Database {
 
 /// The ids found, sorted; checks that the total and every page agree.
 fn ids(db: &Database, filter: &SearchFilter) -> Vec<String> {
-    let (hits, total) = db.search(filter, 50, 0).unwrap();
+    let SearchResults { hits, total, .. } = db.search(filter, 50, 0).unwrap();
     assert_eq!(hits.len() as i64, total, "{filter:?}");
     let mut paged = Vec::new();
     for page in 0..total {
-        let (hits, t) = db.search(filter, 1, page).unwrap();
+        let SearchResults { hits, total: t, .. } = db.search(filter, 1, page).unwrap();
         assert_eq!((hits.len(), t), (1, total), "{filter:?}");
         paged.push(hits[0].message.id.clone());
     }
@@ -128,8 +128,8 @@ fn each_filter_alone_and_with_a_query() {
         (SearchFilter { has: vec![Attached::Link], ..d() }, "m2", "m2"),
         (SearchFilter { has: vec![Attached::Link, Attached::File], ..d() }, "", ""),
         (SearchFilter { file_name: Some("RESUME 2026"), ..d() }, "m1", "m1"),
-        (SearchFilter { archived: Some(true), ..d() }, "m1 m4", "m1 m4"),
-        (SearchFilter { archived: Some(false), ..d() }, "m2 m3 m6", "m2"),
+        (SearchFilter { archived: Some(true), ..d() }, "m1 m2 m4", "m1 m2 m4"),
+        (SearchFilter { archived: Some(false), ..d() }, "m3 m6", ""),
         (SearchFilter { kind: Some(ConversationKind::Channel), ..d() }, "m3 m4 m6", "m4"),
         (SearchFilter { include_muted: true, ..d() }, "m1 m2 m3 m4 m5 m6", "m1 m2 m4 m5"),
         (SearchFilter { connection: Some("work"), connector: Some("slack"), ..d() }, "m1 m2 m3 m4 m6", "m1 m2 m4"),
@@ -225,7 +225,7 @@ fn sort_by_date_is_newest_first() {
             sort,
             ..Default::default()
         };
-        let (hits, _) = db.search(&filter, 50, 0).unwrap();
+        let hits = db.search(&filter, 50, 0).unwrap().hits;
         hits.into_iter()
             .map(|h| h.message.id)
             .collect::<Vec<_>>()
@@ -249,7 +249,7 @@ fn hits_say_where_the_query_was_found() {
             sort: Some(SearchSort::Date),
             ..Default::default()
         };
-        let (hits, _) = db.search(&filter, 50, 0).unwrap();
+        let hits = db.search(&filter, 50, 0).unwrap().hits;
         hits.into_iter()
             .map(|h| (h.message.id, h.matched))
             .collect::<Vec<_>>()
@@ -281,7 +281,7 @@ fn snippets_point_at_the_matches_in_characters() {
             prefix,
             ..Default::default()
         };
-        let (mut hits, _) = db.search(&filter, 1, 0).unwrap();
+        let mut hits = db.search(&filter, 1, 0).unwrap().hits;
         let snippet = hits.remove(0).snippet.unwrap();
         let chars: Vec<char> = snippet.text.chars().collect();
         snippet
@@ -292,7 +292,7 @@ fn snippets_point_at_the_matches_in_characters() {
     };
     assert_eq!(find("creme", false), ["CRÈME", "crème"]);
     assert_eq!(find("\"creme brulee\"", false), ["CRÈME brûlée"]);
-    assert_eq!(find("été pla", true), ["Été", "plage\u{e000}"]);
+    assert_eq!(find("été pla", true), ["Été", "plage"]);
 }
 
 /// A handle limited to some connections finds nothing of the others, through
@@ -346,7 +346,7 @@ fn scope_applies_to_every_filter() {
         ..d()
     };
     assert!(ids(&db, &other).is_empty());
-    let (hits, _) = db
+    let hits = db
         .search(
             &SearchFilter {
                 query: "invoice",
@@ -355,8 +355,15 @@ fn scope_applies_to_every_filter() {
             5,
             0,
         )
-        .unwrap();
+        .unwrap()
+        .hits;
     assert_eq!(hits[0].snippet.as_ref().unwrap().matches.len(), 1);
+}
+
+/// The same store for every case: the search only reads it.
+fn read_only_db() -> &'static Database {
+    static DB: std::sync::OnceLock<Database> = std::sync::OnceLock::new();
+    DB.get_or_init(seeded)
 }
 
 proptest::proptest! {
@@ -367,7 +374,7 @@ proptest::proptest! {
         other in "[a-z \"*@'%_\\\\é\u{0}-]{0,12}",
         prefix: bool,
     ) {
-        let db = seeded();
+        let db = read_only_db();
         let filter = SearchFilter {
             query: &query,
             prefix,

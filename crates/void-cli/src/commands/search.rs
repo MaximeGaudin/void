@@ -40,12 +40,13 @@ pub enum KindArg {
 pub enum SortArg {
     Relevance,
     Date,
+    Oldest,
 }
 
 /// `void search` parameters, also the MCP `search` tool's.
 #[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 pub struct SearchArgs {
-    /// Words to find, "exact phrases" in double quotes. Optional with a filter
+    /// Words to find, "exact phrases", -word to exclude, OR between two words. Optional with a filter
     pub query: Option<String>,
     /// The last word may be the start of a longer one (search as you type)
     #[arg(long)]
@@ -64,6 +65,9 @@ pub struct SearchArgs {
     #[arg(long)]
     #[serde(default)]
     pub from_me: bool,
+    /// Sent to this person: a recipient of an email, or your messages in a private conversation
+    #[arg(long, value_name = "NAME|ADDRESS|ID")]
+    pub to: Option<String>,
     /// In this conversation (ID), even if it is muted
     #[arg(long, value_name = "ID")]
     pub conversation: Option<String>,
@@ -91,7 +95,7 @@ pub struct SearchArgs {
     /// In a conversation of this kind
     #[arg(long, value_enum)]
     pub kind: Option<KindArg>,
-    /// Best match first, or newest first (default: relevance with a query, else date)
+    /// Best match, newest (date) or oldest first (default: relevance with a query, else date)
     #[arg(long, value_enum)]
     pub sort: Option<SortArg>,
     /// Maximum number of results to return
@@ -127,6 +131,7 @@ impl SearchArgs {
             connector: self.connector.as_deref(),
             from: self.from.as_deref(),
             from_me: self.from_me,
+            to: self.to.as_deref(),
             conversation: self.conversation.as_deref(),
             since: self.since.as_deref(),
             until: self.until.as_deref(),
@@ -152,6 +157,7 @@ impl SearchArgs {
             sort: self.sort.map(|s| match s {
                 SortArg::Relevance => SearchSort::Relevance,
                 SortArg::Date => SearchSort::Date,
+                SortArg::Oldest => SearchSort::Oldest,
             }),
             size: self.size,
             page: self.page,

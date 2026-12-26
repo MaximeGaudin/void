@@ -62,7 +62,7 @@ fn old_messages_are_attributed_once_the_ids_are_known() {
         from_me: true,
         ..Default::default()
     };
-    assert_eq!(db.search(&mine, 10, 0).unwrap().1, 4, "--from-me");
+    assert_eq!(db.search(&mine, 10, 0).unwrap().total, 4, "--from-me");
 }
 
 #[test]

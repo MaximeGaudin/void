@@ -3948,6 +3948,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-stemmers"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2d16936dc8f41e2a0790d07ee4fb88f08c0204e0071d56e728eed93afcd4d3f"
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4438,6 +4444,15 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stop-words"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1ed527ae13a020ac2404e32746ecee62d632aafe64f8e0df2bb3545ae96f6d1"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "string_cache"
@@ -5326,14 +5341,18 @@ dependencies = [
  "chrono",
  "croner",
  "dirs",
+ "html-escape",
  "libc",
  "proptest",
  "regex",
  "reqwest",
  "rusqlite",
+ "rust-stemmers",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "stop-words",
+ "strsim",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
