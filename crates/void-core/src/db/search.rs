@@ -32,10 +32,12 @@ pub enum Attached {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchSort {
-    /// Best match first, then the matches on the conversation's name.
+    /// Best match first: see [`BY_RELEVANCE`].
     Relevance,
     /// Newest first.
     Date,
+    /// Oldest first.
+    Oldest,
 }
 
 /// What [`Database::search`] returns. Every condition given must hold.
@@ -234,18 +236,21 @@ impl Database {
         let count_sql = format!("{cte}SELECT COUNT(*) FROM messages m WHERE 1=1{}", f.sql());
         let total: i64 = conn.query_row(&count_sql, f.params().as_slice(), |row| row.get(0))?;
 
-        let by_relevance = !terms.is_empty() && filter.sort != Some(SearchSort::Date);
+        let sort = match filter.sort {
+            // Without words, no message is a better match than another.
+            None | Some(SearchSort::Relevance) if terms.is_empty() => SearchSort::Date,
+            sort => sort.unwrap_or(SearchSort::Relevance),
+        };
         let (tail, params) = f.page(
-            if by_relevance {
-                "m.rowid NOT IN (SELECT rid FROM said), m.rowid NOT IN (SELECT rid FROM typed),
-                 fts.score, m.timestamp DESC, m.id DESC"
-            } else {
-                "m.timestamp DESC, m.id DESC"
+            match sort {
+                SearchSort::Relevance => BY_RELEVANCE,
+                SearchSort::Date => "m.timestamp DESC, m.id DESC",
+                SearchSort::Oldest => "m.timestamp, m.id",
             },
             &limit,
             &offset,
         );
-        let join = if by_relevance {
+        let join = if sort == SearchSort::Relevance {
             "JOIN fts ON fts.rid = m.rowid"
         } else {
             ""
@@ -331,16 +336,39 @@ impl Database {
     }
 }
 
-/// Weight of each column of the index in the score. The conversation's name is
-/// on each of its messages, and says little of any of them.
-const WEIGHTS: &str = "1.0, 1.0, 1.0, 1.0, 0.1, 1.0";
+/// Weight of each column of the index in the score: body, subject, sender,
+/// address, conversation, files. The conversation's name is on each of its
+/// messages, and says little of any of them.
+const WEIGHTS: &str = "1.0, 3.0, 1.5, 1.0, 0.1, 1.5";
+
+/// The best match first: what is said before where it is said, the words as
+/// typed before their other forms, then the score. FTS5 gives a better match a
+/// lower, negative one; it is multiplied
+/// - by 1.5 when the words are side by side;
+/// - by 2 for a message of today, 1.5 after a month, near 1 after a year: the
+///   recent one wins between similar matches, not over a much better one.
+const BY_RELEVANCE: &str = "
+    m.rowid NOT IN (SELECT rid FROM said),
+    m.rowid NOT IN (SELECT rid FROM typed),
+    fts.score
+        * (CASE WHEN m.rowid IN (SELECT rid FROM side_by_side) THEN 1.5 ELSE 1.0 END)
+        * (1.0 + 1.0 / (1.0 + MAX(0, (unixepoch() - m.timestamp) / 86400) / 30.0)),
+    m.timestamp DESC, m.id DESC";
 
 /// Add the query to the conditions and return the `WITH` clause they need:
 /// `fts`, the messages found; `said`, those found without the help of the
-/// conversation's name; `typed`, those that have the words as they were typed.
+/// conversation's name; `typed`, those that have the words as they were typed;
+/// `side_by_side`, those that have them together.
 fn add_query(f: &mut Filter, terms: &[Term]) -> String {
     let [all, said, typed] = [Scope::All, Scope::Said, Scope::Typed]
         .map(|scope| f.param(search_text::fts5_query(terms, scope)));
+    let side_by_side = match search_text::side_by_side(terms) {
+        Some(near) => {
+            let near = f.param(near);
+            format!("SELECT rowid FROM search_index WHERE search_index MATCH {near}")
+        }
+        None => "SELECT NULL WHERE 0".to_string(),
+    };
     f.raw(" AND m.rowid IN (SELECT rid FROM fts)");
     format!(
         "WITH fts(rid, score) AS MATERIALIZED (
@@ -350,7 +378,7 @@ fn add_query(f: &mut Filter, terms: &[Term]) -> String {
             SELECT rowid FROM search_index WHERE search_index MATCH {said}
          ), typed(rid) AS MATERIALIZED (
             SELECT rowid FROM search_index WHERE search_index MATCH {typed}
-         ) "
+         ), side_by_side(rid) AS MATERIALIZED ({side_by_side}) "
     )
 }
 

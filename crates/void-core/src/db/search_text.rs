@@ -392,6 +392,23 @@ pub(super) fn fts5_query(terms: &[Term], scope: Scope) -> String {
     groups.join(" AND ")
 }
 
+/// The FTS5 expression that finds all the terms next to each other, in any
+/// order, with at most one word more between two of them on average. `None`
+/// when that means nothing: a single term, or a choice.
+pub(super) fn side_by_side(terms: &[Term]) -> Option<String> {
+    if terms.len() < 2 || terms.iter().any(|t| t.or) {
+        return None;
+    }
+    let phrases: Vec<String> = (terms.iter())
+        .map(|t| format!("\"{}\"", t.words.join(" ")))
+        .collect();
+    Some(format!(
+        "{{body subject}} : NEAR({}, {})",
+        phrases.join(" "),
+        terms.len() - 1
+    ))
+}
+
 /// The FTS5 expression that finds any of `terms`.
 pub(super) fn any_of(terms: &[Term], scope: Scope) -> String {
     let terms: Vec<String> = terms.iter().map(|t| t.fts5(scope)).collect();

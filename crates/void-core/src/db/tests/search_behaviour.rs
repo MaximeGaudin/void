@@ -657,6 +657,100 @@ fn or_accepts_either_word() {
 // ---- Order ----
 
 #[test]
+fn of_two_equal_matches_the_recent_one_comes_first() {
+    let db = store(&[
+        msg("old", "the quarterly numbers").days_ago(700),
+        msg("new", "the quarterly numbers that you asked for").days_ago(2),
+        msg("mid", "the quarterly numbers").days_ago(90),
+        msg("x", "nothing"),
+    ]);
+    assert_eq!(ranked(&db, "quarterly"), "new mid old");
+}
+
+#[test]
+fn a_much_better_match_wins_over_a_recent_one() {
+    let long = "a long message about many other things, holidays, lunch, the weather, a train \
+                that was late, the garden, a film, the neighbours, and somewhere a migration, \
+                then more about lunch, holidays, the garden, trains and films and neighbours";
+    let db = store(&[
+        msg("old", "postgres migration: how the migration works").days_ago(120),
+        msg("new", long).days_ago(0),
+        msg("x", "nothing"),
+        msg("y", "nothing"),
+    ]);
+    assert_eq!(ranked(&db, "migration"), "old new");
+}
+
+#[test]
+fn words_side_by_side_come_first() {
+    let db = store(&[
+        msg("apart", "cluster down, not the production one").days_ago(0),
+        msg("phrase", "alert on the production cluster today").days_ago(3),
+        msg("x", "nothing"),
+        msg("y", "nothing"),
+    ]);
+    assert_eq!(ranked(&db, "production cluster"), "phrase apart");
+}
+
+#[test]
+fn the_subject_counts_more_than_the_text() {
+    let subject = |s: &str| json!({ "subject": s });
+    let db = store(&[
+        msg("body", "about the audit")
+            .on("gmail")
+            .with(subject("Hello you")),
+        msg("subject", "about the thing")
+            .on("gmail")
+            .with(subject("Audit 2026"))
+            .days_ago(3),
+        msg("x", "nothing"),
+        msg("y", "nothing"),
+    ]);
+    assert_eq!(ranked(&db, "audit"), "subject body");
+}
+
+#[test]
+fn relevance_pages_follow_each_other() {
+    let ids = ["a", "b", "c", "d", "e", "f"];
+    let db = store(&ids.map(|id| msg(id, "the budget report").days_ago(id.len() as i64)));
+    let page = |limit, offset| -> Vec<String> {
+        let filter = SearchFilter {
+            query: "budget report",
+            ..Default::default()
+        };
+        let hits = db.search(&filter, limit, offset).unwrap().hits;
+        hits.into_iter().map(|h| h.message.id).collect()
+    };
+    let paged: Vec<String> = (0..3).flat_map(|n| page(2, n * 2)).collect();
+    assert_eq!(paged, page(50, 0));
+    assert_eq!(paged.len(), 6);
+}
+
+#[test]
+fn dates_order_both_ways() {
+    let db = store(&[
+        msg("old", "budget").days_ago(9),
+        msg("mid", "the budget, the budget").days_ago(5),
+        msg("new", "budgets").days_ago(1),
+    ]);
+    for (query, sort, expected) in [
+        ("budget", SearchSort::Date, "new mid old"),
+        ("budget", SearchSort::Oldest, "old mid new"),
+        ("", SearchSort::Oldest, "old mid new"),
+        ("", SearchSort::Relevance, "new mid old"),
+    ] {
+        let filter = SearchFilter {
+            query,
+            sort: Some(sort),
+            ..Default::default()
+        };
+        let hits = db.search(&filter, 50, 0).unwrap().hits;
+        let ids: Vec<String> = hits.into_iter().map(|h| h.message.id).collect();
+        assert_eq!(ids.join(" "), expected, "{query:?} {sort:?}");
+    }
+}
+
+#[test]
 fn what_is_said_comes_before_where_it_is_said() {
     let db = store(&[
         msg("where", "hi").within("roadmap").days_ago(0),
