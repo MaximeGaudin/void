@@ -59,6 +59,10 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 unicode-normalization = "0.1"
+html-escape = "0.3"
+stop-words = { version = "0.10", default-features = false, features = ["nltk"] }
+strsim = "0.11"
+rust-stemmers = { version = "2", default-features = false }
 tokio-util = "0.7"
 croner = "4"
 # `match` filter of hook triggers; already in the tree through tracing-subscriber.

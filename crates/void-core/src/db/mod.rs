@@ -25,7 +25,10 @@ mod scheduled;
 mod schema;
 mod scope;
 mod search;
+mod search_events;
+mod search_index;
 mod search_text;
+mod search_words;
 mod snooze;
 
 use std::path::Path;
@@ -50,7 +53,9 @@ pub use scheduled::{
     Transition,
 };
 pub use schema::SCHEMA_VERSION;
-pub use search::{Attached, Matched, SearchFilter, SearchHit, SearchSort};
+pub use search::{
+    Attached, Correction, Matched, SearchFilter, SearchHit, SearchResults, SearchSort,
+};
 pub use search_text::{Snippet, Span};
 pub use snooze::WakeReason;
 

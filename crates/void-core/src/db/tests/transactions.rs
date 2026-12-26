@@ -16,6 +16,7 @@ fn bulk_archive_before_returns_exactly_what_it_archives_under_concurrency() {
 
     // The daemon holds the write lock and is about to commit another old row.
     let daemon = rusqlite::Connection::open(&path).unwrap();
+    search_text::register_functions(&daemon).unwrap();
     daemon.execute_batch("BEGIN IMMEDIATE").unwrap();
     daemon
         .execute_batch(
@@ -79,18 +80,18 @@ fn upsert_messages_rolls_back_the_whole_batch_on_error() {
 }
 
 #[test]
-fn archive_does_not_rewrite_the_fts_index() {
+fn archive_does_not_rewrite_the_search_index() {
     let db = test_db();
     let trigger: String = db
         .conn()
         .unwrap()
         .query_row(
-            "SELECT sql FROM sqlite_master WHERE name = 'messages_au'",
+            "SELECT sql FROM sqlite_master WHERE name = 'search_message_update'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(trigger.contains("UPDATE OF body, sender_name"), "{trigger}");
+    assert!(!trigger.contains("is_archived"), "{trigger}");
 
     db.upsert_conversation(&make_conversation("c", "test-slack", "C"))
         .unwrap();
@@ -111,7 +112,7 @@ fn archive_does_not_rewrite_the_fts_index() {
     );
     db.conn()
         .unwrap()
-        .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
+        .execute_batch("INSERT INTO search_index(search_index) VALUES('integrity-check')")
         .unwrap();
 }
 

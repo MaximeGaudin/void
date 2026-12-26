@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**When you update:** restart the sync daemon (`void sync restart`). The search index is built again the first time, which takes a few seconds, and an older void refuses to open the store afterwards. With a remote store, update both machines.
+
+### Added
+
+- **Search** — plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`, after the messages that have the word as typed. `l'équipe` finds `une équipe`. A phrase between quotes stays exact (#271).
+- **Search** — a word with a typing mistake, which no message has, is replaced by the closest ones, and `corrections` in the answer says which (#272).
+- **Search** — `--sort oldest` (#274).
+- **Search** — when nothing has every word of the query, the messages and events that have most of them are given, with `partial: true` (#287).
+- **Search** — common synonyms and acronyms, in English and in French: `CNI` finds `carte d'identité`, `RH` finds `ressources humaines`, `PR` finds `pull request`, `facture` finds `invoice` (#292).
+- **Search** — words such as `the` or `de` are not required when the query has another one, except between quotes or in capitals (`IT`) (#291).
+- **Search** — `--to` keeps what was sent to someone: the recipients of an email, or your messages in a private conversation (#285).
+
+### Changed
+
+- **Search** — most searches are two to five times faster, without more memory (#290).
+- **Search** — by relevance, a recent message comes before a similar older one, and words side by side or in the subject of an email count more (#274).
+
+### Fixed
+
+- **Search** — the words of a query may be in different places: `aubin budget` finds the budget in the DM with Aubin. The subject of emails, the names of attached files and, for a word with an `@` or a digit, the sender's address or ID are searched too. `matched` can be `subject` or `file` (#268).
+- **Search** — the name of a conversation matches from the start of a word: `art` no longer finds everything said in "Party" (#268).
+- **Search** — text is searched as it is read: `R&D` stored as `R&amp;D`, `œ`, `ß` and other ligatures, words inside Chinese, Japanese, Korean and Thai sentences, emoji, and words cut by invisible characters (#269).
+- **Search** — the name of a person, a user group or a channel finds the messages that mention them, on Slack, WhatsApp and Telegram (#270).
+- **Search** — curly quotes and « » make a phrase, `-word` and `-"a phrase"` exclude, and `OR` accepts either side. `-word` used to find the messages **with** the word (#273).
+- **Search** — `snippet` shows the part of the text with the most words of the query, not the first word found (#275).
+- **Search** — calendar events are found, by title, description, place, calendar and people invited. They are in `events`, next to `data` (#283).
+- **Search** — the emails you sent are found by the name or address of their recipients (#285).
+- **Search** — `e-mail` finds `email`, `follow-up` finds `followup`, and the other way round. A phone number is found however it is written (#286).
+- **Inbox** — a message you send, from void or another device, no longer brings an archived conversation back in the inbox, nor cancels a snooze or an archive that waits, on every connector but Gmail, whose inbox stays the one of Gmail (#266). It is stored as archived, unless a message of someone else is in the inbox in the same group. Notes to yourself (Slack, WhatsApp, Telegram) still arrive in the inbox. Your own messages that were alone in the inbox are archived once, the next time `void sync` starts.
+
 ## [1.7.0] - 2026-12-24
 
 **When you update:**

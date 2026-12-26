@@ -184,6 +184,10 @@ fn message_reads_by_id_whatever_the_state() {
 fn messages_say_who_sent_them_and_me_says_who_i_am() {
     use void_core::models::Identity;
     let store = SeededStore::new();
+    // A direct chat on Slack says who it is with.
+    let mut dm = store.db().get_conversation("c-dm").unwrap().unwrap();
+    dm.metadata = Some(serde_json::json!({"slack": {"id": "D1", "user": "UBOB"}}));
+    store.db().upsert_conversation(&dm).unwrap();
     let json = |args: &[&str]| -> serde_json::Value {
         let out = store.cmd().args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
@@ -196,13 +200,12 @@ fn messages_say_who_sent_them_and_me_says_who_i_am() {
         found.unwrap_or_else(|| panic!("{id} not in {args:?}"))
     };
     let shows = [
-        (&["inbox"][..], "m1"),
-        (&["messages", "c-dm"], "m1"),
+        (&["messages", "c-dm"][..], "m1"),
         (&["message", "m1"], "m1"),
         (&["search", "ZEBRAFISH"], "m1"),
-        (&["search", "--inbox"], "m1"),
     ];
-    for (args, id) in shows {
+    let inbox = [(&["inbox"][..], "m1"), (&["search", "--inbox"], "m1")];
+    for (args, id) in shows.into_iter().chain(inbox) {
         assert_eq!(flag(args, id), serde_json::Value::Null, "{args:?}");
     }
     let connection = store.db().get_message("m1").unwrap().unwrap().connection_id;
@@ -226,6 +229,11 @@ fn messages_say_who_sent_them_and_me_says_who_i_am() {
         .unwrap();
     for (args, id) in shows {
         assert_eq!(flag(args, id), true, "{args:?}");
+    }
+    // GH-266: a message of the user, alone in the inbox, leaves it.
+    for (args, id) in inbox {
+        let rows = json(args)["data"].as_array().unwrap().clone();
+        assert!(rows.iter().all(|m| m["id"] != id), "{args:?}");
     }
     assert_eq!(flag(&["message", "m2"], "m2"), false);
     let found = json(&["search", "--from-me"]);
@@ -262,6 +270,12 @@ fn search_filters_work_without_a_query() {
         (&["--from-me"], &[]),
         (&["--file-name", "x.pdf"], &[]),
         (&["zebra", "--prefix", "--sort", "date"], &["m1"]),
+        (&["plans OR deploy", "--sort", "date"], &["m2", "m1"]),
+        (&["plans OR deploy", "--sort", "oldest"], &["m1", "m2"]),
+        (&["--inbox", "--sort", "oldest"], &["m1", "m2"]),
+        (&["plans OR deploy -quokka"], &["m1"]),
+        // Only what to exclude: `--` tells it from an option.
+        (&["--", "-quokka"], &["m1"]),
         // A blank query alone finds nothing, as before.
         (&[""], &[]),
     ] {
@@ -294,6 +308,93 @@ fn search_results_have_a_snippet_and_say_what_matched() {
     assert!(row["matched"].is_null());
 }
 
+/// Each word in a different place, and the result says which one came first.
+#[test]
+fn search_looks_in_every_place_at_once() {
+    let sb = SeededStore::new();
+    let mut m = void_core::test_fixtures::make_message_with_sender(
+        "m3",
+        "c-dm",
+        "carol@example.com",
+        "the R&amp;D numbers",
+        1_700_000_300,
+    );
+    m.metadata = Some(serde_json::json!({
+        "subject": "Quotation",
+        "attachments": [{"filename": "bilan.pdf", "mime_type": "application/pdf"}],
+    }));
+    sb.db().upsert_message(&m).unwrap();
+    for (query, matched) in [
+        ("r&d quotation direct", "body"),
+        ("quotation bilan", "subject"),
+        ("bilan direct", "file"),
+        ("carol@example.com", "sender"),
+    ] {
+        let json = search_json(&sb, &[query]);
+        assert_eq!(json["pagination"]["total_elements"], 1, "{query}");
+        assert_eq!(json["data"][0]["id"], "m3", "{query}");
+        assert_eq!(json["data"][0]["matched"], matched, "{query}");
+    }
+}
+
+#[test]
+fn search_gives_the_events_apart() {
+    let sb = SeededStore::new();
+    sb.db()
+        .upsert_event(&void_core::models::CalendarEvent {
+            id: "e1".into(),
+            connection_id: "cal".into(),
+            connector: "calendar".into(),
+            external_id: "e1".into(),
+            title: "Lunch with Bob".into(),
+            description: None,
+            location: None,
+            start_at: 1_700_000_000,
+            end_at: 1_700_003_600,
+            all_day: false,
+            attendees: None,
+            status: None,
+            calendar_name: None,
+            meet_link: None,
+            metadata: None,
+        })
+        .unwrap();
+    for (args, messages, events) in [
+        (&["lunch"][..], 1, 1),
+        (&["lunch", "--connector", "calendar"], 0, 1),
+        (&["lunch", "--connector", "slack"], 1, 0),
+        (&["lunch", "--inbox"], 1, 0),
+        (&["--inbox"], 2, 0),
+        (&[""], 0, 0),
+    ] {
+        let json = search_json(&sb, args);
+        assert_eq!(json["pagination"]["total_elements"], messages, "{args:?}");
+        assert_eq!(json["events"]["total_elements"], events, "{args:?}");
+        assert_eq!(json["events"]["data"].as_array().unwrap().len(), events);
+    }
+    let json = search_json(&sb, &["lunch"]);
+    assert_eq!(json["events"]["data"][0]["title"], "Lunch with Bob");
+}
+
+#[test]
+fn search_says_which_words_it_corrected() {
+    let sb = SeededStore::new();
+    let json = search_json(&sb, &["zebrafihs lunch"]);
+    assert_eq!(json["data"][0]["id"], "m1");
+    assert_eq!(
+        json["corrections"],
+        serde_json::json!([{"typed": "zebrafihs", "used": ["zebrafish"]}])
+    );
+    let json = search_json(&sb, &["when is the lunch with quixote"]);
+    assert_eq!(json["data"][0]["id"], "m1");
+    assert_eq!(json["partial"], true);
+    for query in ["lunch", "", "nothinglikeit"] {
+        let json = search_json(&sb, &[query]);
+        assert_eq!(json["partial"], false, "{query}");
+        assert_eq!(json["corrections"], serde_json::json!([]), "{query}");
+    }
+}
+
 #[test]
 fn search_refuses_what_it_cannot_apply() {
     let sb = SeededStore::new();
@@ -301,6 +402,7 @@ fn search_refuses_what_it_cannot_apply() {
         (&[][..], "give a query, or a filter"),
         (&["--prefix"], "give a query, or a filter"),
         (&["--from", " "], "--from is empty"),
+        (&["--to", ""], "--to is empty"),
         (&["--file-name", ""], "--file-name is empty"),
         (&["x", "--conversation", "nope"], "Conversation not found"),
         (&["--archived", "--inbox"], "cannot be used with"),

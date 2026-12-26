@@ -437,6 +437,19 @@ fn migrate_whatsapp_jid_connections_merges_jid_rows_into_config_name() {
             DROP TRIGGER changes_status_insert;
             DROP TRIGGER changes_status_update;
             DROP TABLE changes;
+            DROP TRIGGER search_message_insert;
+            DROP TRIGGER search_message_delete;
+            DROP TRIGGER search_message_update;
+            DROP TRIGGER search_conversation_name;
+            DROP TABLE search_index;
+            DROP TRIGGER search_event_insert;
+            DROP TRIGGER search_event_delete;
+            DROP TRIGGER search_event_update;
+            DROP TABLE search_events_index;
+            CREATE VIRTUAL TABLE messages_fts USING fts5(
+                body, sender_name, content=messages, content_rowid=rowid
+            );
+            INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
             DROP INDEX IF EXISTS idx_messages_is_saved;
             DROP INDEX idx_messages_from_me_unknown;
             DROP INDEX idx_messages_unread;
@@ -535,8 +548,8 @@ fn schema_snapshot_matches_expected() {
 
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
 
-    // Expected object names at SCHEMA_VERSION = 23. Includes FTS5 shadow tables
-    // (messages_fts_*) created automatically by the virtual table.
+    // Expected object names at SCHEMA_VERSION = 28. Includes FTS5 shadow tables
+    // (search_index_*) created automatically by the virtual table.
     let expected = [
         "avatars",
         "changes",
@@ -570,17 +583,26 @@ fn schema_snapshot_matches_expected() {
         "idx_scheduled_messages_status",
         "idx_snoozes_due",
         "messages",
-        "messages_ad",
-        "messages_ai",
-        "messages_au",
-        "messages_fts",
-        "messages_fts_config",
-        "messages_fts_data",
-        "messages_fts_docsize",
-        "messages_fts_idx",
         "remote_changes",
         "scheduled_messages",
         "schema_version",
+        "search_conversation_name",
+        "search_event_delete",
+        "search_event_insert",
+        "search_event_update",
+        "search_events_index",
+        "search_events_index_config",
+        "search_events_index_data",
+        "search_events_index_docsize",
+        "search_events_index_idx",
+        "search_index",
+        "search_index_config",
+        "search_index_data",
+        "search_index_docsize",
+        "search_index_idx",
+        "search_message_delete",
+        "search_message_insert",
+        "search_message_update",
         "snoozes",
         "sync_state",
     ];
