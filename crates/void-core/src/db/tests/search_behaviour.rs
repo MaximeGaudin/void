@@ -762,6 +762,24 @@ fn what_is_said_comes_before_where_it_is_said() {
 // ---- Snippets ----
 
 #[test]
+fn the_snippet_shows_the_part_with_the_most_words() {
+    let filler = "lorem ipsum dolor sit amet ".repeat(20);
+    let body: &'static str =
+        Box::leak(format!("cluster news. {filler} the production cluster is down").into());
+    let db = store(&[msg("m1", body)]);
+    let snippet = hits(&db, "production cluster").remove(0).snippet.unwrap();
+    assert!(
+        snippet.text.contains("production cluster"),
+        "{}",
+        snippet.text
+    );
+    let body: Vec<char> = body.chars().collect();
+    let len = snippet.text.chars().count();
+    let copied: String = body[snippet.offset..snippet.offset + len].iter().collect();
+    assert_eq!(copied, snippet.text);
+}
+
+#[test]
 fn a_single_character_query_stays_usable() {
     let db = store(&[msg("m1", "plan b"), msg("m2", "plan c")]);
     expect(&db, &[("b", "m1"), ("plan b", "m1")]);
