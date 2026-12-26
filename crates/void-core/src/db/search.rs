@@ -194,6 +194,7 @@ impl Database {
             // Punctuation only: there is nothing to find.
             return Ok((Vec::new(), 0));
         }
+        search_words::add_names(&conn, &mut terms)?;
         search_words::add_forms(&conn, &mut terms)?;
         let mut f = Filter::new();
         let cte = if terms.is_empty() {

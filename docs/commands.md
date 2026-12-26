@@ -226,6 +226,7 @@ Answering does not archive what you answer: run `void archive` after `void reply
 
 - Case, accents, ligatures and HTML entities do not matter: `ete` finds `Été`, `oeuf` finds `œuf`, `R&D` finds the `R&amp;D` that Slack stores. Chinese, Japanese, Korean and Thai words are found inside a sentence, and emoji can be searched.
 - Plurals and conjugations are found, in English and in French: `facture` finds `factures`, `deploy` finds `deployed`. Messages with the word as you typed it come first. A word of less than 4 letters, a number, a phrase between quotes, and the last word with `--prefix` stay exact.
+- The name of a person, a user group or a channel finds the messages that [mention](#mentions) them, on Slack, WhatsApp and Telegram, when void knows the name.
 - An elided article is left out: `l'équipe` finds `une équipe`.
 - The name of a conversation may only start with the word: `gen` finds `general`.
 - A word with an `@` or a digit is also searched in the sender's address or ID: `alice@example.com`, `@example.com`, `33612345678`, `U0123ABC`.

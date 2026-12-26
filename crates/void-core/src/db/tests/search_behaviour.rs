@@ -399,6 +399,79 @@ fn a_lone_punctuation_mark_is_ignored() {
     );
 }
 
+// ---- People mentioned ----
+
+#[test]
+fn a_mentioned_person_is_found_by_name() {
+    let db = store(&[
+        msg("m1", "ask <@U0ALICE> about it"),
+        msg("m2", "ask <@U0BOB> about it"),
+        msg("m3", "I am here").by("U0ALICE", "Alice Martin"),
+    ]);
+    db.set_sync_state("work", "name/user/U0BOB", r#"{"name":"Bob Durand"}"#)
+        .unwrap();
+    expect(
+        &db,
+        &[
+            ("alice", "m1 m3"),
+            ("alice martin ask", "m1"),
+            ("bob", "m2"),
+            ("bob ask", "m2"),
+            ("@bob", "m2"),
+        ],
+    );
+}
+
+#[test]
+fn mentions_of_every_connector_are_found_by_name() {
+    let db = store(&[
+        msg("wa", "ask @94004066 please")
+            .on("whatsapp")
+            .within("33611111111@s.whatsapp.net"),
+        msg("w2", "it was me")
+            .on("whatsapp")
+            .within("33622222222@s.whatsapp.net")
+            .by("33622222222@s.whatsapp.net", "Chloé Petit"),
+        msg("tg", "ask @dave_x please").on("telegram"),
+        msg("grp", "<!subteam^S0BACK> please"),
+        msg("cha", "see <#C0ROAD>"),
+        msg("me", "ask me please"),
+    ]);
+    // WhatsApp mentions a LID, and knows the person by the phone number.
+    for (connection, key, value) in [
+        (
+            "work/jid-alias",
+            "94004066@lid",
+            "33622222222@s.whatsapp.net",
+        ),
+        ("work", "name/user/@dave_x", r#"{"name":"David Roux"}"#),
+        (
+            "work",
+            "name/group/S0BACK",
+            r#"{"name":"Backend team","handle":"backend"}"#,
+        ),
+        ("work", "name/user/me", r#"{"name":"Zoé Myself"}"#),
+        ("work", "name/user/U0BAD", "not json"),
+    ] {
+        db.set_sync_state(connection, key, value).unwrap();
+    }
+    let mut channel = make_conversation("c", "work", "C0ROAD");
+    channel.name = Some("roadmap".into());
+    db.upsert_conversation(&channel).unwrap();
+    expect(
+        &db,
+        &[
+            ("chloe", "w2 wa"),
+            ("\"chloe petit\" ask", "wa"),
+            ("david", "tg"),
+            ("backend", "grp"),
+            ("roadmap", "cha"),
+            ("myself", ""),
+        ],
+    );
+    assert_eq!(marked(&db, "david"), ["dave_x"]);
+}
+
 // ---- Forms of a word ----
 
 #[test]

@@ -173,6 +173,9 @@ pub(super) struct Term {
     pub address: bool,
     /// Other forms of the only word: see `search_words::add_forms`.
     pub forms: Vec<String>,
+    /// How texts write those whose name has the term: see
+    /// `search_words::add_names`.
+    pub ids: Vec<Vec<String>>,
 }
 
 /// What FTS5 is asked.
@@ -184,6 +187,8 @@ pub(super) enum Scope {
     Said,
     /// Without the other forms of the words.
     Typed,
+    /// Only the names of the senders.
+    Sender,
 }
 
 /// Split a query into words and `"exact phrases"`. A phrase starts at the
@@ -215,6 +220,7 @@ pub(super) fn parse_query(query: &str, prefix: bool) -> Vec<Term> {
                 prefix: prefix && !phrase && rest.is_empty(),
                 address: text.contains('@') || text.contains(|c: char| c.is_ascii_digit()),
                 forms: Vec::new(),
+                ids: Vec::new(),
             });
         }
     }
@@ -246,16 +252,25 @@ impl Term {
     ///
     /// The name of a conversation may start with the word: `gen` finds
     /// `general`.
-    fn fts5(&self, scope: Scope) -> String {
+    pub(super) fn fts5(&self, scope: Scope) -> String {
         let text = self.words.join(" ");
         let star = if self.prefix { " *" } else { "" };
         let mut accepted = format!("\"{text}\"{star}");
+        if scope == Scope::Sender {
+            return format!("sender : ({accepted})");
+        }
         if scope != Scope::Typed {
             for form in &self.forms {
                 accepted.push_str(&format!(" OR \"{form}\""));
             }
         }
         let mut places = vec![format!("{{body subject sender files}} : ({accepted})")];
+        if !self.ids.is_empty() {
+            let ids: Vec<String> = (self.ids.iter())
+                .map(|id| format!("\"{}\"", id.join(" ")))
+                .collect();
+            places.push(format!("body : ({})", ids.join(" OR ")));
+        }
         if self.address {
             places.push(format!("address : \"{text}\"{star}"));
         }
@@ -283,6 +298,12 @@ impl Term {
         if words.first().is_some_and(|w| self.forms.contains(&w.text)) {
             return 1;
         }
+        let is_there = |id: &&Vec<String>| {
+            words.len() >= id.len() && id.iter().zip(words).all(|(a, b)| *a == b.text)
+        };
+        if let Some(id) = self.ids.iter().find(is_there) {
+            return id.len();
+        }
         let Some(there) = words.get(..self.words.len()) else {
             return 0;
         };
@@ -294,6 +315,14 @@ impl Term {
         } else {
             0
         }
+    }
+}
+
+impl Term {
+    /// Whether the term is somewhere in `text`.
+    pub(super) fn is_in(&self, text: &str) -> bool {
+        let words = words(text);
+        (0..words.len()).any(|i| self.covers(&words[i..]) > 0)
     }
 }
 
@@ -324,9 +353,7 @@ pub(super) fn find(terms: &[Term], text: &str) -> Vec<Span> {
 
 /// Whether a term written like an address or an id is in that of the sender.
 pub(super) fn names_address(terms: &[Term], sender: &str) -> bool {
-    let words = words(sender);
-    (terms.iter().filter(|t| t.address))
-        .any(|t| (0..words.len()).any(|i| t.covers(&words[i..]) > 0))
+    terms.iter().any(|t| t.address && t.is_in(sender))
 }
 
 /// A range of characters (Unicode code points, not bytes); `end` is exclusive.
