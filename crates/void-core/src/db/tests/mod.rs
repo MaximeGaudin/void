@@ -15,6 +15,7 @@ mod mentions;
 mod message_changes;
 mod migrations;
 mod mute;
+mod own_inbox;
 mod page;
 mod permissions;
 mod prune;

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search** — the words of a query may be in different places: `aubin budget` finds the budget in the DM with Aubin. The subject of emails, the names of attached files and, for a word with an `@` or a digit, the sender's address or ID are searched too. `matched` can be `subject` or `file` (#268).
 - **Search** — the name of a conversation matches from the start of a word: `art` no longer finds everything said in "Party" (#268).
 - **Search** — text is searched as it is read: `R&D` stored as `R&amp;D`, `œ`, `ß` and other ligatures, words inside Chinese, Japanese, Korean and Thai sentences, emoji, and words cut by invisible characters (#269).
+- **Inbox** — a message you send, from void or another device, no longer brings an archived conversation back in the inbox, nor cancels a snooze or an archive that waits, on every connector but Gmail, whose inbox stays the one of Gmail (#266). It is stored as archived, unless a message of someone else is in the inbox in the same group. Notes to yourself (Slack, WhatsApp, Telegram) still arrive in the inbox. Your own messages that were alone in the inbox are archived once, the next time `void sync` starts.
 
 ## [1.7.0] - 2026-12-24
 
