@@ -4,7 +4,7 @@
 
 use super::search_index::{self, words, Word};
 use crate::error::DbError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use rusqlite::functions::{Context, FunctionFlags};
@@ -519,44 +519,6 @@ impl Term {
         }
         format!("({})", places.join(" OR "))
     }
-
-    /// How many of `words` the term covers from the first one: 0 when it is not
-    /// there.
-    fn covers(&self, words: &[Word]) -> usize {
-        let Some((last, first)) = self.words.split_last() else {
-            return 0;
-        };
-        if words
-            .first()
-            .is_some_and(|w| self.forms.contains(&w.text) || self.variants.contains(&w.text))
-        {
-            return 1;
-        }
-        let is_there = |id: &&Vec<String>| {
-            words.len() >= id.len() && id.iter().zip(words).all(|(a, b)| *a == b.text)
-        };
-        if let Some(id) = self.ids.iter().find(is_there) {
-            return id.len();
-        }
-        let Some(there) = words.get(..self.words.len()) else {
-            return 0;
-        };
-        let same = first.iter().zip(there).all(|(a, b)| *a == b.text);
-        let end = &there[first.len()].text;
-        let found = same && (end == last || (self.prefix && end.starts_with(last)));
-        if found {
-            self.words.len()
-        } else {
-            0
-        }
-    }
-}
-
-impl Term {
-    /// Whether the term is somewhere in `text`.
-    pub(super) fn is_in(&self, text: &str) -> bool {
-        !find(std::slice::from_ref(self), text).is_empty()
-    }
 }
 
 /// The FTS5 expression of these terms: all of them must be found, each one in
@@ -600,41 +562,126 @@ pub(super) struct Found {
     pub terms: Vec<usize>,
 }
 
-/// Where the terms are in `text`, in order and without overlap.
-pub(super) fn find(terms: &[Term], text: &str) -> Vec<Found> {
-    let words = words(text);
-    let mut found: Vec<Found> = Vec::new();
-    for i in 0..words.len() {
-        let covers = |t: &Term| t.covers(&words[i..]);
-        let Some(covered) = terms.iter().map(covers).max().filter(|n| *n > 0) else {
-            continue;
+/// Words side by side that a term accepts.
+struct Pattern<'a> {
+    /// The position of the term in the query.
+    term: usize,
+    words: &'a [String],
+    /// The last word may be the start of a longer one.
+    prefix: bool,
+    /// Another spelling will do.
+    respelled: bool,
+}
+
+impl Pattern<'_> {
+    fn is_at_start_of(&self, words: &[Word]) -> bool {
+        let Some((last, first)) = self.words.split_last() else {
+            return false;
         };
-        let here = (0..terms.len()).filter(|n| covers(&terms[*n]) > 0);
-        let (start, end) = (words[i].at.start, words[i + covered - 1].at.end);
-        match found.last_mut() {
-            Some(before) if start < before.at.end => {
-                before.at.end = before.at.end.max(end);
-                before.terms.extend(here);
+        let Some(there) = words.get(..self.words.len()) else {
+            return false;
+        };
+        let end = &there[first.len()].text;
+        (end == last || (self.prefix && end.starts_with(last.as_str())))
+            && first.iter().zip(there).all(|(a, b)| *a == b.text)
+    }
+}
+
+/// Finds terms in texts. A person or a channel may stand for hundreds of ids:
+/// the patterns are kept by their first word.
+pub(super) struct Matcher<'a> {
+    by_first: HashMap<&'a str, Vec<Pattern<'a>>>,
+    /// Those whose first word may be longer in the text.
+    open: Vec<Pattern<'a>>,
+}
+
+impl<'a> Matcher<'a> {
+    pub(super) fn new(terms: impl IntoIterator<Item = &'a Term>) -> Self {
+        let mut matcher = Self {
+            by_first: HashMap::new(),
+            open: Vec::new(),
+        };
+        for (term, t) in terms.into_iter().enumerate() {
+            let one_word = t.forms.iter().chain(&t.variants).map(std::slice::from_ref);
+            let others = one_word.chain(t.ids.iter().map(Vec::as_slice));
+            for (words, prefix) in others.map(|w| (w, false)).chain([(&t.words[..], t.prefix)]) {
+                let Some(first) = words.first() else {
+                    continue;
+                };
+                let pattern = Pattern {
+                    term,
+                    words,
+                    prefix,
+                    respelled: !t.quoted,
+                };
+                if prefix && words.len() == 1 {
+                    matcher.open.push(pattern);
+                } else {
+                    matcher.by_first.entry(first).or_default().push(pattern);
+                }
             }
-            _ => found.push(Found {
-                at: Span { start, end },
-                terms: here.collect(),
-            }),
         }
+        matcher
     }
-    for variant in search_index::variants(text) {
-        let is_there = |t: &Term| !t.quoted && t.covers(std::slice::from_ref(&variant)) > 0;
-        let here: Vec<usize> = (0..terms.len()).filter(|n| is_there(&terms[*n])).collect();
-        let overlaps = |f: &Found| f.at.start < variant.at.end && variant.at.start < f.at.end;
-        if !here.is_empty() && !found.iter().any(overlaps) {
-            found.push(Found {
-                at: variant.at,
-                terms: here,
-            });
+
+    /// The patterns that `words` starts with.
+    fn at<'b>(&'b self, words: &'b [Word]) -> impl Iterator<Item = &'b Pattern<'a>> {
+        let known = words
+            .first()
+            .and_then(|w| self.by_first.get(w.text.as_str()));
+        (known.into_iter().flatten().chain(&self.open)).filter(|p| p.is_at_start_of(words))
+    }
+
+    /// Where the terms are in `text`, in order and without overlap.
+    pub(super) fn find(&self, text: &str) -> Vec<Found> {
+        let words = words(text);
+        let mut found: Vec<Found> = Vec::new();
+        for i in 0..words.len() {
+            let mut covered = 0;
+            let mut terms = Vec::new();
+            for pattern in self.at(&words[i..]) {
+                covered = covered.max(pattern.words.len());
+                terms.push(pattern.term);
+            }
+            if covered == 0 {
+                continue;
+            }
+            let (start, end) = (words[i].at.start, words[i + covered - 1].at.end);
+            match found.last_mut() {
+                Some(before) if start < before.at.end => {
+                    before.at.end = before.at.end.max(end);
+                    before.terms.extend(terms);
+                }
+                _ => found.push(Found {
+                    at: Span { start, end },
+                    terms,
+                }),
+            }
         }
+        for variant in search_index::variants_of(text, &words) {
+            let terms: Vec<usize> = (self.at(std::slice::from_ref(&variant)))
+                .filter(|p| p.respelled)
+                .map(|p| p.term)
+                .collect();
+            let overlaps = |f: &Found| f.at.start < variant.at.end && variant.at.start < f.at.end;
+            if !terms.is_empty() && !found.iter().any(overlaps) {
+                found.push(Found {
+                    at: variant.at,
+                    terms,
+                });
+            }
+        }
+        found.sort_by_key(|f| f.at.start);
+        found
     }
-    found.sort_by_key(|f| f.at.start);
-    found
+
+    /// Whether a term is somewhere in `text`.
+    pub(super) fn is_in(&self, text: &str) -> bool {
+        let words = words(text);
+        (0..words.len()).any(|i| self.at(&words[i..]).next().is_some())
+            || (search_index::variants_of(text, &words).iter())
+                .any(|v| self.at(std::slice::from_ref(v)).any(|p| p.respelled))
+    }
 }
 
 /// The match to show first: the one that starts the part of the text with the
@@ -653,11 +700,6 @@ fn best_start(found: &[Found]) -> usize {
         .rev()
         .max_by_key(|i| different(*i))
         .unwrap_or(0)
-}
-
-/// Whether a term written like an address or an id is in that of the sender.
-pub(super) fn names_address(terms: &[Term], sender: &str) -> bool {
-    terms.iter().any(|t| t.address && t.is_in(sender))
 }
 
 /// A range of characters (Unicode code points, not bytes); `end` is exclusive.
@@ -825,7 +867,8 @@ mod tests {
     fn terms_are_found_where_they_are() {
         let at = |query: &str, text: &str| -> Vec<String> {
             let chars: Vec<char> = text.chars().collect();
-            find(&parse_query(query, true).terms, text)
+            Matcher::new(&parse_query(query, true).terms)
+                .find(text)
                 .iter()
                 .map(|f| chars[f.at.start..f.at.end].iter().collect())
                 .collect()

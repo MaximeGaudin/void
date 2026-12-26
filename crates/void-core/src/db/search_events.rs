@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::filter::Filter;
 use super::row;
-use super::search::{matching, SearchFilter, SearchSort};
+use super::search::{matching, read_page, Index, SearchFilter, SearchSort};
 use super::search_index;
 use super::search_text::{self, Query, Scope};
 use crate::error::DbError;
@@ -41,6 +41,16 @@ const INSERT: &str = "INSERT INTO search_events_index(
 
 /// Weight of each column in the score.
 const WEIGHTS: &str = "3.0, 1.0, 1.0, 1.5, 1.0, 0.1";
+
+const EVENTS: Index = Index {
+    table: "search_events_index",
+    weights: WEIGHTS,
+    rows: "events",
+    alias: "e",
+    date: "e.start_at",
+    scored: Scope::Event,
+    all: None,
+};
 
 /// Create the index, fill it, and keep it in step with the events.
 pub(super) fn create(conn: &Connection) -> Result<(), DbError> {
@@ -104,13 +114,6 @@ pub(super) fn search(
         return Ok((Vec::new(), 0));
     }
     let mut f = Filter::new();
-    let fts = matching(&mut f, query, "search_events_index", WEIGHTS, Scope::Event);
-    let typed = f.param(search_text::fts5_query(&query.terms, Scope::EventTyped));
-    let cte = format!(
-        "WITH {fts}, typed(rid) AS MATERIALIZED (
-            SELECT rowid FROM search_events_index WHERE search_events_index MATCH {typed}
-         ) "
-    );
     if !query.excluded.is_empty() {
         f.bind(
             " AND e.rowid NOT IN (SELECT rowid FROM search_events_index
@@ -123,34 +126,32 @@ pub(super) fn search(
         // Any part of the event is in the period, as in `void calendar`.
         .bind_opt(" AND MAX(e.end_at, e.start_at + 1) > ?", filter.since)
         .bind_opt(" AND e.start_at <= ?", filter.until);
-    let from = "FROM events e JOIN fts ON fts.rid = e.rowid WHERE 1=1";
-    let total: i64 = conn.query_row(
-        &format!("{cte}SELECT COUNT(*) {from}{}", f.sql()),
-        f.params().as_slice(),
-        |row| row.get(0),
+    let fts = matching(&mut f, query, &EVENTS, sort == SearchSort::Relevance);
+    let typed = f.param(search_text::fts5_query(&query.terms, Scope::EventTyped));
+    let from = format!(
+        "WITH {fts}, typed(rid) AS MATERIALIZED (
+            SELECT rowid FROM search_events_index WHERE search_events_index MATCH {typed}
+         ) SELECT {{}} FROM fts"
+    );
+    let order = match sort {
+        SearchSort::Relevance => {
+            "missing, rid NOT IN (SELECT rid FROM typed),
+             score * (1.0 + 1.0 / (1.0 + ABS((unixepoch() - at) / 86400) / 30.0)),
+             at DESC, rid DESC"
+        }
+        SearchSort::Date => "at DESC, rid DESC",
+        SearchSort::Oldest => "at, rid",
+    };
+    let (page, total) = read_page(conn, &f, &from, order, limit, offset)?;
+
+    let mut read = conn.prepare_cached(
+        "SELECT id, connection_id, connector, external_id, title, description, location,
+             start_at, end_at, all_day, attendees, status, calendar_name, meet_link, metadata
+         FROM events WHERE rowid = ?1",
     )?;
-    let (tail, params) = f.page(
-        match sort {
-            SearchSort::Relevance => {
-                "fts.missing, e.rowid NOT IN (SELECT rid FROM typed),
-                 fts.score * (1.0 + 1.0 / (1.0 + ABS((unixepoch() - e.start_at) / 86400) / 30.0)),
-                 e.start_at DESC, e.id DESC"
-            }
-            SearchSort::Date => "e.start_at DESC, e.id DESC",
-            SearchSort::Oldest => "e.start_at, e.id",
-        },
-        &limit,
-        &offset,
-    );
-    let sql = format!(
-        "{cte}SELECT e.id, e.connection_id, e.connector, e.external_id, e.title, e.description,
-             e.location, e.start_at, e.end_at, e.all_day, e.attendees, e.status,
-             e.calendar_name, e.meet_link, e.metadata {from}{}{tail}",
-        f.sql()
-    );
-    let events = conn
-        .prepare(&sql)?
-        .query_map(params.as_slice(), row::row_to_event)?
-        .collect::<Result<_, _>>()?;
+    let events = page
+        .into_iter()
+        .map(|rowid| Ok(read.query_row([rowid], row::row_to_event)?))
+        .collect::<Result<_, DbError>>()?;
     Ok((events, total))
 }

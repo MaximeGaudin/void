@@ -7,7 +7,7 @@ use rust_stemmers::{Algorithm, Stemmer};
 use super::mentions::KnownName;
 use super::search::Correction;
 use super::search_index;
-use super::search_text::{Scope, Term};
+use super::search_text::{Matcher, Scope, Term};
 use crate::error::DbError;
 
 /// Shortest word that may have other forms.
@@ -21,6 +21,8 @@ fn open_vocabulary(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp.search_message_words
          USING fts5vocab(main, search_index, row);
+         CREATE VIRTUAL TABLE IF NOT EXISTS temp.search_message_places
+         USING fts5vocab(main, search_index, col);
          CREATE VIRTUAL TABLE IF NOT EXISTS temp.search_event_words
          USING fts5vocab(main, search_events_index, row);
          CREATE TEMP VIEW IF NOT EXISTS search_vocabulary AS
@@ -85,8 +87,9 @@ pub(super) fn add_names(conn: &Connection, terms: &mut [Term]) -> Result<(), DbE
     }
     let named = known_names(conn)?;
     for term in terms {
+        let matcher = Matcher::new([&*term]);
         let mut ids: Vec<String> = (named.iter())
-            .filter(|(name, _)| term.is_in(name))
+            .filter(|(name, _)| matcher.is_in(name))
             .map(|(_, id)| id.clone())
             .collect();
         ids.extend(senders(conn, term)?);
@@ -99,9 +102,26 @@ pub(super) fn add_names(conn: &Connection, terms: &mut [Term]) -> Result<(), DbE
         let mut written: Vec<Vec<String>> = ids.iter().filter_map(|id| as_written(id)).collect();
         written.sort();
         written.dedup();
-        term.ids = written;
+        // Most channels are never named in a text.
+        let mut known = Vec::new();
+        for id in written {
+            if is_written(conn, &id)? {
+                known.push(id);
+            }
+        }
+        term.ids = known;
     }
     Ok(())
+}
+
+/// Whether some text has the first word of `id`.
+fn is_written(conn: &Connection, id: &[String]) -> Result<bool, DbError> {
+    open_vocabulary(conn)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM temp.search_message_places
+                        WHERE term = ?1 AND col = 'body')",
+    )?;
+    Ok(stmt.query_row([id.first()], |row| row.get(0))?)
 }
 
 /// `(name, id)` of what connectors learnt, and of the conversations that a
@@ -134,17 +154,21 @@ fn known_names(conn: &Connection) -> Result<Vec<(String, String)>, DbError> {
     Ok(named)
 }
 
-/// Ids of the people who wrote under a name that has the term.
+/// Latest messages read for the ids of those who wrote them.
+const SENDERS_READ: usize = 2_000;
+
+/// Ids of the people who wrote lately under a name that has the term.
 fn senders(conn: &Connection, term: &Term) -> Result<Vec<String>, DbError> {
     let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT sender FROM messages
          WHERE connector IN ('slack', 'whatsapp', 'telegram')
-           AND rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH ?1)
-         LIMIT ?2",
+           AND rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH ?1
+                         ORDER BY rowid DESC LIMIT ?2)",
     )?;
-    let found = stmt.query_map(params![term.fts5(Scope::Sender), MAX_NAMED as i64], |row| {
-        row.get(0)
-    })?;
+    let found = stmt.query_map(
+        params![term.fts5(Scope::Sender), SENDERS_READ as i64],
+        |row| row.get(0),
+    )?;
     Ok(found.collect::<Result<_, _>>()?)
 }
 
@@ -234,23 +258,42 @@ pub(super) fn correct(conn: &Connection, terms: &mut [Term]) -> Result<Vec<Corre
 /// Whether the term finds a message or an event that this handle may read.
 fn is_visible(conn: &Connection, term: &Term) -> Result<bool, DbError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM messages WHERE rowid IN
-             (SELECT rowid FROM search_index WHERE search_index MATCH ?1))
-         OR EXISTS (SELECT 1 FROM events WHERE rowid IN
-             (SELECT rowid FROM search_events_index WHERE search_events_index MATCH ?2))",
+        // The index first: the first message found is enough.
+        "SELECT EXISTS (SELECT 1 FROM search_index f CROSS JOIN messages m ON m.rowid = f.rowid
+                        WHERE f.search_index MATCH ?1)
+         OR EXISTS (SELECT 1 FROM search_events_index f CROSS JOIN events e ON e.rowid = f.rowid
+                    WHERE f.search_events_index MATCH ?2)",
     )?;
     let queries = [term.fts5(Scope::All), term.fts5(Scope::Event)];
     Ok(stmt.query_row(queries, |row| row.get(0))?)
 }
 
 /// The words of the index with the fewest letters added, removed, replaced or
-/// swapped, the most common first.
+/// swapped, the most common first. Those with the same first letter are tried
+/// before the others: it is seldom the wrong one, and they are far fewer.
 fn close_words(conn: &Connection, typed: &str) -> Result<Vec<String>, DbError> {
+    let first: String = typed.chars().take(1).collect();
+    let close = close_words_from(conn, typed, &first, &format!("{first}\u{10ffff}"))?;
+    if close.is_empty() {
+        return close_words_from(conn, typed, "", "\u{10ffff}");
+    }
+    Ok(close)
+}
+
+/// [`close_words`], among the words of the index from `start` up to `end`.
+fn close_words_from(
+    conn: &Connection,
+    typed: &str,
+    start: &str,
+    end: &str,
+) -> Result<Vec<String>, DbError> {
     open_vocabulary(conn)?;
     let length = typed.chars().count();
     let most = if length < TWO_MISTAKES { 1 } else { 2 };
-    let mut stmt = conn.prepare_cached("SELECT term, doc FROM temp.search_vocabulary")?;
-    let mut rows = stmt.query([])?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT term, doc FROM temp.search_vocabulary WHERE term >= ?1 AND term < ?2",
+    )?;
+    let mut rows = stmt.query([start, end])?;
     let mut close: Vec<(usize, i64, String)> = Vec::new();
     while let Some(row) = rows.next()? {
         // Read in place: most words are discarded by their length.

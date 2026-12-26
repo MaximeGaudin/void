@@ -258,7 +258,7 @@ Filters combine: a message must meet all of them. The query is optional when the
 | `--kind dm\|group\|channel\|thread\|self` | of this kind of conversation |
 | `--connector`, `--connection`, `--include-muted` | see [Common read flags](#common-read-flags) |
 
-`--sort relevance` (default with a query) puts the best matches first: the matches in the message before those on the name of its conversation only, the words as typed before their other forms, then the messages where the words are frequent, in the subject or side by side. Between similar matches, the recent one comes first. `--sort date` (default without a query) puts the newest first, `--sort oldest` the oldest.
+`--sort relevance` (default with a query) puts the best matches first: the matches in the message before those that need the name of its conversation (the newest first), the words as typed before their other forms, then the messages where the words are frequent, in the subject or side by side. Between similar matches, the recent one comes first. `--sort date` (default without a query) puts the newest first, `--sort oldest` the oldest.
 
 With `--prefix`, the last word of the query may be the start of a longer one, to search while the user types: `void search "invo" --prefix` finds `invoice`. A phrase between quotes stays exact.
 

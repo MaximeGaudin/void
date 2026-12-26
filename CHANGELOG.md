@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Search** — most searches are two to five times faster, without more memory (#290).
 - **Search** — by relevance, a recent message comes before a similar older one, and words side by side or in the subject of an email count more (#274).
 
 ### Fixed

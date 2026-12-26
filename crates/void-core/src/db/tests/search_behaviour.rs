@@ -531,6 +531,82 @@ fn a_phone_number_is_found_however_it_is_written() {
     );
 }
 
+/// Accents and ligatures never matter, in the texts nor in the query, whatever
+/// the way it is searched.
+#[test]
+fn accents_and_ligatures_never_matter() {
+    let db = store(&[
+        msg("m1", "Ma sœur a le cœur léger, l'été à la crèche")
+            .within("Équipe Œuvres")
+            .by("U0CHL", "Chloë Lebœuf")
+            .with(json!({"files": [{"name": "Résumé_œuvre.pdf"}]})),
+        msg("m2", "ma soeur a le coeur leger, l'ete a la creche")
+            .within("Equipe Oeuvres")
+            .by("U0CHL", "Chloe Leboeuf")
+            .with(json!({"files": [{"name": "Resume_oeuvre.pdf"}]})),
+        // The accents apart from their letters, as macOS writes file names.
+        msg(
+            "m3",
+            "Ma s\u{153}ur a le cœur le\u{301}ger, l'e\u{301}te\u{301} a\u{300} la cre\u{300}che",
+        )
+        .within("E\u{301}quipe Œuvres")
+        .by("U0CHL", "Chloe\u{308} Lebœuf")
+        .with(json!({"files": [{"name": "Re\u{301}sume\u{301}_œuvre.pdf"}]})),
+    ]);
+    let all = "m1 m2 m3";
+    for (with, without) in [
+        ("sœur", "soeur"),
+        ("SŒUR", "SOEUR"),
+        ("cœurs", "coeurs"),
+        ("crèches", "creches"),
+        ("léger été", "leger ete"),
+        ("\"le cœur léger\"", "\"le coeur leger\""),
+        ("équipe œuvres", "equipe oeuvres"),
+        ("Chloë Lebœuf", "chloe leboeuf"),
+        ("résumé_œuvre.pdf", "resume_oeuvre.pdf"),
+        ("l'été", "l'ete"),
+        ("cœurr", "coeurr"),
+        ("crêche", "crèche"),
+        ("sœur OR zzz", "soeur OR zzz"),
+    ] {
+        assert_eq!(found(&db, with), all, "{with}");
+        assert_eq!(found(&db, without), all, "{without}");
+    }
+    expect(&db, &[("ma -sœur", ""), ("ma -soeur", "")]);
+
+    let d = SearchFilter::default;
+    for text in ["Lebœuf", "leboeuf", "CHLOË", "chloe"] {
+        let filter = SearchFilter {
+            from: Some(text),
+            ..d()
+        };
+        assert_eq!(db.search(&filter, 5, 0).unwrap().total, 3, "from {text}");
+    }
+    for text in ["résumé", "resume", "œuvre", "OEUVRE"] {
+        let filter = SearchFilter {
+            file_name: Some(text),
+            ..d()
+        };
+        assert_eq!(db.search(&filter, 5, 0).unwrap().total, 3, "file {text}");
+    }
+    for query in ["cœ", "coe", "crè", "cre", "éq", "eq"] {
+        let filter = SearchFilter {
+            query,
+            prefix: true,
+            ..d()
+        };
+        assert_eq!(db.search(&filter, 5, 0).unwrap().total, 3, "prefix {query}");
+    }
+
+    let mut party = event("e", "Fête des Mères, cœur et sœurs", 0);
+    party.location = Some("Théâtre".into());
+    db.upsert_event(&party).unwrap();
+    for query in ["fete meres", "FÊTE", "coeur", "sœur theatre"] {
+        let filter = SearchFilter { query, ..d() };
+        assert_eq!(events(&db, &filter), "e", "{query}");
+    }
+}
+
 // ---- People mentioned ----
 
 #[test]
