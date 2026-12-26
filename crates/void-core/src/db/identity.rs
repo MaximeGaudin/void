@@ -11,7 +11,7 @@ use tracing::debug;
 
 use super::Database;
 use crate::error::DbError;
-use crate::models::{Identity, Message};
+use crate::models::{ConversationKind, Identity, Message};
 
 /// `sync_state` key of a connection's [`Identity`].
 pub const IDENTITY_KEY: &str = "own_identity";
@@ -63,6 +63,50 @@ fn sender_is_me(me: &Identity, connection_id: &str, sender: &str) -> Option<bool
         return Some(true);
     }
     me.is_sender(sender)
+}
+
+/// Whether a conversation is the user's notes to self. `None` when that cannot
+/// be told yet (see [`Identity::is_sender`]).
+///
+/// Not on iMessage: Messages keeps a received copy of each note, which comes to
+/// the inbox like any received message.
+pub(super) fn is_self_chat(
+    conn: &Connection,
+    conversation_id: &str,
+) -> Result<Option<bool>, DbError> {
+    let row: Option<(String, String, String, String, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT connection_id, connector, external_id, kind,
+                    CASE WHEN json_valid(metadata)
+                         THEN json_extract(metadata, '$.slack.user') END
+             FROM main.conversations WHERE id = ?1",
+        )?
+        .query_row(params![conversation_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+    let Some((connection_id, connector, external_id, kind, slack_user)) = row else {
+        return Ok(Some(false));
+    };
+    if kind == ConversationKind::SelfChat.to_string() {
+        return Ok(Some(true));
+    }
+    // Who the chat is with: these services name a direct chat by that id.
+    let peer = match connector.as_str() {
+        "slack" => slack_user,
+        "telegram" => external_id
+            .strip_prefix(&format!("telegram_{connection_id}_"))
+            .map(str::to_string),
+        "whatsapp" => Some(external_id),
+        _ => None,
+    };
+    let Some(peer) = peer else {
+        // A direct chat stored without the Slack fields may be any.
+        let unknown = connector == "slack" && kind == ConversationKind::Dm.to_string();
+        return Ok((!unknown).then_some(false));
+    };
+    let me = stored(conn, &connection_id)?.map(|s| s.identity);
+    Ok(me.and_then(|me| me.is_sender(&peer)))
 }
 
 fn stored(conn: &Connection, connection_id: &str) -> Result<Option<Stored>, DbError> {
@@ -197,6 +241,8 @@ impl Database {
         if filled > 0 {
             debug!(connection_id, filled, "said who sent the stored messages");
         }
+        // Now that void knows whose they are, and which chat is with oneself.
+        self.file_own_messages(connection_id)?;
         Ok(filled)
     }
 
