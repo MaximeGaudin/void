@@ -8,9 +8,9 @@ use super::filter::Filter;
 use super::messages::dedup_context_clause;
 use super::row::{self, MESSAGE_COLUMNS_M};
 use super::search_text::{self, Query, Scope, Snippet, Term};
-use super::{search_words, Database};
+use super::{search_events, search_words, Database};
 use crate::error::DbError;
-use crate::models::{ConversationKind, Message};
+use crate::models::{CalendarEvent, ConversationKind, Message};
 
 /// Escape `%`, `_`, and `\` for SQL `LIKE ... ESCAPE '\'` patterns.
 pub fn like_escape(input: &str) -> String {
@@ -93,7 +93,7 @@ pub struct SearchHit {
     pub snippet: Option<Snippet>,
 }
 
-/// A word that no message has, and the words searched in its place.
+/// A word that no message nor event has, and the words searched in its place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Correction {
     pub typed: String,
@@ -106,6 +106,9 @@ pub struct SearchResults {
     pub hits: Vec<SearchHit>,
     /// How many messages there are in all the pages.
     pub total: i64,
+    /// The same page of the calendar events found.
+    pub events: Vec<CalendarEvent>,
+    pub total_events: i64,
     pub corrections: Vec<Correction>,
 }
 
@@ -208,27 +211,25 @@ impl Database {
         offset: i64,
     ) -> Result<SearchResults, DbError> {
         let conn = self.conn()?;
-        let Query {
-            mut terms,
-            excluded,
-        } = search_text::parse_query(filter.query, filter.prefix);
-        if terms.is_empty() && excluded.is_empty() && !filter.query.trim().is_empty() {
+        let mut query = search_text::parse_query(filter.query, filter.prefix);
+        if query == Query::default() && !filter.query.trim().is_empty() {
             // Punctuation only: there is nothing to find.
             return Ok(SearchResults::default());
         }
-        search_words::add_names(&conn, &mut terms)?;
-        search_words::add_forms(&conn, &mut terms)?;
-        let corrections = search_words::correct(&conn, &mut terms)?;
+        search_words::add_names(&conn, &mut query.terms)?;
+        search_words::add_forms(&conn, &mut query.terms)?;
+        let corrections = search_words::correct(&conn, &mut query.terms)?;
+        let terms = &query.terms;
         let mut f = Filter::new();
         let cte = if terms.is_empty() {
             String::new()
         } else {
-            add_query(&mut f, &terms)
+            add_query(&mut f, terms)
         };
-        if !excluded.is_empty() {
+        if !query.excluded.is_empty() {
             f.bind(
                 " AND m.rowid NOT IN (SELECT rowid FROM search_index WHERE search_index MATCH ?)",
-                search_text::any_of(&excluded, Scope::Typed),
+                search_text::any_of(&query.excluded, Scope::Typed),
             );
         }
         add_filters(&mut f, &conn, filter)?;
@@ -268,11 +269,14 @@ impl Database {
             .into_iter()
             .map(|message| SearchHit {
                 snippet: (message.body.as_deref())
-                    .map(|body| search_text::snippet(body, &search_text::find(&terms, body))),
-                matched: (!terms.is_empty()).then(|| place(&message, &terms)),
+                    .map(|body| search_text::snippet(body, &search_text::find(terms, body))),
+                matched: (!terms.is_empty()).then(|| place(&message, terms)),
                 message,
             })
             .collect();
+
+        let (events, total_events) =
+            search_events::search(&conn, &query, filter, sort, limit, offset)?;
 
         debug!(
             query = filter.query,
@@ -283,6 +287,8 @@ impl Database {
         Ok(SearchResults {
             hits,
             total,
+            events,
+            total_events,
             corrections,
         })
     }

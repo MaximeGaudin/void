@@ -330,7 +330,7 @@ impl VoidMcpServer {
         description = "Search synced messages by text, subject, sender, conversation, file name, date, attachment or link. \
                        Filters combine and work without a query. Each result has `matched` \
                        (body, subject, file, sender or conversation) and `snippet` (text around the match). `corrections` lists the words that no message \
-                       has and those searched instead",
+                       has and those searched instead. `events` has the calendar events found",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search(

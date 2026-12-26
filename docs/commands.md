@@ -239,6 +239,8 @@ Answering does not archive what you answer: run `void archive` after `void reply
 | `release -website`, `release -"the api"` | Without this word or phrase, wherever it is. When the query starts with a dash, put it after `--`: `void search -- "-website release"` |
 | `invoice OR receipt march` | `march`, with either `invoice` or `receipt`. `OR` is in capitals |
 
+Calendar events are searched too, by title, description, place, calendar and people invited. They come next to `data`, in `events`: `{"data": [...], "total_elements": 3}`, with the fields of `void calendar`. `--limit`, `--page` and `--sort` apply to both lists, and `--since`, `--until`, `--connection` and `--connector` too. `pagination` counts the messages only. The other filters are about messages: with one of them, or without a query, there is no event. `--connector calendar` gives events only.
+
 Filters combine: a message must meet all of them. The query is optional when there is at least one.
 
 | Flag | Keeps the messages |

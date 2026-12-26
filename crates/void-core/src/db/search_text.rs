@@ -14,6 +14,10 @@ pub(super) fn register_functions(conn: &Connection) -> Result<(), DbError> {
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_INNOCUOUS;
+    // void_people(attendees): the words of the names of the people invited.
+    conn.create_scalar_function("void_people", 1, flags, |ctx| {
+        Ok(super::search_events::people(&json(text(ctx, 0))))
+    })?;
     // void_fold(text): `text` without case and accents.
     conn.create_scalar_function("void_fold", 1, flags, |ctx| {
         Ok(text(ctx, 0).map(|t| fold(&t)))
@@ -191,6 +195,10 @@ pub(super) enum Scope {
     Typed,
     /// Only the names of the senders.
     Sender,
+    /// The calendar events, which have an index of their own.
+    Event,
+    /// The same, without the other forms of the words.
+    EventTyped,
 }
 
 /// What a query asks for.
@@ -315,10 +323,18 @@ impl Term {
         if scope == Scope::Sender {
             return format!("sender : ({accepted})");
         }
-        if scope != Scope::Typed {
+        if !matches!(scope, Scope::Typed | Scope::EventTyped) {
             for form in &self.forms {
                 accepted.push_str(&format!(" OR \"{form}\""));
             }
+        }
+        if matches!(scope, Scope::Event | Scope::EventTyped) {
+            let mut found =
+                format!("{{title description location people calendar}} : ({accepted})");
+            if self.address {
+                found.push_str(&format!(" OR address : \"{text}\"{star}"));
+            }
+            return format!("({found})");
         }
         let mut places = vec![format!("{{body subject sender files}} : ({accepted})")];
         if !self.ids.is_empty() {

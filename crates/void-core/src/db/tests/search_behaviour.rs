@@ -784,3 +784,187 @@ fn a_single_character_query_stays_usable() {
     let db = store(&[msg("m1", "plan b"), msg("m2", "plan c")]);
     expect(&db, &[("b", "m1"), ("plan b", "m1")]);
 }
+
+// ---- Calendar ----
+
+fn event(id: &str, title: &str, days_ago: i64) -> crate::models::CalendarEvent {
+    let start_at = chrono::Utc::now().timestamp() - days_ago * DAY;
+    crate::models::CalendarEvent {
+        id: id.into(),
+        connection_id: "cal".into(),
+        connector: "calendar".into(),
+        external_id: id.into(),
+        title: title.into(),
+        description: None,
+        location: None,
+        start_at,
+        end_at: start_at + 3600,
+        all_day: false,
+        attendees: None,
+        status: None,
+        calendar_name: None,
+        meet_link: None,
+        metadata: None,
+    }
+}
+
+fn events(db: &Database, filter: &SearchFilter) -> String {
+    let results = db.search(filter, 50, 0).unwrap();
+    assert_eq!(results.events.len() as i64, results.total_events);
+    let ids: Vec<String> = results.events.into_iter().map(|e| e.id).collect();
+    ids.join(" ")
+}
+
+#[test]
+fn calendar_events_are_found_like_messages() {
+    let db = store(&[msg("m1", "the budget")]);
+    let mut review = event("review", "Budget reviews", -3);
+    review.description = Some("Bring the R&amp;D numbers".into());
+    review.location = Some("Café de la Gare".into());
+    review.attendees = Some(json!(["aubin.martin@example.com", "zoe@example.com"]));
+    review.calendar_name = Some("Finance".into());
+    db.upsert_event(&review).unwrap();
+    db.upsert_event(&event("sync", "Budget sync", 40)).unwrap();
+    for (query, expected) in [
+        ("budget", "review sync"),
+        ("budget aubin", "review"),
+        ("cafe finance r&d", "review"),
+        ("review", "review"),
+        ("\"budget review\"", ""),
+        ("budget -sync", "review"),
+        ("gare OR sync", "review sync"),
+        ("zoe@example.com", "review"),
+        ("example", ""),
+        ("fin", ""),
+        ("finanec", "review"),
+        ("", ""),
+    ] {
+        let filter = SearchFilter {
+            query,
+            ..Default::default()
+        };
+        let found = events(&db, &filter);
+        let mut found: Vec<&str> = found.split_whitespace().collect();
+        found.sort_unstable();
+        assert_eq!(found.join(" "), expected, "{query:?}");
+    }
+    // The word is in an event only: it exists, and is not corrected.
+    db.upsert_message(&make_message("m2", "misc", "work", "reviewed syne", 1))
+        .unwrap();
+    let sync = SearchFilter {
+        query: "sync",
+        ..Default::default()
+    };
+    assert!(db.search(&sync, 5, 0).unwrap().corrections.is_empty());
+}
+
+#[test]
+fn an_event_that_changes_is_found_by_its_new_words() {
+    let db = test_db();
+    db.upsert_event(&event("e", "Breakfast", 0)).unwrap();
+    db.upsert_event(&event("e", "Dinner", 0)).unwrap();
+    let find = |query| {
+        let filter = SearchFilter {
+            query,
+            ..Default::default()
+        };
+        events(&db, &filter)
+    };
+    assert_eq!(
+        (find("dinner").as_str(), find("breakfast").as_str()),
+        ("e", "")
+    );
+    db.clear_connector_data("calendar", &[]).unwrap();
+    assert_eq!(find("dinner"), "");
+}
+
+#[test]
+fn filters_and_order_of_events() {
+    let db = test_db();
+    for (id, days_ago) in [("past", 300), ("soon", -1), ("later", -200)] {
+        db.upsert_event(&event(id, "standup", days_ago)).unwrap();
+    }
+    let now = chrono::Utc::now().timestamp();
+    let d = || SearchFilter {
+        query: "standup",
+        ..Default::default()
+    };
+    for (filter, expected) in [
+        (d(), "soon later past"),
+        (
+            SearchFilter {
+                sort: Some(SearchSort::Date),
+                ..d()
+            },
+            "later soon past",
+        ),
+        (
+            SearchFilter {
+                sort: Some(SearchSort::Oldest),
+                ..d()
+            },
+            "past soon later",
+        ),
+        (
+            SearchFilter {
+                since: Some(now),
+                ..d()
+            },
+            "soon later",
+        ),
+        (
+            SearchFilter {
+                until: Some(now),
+                ..d()
+            },
+            "past",
+        ),
+        (
+            SearchFilter {
+                connector: Some("calendar"),
+                ..d()
+            },
+            "soon later past",
+        ),
+        (
+            SearchFilter {
+                connector: Some("slack"),
+                ..d()
+            },
+            "",
+        ),
+        (
+            SearchFilter {
+                connection: Some("other"),
+                ..d()
+            },
+            "",
+        ),
+        // About messages only.
+        (
+            SearchFilter {
+                from: Some("alice"),
+                ..d()
+            },
+            "",
+        ),
+        (
+            SearchFilter {
+                has: vec![Attached::File],
+                ..d()
+            },
+            "",
+        ),
+        (
+            SearchFilter {
+                archived: Some(false),
+                ..d()
+            },
+            "",
+        ),
+    ] {
+        assert_eq!(events(&db, &filter), expected, "{filter:?}");
+    }
+    db.restrict_to_connections(&["work".into()]).unwrap();
+    assert_eq!(events(&db, &d()), "", "a hidden connection");
+}

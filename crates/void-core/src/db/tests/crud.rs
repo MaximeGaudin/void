@@ -442,6 +442,10 @@ fn migrate_whatsapp_jid_connections_merges_jid_rows_into_config_name() {
             DROP TRIGGER search_message_update;
             DROP TRIGGER search_conversation_name;
             DROP TABLE search_index;
+            DROP TRIGGER search_event_insert;
+            DROP TRIGGER search_event_delete;
+            DROP TRIGGER search_event_update;
+            DROP TABLE search_events_index;
             CREATE VIRTUAL TABLE messages_fts USING fts5(
                 body, sender_name, content=messages, content_rowid=rowid
             );
@@ -544,7 +548,7 @@ fn schema_snapshot_matches_expected() {
 
     let names: Vec<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
 
-    // Expected object names at SCHEMA_VERSION = 26. Includes FTS5 shadow tables
+    // Expected object names at SCHEMA_VERSION = 27. Includes FTS5 shadow tables
     // (search_index_*) created automatically by the virtual table.
     let expected = [
         "avatars",
@@ -583,6 +587,14 @@ fn schema_snapshot_matches_expected() {
         "scheduled_messages",
         "schema_version",
         "search_conversation_name",
+        "search_event_delete",
+        "search_event_insert",
+        "search_event_update",
+        "search_events_index",
+        "search_events_index_config",
+        "search_events_index_data",
+        "search_events_index_docsize",
+        "search_events_index_idx",
         "search_index",
         "search_index_config",
         "search_index_data",
